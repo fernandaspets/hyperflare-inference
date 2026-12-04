@@ -13,7 +13,7 @@ from torch._subclasses import FakeTensor
 from ignition.preparation.forward_metadata import dumps, loads
 
 
-@pytest.mark.parametrize("integrated,expected", [(False, 2), (True, 1)])
+@pytest.mark.parametrize("integrated,expected", [(False, 6), (True, 5)])
 def test_compiler_concurrency_accounts_for_shared_device_ram(monkeypatch, integrated, expected):
     from ignition.preparation import compile_pool, host_memory
 
@@ -382,7 +382,7 @@ def test_compile_pool_sizes_workers_from_free_device_memory(monkeypatch, request
     assert (pool.workers, pool.options["compile_threads"]) == (workers, threads)
 
 
-@pytest.mark.parametrize("integrated,workers,threads", [(False, 2, 1), (True, 1, 1)])
+@pytest.mark.parametrize("integrated,workers,threads", [(False, 6, 1), (True, 5, 1)])
 def test_compiler_reuses_its_budgeted_worker_pool(monkeypatch, tmp_path, integrated, workers, threads):
     from concurrent.futures import Future
     from torch._inductor.compile_worker import subproc_pool
@@ -424,7 +424,7 @@ def test_compiler_reuses_its_budgeted_worker_pool(monkeypatch, tmp_path, integra
     assert executor.closed and compile_pool._OPTIONS["compile_threads"] == 16
 
 
-@pytest.mark.parametrize("integrated,workers", [(False, 2), (True, 1)])
+@pytest.mark.parametrize("integrated,workers", [(False, 6), (True, 4)])
 def test_compilation_preserves_configured_headroom(monkeypatch, integrated, workers):
     from ignition.preparation import compile_pool, host_memory
 
@@ -444,7 +444,7 @@ def test_ranks_sharing_a_host_split_its_compilers(monkeypatch, pools, workers):
     monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (72 << 30, 96 << 30))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
-    monkeypatch.setattr(host_memory, "available_bytes", lambda: 72 << 30)
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 28 << 30)
     resources = [compile_pool.compiler_resources("cuda:0") for _ in range(pools)]
     assert compile_pool.allocate_workers(resources, [16] * pools, ["host"] * pools) == workers
 
@@ -458,7 +458,7 @@ def test_windows_compiler_workers_fit_host_ram_with_larger_device_budget(monkeyp
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
     monkeypatch.setattr(host_memory, "available_bytes", lambda: 48 << 30)
     pool = compile_pool.CompilePool("cuda:0", headroom_bytes=8 << 30)
-    assert (pool.workers, pool.options["compile_threads"]) == (1, 1)
+    assert (pool.workers, pool.options["compile_threads"]) == (3, 1)
 
 
 def test_host_admission_leaves_zero_worker_ranks_when_ram_cannot_cover_every_owner():
@@ -506,13 +506,15 @@ def test_cached_host_needs_no_compiler_capacity_but_missing_work_requires_one():
         allocate_workers(resources, [1], ["missing"])
 
 
-@pytest.mark.parametrize("shared_bytes,available", [(0, 10), (2, 12), (2, 24)])
+@pytest.mark.parametrize("shared_bytes,available", [(0, 10), (2, 12), (2, 19)])
 def test_minimum_worker_allowance_preserves_one_worker_per_host(shared_bytes, available):
+    from ignition.preparation import host_memory
     from ignition.preparation.compile_pool import CompilerResources, allocate_workers
 
-    resources = [CompilerResources(8, available << 30, 16, (32 + shared_bytes) << 30, 8 << 30)] * 4
+    base = host_memory.FORWARD_WORKER_BYTES
+    resources = [CompilerResources(8, available << 30, 16, base + (shared_bytes << 30), 8 << 30)] * 4
     assert allocate_workers(resources, [10] * 4, ["a", "b", "a", "b"]) == [1, 1, 0, 0]
-    resources = [CompilerResources(8, 11 << 30, 16, 34 << 30, 8 << 30)] * 2
+    resources = [CompilerResources(8, 11 << 30, 16, base + (2 << 30), 8 << 30)] * 2
     with pytest.raises(MemoryError, match="no capacity"):
         allocate_workers(resources, [10] * 2, ["a"] * 2)
 
@@ -576,7 +578,7 @@ def _patch_compiler_memory(monkeypatch, *, integrated, available_gib, free_gib=N
         # host available - _HEADROOM_BYTES (1.5 GiB) is below the 4 GiB minimum worker allowance.
         (5, 9.5, 4, 1),
         # Integrated GPU where reclaimed cached segments unlock a second forward compiler worker.
-        (8, 44, 34, 2),
+        (8, 22, 12, 2),
     ],
 )
 def test_shared_memory_compiler_resources_resamples_host_available_after_empty_cache(
@@ -773,13 +775,13 @@ def test_small_integrated_compile_pool_boundaries_resampling_and_multi_rank(monk
     resources = [compile_pool.compiler_resources("cuda:0", headroom_bytes=128 << 20) for _ in range(2)]
     assert compile_pool.allocate_workers(resources, [8, 8], ["host", "host"]) == [1, 1]
 
-    # Exact > 16 GiB integrated boundary keeps the full 8 GiB / 34 GiB / 4 GiB integrated budget.
+    # Exact > 16 GiB integrated boundary keeps the full 8 GiB / 12 GiB / 4 GiB integrated budget.
     compile_pool, _ = _patch_compiler_memory(
         monkeypatch, integrated=True, available_gib=12, total_gib=16 + 1 / (1 << 30),
         cpu_limit=8, os_name="posix",
     )
     res_large = compile_pool.compiler_resources("cuda:0")
-    assert (res_large.worker_bytes, res_large.headroom, res_large.min_worker_bytes) == (34 << 30, 8 << 30, 4 << 30)
+    assert (res_large.worker_bytes, res_large.headroom, res_large.min_worker_bytes) == (12 << 30, 8 << 30, 4 << 30)
 
     # Windows WDDM iGPUs reporting <= 16 GiB GPU budget keep full host budgets.
     compile_pool, _ = _patch_compiler_memory(
@@ -787,7 +789,7 @@ def test_small_integrated_compile_pool_boundaries_resampling_and_multi_rank(monk
         cpu_limit=8, os_name="nt",
     )
     res_win = compile_pool.compiler_resources("cuda:0")
-    assert (res_win.worker_bytes, res_win.headroom, res_win.min_worker_bytes) == (34 << 30, 8 << 30, 4 << 30)
+    assert (res_win.worker_bytes, res_win.headroom, res_win.min_worker_bytes) == (12 << 30, 8 << 30, 4 << 30)
 
     # 16 GiB discrete GPU stays on the discrete 1 GiB device / 8 GiB host / 2 GiB min budget.
     compile_pool, _ = _patch_compiler_memory(
@@ -795,9 +797,32 @@ def test_small_integrated_compile_pool_boundaries_resampling_and_multi_rank(monk
     )
     res_disc = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30)
     assert (res_disc.capacity, res_disc.worker_bytes, res_disc.headroom, res_disc.min_worker_bytes) == (
-        3, 32 << 30, 8 << 30, 2 << 30,
+        3, 10 << 30, 8 << 30, 2 << 30,
     )
     with pytest.raises(ValueError, match="min_worker_bytes"):
         compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20)
     with pytest.raises(ValueError, match="positive"):
         compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20, 0)
+
+
+def test_forward_compile_admission_decoupled_from_compile_workers_and_headroom_override(monkeypatch):
+    from ignition.preparation import compile_pool, host_memory
+
+    monkeypatch.delenv("FLARE_FORWARD_WORKER_GIB", raising=False)
+    monkeypatch.delenv("FLARE_FORWARD_COMPILE_HEADROOM_GIB", raising=False)
+    monkeypatch.setattr(host_memory.os, "sched_getaffinity", lambda _: set(range(30)))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 268 << 30)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (16 << 30, 96 << 30))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+
+    # Kernel tuning uses --compile-workers 8 -> 2 per rank; forward compile can independently request 24 host-wide.
+    assert host_memory.cpu_workers(8, pools=4) == 2
+    monkeypatch.setenv("FLARE_FORWARD_COMPILE_WORKERS", "24")
+    resources = [compile_pool.compiler_resources(i, headroom_bytes=2 << 30, compile_workers=8) for i in range(4)]
+    assert compile_pool.allocate_workers(resources, [28] * 4, ["super"] * 4) == [6, 6, 6, 6]
+
+    # Tight cgroup headroom override works cleanly too.
+    monkeypatch.setenv("FLARE_FORWARD_COMPILE_HEADROOM_GIB", "2")
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 12 << 30)
+    tight = [compile_pool.compiler_resources(i, headroom_bytes=2 << 30, compile_workers=8) for i in range(4)]
+    assert compile_pool.allocate_workers(tight, [4] * 4, ["super"] * 4) == [1, 0, 0, 0]

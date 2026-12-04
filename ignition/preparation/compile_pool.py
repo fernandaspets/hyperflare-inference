@@ -59,8 +59,9 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
     if type(headroom_bytes) is not int or headroom_bytes < 0:
         raise ValueError("headroom_bytes must be a nonnegative byte count")
     options = _compile_options(options)
-    limit = min(cpu_workers(compile_workers), cpu_workers())
-    if compile_workers is None:
+    effective_workers = host_memory.forward_compile_workers(compile_workers)
+    limit = min(cpu_workers(effective_workers), cpu_workers())
+    if effective_workers is None:
         limit = min(limit, options['compile_threads'])
     shared = torch.cuda.get_device_properties(device).is_integrated
     free, total = device_memory_info(device)
@@ -72,10 +73,11 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
         headroom = max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes)
     else:
         device_bytes = _WORKER_DEVICE_BYTES if shared else _DISCRETE_WORKER_DEVICE_BYTES
-        worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+        worker_host_bytes = host_memory.forward_worker_bytes()
+        worker_bytes = worker_host_bytes + (device_bytes if shared else 0)
         min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
-        headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
-    max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
+        headroom = max(host_memory.forward_compile_headroom_bytes(), headroom_bytes if shared else 0)
+    max_workers = limit if effective_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
     available = host_memory.available_bytes()
     if shared:
         available = min(available, free)
@@ -86,7 +88,7 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
         if shared:
             available = min(host_memory.available_bytes(), free)
     capacity = max(0, (free - headroom_bytes) // device_bytes)
-    if compile_workers is None:
+    if effective_workers is None:
         capacity = min(_DEFAULT_MAX_WORKERS, capacity)
     return CompilerResources(capacity, available, limit, worker_bytes, headroom, min_worker_bytes)
 

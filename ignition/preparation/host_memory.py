@@ -6,13 +6,17 @@
 
 import ctypes
 import gc
+import math
 import os
 import re
 from pathlib import Path
 
+_ENVIRON = os.environ
+
 _WORKER_BYTES = 2 << 30
-# Conservative concurrency estimate; complete-forward tracing can outgrow kernel tuning workers.
-FORWARD_WORKER_BYTES = 32 << 30
+# Calibrated concurrency estimate for TorchInductor forward compilation workers.
+# Measured DeepSeek V4.1 TP4 worker peaks were 2.9-4.47 GiB VmHWM; 10 GiB keeps >2.2x margin.
+FORWARD_WORKER_BYTES = 10 << 30
 _HEADROOM_BYTES = 8 << 30
 # Kernel modules and temporary compiler objects retained by each tuning rank.
 _TUNING_GROWTH_BYTES = 1 << 30
@@ -29,6 +33,51 @@ _SMALL_INTEGRATED_WORKER_BYTES = 1 << 30
 # its generated module and kernel launchers. On GB10, both GLM TP2 ranks grew 3.47-3.50 GB (62 MiB
 # per forward) from KV allocation through loading 56 forwards, warmup and capturing 80 graphs.
 COMPILED_FORWARD_BYTES = 80 << 20
+
+
+def forward_worker_bytes():
+    """Return the per-worker host RAM concurrency estimate, honoring FLARE_FORWARD_WORKER_GIB."""
+    override = getattr(os, "environ", _ENVIRON).get("FLARE_FORWARD_WORKER_GIB")
+    if override is None or not override.strip():
+        return FORWARD_WORKER_BYTES
+    try:
+        gib = float(override)
+    except ValueError as error:
+        raise ValueError(f"FLARE_FORWARD_WORKER_GIB must be a positive number; got {override!r}") from error
+    if not math.isfinite(gib) or gib <= 0:
+        raise ValueError(f"FLARE_FORWARD_WORKER_GIB must be a positive finite number; got {override!r}")
+    return max(_WORKER_BYTES, int(round(gib * (1 << 30))))
+
+
+def forward_compile_headroom_bytes():
+    """Return the host reserve kept free before a forward compiler worker is admitted.
+
+    Defaults to the 8 GiB host headroom. Set FLARE_FORWARD_COMPILE_HEADROOM_GIB to override.
+    """
+    override = getattr(os, "environ", _ENVIRON).get("FLARE_FORWARD_COMPILE_HEADROOM_GIB")
+    if override is None or not override.strip():
+        return _HEADROOM_BYTES
+    try:
+        gib = float(override)
+    except ValueError as error:
+        raise ValueError(f"FLARE_FORWARD_COMPILE_HEADROOM_GIB must be a positive number; got {override!r}") from error
+    if not math.isfinite(gib) or gib <= 0:
+        raise ValueError(f"FLARE_FORWARD_COMPILE_HEADROOM_GIB must be a positive finite number; got {override!r}")
+    return int(round(gib * (1 << 30)))
+
+
+def forward_compile_workers(requested=None):
+    """Return the host-wide forward-compile worker request, honoring FLARE_FORWARD_COMPILE_WORKERS."""
+    override = getattr(os, "environ", _ENVIRON).get("FLARE_FORWARD_COMPILE_WORKERS")
+    if override is None or not override.strip():
+        return requested
+    try:
+        workers = int(override.strip())
+    except ValueError as error:
+        raise ValueError(f"FLARE_FORWARD_COMPILE_WORKERS must be a positive integer; got {override!r}") from error
+    if workers < 1:
+        raise ValueError(f"FLARE_FORWARD_COMPILE_WORKERS must be a positive integer; got {override!r}")
+    return workers
 
 
 def is_small_integrated_memory(total_bytes: int) -> bool:
@@ -76,8 +125,24 @@ def release_unused(*, generation=2):
     trim(0)
 
 
+def _cgroup_reclaimable_bytes(stat_path: Path) -> int:
+    """Return clean reclaimable file cache (inactive_file) from a cgroup-v2 memory.stat file."""
+    try:
+        text = stat_path.read_text()
+    except FileNotFoundError:
+        return 0
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "inactive_file":
+            try:
+                return max(0, int(parts[1]))
+            except ValueError:
+                return 0
+    return 0
+
+
 def _cgroup_available_bytes(cgroups=Path("/proc/self/cgroup"), mounts=Path("/proc/self/mountinfo")):
-    """Remaining memory under every visible finite cgroup-v2 ancestor limit."""
+    """Remaining memory under every visible finite cgroup-v2 ancestor limit, crediting reclaimable page cache."""
     group = next((Path(line.split(":", 2)[2]) for line in cgroups.read_text().splitlines()
                   if line.startswith("0::")), None)
     if group is None:
@@ -98,7 +163,9 @@ def _cgroup_available_bytes(cgroups=Path("/proc/self/cgroup"), mounts=Path("/pro
                 limit = (directory / "memory.max").read_text().strip()
                 if limit != "max":
                     used = int((directory / "memory.current").read_text())
-                    remaining.append(max(0, int(limit) - used))
+                    reclaimable = _cgroup_reclaimable_bytes(directory / "memory.stat")
+                    effective_used = max(0, used - reclaimable)
+                    remaining.append(max(0, int(limit) - effective_used))
             except FileNotFoundError:
                 pass
             if directory == mount:

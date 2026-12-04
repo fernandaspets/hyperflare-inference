@@ -401,3 +401,63 @@ def test_integrated_tuning_keeps_one_worker_when_small_soc_limit_is_zero(
     assert configured == expected_configured
     assert session.compile_workers == expected_final
     assert session.race_budget == 66 << 20
+
+
+def test_cgroup_memory_credits_reclaimable_inactive_file_page_cache(tmp_path):
+    files = _cgroup_files(tmp_path, limits={"ranks/job": (400 << 30, 330 << 30)})
+    stat = tmp_path / "cgroup mount" / "ranks" / "job" / "memory.stat"
+    stat.write_text(
+        f"anon {90 << 30}\n"
+        f"file {240 << 30}\n"
+        f"active_file {40 << 30}\n"
+        f"inactive_file {200 << 30}\n"
+        f"shmem {10 << 30}\n"
+    )
+    # 330 GiB current - 200 GiB inactive_file = 130 GiB non-reclaimable -> 270 GiB remaining (not 70 GiB).
+    assert host_memory._cgroup_available_bytes(*files) == 270 << 30
+
+    # Active file cache and anonymous memory are NOT credited.
+    stat.write_text(f"anon {90 << 30}\nactive_file {240 << 30}\ninactive_file 0\n")
+    assert host_memory._cgroup_available_bytes(*files) == 70 << 30
+
+    # Clamp effective_used at 0 if inactive_file transiently exceeds memory.current.
+    stat.write_text(f"inactive_file {500 << 30}\n")
+    assert host_memory._cgroup_available_bytes(*files) == 400 << 30
+
+
+def test_forward_worker_bytes_headroom_and_compile_workers_env_overrides(monkeypatch):
+    monkeypatch.delenv("FLARE_FORWARD_WORKER_GIB", raising=False)
+    monkeypatch.delenv("FLARE_FORWARD_COMPILE_HEADROOM_GIB", raising=False)
+    monkeypatch.delenv("FLARE_FORWARD_COMPILE_WORKERS", raising=False)
+
+    assert host_memory.FORWARD_WORKER_BYTES == 10 << 30
+    assert host_memory.forward_worker_bytes() == 10 << 30
+    assert host_memory.forward_compile_headroom_bytes() == 8 << 30
+    assert host_memory.forward_compile_workers(8) == 8
+    assert host_memory.forward_compile_workers(None) is None
+
+    monkeypatch.setenv("FLARE_FORWARD_WORKER_GIB", "8")
+    assert host_memory.forward_worker_bytes() == 8 << 30
+    monkeypatch.setenv("FLARE_FORWARD_WORKER_GIB", "0.5")
+    assert host_memory.forward_worker_bytes() == host_memory._WORKER_BYTES
+    for bad in ("0", "-4", "nan", "inf", "abc"):
+        monkeypatch.setenv("FLARE_FORWARD_WORKER_GIB", bad)
+        with pytest.raises(ValueError, match="FLARE_FORWARD_WORKER_GIB"):
+            host_memory.forward_worker_bytes()
+    monkeypatch.delenv("FLARE_FORWARD_WORKER_GIB", raising=False)
+
+    monkeypatch.setenv("FLARE_FORWARD_COMPILE_HEADROOM_GIB", "2.5")
+    assert host_memory.forward_compile_headroom_bytes() == int(round(2.5 * (1 << 30)))
+    for bad in ("0", "-1", "nan", "nope"):
+        monkeypatch.setenv("FLARE_FORWARD_COMPILE_HEADROOM_GIB", bad)
+        with pytest.raises(ValueError, match="FLARE_FORWARD_COMPILE_HEADROOM_GIB"):
+            host_memory.forward_compile_headroom_bytes()
+    monkeypatch.delenv("FLARE_FORWARD_COMPILE_HEADROOM_GIB", raising=False)
+
+    monkeypatch.setenv("FLARE_FORWARD_COMPILE_WORKERS", "24")
+    assert host_memory.forward_compile_workers(8) == 24
+    assert host_memory.forward_compile_workers(None) == 24
+    for bad in ("0", "-2", "3.5", "xyz"):
+        monkeypatch.setenv("FLARE_FORWARD_COMPILE_WORKERS", bad)
+        with pytest.raises(ValueError, match="FLARE_FORWARD_COMPILE_WORKERS"):
+            host_memory.forward_compile_workers(8)
