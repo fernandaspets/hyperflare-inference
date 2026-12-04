@@ -32,7 +32,9 @@ pipelined submission are not reproduced: each step completes before the next.
 from __future__ import annotations
 
 import heapq
+import json
 import math
+import os
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -48,6 +50,27 @@ INACTIVE, RUNNING, FINISHED, ERROR = 0, 1, 2, 3
 _MAINTENANCE = ("init", "restore", "snapshot")
 _TEXT_FORWARD_KINDS = ("prefill", "terminal_prefill", "scored_prefill", "resume", "decode", "speculative", "mixed")
 _FP32_MAX = float(np.finfo(np.float32).max)
+# Opt-in diagnostic: when IGNITION_DIRECT_ROUND_LOG is set to a path, append one
+# JSON line per lane per committed speculative round. Unset logs nothing.
+_round_sink_path = None
+_round_sink = None
+
+
+def _log_round(path, step, lane, request, record, tokens):
+    """Record a speculative round before it commits: `start` is the request's generated count."""
+    global _round_sink, _round_sink_path
+    if _round_sink is None or _round_sink_path != path:
+        if _round_sink is not None:
+            _round_sink.close()
+        _round_sink = open(path, "a", buffering=1, encoding="utf-8")
+        _round_sink_path = path
+    _round_sink.write(json.dumps({
+        "step": step.sequence, "graph": step.graph, "batch": step.batch, "width": step.width,
+        "rows": len(step.lanes), "request": request.ident, "seed": request.sampling.seed,
+        "generation": request.generation, "start": len(request.generated),
+        "consumed": request.consumed, "tokens": lane.tokens,
+        "verification_width": int(record[15]), "offered": int(record[9]), "accepted": int(record[10]),
+        "emitted": len(tokens), "ids": tokens}) + "\n")
 
 
 def _wire_fp32(value):
@@ -821,6 +844,9 @@ class Scheduler:
             if emitted:
                 request.accounting.pending_publication_fence = step.sequence
                 published.append(request)
+            round_log = os.environ.get("IGNITION_DIRECT_ROUND_LOG")
+            if round_log and step.kind in ("speculative",):
+                _log_round(round_log, step, lane, request, record, tokens)
             request.consumed = consumed
             request.generated.extend(tokens)
             finished = status == FINISHED or len(request.generated) >= request.max_new_tokens

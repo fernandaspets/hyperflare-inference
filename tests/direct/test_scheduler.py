@@ -992,3 +992,38 @@ def test_direct_core_parameter_destination_buffer_validation():
     with pytest.raises(ValueError, match="one named FP32 value per request row"):
         Layout.of(model(opaque, True))
     assert "request_alpha" not in Layout.of(model(opaque, False)).buffer_contiguity
+
+
+def test_direct_round_log_writes_jsonl_when_env_set(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from ignition.direct.scheduler import _log_round
+
+    log_path = tmp_path / "rounds.jsonl"
+    step = SimpleNamespace(sequence=7, graph="packed-speculative1x8-drafts7-tokens8", batch=1, width=8, lanes=[object()])
+    lane = SimpleNamespace(tokens=8)
+    request = SimpleNamespace(
+        ident="req-1",
+        sampling=SimpleNamespace(seed=42),
+        generation=1,
+        consumed=128,
+        generated=[10, 20, 30],
+    )
+    record = [0] * 16
+    record[9] = 7
+    record[10] = 4
+    record[15] = 8
+    _log_round(str(log_path), step, lane, request, record, [101, 102, 103, 104, 105])
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    assert row["step"] == 7
+    assert row["graph"] == "packed-speculative1x8-drafts7-tokens8"
+    assert row["request"] == "req-1"
+    assert row["seed"] == 42
+    assert row["start"] == 3
+    assert row["verification_width"] == 8
+    assert row["offered"] == 7
+    assert row["accepted"] == 4
+    assert row["emitted"] == 5
+    assert row["ids"] == [101, 102, 103, 104, 105]
