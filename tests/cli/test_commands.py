@@ -224,3 +224,105 @@ def test_custom_recipe_parameters_forward_through_serve_and_bench(tmp_path, monk
     with pytest.raises(StopAfterSelect):
         bench.run(bench_args)
     assert bench_seen == [(True, True)]
+
+
+def test_debug_serve_graph_allow_list_parsing_validation_and_plan(tmp_path):
+    from dataclasses import replace
+    from ignition.errors import UsageError
+    from ignition.preparation.selection import BenchmarkSelection
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    recipe = _fixture_recipe()
+    model = ResolvedModel(recipe, recipe.checkpoints[0])
+    host = preparation.Host(tuple(_gpu(i) for i in range(4)), None)
+
+    args = parse_args(
+        ["debug-serve", "fixture-tp-model", "--config", str(cfg_path), "--gpus", "0,1",
+         "--direct", "--no-compile", "--graph-allow-list", "init1, prefill1024, packed-speculative1x8-*"],
+        recipes=(recipe,),
+    )
+    assert args.graph_allow_list == ("init1", "prefill1024", "packed-speculative1x8-*")
+    assert args.no_compile is True
+
+    for bad in ("", "prefill1024,", "prefill1024,prefill1024"):
+        with pytest.raises(SystemExit) as error:
+            parse_args(
+                ["debug-serve", "fixture-tp-model", "--graph-allow-list", bad],
+                recipes=(recipe,),
+            )
+        assert error.value.code == 2
+
+    derived = preparation.derive(
+        configuration, model, host, gpus="0,1",
+        parameters=preparation.resolve_parameters(model, args, configuration),
+    )
+    allowed = replace(derived, graph_allow_list=args.graph_allow_list)
+    assert allowed.graph_allow_list == ("init1", "prefill1024", "packed-speculative1x8-*")
+    assert allowed.to_dict()["graph_allow_list"] == ["init1", "prefill1024", "packed-speculative1x8-*"]
+    with pytest.raises(UsageError, match="graph allow-list"):
+        replace(derived, graph_allow_list=())
+    with pytest.raises(UsageError, match="cannot be combined"):
+        replace(
+            derived,
+            benchmark_selection=BenchmarkSelection(batches=(1,), contexts=(0,), prefill_chunk=derived.prefill_chunk),
+            graph_allow_list=("init1",),
+        )
+
+
+def test_debug_serve_graph_allow_list_bypasses_packed_verification_presence_check(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation.execution import GraphSignature
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    recipe = _fixture_recipe()
+    model = ResolvedModel(recipe, recipe.checkpoints[0])
+    host = preparation.Host(tuple(_gpu(i) for i in range(4)), None)
+
+    seen_plans = []
+    closed = []
+
+    class FakePrepared:
+        def __init__(self):
+            self.signatures = {"prefill1024": GraphSignature("prefill", 1, 1024, ("row_slot_ids",))}
+            self.model = self
+
+        def close(self):
+            closed.append(True)
+
+    class FakeStorage:
+        def __init__(self, world):
+            self.host_regions = ()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(serve.Configuration, "load", lambda _path: configuration)
+    monkeypatch.setattr(serve, "resolve_model", lambda _cfg, _arg: model)
+    monkeypatch.setattr(ResolvedModel, "cached", lambda self, _hub: True)
+    monkeypatch.setattr(ResolvedModel, "snapshot", lambda self, _hub: tmp_path)
+    monkeypatch.setattr(serve.Host, "discover", lambda: host)
+    monkeypatch.setattr(serve.environment, "apply", lambda *_a, **_kw: None)
+    monkeypatch.setattr("torch.cuda.set_device", lambda _idx: None)
+    monkeypatch.setattr("ignition.preparation.core_storage.CoreStorage", FakeStorage)
+    monkeypatch.setattr(
+        "ignition.preparation.tuning_replicas.prepare_recipe",
+        lambda _fn, _snap, plan, **_kw: (seen_plans.append(plan), FakePrepared())[1],
+    )
+    served = []
+    monkeypatch.setattr("ignition.direct.server.serve_direct", lambda prepared, **_kw: (served.append(prepared), 0)[1])
+
+    args = parse_args(
+        ["debug-serve", "fixture-tp-model", "--config", str(cfg_path), "--gpus", "0,1",
+         "--direct", "--no-compile", "--graph-allow-list", "init1,prefill1024"],
+        recipes=(recipe,),
+    )
+    assert serve.debug_serve(args) == 0
+    assert seen_plans[0].graph_allow_list == ("init1", "prefill1024")
+    assert len(served) == 1 and not closed

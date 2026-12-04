@@ -185,6 +185,7 @@ class Plan:
     tuning_gpus: tuple[Gpu, ...] = ()
     tuning_replica: TuningReplica | None = None
     benchmark_selection: BenchmarkSelection | None = None
+    graph_allow_list: tuple[str, ...] | None = None
 
     def __post_init__(self):
         if not isinstance(self.parameters, RecipeParameters):
@@ -222,6 +223,13 @@ class Plan:
                 raise UsageError("benchmark chunk must match --prefill-chunk-size")
             if self.prompt_logprobs or self.mixed_prefill:
                 raise UsageError("benchmark graph preparation does not implement scored or mixed prefill")
+        if self.graph_allow_list is not None:
+            if (not isinstance(self.graph_allow_list, tuple) or not self.graph_allow_list
+                    or any(not isinstance(item, str) or not item.strip() for item in self.graph_allow_list)
+                    or len(set(self.graph_allow_list)) != len(self.graph_allow_list)):
+                raise UsageError("graph allow-list must be a nonempty tuple of distinct graph names or patterns")
+            if self.benchmark_selection is not None:
+                raise UsageError("graph allow-list and benchmark selection cannot be combined")
 
     @property
     def world_size(self) -> int:
@@ -396,6 +404,7 @@ class Plan:
             **param_dict,
             "tuning_gpus": [gpu.index for gpu in self.tuning_gpus],
             "benchmark_selection": None if self.benchmark_selection is None else self.benchmark_selection.to_dict(),
+            "graph_allow_list": None if self.graph_allow_list is None else list(self.graph_allow_list),
             "context": self.context,
             "checkpoint_context": self.declared_context,
             "weights_bytes": self.weights_bytes,

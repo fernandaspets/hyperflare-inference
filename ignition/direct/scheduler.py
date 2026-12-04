@@ -533,7 +533,11 @@ class PagePool:
 class Scheduler:
     def __init__(self, layout, *, prefix_cache=True):
         self.layout = layout
-        self.prefix_cache = prefix_cache and layout.snapshots > 0
+        has_snapshot_graphs = (
+            any(key[0] == "snapshot" for key in layout.graphs)
+            and any(key[0] == "restore" for key in layout.graphs)
+        )
+        self.prefix_cache = prefix_cache and layout.snapshots > 0 and has_snapshot_graphs
         self.queue = deque()
         self.slots = [None] * layout.max_active
         self.generations = [0] * layout.max_active

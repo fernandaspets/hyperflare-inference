@@ -22,6 +22,13 @@ from ignition.parameters import (
 _PREPARATION_COMMANDS = ("export", "debug-serve", "bench")
 
 
+def _graph_allow_list(text: str) -> tuple[str, ...]:
+    patterns = tuple(part.strip() for part in text.split(","))
+    if not patterns or any(not pattern for pattern in patterns) or len(set(patterns)) != len(patterns):
+        raise argparse.ArgumentTypeError("expected distinct comma-separated graph names or patterns")
+    return patterns
+
+
 def _add_preparation_base_arguments(subparser: argparse.ArgumentParser, *, command: str,
                                     recipes=(), prog="ignition", recipe=None, checkpoint=None) -> None:
     from .help import catalog_epilog, model_epilog
@@ -149,6 +156,9 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     diagnostics.add_argument("--graph-times", type=Path, metavar="PATH",
                              help="with --direct: graph replay saves its estimate of each graph's time here; with"
                                   " --eager, decode rounds are chosen from the times saved here")
+    diagnostics.add_argument("--graph-allow-list", type=_graph_allow_list, metavar="PATTERNS",
+                             help="prepare only graphs matching these comma-separated names or fnmatch globs"
+                                  " (e.g. init1,prefill1024,terminal_prefill1024)")
 
     joining = command("join", serve.join, "run a peer rank for rank zero's rendezvous on another host")
     joining.add_argument("rendezvous", metavar="ADDR:PORT", help="rank zero's rendezvous address")

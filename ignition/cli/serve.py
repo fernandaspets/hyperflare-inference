@@ -431,7 +431,7 @@ def debug_serve(args) -> int:
         cache_states=args.prefix_cache_states,
         explicit_flags=explicit_flags_from_args(args),
     )
-    plan = replace(plan, hub_cache=hub_cache)
+    plan = replace(plan, hub_cache=hub_cache, graph_allow_list=getattr(args, "graph_allow_list", None))
     if rendezvous is None:
         plan = tuning_devices(plan, host, args.tuning_gpus)
         local = plan.gpus
@@ -460,7 +460,7 @@ def debug_serve(args) -> int:
             model.snapshot(hub_cache), plan, compile_forwards=plan.parameters.compiled_forwards,
             kernel_cache=configuration.directory("kernel_cache"), progress=progress,
             **preparation_options)
-    if plan.speculation is not None and plan.speculation.packed_verification:
+    if plan.speculation is not None and plan.speculation.packed_verification and plan.graph_allow_list is None:
         local_model = prepared.model if hasattr(prepared, "model") else prepared
         if not any(signature.packed_token_capacity for signature in local_model.signatures.values()):
             prepared.close()

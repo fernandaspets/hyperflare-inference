@@ -992,3 +992,11 @@ def test_direct_core_parameter_destination_buffer_validation():
     with pytest.raises(ValueError, match="one named FP32 value per request row"):
         Layout.of(model(opaque, True))
     assert "request_alpha" not in Layout.of(model(opaque, False)).buffer_contiguity
+
+
+def test_scheduler_disables_prefix_cache_when_snapshot_graphs_absent():
+    base = layout()
+    subset_graphs = {k: v for k, v in base.graphs.items() if k[0] not in ("snapshot", "restore")}
+    subset = layout(graphs=subset_graphs)
+    scheduler = Scheduler(subset, prefix_cache=True)
+    assert scheduler.prefix_cache is False
