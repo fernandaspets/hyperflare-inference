@@ -7,15 +7,18 @@
 import hashlib
 import importlib
 import inspect
+import math
 import operator
 import os
 import pickle
 import struct
 import sys
 import tempfile
+import time
 import warnings
 import zipfile
 import zlib
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -44,6 +47,23 @@ _GUARD_LOCK = RLock()
 _GUARD_TENSOR_MODE = ContextVar("flare_guard_tensor_mode", default=None)
 _DEFERRED_BINDINGS = ContextVar("flare_deferred_bindings", default=False)
 _CHECK_BINDINGS = ContextVar("flare_check_bindings", default=False)
+# Interval between lockstep Gloo heartbeats during forward compilation so idle peers never
+# sit in a single blocking collective across the full compile phase.
+_COMPILE_HEARTBEAT_SECONDS = 30.0
+
+
+def _compile_heartbeat_seconds():
+    """Return the forward-compilation heartbeat interval in seconds."""
+    override = os.environ.get("FLARE_COMPILE_HEARTBEAT_SECONDS")
+    if override is None or not override.strip():
+        return _COMPILE_HEARTBEAT_SECONDS
+    try:
+        seconds = float(override)
+    except ValueError as error:
+        raise ValueError(f"FLARE_COMPILE_HEARTBEAT_SECONDS must be a positive number; got {override!r}") from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"FLARE_COMPILE_HEARTBEAT_SECONDS must be a positive finite number; got {override!r}")
+    return seconds
 
 _NON_EXECUTION_B12X_ENV = frozenset({
     "B12X_COLLECTIVE_BARRIER_TIMEOUT",
@@ -1150,7 +1170,8 @@ class ForwardCache:
                     raise RuntimeError(f"forward compiler resource collection failed: {failures}")
                 counts = [count for count, _, _ in demand]
                 workers = allocate_workers([resources for _, resources, _ in demand], counts, coordinator.hosts)
-                stage.update(f"{sum(workers)} compiler workers; per rank {workers}")
+                total_missing = sum(counts)
+                stage.update(f"{sum(workers)} compiler workers; per rank {workers}; {total_missing} missing forwards")
                 assigned = [[] for _ in ranks]
                 for host in dict.fromkeys(coordinator.hosts):
                     members = [index for index, name in enumerate(coordinator.hosts) if name == host]
@@ -1184,55 +1205,133 @@ class ForwardCache:
             mailed = [None] * len(ranks)
             dist.all_gather_object(mailed, sent, group=group)
             borrowed = [job for jobs in mailed for borrower, job in jobs if borrower == share]
+            total_missing = sum(count for count, _, _ in demand)
+            heartbeat = _compile_heartbeat_seconds()
+            local_compiled = 0
+            local_done = False
+            compile_failed = False
+            pending = []
+            compile_queue = deque()
+            compiler_closed = False
+
+            def close_compiler():
+                nonlocal compiler_closed, outcome
+                if compiler_closed:
+                    return
+                compiler_closed = True
+                try:
+                    compiler_scope.close()
+                except Exception as failure:
+                    outcome = None, outcome[1] or f"{type(failure).__name__}: {failure}"
+
             try:
                 if error is not None:
                     raise RuntimeError(error)
-                pending = []
-
-                def finish():
-                    name, variant, bound, path = _completed(pending)
-                    if bound.pending is not None:
-                        bound.pending.result()
-                    elif materialize is None and not stream:
-                        # Restored and bound to this rank's own forward already.
-                        selected[name] = bound
-                    if name is not None:
-                        # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
-                        paths[name, variant] = Path(path).relative_to(self.root).as_posix(), bound.pending is not None
-                        stage.update(advance=1)
-
                 for index, (name, variant, forward) in enumerate(work):
                     if (name, variant) in lent:
                         continue
                     if index in restored:
                         bound, path = restored[index]
-                        if stream:
-                            paths[name, variant] = Path(path).relative_to(self.root).as_posix(), False
-                            stage.update(advance=1)
-                            continue
+                        if not stream and materialize is None:
+                            # Restored and bound to this rank's own forward already.
+                            selected[name] = bound
+                        paths[name, variant] = Path(path).relative_to(self.root).as_posix(), False
+                        stage.update(advance=1)
                     else:
                         path = self._path(forward, name=f"{name}.{variant}", signature=signatures[name])
-                        bound = BoundForward(None, forward, False, compiler.submit(forward, path))
-                    pending.append((name, variant, bound, path))
-                    if compiler is not None and len(pending) >= compiler.workers:
-                        finish()
+                        compile_queue.append(("own", name, variant, forward, path))
                 for job in borrowed:
-                    with open(job, 'rb') as file:
-                        payload, path = pickle.load(file)
-                    os.unlink(job)
-                    future = compiler.submit_payload(payload, Path(path))
-                    pending.append((None, None, BoundForward(None, None, False, future), path))
-                    if len(pending) >= compiler.workers:
-                        finish()
-                while pending:
-                    finish()
-                outcome = paths, None
+                    compile_queue.append(("borrowed", job))
             except Exception as failure:
                 outcome = None, f"{type(failure).__name__}: {failure}"
-            try:
-                compiler_scope.close()
-            except Exception as failure:
-                outcome = None, outcome[1] or f"{type(failure).__name__}: {failure}"
+                compile_failed = True
+                local_done = True
+                close_compiler()
+
+            def record_completed(item):
+                nonlocal local_compiled
+                name, variant, bound, path = item
+                if bound.pending is not None:
+                    bound.pending.result()
+                    local_compiled += 1
+                elif materialize is None and not stream:
+                    selected[name] = bound
+                if name is not None:
+                    # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
+                    paths[name, variant] = Path(path).relative_to(self.root).as_posix(), bound.pending is not None
+                    stage.update(advance=1)
+
+            def drain_ready():
+                index = 0
+                while index < len(pending):
+                    future = pending[index][-2].pending
+                    if future is None or future.done():
+                        record_completed(pending.pop(index))
+                    else:
+                        index += 1
+
+            # Heartbeat over Gloo while compilers work in subprocesses so idle ranks never
+            # sit in one blocking collective for the entire compile duration and rank zero
+            # reports global progress across own and borrowed forwards.
+            last_reported = -1
+            while True:
+                if not local_done:
+                    deadline = time.monotonic() + heartbeat
+                    try:
+                        while True:
+                            while compile_queue and compiler is not None and len(pending) < compiler.workers:
+                                entry = compile_queue.popleft()
+                                if entry[0] == "own":
+                                    _, name, variant, forward, path = entry
+                                    bound = BoundForward(None, forward, False, compiler.submit(forward, path))
+                                    pending.append((name, variant, bound, path))
+                                else:
+                                    _, job = entry
+                                    with open(job, 'rb') as file:
+                                        payload, path = pickle.load(file)
+                                    os.unlink(job)
+                                    future = compiler.submit_payload(payload, Path(path))
+                                    pending.append((None, None, BoundForward(None, None, False, future), path))
+                                if pending and time.monotonic() >= deadline:
+                                    break
+                            drain_ready()
+                            if not pending and not compile_queue:
+                                outcome = paths, None
+                                local_done = True
+                                close_compiler()
+                                break
+                            if pending:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                done_futures, _ = wait([item[-2].pending for item in pending],
+                                                       timeout=remaining, return_when=FIRST_COMPLETED)
+                                if not done_futures:
+                                    break
+                                drain_ready()
+                    except Exception as failure:
+                        outcome = None, f"{type(failure).__name__}: {failure}"
+                        compile_failed = True
+                        local_done = True
+                        close_compiler()
+                states = [None] * len(ranks)
+                dist.all_gather_object(states, (local_done, local_compiled, compile_failed), group=group)
+                compiled_all = sum(count for _, count, _ in states)
+                if total_missing and compiled_all != last_reported:
+                    last_reported = compiled_all
+                    stage.update(f"compiled {compiled_all}/{total_missing} forwards")
+                if all(done for done, _, _ in states):
+                    break
+                if any(failed for _, _, failed in states):
+                    if not local_done:
+                        compile_queue.clear()
+                        pending.clear()
+                        if outcome == (None, None):
+                            outcome = paths, None
+                        local_done = True
+                        close_compiler()
+                    break
+            close_compiler()
             outcomes = [None] * len(ranks)
             dist.all_gather_object(outcomes, outcome, group=group)
             for _, job in sent:

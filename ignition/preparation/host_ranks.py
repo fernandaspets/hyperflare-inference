@@ -22,6 +22,7 @@ steps under Ignition's diagnostic direct execution (`ignition debug-serve --dire
 
 import fcntl
 import json
+import math
 import os
 import pickle
 import contextlib
@@ -39,12 +40,26 @@ from pathlib import Path
 from .source_identity import source_identity
 
 PROTOCOL = 6
-# Peers wait here while rank zero compiles the complete serving catalog.
-_PREPARATION_TIMEOUT = timedelta(hours=2)
+# Peers wait here across preparation collectives; forward compilation also heartbeats periodically.
+_PREPARATION_TIMEOUT = timedelta(hours=6)
 _HANDSHAKE_SECONDS = 30
 _MAX_MESSAGE = 1 << 30
 _SHUTDOWN_SECONDS = 120
 _JSON, _PICKLE = b"J", b"P"
+
+
+def preparation_timeout():
+    """Return the Gloo/TCPStore preparation timeout, honoring FLARE_PREPARATION_TIMEOUT_SECONDS."""
+    override = os.environ.get("FLARE_PREPARATION_TIMEOUT_SECONDS")
+    if override is None or not override.strip():
+        return _PREPARATION_TIMEOUT
+    try:
+        seconds = float(override)
+    except ValueError as error:
+        raise ValueError(f"FLARE_PREPARATION_TIMEOUT_SECONDS must be a positive number; got {override!r}") from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"FLARE_PREPARATION_TIMEOUT_SECONDS must be a positive finite number; got {override!r}")
+    return timedelta(seconds=seconds)
 
 
 def _send(sock, kind, payload):
@@ -365,15 +380,17 @@ class HostRendezvous:
                     reader.wait_ready()
             with phase(progress, "Connect tensor-parallel ranks"):
                 _use_interface(self.address[0])
+                timeout = preparation_timeout()
                 # Peers connect only after receiving the store's port, so rank zero does not wait for them here.
-                self.store = dist.TCPStore(self.address[0], 0, self.world, True, timeout=_PREPARATION_TIMEOUT,
+                self.store = dist.TCPStore(self.address[0], 0, self.world, True, timeout=timeout,
                                            wait_for_workers=False)
                 assignment = {"store": (self.address[0], self.store.port), "config": config, "prepare": prepare,
-                              "exporting": core_storage is not None}
+                              "exporting": core_storage is not None,
+                              "preparation_timeout_seconds": timeout.total_seconds()}
                 for control in controls:
                     send_object(control, assignment)
                 dist.init_process_group("gloo", store=self.store, rank=0, world_size=self.world,
-                                        timeout=_PREPARATION_TIMEOUT)
+                                        timeout=timeout)
             model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
                             **({} if core_storage is None else {"core_storage": core_storage}))
             if getattr(config, "retain_graphs", False):
@@ -670,8 +687,10 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         _use_interface(control.getsockname()[0])
         import torch.distributed as dist
 
-        store = dist.TCPStore(store_host, store_port, world, False, timeout=_PREPARATION_TIMEOUT)
-        dist.init_process_group("gloo", store=store, rank=rank, world_size=world, timeout=_PREPARATION_TIMEOUT)
+        timeout_seconds = assignment.get("preparation_timeout_seconds")
+        timeout = preparation_timeout() if timeout_seconds is None else timedelta(seconds=timeout_seconds)
+        store = dist.TCPStore(store_host, store_port, world, False, timeout=timeout)
+        dist.init_process_group("gloo", store=store, rank=rank, world_size=world, timeout=timeout)
         recorder = storage = None
         if assignment.get("exporting"):
             import torch

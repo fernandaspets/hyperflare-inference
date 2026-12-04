@@ -5,6 +5,7 @@
 """Spawn preparation ranks and transfer their lifetime supervision to Rust."""
 
 import contextlib
+import math
 import os
 import signal
 import socket
@@ -20,8 +21,22 @@ from ignition.progress import phase
 from .tuning_replicas import TuningComplete
 
 
-# Peers wait here while rank zero compiles the complete serving catalog.
-_PREPARATION_TIMEOUT = timedelta(hours=2)
+# Peers wait here across preparation collectives; forward compilation also heartbeats periodically.
+_PREPARATION_TIMEOUT = timedelta(hours=6)
+
+
+def preparation_timeout():
+    """Return the Gloo preparation timeout, honoring FLARE_PREPARATION_TIMEOUT_SECONDS."""
+    override = os.environ.get("FLARE_PREPARATION_TIMEOUT_SECONDS")
+    if override is None or not override.strip():
+        return _PREPARATION_TIMEOUT
+    try:
+        seconds = float(override)
+    except ValueError as error:
+        raise ValueError(f"FLARE_PREPARATION_TIMEOUT_SECONDS must be a positive number; got {override!r}") from error
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"FLARE_PREPARATION_TIMEOUT_SECONDS must be a positive finite number; got {override!r}")
+    return timedelta(seconds=seconds)
 
 
 def _use_loopback():
@@ -55,7 +70,7 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
         runtime_patches.apply()
         _use_loopback()
         dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=len(config.devices),
-                                timeout=_PREPARATION_TIMEOUT)
+                                timeout=preparation_timeout())
         recorder = storage = None
         with bind_source_roots(extra_roots):
             if exporting:
@@ -328,7 +343,7 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
         with phase(progress, "Connect tensor-parallel ranks"):
             _use_loopback()
             dist.init_process_group("gloo", init_method=address, rank=0, world_size=len(config.devices),
-                                    timeout=_PREPARATION_TIMEOUT)
+                                    timeout=preparation_timeout())
         model = prepare(snapshot, config, rank=0, group=dist.group.WORLD, progress=progress,
                         **({} if core_storage is None else {"core_storage": core_storage}))
         if getattr(config, "retain_graphs", False):

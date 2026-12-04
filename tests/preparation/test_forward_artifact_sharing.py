@@ -493,3 +493,204 @@ def test_cached_catalog_releases_restoration_owners_before_rebinding(tmp_path, d
         process.join(timeout=60)
         assert process.exitcode == 0
     assert results == {rank: list("abcd") for rank in range(3)}
+
+
+def _heartbeat_rank(rank, world, store, root, outcome, mode):
+    import threading
+    import time
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from ignition.preparation import aot, compile_pool
+    from ignition.preparation.forward_metadata import loads
+
+    messages = []
+    submitted = []
+    try:
+        aot._COMPILE_HEARTBEAT_SECONDS = 0.15
+
+        class TimedPool:
+            def __init__(self, device, **kwargs):
+                self.workers = kwargs.get("workers", 1)
+                self.host_workers = kwargs.get("host_workers")
+                self._threads = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                for thread in self._threads:
+                    thread.join(timeout=10)
+
+            def _run(self, delay, writer, fail=None):
+                future = Future()
+
+                def worker():
+                    time.sleep(delay)
+                    if fail is not None:
+                        future.set_exception(RuntimeError(fail))
+                    else:
+                        writer()
+                        future.set_result(None)
+
+                thread = threading.Thread(target=worker, daemon=True)
+                self._threads.append(thread)
+                thread.start()
+                return future
+
+            def submit(self, forward, path):
+                submitted.append(("own", Path(path).name))
+                if mode == "fail_fast" and rank == 1:
+                    return self._run(0.05, lambda: None, fail="worker boom on rank 1")
+                delay = 0.45 if mode == "slow_gloo" else 0.35
+                return self._run(delay, lambda: Path(path).write_text(f"{forward.compilation_variant} by rank {rank}"))
+
+            def submit_payload(self, payload, path):
+                submitted.append(("borrowed", Path(path).name))
+                forward = loads(payload)
+                delay = 0.45 if mode == "slow_gloo" else 0.35
+                return self._run(delay, lambda: Path(path).write_text(f"{forward.compilation_variant} by rank {rank}"))
+
+        compile_pool.CompilePool = TimedPool
+        _replace_gpu_preparation()
+        if mode == "slow_gloo":
+            # Only rank 0 gets a worker (simulating 1-worker host admission); ranks 1..2 wait idle.
+            capacity = 1 if rank == 0 else 0
+            gloo_timeout = timedelta(seconds=2)
+        else:
+            capacity = 1 if rank in (0, 1) else 0
+            gloo_timeout = timedelta(seconds=30)
+        compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
+            capacity, 128 << 30, 16, 32 << 30, 8 << 30)
+        aot.ForwardCache._load = lambda self, forward, path, required=False, before_run=None: aot.BoundForward(
+            _Artifact(lambda owner: None), forward, True)
+        aot.ForwardCache._allocation_sizes = lambda self, path: ()
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world,
+                                timeout=gloo_timeout)
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        cache.root, cache.device, cache.headroom_bytes, cache.options = root, "cpu", 0, aot.MappingProxyType({})
+        cache.compile_workers = None
+        cache.lock_gpu_clocks = False
+        variant = "sample" if rank == 0 else "consume"
+        functions = {name: _Forward(variant) for name in "abcd"}
+        for forward in functions.values():
+            forward.rank = rank
+        coordinator = SimpleNamespace(group=dist.group.WORLD, ranks=tuple(range(world)),
+            hosts=("host",) * world, spans_hosts=False, local_ranks=world,
+            barrier=lambda key, ranks: dist.monitored_barrier(group=dist.group.WORLD))
+        selected = cache._prepare_ranks(functions, {name: name for name in functions}, coordinator,
+                                        progress=messages.append,
+                                        materialize=lambda: None, warmup=nullcontext, before_run=None)
+        outcome.put((rank, ("ok", sorted(selected), messages, len(submitted))))
+    except Exception:  # noqa: BLE001
+        import traceback
+
+        outcome.put((rank, ("err", traceback.format_exc(), messages, len(submitted))))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_compile_heartbeat_prevents_gloo_timeout_on_slow_rank(tmp_path):
+    """Compilation lasting longer than Gloo's timeout completes without peer recv/send timeouts."""
+    context = multiprocessing.get_context("fork")
+    root = tmp_path / "forwards"
+    root.mkdir()
+    outcome = context.Queue()
+    processes = [context.Process(target=_heartbeat_rank,
+        args=(rank, 3, tmp_path / "store", root, outcome, "slow_gloo")) for rank in range(3)]
+    try:
+        for process in processes:
+            process.start()
+        # 8 forwards * 0.45 s = ~3.6 s > 2.0 s Gloo timeout; heartbeats keep Gloo alive.
+        results = dict(outcome.get(timeout=60) for _ in processes)
+        for process in processes:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+        for rank in range(3):
+            status, payload, messages, count = results[rank]
+            assert status == "ok", f"rank {rank} failed: {payload}"
+            assert payload == list("abcd")
+            if rank == 0:
+                assert count == 8
+                progress_lines = [msg for msg in messages if "/8 forwards" in msg]
+                assert any("compiled 8/8 forwards" in msg for msg in progress_lines)
+                assert len(progress_lines) >= 2
+            else:
+                assert count == 0
+        assert len(list(root.glob("*.bin"))) == 8
+        assert not list((root / "lent").iterdir())
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=30)
+
+
+def test_compile_heartbeat_aborts_peer_queue_early_on_worker_failure(tmp_path):
+    """When one rank fails mid-compile, busy peers drop their unsubmitted queue on the next heartbeat."""
+    context = multiprocessing.get_context("fork")
+    root = tmp_path / "forwards"
+    root.mkdir()
+    outcome = context.Queue()
+    processes = [context.Process(target=_heartbeat_rank,
+        args=(rank, 3, tmp_path / "store", root, outcome, "fail_fast")) for rank in range(3)]
+    try:
+        for process in processes:
+            process.start()
+        results = dict(outcome.get(timeout=60) for _ in processes)
+        for process in processes:
+            process.join(timeout=30)
+            assert process.exitcode == 0
+        for rank in range(3):
+            status, failure, messages, count = results[rank]
+            assert status == "err", f"rank {rank} unexpectedly succeeded"
+            assert "worker boom on rank 1" in failure
+            assert any(message.startswith("Compile model forwards failed in") for message in messages)
+            if rank == 0:
+                # Rank 0 owns 4 forwards (0.35 s each) with 1 worker; rank 1 fails in 0.05 s.
+                assert count < 4
+        assert not list(root.rglob("*.forward"))
+        assert not list(root.rglob("*.tmp"))
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=30)
+
+
+def test_compile_heartbeat_env_override_validation(monkeypatch):
+    from ignition.preparation import aot
+
+    monkeypatch.delenv("FLARE_COMPILE_HEARTBEAT_SECONDS", raising=False)
+    assert aot._compile_heartbeat_seconds() == aot._COMPILE_HEARTBEAT_SECONDS
+    monkeypatch.setenv("FLARE_COMPILE_HEARTBEAT_SECONDS", "12.5")
+    assert aot._compile_heartbeat_seconds() == 12.5
+    for invalid in ("0", "-1", "nan", "inf", "abc"):
+        monkeypatch.setenv("FLARE_COMPILE_HEARTBEAT_SECONDS", invalid)
+        with pytest.raises(ValueError, match="FLARE_COMPILE_HEARTBEAT_SECONDS"):
+            aot._compile_heartbeat_seconds()
+
+
+def test_preparation_timeout_defaults_to_six_hours_and_honors_env(monkeypatch):
+    from datetime import timedelta
+    from ignition.preparation import host_ranks, rank_group
+
+    monkeypatch.delenv("FLARE_PREPARATION_TIMEOUT_SECONDS", raising=False)
+    assert rank_group.preparation_timeout() == timedelta(hours=6)
+    assert host_ranks.preparation_timeout() == timedelta(hours=6)
+
+    monkeypatch.setenv("FLARE_PREPARATION_TIMEOUT_SECONDS", "3600")
+    assert rank_group.preparation_timeout() == timedelta(hours=1)
+    assert host_ranks.preparation_timeout() == timedelta(hours=1)
+
+    for bad in ("0", "-10", "nan", "inf", "soon"):
+        monkeypatch.setenv("FLARE_PREPARATION_TIMEOUT_SECONDS", bad)
+        with pytest.raises(ValueError, match="FLARE_PREPARATION_TIMEOUT_SECONDS"):
+            rank_group.preparation_timeout()
+        with pytest.raises(ValueError, match="FLARE_PREPARATION_TIMEOUT_SECONDS"):
+            host_ranks.preparation_timeout()
