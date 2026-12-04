@@ -284,3 +284,125 @@ def test_forward_cache_recovers_from_corrupt_cached_bin_on_restore(tmp_path, mon
     with pytest.raises(PermissionError, match="denied"):
         cache._load(lambda: None, corrupt, required=False)
     assert corrupt.exists()
+
+def test_scoped_forward_cache_ignores_opaque_b12x_orchestration_and_unrelated_recipes(tmp_path, monkeypatch):
+    core = tmp_path / "ignition"
+    preparation = core / "preparation"
+    preparation.mkdir(parents=True)
+    backend = preparation / "aot.py"
+    backend.write_text("backend = 1\n")
+    host_mem = preparation / "host_memory.py"
+    host_mem.write_text("worker_gib = 10\n")
+    pool_file = preparation / "compile_pool.py"
+    pool_file.write_text("pool = 1\n")
+
+    kernels = tmp_path / "flashinfer"
+    b12x_dir = kernels / "experimental" / "b12x" / "attention" / "dsa_indexer"
+    b12x_dir.mkdir(parents=True)
+    (kernels / "operator.py").write_text("op = 1\n")
+    b12x_kernel = b12x_dir / "fused_indexer.py"
+    b12x_kernel.write_text("version = 14\n")
+
+    recipes_root = tmp_path / "hyperflare_recipes"
+    (recipes_root / "components").mkdir(parents=True)
+    (recipes_root / "recipes" / "deepseek41").mkdir(parents=True)
+    (recipes_root / "recipes" / "kimi3").mkdir(parents=True)
+    (recipes_root / "reference").mkdir(parents=True)
+    (recipes_root / "fixtures").mkdir(parents=True)
+    shared = recipes_root / "components" / "shared.py"
+    shared.write_text("shared = 1\n")
+    ds_decoder = recipes_root / "recipes" / "deepseek41" / "decoder.py"
+    ds_decoder.write_text("ds = 1\n")
+    kimi_decoder = recipes_root / "recipes" / "kimi3" / "decoder.py"
+    kimi_decoder.write_text("kimi = 1\n")
+    ref_file = recipes_root / "reference" / "model.py"
+    ref_file.write_text("ref = 1\n")
+    fix_file = recipes_root / "fixtures" / "bench.py"
+    fix_file.write_text("fix = 1\n")
+
+    monkeypatch.setattr(aot, "__file__", str(backend))
+    monkeypatch.setattr(flashinfer, "__file__", str(kernels / "__init__.py"))
+    monkeypatch.setattr(aot.torch.cuda, "get_device_properties", lambda device:
+        SimpleNamespace(name="SM120", major=12, minor=0, multi_processor_count=188))
+    monkeypatch.delenv("FLARE_FORWARD_CACHE_SCOPE", raising=False)
+
+    def root():
+        return aot.ForwardCache(
+            namespace={"workload_schema": "deepseek41-text", "checkpoint": "abc"},
+            device="cuda:0",
+        ).root
+
+    with source_roots((("hyperflare_recipes", recipes_root),)):
+        baseline = root()
+        # Opaque b12x CuTe kernel, host orchestration, unrelated recipe, reference, and fixtures preserve root.
+        b12x_kernel.write_text("version = 15\n")
+        host_mem.write_text("worker_gib = 8\n")
+        pool_file.write_text("pool = 2\n")
+        kimi_decoder.write_text("kimi = 2\n")
+        ref_file.write_text("ref = 2\n")
+        fix_file.write_text("fix = 2\n")
+        assert root() == baseline
+
+        # Active recipe and shared component edits invalidate root.
+        ds_decoder.write_text("ds = 2\n")
+        after_ds = root()
+        assert after_ds != baseline
+        shared.write_text("shared = 2\n")
+        after_shared = root()
+        assert after_shared != after_ds
+
+        # Legacy full scope hashes b12x and unrelated recipes into a separate namespace.
+        monkeypatch.setenv("FLARE_FORWARD_CACHE_SCOPE", "full")
+        full_before = root()
+        assert full_before != after_shared
+        b12x_kernel.write_text("version = 16\n")
+        full_after_b12x = root()
+        assert full_after_b12x != full_before
+        kimi_decoder.write_text("kimi = 3\n")
+        assert root() != full_after_b12x
+
+        monkeypatch.setenv("FLARE_FORWARD_CACHE_SCOPE", "bogus")
+        with pytest.raises(ValueError, match="FLARE_FORWARD_CACHE_SCOPE"):
+            root()
+
+
+def test_verify_inlined_sources_catches_edits_to_traced_python_code(tmp_path, monkeypatch):
+    import importlib
+    import sys
+    import torch
+
+    pkg = tmp_path / "traced_pkg_test"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    helper_path = pkg / "helper.py"
+    helper_path.write_text("def step(x):\n    return x + 1\n")
+    entry_path = pkg / "entry.py"
+    entry_path.write_text("from traced_pkg_test import helper\ndef run(x):\n    return helper.step(x) * 2\n")
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        entry = importlib.import_module("traced_pkg_test.entry")
+        artifact = torch.compile(entry.run, backend="eager", fullgraph=True, dynamic=False).aot_compile(
+            ((torch.ones(4),), {})
+        )
+        assert aot._verify_inlined_sources(artifact) is None
+
+        # Editing a function that Dynamo actually traced immediately invalidates the artifact on load.
+        helper_path.write_text("def step(x):\n    return x + 2\n")
+        reason = aot._verify_inlined_sources(artifact)
+        assert reason is not None and "traced_pkg_test.helper" in reason
+
+        # ForwardCache._load returns None when required=False and raises BindingMismatch when required=True.
+        cache = object.__new__(aot.ForwardCache)
+        cache.device = torch.device("cpu")
+        cache.options = {}
+        dummy_file = tmp_path / "dummy.bin"
+        dummy_file.write_bytes(b"")
+        monkeypatch.setattr(torch.compiler, "load_compiled_function", lambda _f: artifact)
+        assert cache._load(object(), dummy_file, required=False) is None
+        with pytest.raises(aot.BindingMismatch, match="traced_pkg_test.helper"):
+            cache._load(object(), dummy_file, required=True)
+    finally:
+        for name in list(sys.modules):
+            if name == "traced_pkg_test" or name.startswith("traced_pkg_test."):
+                sys.modules.pop(name, None)

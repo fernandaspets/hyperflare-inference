@@ -32,8 +32,27 @@ if os.name == 'nt':
     _OPTIONS['worker_start_method'] = 'spawn'
 
 
+def _inductor_max_autotune_override():
+    """Return an explicit bool from FLARE_INDUCTOR_MAX_AUTOTUNE, or None when unset."""
+    raw = os.environ.get('FLARE_INDUCTOR_MAX_AUTOTUNE')
+    if raw is None or not raw.strip():
+        return None
+    normalized = raw.strip().lower()
+    if normalized in ('1', 'true', 'yes', 'on'):
+        return True
+    if normalized in ('0', 'false', 'no', 'off'):
+        return False
+    raise ValueError(f'FLARE_INDUCTOR_MAX_AUTOTUNE must be a boolean value (0/1, false/true, off/on); got {raw!r}')
+
+
 def _compile_options(options=None):
-    return dict(_OPTIONS) if options is None else {**_OPTIONS, **options}
+    resolved = dict(_OPTIONS)
+    max_autotune = _inductor_max_autotune_override()
+    if max_autotune is not None:
+        resolved['max_autotune'] = max_autotune
+    if options is not None:
+        resolved.update(options)
+    return resolved
 # Compiled forwards and their guards persist beside b12x kernels and tuning selections.
 DEFAULT_CACHE_ROOT = Path.home() / '.cache' / 'flare' / 'kernels'
 
@@ -309,8 +328,9 @@ def _compile_module(module, calls, owner, output_tree):
     for node in cache_graph.nodes:
         node.args = torch.fx.node.map_aggregate(node.args, portable_device)
         node.kwargs = torch.fx.node.map_aggregate(node.kwargs, portable_device)
+    effective_options = _compile_options()
     cache_code = torch.fx.GraphModule({}, cache_graph).code
-    key = hashlib.sha256(pickle.dumps(('compiled-forward-portable-device-v1', cache_code, metadata, _OPTIONS, torch_key(),
+    key = hashlib.sha256(pickle.dumps(('compiled-forward-portable-device-v1', cache_code, metadata, effective_options, torch_key(),
         runtime_patches.identity(),
         torch.cuda.get_device_capability(), torch.cuda.get_device_name()))).hexdigest()
     path = DEFAULT_CACHE_ROOT / 'compiled' / (key + '.bin')
@@ -323,7 +343,7 @@ def _compile_module(module, calls, owner, output_tree):
     else:
         with _compiler_recursion(module):
             artifact = standalone_compile(module, inputs, dynamic_shapes='from_example_inputs',
-                options={'config_patches': _OPTIONS}, aot=True, donate_graph_module=True)
+                options={'config_patches': effective_options}, aot=True, donate_graph_module=True)
     token = _INVOCATIONS.set(calls)
     try:
         # Warm caller-owned state on both paths so TP ranks issue equal collectives.

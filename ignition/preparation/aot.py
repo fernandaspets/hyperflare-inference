@@ -16,6 +16,7 @@ import tempfile
 import warnings
 import zipfile
 import zlib
+from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -784,6 +785,92 @@ def allocation_order(names, sizes, coordinator=None):
 _COMMAND_SOURCES = ('cli', 'direct', 'errors.py', 'planning.py', 'progress.py')
 # Nor does writing and signing the core file after preparation.
 _PUBLICATION_SOURCES = ('preparation/model_core.py', 'preparation/core_file.py', 'preparation/protection.py')
+# Host admission, multi-rank rendezvous, tuning dispatch, and checkpoint staging do not trace into forwards.
+_ORCHESTRATION_SOURCES = (
+    'preparation/checkpoint_source.py',
+    'preparation/compile_pool.py',
+    'preparation/composition_tuning.py',
+    'preparation/core_snapshot.py',
+    'preparation/host_memory.py',
+    'preparation/host_ranks.py',
+    'preparation/model_manifest.py',
+    'preparation/rank_group.py',
+    'preparation/remote_weights.py',
+    'preparation/tuning.py',
+    'preparation/tuning_replicas.py',
+    'preparation/tuning_shards.py',
+)
+# Opaque b12x CuTe/CUDA kernels and kernel tuners are called through custom ops (and independently fingerprinted
+# by b12x SourceDependencies); any b12x Python code traced inline by Dynamo is verified per-forward via
+# CompileArtifacts.source_info.inlined_sources in ForwardCache._load().
+_OPAQUE_FLASHINFER_PREFIXES = (('experimental', 'b12x'),)
+
+
+def forward_cache_scope() -> str:
+    """Return the ForwardCache source-hashing scope ('scoped' default, or 'full')."""
+    raw = os.environ.get("FLARE_FORWARD_CACHE_SCOPE")
+    if raw is None or not raw.strip():
+        return "scoped"
+    scope = raw.strip().lower()
+    if scope not in ("scoped", "full"):
+        raise ValueError(f"FLARE_FORWARD_CACHE_SCOPE must be 'scoped' or 'full'; got {raw!r}")
+    return scope
+
+
+def _active_recipe_dir(extra_root: Path, namespace) -> str | None:
+    """Resolve the active recipe subdirectory under `<extra_root>/recipes/` when identifiable."""
+    recipes_dir = extra_root / "recipes"
+    if not recipes_dir.is_dir() or not isinstance(namespace, Mapping):
+        return None
+    for key in ("recipe", "workload_schema", "model"):
+        value = namespace.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        candidates = [value]
+        for sep in ("-", "_"):
+            head = value.split(sep, 1)[0]
+            if head and head not in candidates:
+                candidates.append(head)
+        for candidate in candidates:
+            if (recipes_dir / candidate).is_dir():
+                return candidate
+    return None
+
+
+def _verify_inlined_sources(artifact) -> str | None:
+    """Verify every Python function traced into `artifact` still matches its live source lines."""
+    source_info = getattr(getattr(artifact, "_artifacts", None), "source_info", None)
+    if source_info is None:
+        return None
+    inlined = getattr(source_info, "inlined_sources", ())
+    if not inlined:
+        return None
+    file_lines: dict[Path, list[str]] = {}
+    for entry in inlined:
+        module = sys.modules.get(entry.module)
+        if module is None:
+            try:
+                module = importlib.import_module(entry.module)
+            except Exception:
+                return f"traced module {entry.module!r} is no longer importable"
+        source_file = inspect.getsourcefile(module) or getattr(module, "__file__", None)
+        if not source_file:
+            return f"traced module {entry.module!r} has no source file"
+        path = Path(source_file)
+        lines = file_lines.get(path)
+        if lines is None:
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            except OSError:
+                return f"traced source file {path} is unavailable"
+            file_lines[path] = lines
+        start, end = entry.firstlineno - 1, entry.lastlineno - 1
+        if start < 0 or end < start or end > len(lines):
+            return f"traced source line range changed in {entry.module}:{entry.firstlineno}-{entry.lastlineno}"
+        digest = hashlib.sha256("".join(lines[start:end]).encode()).hexdigest()
+        if digest != entry.checksum:
+            return f"traced source changed in {entry.module}:{entry.firstlineno}-{entry.lastlineno}"
+    return None
 
 
 def _variant_compilers(selections):
@@ -885,18 +972,25 @@ class ForwardCache:
         self.compile_workers = compile_workers
         self.lock_gpu_clocks = lock_gpu_clocks
         self.options = MappingProxyType(_compile_options(options))
+        self.scope = forward_cache_scope()
         properties = torch.cuda.get_device_properties(device)
         options = {name: value for name, value in self.options.items() if name != 'compile_threads'}
-        key = hashlib.sha256(pickle.dumps((namespace, options, _b12x_forward_env(), torch_key(),
+        key = hashlib.sha256(pickle.dumps((namespace, options, self.scope, _b12x_forward_env(), torch_key(),
             runtime_patches.identity(), properties.name, properties.major, properties.minor,
             properties.multi_processor_count)))
         for source in (Path(__file__).resolve().parents[1], Path(flashinfer.__file__).resolve().parent):
             for path in sorted(source.rglob('*.py')):
+                rel_path = path.relative_to(source)
                 if source.name == 'ignition' and (path.name == '__main__.py'
-                                               or path.relative_to(source).parts[0] in _COMMAND_SOURCES
-                                               or path.relative_to(source).as_posix() in _PUBLICATION_SOURCES):
+                                               or rel_path.parts[0] in _COMMAND_SOURCES
+                                               or rel_path.as_posix() in _PUBLICATION_SOURCES
+                                               or (self.scope == 'scoped'
+                                                   and rel_path.as_posix() in _ORCHESTRATION_SOURCES)):
                     continue
-                key.update(str(path.relative_to(source)).encode())
+                if (self.scope == 'scoped' and source.name == 'flashinfer'
+                        and any(rel_path.parts[:len(prefix)] == prefix for prefix in _OPAQUE_FLASHINFER_PREFIXES)):
+                    continue
+                key.update(str(rel_path).encode())
                 key.update(path.read_bytes())
         from .source_identity import _EXTRA_ROOTS
 
@@ -904,8 +998,16 @@ class ForwardCache:
             extra_root = Path(extra_root).resolve()
             if not extra_root.is_dir():
                 raise ValueError(f"bound source root {label!r} does not exist: {extra_root}")
+            active_recipe = _active_recipe_dir(extra_root, namespace) if self.scope == 'scoped' else None
             for path in sorted(extra_root.rglob('*.py')):
-                rel = f'{label}/{path.relative_to(extra_root).as_posix()}'.encode()
+                rel_path = path.relative_to(extra_root)
+                if active_recipe is not None:
+                    if rel_path.parts[0] in ('reference', 'fixtures'):
+                        continue
+                    if (rel_path.parts[0] == 'recipes' and len(rel_path.parts) >= 3
+                            and rel_path.parts[1] != active_recipe):
+                        continue
+                rel = f'{label}/{rel_path.as_posix()}'.encode()
                 key.update(b'\0' + rel + b'\0' + hashlib.sha256(path.read_bytes()).digest())
         root = DEFAULT_CACHE_ROOT if root is None else Path(root)
         self.root = root / 'forwards' / key.hexdigest()
@@ -1366,6 +1468,10 @@ class ForwardCache:
             with file, bind_device(self.device, freeze_tuning=self.options.get(
                     'triton.autotune_at_compile_time', False)):
                 artifact = torch.compiler.load_compiled_function(file)
+        except ValueError as error:
+            if not required and "serialized fixed Triton launch" in str(error):
+                return None
+            raise
         except _CORRUPT_ARTIFACT_ERRORS as error:
             if required:
                 raise
@@ -1383,6 +1489,11 @@ class ForwardCache:
         # deserialization temporaries here; scan the retained heap once at each
         # preparation phase boundary instead of once per restored forward.
         release_unused(generation=0)
+        stale_source = _verify_inlined_sources(artifact)
+        if stale_source is not None:
+            if required:
+                raise BindingMismatch(stale_source)
+            return None
         if not artifact.guard_check(forward):
             if required:
                 reason = artifact._artifacts.guard_manager.check_verbose(artifact.prepare_f_locals(forward))

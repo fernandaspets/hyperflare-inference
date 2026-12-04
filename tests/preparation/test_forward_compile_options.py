@@ -325,3 +325,29 @@ def test_partial_compile_options_merge_over_defaults_across_entry_points(caches,
     assert seen_caches == [{**baseline, 'reorder_for_peak_memory': False}, baseline]
     assert aot._OPTIONS == baseline
     assert 'reorder_for_peak_memory' not in aot._OPTIONS
+
+
+def test_inductor_max_autotune_env_override_keys_cache_without_mutating_defaults(caches, monkeypatch):
+    baseline = dict(aot._OPTIONS)
+    monkeypatch.delenv('FLARE_INDUCTOR_MAX_AUTOTUNE', raising=False)
+    default_cache = caches()
+    assert default_cache.options['max_autotune'] is True
+
+    for falsy in ('0', 'false', 'off', 'NO'):
+        monkeypatch.setenv('FLARE_INDUCTOR_MAX_AUTOTUNE', falsy)
+        disabled = caches()
+        assert disabled.options['max_autotune'] is False
+        assert disabled.root != default_cache.root
+        # Explicit programmatic options still win over the environment default.
+        explicit = caches(options={'max_autotune': True})
+        assert explicit.options['max_autotune'] is True
+        assert explicit.root == default_cache.root
+
+    monkeypatch.setenv('FLARE_INDUCTOR_MAX_AUTOTUNE', '1')
+    assert caches().options['max_autotune'] is True
+    assert caches().root == default_cache.root
+
+    monkeypatch.setenv('FLARE_INDUCTOR_MAX_AUTOTUNE', 'maybe')
+    with pytest.raises(ValueError, match='FLARE_INDUCTOR_MAX_AUTOTUNE'):
+        caches()
+    assert aot._OPTIONS == baseline
