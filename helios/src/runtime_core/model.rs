@@ -3561,6 +3561,7 @@ mod identity_tests {
         let dp_ep = ParallelismContract::DpEp {
             world_size: 4,
             ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 0,
         };
         let mut dp_deliveries = Vec::new();
         for local in 0..4 {

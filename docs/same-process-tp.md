@@ -101,11 +101,21 @@ whenever either `requires_empty_queue` or `blocks_following` is set.
 over Gloo ([tensor-parallel compilation](preparation-development.md#tensor-parallel-compilation)).
 Heliopause qualification replays in-process bundles while Python owners live via
 [`parallel.rs`](../helios/src/execution/parallel.rs) over Unix sockets, supervised by
-[`heliopause/src/processes.rs`](../heliopause/src/processes.rs). [`RankExecutor`](../helios/src/execution/ranks.rs)
-dispatches three modes: single-rank local (`peers: None` -> `GraphExecutor`), same-process
-rank threads (`RankPeers::Threads` -> `ThreadedExecutor`, no Python/processes/sockets), and
-multi-process socket ranks (`RankPeers::Processes` -> `TensorParallelExecutor`, Unix sockets
-for diagnostics or TCP for [multi-host serving](multi-host.md)).
+[`heliopause/src/processes.rs`](../heliopause/src/processes.rs). For tensor-parallel cores,
+[`RankExecutor`](../helios/src/execution/ranks.rs) dispatches three modes: single-rank local
+(`peers: None` -> `GraphExecutor`), same-process rank threads (`RankPeers::Threads` ->
+`ThreadedExecutor`, no Python/processes/sockets), and multi-process socket ranks
+(`RankPeers::Processes` -> `TensorParallelExecutor`, Unix sockets for diagnostics or TCP for
+[multi-host serving](multi-host.md)).
+
+For single-host data-parallel / expert-parallel cores (`ParallelismContract::DpEp` with
+`world_size >= 2`), `ModelRuntime` dispatches `RankPeers::Threads` to
+[`dp_ep_runtime.rs`](../helios/src/server/runtime/dp_ep_runtime.rs): one rank thread per GPU
+owns an independent `GraphExecutor`, `RequestScheduler`, and KV pool, while
+[`DpEpCoordinator`](../helios/src/execution/dp_ep.rs) synchronizes startup tuning, readiness,
+lockstep collective waves, and sticky abort/abandon shutdown across ranks. Multi-process DP-EP
+(`RankPeers::Processes`), host prefix offload, host-hashed Engram tables, persistent workers,
+and `prompt_logprobs` (`ScoredPrefill`) are rejected.
 
 ## 5. Failure, shutdown, and driver assumptions
 
@@ -115,11 +125,12 @@ GPU-referenced owners until process exit, and fatal device faults or stranded co
 require process exit. Process checkpoint/restore (CRIU) requires all rank threads outside
 CUDA driver calls across all contexts ([process-image constraints](runtime-core-design.md#7-process-images)).
 
-**Verified on two GPUs** (one process, one context per device, VMM grants to both devices):
+**Verified on two GPUs (TP)** (one process, one context per device, VMM grants to both devices):
 peer PCIe reads match owning contexts; dual-device captured graphs replay identically under
 serialized rebinding and concurrent rank threads (~1.5% longer on concurrent 16 MiB dual-GPU
 writes); post-CRIU addresses, buffers, context bindings, and later cross-context graph
 captures stay valid; and threads parked on host blocking waits (`DispatchRing` condvar or
-startup receive) satisfy the process-image rule. **Not qualified:** four ranks, graphs with
-b12x spin-barrier collectives, CRIU while threads park on `DispatchRing`, and fixed-address
+startup receive) satisfy the process-image rule. **Not yet qualified on hardware:** four-rank
+TP or DP-EP live serving qualification (including heterogeneous DP-EP waves and b12x
+spin-barrier collectives), CRIU while threads park on `DispatchRing`, and fixed-address
 shareable-handle import in a second process.

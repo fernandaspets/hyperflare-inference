@@ -238,6 +238,7 @@ impl Fixture {
         (
             Incoming {
                 _capacity: None,
+                _rank_load: None,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
                 prompt: Self::prompt_for(tokens, limit, data),
@@ -4324,13 +4325,13 @@ fn group_runtime(
     let (sender, receiver) = mpsc::sync_channel(2);
     (
         ModelRuntime {
-            sender,
+            ingress: RuntimeIngress::Single(sender),
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
             config: Arc::new(fixture.config.clone()),
             event_capacity: 16,
             capacity: Arc::new(tokio::sync::Semaphore::new(capacity)),
-            thread: Mutex::new(None),
+            threads: Mutex::new(Vec::new()),
             shutdown: Mutex::new(None),
             finished: Arc::new((Mutex::new(false), Condvar::new())),
             metrics: fixture.metrics.clone(),
@@ -4844,13 +4845,13 @@ fn http_state_for(
     )
     .unwrap();
     let model = Arc::new(ModelRuntime {
-        sender,
+        ingress: RuntimeIngress::Single(sender),
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
-        thread: Mutex::new(None),
+        threads: Mutex::new(Vec::new()),
         shutdown: Mutex::new(Some(Shutdown {
             drained: true,
             error: None,

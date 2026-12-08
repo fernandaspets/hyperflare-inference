@@ -238,6 +238,12 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
             return Err("invalid requested logprob token IDs or generation logprob gate".into());
         }
     }
+    if config.parallelism.is_dp_ep() && prompt.prompt_logprobs {
+        return Err(crate::Error::admission(
+            crate::AdmissionError::Feature,
+            "prompt logprobs are not supported with data-parallel expert-parallel serving",
+        ));
+    }
     if prompt
         .tokens
         .len()

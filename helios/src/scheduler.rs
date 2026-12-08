@@ -17,7 +17,7 @@ mod sharing;
 mod utility;
 #[cfg(feature = "server")]
 pub(crate) use cost::observed_duration_ns;
-pub use policy::{PolicyConfig, RequestAccounting};
+pub use policy::{DpEpReadySummary, PolicyConfig, RequestAccounting};
 use refresh::PlanOrigin;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
 pub mod speculation;
@@ -3655,6 +3655,8 @@ mod cache_memory;
 mod boundary_tests;
 #[cfg(test)]
 mod checkpoint_lifecycle_tests;
+#[cfg(test)]
+mod dp_ep_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

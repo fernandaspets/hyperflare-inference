@@ -98,8 +98,9 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
         super::preparation::parallelism_from_preparation(sections.preparation, sections.world_size)?;
     let mut value = json!({
         // Preparation metadata is optional. Signed DP-EP topology parameters (`dp_ep`,
-        // `ep_hetero_recv_tokens`) select `ParallelismContract::DpEp` when present; absent
-        // preparation metadata (including version 4 exports) defaults to tensor parallelism.
+        // `ep_hetero_recv_tokens`, `ep_max_local_tokens`) select `ParallelismContract::DpEp`
+        // when present; absent preparation metadata (including version 4 exports) defaults
+        // to tensor parallelism.
         "preparation": sections.preparation.map(super::preparation::preparation_json),
         "rebuild": sections.rebuild,
         "model": {

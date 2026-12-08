@@ -334,26 +334,29 @@ pub fn parallelism_from_preparation(
     };
     let find = |key: &str| find_deployment_parameter(manifest, key);
     let dp_ep = dp_ep_flag(manifest)?;
-    let ep_hetero_recv_tokens = match find("ep_hetero_recv_tokens")? {
-        None => 0,
-        Some(param) => match param.value.as_ref().and_then(|v| v.value.as_ref()) {
-            Some(Kind::UintValue(v)) => usize::try_from(*v)
-                .map_err(|_| invalid("ep_hetero_recv_tokens exceeds platform bounds"))?,
-            Some(Kind::IntValue(v)) if *v >= 0 => usize::try_from(*v)
-                .map_err(|_| invalid("ep_hetero_recv_tokens exceeds platform bounds"))?,
-            _ => {
-                return Err(invalid(
-                    "preparation parameter ep_hetero_recv_tokens must be a nonnegative integer",
-                ));
-            }
-        },
+    let parse_nonnegative = |key: &str| -> Result<usize> {
+        match find(key)? {
+            None => Ok(0),
+            Some(param) => match param.value.as_ref().and_then(|v| v.value.as_ref()) {
+                Some(Kind::UintValue(v)) => usize::try_from(*v)
+                    .map_err(|_| invalid(format!("{key} exceeds platform bounds"))),
+                Some(Kind::IntValue(v)) if *v >= 0 => usize::try_from(*v)
+                    .map_err(|_| invalid(format!("{key} exceeds platform bounds"))),
+                _ => Err(invalid(format!(
+                    "preparation parameter {key} must be a nonnegative integer"
+                ))),
+            },
+        }
     };
+    let ep_hetero_recv_tokens = parse_nonnegative("ep_hetero_recv_tokens")?;
     if !dp_ep {
         return Ok(crate::model::ParallelismContract::Tp);
     }
+    let ep_max_local_tokens = parse_nonnegative("ep_max_local_tokens")?;
     let contract = crate::model::ParallelismContract::DpEp {
         world_size,
         ep_hetero_recv_tokens,
+        ep_max_local_tokens,
     };
     contract.validate()?;
     Ok(contract)
@@ -771,11 +774,37 @@ mod tests {
             ParallelismContract::DpEp {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
             }
         );
         let serialized = serde_json::to_value(parsed).unwrap();
+        assert!(
+            serialized.get("ep_max_local_tokens").is_none(),
+            "zero ep_max_local_tokens should be omitted for wire compatibility"
+        );
         let decoded: ParallelismContract = serde_json::from_value(serialized).unwrap();
         assert_eq!(decoded, parsed);
+
+        manifest.parameters.push(param(
+            "ep_max_local_tokens",
+            wire::PreparationParameterScope::Deployment,
+            wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(2048)),
+            },
+        ));
+        let parsed_strip = parallelism_from_preparation(Some(&manifest), 4).unwrap();
+        assert_eq!(
+            parsed_strip,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 2048,
+            }
+        );
+        let serialized_strip = serde_json::to_value(parsed_strip).unwrap();
+        assert_eq!(serialized_strip["ep_max_local_tokens"], 2048);
+        let decoded_strip: ParallelismContract = serde_json::from_value(serialized_strip).unwrap();
+        assert_eq!(decoded_strip, parsed_strip);
 
         assert!(parallelism_from_preparation(Some(&manifest), 1).is_err());
 
@@ -821,6 +850,88 @@ mod tests {
             parallelism_from_preparation(Some(&missing_hetero_value), 4).is_err(),
             "present ep_hetero_recv_tokens key with value: None must fail"
         );
+
+        let mut missing_strip_value = manifest.clone();
+        missing_strip_value.parameters[2].value = None;
+        assert!(
+            parallelism_from_preparation(Some(&missing_strip_value), 4).is_err(),
+            "present ep_max_local_tokens key with value: None must fail"
+        );
+
+        let mut bad_strip = manifest.clone();
+        bad_strip.parameters[2].value = Some(wire::PreparationValue {
+            value: Some(wire::preparation_value::Value::IntValue(-1)),
+        });
+        assert!(parallelism_from_preparation(Some(&bad_strip), 4).is_err());
+
+        let mut bad_strip_type = manifest.clone();
+        bad_strip_type.parameters[2].value = Some(param_string("2048"));
+        assert!(parallelism_from_preparation(Some(&bad_strip_type), 4).is_err());
+    }
+
+    #[test]
+    fn parallelism_contract_validation_matches_oracle_across_boundaries() {
+        use crate::model::ParallelismContract;
+        for world_size in [0usize, 1, 2, 3, 4, 8, 64, usize::MAX] {
+            for hetero in [0usize, 1, 256, 8192, usize::MAX] {
+                for strip in [0usize, 1, 2048, 4096, usize::MAX] {
+                    let c = ParallelismContract::DpEp {
+                        world_size,
+                        ep_hetero_recv_tokens: hetero,
+                        ep_max_local_tokens: strip,
+                    };
+                    assert_eq!(c.validate().is_ok(), world_size >= 2);
+                    assert_eq!(c.is_dp_ep(), true);
+                    assert_eq!(c.world_size(), world_size);
+                }
+            }
+        }
+        assert!(ParallelismContract::Tp.validate().is_ok());
+        assert!(!ParallelismContract::Tp.is_dp_ep());
+        assert_eq!(ParallelismContract::Tp.world_size(), 1);
+
+        // Exhaustive boundary check on signed/unsigned PreparationValue encodings.
+        for world_size in [0usize, 1, 2, 4] {
+            for dp_ep_val in [None, Some(false), Some(true)] {
+                for int_val in [i64::MIN, -1, 0, 1, 4096, i64::MAX] {
+                    let mut m = base_manifest();
+                    if let Some(flag) = dp_ep_val {
+                        m.parameters.push(param(
+                            "dp_ep",
+                            wire::PreparationParameterScope::Deployment,
+                            wire::PreparationValue {
+                                value: Some(wire::preparation_value::Value::BoolValue(flag)),
+                            },
+                        ));
+                    }
+                    m.parameters.push(param(
+                        "ep_max_local_tokens",
+                        wire::PreparationParameterScope::Deployment,
+                        wire::PreparationValue {
+                            value: Some(wire::preparation_value::Value::IntValue(int_val)),
+                        },
+                    ));
+                    let res = parallelism_from_preparation(Some(&m), world_size);
+                    match dp_ep_val {
+                        None | Some(false) => assert_eq!(res.unwrap(), ParallelismContract::Tp),
+                        Some(true) => {
+                            let expected_ok = int_val >= 0 && world_size >= 2;
+                            assert_eq!(res.is_ok(), expected_ok);
+                            if let Ok(parsed) = res {
+                                assert_eq!(
+                                    parsed,
+                                    ParallelismContract::DpEp {
+                                        world_size,
+                                        ep_hetero_recv_tokens: 0,
+                                        ep_max_local_tokens: int_val as usize,
+                                    }
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

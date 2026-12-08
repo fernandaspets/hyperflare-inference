@@ -200,6 +200,12 @@ pub(super) fn prepare_validated_inference_with_prefix(
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
     if let Some(top) = opts.prompt_logprobs {
+        if config.parallelism.is_dp_ep() {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Feature,
+                "prompt logprobs are not supported with data-parallel expert-parallel serving",
+            ));
+        }
         if !config.contract.graphs.iter().any(|g| g.kind == crate::model::contract::GraphOperation::ScoredPrefill) {
             return Err("prompt logprobs are not available in this model core; export with --prompt-logprobs".into());
         }

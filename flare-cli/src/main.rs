@@ -1164,6 +1164,7 @@ mod tests {
                 ParallelismContract::DpEp {
                     world_size: 4,
                     ep_hetero_recv_tokens: 8192,
+                    ep_max_local_tokens: 4096,
                 },
                 64,
             ),
@@ -1178,6 +1179,7 @@ mod tests {
         let dp_ep = ParallelismContract::DpEp {
             world_size: 4,
             ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 4096,
         };
         let parse_run = |extra: &[&str]| {
             let mut argv = vec!["flare", "run", "model.safetensors"];

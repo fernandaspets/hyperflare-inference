@@ -531,6 +531,44 @@ collectives, sampling); Helios never synthesizes mixed steps. With
 batch `>= 2` with every prompt bucket at width one and one multiplicative-midpoint
 anchor prompt bucket per wider width inside the target-token envelope.
 
+## DP-EP wave election and routing
+
+For single-host data-parallel / expert-parallel (`ParallelismContract::DpEp`)
+cores, each rank thread owns an independent `RequestScheduler` and KV pool
+while synchronizing every cross-rank collective graph through
+[`helios/src/execution/dp_ep.rs`](../helios/src/execution/dp_ep.rs) and
+[`helios/src/server/runtime/dp_ep_runtime.rs`](../helios/src/server/runtime/dp_ep_runtime.rs):
+
+- **Prefix-affinity routing (`DpRouter`):** hashes up to
+  `ROUTER_PREFIX_HASH_TOKENS = 64` leading prompt tokens with FNV-1a to select
+  a preferred rank for KV reuse, overriding to the least-loaded rank whenever
+  `preferred_load > min_load + ROUTER_MAX_SKEW` (`ROUTER_MAX_SKEW = 2`) or the
+  preferred rank would exceed per-rank `max_active`. Multi-item groups (such as
+  `/v1/completions` `n > 1`) route atomically to one rank via `route_group`.
+- **Per-rank DP-EP planning (`helios/src/scheduler/policy.rs`):** rank-local
+  steps (`Snapshot`, `Init`, `Restore`, `Vision`, `Resume`) run independently
+  via `plan_rank_local` (yielding after one step whenever a sibling waits at
+  the collective barrier). Collective proposals read one `dp_ep_ready_summary`
+  snapshot per wave and plan candidate cohorts through `plan_packed_prefill`,
+  `plan_single_prefill`, `plan_speculative_shape`, and `plan_decode_shape`.
+  Idle peers in a collective wave stage `live_rows = 0` via
+  `Inputs::pack_zero_live` (`ScoredPrefill` / `prompt_logprobs` is rejected at
+  admission).
+- **Deterministic wave election (`decide_dp_ep_wave`):** elects `Stop`, `Idle`,
+  same-`CollectiveClass` single-strip `Hetero` waves (gated strictly on
+  `ep_max_local_tokens > 0` and fleet effective tokens `<= ep_hetero_recv_tokens`,
+  failing closed to `Homogeneous` when `ep_max_local_tokens == 0`), or
+  `Homogeneous` waves. Bounded starvation guards yield to decode once
+  `max_decode_wait >= MAX_DECODE_WAIT_WAVES` (`2`) unless a waiting prefill has
+  strictly greater excess wait beyond `MAX_PREFILL_WAIT_WAVES` (`3`), sorting
+  contending ranks by wait age so neither incompatible prefills nor decode can
+  starve.
+- **Simulator boundary:** `scripts/scheduling_sim/` models single-resource TP
+  graph selection, timing refresh, and speculative calibration; it does not
+  model multi-rank DP-EP wave election or cross-rank routing, which are covered
+  by deterministic CPU multi-thread barrier tests, bounded state-space tests,
+  and single-fault mutation checks in `helios`.
+
 ## Verification
 
 CPU unit/phase tests and live HTTP integration against an idle 4-slot /

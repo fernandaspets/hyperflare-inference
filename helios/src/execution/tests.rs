@@ -1510,3 +1510,133 @@ fn packed_prefill_manifest_validation_enforces_geometry_and_excludes_scored_pref
         );
     }
 }
+
+#[test]
+fn collective_class_classifies_validated_mixed_and_speculative_graphs() {
+    let mut value = manifest();
+    value.input_frame_bytes = 64;
+    value.buffers.push(BufferDescriptor {
+        name: "prefill_row".into(),
+        address: 0x5000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    let base_bindings = value.graphs[0].input_bindings.clone();
+    let mut mixed_bindings = base_bindings.clone();
+    mixed_bindings.push(InputBinding {
+        buffer_name: "prefill_row".into(),
+        host_offset: 48,
+        nbytes: 4,
+    });
+    let make = |idx: usize,
+                name: &str,
+                kind: GraphKind,
+                batch: usize,
+                tokens: usize,
+                packed: usize,
+                drafts: usize,
+                prefill: usize,
+                bindings: Vec<InputBinding>| GraphDescriptor {
+        name: name.into(),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 0x6000 + idx,
+        batch_capacity: batch,
+        token_capacity: tokens,
+        packed_token_capacity: packed,
+        draft_tokens: drafts,
+        confidence_width: 0,
+        prefill_capacity: prefill,
+        estimated_duration_ns: 1_000,
+        input_bindings: bindings,
+        tuned_bindings: vec![],
+    };
+    value.graphs = vec![
+        make(0, "init", GraphKind::Init, 1, 1, 0, 0, 0, base_bindings.clone()),
+        make(1, "restore", GraphKind::Restore, 1, 1, 0, 0, 0, base_bindings.clone()),
+        make(2, "snapshot", GraphKind::Snapshot, 1, 1, 0, 0, 0, base_bindings.clone()),
+        make(3, "resume", GraphKind::Resume, 1, 1, 0, 0, 0, base_bindings.clone()),
+        make(4, "vision", GraphKind::Vision, 1, 16, 0, 0, 0, base_bindings.clone()),
+        make(5, "prefill_paired", GraphKind::Prefill, 1, 128, 0, 0, 0, base_bindings.clone()),
+        make(6, "terminal_paired", GraphKind::TerminalPrefill, 1, 128, 0, 0, 0, base_bindings.clone()),
+        make(7, "prefill_unpaired", GraphKind::Prefill, 1, 256, 0, 0, 0, base_bindings.clone()),
+        make(8, "decode", GraphKind::Decode, 4, 1, 0, 0, 0, base_bindings.clone()),
+        make(9, "mixed_main_only", GraphKind::Mixed, 2, 1, 0, 0, 64, mixed_bindings.clone()),
+        make(10, "mixed_speculative", GraphKind::Mixed, 2, 4, 0, 0, 64, mixed_bindings),
+        make(11, "spec_w1", GraphKind::Speculative, 4, 1, 4, 0, 0, base_bindings.clone()),
+        make(12, "spec_copy_draft_only", GraphKind::Speculative, 4, 4, 16, 0, 0, base_bindings.clone()),
+        make(13, "spec_learned_draft", GraphKind::Speculative, 4, 4, 16, 3, 0, base_bindings.clone()),
+    ];
+    value.validate().unwrap();
+
+    let expected = [
+        ("init", CollectiveClass::RankLocal),
+        ("restore", CollectiveClass::RankLocal),
+        ("snapshot", CollectiveClass::RankLocal),
+        ("resume", CollectiveClass::RankLocal),
+        ("vision", CollectiveClass::RankLocal),
+        ("prefill_paired", CollectiveClass::EncoderOnly),
+        ("terminal_paired", CollectiveClass::FullMainOnly),
+        ("prefill_unpaired", CollectiveClass::FullMainOnly),
+        ("decode", CollectiveClass::FullMainOnly),
+        ("mixed_main_only", CollectiveClass::FullMainOnly),
+        ("mixed_speculative", CollectiveClass::DraftAndMain),
+        ("spec_w1", CollectiveClass::FullMainOnly),
+        ("spec_copy_draft_only", CollectiveClass::FullMainOnly),
+        ("spec_learned_draft", CollectiveClass::DraftAndMain),
+    ];
+    for (graph, (name, class)) in value.graphs.iter().zip(expected) {
+        assert_eq!(graph.name, name);
+        assert_eq!(
+            value.collective_class(graph),
+            class,
+            "unexpected CollectiveClass for {name}"
+        );
+    }
+
+    // Validated ScoredPrefill manifest classifies as FullMainOnly.
+    let mut scored_manifest = with_logprobs(MAX_TOP_LOGPROBS);
+    scored_manifest.input_frame_bytes = 640;
+    scored_manifest.buffers.extend([
+        BufferDescriptor {
+            name: "prompt_target_tokens".into(),
+            address: 0x200000,
+            nbytes: 128 * 4,
+            dtype: Dtype::Int32,
+            shape: vec![128],
+            strides: vec![1],
+        },
+        BufferDescriptor {
+            name: "prompt_logprobs".into(),
+            address: 0x300000,
+            nbytes: 2 * 128 * PROMPT_FIELDS * 4,
+            dtype: Dtype::Int32,
+            shape: vec![2, 128, PROMPT_FIELDS],
+            strides: vec![128 * PROMPT_FIELDS, PROMPT_FIELDS, 1],
+        },
+    ]);
+    let mut scored_bindings = scored_manifest.graphs[0].input_bindings.clone();
+    scored_bindings.push(InputBinding {
+        buffer_name: "prompt_target_tokens".into(),
+        host_offset: 64,
+        nbytes: 128 * 4,
+    });
+    scored_manifest.graphs = vec![make(
+        20,
+        "scored_prefill",
+        GraphKind::ScoredPrefill,
+        1,
+        128,
+        0,
+        0,
+        0,
+        scored_bindings,
+    )];
+    scored_manifest.validate().unwrap();
+    assert_eq!(
+        scored_manifest.collective_class(&scored_manifest.graphs[0]),
+        CollectiveClass::FullMainOnly
+    );
+}

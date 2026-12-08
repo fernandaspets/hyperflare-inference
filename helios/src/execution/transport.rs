@@ -692,7 +692,7 @@ impl GraphExecutor {
     }
 
     /// Construct rank-local streams without launching any collective graphs.
-    pub(super) unsafe fn new_unstarted(manifest: ExecutionManifest) -> Result<Self> {
+    pub(crate) unsafe fn new_unstarted(manifest: ExecutionManifest) -> Result<Self> {
         manifest.validate()?;
         let upload_capacity = manifest
             .graphs
@@ -847,7 +847,7 @@ impl GraphExecutor {
         })
     }
 
-    pub(super) fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
+    pub(crate) fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
         let order = self.manifest.referenced_tuning_graphs();
         if self.startup_ready || order.get(self.startup_next) != Some(&index) {
             return Err("startup tuning graph order differs from the manifest".into());
@@ -905,7 +905,7 @@ impl GraphExecutor {
         Ok(())
     }
 
-    pub(super) fn finish_startup(&mut self) -> Result<()> {
+    pub(crate) fn finish_startup(&mut self) -> Result<()> {
         if self.startup_next != self.manifest.referenced_tuning_graphs().len() {
             return Err("startup tuning graphs have not completed".into());
         }
@@ -1165,7 +1165,7 @@ impl GraphExecutor {
     }
 
     /// Retain allocations after a peer failure that may strand a GPU collective.
-    pub(super) fn abandon(&mut self, error: Error) -> Shutdown {
+    pub(crate) fn abandon(&mut self, error: Error) -> Shutdown {
         if let Some(resources) = self.resources.take() {
             std::mem::forget(resources);
         }

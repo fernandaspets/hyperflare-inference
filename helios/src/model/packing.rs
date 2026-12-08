@@ -405,6 +405,82 @@ impl Inputs {
         result
     }
 
+    /// Stage zero-live inputs (`live_rows = 0` and contract padding on submission-row
+    /// buffers) so an idle DP-EP rank can participate safely in a cross-rank collective
+    /// graph launch without mutating any active request state.
+    pub fn pack_zero_live(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
+        let result = self.pack_zero_live_inner(graph_index, config);
+        if result.is_err() {
+            self.unconstrained_masks.clear();
+        }
+        result
+    }
+
+    fn pack_zero_live_inner(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
+        let graph = self
+            .contract
+            .graphs
+            .get(graph_index)
+            .ok_or("zero-live graph index out of range")?;
+        if graph.kind == GraphKind::ScoredPrefill {
+            return Err("zero-live staging does not support scored prefill graphs".into());
+        }
+        self.staging.clear();
+        self.unconstrained_masks.retain(|(name, _, _)| {
+            graph
+                .inputs
+                .iter()
+                .any(|input| input.cache_mask && input.binding.buffer == *name)
+        });
+        for input in &graph.inputs {
+            let binding = &input.binding;
+            if matches!(
+                binding.source,
+                ValueSource::PageTable | ValueSource::ImageTensor
+            ) {
+                continue;
+            }
+            if binding.indexing == InputIndexing::Scalar {
+                self.integers.clear();
+                let value = match binding.source {
+                    ValueSource::Constant => 0,
+                    ValueSource::LiveRows => 0,
+                    ValueSource::ImageFeatureSlot | ValueSource::PrefillRow => -1,
+                    _ => return Err("zero-live input source does not have scalar indexing".into()),
+                };
+                self.integers.resize(input.width, value);
+                write_integers(&mut self.staging, input, 0, &self.integers)?;
+                continue;
+            }
+            if binding.indexing == InputIndexing::SubmissionRow {
+                let elements = config
+                    .limits
+                    .request_capacity()
+                    .checked_mul(input.width)
+                    .ok_or("zero-live submission-row input extent overflow")?;
+                if elements > input.elements {
+                    return Err("zero-live packed values exceed prepared input storage".into());
+                }
+                if binding.source == ValueSource::CoreParameter {
+                    self.core_parameters.clear();
+                    self.core_parameters.resize(elements, 0.0);
+                    write_floats(&mut self.staging, input, 0, &self.core_parameters)?;
+                } else if binding.source != ValueSource::SamplingParameters {
+                    self.integers.clear();
+                    self.integers.resize(elements, binding.padding);
+                    write_raw(
+                        &mut self.staging,
+                        input,
+                        0,
+                        self.integers.len(),
+                        self.integers.iter().copied(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn pack_step(&mut self, frame: &InputStep<'_>) -> Result<()> {
         let graph = self
             .contract

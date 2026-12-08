@@ -156,6 +156,20 @@ pub enum PrefixAllocation {
     Gpu,
 }
 
+/// Structural cross-rank collective barrier class for data-parallel / expert-parallel scheduling.
+#[cfg(any(feature = "server", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum CollectiveClass {
+    /// Rank-local state maintenance or vision encoding without an expert-parallel collective.
+    RankLocal,
+    /// Non-terminal prefill stopping at the encoder boundary (manifest also declares a matching `TerminalPrefill` twin).
+    EncoderOnly,
+    /// Full main-model forward collective (decode, non-draft speculative, terminal/unpaired/scored prefill, width-one mixed).
+    FullMainOnly,
+    /// Fused draft + main collective (learned-draft speculative with `token_capacity > 1 && draft_tokens > 0`, or speculative mixed with `token_capacity > 1`).
+    DraftAndMain,
+}
+
 #[derive(Clone, Debug)]
 pub struct BufferDescriptor {
     pub name: String,
@@ -637,6 +651,48 @@ impl ExecutionManifest {
 
     pub fn completion_bytes(&self) -> usize {
         self.request_capacity() * self.completion_fields() * 8
+    }
+
+    /// Structural collective barrier class of `graph` for data-parallel / expert-parallel coordination.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn collective_class(&self, graph: &GraphDescriptor) -> CollectiveClass {
+        match graph.kind {
+            GraphKind::Init
+            | GraphKind::Restore
+            | GraphKind::Snapshot
+            | GraphKind::Resume
+            | GraphKind::Vision => CollectiveClass::RankLocal,
+            GraphKind::Prefill => {
+                let has_terminal_twin = self.graphs.iter().any(|candidate| {
+                    candidate.kind == GraphKind::TerminalPrefill
+                        && candidate.batch_capacity == graph.batch_capacity
+                        && candidate.token_capacity == graph.token_capacity
+                        && candidate.packed_token_capacity == graph.packed_token_capacity
+                });
+                if has_terminal_twin {
+                    CollectiveClass::EncoderOnly
+                } else {
+                    CollectiveClass::FullMainOnly
+                }
+            }
+            GraphKind::TerminalPrefill | GraphKind::ScoredPrefill | GraphKind::Decode => {
+                CollectiveClass::FullMainOnly
+            }
+            GraphKind::Mixed => {
+                if graph.token_capacity > 1 {
+                    CollectiveClass::DraftAndMain
+                } else {
+                    CollectiveClass::FullMainOnly
+                }
+            }
+            GraphKind::Speculative => {
+                if graph.token_capacity > 1 && graph.draft_tokens > 0 {
+                    CollectiveClass::DraftAndMain
+                } else {
+                    CollectiveClass::FullMainOnly
+                }
+            }
+        }
     }
 
     pub fn max_top_logprobs(&self) -> Result<usize> {

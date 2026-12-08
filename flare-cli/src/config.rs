@@ -1152,6 +1152,7 @@ namespace = "publisher"
         let dp_ep = ParallelismContract::DpEp {
             world_size: 4,
             ep_hetero_recv_tokens: 0,
+            ep_max_local_tokens: 0,
         };
         let new_run = || match cli::Cli::parse_from(["flare", "run", "model.safetensors"]).command {
             cli::Command::Run(run) => *run,
@@ -1238,6 +1239,7 @@ namespace = "publisher"
         let dp_ep = ParallelismContract::DpEp {
             world_size: 4,
             ep_hetero_recv_tokens: 0,
+            ep_max_local_tokens: 0,
         };
         let mut dp_run = new_run();
         dp_default_only

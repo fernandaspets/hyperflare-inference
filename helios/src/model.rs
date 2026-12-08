@@ -89,6 +89,11 @@ impl VisionCapabilities {
     }
 }
 
+#[cfg(any(feature = "frontend", feature = "runtime-core", feature = "server"))]
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Cross-rank execution topology declared by a prepared model core.
 ///
 /// Tensor-parallel cores broadcast one shared batch across all ranks; data-parallel /
@@ -110,6 +115,11 @@ pub enum ParallelismContract {
             serde(default)
         )]
         ep_hetero_recv_tokens: usize,
+        #[cfg_attr(
+            any(feature = "frontend", feature = "runtime-core", feature = "server"),
+            serde(default, skip_serializing_if = "is_zero")
+        )]
+        ep_max_local_tokens: usize,
     },
 }
 
@@ -118,6 +128,12 @@ impl ParallelismContract {
         matches!(self, Self::DpEp { .. })
     }
 
+    pub fn world_size(self) -> usize {
+        match self {
+            Self::Tp => 1,
+            Self::DpEp { world_size, .. } => world_size,
+        }
+    }
     pub fn validate(self) -> Result<()> {
         if let Self::DpEp { world_size, .. } = self
             && world_size < 2

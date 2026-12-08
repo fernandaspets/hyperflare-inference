@@ -244,3 +244,171 @@ fn loaded_round_row_budget_can_be_smaller_than_verification_width() {
         assert!(catalog::validate(&config, &manifest).is_err());
     }
 }
+
+#[test]
+fn pack_zero_live_stages_zero_live_rows_and_contract_padding() {
+    let config = config();
+    let manifest = testing::manifest(&config);
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let decode_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Decode || g.kind == GraphKind::Speculative)
+        .expect("manifest has a decode or speculative graph");
+    inputs.pack_zero_live(decode_idx, &config).unwrap();
+    let uploads = inputs.uploads();
+    assert!(!uploads.is_empty());
+    let live_upload = uploads
+        .iter()
+        .find(|u| u.buffer == "live_rows")
+        .expect("zero-live graph stages live_rows");
+    assert_eq!(live_upload.offset, 0);
+    assert_eq!(
+        i32::from_le_bytes(live_upload.bytes[..4].try_into().unwrap()),
+        0
+    );
+    assert!(inputs.pack_zero_live(manifest.graphs.len(), &config).is_err());
+}
+
+#[test]
+fn pack_zero_live_applies_constant_value_offset_once() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    let mut config = config();
+    let mut manifest = testing::manifest(&config);
+    let decode_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Decode || g.kind == GraphKind::Speculative)
+        .expect("manifest has a decode or speculative graph");
+    let graph_name = manifest.graphs[decode_idx].name.clone();
+    let address = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(8);
+    manifest.buffers.push(BufferDescriptor {
+        name: "const_scalar".into(),
+        address,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    manifest.graphs[decode_idx]
+        .input_bindings
+        .push(InputBinding {
+            buffer_name: "const_scalar".into(),
+            host_offset: manifest.input_frame_bytes,
+            nbytes: 4,
+        });
+    manifest.input_frame_bytes += 4;
+    let semantics = config
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == graph_name)
+        .unwrap();
+    semantics.inputs.push(ValueBinding {
+        buffer: "const_scalar".into(),
+        source: ValueSource::Constant,
+        indexing: InputIndexing::Scalar,
+        value_offset: 7,
+        padding: 0,
+        tensor: "const_scalar".into(),
+        parameter: String::new(),
+    });
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    inputs.pack_zero_live(decode_idx, &config).unwrap();
+    let upload = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "const_scalar")
+        .expect("zero-live graph stages scalar constant");
+    assert_eq!(
+        i32::from_le_bytes(upload.bytes[..4].try_into().unwrap()),
+        7,
+        "scalar ValueSource::Constant must apply value_offset exactly once"
+    );
+}
+
+#[test]
+fn pack_zero_live_rejects_scored_prefill_graph() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    let mut config = config();
+    let mut manifest = testing::manifest(&config);
+    let prefill_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .expect("manifest has a single-lane prefill graph");
+    let mut scored_desc = manifest.graphs[prefill_idx].clone();
+    let base_name = scored_desc.name.clone();
+    scored_desc.name = "scored_prefill_zero_live_test".into();
+    scored_desc.kind = GraphKind::ScoredPrefill;
+    scored_desc.handle = manifest.graphs.len() + 1;
+    let token_cap = scored_desc.token_capacity;
+    let target_bytes = token_cap * 4;
+    let address = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(8);
+    manifest.buffers.push(BufferDescriptor {
+        name: "prompt_target_tokens".into(),
+        address,
+        nbytes: target_bytes,
+        dtype: Dtype::Int32,
+        shape: vec![token_cap],
+        strides: vec![1],
+    });
+    let output_fields = crate::execution::PROMPT_FIELDS;
+    manifest.buffers.push(BufferDescriptor {
+        name: "prompt_logprobs".into(),
+        address: address + target_bytes,
+        nbytes: 2 * token_cap * output_fields * 4,
+        dtype: Dtype::Int32,
+        shape: vec![2, token_cap, output_fields],
+        strides: vec![token_cap * output_fields, output_fields, 1],
+    });
+    scored_desc.input_bindings.push(InputBinding {
+        buffer_name: "prompt_target_tokens".into(),
+        host_offset: manifest.input_frame_bytes,
+        nbytes: target_bytes,
+    });
+    manifest.input_frame_bytes += target_bytes;
+    let scored_idx = manifest.graphs.len();
+    manifest.graphs.push(scored_desc);
+
+    let mut scored_sem = config
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == base_name)
+        .unwrap()
+        .clone();
+    scored_sem.graph = "scored_prefill_zero_live_test".into();
+    scored_sem.kind = GraphOperation::ScoredPrefill;
+    scored_sem.inputs.push(ValueBinding {
+        buffer: "prompt_target_tokens".into(),
+        source: ValueSource::PromptTargetToken,
+        indexing: InputIndexing::PackedToken,
+        value_offset: 0,
+        padding: -1,
+        tensor: "prompt_target_tokens".into(),
+        parameter: String::new(),
+    });
+    config.contract.graphs.push(scored_sem);
+
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let err = inputs
+        .pack_zero_live(scored_idx, &config)
+        .expect_err("zero-live staging must explicitly reject ScoredPrefill graphs");
+    assert!(
+        err.to_string().contains("scored prefill"),
+        "unexpected error: {err}"
+    );
+}

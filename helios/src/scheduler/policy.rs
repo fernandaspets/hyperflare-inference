@@ -11,6 +11,20 @@ use super::{
     *,
 };
 
+/// Snapshot of ready collective work on one rank for DP-EP wave proposals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DpEpReadySummary {
+    pub ready_decode_lanes: usize,
+    pub max_decode_width: usize,
+    pub ready_prefill_lanes: usize,
+    pub ready_encoder_prefill_lanes: usize,
+    pub ready_encoder_prefill_tokens: usize,
+    pub ready_terminal_prefill_lanes: usize,
+    pub ready_terminal_prefill_tokens: usize,
+    pub ready_scored_prefill_lanes: usize,
+    pub max_single_prefill_tokens: usize,
+}
+
 pub(super) struct PackedCohort {
     pub(super) mask: u64,
     pub(super) promoted_mask: u64,
@@ -3154,6 +3168,699 @@ impl RequestScheduler {
         plan.checkpoint_plans = self.plan_checkpoints(&plan.step);
         plan.step.requires_feedback = self.plan_requires_feedback(&plan);
         plan
+    }
+
+    /// True if any physical request slot currently holds a live request.
+    pub fn has_live_requests(&self) -> bool {
+        self.slots.iter().any(|slot| slot.request.is_some())
+    }
+
+    /// Summarizes ready decode and prefill work on this rank for DP-EP wave proposals.
+    pub fn dp_ep_ready_summary(&self) -> DpEpReadySummary {
+        let mut summary = DpEpReadySummary::default();
+        if !self.submissions.is_empty() {
+            return summary;
+        }
+        let _checkpoint_selections = self.checkpoint_planning_scope();
+        let max_chunk = self.limits.prefill_chunk_size;
+        let max_spec_width = self
+            .speculative_fixed_width
+            .or_else(|| self.speculative_widths.last().copied())
+            .unwrap_or(1);
+        for entry in &self.slots {
+            let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r)) else {
+                continue;
+            };
+            match self.request_kind(r) {
+                Some(GraphKind::Speculative) => {
+                    let tokens = self.speculative_tokens(r, max_spec_width);
+                    let through = r.scheduled_consumed.saturating_add(tokens as u64);
+                    if tokens > 0
+                        && through <= self.limits.max_sequence_tokens as u64
+                        && self.pages_through(r, through) <= r.reserved_pages.len()
+                    {
+                        summary.ready_decode_lanes += 1;
+                        summary.max_decode_width = summary.max_decode_width.max(tokens);
+                    }
+                }
+                Some(GraphKind::Decode) => {
+                    let through = r.scheduled_consumed.saturating_add(1);
+                    if through <= self.limits.max_sequence_tokens as u64
+                        && self.pages_through(r, through) <= r.reserved_pages.len()
+                    {
+                        summary.ready_decode_lanes += 1;
+                        summary.max_decode_width = summary.max_decode_width.max(1);
+                    }
+                }
+                Some(GraphKind::ScoredPrefill) => {
+                    let cut = self.checkpoint_cut(r);
+                    let work = self.prefill_work_through(r, max_chunk, cut);
+                    let through = r.scheduled_consumed.saturating_add(work as u64);
+                    if work > 0
+                        && through <= self.limits.max_sequence_tokens as u64
+                        && self.pages_through(r, through) <= r.reserved_pages.len()
+                    {
+                        summary.ready_prefill_lanes += 1;
+                        summary.ready_scored_prefill_lanes += 1;
+                        summary.max_single_prefill_tokens =
+                            summary.max_single_prefill_tokens.max(work);
+                    }
+                }
+                Some(GraphKind::Prefill) => {
+                    let cut = self.checkpoint_cut(r);
+                    let work = self.prefill_work_through(r, max_chunk, cut);
+                    let through = r.scheduled_consumed.saturating_add(work as u64);
+                    if work == 0
+                        || through > self.limits.max_sequence_tokens as u64
+                        || self.pages_through(r, through) > r.reserved_pages.len()
+                    {
+                        continue;
+                    }
+                    summary.ready_prefill_lanes += 1;
+                    summary.max_single_prefill_tokens =
+                        summary.max_single_prefill_tokens.max(work);
+                    let cap = self
+                        .prefill_catalog
+                        .iter()
+                        .copied()
+                        .find(|&c| c >= work)
+                        .unwrap_or(max_chunk);
+                    let resolved = self.resolve_prefill_kind(r, cap, work, cut);
+                    if resolved == GraphKind::Prefill && !r.deferred_prefill {
+                        summary.ready_encoder_prefill_lanes += 1;
+                        summary.ready_encoder_prefill_tokens =
+                            summary.ready_encoder_prefill_tokens.saturating_add(work);
+                    } else {
+                        summary.ready_terminal_prefill_lanes += 1;
+                        summary.ready_terminal_prefill_tokens =
+                            summary.ready_terminal_prefill_tokens.saturating_add(work);
+                    }
+                }
+                _ => {}
+            }
+        }
+        summary
+    }
+
+    /// Plans one rank-local step (`Snapshot`, `Init`, `Restore`, `Vision`, or `Resume`)
+    /// without invoking cross-rank collective scheduling.
+    pub fn plan_rank_local(&self) -> Option<ScheduledPlan> {
+        if !self.submissions.is_empty() {
+            return None;
+        }
+        for kind in [
+            GraphKind::Snapshot,
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Vision,
+            GraphKind::Resume,
+        ] {
+            if kind == GraphKind::Vision {
+                for entry in &self.slots {
+                    let Some(r) = entry.request.as_ref().filter(|r| {
+                        self.eligible(r) && self.request_kind(r) == Some(GraphKind::Vision)
+                    }) else {
+                        continue;
+                    };
+                    let Some(&patches) = r.vision_patches.front() else {
+                        continue;
+                    };
+                    let Some(&capacity) = self
+                        .capabilities
+                        .vision
+                        .patch_capacities
+                        .iter()
+                        .find(|&&cap| cap >= patches)
+                    else {
+                        continue;
+                    };
+                    let key = cost::Key {
+                        drafts: 0,
+                        kind: GraphKind::Vision,
+                        batch: 1,
+                        tokens: capacity,
+                        prefill: 0,
+                        packed: 0,
+                    };
+                    let Some(duration_ns) = self.costs.duration_key(key) else {
+                        continue;
+                    };
+                    let step = ScheduledStep {
+                        draft_tokens: 0,
+                        kind: GraphKind::Vision,
+                        batch_capacity: 1,
+                        token_capacity: capacity,
+                        packed_token_capacity: 0,
+                        mixed: None,
+                        lanes: vec![ScheduledLane {
+                            request: r.handle,
+                            start_position: r.scheduled_consumed,
+                            tokens: self.lane_tokens(r, GraphKind::Vision, capacity),
+                        }],
+                        requires_feedback: true,
+                    };
+                    return Some(ScheduledPlan {
+                        owner: self.plan_owner.clone(),
+                        step,
+                        epochs: vec![r.epoch],
+                        estimated_duration_ns: duration_ns,
+                        selection_value_rate: 0.0,
+                        selection_log_scale: 0.0,
+                        origin: PlanOrigin::Ordinary,
+                        cold_seed_prefill: false,
+                        selected_cost: self.selected_cost(key),
+                        checkpoint_plans: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            let batches = self.costs.batches(kind);
+            if batches.is_empty() {
+                continue;
+            }
+            let mut ready = Vec::new();
+            for entry in &self.slots {
+                if let Some(r) = entry
+                    .request
+                    .as_ref()
+                    .filter(|r| self.eligible(r) && self.request_kind(r) == Some(kind))
+                {
+                    ready.push(r);
+                }
+            }
+            if ready.is_empty() {
+                continue;
+            }
+            let batch = *batches
+                .iter()
+                .find(|&&b| b >= ready.len())
+                .unwrap_or_else(|| batches.last().unwrap());
+            ready.truncate(batch);
+            let key = cost::Key {
+                drafts: 0,
+                kind,
+                batch,
+                tokens: 1,
+                prefill: 0,
+                packed: 0,
+            };
+            let Some(duration_ns) = self.costs.duration_key(key) else {
+                continue;
+            };
+            let mut lanes = Vec::with_capacity(ready.len());
+            let mut epochs = Vec::with_capacity(ready.len());
+            for r in ready {
+                let tokens = self.lane_tokens(r, kind, 1);
+                let through = r.scheduled_consumed.saturating_add(tokens as u64);
+                if through > self.limits.max_sequence_tokens as u64
+                    || self.pages_through(r, through) > r.reserved_pages.len()
+                {
+                    continue;
+                }
+                epochs.push(r.epoch);
+                lanes.push(ScheduledLane {
+                    request: r.handle,
+                    start_position: r.scheduled_consumed,
+                    tokens,
+                });
+            }
+            if lanes.is_empty() {
+                continue;
+            }
+            let step = ScheduledStep {
+                draft_tokens: 0,
+                kind,
+                batch_capacity: batch,
+                token_capacity: 1,
+                packed_token_capacity: 0,
+                mixed: None,
+                lanes,
+                requires_feedback: true,
+            };
+            let mut plan = ScheduledPlan {
+                owner: self.plan_owner.clone(),
+                step,
+                epochs,
+                estimated_duration_ns: duration_ns,
+                selection_value_rate: 0.0,
+                selection_log_scale: 0.0,
+                origin: PlanOrigin::Ordinary,
+                cold_seed_prefill: false,
+                selected_cost: self.selected_cost(key),
+                checkpoint_plans: Vec::new(),
+            };
+            plan.step.requires_feedback = self.plan_requires_feedback(&plan);
+            return Some(plan);
+        }
+        None
+    }
+
+    /// Plans a single-request prefill (`Prefill`, `TerminalPrefill`, or `ScoredPrefill`)
+    /// matching an explicit prepared capacity.
+    pub fn plan_single_prefill(&self, kind: GraphKind, capacity: usize) -> Option<ScheduledPlan> {
+        if !self.submissions.is_empty() || !kind.is_prefill() {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: 0,
+            kind,
+            batch: 1,
+            tokens: capacity,
+            prefill: 0,
+            packed: 0,
+        };
+        let duration_ns = self.costs.duration_key(key)?;
+        let _checkpoint_selections = self.checkpoint_planning_scope();
+        let expected_request_kind = if kind == GraphKind::ScoredPrefill {
+            GraphKind::ScoredPrefill
+        } else {
+            GraphKind::Prefill
+        };
+        let mut best: Option<(bool, usize, usize)> = None;
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
+            }) else {
+                continue;
+            };
+            let cut = self.checkpoint_cut(r);
+            let work = self.prefill_work_through(r, capacity, cut);
+            if work == 0 {
+                continue;
+            }
+            let Some(through) = r.scheduled_consumed.checked_add(work as u64) else {
+                continue;
+            };
+            if through > self.limits.max_sequence_tokens as u64
+                || self.pages_through(r, through) > r.reserved_pages.len()
+            {
+                continue;
+            }
+            let resolved = self.resolve_prefill_kind(r, capacity, work, cut);
+            if kind == GraphKind::Prefill && (resolved != GraphKind::Prefill || r.deferred_prefill)
+            {
+                continue;
+            }
+            let prefers =
+                resolved == kind || (kind == GraphKind::TerminalPrefill && r.deferred_prefill);
+            if best.is_none_or(|(b_pref, b_work, b_slot)| {
+                (prefers, work, std::cmp::Reverse(slot))
+                    > (b_pref, b_work, std::cmp::Reverse(b_slot))
+            }) {
+                best = Some((prefers, work, slot));
+            }
+        }
+        let (_, work, slot) = best?;
+        let r = self.slots[slot].request.as_ref().unwrap();
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: r.handle,
+                start_position: r.scheduled_consumed,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        let mut plan = ScheduledPlan {
+            owner: self.plan_owner.clone(),
+            step,
+            epochs: vec![r.epoch],
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: self.selected_cost(key),
+            checkpoint_plans: Vec::new(),
+        };
+        plan.checkpoint_plans = self.plan_checkpoints(&plan.step);
+        plan.step.requires_feedback = self.plan_requires_feedback(&plan);
+        Some(plan)
+    }
+
+    /// Plans a multi-lane packed prefill (`Prefill` or `TerminalPrefill` with shared token
+    /// rows) matching an explicit prepared graph shape.
+    pub fn plan_packed_prefill(
+        &self,
+        kind: GraphKind,
+        batch_capacity: usize,
+        token_capacity: usize,
+        packed_token_capacity: usize,
+    ) -> Option<ScheduledPlan> {
+        if !self.submissions.is_empty()
+            || !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            || !crate::execution::valid_packed_prefill_geometry(
+                batch_capacity,
+                token_capacity,
+                packed_token_capacity,
+                self.limits.request_slots,
+                Some(self.limits.prefill_chunk_size),
+            )
+        {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: 0,
+            kind,
+            batch: batch_capacity,
+            tokens: token_capacity,
+            prefill: 0,
+            packed: packed_token_capacity,
+        };
+        let duration_ns = self.costs.duration_key(key)?;
+        let non_terminal = self.is_non_terminal_prefill_step(
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        let packed_non_terminal = self.is_non_terminal_prefill_step(
+            GraphKind::Prefill,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        let _checkpoint_selections = self.checkpoint_planning_scope();
+        let mut candidates: Vec<(bool, usize, usize)> = Vec::new();
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                self.eligible(r)
+                    && Self::is_text_only_prefill_request(r)
+                    && self.request_kind(r) == Some(GraphKind::Prefill)
+            }) else {
+                continue;
+            };
+            let cut = self.checkpoint_cut(r);
+            let terminal_only = self.prefill_requires_terminal_completion(r, cut);
+            let max_work = self.prefill_work_through(r, token_capacity, cut);
+            if max_work == 0
+                || !self.packed_prefill_lane_compatible(
+                    r,
+                    kind,
+                    non_terminal,
+                    terminal_only,
+                    max_work,
+                    cut,
+                )
+            {
+                continue;
+            }
+            let can_use_non_terminal = self.packed_prefill_lane_compatible(
+                r,
+                GraphKind::Prefill,
+                packed_non_terminal,
+                terminal_only,
+                max_work,
+                cut,
+            );
+            let prefers = match kind {
+                GraphKind::TerminalPrefill => r.deferred_prefill || !can_use_non_terminal,
+                GraphKind::Prefill => can_use_non_terminal,
+                _ => false,
+            };
+            candidates.push((prefers, max_work, slot));
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by_key(|&(prefers, max_work, slot)| (!prefers, max_work, slot));
+        let mut remaining = packed_token_capacity;
+        let mut lanes = Vec::with_capacity(batch_capacity.min(candidates.len()));
+        let mut epochs = Vec::with_capacity(batch_capacity.min(candidates.len()));
+        for (_, _, slot) in candidates {
+            if lanes.len() >= batch_capacity || remaining == 0 {
+                break;
+            }
+            let r = self.slots[slot].request.as_ref().unwrap();
+            let cut = self.checkpoint_cut(r);
+            let terminal_only = self.prefill_requires_terminal_completion(r, cut);
+            let take = self.prefill_work_through(r, token_capacity.min(remaining), cut);
+            if take == 0 {
+                continue;
+            }
+            let Some(through) = r.scheduled_consumed.checked_add(take as u64) else {
+                continue;
+            };
+            if through > self.limits.max_sequence_tokens as u64
+                || self.pages_through(r, through) > r.reserved_pages.len()
+            {
+                continue;
+            }
+            if !self.packed_prefill_lane_compatible(
+                r,
+                kind,
+                non_terminal,
+                terminal_only,
+                take,
+                cut,
+            ) {
+                continue;
+            }
+            epochs.push(r.epoch);
+            lanes.push(ScheduledLane {
+                request: r.handle,
+                start_position: r.scheduled_consumed,
+                tokens: take,
+            });
+            remaining -= take;
+        }
+        if lanes.is_empty() {
+            return None;
+        }
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+            mixed: None,
+            lanes,
+            requires_feedback: true,
+        };
+        step.validate_mixed().ok()?;
+        let mut plan = ScheduledPlan {
+            owner: self.plan_owner.clone(),
+            step,
+            epochs,
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: self.selected_cost(key),
+            checkpoint_plans: Vec::new(),
+        };
+        plan.checkpoint_plans = self.plan_checkpoints(&plan.step);
+        plan.step.requires_feedback = self.plan_requires_feedback(&plan);
+        Some(plan)
+    }
+
+    /// Plans a fused speculative decode step matching an explicit
+    /// `(batch, width, drafts, packed)` prepared shape for cross-rank fleet alignment.
+    pub fn plan_speculative_shape(
+        &self,
+        batch_capacity: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+    ) -> Option<ScheduledPlan> {
+        if !self.submissions.is_empty() || self.speculative_widths.is_empty() {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: draft_tokens,
+            kind: GraphKind::Speculative,
+            batch: batch_capacity,
+            tokens: token_capacity,
+            prefill: 0,
+            packed: packed_token_capacity,
+        };
+        let duration_ns = self.costs.duration_key(key)?;
+        let max_lane_tokens = token_capacity.min(draft_tokens.saturating_add(1));
+        let mut eligible = Vec::new();
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(r) = entry.request.as_ref().filter(|r| {
+                self.eligible(r) && self.request_kind(r) == Some(GraphKind::Speculative)
+            }) else {
+                continue;
+            };
+            let tokens = self
+                .speculative_tokens(r, token_capacity)
+                .min(max_lane_tokens);
+            if tokens == 0 {
+                continue;
+            }
+            let Some(through) = r.scheduled_consumed.checked_add(tokens as u64) else {
+                continue;
+            };
+            if through > self.limits.max_sequence_tokens as u64
+                || self.pages_through(r, through) > r.reserved_pages.len()
+            {
+                continue;
+            }
+            eligible.push((
+                r.last_use.0,
+                r.generated_tokens,
+                r.admission_order,
+                slot,
+                tokens,
+            ));
+        }
+        eligible.sort_by_key(|&(last_use, generated, admission_order, slot, _)| {
+            (last_use, generated, admission_order, slot)
+        });
+        let mut selected_slots: Vec<(usize, usize)> = eligible
+            .into_iter()
+            .take(batch_capacity)
+            .map(|(_, _, _, slot, tokens)| (slot, tokens))
+            .collect();
+        selected_slots.sort_by_key(|&(slot, _)| slot);
+        let mut mask = 0u64;
+        for &(slot, _) in &selected_slots {
+            mask |= 1u64 << slot;
+        }
+        if selected_slots.is_empty() {
+            return None;
+        }
+        let host_lengths = (token_capacity > 1
+            && !self.gpu_prefix_allocation(
+                batch_capacity,
+                draft_tokens,
+                token_capacity,
+                packed_token_capacity,
+            ))
+        .then(|| {
+            self.round_lengths_optimistic(
+                mask,
+                batch_capacity,
+                draft_tokens,
+                token_capacity,
+                packed_token_capacity,
+                false,
+            )
+        });
+        let mut lanes = Vec::with_capacity(selected_slots.len());
+        let mut epochs = Vec::with_capacity(selected_slots.len());
+        for (slot, default_tokens) in selected_slots {
+            let r = self.slots[slot].request.as_ref().unwrap();
+            let tokens = host_lengths.as_ref().map_or(default_tokens, |lengths| {
+                lengths[slot].min(max_lane_tokens).max(1)
+            });
+            epochs.push(r.epoch);
+            lanes.push(ScheduledLane {
+                request: r.handle,
+                start_position: r.scheduled_consumed,
+                tokens,
+            });
+        }
+        let step = ScheduledStep {
+            draft_tokens,
+            kind: GraphKind::Speculative,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+            mixed: None,
+            lanes,
+            requires_feedback: true,
+        };
+        step.validate_mixed().ok()?;
+        let mut plan = ScheduledPlan {
+            owner: self.plan_owner.clone(),
+            step,
+            epochs,
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: self.selected_cost(key),
+            checkpoint_plans: Vec::new(),
+        };
+        plan.step.requires_feedback = self.plan_requires_feedback(&plan);
+        Some(plan)
+    }
+
+    /// Plans a non-speculative `Decode` step matching an explicit prepared `batch_capacity`.
+    pub fn plan_decode_shape(&self, batch_capacity: usize) -> Option<ScheduledPlan> {
+        if !self.submissions.is_empty() || !self.speculative_widths.is_empty() {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: 0,
+            kind: GraphKind::Decode,
+            batch: batch_capacity,
+            tokens: 1,
+            prefill: 0,
+            packed: 0,
+        };
+        let duration_ns = self.costs.duration_key(key)?;
+        let mut eligible = Vec::new();
+        for (slot, entry) in self.slots.iter().enumerate() {
+            let Some(r) = entry
+                .request
+                .as_ref()
+                .filter(|r| self.eligible(r) && self.request_kind(r) == Some(GraphKind::Decode))
+            else {
+                continue;
+            };
+            let Some(through) = r.scheduled_consumed.checked_add(1) else {
+                continue;
+            };
+            if through > self.limits.max_sequence_tokens as u64
+                || self.pages_through(r, through) > r.reserved_pages.len()
+            {
+                continue;
+            }
+            eligible.push((r.last_use.0, r.generated_tokens, r.admission_order, slot));
+        }
+        eligible.sort_by_key(|&(last_use, generated, admission_order, slot)| {
+            (last_use, generated, admission_order, slot)
+        });
+        eligible.truncate(batch_capacity);
+        eligible.sort_by_key(|&(_, _, _, slot)| slot);
+        let mut lanes = Vec::with_capacity(eligible.len());
+        let mut epochs = Vec::with_capacity(eligible.len());
+        for (_, _, _, slot) in eligible {
+            let r = self.slots[slot].request.as_ref().unwrap();
+            epochs.push(r.epoch);
+            lanes.push(ScheduledLane {
+                request: r.handle,
+                start_position: r.scheduled_consumed,
+                tokens: 1,
+            });
+        }
+        if lanes.is_empty() {
+            return None;
+        }
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Decode,
+            batch_capacity,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes,
+            requires_feedback: true,
+        };
+        let mut plan = ScheduledPlan {
+            owner: self.plan_owner.clone(),
+            step,
+            epochs,
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: self.selected_cost(key),
+            checkpoint_plans: Vec::new(),
+        };
+        plan.step.requires_feedback = self.plan_requires_feedback(&plan);
+        Some(plan)
     }
 
     #[cfg(test)]

@@ -6,6 +6,8 @@
 
 //! Fixed-capacity graph execution over two pinned transport frames.
 
+#[cfg(feature = "server")]
+pub(crate) mod dp_ep;
 mod manifest;
 pub(crate) use manifest::valid_packed_prefill_geometry;
 mod parallel;
@@ -34,6 +36,9 @@ pub use worker::{ExecutionWorker, OwnedUpload};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(feature = "server", test))]
+pub(crate) use manifest::CollectiveClass;
 
 pub use manifest::{
     ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,
