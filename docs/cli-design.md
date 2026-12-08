@@ -186,7 +186,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   fraction > 0); zero snapshot capacity disables all cuts. A distinct terminal
   endpoint earns allowance from completed decode (at most one zero-priced
   discovery copy before snapshot cost is measured).
-- **Load-time capacity reductions.** `--max-concurrency` and `--mtp-draft-tokens`
+- **Load-time capacity reductions.** `--max-concurrency` (TP / single-GPU cores)
+  or `--max-concurrency-per-rank` (DP-EP cores, where `fleet slots = N * world_size`
+  and bare `--max-concurrency` or config `max_concurrency` is rejected unless
+  overridden by `--max-concurrency-per-rank`; `--max-concurrency-per-rank` is
+  rejected on TP / single-GPU cores) and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
   never inferred from `W`; uncaptured draft reductions fail before GPU
   allocation. `--mtp-draft-tokens 0` disables draft execution/maintenance while
@@ -582,7 +586,8 @@ atomically sets the default ref for a published entry; `remove MODEL@VERSION
   staging trees, unreferenced payload blobs, and unreferenced `blobs/legacy/`
   containers without touching published entries, refs, or leases. `--prune`
   deletes superseded entries per `(model, build)` matching
-  `<platform>-tp<N>[+tp<M>...]-<YYYYMMDDHHMM>[-<ordinal>]`, retaining the most
+  `<platform>-<layout>-<YYYYMMDDHHMM>[-<ordinal>]` (where `<layout>` is
+  `tp<N>[+tp<M>...]` or `dp<N>ep<N>`), retaining the most
   recent readable entry while preserving defaults, leased entries, and
   unrecognized names (unreadable entries never displace readable anchors).
   Unlocked staging trees holding `models--*`/`datasets--*`/`spaces--*` with

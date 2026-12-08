@@ -64,6 +64,7 @@ struct LoadCatalog {
     roce: Vec<Option<RoceSpec>>,
     peer_memory: Vec<protobuf::wire::PeerMemory>,
     engram: Option<protobuf::wire::Engram>,
+    parallelism: crate::model::ParallelismContract,
 }
 
 /// The rank this host serves of a model whose ranks run on separate hosts.
@@ -288,6 +289,71 @@ pub fn core_cluster(core: &AuthorizedCore) -> Option<(usize, String)> {
             payload.cluster().map(|c| (c.world as usize, c.export_id))
         }
     }
+}
+
+/// The serving parallelism topology declared by an authorized core's signed
+/// preparation metadata (`Tp` when absent or `dp_ep = false`).
+pub fn core_parallelism(core: &AuthorizedCore) -> Result<crate::model::ParallelismContract> {
+    match &core.kind {
+        AuthorizedKind::Legacy { index, .. } => {
+            let world_size = index
+                .cluster
+                .as_ref()
+                .map_or(index.ranks.len(), |c| c.world as usize);
+            super::preparation::parallelism_from_preparation(
+                index.preparation.as_ref(),
+                world_size,
+            )
+        }
+        AuthorizedKind::Payload(payload) => payload.parallelism(),
+    }
+}
+
+fn push_engram_delivery(
+    engram: &mut Vec<(crate::engram::Index, Vec<usize>)>,
+    index: crate::engram::Index,
+    local: usize,
+    parallelism: crate::model::ParallelismContract,
+) {
+    // Under DP-EP each rank serves independent requests and token sequences,
+    // so every rank requires its own Engram delivery queue instead of sharing
+    // one TP broadcast delivery.
+    if !parallelism.is_dp_ep()
+        && let Some((_, ranks)) = engram
+            .iter_mut()
+            .find(|(existing, _)| existing.shares_delivery_with(&index))
+    {
+        ranks.push(local);
+    } else {
+        engram.push((index, vec![local]));
+    }
+}
+
+fn unique_engram_plane_bytes(
+    engram: &[(crate::engram::Index, Vec<usize>)],
+) -> Result<(u64, u64)> {
+    let mut seen_weight_planes = std::collections::HashSet::new();
+    let engram_weight_bytes = engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .filter(|table| seen_weight_planes.insert(&table.planes.weights))
+        .try_fold(0u64, |bytes, table| {
+            bytes
+                .checked_add(table.planes.weights.resident_bytes()? as u64)
+                .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+        })?;
+    let mut seen_scale_planes = std::collections::HashSet::new();
+    let engram_scale_bytes = engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .filter_map(|table| table.planes.scales.as_ref())
+        .filter(|plane| seen_scale_planes.insert(*plane))
+        .try_fold(0u64, |bytes, plane| {
+            bytes
+                .checked_add(plane.resident_bytes()? as u64)
+                .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+        })?;
+    Ok((engram_weight_bytes, engram_scale_bytes))
 }
 
 /// Whether any captured graph in the authorized core invokes a closed-ring 1-hop RoCE
@@ -614,6 +680,26 @@ impl NativeModel {
             }
         }
         server_config["assets"] = assets.into();
+        let world_size = cluster.as_ref().map_or(cores.len(), |c| c.world);
+        let parallelism = super::preparation::parallelism_from_preparation(
+            descriptor.preparation.as_ref(),
+            world_size,
+        )?;
+        if parallelism.is_dp_ep() && cluster.is_some() {
+            return Err(invalid(
+                "multi-host data-parallel expert-parallel serving is not supported",
+            ));
+        }
+        if parallelism.is_dp_ep() && options.prefix_cache.enabled() {
+            return Err(invalid(
+                "host prefix-cache offload is not supported with data-parallel expert-parallel serving",
+            ));
+        }
+        if parallelism.is_dp_ep() {
+            server_config["parallelism"] = serde_json::to_value(parallelism).map_err(|error| {
+                invalid(format!("cannot serialize parallelism contract: {error}"))
+            })?;
+        }
         let prepared_active = options.select(&mut cores, &mut server_config)?;
         let mut catalog = LoadCatalog {
             cores,
@@ -623,6 +709,7 @@ impl NativeModel {
             roce,
             peer_memory: descriptor.peer_memory,
             engram: descriptor.engram,
+            parallelism,
         };
         let mut active = prepared_active;
         loop {
@@ -874,7 +961,9 @@ impl NativeModel {
             roce,
             peer_memory,
             engram: tables,
+            parallelism,
         } = catalog;
+        let parallelism = *parallelism;
         let files = &*files;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
@@ -891,14 +980,7 @@ impl NativeModel {
                     rank,
                     world,
                 )?;
-                if let Some((_, ranks)) = engram
-                    .iter_mut()
-                    .find(|(existing, _)| existing.shares_delivery_with(&index))
-                {
-                    ranks.push(local);
-                } else {
-                    engram.push((index, vec![local]));
-                }
+                push_engram_delivery(&mut engram, index, local, parallelism);
             }
         }
         if options
@@ -1184,23 +1266,7 @@ impl NativeModel {
                 .map(NativeResources::pci_bus_id)
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
-            let engram_weight_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .try_fold(0u64, |bytes, table| {
-                    bytes
-                        .checked_add(table.planes.weights.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_scale_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .filter_map(|table| table.planes.scales.as_ref())
-                .try_fold(0u64, |bytes, plane| {
-                    bytes
-                        .checked_add(plane.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
+            let (engram_weight_bytes, engram_scale_bytes) = unique_engram_plane_bytes(&engram)?;
             let engram_prefetch_queue_bytes = engram.iter().try_fold(0u64, |total, (index, _)| {
                 total
                     .checked_add(crate::engram::prefetch_queue_bytes(index)?)
@@ -1408,6 +1474,8 @@ impl NativeModel {
                     // Shard groups are independent. Load them concurrently, then join
                     // in group order so binding order and final state stay deterministic.
                     let mut bindings = Vec::new();
+                    let shared_planes = crate::engram::ResidentPlanes::new();
+                    let shared_planes_ref = &shared_planes;
                     let groups: Vec<_> = std::mem::take(&mut engram)
                         .into_iter()
                         .zip(std::mem::take(&mut engram_tokens))
@@ -1425,7 +1493,7 @@ impl NativeModel {
                                 thread::Builder::new()
                                     .name(format!("flare-engram-rank-{group}"))
                                     .spawn_scoped(scope, move || {
-                                        crate::engram::Shared::new(
+                                        crate::engram::Shared::new_sharing(
                                             index,
                                             direct_files,
                                             ranks.len(),
@@ -1439,6 +1507,7 @@ impl NativeModel {
                                             embedding_table_prefetch,
                                             embedding_thp,
                                             Some(phase_ref),
+                                            shared_planes_ref,
                                         )
                                         .map(|shared| (ranks, shared))
                                     })
@@ -3186,6 +3255,354 @@ mod identity_tests {
             }
         );
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn load_agreeing_rejects_multi_host_and_prefix_offload_dp_ep_cores_with_specific_errors() {
+        struct NoopAgree;
+        impl CacheAgreement for NoopAgree {
+            fn caches(&mut self, local: (u64, u64)) -> Result<(u64, u64)> {
+                Ok(local)
+            }
+        }
+
+        let make_dp_ep_core = |dir: &std::path::Path, multi_host: bool| -> Publisher {
+            let payload = b"dp-ep-load-test".to_vec();
+            let id = PayloadId::of(&payload);
+            let raw = dir.join("weights.bin");
+            std::fs::write(&raw, &payload).unwrap();
+            let graph = dir.join("graph.bin");
+            std::fs::write(&graph, b"graph-bytes").unwrap();
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+            let publisher = Publisher {
+                name: "DpEp".into(),
+                namespace: "dpep".into(),
+                public_key,
+                development: false,
+            };
+            let contract = crate::runtime_core::wire::ServingContract {
+                model_id: "dp-ep-test".into(),
+                identity: "dp-ep-test-gb202".into(),
+                max_sequence_tokens: 64,
+                prefill_chunk_size: 16,
+                pages: 4,
+                state_rows: 4,
+                page_tokens: 16,
+                model_contract: Some(crate::runtime_core::wire::ModelContract {
+                    version: 3,
+                    vocabulary: 16,
+                    input_vocabulary: 16,
+                    vision: Some(Default::default()),
+                    cache: Some(crate::runtime_core::wire::CacheContract {
+                        page_tokens: 16,
+                        ..Default::default()
+                    }),
+                    frontend: Some(Default::default()),
+                    graphs: vec![crate::runtime_core::wire::GraphContract {
+                        graph: "decode".into(),
+                        kind: crate::runtime_core::wire::GraphOperation::Decode as i32,
+                        state_rows_per_request: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let rank = wire::RankBody {
+                rank: 0,
+                deployment_id: "gb202-tp2".into(),
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: "device-0".into(),
+                    nbytes: payload.len() as u64,
+                    alignment: 4096,
+                    ..Default::default()
+                }],
+                initializers: vec![wire::Initializer {
+                    allocation: "device-0".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: payload.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                execution: Some(crate::runtime_core::wire::Execution {
+                    max_active: 4,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let preparation = Some(crate::runtime_core::wire::PreparationManifest {
+                version: 1,
+                parameters: vec![crate::runtime_core::wire::PreparationParameter {
+                    key: "dp_ep".into(),
+                    scope: crate::runtime_core::wire::PreparationParameterScope::Deployment as i32,
+                    value: Some(crate::runtime_core::wire::PreparationValue {
+                        value: Some(crate::runtime_core::wire::preparation_value::Value::BoolValue(
+                            true,
+                        )),
+                    }),
+                }],
+                ..Default::default()
+            });
+            let request = export::PublishRequest {
+                core: wire::CoreBody {
+                    model_identity: "dp-ep-test".into(),
+                    hardware_identity: "gb202".into(),
+                    frontend: Some(crate::runtime_core::wire::FrontendSettings {
+                        tokenizer: Some(Default::default()),
+                        eos_token_ids: vec![0],
+                        ..Default::default()
+                    }),
+                    sampling_defaults: Some(
+                        crate::runtime_core::wire::DefaultSamplingParameters {
+                            seed: Some(0),
+                            temperature: Some(1.0),
+                            top_k: Some(0),
+                            top_p: Some(1.0),
+                            min_p: Some(0.0),
+                            repetition_penalty: Some(1.0),
+                            presence_penalty: Some(0.0),
+                            frequency_penalty: Some(0.0),
+                            ..Default::default()
+                        },
+                    ),
+                    publisher: Some(wire::PublisherMetadata {
+                        namespace: "dpep".into(),
+                        official_source: "https://huggingface.co/dpep/model".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                payloads: vec![],
+                deployments: vec![export::PublishDeployment {
+                    payloads: vec![],
+                    body: wire::DeploymentBody {
+                        deployment_id: "gb202-tp2".into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: 2,
+                        contract: Some(contract),
+                        preparation,
+                        cluster: multi_host.then(|| crate::runtime_core::wire::Cluster {
+                            world: 2,
+                            export_id: "dp-ep-cluster".into(),
+                        }),
+                        ..Default::default()
+                    },
+                    ranks: (0..2u32)
+                        .map(|index| export::PublishRank {
+                            body: wire::RankBody {
+                                rank: index,
+                                ..rank.clone()
+                            },
+                            payloads: if index == 0 {
+                                vec![export::PublishPayload {
+                                    role: wire::PayloadRole::Weights,
+                                    relative: "weights/layer-000.safetensors".into(),
+                                    tensor: Some(container::COMPANION_TENSOR.into()),
+                                    source: container::Slice::new(
+                                        std::sync::Arc::new(std::fs::File::open(&raw).unwrap()),
+                                        0,
+                                        payload.len() as u64,
+                                    )
+                                    .unwrap()
+                                    .into(),
+                                    id,
+                                }]
+                            } else {
+                                Vec::new()
+                            },
+                            resources: vec![export::PublishResource {
+                                kind: wire::ExecutableKind::Graph,
+                                path: graph.clone(),
+                                nbytes: 11,
+                            }],
+                        })
+                        .collect(),
+                }],
+                core_id: [29u8; 32],
+                public_key,
+                accepted: "dpep".into(),
+                no_weights: false,
+            };
+            export::publish(&request, &key, export::Destination::Directory(dir)).unwrap();
+            publisher
+        };
+
+        // 1. Multi-host DP-EP core (local rank truncated to 1 core while cluster.world == 2)
+        //    must hit the explicit multi-host DP-EP error, not the world_size < 2 check.
+        let mh_dir =
+            std::env::temp_dir().join(format!("helios-dpep-mh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mh_dir);
+        std::fs::create_dir_all(&mh_dir).unwrap();
+        let mh_pub = make_dp_ep_core(&mh_dir, true);
+        let mh_auth = crate::runtime_core::VerifiedCore::open(
+            &mh_dir,
+            std::slice::from_ref(&mh_pub),
+            None,
+        )
+        .unwrap()
+        .authorize("dpep", false)
+        .unwrap();
+        let mh_err = unsafe {
+            NativeModel::load_agreeing(
+                mh_auth,
+                &[0],
+                &LoadOptions {
+                    cluster_rank: Some(0),
+                    ..Default::default()
+                },
+                &StartupProgress::silent(),
+                &mut NoopAgree,
+            )
+        }
+        .err()
+        .expect("multi-host DP-EP load must fail")
+        .to_string();
+        assert!(
+            mh_err.contains("multi-host data-parallel expert-parallel serving is not supported"),
+            "unexpected multi-host DP-EP diagnostic: {mh_err}"
+        );
+        let _ = std::fs::remove_dir_all(&mh_dir);
+
+        // 2. Single-host DP-EP core with host prefix-cache offload enabled must hit the
+        //    explicit offload rejection before touching CUDA.
+        let off_dir =
+            std::env::temp_dir().join(format!("helios-dpep-offload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&off_dir);
+        std::fs::create_dir_all(&off_dir).unwrap();
+        let off_pub = make_dp_ep_core(&off_dir, false);
+        let off_auth = crate::runtime_core::VerifiedCore::open(
+            &off_dir,
+            std::slice::from_ref(&off_pub),
+            None,
+        )
+        .unwrap()
+        .authorize("dpep", false)
+        .unwrap();
+        let off_err = unsafe {
+            NativeModel::load_agreeing(
+                off_auth,
+                &[0, 1],
+                &LoadOptions {
+                    prefix_cache: crate::offload::PrefixCacheOffload {
+                        memory_bytes: Some(1 << 20),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &StartupProgress::silent(),
+                &mut NoopAgree,
+            )
+        }
+        .err()
+        .expect("DP-EP with host prefix-cache offload must fail")
+        .to_string();
+        assert!(
+            off_err.contains(
+                "host prefix-cache offload is not supported with data-parallel expert-parallel serving"
+            ),
+            "unexpected prefix-cache offload DP-EP diagnostic: {off_err}"
+        );
+        let _ = std::fs::remove_dir_all(&off_dir);
+    }
+
+    #[test]
+    fn dp_ep_splits_engram_delivery_queues_per_rank_and_deduplicates_plane_bytes() {
+        use crate::engram::{Index, Plane, Planes, Table};
+        use crate::model::ParallelismContract;
+
+        let shared_planes = Planes::two(
+            Plane::single(0, 4096, 16 * 256, 256),
+            Plane::single(0, 8192, 16 * 32, 32),
+        );
+        let make_index = |planes: Planes, partition: Option<usize>| Index {
+            tables: vec![Table {
+                planes,
+                partition,
+                heads: 8,
+                weights: "engram_w".into(),
+                scales: Some("engram_s".into()),
+                hashes: "engram_h".into(),
+                event: "engram_e".into(),
+                request: Some("engram_req".into()),
+                prefetch: None,
+            }],
+        };
+
+        // TP merges identical Engram indices across all 4 ranks into 1 broadcast delivery group.
+        let mut tp_deliveries = Vec::new();
+        for local in 0..4 {
+            push_engram_delivery(
+                &mut tp_deliveries,
+                make_index(shared_planes.clone(), None),
+                local,
+                ParallelismContract::Tp,
+            );
+        }
+        assert_eq!(tp_deliveries.len(), 1);
+        assert_eq!(tp_deliveries[0].1, vec![0, 1, 2, 3]);
+
+        // DP-EP keeps an independent delivery queue per rank while deduplicating identical
+        // weight and scale planes to 1x host RAM.
+        let dp_ep = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+        };
+        let mut dp_deliveries = Vec::new();
+        for local in 0..4 {
+            push_engram_delivery(
+                &mut dp_deliveries,
+                make_index(shared_planes.clone(), None),
+                local,
+                dp_ep,
+            );
+        }
+        assert_eq!(dp_deliveries.len(), 4);
+        for (rank, (_, ranks)) in dp_deliveries.iter().enumerate() {
+            assert_eq!(ranks, &vec![rank]);
+        }
+
+        let (tp_w, tp_s) = unique_engram_plane_bytes(&tp_deliveries).unwrap();
+        let (dp_w, dp_s) = unique_engram_plane_bytes(&dp_deliveries).unwrap();
+        assert_eq!(dp_w, tp_w);
+        assert_eq!(dp_s, tp_s);
+        assert_eq!(dp_w, shared_planes.weights.resident_bytes().unwrap() as u64);
+        assert_eq!(
+            dp_s,
+            shared_planes.scales.as_ref().unwrap().resident_bytes().unwrap() as u64
+        );
+
+        // Distinct per-rank planes still sum across all ranks.
+        let mut distinct_deliveries = Vec::new();
+        for local in 0..4 {
+            let distinct = Planes::two(
+                Plane::single(0, (local as u64 + 1) * 4096, 16 * 256, 256),
+                Plane::single(0, (local as u64 + 10) * 4096, 16 * 32, 32),
+            );
+            push_engram_delivery(
+                &mut distinct_deliveries,
+                make_index(distinct, Some(local)),
+                local,
+                dp_ep,
+            );
+        }
+        let (distinct_w, distinct_s) = unique_engram_plane_bytes(&distinct_deliveries).unwrap();
+        assert_eq!(distinct_w, dp_w * 4);
+        assert_eq!(distinct_s, dp_s * 4);
     }
 
     #[test]

@@ -43,6 +43,10 @@ impl LoadedSession {
         })
     }
 
+    pub fn model_config(&self) -> &crate::model::ModelConfig {
+        &self.bootstrap.model
+    }
+
     pub fn server_config_mut(&mut self) -> &mut ServerConfig {
         &mut self.bootstrap.server
     }

@@ -326,6 +326,26 @@ fn render_dynamic_rank_rows(canvas: &mut Canvas, rank: &Value, capitalized: bool
     }
 }
 
+fn dp_ep_info(value: &Value) -> Option<(u64, u64)> {
+    if value["mode"].as_str() != Some("dp_ep") {
+        return None;
+    }
+    let world = value["world_size"].as_u64()?;
+    if world < 2 {
+        return None;
+    }
+    let hetero = value["ep_hetero_recv_tokens"].as_u64().unwrap_or(0);
+    Some((world, hetero))
+}
+
+fn format_dp_ep_topology(world: u64, hetero: u64) -> String {
+    let mut label = format!("DP{world}-EP{world}");
+    if hetero > 0 {
+        let _ = write!(label, " · hetero recv {}", thousands(hetero));
+    }
+    label
+}
+
 /// Deliberate plain rendering for payload-format metadata: per-deployment capacities and native
 /// per-rank graph/allocation sections, with no invented single-model values.
 fn render_payload(value: &Value, mut canvas: Canvas) -> String {
@@ -349,7 +369,11 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
     let number = |v: &Value| v.as_u64().map_or_else(|| "—".into(), thousands);
     for deployment in value["deployments"].as_array().into_iter().flatten() {
         canvas.heading(&format!("Deployment {}", text(&deployment["id"])));
-        canvas.row("Tensor parallel", &number(&deployment["tensor_parallel"]));
+        if let Some((world, hetero)) = dp_ep_info(&deployment["parallelism"]) {
+            canvas.row("Parallelism", &format_dp_ep_topology(world, hetero));
+        } else {
+            canvas.row("Tensor parallel", &number(&deployment["tensor_parallel"]));
+        }
         let has_pool = deployment["has_device_pool"].as_bool() == Some(true);
         let has_async = deployment["has_async_transfers"].as_bool() == Some(true);
         let has_extents = deployment["has_external_extents"].as_bool() == Some(true);
@@ -376,10 +400,23 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
             "Prefill",
             &format!("{} tokens", number(&deployment["prefill_chunk_size"])),
         );
-        canvas.row(
-            "Concurrency",
-            &format!("{} requests", number(&deployment["max_active"])),
-        );
+        if let Some((world, _)) = dp_ep_info(&deployment["parallelism"])
+            && let Some(per_rank) = deployment["max_active"].as_u64()
+        {
+            canvas.row(
+                "Concurrency",
+                &format!(
+                    "{} fleet requests ({} per rank)",
+                    thousands(per_rank.saturating_mul(world)),
+                    thousands(per_rank),
+                ),
+            );
+        } else {
+            canvas.row(
+                "Concurrency",
+                &format!("{} requests", number(&deployment["max_active"])),
+            );
+        }
         if !deployment["frontend"].is_null() {
             canvas.row("Frontend", &text(&deployment["frontend"]));
         }
@@ -927,16 +964,29 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         "prefill chunk",
         &format!("{} tokens", thousands(u64_of(&model["prefill_chunk_size"]))),
     );
-    canvas.row(
-        "concurrency",
-        &format!(
-            "{} requests · {} ranks",
-            u64_of(&model["max_active"]),
-            core["cluster"]["world"]
-                .as_u64()
-                .unwrap_or(ranks.len() as u64)
-        ),
-    );
+    if let Some((world, _)) = dp_ep_info(&model["parallelism"]) {
+        let per_rank = u64_of(&model["max_active"]);
+        canvas.row(
+            "concurrency",
+            &format!(
+                "{} fleet requests ({} per rank × {} DP-EP ranks)",
+                thousands(per_rank.saturating_mul(world)),
+                thousands(per_rank),
+                world,
+            ),
+        );
+    } else {
+        canvas.row(
+            "concurrency",
+            &format!(
+                "{} requests · {} ranks",
+                u64_of(&model["max_active"]),
+                core["cluster"]["world"]
+                    .as_u64()
+                    .unwrap_or(ranks.len() as u64)
+            ),
+        );
+    }
     canvas.row(
         "default output limit",
         &model["max_new_tokens"].as_u64().map_or_else(
@@ -1047,10 +1097,23 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                 );
                 canvas.row("export", &text(&cluster["export_id"]));
             }
-            None => canvas.row(
-                "ranks",
-                &format!("{} on one host (tensor parallel)", ranks.len()),
-            ),
+            None => {
+                if let Some((world, hetero)) = dp_ep_info(&model["parallelism"]) {
+                    canvas.row(
+                        "ranks",
+                        &format!(
+                            "{} on one host ({})",
+                            ranks.len(),
+                            format_dp_ep_topology(world, hetero),
+                        ),
+                    );
+                } else {
+                    canvas.row(
+                        "ranks",
+                        &format!("{} on one host (tensor parallel)", ranks.len()),
+                    );
+                }
+            }
         }
         canvas.row(
             "publisher",
@@ -1138,10 +1201,22 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             "prefill chunk",
             &format!("{} tokens", thousands(u64_of(&model["prefill_chunk_size"]))),
         );
-        canvas.number(
-            "concurrency",
-            &format!("{} active requests", thousands(max_active)),
-        );
+        if let Some((world, _)) = dp_ep_info(&model["parallelism"]) {
+            canvas.number(
+                "concurrency",
+                &format!(
+                    "{} fleet active requests ({} per rank × {} ranks)",
+                    thousands(max_active.saturating_mul(world)),
+                    thousands(max_active),
+                    world,
+                ),
+            );
+        } else {
+            canvas.number(
+                "concurrency",
+                &format!("{} active requests", thousands(max_active)),
+            );
+        }
         canvas.number(
             "default max tokens",
             &match model["max_new_tokens"].as_u64() {
@@ -2077,5 +2152,74 @@ mod tests {
                 assert!(visible(line) <= width, "{width}: {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn dp_ep_verified_and_unverified_inspection_renders_fleet_topology() {
+        let mut value = document();
+        value["core"]["ranks"] = json!(4);
+        value["model"]["max_active"] = json!(64);
+        value["model"]["parallelism"] = json!({
+            "mode": "dp_ep",
+            "world_size": 4,
+            "ep_hetero_recv_tokens": 8192,
+        });
+        value["contract"] = json!({});
+        for width in [MIN_WIDTH, 80, 100] {
+            let rendered = render(&value, width, false);
+            let normalized = rendered
+                .lines()
+                .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                normalized.contains("256 fleet requests (64 per rank × 4 DP-EP ranks)"),
+                "{rendered}"
+            );
+            assert!(
+                normalized.contains("DP4-EP4 · hetero recv 8,192"),
+                "{rendered}"
+            );
+            assert!(
+                normalized.contains("256 fleet active requests (64 per rank × 4 ranks)"),
+                "{rendered}"
+            );
+            assert!(!normalized.contains("(tensor parallel)"), "{rendered}");
+            for line in rendered.lines() {
+                assert!(visible(line) <= width, "{width}: {line:?}");
+            }
+        }
+
+        let payload = json!({
+            "core": {
+                "path": "/cores/model.safetensors",
+                "format": "payload",
+                "signatures_verified": false,
+            },
+            "model": {
+                "identity": "org/model",
+                "hardware": "sm_120",
+            },
+            "deployments": [{
+                "id": "gb202-tp4",
+                "tensor_parallel": 4,
+                "parallelism": {
+                    "mode": "dp_ep",
+                    "world_size": 4,
+                    "ep_hetero_recv_tokens": 8192,
+                },
+                "vocabulary": 129280,
+                "max_sequence_tokens": 1048576,
+                "prefill_chunk_size": 4096,
+                "max_active": 64,
+            }],
+            "ranks": [],
+            "assets": [],
+        });
+        let plain = render_payload(&payload, Canvas::sized(100, false));
+        assert!(plain.contains("Parallelism"), "{plain}");
+        assert!(plain.contains("DP4-EP4 · hetero recv 8,192"), "{plain}");
+        assert!(plain.contains("256 fleet requests (64 per rank)"), "{plain}");
+        assert!(!plain.contains("Tensor parallel"), "{plain}");
     }
 }

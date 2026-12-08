@@ -1073,6 +1073,10 @@ impl ModelRuntime {
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
             return Err("invalid native request/event queue capacity".into());
         }
+        config.parallelism.validate()?;
+        if config.parallelism.is_dp_ep() {
+            return Err("data-parallel expert-parallel serving runtime is not enabled".into());
+        }
         let capacity = Arc::new(tokio::sync::Semaphore::new(
             queue_capacity + config.limits.max_active,
         ));
@@ -6349,6 +6353,108 @@ mod tests {
             validate_channel_health("experts", 2, ChannelState::Stopped, None)
                 .expect_err("unexpectedly stopped channel must fail step health check");
         assert!(stopped_err.to_string().contains("Stopped"));
+    }
+
+    #[test]
+    fn start_retaining_drain_rejects_dp_ep_cores() {
+        use sha2::{Digest, Sha256};
+        let config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 128,
+            contract: crate::model::testing::metadata(),
+            identity: [29; 32],
+            model_id: "dp-ep-reject".into(),
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 128,
+                prefill_chunk_size: 64,
+                pages: 16,
+                snapshots: 16,
+            },
+            eos_token_ids: vec![0],
+            sampling_defaults: Default::default(),
+            sampling_ranges: Default::default(),
+            max_new_tokens: 16,
+            speculative_widths: (1..=8).collect(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 32,
+            decode_weight_bytes: 0,
+            parallelism: crate::model::ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+            },
+        };
+        let mut manifest = crate::model::testing::manifest(&config);
+        for (idx, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = idx + 1;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "helios-dpep-start-reject-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = [("<eos>", 0u32), ("a", 1u32)]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tok_path = dir.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let tpl_bytes = b"{% mark %}{{ messages[0].content }}";
+        let tpl_path = dir.join("chat.jinja");
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let frontend = Arc::new(
+            crate::frontend::Frontend::load(
+                crate::frontend::FrontendAssets {
+                    tokenizer: crate::frontend::Asset {
+                        range: None,
+                        path: tok_path,
+                        sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                    },
+                    tokens: Default::default(),
+                    chat_template: Some(crate::frontend::Asset {
+                        range: None,
+                        path: tpl_path,
+                        sha256: format!("{:x}", Sha256::digest(tpl_bytes)),
+                    }),
+                },
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = unsafe {
+            ModelRuntime::start_retaining_drain(
+                manifest,
+                config,
+                4,
+                8,
+                frontend,
+                None,
+                crate::scheduler::PolicyConfig::default(),
+                false,
+            )
+        }
+        .err()
+        .expect("DP-EP serving must be rejected on contract-only branch");
+        assert!(err.drained);
+        assert!(
+            err.message
+                .to_string()
+                .contains("data-parallel expert-parallel serving runtime is not enabled"),
+            "{}",
+            err.message
+        );
     }
 }
 

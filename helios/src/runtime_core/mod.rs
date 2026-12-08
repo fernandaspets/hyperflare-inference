@@ -53,7 +53,8 @@ mod protobuf;
 pub use protobuf::wire;
 pub use preparation::{
     PREPARATION_MANIFEST_VERSION, compatible_for_combine, compatible_for_weight_reuse,
-    from_legacy_rebuild_manifest, resolve_preparation, validate_preparation_manifest,
+    from_legacy_rebuild_manifest, parallelism_from_preparation, resolve_preparation,
+    validate_preparation_manifest,
 };
 pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> crate::Result<()> {
     protobuf::sampling_defaults(value.clone()).map(|_| ())
@@ -86,7 +87,7 @@ pub use archive::{
 };
 pub use limits::{KvCacheLimit, MemoryLimit, PoolMemoryLimit};
 pub use model::{
-    CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster,
+    CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster, core_parallelism,
     core_requires_closed_ring_proxy, rank_needs, rank_ranges, reserve_bytes,
 };
 pub use selection::LoadOptions;

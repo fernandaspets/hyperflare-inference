@@ -146,6 +146,7 @@ impl Fixture {
                 speculative_fixed_width: None,
                 speculative_token_capacity: 512,
                 decode_weight_bytes: 0,
+                parallelism: Default::default(),
             },
             frontend,
             stop: AtomicBool::new(false),

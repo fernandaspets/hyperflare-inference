@@ -19,7 +19,7 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
-pub(crate) use reader::{Plane, PlaneSegment, Planes};
+pub(crate) use reader::{Plane, PlaneSegment, Planes, ResidentPlanes};
 #[cfg(feature = "server")]
 use std::fmt::Write;
 use std::{
@@ -644,6 +644,8 @@ impl Shared {
         })
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         index: Index,
         files: &[Arc<std::fs::File>],
@@ -658,6 +660,42 @@ impl Shared {
         prefetch: bool,
         thp: ThpAdvice,
         progress: Option<&Phase>,
+    ) -> Result<Arc<Self>> {
+        let shared_planes = ResidentPlanes::new();
+        Self::new_sharing(
+            index,
+            files,
+            ranks,
+            max_tokens,
+            context,
+            device,
+            storage,
+            cache_bytes,
+            workers,
+            resident_scales,
+            prefetch,
+            thp,
+            progress,
+            &shared_planes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_sharing(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        ranks: usize,
+        max_tokens: usize,
+        context: usize,
+        device: i32,
+        storage: Storage,
+        cache_bytes: u64,
+        workers: usize,
+        resident_scales: bool,
+        prefetch: bool,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
+        shared_planes: &ResidentPlanes,
     ) -> Result<Arc<Self>> {
         if storage == Storage::Ram && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
@@ -679,7 +717,7 @@ impl Shared {
                 let rows = max_tokens
                     .checked_mul(table.heads)
                     .ok_or("embedding row capacity exceeds host range")?;
-                reader::Reader::from_files_with_progress(
+                reader::Reader::from_files_sharing(
                     files,
                     &table.planes,
                     storage == Storage::Ram,
@@ -690,6 +728,7 @@ impl Shared {
                     resident_scales,
                     thp,
                     progress,
+                    shared_planes,
                 )
             })
             .collect::<Result<Vec<_>>>()?;

@@ -49,18 +49,147 @@ fn lane_fanout(reads: usize, lanes: usize) -> Option<(usize, usize)> {
     Some((active_lanes, reads.div_ceil(active_lanes)))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PlaneSegment {
     pub file: usize,
     pub offset: u64,
     pub nbytes: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Plane {
     pub segments: Vec<PlaneSegment>,
     pub nbytes: usize,
     pub row_bytes: usize,
+}
+
+enum PlaneEntry {
+    Loading,
+    Loaded(Arc<Resident>),
+    Failed(String),
+}
+
+/// Thread-safe single-flight cache deduplicating identical read-only resident
+/// embedding planes while allowing distinct shard planes to load concurrently.
+pub(crate) struct ResidentPlanes {
+    entries: std::sync::Mutex<std::collections::HashMap<Plane, PlaneEntry>>,
+    ready: std::sync::Condvar,
+}
+
+impl Default for ResidentPlanes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResidentPlanes {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| matches!(entry, PlaneEntry::Loaded(_)))
+            .count()
+    }
+
+    pub(crate) fn load_or_share(
+        &self,
+        plane: &Plane,
+        load: impl FnOnce() -> Result<Resident>,
+    ) -> Result<(Arc<Resident>, bool)> {
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match entries.get(plane) {
+                    Some(PlaneEntry::Loaded(existing)) => {
+                        return Ok((Arc::clone(existing), false));
+                    }
+                    Some(PlaneEntry::Failed(message)) => {
+                        return Err(message.clone().into());
+                    }
+                    Some(PlaneEntry::Loading) => {
+                        entries = self.ready.wait(entries).unwrap_or_else(|e| e.into_inner());
+                    }
+                    None => {
+                        entries.insert(plane.clone(), PlaneEntry::Loading);
+                        break;
+                    }
+                }
+            }
+        }
+        struct PanicGuard<'a> {
+            planes: &'a ResidentPlanes,
+            plane: Plane,
+            armed: bool,
+        }
+        impl Drop for PanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut entries = self
+                        .planes
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    entries.insert(
+                        self.plane.clone(),
+                        PlaneEntry::Failed("resident embedding plane loader panicked".into()),
+                    );
+                    self.planes.ready.notify_all();
+                }
+            }
+        }
+        let mut guard = PanicGuard {
+            planes: self,
+            plane: plane.clone(),
+            armed: true,
+        };
+        let result = load();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(resident) => {
+                let loaded = Arc::new(resident);
+                entries.insert(plane.clone(), PlaneEntry::Loaded(Arc::clone(&loaded)));
+                guard.armed = false;
+                self.ready.notify_all();
+                Ok((loaded, true))
+            }
+            Err(error) => {
+                entries.insert(plane.clone(), PlaneEntry::Failed(error.to_string()));
+                guard.armed = false;
+                self.ready.notify_all();
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Loads or shares a resident scale plane for a disk-backed Engram reader,
+/// charging `stats.resident_scale_bytes` only on the first loader.
+fn load_resident_scale_plane(
+    files: &[Arc<File>],
+    scale_plane: &Plane,
+    thp: ThpAdvice,
+    progress: Option<&Phase>,
+    shared_planes: &ResidentPlanes,
+    stats: &Stats,
+) -> Result<Arc<Resident>> {
+    let (scales, fresh) = shared_planes
+        .load_or_share(scale_plane, || Resident::load_plane(files, scale_plane, thp, progress))?;
+    if fresh {
+        stats.resident_scale_bytes.fetch_add(
+            scale_plane.resident_bytes()? as u64,
+            Ordering::Relaxed,
+        );
+    }
+    Ok(scales)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -969,7 +1098,7 @@ pub(crate) struct DiskReader {
     _files: Vec<Arc<File>>,
     fragments: Vec<Fragment>,
     reads: Vec<Read>,
-    resident_scales: Option<Resident>,
+    resident_scales: Option<Arc<Resident>>,
     stats: Arc<Stats>,
 }
 
@@ -1588,6 +1717,7 @@ impl Reader {
         workers: usize,
         resident_scales: bool,
     ) -> Result<Self> {
+        let shared_planes = ResidentPlanes::new();
         Self::from_files_impl(
             files,
             planes,
@@ -1600,6 +1730,37 @@ impl Reader {
             DEPTH,
             ThpAdvice::Default,
             None,
+            &shared_planes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_files_sharing(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
+        shared_planes: &ResidentPlanes,
+    ) -> Result<Self> {
+        Self::from_files_impl(
+            files,
+            planes,
+            resident,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            DEPTH,
+            thp,
+            progress,
+            shared_planes,
         )
     }
 
@@ -1616,6 +1777,7 @@ impl Reader {
         resident_scales: bool,
         total_depth: usize,
     ) -> Result<Self> {
+        let shared_planes = ResidentPlanes::new();
         Self::from_files_impl(
             files,
             planes,
@@ -1628,34 +1790,7 @@ impl Reader {
             total_depth,
             ThpAdvice::Default,
             None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn from_files_with_progress(
-        files: &[Arc<File>],
-        planes: &Planes,
-        resident: bool,
-        cache_bytes: usize,
-        max_rows: usize,
-        stats: Arc<Stats>,
-        workers: usize,
-        resident_scales: bool,
-        thp: ThpAdvice,
-        progress: Option<&Phase>,
-    ) -> Result<Self> {
-        Self::from_files_impl(
-            files,
-            planes,
-            resident,
-            cache_bytes,
-            max_rows,
-            stats,
-            workers,
-            resident_scales,
-            DEPTH,
-            thp,
-            progress,
+            &shared_planes,
         )
     }
 
@@ -1672,6 +1807,7 @@ impl Reader {
         total_depth: usize,
         thp: ThpAdvice,
         progress: Option<&Phase>,
+        shared_planes: &ResidentPlanes,
     ) -> Result<Self> {
         if resident && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
@@ -1683,26 +1819,30 @@ impl Reader {
         {
             return Err("embedding plane references an unknown file".into());
         }
+        let load_shared = |plane: &Plane| -> Result<(Arc<Resident>, bool)> {
+            shared_planes.load_or_share(plane, || Resident::load_plane(files, plane, thp, progress))
+        };
         let data = if resident {
-            Data::Ram(
-                Arc::new(Resident::load_plane(files, &planes.weights, thp, progress)?),
-                planes
-                    .scales
-                    .as_ref()
-                    .map(|plane| Resident::load_plane(files, plane, thp, progress).map(Arc::new))
-                    .transpose()?,
-            )
+            let (weights, _) = load_shared(&planes.weights)?;
+            let scales = planes
+                .scales
+                .as_ref()
+                .map(|plane| load_shared(plane).map(|(r, _)| r))
+                .transpose()?;
+            Data::Ram(weights, scales)
         } else {
             let mut disk =
                 DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
             if resident_scales {
                 if let Some(scale_plane) = &planes.scales {
-                    disk.resident_scales =
-                        Some(Resident::load_plane(files, scale_plane, thp, progress)?);
-                    stats.resident_scale_bytes.fetch_add(
-                        scale_plane.resident_bytes()? as u64,
-                        Ordering::Relaxed,
-                    );
+                    disk.resident_scales = Some(load_resident_scale_plane(
+                        files,
+                        scale_plane,
+                        thp,
+                        progress,
+                        shared_planes,
+                        &stats,
+                    )?);
                 }
             }
             if cache_bytes != 0 {
@@ -2966,5 +3106,271 @@ mod tests {
         assert_eq!(single_plane.locate_row(8), None);
         assert_eq!(single_plane.locate_row(u64::MAX), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn from_files_sharing_deduplicates_resident_ram_planes() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-shared-ram-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = vec![0u8; 4096 * 3];
+        for (idx, b) in bytes[4096..8192].iter_mut().enumerate() {
+            *b = (idx % 251) as u8;
+        }
+        for (idx, b) in bytes[8192..12288].iter_mut().enumerate() {
+            *b = ((idx * 7) % 251) as u8;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let files = [Arc::new(open_file(&path).unwrap())];
+        let planes = Planes::two(
+            Plane::single(0, 4096, 16 * 256, 256),
+            Plane::single(0, 8192, 16 * 8, 8),
+        );
+
+        let shared_ram = ResidentPlanes::new();
+        let r0 = Reader::from_files_sharing(
+            &files,
+            &planes,
+            true,
+            0,
+            4,
+            Arc::default(),
+            1,
+            false,
+            ThpAdvice::Default,
+            None,
+            &shared_ram,
+        )
+        .unwrap();
+        let r1 = Reader::from_files_sharing(
+            &files,
+            &planes,
+            true,
+            0,
+            4,
+            Arc::default(),
+            1,
+            false,
+            ThpAdvice::Default,
+            None,
+            &shared_ram,
+        )
+        .unwrap();
+        assert_eq!(shared_ram.len(), 2);
+        match (&r0.data, &r1.data) {
+            (Data::Ram(w0, Some(s0)), Data::Ram(w1, Some(s1))) => {
+                assert!(Arc::ptr_eq(w0, w1));
+                assert!(Arc::ptr_eq(s0, s1));
+            }
+            _ => panic!("expected Data::Ram readers"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resident_planes_single_flight_loads_once_and_propagates_errors_and_panics() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-shared-concurrent-{}.bin",
+            std::process::id()
+        ));
+        let bytes = vec![0xA5u8; 4096 * 2];
+        std::fs::write(&path, &bytes).unwrap();
+        let files = [Arc::new(open_file(&path).unwrap())];
+        let plane = Plane::single(0, 4096, 16 * 256, 256);
+
+        let shared = Arc::new(ResidentPlanes::new());
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let shared = Arc::clone(&shared);
+                let start = Arc::clone(&start);
+                let loads = Arc::clone(&loads);
+                let files = &files;
+                let plane = &plane;
+                handles.push(scope.spawn(move || {
+                    start.wait();
+                    shared
+                        .load_or_share(plane, || {
+                            loads.fetch_add(1, Ordering::AcqRel);
+                            Resident::load_plane(files, plane, ThpAdvice::Default, None)
+                        })
+                        .unwrap()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(loads.load(Ordering::Acquire), 1);
+        assert_eq!(results.iter().filter(|(_, fresh)| *fresh).count(), 1);
+        for (resident, _) in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0].0, resident));
+        }
+
+        // Error from the single-flight loader wakes all waiting peers without re-reading.
+        let failing = Arc::new(ResidentPlanes::new());
+        let err_loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let f0 = Arc::clone(&failing);
+            let e0 = Arc::clone(&entered);
+            let c0 = Arc::clone(&err_loads);
+            let p = &plane;
+            let h0 = scope.spawn(move || {
+                f0.load_or_share(p, || {
+                    c0.fetch_add(1, Ordering::AcqRel);
+                    e0.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    Err("injected plane read failure".into())
+                })
+            });
+            entered.wait();
+            let r1 = failing.load_or_share(p, || {
+                err_loads.fetch_add(1, Ordering::AcqRel);
+                Err("unexpected retry".into())
+            });
+            assert!(h0.join().unwrap().is_err());
+            assert!(r1.is_err());
+        });
+        assert_eq!(err_loads.load(Ordering::Acquire), 1);
+
+        // Panic in the loader releases waiting peers via PanicGuard instead of deadlocking.
+        let panicking = Arc::new(ResidentPlanes::new());
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let p0 = Arc::clone(&panicking);
+            let e0 = Arc::clone(&entered);
+            let plane_ref = &plane;
+            let h0 = scope.spawn(move || {
+                let _ = p0.load_or_share(plane_ref, || {
+                    e0.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    panic!("injected loader panic");
+                });
+            });
+            entered.wait();
+            let waiter = panicking.load_or_share(plane_ref, || unreachable!());
+            assert!(h0.join().is_err());
+            assert!(waiter.is_err());
+        });
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn from_files_sharing_deduplicates_resident_scale_planes_on_disk_reader() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-shared-scales-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = vec![0u8; 4096 * 3];
+        for (idx, b) in bytes[4096..8192].iter_mut().enumerate() {
+            *b = (idx % 251) as u8;
+        }
+        for (idx, b) in bytes[8192..12288].iter_mut().enumerate() {
+            *b = ((idx * 7) % 251) as u8;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let files = [Arc::new(open_file(&path).unwrap())];
+        let planes = Planes::two(
+            Plane::single(0, 4096, 16 * 256, 256),
+            Plane::single(0, 8192, 16 * 8, 8),
+        );
+
+        let shared_scales = ResidentPlanes::new();
+        let stats0 = Arc::new(Stats::default());
+        let stats1 = Arc::new(Stats::default());
+        let d0 = Reader::from_files_sharing(
+            &files,
+            &planes,
+            false,
+            0,
+            4,
+            stats0.clone(),
+            1,
+            true,
+            ThpAdvice::Default,
+            None,
+            &shared_scales,
+        )
+        .unwrap();
+        let d1 = Reader::from_files_sharing(
+            &files,
+            &planes,
+            false,
+            0,
+            4,
+            stats1.clone(),
+            1,
+            true,
+            ThpAdvice::Default,
+            None,
+            &shared_scales,
+        )
+        .unwrap();
+        assert_eq!(shared_scales.len(), 1);
+        match (&d0.data, &d1.data) {
+            (Data::Disk(a), Data::Disk(b)) => {
+                assert!(Arc::ptr_eq(
+                    a.resident_scales.as_ref().unwrap(),
+                    b.resident_scales.as_ref().unwrap(),
+                ));
+            }
+            _ => panic!("expected Data::Disk readers"),
+        }
+        assert_eq!(
+            stats0.resident_scale_bytes.load(Ordering::Relaxed),
+            planes.scales.as_ref().unwrap().resident_bytes().unwrap() as u64
+        );
+        assert_eq!(stats1.resident_scale_bytes.load(Ordering::Relaxed), 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_resident_scale_plane_deduplicates_and_charges_stats_once() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-scale-helper-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = vec![0u8; 4096 * 2];
+        for (idx, b) in bytes[4096..8192].iter_mut().enumerate() {
+            *b = ((idx * 11) % 251) as u8;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let files = [Arc::new(open_file(&path).unwrap())];
+        let scale_plane = Plane::single(0, 4096, 16 * 8, 8);
+
+        let shared_scales = ResidentPlanes::new();
+        let stats0 = Stats::default();
+        let stats1 = Stats::default();
+        let s0 = load_resident_scale_plane(
+            &files,
+            &scale_plane,
+            ThpAdvice::Default,
+            None,
+            &shared_scales,
+            &stats0,
+        )
+        .unwrap();
+        let s1 = load_resident_scale_plane(
+            &files,
+            &scale_plane,
+            ThpAdvice::Default,
+            None,
+            &shared_scales,
+            &stats1,
+        )
+        .unwrap();
+        assert_eq!(shared_scales.len(), 1);
+        assert!(Arc::ptr_eq(&s0, &s1));
+        assert_eq!(
+            stats0.resident_scale_bytes.load(Ordering::Relaxed),
+            scale_plane.resident_bytes().unwrap() as u64
+        );
+        assert_eq!(stats1.resident_scale_bytes.load(Ordering::Relaxed), 0);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Readable cache-entry names: `<platform>-tp<N>-<UTC timestamp>`.
+//! Readable cache-entry names: `<platform>-<layout>-<UTC timestamp>`.
 //!
 //! Names are display metadata only. Payload and core identities remain
 //! content hashes and signatures; renaming an entry never changes them.
@@ -189,6 +189,14 @@ pub fn candidate(platform: &str, tensor_parallel: u32, at: SystemTime) -> Option
     ))
 }
 
+/// Entry name when attention and experts each span the full rank group (`ranks >= 2`).
+pub fn dp_ep_candidate(platform: Option<&str>, ranks: u32, at: SystemTime) -> Option<String> {
+    let platform = platform
+        .filter(|p| PLATFORMS.contains(p))
+        .unwrap_or("unknown-device");
+    (ranks >= 2).then(|| format!("{platform}-dp{ranks}ep{ranks}-{}", utc_timestamp(at)))
+}
+
 /// Compatibility label for cores that lack an authenticated device identity.
 ///
 /// This does not widen [`candidate`]'s supported-device mapping. It keeps older
@@ -243,13 +251,11 @@ pub fn collision(base: &str, ordinal: u32) -> Option<String> {
 
 /// Parsed components of a timestamped cache entry name.
 ///
-/// Matches names produced by [`candidate`], [`deployment_candidate`],
-/// [`unknown_device_candidate`], and [`collision`]:
-/// `<platform>-tp<N>[+tp<M>...]-<YYYYMMDDHHMM>[-<ordinal>]`.
+/// Matches tensor-parallel sizes (including unions) and single DP/EP layouts,
+/// followed by a UTC timestamp and optional numeric collision ordinal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedVersion<'a> {
-    /// Platform and tensor-parallel build label (for example `gb202-tp1`,
-    /// `gb202-tp1+tp2`, or `unknown-device-tp1`).
+    /// Platform and layout, for example `gb202-tp1+tp2` or `gb202-dp4ep4`.
     pub build: &'a str,
     /// UTC minute-resolution timestamp (`YYYYMMDDHHMM`).
     pub timestamp: &'a str,
@@ -303,15 +309,17 @@ fn is_valid_build(build: &str) -> bool {
     if platform.is_empty() || deployments.is_empty() {
         return false;
     }
-    deployments.split('+').all(|segment| {
-        let Some(size) = segment.strip_prefix("tp") else {
-            return false;
-        };
-        !size.is_empty()
-            && !size.starts_with('0')
+    let valid_size = |size: &str, min: u32| {
+        !size.starts_with('0')
             && size.bytes().all(|byte| byte.is_ascii_digit())
-            && size.parse::<u32>().is_ok_and(|value| value > 0)
-    })
+            && size.parse::<u32>().is_ok_and(|value| value >= min)
+    };
+    if let Some((dp, ep)) = deployments.strip_prefix("dp").and_then(|s| s.split_once("ep")) {
+        return dp == ep && valid_size(dp, 2);
+    }
+    deployments
+        .split('+')
+        .all(|segment| segment.strip_prefix("tp").is_some_and(|s| valid_size(s, 1)))
 }
 
 /// Howard Hinnant's civil-from-days algorithm, for UTC fields only.
@@ -450,6 +458,17 @@ mod tests {
         );
         assert!(deployment_candidate(None, &[], at).is_none());
         assert!(deployment_candidate(Some("gb202"), &[0], at).is_none());
+        assert_eq!(
+            dp_ep_candidate(Some("gb202"), 4, at).as_deref(),
+            Some("gb202-dp4ep4-202610170923")
+        );
+        assert_eq!(
+            dp_ep_candidate(None, 2, at).as_deref(),
+            Some("unknown-device-dp2ep2-202610170923")
+        );
+        assert!(dp_ep_candidate(Some("gb202"), 0, at).is_none());
+        assert!(dp_ep_candidate(Some("gb202"), 1, at).is_none());
+        assert!(dp_ep_candidate(None, 1, at).is_none());
     }
 
     #[test]
@@ -492,6 +511,9 @@ mod tests {
         let unknown = parse_version("unknown-device-tp1+tp4-202610170923").unwrap();
         assert_eq!(unknown.build, "unknown-device-tp1+tp4");
         assert_eq!(unknown.ordinal, 1);
+        let dp_ep = parse_version("unknown-device-dp4ep4-202610170923-2").unwrap();
+        assert_eq!(dp_ep.build, "unknown-device-dp4ep4");
+        assert_eq!(dp_ep.order(), ("202610170923", 2));
 
         for invalid in [
             "custom-core",
@@ -500,6 +522,13 @@ mod tests {
             "gb10-tp0-202611282212",
             "gb10-tp01-202611282212",
             "gb10-tp1+-202611282212",
+            "gb202-dp4-202611282212",
+            "gb202-dp4ep-202611282212",
+            "gb202-dp0ep0-202611282212",
+            "gb202-dp1ep1-202611282212",
+            "unknown-device-dp1ep1-202611282212",
+            "gb202-dp04ep04-202611282212",
+            "gb202-dp4ep2-202611282212",
             "-tp1-202611282212",
             "my-tp-experiment-202611282212",
             "gb10-tp1-202611282212-1",

@@ -77,6 +77,7 @@ struct DescribeSections<'a> {
     preparation: Option<&'a wire::PreparationManifest>,
     rebuild: Option<&'a wire::RebuildManifest>,
     first_rank_max_active: Option<u64>,
+    world_size: usize,
     kv_page_bytes: u64,
     state_row_bytes: u64,
     max_pages: Option<u64>,
@@ -93,9 +94,12 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
         .ok_or_else(|| invalid("model core lacks a model contract"))?;
     let frontend = sections.frontend;
     let sampling = sections.sampling;
+    let parallelism =
+        super::preparation::parallelism_from_preparation(sections.preparation, sections.world_size)?;
     let mut value = json!({
-        // Preparation metadata is optional and never supplies serving policy. Cores
-        // without it, including version 4 exports, retain their complete serving contract.
+        // Preparation metadata is optional. Signed DP-EP topology parameters (`dp_ep`,
+        // `ep_hetero_recv_tokens`) select `ParallelismContract::DpEp` when present; absent
+        // preparation metadata (including version 4 exports) defaults to tensor parallelism.
         "preparation": sections.preparation.map(super::preparation::preparation_json),
         "rebuild": sections.rebuild,
         "model": {
@@ -160,6 +164,10 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "embedding_tables": g.embedding_tables,
         })).collect::<Vec<_>>(),
     });
+    if parallelism.is_dp_ep() {
+        value["model"]["parallelism"] = serde_json::to_value(parallelism)
+            .map_err(|error| invalid(format!("cannot serialize parallelism contract: {error}")))?;
+    }
     value["cache"]["kv_page_bytes"] = sections.kv_page_bytes.into();
     value["cache"]["state_row_bytes"] = sections.state_row_bytes.into();
     value["cache"]["max_pages"] = sections.max_pages.unwrap_or(contract.pages).into();
@@ -400,6 +408,10 @@ pub(super) fn describe_index(
         .enumerate()
         .map(|(i, bundle)| rank_json(rank.unwrap_or(i), bundle, options))
         .collect::<Result<Vec<_>>>()?;
+    let world_size = index
+        .cluster
+        .as_ref()
+        .map_or(index.ranks.len(), |c| c.world as usize);
     #[allow(deprecated)]
     let rebuild = index.rebuild.as_ref();
     describe_common(
@@ -414,6 +426,7 @@ pub(super) fn describe_index(
                 .first()
                 .and_then(|r| r.execution.as_ref())
                 .map(|e| e.max_active),
+            world_size,
             kv_page_bytes,
             state_row_bytes,
             max_pages,
@@ -504,6 +517,9 @@ pub(super) fn describe_payload(
             )
         })
         .collect::<Result<Vec<_>>>()?;
+    let world_size = crate::core::schema::effective_tensor_parallel(deployment)
+        .map(|w| w as usize)
+        .unwrap_or(selected_ranks.len());
     #[allow(deprecated)]
     let rebuild = deployment.rebuild.as_ref();
     let mut document = describe_common(
@@ -517,6 +533,7 @@ pub(super) fn describe_payload(
                 .first()
                 .and_then(|c| c.execution.as_ref())
                 .map(|e| e.max_active),
+            world_size,
             kv_page_bytes,
             state_row_bytes,
             max_pages,
@@ -1986,5 +2003,159 @@ mod tests {
             ext_repos[0]["commit_sha"],
             "0123456789abcdef0123456789abcdef01234567"
         );
+    }
+
+    #[test]
+    fn describe_emits_dp_ep_parallelism_and_omits_it_for_tp() {
+        let execution = wire::Execution {
+            max_active: 64,
+            ..Default::default()
+        };
+        let dp_ep_index = wire::ModelIndex {
+            contract: Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract::default()),
+                speculative_widths: vec![1, 2, 4],
+                speculative_token_capacity: 128,
+                ..Default::default()
+            }),
+            sampling_defaults: Some(wire::DefaultSamplingParameters::default()),
+            frontend: Some(wire::FrontendSettings::default()),
+            preparation: Some(wire::PreparationManifest {
+                version: 1,
+                parameters: vec![
+                    wire::PreparationParameter {
+                        key: "dp_ep".into(),
+                        scope: wire::PreparationParameterScope::Deployment as i32,
+                        value: Some(wire::PreparationValue {
+                            value: Some(wire::preparation_value::Value::BoolValue(true)),
+                        }),
+                    },
+                    wire::PreparationParameter {
+                        key: "ep_hetero_recv_tokens".into(),
+                        scope: wire::PreparationParameterScope::Deployment as i32,
+                        value: Some(wire::PreparationValue {
+                            value: Some(wire::preparation_value::Value::IntValue(8192)),
+                        }),
+                    },
+                ],
+                ..Default::default()
+            }),
+            ranks: (0..4)
+                .map(|_| wire::BundleIndex {
+                    execution: Some(execution.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let described = describe_index(&dp_ep_index, InspectionOptions::default(), None).unwrap();
+        assert_eq!(described["model"]["parallelism"]["mode"], "dp_ep");
+        assert_eq!(described["model"]["parallelism"]["world_size"], 4);
+        assert_eq!(
+            described["model"]["parallelism"]["ep_hetero_recv_tokens"],
+            8192
+        );
+
+        let mut malformed_dp_ep = dp_ep_index.clone();
+        malformed_dp_ep.preparation = Some(wire::PreparationManifest {
+            version: 1,
+            parameters: vec![wire::PreparationParameter {
+                key: "dp_ep".into(),
+                scope: wire::PreparationParameterScope::Deployment as i32,
+                value: Some(wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::StringValue("true".into())),
+                }),
+            }],
+            ..Default::default()
+        });
+        assert!(
+            describe_index(&malformed_dp_ep, InspectionOptions::default(), None).is_err(),
+            "verified describe must reject malformed dp_ep preparation metadata"
+        );
+
+        let tp_index = wire::ModelIndex {
+            preparation: None,
+            ranks: vec![wire::BundleIndex {
+                execution: Some(execution),
+                ..Default::default()
+            }],
+            ..dp_ep_index
+        };
+        let tp = describe_index(&tp_index, InspectionOptions::default(), None).unwrap();
+        assert!(tp["model"].get("parallelism").is_none());
+    }
+
+    #[test]
+    fn describe_payload_uses_deployment_rank_count_when_tensor_parallel_zero_and_single_rank_selected() {
+        use crate::core::schema::wire as pwire;
+        let deployment = pwire::DeploymentBody {
+            deployment_id: "gb202-tp4".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 0,
+            contract: Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract::default()),
+                ..Default::default()
+            }),
+            preparation: Some(wire::PreparationManifest {
+                version: 1,
+                parameters: vec![wire::PreparationParameter {
+                    key: "dp_ep".into(),
+                    scope: wire::PreparationParameterScope::Deployment as i32,
+                    value: Some(wire::PreparationValue {
+                        value: Some(wire::preparation_value::Value::BoolValue(true)),
+                    }),
+                }],
+                ..Default::default()
+            }),
+            ranks: (0..4)
+                .map(|rank| pwire::RankCommitment {
+                    rank,
+                    body_digest: vec![rank as u8; 32],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let rank0 = pwire::RankBody {
+            rank: 0,
+            deployment_id: "gb202-tp4".into(),
+            execution: Some(wire::Execution {
+                max_active: 64,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let core0 = super::super::format::Core {
+            resources: std::collections::HashMap::new(),
+            events: vec![],
+            architecture: [12, 0],
+            allocations: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: rank0.execution.clone(),
+            context: super::super::format::Context::default(),
+            strided_initializers: vec![],
+            external_extents: vec![],
+        };
+        let core_body = pwire::CoreBody {
+            model_identity: "org/dp4".into(),
+            hardware_identity: "gb202".into(),
+            frontend: Some(wire::FrontendSettings::default()),
+            sampling_defaults: Some(wire::DefaultSamplingParameters::default()),
+            ..Default::default()
+        };
+        let locations = pwire::LocationSet::default();
+        let described = describe_payload(
+            &core_body,
+            &deployment,
+            std::slice::from_ref(&rank0),
+            std::slice::from_ref(&core0),
+            &locations,
+            InspectionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(described["model"]["parallelism"]["mode"], "dp_ep");
+        assert_eq!(described["model"]["parallelism"]["world_size"], 4);
     }
 }

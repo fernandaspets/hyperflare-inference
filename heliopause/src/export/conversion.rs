@@ -711,12 +711,23 @@ fn converted_core_candidate(
     use helios_core::core::naming;
     let mut sizes = BTreeSet::new();
     let mut platform: Option<&str> = None;
+    let mut dp_ep_count = 0usize;
+    let mut tp_count = 0usize;
     for core in verified {
         let deployment = core
             .deployment()
             .ok_or_else(|| invalid("converted core lacks a deployment"))?;
         let tp = helios_core::core::schema::effective_tensor_parallel(deployment)
             .ok_or_else(|| invalid("converted core has a zero tensor-parallel size"))?;
+        let parallelism = helios_core::runtime_core::parallelism_from_preparation(
+            deployment.preparation.as_ref(),
+            tp as usize,
+        )?;
+        if parallelism.is_dp_ep() {
+            dp_ep_count += 1;
+        } else {
+            tp_count += 1;
+        }
         sizes.insert(tp);
         let hardware = core.core().hardware_identity.as_str();
         if naming::PLATFORMS.contains(&hardware) {
@@ -732,7 +743,16 @@ fn converted_core_candidate(
         }
     }
     let sizes: Vec<u32> = sizes.into_iter().collect();
-    helios_core::core::naming::deployment_candidate(platform, &sizes, at)
+    if dp_ep_count > 0 {
+        if tp_count > 0 || sizes.len() != 1 {
+            return Err(invalid(
+                "converted cores cannot combine DP-EP with other deployment layouts or sizes",
+            ));
+        }
+        return naming::dp_ep_candidate(platform, sizes[0], at)
+            .ok_or_else(|| invalid("DP-EP core naming requires at least two ranks"));
+    }
+    naming::deployment_candidate(platform, &sizes, at)
         .ok_or_else(|| invalid("converted core naming requires a tensor-parallel size"))
 }
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1740,6 +1760,184 @@ mod tests {
         .unwrap();
         let candidate = converted_core_candidate(&[verified], SystemTime::UNIX_EPOCH).unwrap();
         assert!(candidate.starts_with("gb202-tp2-"), "{candidate}");
+    }
+
+    #[test]
+    fn converted_core_candidate_names_dp_ep_deployment_and_rejects_malformed() {
+        use helios_core::core::{
+            PayloadId,
+            container::{self, Source, Writer},
+            protection::{self, EnvelopeBuilder, Selection, compress, sha256},
+            reader,
+            schema::{self, wire},
+        };
+        use helios_core::runtime_core::wire as rwire;
+        use prost::Message;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let make_verified = |preparation: Option<rwire::PreparationManifest>, world: u32| {
+            let scratch = tempfile::tempdir().unwrap();
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+            let publisher = helios_core::runtime_core::Publisher {
+                name: "test".into(),
+                namespace: "local-development".into(),
+                public_key,
+                development: true,
+            };
+            let (graph_stored, graph_meta) = compress(b"graph-bytes").unwrap();
+            let graph_id = PayloadId::of(&graph_stored);
+            let dep_id = format!("gb202-tp{world}");
+            let mut rank_bodies = Vec::new();
+            let mut commitments = Vec::new();
+            for rank in 0..world {
+                let rb = wire::RankBody {
+                    rank,
+                    deployment_id: dep_id.clone(),
+                    context: Some(Default::default()),
+                    allocations: vec![wire::Allocation {
+                        name: format!("device-{rank}"),
+                        nbytes: 4096,
+                        alignment: 4096,
+                        ..Default::default()
+                    }],
+                    resources: vec![wire::ExecutableResource {
+                        resource_id: rank as u64 + 1,
+                        kind: wire::ExecutableKind::Graph as i32,
+                        stored: Some(wire::PayloadSlice {
+                            payload_id: graph_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: graph_stored.len() as u64,
+                        }),
+                        decoded_nbytes: 11,
+                        chunk_nbytes: schema::MAX_CHUNK as u32,
+                        chunk_sha256: graph_meta.chunk_sha256.clone(),
+                    }],
+                    graphs: vec![wire::Graph {
+                        name: "decode".into(),
+                        resource: 0,
+                        node_count: 1,
+                        ..Default::default()
+                    }],
+                    payloads: vec![wire::PayloadDescriptor {
+                        id: graph_id.as_bytes().to_vec(),
+                        nbytes: graph_stored.len() as u64,
+                    }],
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                commitments.push(wire::RankCommitment {
+                    rank,
+                    body_digest: sha256(&rb).to_vec(),
+                });
+                rank_bodies.push(rb);
+            }
+            let dep = wire::DeploymentBody {
+                deployment_id: dep_id.clone(),
+                architecture: vec![12, 0],
+                tensor_parallel: world,
+                contract: Some(Default::default()),
+                preparation,
+                ranks: commitments,
+                payloads: vec![wire::PayloadDescriptor {
+                    id: graph_id.as_bytes().to_vec(),
+                    nbytes: graph_stored.len() as u64,
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let core = wire::CoreBody {
+                format_version: schema::FORMAT_VERSION,
+                core_id: vec![0x89; 32],
+                model_identity: "owner/dp-ep-convert".into(),
+                hardware_identity: "gb202".into(),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                deployments: vec![wire::DeploymentCommitment {
+                    deployment_id: dep_id.clone(),
+                    body_digest: sha256(&dep).to_vec(),
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let mut builder = EnvelopeBuilder::new(core, public_key, [0x89; 32]).unwrap();
+            builder.deployment(0, dep).unwrap();
+            for (rank, rb) in rank_bodies.into_iter().enumerate() {
+                builder.rank(0, rank as u32, rb).unwrap();
+            }
+            let envelope = builder.sign(&key).unwrap();
+            let locations = wire::LocationSet {
+                version: schema::FORMAT_VERSION,
+                locations: vec![wire::PayloadLocation {
+                    payload_id: graph_id.as_bytes().to_vec(),
+                    file: "graph.safetensors".into(),
+                    tensor: container::COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
+                }],
+                available_deployments: vec![dep_id],
+                external_repositories: vec![],
+            }
+            .encode_to_vec();
+            let primary = scratch.path().join("model.safetensors");
+            {
+                let mut out = std::fs::File::create(&primary).unwrap();
+                let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+                writer
+                    .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+                    .unwrap();
+                writer
+                    .add(reader::LOCATIONS, locations.len() as u64, Source::Bytes(locations))
+                    .unwrap();
+                writer.finish().unwrap();
+            }
+            let metadata = reader::Metadata::open(&primary).unwrap();
+            protection::verify_metadata(
+                &metadata,
+                std::slice::from_ref(&publisher),
+                Selection::Deployment {
+                    deployment: 0,
+                    rank: None,
+                },
+            )
+            .unwrap()
+        };
+
+        let dp_ep_prep = Some(rwire::PreparationManifest {
+            version: 1,
+            parameters: vec![rwire::PreparationParameter {
+                key: "dp_ep".into(),
+                scope: rwire::PreparationParameterScope::Deployment as i32,
+                value: Some(rwire::PreparationValue {
+                    value: Some(rwire::preparation_value::Value::BoolValue(true)),
+                }),
+            }],
+            ..Default::default()
+        });
+        let verified_dp = make_verified(dp_ep_prep, 4);
+        let candidate = converted_core_candidate(&[verified_dp], SystemTime::UNIX_EPOCH).unwrap();
+        assert!(candidate.starts_with("gb202-dp4ep4-"), "{candidate}");
+
+        let malformed_prep = Some(rwire::PreparationManifest {
+            version: 1,
+            parameters: vec![rwire::PreparationParameter {
+                key: "dp_ep".into(),
+                scope: rwire::PreparationParameterScope::Deployment as i32,
+                value: Some(rwire::PreparationValue {
+                    value: Some(rwire::preparation_value::Value::StringValue("true".into())),
+                }),
+            }],
+            ..Default::default()
+        });
+        let verified_bad = make_verified(malformed_prep, 4);
+        assert!(converted_core_candidate(&[verified_bad], SystemTime::UNIX_EPOCH).is_err());
     }
 
 }

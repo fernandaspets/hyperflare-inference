@@ -2341,6 +2341,7 @@ pub(super) struct LoadedModelDescriptor {
     pub contract: Option<wire::ServingContract>,
     pub sampling_defaults: Option<wire::DefaultSamplingParameters>,
     pub frontend: Option<wire::FrontendSettings>,
+    pub preparation: Option<wire::PreparationManifest>,
     pub assets: Vec<wire::Asset>,
     pub engram: Option<wire::Engram>,
 }
@@ -2358,6 +2359,7 @@ impl LoadedModelDescriptor {
             contract: index.contract,
             sampling_defaults: index.sampling_defaults,
             frontend: index.frontend,
+            preparation: index.preparation,
             assets: index.assets,
             engram: index.engram,
         };
@@ -2472,6 +2474,7 @@ fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Resu
         contract: deployment.contract.clone(),
         sampling_defaults: core.sampling_defaults.clone(),
         frontend: core.frontend.clone(),
+        preparation: deployment.preparation.clone(),
         assets,
         engram,
     })
@@ -2904,6 +2907,15 @@ impl PayloadAuthorizedCore {
             .verified()
             .deployment()
             .and_then(|deployment| deployment.cluster.clone())
+    }
+    pub(super) fn parallelism(&self) -> Result<crate::model::ParallelismContract> {
+        let Some(deployment) = self.source.authorized.verified().deployment() else {
+            return Ok(crate::model::ParallelismContract::Tp);
+        };
+        let world_size = crate::core::schema::effective_tensor_parallel(deployment)
+            .map(|w| w as usize)
+            .unwrap_or(self.cores.len());
+        super::preparation::parallelism_from_preparation(deployment.preparation.as_ref(), world_size)
     }
     pub(super) fn reserve_bytes(&self) -> u64 {
         self.source
