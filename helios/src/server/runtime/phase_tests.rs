@@ -14045,3 +14045,262 @@ fn worker_complete_and_health_fail_active_request_on_faulted_async_transfer() {
     );
     assert!(rank0.check_async_transfers().is_ok());
 }
+
+#[test]
+fn worker_pending_split_round_merges_proposal_confidence_and_timing() {
+    use crate::execution::{BufferDescriptor, Dtype, ExecutionTiming, InputBinding};
+    use crate::model::contract::{InputIndexing, ValueBinding, ValueSource};
+
+    let mut fixture = Fixture::new();
+    fixture.config.speculative_widths = vec![1, 8];
+    fixture.config.speculative_token_capacity = 16;
+    fixture.config.completion_token_capacity = 8;
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    manifest.completion_token_capacity = 8;
+    manifest
+        .graphs
+        .retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    fixture
+        .config
+        .contract
+        .graphs
+        .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+    let slots = manifest.request_capacity();
+    let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+    let mut next_addr = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(4096);
+    let mut next_host = manifest.input_frame_bytes.next_multiple_of(8);
+    let mut add_buf =
+        |name: &str, dtype: Dtype, shape: Vec<usize>, host: bool| -> Option<InputBinding> {
+            let mut strides = vec![1usize; shape.len()];
+            for i in (0..shape.len().saturating_sub(1)).rev() {
+                strides[i] = strides[i + 1] * shape[i + 1];
+            }
+            let nbytes = shape.iter().product::<usize>() * dtype.size();
+            manifest.buffers.push(BufferDescriptor {
+                name: name.into(),
+                address: next_addr,
+                nbytes,
+                dtype,
+                shape,
+                strides,
+            });
+            next_addr = (next_addr + nbytes).next_multiple_of(4096);
+            if host {
+                let offset = next_host.next_multiple_of(dtype.size());
+                next_host = (offset + nbytes).next_multiple_of(8);
+                manifest.input_frame_bytes = next_host;
+                Some(InputBinding {
+                    buffer_name: name.into(),
+                    host_offset: offset,
+                    nbytes,
+                })
+            } else {
+                None
+            }
+        };
+    let prefix_binding =
+        add_buf("speculative_prefix_limits", Dtype::Int32, vec![slots], true).unwrap();
+    let _ = add_buf("proposal_confidence", Dtype::Float32, vec![2, slots, 7], false);
+    let _ = add_buf("packed_grammar_drafts", Dtype::Int32, vec![slots, 7], false);
+    let mask_binding =
+        add_buf("packed_grammar_mask", Dtype::Int32, vec![slots, 8, vocab_words], true).unwrap();
+
+    let template = manifest
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 1 && g.token_capacity == 1)
+        .unwrap()
+        .clone();
+    let template_sem = fixture.config.contract.graph(&template.name).unwrap().clone();
+    let make_bindings = |with_mask: bool| {
+        let mut b: Vec<_> = template
+            .input_bindings
+            .iter()
+            .filter(|b| b.buffer_name != "query_lengths")
+            .cloned()
+            .collect();
+        b.push(prefix_binding.clone());
+        if with_mask {
+            b.push(mask_binding.clone());
+        }
+        b
+    };
+    let make_sem = |name: String| {
+        let mut s = template_sem.clone();
+        s.graph = name;
+        s.inputs.retain(|i| i.source != ValueSource::QueryLength);
+        s.inputs.push(ValueBinding {
+            buffer: "speculative_prefix_limits".into(),
+            source: ValueSource::SpeculativePrefixLimit,
+            indexing: InputIndexing::SubmissionRow,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+        s
+    };
+    let prop_idx = manifest.graphs.len();
+    let mut prop = template.clone();
+    prop.name = "packed-proposal1x8-drafts7".into();
+    prop.token_capacity = 8;
+    prop.draft_tokens = 7;
+    prop.packed_token_capacity = 1;
+    prop.confidence_width = 7;
+    prop.input_bindings = make_bindings(false);
+    manifest.graphs.push(prop);
+    fixture
+        .config
+        .contract
+        .graphs
+        .push(make_sem("packed-proposal1x8-drafts7".into()));
+    let verify_idx = manifest.graphs.len();
+    let mut verify = template.clone();
+    verify.name = "packed-verify1x8-drafts7-tokens2".into();
+    verify.token_capacity = 8;
+    verify.draft_tokens = 7;
+    verify.packed_token_capacity = 2;
+    verify.confidence_width = 0;
+    verify.input_bindings = make_bindings(true);
+    manifest.graphs.push(verify);
+    fixture
+        .config
+        .contract
+        .graphs
+        .push(make_sem("packed-verify1x8-drafts7-tokens2".into()));
+    for (i, g) in manifest.graphs.iter_mut().enumerate() {
+        g.handle = i + 1;
+    }
+
+    let split_catalog = super::super::split_speculative::SplitCatalog::from_manifest(&manifest);
+    assert_eq!(split_catalog.packed_grammar_width(), 8);
+    let mut scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+    )
+    .unwrap();
+    scheduler.graph_durations(&manifest.graphs).unwrap();
+    scheduler
+        .enable_speculation(&fixture.config.speculative_widths)
+        .unwrap();
+    scheduler
+        .set_packed_grammar_width(split_catalog.packed_grammar_width())
+        .unwrap();
+    scheduler
+        .speculative_graphs(
+            &manifest
+                .graphs
+                .iter()
+                .filter(|g| g.kind == GraphKind::Speculative && !manifest.is_split_proposal(g))
+                .map(|g| (g.batch_capacity, g.token_capacity))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, _generation) = fixture.incoming(vec![1; 8], 16);
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        receiver,
+        4,
+    );
+    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    worker.split_catalog = split_catalog;
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+    let mut seq = 0u64;
+    let spec_plan = loop {
+        seq += 1;
+        assert!(seq < 16);
+        let (plan, _) = worker.plan().unwrap();
+        let step = plan.unwrap();
+        if step.kind == GraphKind::Speculative {
+            break step;
+        }
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let frame = completion(
+            &worker,
+            &step,
+            seq,
+            step.kind.is_prefill().then_some(0),
+        );
+        worker.complete(step.kind, frame).unwrap();
+    };
+    let mut prop_plan = spec_plan.clone();
+    worker.scheduler.prepare_step_pages(&mut prop_plan).unwrap();
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        worker.inputs.as_mut().unwrap(),
+        worker.config,
+        &worker.scheduler,
+        &prop_plan,
+        &worker.admissions,
+        prop_idx,
+        &[],
+    )
+    .unwrap();
+    let verify_plan = worker
+        .scheduler
+        .retarget_split_verify(&prop_plan, 1, 7, 2)
+        .unwrap();
+    worker.scheduler.commit(&verify_plan, Fence(seq)).unwrap();
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        worker.inputs.as_mut().unwrap(),
+        worker.config,
+        &worker.scheduler,
+        &verify_plan,
+        &worker.admissions,
+        verify_idx,
+        &[],
+    )
+    .unwrap();
+
+    let mut proposal_timing = ExecutionTiming::default();
+    proposal_timing.gpu_ns[0] = Some(300_000);
+    proposal_timing.wall_ns = 350_000;
+    worker.pending_split = Some(super::PendingSplitRound {
+        fence: Fence(seq),
+        confidence: vec![vec![0.8; 7]; slots],
+        proposal_timing,
+    });
+    let mut frame = completion(&worker, &verify_plan, seq, Some(2));
+    frame.graph_index = verify_idx;
+    frame.proposal_confidence = None; // Must be filled from pending_split before scheduler completion.
+    frame.timing.gpu_ns[0] = Some(700_000);
+    frame.timing.wall_ns = 750_000;
+    let lane = &verify_plan.lanes[0];
+    let rec = &mut frame.records[lane.request.slot as usize];
+    rec.consumed_tokens = lane.start_position as i64 + 2;
+    rec.generated_tokens = 3;
+    rec.token_id = 3;
+    rec.vector = Some(crate::execution::TokenVector {
+        emitted_count: 2,
+        offered_drafts: 1,
+        accepted_drafts: 1,
+        copy_offered_mask: 0,
+        model_reserved: -1,
+        draft_cache_consumed: lane.start_position as i64 + 1,
+        verification_width: 8,
+        tokens: vec![2, 3, -1, -1, -1, -1, -1, -1],
+    });
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert!(worker.pending_split.is_none());
+    assert_eq!(
+        worker.scheduler.speculative_duration_ns(1, 8, 7, 2),
+        Some(1_000_000),
+        "merged split round timing (300us proposal + 700us verify = 1ms) must be observed"
+    );
+}

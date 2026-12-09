@@ -8,6 +8,7 @@
 //! lockstep wave election, and cross-rank coordinator.
 
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
@@ -17,7 +18,7 @@ use std::{
 
 use crate::{
     Error, Result,
-    execution::{CollectiveClass, ExecutionManifest, GraphKind, SamplingMode},
+    execution::{CollectiveClass, ExecutionManifest, GraphKind, SamplingMode, SpeculativeRole},
     model::ParallelismContract,
 };
 
@@ -31,6 +32,63 @@ const MAX_PREFILL_WAIT_WAVES: usize = 3;
 /// Maximum consecutive waves ready decode may be deferred behind prefill.
 const MAX_DECODE_WAIT_WAVES: usize = 2;
 
+/// One phase-2 verification entry inside a DP-EP split speculative ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DpEpVerifyEntry {
+    pub graph_index: usize,
+    pub packed_token_capacity: usize,
+    pub binds_packed_grammar_mask: bool,
+}
+
+/// Per-rank phase-2 Wide split verification assignment agreed at the midpoint barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DpEpSplitVerifyAction {
+    /// Active rank verifies its buffered proposal using `entry` from the active ladder.
+    Verify(DpEpVerifyEntry),
+    /// Idle rank executes `graph_index` with zero live rows (`zero_live_full_main` in
+    /// heterogeneous waves, or the fleet-wide verifier graph in homogeneous waves).
+    ZeroLive { graph_index: usize },
+}
+
+/// Authoritative Narrow-mode phase-2 split verification bundle broadcast by rank 0 at the
+/// midpoint barrier so every rank consumes identical verifier geometry, confidence, and
+/// draft token IDs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NarrowSplitVerifyAgreement {
+    pub entry: DpEpVerifyEntry,
+    pub confidence: Vec<Vec<f32>>,
+    pub packed_grammar_drafts: Option<Vec<Vec<i32>>>,
+}
+
+/// Paired phase-1 proposal and sorted phase-2 verifiers discovered from the manifest
+/// within one graph family (`is_narrow = false` for wide, `is_narrow = true` for narrow).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DpEpSplitLadder {
+    pub is_narrow: bool,
+    pub batch_capacity: usize,
+    pub token_capacity: usize,
+    pub draft_tokens: usize,
+    pub proposal_graph: usize,
+    /// Sorted strictly ascending by `packed_token_capacity`.
+    pub verifiers: Vec<DpEpVerifyEntry>,
+}
+
+impl DpEpSplitLadder {
+    /// Returns the verifier entry whose `packed_token_capacity` is the tightest
+    /// cover for `target_tokens` (clamped to the ladder's maximum verifier capacity).
+    pub fn verifier_for_demand(&self, target_tokens: usize) -> DpEpVerifyEntry {
+        self.verifiers
+            .iter()
+            .copied()
+            .find(|entry| entry.packed_token_capacity >= target_tokens)
+            .unwrap_or_else(|| *self.verifiers.last().unwrap())
+    }
+
+    pub fn max_packed_token_capacity(&self) -> usize {
+        self.verifiers.last().unwrap().packed_token_capacity
+    }
+}
+
 /// Per-graph collective metadata derived solely from [`ExecutionManifest`] and
 /// [`ParallelismContract`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +96,8 @@ pub(crate) struct DpEpGraphInfo {
     pub index: usize,
     pub kind: GraphKind,
     pub collective_class: CollectiveClass,
+    pub role: Option<SpeculativeRole>,
+    pub binds_packed_grammar_mask: bool,
     pub batch_capacity: usize,
     pub token_capacity: usize,
     pub packed_token_capacity: usize,
@@ -60,6 +120,7 @@ pub(crate) struct DpEpCatalog {
     pub graphs: Vec<DpEpGraphInfo>,
     pub wide_indices: Vec<usize>,
     pub narrow_indices: Vec<usize>,
+    pub split_ladders: Vec<DpEpSplitLadder>,
     pub zero_live_full_main: Option<usize>,
     pub zero_live_encoder: Option<usize>,
     /// True when the wide catalog contains at least one packed `Prefill` graph with no
@@ -99,6 +160,9 @@ impl DpEpCatalog {
         let mut graphs = Vec::with_capacity(manifest.graphs.len());
         let mut wide_indices = Vec::new();
         let mut narrow_indices = Vec::new();
+        let mut split_proposals: BTreeMap<(bool, usize, usize, usize), usize> = BTreeMap::new();
+        let mut split_verifiers: BTreeMap<(bool, usize, usize, usize), Vec<DpEpVerifyEntry>> =
+            BTreeMap::new();
         for (index, graph) in manifest.graphs.iter().enumerate() {
             // Compile-time guard: DP-EP wave election assumes general sampling graphs.
             // Any future non-General variant must be explicitly handled or rejected here.
@@ -106,11 +170,20 @@ impl DpEpCatalog {
                 SamplingMode::General => {}
             }
             let collective_class = manifest.collective_class(graph);
+            let role = manifest.speculative_role(graph);
+            let binds_packed_grammar_mask = graph
+                .input_bindings
+                .iter()
+                .any(|binding| binding.buffer_name == "packed_grammar_mask");
             let packed_prefill =
                 matches!(graph.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
                     && graph.batch_capacity >= 2
                     && graph.packed_token_capacity > 0;
-            let effective_tokens = graph.packed_tokens();
+            let effective_tokens = if role == Some(SpeculativeRole::SplitProposal) {
+                graph.batch_capacity.saturating_mul(graph.token_capacity)
+            } else {
+                graph.packed_tokens()
+            };
             // Derive single-strip eligibility solely from prepared metadata; fail closed
             // when strip capacity is undeclared (`ep_max_local_tokens == 0`).
             let single_strip = ep_max_local_tokens > 0 && effective_tokens <= ep_max_local_tokens;
@@ -120,10 +193,34 @@ impl DpEpCatalog {
             } else {
                 wide_indices.push(index);
             }
+            let split_key = (
+                is_narrow,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+            );
+            match role {
+                Some(SpeculativeRole::SplitProposal) => {
+                    split_proposals.entry(split_key).or_insert(index);
+                }
+                Some(SpeculativeRole::SplitVerify) => {
+                    split_verifiers
+                        .entry(split_key)
+                        .or_default()
+                        .push(DpEpVerifyEntry {
+                            graph_index: index,
+                            packed_token_capacity: graph.packed_token_capacity,
+                            binds_packed_grammar_mask,
+                        });
+                }
+                _ => {}
+            }
             graphs.push(DpEpGraphInfo {
                 index,
                 kind: graph.kind,
                 collective_class,
+                role,
+                binds_packed_grammar_mask,
                 batch_capacity: graph.batch_capacity,
                 token_capacity: graph.token_capacity,
                 packed_token_capacity: graph.packed_token_capacity,
@@ -142,11 +239,33 @@ impl DpEpCatalog {
         if dp_ep_narrow_max_fleet_concurrency == 0 && !narrow_indices.is_empty() {
             return Err("pure DP-EP deployment contains narrow-* graphs without dp_ep_narrow_max_fleet_concurrency > 0".into());
         }
+        let mut split_ladders = Vec::new();
+        for (key, proposal_graph) in split_proposals {
+            let Some(mut entries) = split_verifiers.remove(&key) else {
+                continue;
+            };
+            entries.sort_by_key(|entry| (entry.packed_token_capacity, entry.graph_index));
+            entries.dedup_by_key(|entry| entry.packed_token_capacity);
+            if !entries.is_empty() {
+                split_ladders.push(DpEpSplitLadder {
+                    is_narrow: key.0,
+                    batch_capacity: key.1,
+                    token_capacity: key.2,
+                    draft_tokens: key.3,
+                    proposal_graph,
+                    verifiers: entries,
+                });
+            }
+        }
         let zero_live_full_main = graphs
             .iter()
             .filter(|g| {
                 !g.is_narrow
                     && g.kind != GraphKind::ScoredPrefill
+                    && !matches!(
+                        g.role,
+                        Some(SpeculativeRole::SplitProposal | SpeculativeRole::SplitVerify)
+                    )
                     && g.collective_class == CollectiveClass::FullMainOnly
                     && g.single_strip
             })
@@ -157,6 +276,10 @@ impl DpEpCatalog {
             .filter(|g| {
                 !g.is_narrow
                     && g.kind != GraphKind::ScoredPrefill
+                    && !matches!(
+                        g.role,
+                        Some(SpeculativeRole::SplitProposal | SpeculativeRole::SplitVerify)
+                    )
                     && g.collective_class == CollectiveClass::EncoderOnly
                     && g.single_strip
             })
@@ -215,6 +338,7 @@ impl DpEpCatalog {
             graphs,
             wide_indices,
             narrow_indices,
+            split_ladders,
             zero_live_full_main,
             zero_live_encoder,
             has_standalone_packed_prefill,
@@ -299,6 +423,87 @@ impl DpEpCatalog {
             })
             .min_by_key(|g| (g.batch_capacity, g.index))
             .map(|g| g.index)
+    }
+
+    pub fn split_ladder(
+        &self,
+        is_narrow: bool,
+        batch_capacity: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+    ) -> Option<&DpEpSplitLadder> {
+        self.split_ladders.iter().find(|ladder| {
+            ladder.is_narrow == is_narrow
+                && ladder.batch_capacity == batch_capacity
+                && ladder.token_capacity == token_capacity
+                && ladder.draft_tokens == draft_tokens
+        })
+    }
+
+    pub fn split_ladder_covering(
+        &self,
+        is_narrow: bool,
+        min_lanes: usize,
+        want_width: usize,
+    ) -> Option<&DpEpSplitLadder> {
+        self.split_ladders
+            .iter()
+            .filter(|ladder| {
+                ladder.is_narrow == is_narrow
+                    && ladder.batch_capacity >= min_lanes
+                    && ladder.token_capacity >= want_width
+            })
+            .min_by_key(|ladder| {
+                (
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    std::cmp::Reverse(ladder.draft_tokens),
+                    ladder.proposal_graph,
+                )
+            })
+            .or_else(|| {
+                self.split_ladders
+                    .iter()
+                    .filter(|ladder| {
+                        ladder.is_narrow == is_narrow && ladder.batch_capacity >= min_lanes
+                    })
+                    .max_by_key(|ladder| {
+                        (
+                            ladder.token_capacity,
+                            ladder.draft_tokens,
+                            std::cmp::Reverse(ladder.batch_capacity),
+                            std::cmp::Reverse(ladder.proposal_graph),
+                        )
+                    })
+            })
+            .or_else(|| {
+                self.split_ladders
+                    .iter()
+                    .filter(|ladder| {
+                        ladder.is_narrow == is_narrow && ladder.token_capacity >= want_width
+                    })
+                    .max_by_key(|ladder| {
+                        (
+                            ladder.batch_capacity,
+                            std::cmp::Reverse(ladder.token_capacity),
+                            ladder.draft_tokens,
+                            std::cmp::Reverse(ladder.proposal_graph),
+                        )
+                    })
+            })
+            .or_else(|| {
+                self.split_ladders
+                    .iter()
+                    .filter(|ladder| ladder.is_narrow == is_narrow)
+                    .max_by_key(|ladder| {
+                        (
+                            ladder.batch_capacity,
+                            ladder.token_capacity,
+                            ladder.draft_tokens,
+                            std::cmp::Reverse(ladder.proposal_graph),
+                        )
+                    })
+            })
     }
 }
 
@@ -413,6 +618,14 @@ pub(crate) struct DecodeProposal {
     pub lanes: usize,
 }
 
+/// A rank's candidate two-phase split speculative decode proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SplitDecodeProposal {
+    pub lanes: usize,
+    pub width: usize,
+    pub drafts: usize,
+}
+
 /// A rank's candidate prefill (single-lane or packed multi-request) graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PrefillProposal {
@@ -426,6 +639,7 @@ pub(crate) struct PrefillProposal {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DpEpRankProposal {
     pub decode: Option<DecodeProposal>,
+    pub split_decode: Option<SplitDecodeProposal>,
     pub width_one_decode: Option<DecodeProposal>,
     pub prefill: Option<PrefillProposal>,
     pub prefill_wait_waves: usize,
@@ -494,6 +708,15 @@ pub(crate) enum NarrowStep {
     Compute {
         graph_index: usize,
         packed_prefill: bool,
+        plan: crate::scheduler::LockedStepPlan,
+    },
+    /// Lockstep two-phase narrow split speculative round (`narrow-packed-proposal*` ->
+    /// rank-0 verifier midpoint broadcast -> `narrow-packed-verify*`).
+    SplitSpeculative {
+        batch_capacity: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        proposal_graph: usize,
         plan: crate::scheduler::LockedStepPlan,
     },
 }
@@ -669,6 +892,15 @@ pub(crate) enum DpEpWaveDecision {
         class: CollectiveClass,
         actions: Vec<DpEpRankAction>,
     },
+    /// Two-phase wide split speculative wave (`packed-proposal*` -> midpoint token-budget
+    /// agreement -> `packed-verify*`).
+    SplitSpeculative {
+        batch_capacity: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        proposal_graph: usize,
+        active_ranks: Vec<bool>,
+    },
     /// Homogeneous collective wave where every rank launches `graph_index` (active ranks
     /// pack live lanes, idle ranks pack zero-live).
     Homogeneous { graph_index: usize },
@@ -684,7 +916,8 @@ pub(crate) fn decide_dp_ep_wave(
         return DpEpWaveDecision::Stop;
     }
     let any_prefill = proposals.iter().any(|p| p.prefill.is_some());
-    let any_decode = proposals.iter().any(|p| p.decode.is_some());
+    let any_split = proposals.iter().any(|p| p.split_decode.is_some());
+    let any_decode = any_split || proposals.iter().any(|p| p.decode.is_some());
     if !any_prefill && !any_decode {
         return DpEpWaveDecision::Idle;
     }
@@ -697,7 +930,7 @@ pub(crate) fn decide_dp_ep_wave(
         .unwrap_or(0);
     let max_decode_wait = proposals
         .iter()
-        .filter(|p| p.decode.is_some())
+        .filter(|p| p.split_decode.is_some() || p.decode.is_some())
         .map(|p| p.decode_wait_waves)
         .max()
         .unwrap_or(0);
@@ -785,6 +1018,36 @@ pub(crate) fn decide_dp_ep_wave(
         };
     }
 
+    if any_split {
+        let max_lanes = proposals
+            .iter()
+            .filter_map(|p| {
+                p.split_decode
+                    .map(|s| s.lanes)
+                    .or_else(|| p.decode.map(|d| d.lanes))
+            })
+            .max()
+            .unwrap_or(1);
+        let want_width = proposals
+            .iter()
+            .filter_map(|p| p.split_decode.map(|s| s.width))
+            .max()
+            .unwrap_or(1);
+        if let Some(ladder) = catalog.split_ladder_covering(false, max_lanes, want_width) {
+            let active_ranks = proposals
+                .iter()
+                .map(|p| p.split_decode.is_some() || p.decode.is_some())
+                .collect();
+            return DpEpWaveDecision::SplitSpeculative {
+                batch_capacity: ladder.batch_capacity,
+                token_capacity: ladder.token_capacity,
+                draft_tokens: ladder.draft_tokens,
+                proposal_graph: ladder.proposal_graph,
+                active_ranks,
+            };
+        }
+    }
+
     let win_decode = proposals
         .iter()
         .enumerate()
@@ -834,6 +1097,13 @@ struct CoordState {
     prepare_generation: u64,
     prepare_arrived: usize,
     prepare_arrived_ranks: Vec<bool>,
+    midpoint_generation: u64,
+    midpoint_arrived: usize,
+    midpoint_arrived_ranks: Vec<bool>,
+    midpoint_verify_choices: Vec<Option<DpEpVerifyEntry>>,
+    midpoint_wide_actions: Option<Vec<DpEpSplitVerifyAction>>,
+    midpoint_narrow_choice: Option<NarrowSplitVerifyAgreement>,
+    midpoint_narrow_agreed: Option<NarrowSplitVerifyAgreement>,
 }
 
 /// Lockstep cross-rank barrier and cooperative wake coordinator for in-process DP-EP ranks.
@@ -883,6 +1153,13 @@ impl DpEpCoordinator {
                 prepare_generation: 0,
                 prepare_arrived: 0,
                 prepare_arrived_ranks: vec![false; w],
+                midpoint_generation: 0,
+                midpoint_arrived: 0,
+                midpoint_arrived_ranks: vec![false; w],
+                midpoint_verify_choices: vec![None; w],
+                midpoint_wide_actions: None,
+                midpoint_narrow_choice: None,
+                midpoint_narrow_agreed: None,
             }),
             condvar: Condvar::new(),
             aborted: AtomicBool::new(false),
@@ -1493,6 +1770,239 @@ impl DpEpCoordinator {
         }
         Ok(())
     }
+
+    /// Exchanges round-`t` Wide-mode phase-2 split verification choices across all `W` ranks
+    /// after phase 1 (`SplitProposal`) completes and returns this rank's agreed action.
+    ///
+    /// Permits heterogeneous per-rank verification from `ladder` plus `zero_live_full_main`
+    /// on idle ranks strictly when `ep_max_local_tokens > 0`, `ep_hetero_recv_tokens > 0`,
+    /// `zero_live_full_main` is declared, every active rank's chosen verifier is single-strip
+    /// `FullMainOnly`, and total cross-rank tokens fit within `ep_hetero_recv_tokens`.
+    /// Otherwise fails closed to homogeneous verification using the largest active verifier.
+    pub fn agree_split_verify(
+        &self,
+        rank: usize,
+        ladder: &DpEpSplitLadder,
+        rank_choice: Option<DpEpVerifyEntry>,
+    ) -> Result<DpEpSplitVerifyAction> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        if ladder.is_narrow || ladder.verifiers.is_empty() {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP wide split verify barrier requires a non-empty wide split ladder",
+            );
+            self.abort(err.clone());
+            return Err(err);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.midpoint_arrived_ranks[rank] {
+            return Err("DP-EP rank entered split verify barrier twice in one generation".into());
+        }
+        if let Some(choice) = rank_choice
+            && !ladder.verifiers.contains(&choice)
+        {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP wide split verify choice is not a member of the active wide ladder",
+            );
+            state.aborted.get_or_insert_with(|| err.clone());
+            self.aborted.store(true, Ordering::Release);
+            state.midpoint_arrived_ranks.fill(false);
+            state.midpoint_arrived = 0;
+            state.midpoint_verify_choices.fill(None);
+            state.midpoint_wide_actions = None;
+            state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Err(err);
+        }
+        let generation = state.midpoint_generation;
+        state.midpoint_arrived_ranks[rank] = true;
+        state.midpoint_verify_choices[rank] = rank_choice;
+        state.midpoint_arrived += 1;
+        if state.midpoint_arrived == self.catalog.world_size {
+            let choices: Vec<Option<DpEpVerifyEntry>> = state
+                .midpoint_verify_choices
+                .iter_mut()
+                .map(Option::take)
+                .collect();
+            let can_hetero = self.catalog.ep_max_local_tokens > 0
+                && self.catalog.ep_hetero_recv_tokens > 0
+                && self.catalog.zero_live_full_main.is_some()
+                && choices.iter().flatten().all(|entry| {
+                    let info = self.catalog.graph(entry.graph_index);
+                    info.collective_class == CollectiveClass::FullMainOnly && info.single_strip
+                });
+            let hetero_actions = if can_hetero {
+                let zero_graph = self.catalog.zero_live_full_main.unwrap();
+                let zero_tokens = self.catalog.graph(zero_graph).effective_tokens;
+                let total_tokens: usize = choices
+                    .iter()
+                    .map(|choice| match choice {
+                        Some(entry) => self.catalog.graph(entry.graph_index).effective_tokens,
+                        None => zero_tokens,
+                    })
+                    .fold(0usize, usize::saturating_add);
+                (total_tokens <= self.catalog.ep_hetero_recv_tokens).then(|| {
+                    choices
+                        .iter()
+                        .map(|choice| match choice {
+                            Some(entry) => DpEpSplitVerifyAction::Verify(*entry),
+                            None => DpEpSplitVerifyAction::ZeroLive {
+                                graph_index: zero_graph,
+                            },
+                        })
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                None
+            };
+            let actions: Vec<DpEpSplitVerifyAction> = hetero_actions.unwrap_or_else(|| {
+                let max_demand = choices
+                    .iter()
+                    .flatten()
+                    .map(|e| e.packed_token_capacity)
+                    .max()
+                    .unwrap_or(0);
+                let agreed = ladder.verifier_for_demand(max_demand);
+                choices
+                    .iter()
+                    .map(|choice| match choice {
+                        Some(_) => DpEpSplitVerifyAction::Verify(agreed),
+                        None => DpEpSplitVerifyAction::ZeroLive {
+                            graph_index: agreed.graph_index,
+                        },
+                    })
+                    .collect()
+            });
+            let mine = actions[rank];
+            state.midpoint_arrived_ranks.fill(false);
+            state.midpoint_arrived = 0;
+            state.midpoint_wide_actions = Some(actions);
+            state.midpoint_generation = generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Ok(mine);
+        }
+        while state.midpoint_generation == generation {
+            if let Some(err) = &state.aborted {
+                return Err(err.clone());
+            }
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        Ok(state.midpoint_wide_actions.as_ref().unwrap()[rank])
+    }
+
+    /// Broadcasts rank 0's authoritative Narrow-mode phase-2 verifier choice, proposal
+    /// confidence, and optional `packed_grammar_drafts` across all `W` ranks after lockstep
+    /// `narrow-packed-proposal*` completes so timing or floating-point drift across ranks
+    /// cannot launch mismatched `narrow-packed-verify*` graphs or divergent grammar masks.
+    pub fn agree_narrow_split_verify(
+        &self,
+        rank: usize,
+        ladder: &DpEpSplitLadder,
+        rank0_agreement: Option<NarrowSplitVerifyAgreement>,
+    ) -> Result<NarrowSplitVerifyAgreement> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        if !ladder.is_narrow || ladder.verifiers.is_empty() {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP narrow split verify barrier requires a non-empty narrow split ladder",
+            );
+            self.abort(err.clone());
+            return Err(err);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.midpoint_arrived_ranks[rank] {
+            return Err(
+                "DP-EP rank entered narrow split verify barrier twice in one generation".into(),
+            );
+        }
+        if (rank == 0) != rank0_agreement.is_some() {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                format!(
+                    "DP-EP narrow split verify choice polarity mismatch on rank {rank}"
+                ),
+            );
+            state.aborted.get_or_insert_with(|| err.clone());
+            self.aborted.store(true, Ordering::Release);
+            state.midpoint_arrived_ranks.fill(false);
+            state.midpoint_arrived = 0;
+            state.midpoint_narrow_choice = None;
+            state.midpoint_narrow_agreed = None;
+            state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Err(err);
+        }
+        if let Some(agreement) = rank0_agreement {
+            if !ladder.verifiers.contains(&agreement.entry) {
+                let err = crate::Error::execution(
+                    crate::ExecutionError::State,
+                    "DP-EP narrow split verify choice is not a member of the active narrow ladder",
+                );
+                state.aborted.get_or_insert_with(|| err.clone());
+                self.aborted.store(true, Ordering::Release);
+                state.midpoint_arrived_ranks.fill(false);
+                state.midpoint_arrived = 0;
+                state.midpoint_narrow_choice = None;
+                state.midpoint_narrow_agreed = None;
+                state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
+                self.condvar.notify_all();
+                return Err(err);
+            }
+            state.midpoint_narrow_choice = Some(agreement);
+        }
+        let generation = state.midpoint_generation;
+        state.midpoint_arrived_ranks[rank] = true;
+        state.midpoint_arrived += 1;
+        if state.midpoint_arrived == self.catalog.world_size {
+            let agreed = match state.midpoint_narrow_choice.take() {
+                Some(bundle) => bundle,
+                None => {
+                    let err = crate::Error::execution(
+                        crate::ExecutionError::State,
+                        "DP-EP narrow split verify barrier completed without rank 0 choice",
+                    );
+                    state.aborted.get_or_insert_with(|| err.clone());
+                    self.aborted.store(true, Ordering::Release);
+                    state.midpoint_arrived_ranks.fill(false);
+                    state.midpoint_arrived = 0;
+                    state.midpoint_narrow_agreed = None;
+                    state.midpoint_generation = generation.wrapping_add(1);
+                    self.condvar.notify_all();
+                    return Err(err);
+                }
+            };
+            state.midpoint_arrived_ranks.fill(false);
+            state.midpoint_arrived = 0;
+            state.midpoint_narrow_agreed = Some(agreed.clone());
+            state.midpoint_generation = generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Ok(agreed);
+        }
+        while state.midpoint_generation == generation {
+            if let Some(err) = &state.aborted {
+                return Err(err.clone());
+            }
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        Ok(state.midpoint_narrow_agreed.clone().unwrap())
+    }
 }
 
 #[cfg(test)]
@@ -1995,6 +2505,7 @@ mod tests {
                 }),
                 prefill_wait_waves: 0,
                 decode_wait_waves: 100,
+                ..Default::default()
             },
             DpEpRankProposal {
                 prefill: Some(PrefillProposal {
@@ -2013,6 +2524,7 @@ mod tests {
                 }),
                 prefill_wait_waves: 100,
                 decode_wait_waves: 100,
+                ..Default::default()
             },
             DpEpRankProposal::default(),
             DpEpRankProposal::default(),
@@ -2064,6 +2576,7 @@ mod tests {
                     }),
                     prefill_wait_waves: pf_wait[0],
                     decode_wait_waves: dec_wait[0],
+                    ..Default::default()
                 },
                 DpEpRankProposal {
                     prefill: Some(PrefillProposal {
@@ -2082,6 +2595,7 @@ mod tests {
                     }),
                     prefill_wait_waves: pf_wait[1],
                     decode_wait_waves: dec_wait[1],
+                    ..Default::default()
                 },
                 DpEpRankProposal {
                     prefill: Some(PrefillProposal {
@@ -2100,6 +2614,7 @@ mod tests {
                     }),
                     prefill_wait_waves: pf_wait[2],
                     decode_wait_waves: dec_wait[2],
+                    ..Default::default()
                 },
                 DpEpRankProposal::default(),
             ];
@@ -3305,5 +3820,447 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(500)).unwrap().is_err());
         waiter.join().unwrap();
         assert!(prep_coord.is_aborted().is_some());
+    }
+
+    #[test]
+    fn dp_ep_catalog_zero_live_excludes_split_verify_even_when_smaller_or_earlier() {
+        let mut manifest = dp_ep_manifest();
+        let mut prop = graph("packed-proposal1x8-drafts7", GraphKind::Speculative, 1, 8, 1, 7);
+        prop.confidence_width = 7;
+        let verify = graph("packed-verify1x8-drafts7-tokens2", GraphKind::Speculative, 1, 8, 2, 7);
+        let spec_w1 = graph("speculative2x1", GraphKind::Speculative, 2, 1, 2, 0);
+        // Place SplitVerify (effective_tokens=2, batch=1) before speculative2x1 (effective_tokens=2, batch=2)
+        // and omit speculative1x1 so an unguarded min_by_key would pick SplitVerify as zero_live_full_main.
+        manifest.graphs = vec![
+            graph("init", GraphKind::Init, 1, 1, 0, 0),
+            graph("prefill256", GraphKind::Prefill, 1, 256, 0, 0),
+            graph("terminal_prefill256", GraphKind::TerminalPrefill, 1, 256, 0, 0),
+            prop,
+            verify,
+            spec_w1,
+        ];
+        for (idx, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = idx + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let zero_idx = catalog
+            .zero_live_full_main
+            .expect("catalog must have a non-SplitVerify zero_live_full_main graph");
+        assert_eq!(
+            manifest.graphs[zero_idx].name, "speculative2x1",
+            "zero_live_full_main must never pick a SplitVerify graph"
+        );
+    }
+
+    #[test]
+    fn split_speculative_ladders_wide_and_narrow_isolation_and_wave_election() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+        let make_split = |name: &str, b: usize, p: usize, conf: usize| {
+            let mut g = graph(name, GraphKind::Speculative, b, 8, p, 7);
+            g.confidence_width = conf;
+            g
+        };
+        let wide_prop_1 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("packed-proposal1x8-drafts7", 1, 1, 7));
+        let wide_ver_1_2 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens2", 1, 2, 0));
+        let wide_ver_1_8 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens8", 1, 8, 0));
+        let wide_prop_4 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("packed-proposal4x8-drafts7", 4, 4, 7));
+        let wide_ver_4_8 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("packed-verify4x8-drafts7-tokens8", 4, 8, 0));
+        let narrow_prop_1 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-proposal1x8-drafts7", 1, 1, 7));
+        let narrow_ver_1_4 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-verify1x8-drafts7-tokens4", 1, 4, 0));
+        let narrow_ver_1_8 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-verify1x8-drafts7-tokens8", 1, 8, 0));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+
+        let wide1 = catalog.split_ladder(false, 1, 8, 7).expect("wide B=1 ladder");
+        assert_eq!(wide1.proposal_graph, wide_prop_1);
+        assert_eq!(
+            wide1
+                .verifiers
+                .iter()
+                .map(|v| (v.graph_index, v.packed_token_capacity))
+                .collect::<Vec<_>>(),
+            vec![(wide_ver_1_2, 2), (wide_ver_1_8, 8)]
+        );
+        let wide4 = catalog.split_ladder(false, 4, 8, 7).expect("wide B=4 ladder");
+        assert_eq!(wide4.proposal_graph, wide_prop_4);
+        assert_eq!(wide4.verifiers[0].graph_index, wide_ver_4_8);
+
+        let narrow1 = catalog.split_ladder(true, 1, 8, 7).expect("narrow B=1 ladder");
+        assert_eq!(narrow1.proposal_graph, narrow_prop_1);
+        assert_eq!(
+            narrow1
+                .verifiers
+                .iter()
+                .map(|v| (v.graph_index, v.packed_token_capacity))
+                .collect::<Vec<_>>(),
+            vec![(narrow_ver_1_4, 4), (narrow_ver_1_8, 8)]
+        );
+        assert!(catalog.split_ladder(true, 4, 8, 7).is_none());
+
+        // Rank 0 offers split decode (1 lane), Rank 1 offers width-one decode (3 lanes),
+        // Ranks 2..3 idle -> elects wide B=4 SplitSpeculative with ranks 0 and 1 active.
+        let proposals = vec![
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 1,
+                    width: 8,
+                    drafts: 7,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                decode: Some(DecodeProposal {
+                    graph_index: 8, // speculative4x1
+                    lanes: 3,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::SplitSpeculative {
+                batch_capacity: 4,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: wide_prop_4,
+                active_ranks: vec![true, true, false, false],
+            }
+        );
+
+        // Prefill + split decode respects hetero overlap when decode is not starved,
+        // then yields to SplitSpeculative when decode hits MAX_DECODE_WAIT_WAVES.
+        let hetero_props = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 2, // terminal_prefill256
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 1,
+                    width: 8,
+                    drafts: 7,
+                }),
+                width_one_decode: Some(DecodeProposal {
+                    graph_index: 7, // speculative1x1
+                    lanes: 1,
+                }),
+                decode_wait_waves: 0,
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &hetero_props, false),
+            DpEpWaveDecision::Hetero { .. }
+        ));
+        let mut starved_split = hetero_props;
+        starved_split[1].decode_wait_waves = MAX_DECODE_WAIT_WAVES;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &starved_split, false),
+            DpEpWaveDecision::SplitSpeculative {
+                batch_capacity: 1,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: wide_prop_1,
+                active_ranks: vec![false, true, false, false],
+            }
+        );
+    }
+
+    #[test]
+    fn midpoint_barriers_agree_max_demand_broadcast_narrow_reject_duplicates_and_abort() {
+        let mut manifest = dp_ep_manifest();
+        let make_split = |name: &str, b: usize, p: usize, conf: usize| {
+            let mut g = graph(name, GraphKind::Speculative, b, 8, p, 7);
+            g.confidence_width = conf;
+            g
+        };
+        manifest
+            .graphs
+            .push(make_split("packed-proposal1x8-drafts7", 1, 1, 7));
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens2", 1, 2, 0));
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens4", 1, 4, 0));
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens8", 1, 8, 0));
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-proposal1x8-drafts7", 1, 1, 7));
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-verify1x8-drafts7-tokens2", 1, 2, 0));
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-verify1x8-drafts7-tokens4", 1, 4, 0));
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-verify1x8-drafts7-tokens8", 1, 8, 0));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let wide_ladder = catalog.split_ladder(false, 1, 8, 7).unwrap().clone();
+        let narrow_ladder = catalog.split_ladder(true, 1, 8, 7).unwrap().clone();
+
+        // 1a. Wide midpoint barrier (hetero eligible): each active rank keeps its tightest
+        //     verifier while idle rank 2 runs `zero_live_full_main` (`speculative1x1`).
+        let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+        let v2 = wide_ladder.verifiers[0];
+        let v4 = wide_ladder.verifiers[1];
+        let v8 = wide_ladder.verifiers[2];
+        let zero_idx = catalog.zero_live_full_main.unwrap();
+        let choices = [Some(v2), Some(v8), None, Some(v4)];
+        let handles: Vec<_> = (0..4)
+            .map(|r| {
+                let c = coord.clone();
+                let l = wide_ladder.clone();
+                let ch = choices[r];
+                std::thread::spawn(move || c.agree_split_verify(r, &l, ch).unwrap())
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            results,
+            vec![
+                DpEpSplitVerifyAction::Verify(v2),
+                DpEpSplitVerifyAction::Verify(v8),
+                DpEpSplitVerifyAction::ZeroLive {
+                    graph_index: zero_idx
+                },
+                DpEpSplitVerifyAction::Verify(v4),
+            ]
+        );
+
+        // 1b. Wide midpoint barrier fails closed to homogeneous max-demand verifier when
+        //     `ep_max_local_tokens == 0` (undeclared strip cap).
+        let homo_catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let homo_coord = Arc::new(DpEpCoordinator::new(homo_catalog));
+        let handles: Vec<_> = (0..4)
+            .map(|r| {
+                let c = homo_coord.clone();
+                let l = wide_ladder.clone();
+                let ch = choices[r];
+                std::thread::spawn(move || c.agree_split_verify(r, &l, ch).unwrap())
+            })
+            .collect();
+        let homo_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            homo_results,
+            vec![
+                DpEpSplitVerifyAction::Verify(v8),
+                DpEpSplitVerifyAction::Verify(v8),
+                DpEpSplitVerifyAction::ZeroLive {
+                    graph_index: v8.graph_index
+                },
+                DpEpSplitVerifyAction::Verify(v8),
+            ]
+        );
+
+        // 1c. Wide midpoint barrier also fails closed to homogeneous max-demand verifier when
+        //     `ep_max_local_tokens > 0` but cross-rank tokens exceed `ep_hetero_recv_tokens`
+        //     (2 + 8 + 1 + 4 = 15 > 10).
+        let tight_catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 10,
+                ep_max_local_tokens: 1024,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let tight_coord = Arc::new(DpEpCoordinator::new(tight_catalog));
+        let handles: Vec<_> = (0..4)
+            .map(|r| {
+                let c = tight_coord.clone();
+                let l = wide_ladder.clone();
+                let ch = choices[r];
+                std::thread::spawn(move || c.agree_split_verify(r, &l, ch).unwrap())
+            })
+            .collect();
+        let tight_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            tight_results,
+            vec![
+                DpEpSplitVerifyAction::Verify(v8),
+                DpEpSplitVerifyAction::Verify(v8),
+                DpEpSplitVerifyAction::ZeroLive {
+                    graph_index: v8.graph_index
+                },
+                DpEpSplitVerifyAction::Verify(v8),
+            ]
+        );
+
+        // 2. Narrow midpoint barrier broadcasts rank 0's chosen verifier, confidence, and
+        //    packed_grammar_drafts identically to all 4 ranks.
+        let chosen = narrow_ladder.verifiers[1];
+        assert_eq!(chosen.packed_token_capacity, 4);
+        let bundle = NarrowSplitVerifyAgreement {
+            entry: chosen,
+            confidence: vec![vec![0.9; 7]],
+            packed_grammar_drafts: Some(vec![vec![10, 11, 12, 13, 14, 15, 16]]),
+        };
+        let handles: Vec<_> = (0..4)
+            .map(|r| {
+                let c = coord.clone();
+                let l = narrow_ladder.clone();
+                let b = (r == 0).then(|| bundle.clone());
+                std::thread::spawn(move || c.agree_narrow_split_verify(r, &l, b).unwrap())
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), bundle);
+        }
+
+        // 3. Duplicate rank arrival rejected on BOTH Wide and Narrow midpoint barriers.
+        {
+            let c1 = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c1_bg = c1.clone();
+            let wl = wide_ladder.clone();
+            let t0 = std::thread::spawn(move || c1_bg.agree_split_verify(0, &wl, Some(v2)));
+            while c1.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(c1.agree_split_verify(0, &wide_ladder, Some(v2)).is_err());
+            c1.abort("cleanup".into());
+            assert!(t0.join().unwrap().is_err());
+        }
+        {
+            let c2 = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c2_bg = c2.clone();
+            let nl = narrow_ladder.clone();
+            let b = bundle.clone();
+            let t0 = std::thread::spawn(move || {
+                c2_bg.agree_narrow_split_verify(0, &nl, Some(b))
+            });
+            while c2.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(
+                c2.agree_narrow_split_verify(0, &narrow_ladder, Some(bundle.clone()))
+                    .is_err()
+            );
+            c2.abort("cleanup".into());
+            assert!(t0.join().unwrap().is_err());
+        }
+
+        // 4. Invalid rank-0 narrow verifier choice (foreign wide verifier) aborts waiting peers.
+        {
+            let c3 = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c3_bg = c3.clone();
+            let nl = narrow_ladder.clone();
+            let t1 = std::thread::spawn(move || c3_bg.agree_narrow_split_verify(1, &nl, None));
+            while c3.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            let foreign = NarrowSplitVerifyAgreement {
+                entry: wide_ladder.verifiers[0],
+                confidence: vec![vec![0.9; 7]],
+                packed_grammar_drafts: None,
+            };
+            assert!(
+                c3.agree_narrow_split_verify(0, &narrow_ladder, Some(foreign))
+                    .is_err()
+            );
+            assert!(t1.join().unwrap().is_err());
+            assert!(c3.is_aborted().is_some());
+        }
+
+        // 5. Polarity mismatch (non-rank-0 supplying a choice) aborts waiting peers.
+        {
+            let c4 = Arc::new(DpEpCoordinator::new(catalog));
+            let c4_bg = c4.clone();
+            let nl = narrow_ladder.clone();
+            let b = bundle.clone();
+            let t0 = std::thread::spawn(move || {
+                c4_bg.agree_narrow_split_verify(0, &nl, Some(b))
+            });
+            while c4.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(
+                c4.agree_narrow_split_verify(1, &narrow_ladder, Some(bundle))
+                    .is_err()
+            );
+            assert!(t0.join().unwrap().is_err());
+            assert!(c4.is_aborted().is_some());
+        }
     }
 }

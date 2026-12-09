@@ -23,8 +23,10 @@ use crate::{
 };
 pub use admission::{Admission, AdmissionGrammar};
 pub use contract::PreparedContract;
-pub use inputs::{InputStep, pack_inputs, pack_inputs_for_graph};
-pub use packing::Inputs;
+pub use inputs::{
+    InputStep, pack_inputs, pack_inputs_for_graph, pack_inputs_for_graph_with_packed_grammar,
+};
+pub use packing::{Inputs, PackedGrammarRow};
 
 pub type CoreParameters = std::collections::BTreeMap<String, f32>;
 #[cfg(feature = "server")]

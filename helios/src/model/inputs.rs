@@ -33,7 +33,8 @@ pub fn pack_inputs(
     step: &ScheduledStep,
     admissions: &[Option<Admission>],
 ) -> Result<()> {
-    pack_inputs_inner(inputs, config, scheduler, step, admissions, None)
+    let frame = build_input_step(config, scheduler, step, admissions, None)?;
+    inputs.pack(&frame)
 }
 
 /// Pack inputs bound explicitly to `graph_index` in `manifest.graphs`.
@@ -48,17 +49,38 @@ pub fn pack_inputs_for_graph(
     admissions: &[Option<Admission>],
     graph_index: usize,
 ) -> Result<()> {
-    pack_inputs_inner(inputs, config, scheduler, step, admissions, Some(graph_index))
+    pack_inputs_for_graph_with_packed_grammar(
+        inputs,
+        config,
+        scheduler,
+        step,
+        admissions,
+        graph_index,
+        &[],
+    )
 }
 
-fn pack_inputs_inner(
+/// Pack inputs bound explicitly to `graph_index` with optional per-position packed grammar rows.
+pub fn pack_inputs_for_graph_with_packed_grammar(
     inputs: &mut crate::model::Inputs,
     config: &ModelConfig,
     scheduler: &RequestScheduler,
     step: &ScheduledStep,
     admissions: &[Option<Admission>],
-    graph_index: Option<usize>,
+    graph_index: usize,
+    packed_grammar_rows: &[crate::model::PackedGrammarRow<'_>],
 ) -> Result<()> {
+    let frame = build_input_step(config, scheduler, step, admissions, Some(graph_index))?;
+    inputs.pack_for_graph_with_packed_grammar(graph_index, &frame, packed_grammar_rows)
+}
+
+fn build_input_step<'a>(
+    config: &'a ModelConfig,
+    scheduler: &'a RequestScheduler,
+    step: &'a ScheduledStep,
+    admissions: &'a [Option<Admission>],
+    graph_index: Option<usize>,
+) -> Result<InputStep<'a>> {
     step.validate_mixed()?;
     if let Some(mixed) = &step.mixed {
         if mixed.speculative != !config.speculative_widths.is_empty()
@@ -118,7 +140,7 @@ fn pack_inputs_inner(
                     == Some(live.prompt_tokens as u64),
         );
     }
-    inputs.pack(&frame)
+    Ok(frame)
 }
 
 pub fn append_pages(

@@ -412,3 +412,126 @@ fn multi_chunk_deferred_prefill_stays_encoder_only_until_terminal_chunk() {
     assert_eq!(standalone_summary.ready_encoder_prefill_lanes, 0);
     assert_eq!(standalone_summary.ready_terminal_prefill_lanes, 1);
 }
+
+#[test]
+fn split_speculative_packed_grammar_width_swap_prepare_pages_and_retarget() {
+    let make_graph = |name: &str, kind: GraphKind, b: usize, w: usize, p: usize, d: usize, conf: usize| {
+        crate::execution::GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: w,
+            prefill_capacity: 0,
+            packed_token_capacity: p,
+            draft_tokens: d,
+            confidence_width: conf,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_graph("init", GraphKind::Init, 1, 1, 0, 0, 0),
+        make_graph("snapshot", GraphKind::Snapshot, 1, 1, 0, 0, 0),
+        make_graph("prefill64", GraphKind::Prefill, 1, 64, 0, 0, 0),
+        make_graph("speculative1x1", GraphKind::Speculative, 1, 1, 1, 0, 0),
+        make_graph("packed-proposal1x8-drafts7", GraphKind::Speculative, 1, 8, 1, 7, 7),
+        make_graph("packed-verify1x8-drafts7-tokens2", GraphKind::Speculative, 1, 8, 2, 7, 0),
+        make_graph("packed-verify1x8-drafts7-tokens8", GraphKind::Speculative, 1, 8, 8, 7, 0),
+    ];
+
+    let limits = SchedulerLimits {
+        request_slots: 2,
+        max_active: 2,
+        max_sequence_tokens: 256,
+        prefill_chunk_size: 64,
+        pages: 16,
+        snapshots: 2,
+    };
+    let mut caps = scheduler(2, 16, 2).capabilities;
+    caps.completion_token_capacity = 8;
+    caps.vocabulary = 128;
+    caps.page_tokens = 8;
+    caps.vision = crate::model::VisionCapabilities::disabled();
+    caps.draft_pages_per_request = 1;
+    caps.completion_inputs = Vec::new();
+    caps.speculative_allocations = vec![
+        (1, 7, 8, 2, crate::execution::PrefixAllocation::Gpu),
+        (1, 7, 8, 8, crate::execution::PrefixAllocation::Gpu),
+    ];
+    caps.state_rows_per_request = Some(1);
+    caps.core_parameters = Vec::new();
+
+    let mut wide = RequestScheduler::new([1u8; 32], limits, caps.clone()).unwrap();
+    wide.graph_durations(&graphs).unwrap();
+    wide.enable_speculation(&[1, 8]).unwrap();
+    wide.prefill_graphs(&[64]).unwrap();
+    wide.speculative_graphs(&[(1, 1), (1, 8)]).unwrap();
+    assert!(wide.set_packed_grammar_width(9).is_err());
+    wide.set_packed_grammar_width(8).unwrap();
+    assert_eq!(wide.packed_grammar_width(), 8);
+
+    let mut narrow = RequestScheduler::new([1u8; 32], limits, caps).unwrap();
+    narrow.graph_durations(&graphs).unwrap();
+    narrow.enable_speculation(&[1, 8]).unwrap();
+    narrow.prefill_graphs(&[64]).unwrap();
+    narrow.speculative_graphs(&[(1, 1), (1, 8)]).unwrap();
+    narrow.set_packed_grammar_width(0).unwrap();
+    assert_eq!(narrow.packed_grammar_width(), 0);
+
+    let mut narrow_cat = narrow.into_catalog();
+    wide.swap_catalog(&mut narrow_cat).unwrap();
+    assert_eq!(wide.packed_grammar_width(), 0);
+    wide.swap_catalog(&mut narrow_cat).unwrap();
+    assert_eq!(wide.packed_grammar_width(), 8);
+
+    // Admit a grammar-constrained request positioned at a page boundary (15 tokens, page_tokens=8
+    // -> 2 pages initially, 8-token decode horizon reaches 23 -> requires promoting 1 extra page).
+    let mut gspec = spec(15, 16);
+    gspec.grammar_constrained = true;
+    let handle = wide.admit(gspec).unwrap();
+    assert!(wide.set_packed_grammar_width(4).is_err(), "cannot change width post-admission");
+    init(&mut wide, 1);
+    let pf = wide.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+    wide.commit(&pf, Fence(2)).unwrap();
+    wide.complete(Fence(2), &records(handle, 2, 15, 1, 7, 1), Default::default()).unwrap();
+    let mut next_fence = 3u64;
+    while let Some(local) = wide.plan_rank_local() {
+        wide.commit(&local, Fence(next_fence)).unwrap();
+        let recs = state_records(&wide, &local, next_fence);
+        wide.complete(Fence(next_fence), &recs, Default::default()).unwrap();
+        next_fence += 1;
+    }
+
+    // With packed_grammar_width = 8, grammar lane lifts to width 8; swapping to narrow (width = 0)
+    // clamps grammar lane back to width 1 without leaking state.
+    let summary_wide = wide.dp_ep_ready_summary();
+    assert_eq!(summary_wide.max_decode_width, 8);
+    wide.swap_catalog(&mut narrow_cat).unwrap();
+    assert_eq!(wide.dp_ep_ready_summary().max_decode_width, 1);
+    wide.swap_catalog(&mut narrow_cat).unwrap();
+    assert_eq!(wide.dp_ep_ready_summary().max_decode_width, 8);
+
+    // Plan for max verifier (packed=8), promote pages ahead of SplitProposal, then retarget to packed=2.
+    let mut plan = wide.plan_speculative_shape(1, 8, 7, 8).unwrap();
+    assert_eq!(plan.lanes[0].tokens, 8);
+    let pages_before = wide.request(handle).unwrap().private_pages.len();
+    wide.prepare_step_pages(&mut plan).unwrap();
+    let pages_after = wide.request(handle).unwrap().private_pages.len();
+    assert!(pages_after > pages_before, "prepare_step_pages must promote page for 8-token horizon");
+
+    let verify_plan = wide.retarget_split_verify(&plan, 1, 7, 2).unwrap();
+    assert_eq!(verify_plan.packed_token_capacity, 2);
+    assert!(verify_plan.requires_feedback);
+    assert!(wide.speculative_duration_ns(1, 8, 7, 2).is_some());
+    assert!(wide.retarget_split_verify(&plan, 1, 7, 99).is_err());
+
+    wide.commit(&verify_plan, Fence(next_fence)).unwrap();
+    assert_eq!(
+        wide.request(handle).unwrap().private_pages.len(),
+        pages_after,
+        "commit after prepare_step_pages must not double-allocate pages"
+    );
+}
