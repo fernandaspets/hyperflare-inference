@@ -285,9 +285,45 @@ pub fn resolve_preparation<'a>(
     }
 }
 
+fn find_deployment_parameter<'a>(
+    manifest: &'a wire::PreparationManifest,
+    key: &str,
+) -> Result<Option<&'a wire::PreparationParameter>> {
+    let deployment_scope = wire::PreparationParameterScope::Deployment as i32;
+    let mut matches = manifest.parameters.iter().filter(|p| p.key == key);
+    let Some(param) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(invalid(format!(
+            "preparation parameter {key} must not be declared more than once"
+        )));
+    }
+    if param.scope != deployment_scope {
+        return Err(invalid(format!(
+            "preparation parameter {key} must have DEPLOYMENT scope"
+        )));
+    }
+    Ok(Some(param))
+}
+
+fn dp_ep_flag(manifest: &wire::PreparationManifest) -> Result<bool> {
+    use wire::preparation_value::Value as Kind;
+    match find_deployment_parameter(manifest, "dp_ep")? {
+        None => Ok(false),
+        Some(param) => match param.value.as_ref().and_then(|v| v.value.as_ref()) {
+            Some(Kind::BoolValue(v)) => Ok(*v),
+            _ => Err(invalid("preparation parameter dp_ep must be a boolean")),
+        },
+    }
+}
+
 /// Extract the serving parallelism contract from signed preparation parameters.
 ///
 /// Deployments without `dp_ep = true` default to tensor parallelism (`Tp`).
+/// Recognized DP-EP parameters must carry `DEPLOYMENT` scope, appear at most
+/// once, and have valid types/bounds whenever present (even when `dp_ep` is
+/// absent or `false`).
 pub fn parallelism_from_preparation(
     preparation: Option<&wire::PreparationManifest>,
     world_size: usize,
@@ -296,20 +332,9 @@ pub fn parallelism_from_preparation(
     let Some(manifest) = preparation else {
         return Ok(crate::model::ParallelismContract::Tp);
     };
-    let find = |key: &str| manifest.parameters.iter().find(|p| p.key == key);
-    let dp_ep = match find("dp_ep") {
-        None => false,
-        Some(param) => match param.value.as_ref().and_then(|v| v.value.as_ref()) {
-            Some(Kind::BoolValue(v)) => *v,
-            _ => {
-                return Err(invalid("preparation parameter dp_ep must be a boolean"));
-            }
-        },
-    };
-    if !dp_ep {
-        return Ok(crate::model::ParallelismContract::Tp);
-    }
-    let ep_hetero_recv_tokens = match find("ep_hetero_recv_tokens") {
+    let find = |key: &str| find_deployment_parameter(manifest, key);
+    let dp_ep = dp_ep_flag(manifest)?;
+    let ep_hetero_recv_tokens = match find("ep_hetero_recv_tokens")? {
         None => 0,
         Some(param) => match param.value.as_ref().and_then(|v| v.value.as_ref()) {
             Some(Kind::UintValue(v)) => usize::try_from(*v)
@@ -323,6 +348,9 @@ pub fn parallelism_from_preparation(
             }
         },
     };
+    if !dp_ep {
+        return Ok(crate::model::ParallelismContract::Tp);
+    }
     let contract = crate::model::ParallelismContract::DpEp {
         world_size,
         ep_hetero_recv_tokens,
@@ -769,6 +797,114 @@ mod tests {
         assert!(
             parallelism_from_preparation(Some(&missing_hetero_value), 4).is_err(),
             "present ep_hetero_recv_tokens key with value: None must fail"
+        );
+    }
+
+    #[test]
+    fn parallelism_from_preparation_enforces_deployment_scope_and_validates_inactive_hetero() {
+        for bad_scope in [
+            wire::PreparationParameterScope::Unspecified,
+            wire::PreparationParameterScope::TargetWeight,
+            wire::PreparationParameterScope::DraftWeight,
+            wire::PreparationParameterScope::Combine,
+        ] {
+            let mut bad_dp_ep = base_manifest();
+            bad_dp_ep
+                .parameters
+                .push(param("dp_ep", bad_scope, param_bool(true)));
+            let err = parallelism_from_preparation(Some(&bad_dp_ep), 4).unwrap_err();
+            assert!(
+                err.to_string().contains("DEPLOYMENT"),
+                "dp_ep with scope {bad_scope:?} must fail with DEPLOYMENT error, got: {err}"
+            );
+
+            let mut bad_hetero = base_manifest();
+            bad_hetero.parameters.push(param(
+                "dp_ep",
+                wire::PreparationParameterScope::Deployment,
+                param_bool(true),
+            ));
+            bad_hetero.parameters.push(param(
+                "ep_hetero_recv_tokens",
+                bad_scope,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::UintValue(4096)),
+                },
+            ));
+            let err = parallelism_from_preparation(Some(&bad_hetero), 4).unwrap_err();
+            assert!(
+                err.to_string().contains("DEPLOYMENT"),
+                "ep_hetero_recv_tokens with scope {bad_scope:?} must fail with DEPLOYMENT error, got: {err}"
+            );
+        }
+
+        // Duplicate dp_ep keys must fail closed even when the first entry is valid.
+        let mut dup = base_manifest();
+        dup.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(false),
+        ));
+        dup.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Combine,
+            param_bool(true),
+        ));
+        assert!(
+            parallelism_from_preparation(Some(&dup), 4).is_err(),
+            "duplicate dp_ep parameter must fail closed"
+        );
+
+        // Malformed ep_hetero_recv_tokens must fail closed even when dp_ep is absent or false.
+        for dp_ep_entry in [None, Some(false)] {
+            let mut manifest = base_manifest();
+            if let Some(flag) = dp_ep_entry {
+                manifest.parameters.push(param(
+                    "dp_ep",
+                    wire::PreparationParameterScope::Deployment,
+                    param_bool(flag),
+                ));
+            }
+            manifest.parameters.push(param(
+                "ep_hetero_recv_tokens",
+                wire::PreparationParameterScope::Deployment,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::IntValue(-5)),
+                },
+            ));
+            assert!(
+                parallelism_from_preparation(Some(&manifest), 4).is_err(),
+                "negative ep_hetero_recv_tokens must fail closed when dp_ep={dp_ep_entry:?}"
+            );
+
+            manifest.parameters.last_mut().unwrap().scope =
+                wire::PreparationParameterScope::Combine as i32;
+            manifest.parameters.last_mut().unwrap().value = Some(wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(1024)),
+            });
+            assert!(
+                parallelism_from_preparation(Some(&manifest), 4).is_err(),
+                "non-DEPLOYMENT ep_hetero_recv_tokens must fail closed when dp_ep={dp_ep_entry:?}"
+            );
+        }
+
+        // Valid DEPLOYMENT-scoped ep_hetero_recv_tokens with dp_ep = false remains Tp.
+        let mut inactive_valid = base_manifest();
+        inactive_valid.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(false),
+        ));
+        inactive_valid.parameters.push(param(
+            "ep_hetero_recv_tokens",
+            wire::PreparationParameterScope::Deployment,
+            wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(4096)),
+            },
+        ));
+        assert_eq!(
+            parallelism_from_preparation(Some(&inactive_valid), 4).unwrap(),
+            crate::model::ParallelismContract::Tp
         );
     }
 }
