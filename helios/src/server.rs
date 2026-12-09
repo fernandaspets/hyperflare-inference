@@ -276,7 +276,7 @@ impl Server {
         if model.contract.vision.enabled() != images.is_some() {
             return Err("image processor must match prepared vision capabilities".into());
         }
-        if !(1..=64).contains(&config.frontend_workers)
+        if !(1..=crate::execution::REQUEST_LANES).contains(&config.frontend_workers)
             || config.max_body_bytes == 0
             || config.max_body_bytes > 256 * 1024 * 1024
         {
@@ -926,6 +926,135 @@ mod admission_tests {
         assert_eq!(slots.available_permits(), 128);
         *accepting.lock().unwrap() = true;
         assert!(acquire_ingress(&accepting, &slots).is_ok());
+    }
+
+    #[test]
+    fn server_start_accepts_frontend_workers_up_to_request_lanes_and_rejects_out_of_range() {
+        use crate::{model::contract::GraphOperation, scheduler::SchedulerLimits};
+        use sha2::{Digest, Sha256};
+
+        let directory = std::env::temp_dir().join(format!(
+            "flare-frontend-workers-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        std::fs::create_dir(&directory).unwrap();
+        let _cleanup = RemoveOnDrop(directory.clone());
+
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let write_asset = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            json!({"path": path, "sha256": format!("{:x}", Sha256::digest(bytes))})
+        };
+        let tokenizer_asset = write_asset(
+            "tokenizer.json",
+            tokenizer.to_string(false).unwrap().as_bytes(),
+        );
+        let template_asset = write_asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}");
+
+        assert_eq!(crate::execution::REQUEST_LANES, 512);
+        let cases: [(usize, usize, usize, bool); 7] = [
+            (64, 64, 0, false),
+            (64, 64, 64, true),
+            (65, 65, 65, true),
+            (128, 128, 128, true),
+            (128, 64, 128, true),
+            (512, 512, 512, true),
+            (512, 512, 513, false),
+        ];
+        for (manifest_max_active, max_active, frontend_workers, expect_accepted) in cases {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.contract.vocabulary = 128;
+            model.contract.input_vocabulary = 128;
+            model.prepared_sequence_tokens = 2048;
+            model.limits = SchedulerLimits {
+                request_slots: manifest_max_active.next_power_of_two(),
+                max_active: manifest_max_active,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: (manifest_max_active as u32) * 32,
+                snapshots: 40,
+            };
+            model.eos_token_ids = vec![0];
+            model.contract.graphs.retain(|graph| {
+                graph.kind != GraphOperation::Speculative
+                    && graph.graph.split('-').nth(1) == Some("1")
+            });
+            let mut manifest = crate::model::testing::manifest(&model);
+            manifest.max_active = manifest_max_active;
+            for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+                graph.handle = index + 1;
+            }
+            let config = json!({
+                "identity": "11".repeat(32),
+                "model_id": "frontend-workers-bound",
+                "max_active": max_active,
+                "max_sequence_tokens": model.prepared_sequence_tokens,
+                "prefill_chunk_size": model.limits.prefill_chunk_size,
+                "pages": model.limits.pages,
+                "snapshots": model.limits.snapshots,
+                "queue_capacity": 0,
+                "frontend_workers": frontend_workers,
+                "model_contract": model.contract,
+                "sampling_defaults": model.sampling_defaults,
+                "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
+                "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset},
+            });
+            let bootstrap = Bootstrap::load(&config.to_string(), &manifest).unwrap_or_else(|err| {
+                panic!("bootstrap failed for max_active={max_active}, frontend_workers={frontend_workers}: {err}")
+            });
+            assert_eq!(bootstrap.server.frontend_workers, frontend_workers);
+            assert_eq!(bootstrap.model.limits.max_active, max_active);
+            // SAFETY: The minimal BPE tokenizer lacks a byte decoder (and `queue_capacity = 0`
+            // backs it up), so `Server::start` rejects synchronously right after HTTP admission
+            // limit validation, before calling `ModelRuntime::start_retaining_drain`, spawning
+            // worker threads, or dereferencing manifest handles or addresses.
+            let failure = match unsafe {
+                Server::start(
+                    manifest,
+                    bootstrap.model,
+                    bootstrap.frontend,
+                    bootstrap.images,
+                    bootstrap.server,
+                    None,
+                )
+            } {
+                Ok(_) => panic!(
+                    "expected synchronous post-admission rejection for max_active={max_active}, frontend_workers={frontend_workers}"
+                ),
+                Err(failure) => failure,
+            };
+            assert!(failure.drained);
+            let expected = if expect_accepted {
+                "grammar requires a ByteLevel or ByteFallback checkpoint decoder"
+            } else {
+                "invalid HTTP admission limits"
+            };
+            assert_eq!(
+                failure.message.to_string(),
+                expected,
+                "unexpected result for max_active={max_active}, frontend_workers={frontend_workers}"
+            );
+        }
     }
 }
 
