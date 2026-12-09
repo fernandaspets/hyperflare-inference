@@ -187,10 +187,14 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   endpoint earns allowance from completed decode (at most one zero-priced
   discovery copy before snapshot cost is measured).
 - **Load-time capacity reductions.** `--max-concurrency` (TP / single-GPU cores)
-  or `--max-concurrency-per-rank` (DP-EP cores, where `fleet slots = N * world_size`
-  and bare `--max-concurrency` or config `max_concurrency` is rejected unless
-  overridden by `--max-concurrency-per-rank`; `--max-concurrency-per-rank` is
-  rejected on TP / single-GPU cores) and `--mtp-draft-tokens`
+  or `--max-concurrency-per-rank` / config `max_concurrency_per_rank` (DP-EP
+  cores, where `fleet slots = N * world_size` and bare `--max-concurrency` or
+  config `max_concurrency` is rejected unless overridden by
+  `--max-concurrency-per-rank` or `max_concurrency_per_rank`;
+  `--max-concurrency-per-rank` / config `max_concurrency_per_rank` is rejected
+  on TP / single-GPU cores; validated against the authenticated catalog
+  parallelism before capability selection, trust prompts, and payload
+  verification) and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
   never inferred from `W`; uncaptured draft reductions fail before GPU
   allocation. `--mtp-draft-tokens 0` disables draft execution/maintenance while
@@ -406,17 +410,18 @@ below; additional optional keys are accepted when added manually:
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
 | `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction` |
-| `[defaults]` | `model`, `max_concurrency` | — |
+| `[defaults]` | `model`, `max_concurrency` | `max_concurrency_per_rank` |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file` |
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
-| `[models.<name>]` | *(omitted)* | `max_concurrency` |
+| `[models.<name>]` | *(omitted)* | `max_concurrency`, `max_concurrency_per_rank` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
-keys. Native Flare reads `[server]`, `[memory]`, `[defaults] max_concurrency`,
-`[models.<name>] max_concurrency`, `[prefix_cache]`, `[paths]`
+keys. Native Flare reads `[server]`, `[memory]`, `[defaults] max_concurrency` /
+`max_concurrency_per_rank`, `[models.<name>] max_concurrency` /
+`max_concurrency_per_rank`, `[prefix_cache]`, `[paths]`
 (`prefix_cache`, `core_cache`, read-only `hub_cache`), and `[roce]`, ignoring unused
 keys everywhere except `[prefix_cache]` and `[roce]`, which enforce
 `deny_unknown_fields`. `[roce]` applies to multi-host serving ranks, core

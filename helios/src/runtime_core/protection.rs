@@ -783,6 +783,23 @@ impl VerifiedCore {
             Self::Legacy(core) => super::model::legacy_identity(&core.index),
         }
     }
+    /// Serving parallelism topology declared by this core's selected deployment.
+    pub fn parallelism(&self) -> Result<crate::model::ParallelismContract> {
+        match self {
+            Self::Legacy(core) => {
+                let world_size = core
+                    .index
+                    .cluster
+                    .as_ref()
+                    .map_or(core.index.ranks.len(), |c| c.world as usize);
+                super::preparation::parallelism_from_preparation(
+                    core.index.preparation.as_ref(),
+                    world_size,
+                )
+            }
+            Self::Payload(core) => core.parallelism(),
+        }
+    }
     /// SHA-256 of the exact signed envelope bytes this copy verified.
     pub fn envelope_digest(&self) -> [u8; 32] {
         match self {
@@ -1034,6 +1051,69 @@ impl VerifiedCore {
                 Ok(std::iter::once(contract.model_id.clone())
                     .chain(contract.served_names.iter().cloned())
                     .collect())
+            }
+        }
+    }
+
+    /// Return the authenticated serving parallelism contract across matching deployments in a
+    /// core's catalog before capability-based deployment selection, consent prompts, or bulk
+    /// payload verification. Returns `Ok(None)` when no deployment matches the filter or when
+    /// matching payload deployments disagree on parallelism mode or DP-EP world size.
+    pub fn catalog_parallelism(
+        path: &Path,
+        publishers: &[Publisher],
+        deployment_id: Option<&str>,
+        tensor_parallel: Option<u32>,
+    ) -> Result<Option<crate::model::ParallelismContract>> {
+        use crate::model::ParallelismContract::{DpEp, Tp};
+        match crate::runtime_core::NativeResources::core_format(path)? {
+            crate::runtime_core::CoreFormat::Legacy => {
+                let verified = LegacyVerified::open(path, publishers, None)?;
+                let world_size = verified
+                    .index
+                    .cluster
+                    .as_ref()
+                    .map_or(verified.index.ranks.len(), |c| c.world as usize);
+                Ok(Some(super::preparation::parallelism_from_preparation(
+                    verified.index.preparation.as_ref(),
+                    world_size,
+                )?))
+            }
+            crate::runtime_core::CoreFormat::Payload => {
+                let profiles = payload_publisher_profiles(publishers)?;
+                let metadata = payload_reader::Metadata::open(path)?;
+                let catalog = payload_auth::verify_metadata(
+                    &metadata,
+                    &profiles,
+                    payload_auth::Selection::Catalog,
+                )?;
+                let mut unified: Option<crate::model::ParallelismContract> = None;
+                for index in 0..catalog.deployment_count() {
+                    let body = catalog.deployment_body(index)?;
+                    if deployment_id.is_some_and(|id| body.deployment_id != id) {
+                        continue;
+                    }
+                    if deployment_id.is_none()
+                        && tensor_parallel.is_some_and(|tp| body.tensor_parallel != tp)
+                    {
+                        continue;
+                    }
+                    let world_size = crate::core::schema::effective_tensor_parallel(&body)
+                        .map(|w| w as usize)
+                        .unwrap_or(body.ranks.len());
+                    let current = super::preparation::parallelism_from_preparation(
+                        body.preparation.as_ref(),
+                        world_size,
+                    )?;
+                    match (unified, current) {
+                        (None, c) => unified = Some(c),
+                        (Some(Tp), Tp) => {}
+                        (Some(DpEp { world_size: wa, .. }), DpEp { world_size: wb, .. })
+                            if wa == wb => {}
+                        _ => return Ok(None),
+                    }
+                }
+                Ok(unified)
             }
         }
     }
@@ -2507,6 +2587,15 @@ impl PayloadVerifiedCore {
             deployment.tensor_parallel,
             deployment.architecture.clone(),
         ))
+    }
+    pub(crate) fn parallelism(&self) -> Result<crate::model::ParallelismContract> {
+        let Some(deployment) = self.verified.deployment() else {
+            return Ok(crate::model::ParallelismContract::Tp);
+        };
+        let world_size = crate::core::schema::effective_tensor_parallel(deployment)
+            .map(|w| w as usize)
+            .unwrap_or_else(|| self.verified.ranks().len());
+        super::preparation::parallelism_from_preparation(deployment.preparation.as_ref(), world_size)
     }
 
     #[cfg(test)]

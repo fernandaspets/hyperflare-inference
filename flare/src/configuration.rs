@@ -43,6 +43,7 @@ pub struct Server {
 #[serde(default)]
 pub struct Model {
     pub max_concurrency: Option<NonZeroUsize>,
+    pub max_concurrency_per_rank: Option<NonZeroUsize>,
 }
 
 #[derive(Default, Deserialize)]

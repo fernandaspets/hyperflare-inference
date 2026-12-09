@@ -233,25 +233,29 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Err("--hosts applies only to rank zero".into());
         }
         let received = distribution::peer(&mut args, &mut progress).map_err(|e| e.to_string())?;
+        let parallelism = flare_helios::runtime_core::core_parallelism(&received.authorized)?;
         configuration
-            .apply_model(&mut args.serving, &received.authorized.model_names()?)
+            .apply_model_for_parallelism(
+                &mut args.serving,
+                &received.authorized.model_names()?,
+                Some(parallelism),
+            )
             .map_err(|error| error.to_string())?;
-        validate_concurrency_for_parallelism(
-            &args.serving,
-            flare_helios::runtime_core::core_parallelism(&received.authorized)?,
-        )?;
+        validate_concurrency_for_parallelism(&args.serving, parallelism)?;
         _lease = received.lease;
         (received.authorized, Some(received.membership))
     } else {
         let (root, authorized, publisher, lease, rank0_capability) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        let parallelism = flare_helios::runtime_core::core_parallelism(&authorized)?;
         configuration
-            .apply_model(&mut args.serving, &authorized.model_names()?)
+            .apply_model_for_parallelism(
+                &mut args.serving,
+                &authorized.model_names()?,
+                Some(parallelism),
+            )
             .map_err(|error| error.to_string())?;
-        validate_concurrency_for_parallelism(
-            &args.serving,
-            flare_helios::runtime_core::core_parallelism(&authorized)?,
-        )?;
+        validate_concurrency_for_parallelism(&args.serving, parallelism)?;
         configure_core_devices(&mut args, &authorized, &mut progress)?;
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized)
@@ -315,13 +319,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     ) = {
         let (_, authorized, _, lease, _) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        let parallelism = flare_helios::runtime_core::core_parallelism(&authorized)?;
         configuration
-            .apply_model(&mut args.serving, &authorized.model_names()?)
+            .apply_model_for_parallelism(
+                &mut args.serving,
+                &authorized.model_names()?,
+                Some(parallelism),
+            )
             .map_err(|error| error.to_string())?;
-        validate_concurrency_for_parallelism(
-            &args.serving,
-            flare_helios::runtime_core::core_parallelism(&authorized)?,
-        )?;
+        validate_concurrency_for_parallelism(&args.serving, parallelism)?;
         configure_core_devices(&mut args, &authorized, &mut progress)?;
         (authorized, lease)
     };
@@ -543,25 +549,29 @@ fn load_core_with_config(
     Box<dyn std::error::Error>,
 > {
     let (root, origin, lease) = resolve_core_path(args, progress)?;
+    let tensor_parallel = trust::requested_tensor_parallel(args, args.deployment.as_deref())?;
     let review_options = flare::trust::ReviewOptions {
         publisher_keys: args.publisher_keys.clone(),
         profiles: Vec::new(),
         hub: (&args.hub).into(),
         trust_store: args.trust_store.clone(),
         rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
-        tensor_parallel: None,
+        tensor_parallel,
         deployment_id: args.deployment.clone(),
         capability_selection: None,
     };
-    if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let had_gpus = !args.gpus.is_empty();
-        configuration
-            .apply_model(&mut args.serving, &refs)
-            .map_err(|error| error.to_string())?;
-        if !had_gpus && !args.gpus.is_empty() {
-            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+    if let Ok(Some(parallelism)) = flare::trust::catalog_parallelism(&root, &review_options) {
+        if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let had_gpus = !args.gpus.is_empty();
+            configuration
+                .apply_model_for_parallelism(&mut args.serving, &refs, Some(parallelism))
+                .map_err(|error| error.to_string())?;
+            if !had_gpus && !args.gpus.is_empty() {
+                progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+            }
         }
+        validate_concurrency_for_parallelism(&args.serving, parallelism)?;
     }
     let (authorized, publisher, rank0_capability) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
@@ -832,7 +842,7 @@ fn advertised(server: &Server, enabled: bool) -> Option<flare::mdns::Advertiseme
     })
 }
 
-fn validate_concurrency_for_parallelism(
+pub(crate) fn validate_concurrency_for_parallelism(
     serving: &cli::ServingOptions,
     parallelism: flare_helios::model::ParallelismContract,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -840,7 +850,7 @@ fn validate_concurrency_for_parallelism(
         flare_helios::model::ParallelismContract::DpEp { world_size, .. } => {
             if serving.max_concurrency.is_some() {
                 return Err(format!(
-                    "--max-concurrency (or config max_concurrency) is ambiguous on DP{world_size}-EP{world_size} cores; pass --max-concurrency-per-rank N (fleet slots = N * {world_size})"
+                    "--max-concurrency (or config max_concurrency) is ambiguous on DP{world_size}-EP{world_size} cores; pass --max-concurrency-per-rank N or configure max_concurrency_per_rank (fleet slots = N * {world_size})"
                 )
                 .into());
             }
@@ -848,7 +858,7 @@ fn validate_concurrency_for_parallelism(
         flare_helios::model::ParallelismContract::Tp => {
             if serving.max_concurrency_per_rank.is_some() {
                 return Err(
-                    "--max-concurrency-per-rank requires a DP-EP core; use --max-concurrency"
+                    "--max-concurrency-per-rank (or config max_concurrency_per_rank) requires a DP-EP core; use --max-concurrency"
                         .into(),
                 );
             }

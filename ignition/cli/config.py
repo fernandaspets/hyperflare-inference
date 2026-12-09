@@ -23,7 +23,7 @@ _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
     "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float)},
-    "defaults": {"model": str, "max_concurrency": int},
+    "defaults": {"model": str, "max_concurrency": int, "max_concurrency_per_rank": int},
     "memory": {"reserve": str, "pool_vram": str, "pool_ram": str},
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
@@ -34,7 +34,7 @@ _SECTIONS = {
 }
 # A host opens at most this many RoCE devices (`roce_fabric::MAX_DEVICES` in Helios).
 _MAX_ROCE_DEVICES = 4
-_MODEL_KEYS = {"max_concurrency": int}
+_MODEL_KEYS = {"max_concurrency": int, "max_concurrency_per_rank": int}
 # Empty prefix-cache values leave the decision to Flare, which derives them from the host.
 _BUILT_IN = {
     "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "",
@@ -175,7 +175,7 @@ class Configuration:
                 raise UsageError(f"{path}: port in [{section}] must be 1 through 65535")
             if key == "thinking_token_budget" and not 1 <= value <= 2**32 - 1:
                 raise UsageError(f"{path}: thinking_token_budget in [{section}] must be a positive 32-bit integer")
-            if key in ("max_concurrency", "compile_workers") and value < 1:
+            if key in ("max_concurrency", "max_concurrency_per_rank", "compile_workers") and value < 1:
                 raise UsageError(f"{path}: {key} in [{section}] must be at least 1")
             if key == "traffic_class" and not 0 <= value <= 255:
                 raise UsageError(f"{path}: traffic_class in [{section}] must be 0 through 255")
