@@ -184,6 +184,21 @@ impl DpEpFleetMetrics {
             .pending
             .store(state.total_pending as u64, Ordering::Relaxed);
     }
+
+    pub fn clear_pending(&self, rank: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, pending)) = state.ranks.get_mut(rank) else {
+            return;
+        };
+        let old_pending = std::mem::take(pending);
+        if old_pending == 0 {
+            return;
+        }
+        state.total_pending = state.total_pending.wrapping_sub(old_pending);
+        self.metrics
+            .pending
+            .store(state.total_pending as u64, Ordering::Relaxed);
+    }
 }
 
 /// Validates every rank manifest for multi-rank DP-EP serving, including cross-rank graph
@@ -737,10 +752,22 @@ fn run_dp_ep_rank_thread(
             Some(err)
         }
     };
+    finalize_dp_ep_rank_shutdown(rank, &mut worker, &mut executor, coordinator, fleet_metrics, error)
+}
+
+fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    executor: &mut S,
+    coordinator: &DpEpCoordinator,
+    fleet_metrics: &DpEpFleetMetrics,
+    error: Option<Error>,
+) -> Shutdown {
     let final_error = error.clone().unwrap_or_else(|| {
         Error::execution(ExecutionError::Closed, "DP-EP model runtime stopped")
     });
     worker.fail_all(&final_error);
+    fleet_metrics.clear_pending(rank);
     let mut shutdown = if let Some(aborted) = coordinator.is_aborted() {
         if executor.outstanding() > 0 {
             executor.abandon(aborted)
@@ -4672,5 +4699,138 @@ mod tests {
             .expect_err("DP-EP rank loop must fail closed when a peer AsyncTransfer channel faults");
         assert!(err.to_string().contains("IoFailure"), "{err}");
         assert_eq!(backend.next_fence, 1, "no graph submission may occur after a channel fault");
+    }
+
+    #[test]
+    fn dp4_ep4_undrained_shutdown_clears_rank_pending_while_preserving_slot_gauges() {
+        struct ShutdownBackend {
+            outstanding: usize,
+            abandoned: bool,
+            closed: bool,
+        }
+
+        impl StartupBackend for ShutdownBackend {
+            fn referenced_tuning_graphs(&self) -> Vec<usize> {
+                Vec::new()
+            }
+            fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
+                Ok(())
+            }
+            fn finish_startup(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn outstanding(&self) -> usize {
+                self.outstanding
+            }
+            fn close(&mut self) -> Shutdown {
+                self.closed = true;
+                Shutdown {
+                    drained: true,
+                    error: None,
+                }
+            }
+            fn abandon(&mut self, error: Error) -> Shutdown {
+                self.abandoned = true;
+                Shutdown {
+                    drained: false,
+                    error: Some(error),
+                }
+            }
+        }
+
+        let (config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = DpEpCoordinator::new(catalog);
+        let abort_err = Error::execution(ExecutionError::Worker, "injected peer abort");
+        coordinator.abort(abort_err.clone());
+
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(256, 64, 0, 8));
+        let fleet = DpEpFleetMetrics::new(metrics.clone(), 4);
+        let r0_stats = SchedulerStats {
+            active_requests: 2,
+            free_pages: 40,
+            ..Default::default()
+        };
+        let r1_stats = SchedulerStats {
+            active_requests: 1,
+            free_pages: 55,
+            ..Default::default()
+        };
+        fleet.update(0, r0_stats, 3);
+        fleet.update(1, r1_stats, 2);
+
+        let stop = AtomicBool::new(false);
+        let (_tx0, rx0) = mpsc::channel();
+        let mut worker0 = Worker::new(
+            &config,
+            &frontend,
+            &stop,
+            &metrics,
+            configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap(),
+            rx0,
+            4,
+        );
+        let mut exec0 = ShutdownBackend {
+            outstanding: 1,
+            abandoned: false,
+            closed: false,
+        };
+        let shutdown0 = finalize_dp_ep_rank_shutdown(
+            0,
+            &mut worker0,
+            &mut exec0,
+            &coordinator,
+            &fleet,
+            Some(abort_err.clone()),
+        );
+        assert!(exec0.abandoned);
+        assert!(!shutdown0.drained);
+        let snap0 = metrics.snapshot(true);
+        assert_eq!(snap0.pending, 2, "abandoned rank 0 pending count must be cleared");
+        assert_eq!(
+            snap0.active, 3,
+            "unreleased active_requests gauge must stay intact when drained == false"
+        );
+        assert_eq!(
+            snap0.free_pages, 95,
+            "unreleased free_pages gauge must stay intact when drained == false"
+        );
+
+        let (_tx1, rx1) = mpsc::channel();
+        let mut worker1 = Worker::new(
+            &config,
+            &frontend,
+            &stop,
+            &metrics,
+            configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap(),
+            rx1,
+            4,
+        );
+        let mut exec1 = ShutdownBackend {
+            outstanding: 0,
+            abandoned: false,
+            closed: false,
+        };
+        let shutdown1 = finalize_dp_ep_rank_shutdown(
+            1,
+            &mut worker1,
+            &mut exec1,
+            &coordinator,
+            &fleet,
+            None,
+        );
+        assert!(exec1.closed);
+        assert!(shutdown1.drained);
+        let snap1 = metrics.snapshot(true);
+        assert_eq!(snap1.pending, 0, "drained rank 1 must clear pending without underflow");
+        assert_eq!(
+            snap1.active, 2,
+            "rank 1's released active_requests gauge should update while rank 0 stays intact"
+        );
+
+        // Redundant and out-of-range clears remain no-ops without underflow.
+        fleet.clear_pending(0);
+        fleet.clear_pending(99);
+        assert_eq!(metrics.snapshot(true).pending, 0);
     }
 }
