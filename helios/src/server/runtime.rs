@@ -6427,7 +6427,7 @@ mod tests {
     }
 
     #[test]
-    fn start_retaining_drain_rejects_dp_ep_cores() {
+    fn start_retaining_drain_rejects_dp_ep_without_matching_peers() {
         use sha2::{Digest, Sha256};
         let config = ModelConfig {
             completion_token_capacity: 16,
