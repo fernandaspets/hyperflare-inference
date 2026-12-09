@@ -10,7 +10,7 @@
 use std::{
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -450,6 +450,170 @@ impl DpEpRankAction {
     }
 }
 
+/// Active cross-rank serving mode for a DP-EP fleet.
+///
+/// Pure DP-EP deployments remain permanently in [`ExecutionMode::Wide`]. Dual-catalog
+/// deployments (`dp_ep_narrow_max_fleet_concurrency > 0`) start in [`ExecutionMode::Narrow`], transition
+/// zero-copy to [`ExecutionMode::Wide`] at a wave boundary when fleet demand exceeds
+/// `dp_ep_narrow_max_fleet_concurrency`, and re-enter [`ExecutionMode::Narrow`] cleanly when all ranks
+/// drain to zero active requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionMode {
+    Wide = 0,
+    Narrow = 1,
+}
+
+impl ExecutionMode {
+    fn from_u8(raw: u8) -> Self {
+        if raw == Self::Narrow as u8 {
+            Self::Narrow
+        } else {
+            Self::Wide
+        }
+    }
+}
+
+/// Exact lockstep step broadcast from rank 0 to all `W` ranks during [`ExecutionMode::Narrow`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) enum NarrowStep {
+    Idle,
+    /// Shared maintenance graph (`Snapshot`, `Init`, `Restore`) executed identically
+    /// across all `W` ranks so every rank keeps identical KV and prefix-cache state.
+    Maintenance {
+        graph_index: usize,
+        plan: crate::scheduler::LockedStepPlan,
+    },
+    /// Lockstep narrow exact-prompt resume (`narrow-resume*`) executed across all `W` ranks.
+    Resume {
+        graph_index: usize,
+        plan: crate::scheduler::LockedStepPlan,
+    },
+    /// Lockstep narrow compute graph (`narrow-prefill*`, `narrow-terminal_prefill*`,
+    /// `narrow-packed-*`, `narrow-speculative*`, `narrow-decode*`).
+    Compute {
+        graph_index: usize,
+        packed_prefill: bool,
+        plan: crate::scheduler::LockedStepPlan,
+    },
+}
+
+/// Unanimous cross-rank cancellation bitmasks across active slots and deferred FIFO queues.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NarrowCancelMasks {
+    pub active: u64,
+    pub parked: u64,
+    pub pending: u64,
+}
+
+impl NarrowCancelMasks {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn any(self) -> bool {
+        (self.active | self.parked | self.pending) != 0
+    }
+
+    fn bit_or(self, other: Self) -> Self {
+        Self {
+            active: self.active | other.active,
+            parked: self.parked | other.parked,
+            pending: self.pending | other.pending,
+        }
+    }
+}
+
+/// Per-rank status reported into the dual-catalog narrow-cycle barrier.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NarrowRankStatus {
+    pub active_count: usize,
+    pub parked_count: usize,
+    pub pending_count: usize,
+    pub cancels: NarrowCancelMasks,
+    /// True when this rank holds deferred Narrow work (`parked` or `pending`) and observed local
+    /// progress (or zero active slots) warranting a unanimous FIFO deferred-retry pass.
+    pub retry_deferred: bool,
+    pub proposed_step: Option<NarrowStep>,
+}
+
+/// World-agreed surviving queue counts passed to the Narrow cycle barrier leader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NarrowSurvivingCounts {
+    pub active: usize,
+    pub parked: usize,
+    pub pending: usize,
+}
+
+impl NarrowSurvivingCounts {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn total(self) -> usize {
+        self.active
+            .saturating_add(self.parked)
+            .saturating_add(self.pending)
+    }
+}
+
+/// World-agreed decision returned by [`DpEpCoordinator::agree_narrow_cycle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NarrowCycleDecision {
+    Stop,
+    TransitionToWide {
+        cancels: NarrowCancelMasks,
+    },
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    RetryDeferred {
+        cancels: NarrowCancelMasks,
+    },
+    Admit {
+        cancels: NarrowCancelMasks,
+        count: usize,
+    },
+    Step {
+        cancels: NarrowCancelMasks,
+        step: NarrowStep,
+    },
+}
+
+/// Per-rank committed slot and prefix state reported after reservation during Narrow admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) struct NarrowCommittedAdmission {
+    pub slot: u32,
+    pub is_restore: bool,
+    pub consumed_tokens: u64,
+}
+
+/// World-agreed Stage 2 Narrow admission-commit outcome returned by
+/// [`DpEpCoordinator::agree_narrow_commit`].
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) enum NarrowCommitConsensus {
+    /// Every rank committed the identical request slot, initial phase (`Initialize` or `Restore`),
+    /// and consumed prefix token length.
+    Committed(NarrowCommittedAdmission),
+    /// Every rank committed the same slot without error, but initial phase or consumed prefix
+    /// token length differed (for example, a rank-local cold fallback under snapshot-page
+    /// aliasing); callers cancel their tentative handles and re-admit cold together.
+    RetryCold,
+    /// No rank hit a fatal error, and at least one rank returned `AdmissionError::Capacity`.
+    CapacityDeferred,
+    /// At least one rank returned a non-capacity admission error (lowest rank wins).
+    Rejected(crate::Error),
+    /// Ranks committed different request slots and cannot proceed in lockstep.
+    Diverged(String),
+}
+
+/// World-agreed prefix-cache and admission consensus returned by
+/// [`DpEpCoordinator::agree_narrow_prefix`].
+#[derive(Clone, Debug)]
+pub(crate) enum NarrowPrefixConsensus {
+    /// Every rank succeeded; `use_prefix` is true only when every rank matched a resident
+    /// checkpoint at the exact same nonzero consumed token length.
+    Admit { use_prefix: bool },
+    /// No rank hit a fatal error, and at least one rank returned `AdmissionError::Capacity`.
+    CapacityDeferred,
+    /// At least one rank returned a non-capacity admission/setup error (lowest rank wins).
+    Rejected(crate::Error),
+}
+
 /// World-agreed collective wave decision broadcast identically to all `W` ranks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DpEpWaveDecision {
@@ -457,6 +621,8 @@ pub(crate) enum DpEpWaveDecision {
     Stop,
     /// No rank has collective work ready; wait cooperatively on the coordinator condvar.
     Idle,
+    /// Fleet drained to zero active requests in Wide mode and re-entered Narrow mode.
+    ReturnToNarrow,
     /// Deadlock-free heterogeneous wave where every rank launches a single-strip graph of
     /// identical `class` (`FullMainOnly` or `EncoderOnly`) and fleet tokens fit within
     /// `ep_hetero_recv_tokens`.
@@ -612,12 +778,26 @@ struct CoordState {
     wave_generation: u64,
     wave_arrived: usize,
     wave_proposals: Vec<Option<DpEpRankProposal>>,
+    wave_rank_idle: Vec<bool>,
     wave_decision: Option<(u64, DpEpWaveDecision)>,
+    narrow_generation: u64,
+    narrow_arrived: usize,
+    narrow_statuses: Vec<Option<NarrowRankStatus>>,
+    narrow_decision: Option<(u64, NarrowCycleDecision)>,
+    prefix_generation: u64,
+    prefix_arrived: usize,
+    prefix_entries: Vec<Option<std::result::Result<Option<u64>, crate::Error>>>,
+    prefix_consensus: Option<NarrowPrefixConsensus>,
+    commit_generation: u64,
+    commit_arrived: usize,
+    commit_entries: Vec<Option<std::result::Result<NarrowCommittedAdmission, crate::Error>>>,
+    commit_consensus: Option<NarrowCommitConsensus>,
 }
 
 /// Lockstep cross-rank barrier and cooperative wake coordinator for in-process DP-EP ranks.
 pub(crate) struct DpEpCoordinator {
     catalog: DpEpCatalog,
+    mode: AtomicU8,
     state: Mutex<CoordState>,
     condvar: Condvar,
     aborted: AtomicBool,
@@ -627,8 +807,14 @@ pub(crate) struct DpEpCoordinator {
 impl DpEpCoordinator {
     pub fn new(catalog: DpEpCatalog) -> Self {
         let w = catalog.world_size;
+        let initial_mode = if catalog.is_dual_catalog() {
+            ExecutionMode::Narrow
+        } else {
+            ExecutionMode::Wide
+        };
         Self {
             catalog,
+            mode: AtomicU8::new(initial_mode as u8),
             state: Mutex::new(CoordState {
                 aborted: None,
                 wake_epoch: 0,
@@ -638,7 +824,20 @@ impl DpEpCoordinator {
                 wave_generation: 0,
                 wave_arrived: 0,
                 wave_proposals: vec![None; w],
+                wave_rank_idle: vec![false; w],
                 wave_decision: None,
+                narrow_generation: 0,
+                narrow_arrived: 0,
+                narrow_statuses: vec![None; w],
+                narrow_decision: None,
+                prefix_generation: 0,
+                prefix_arrived: 0,
+                prefix_entries: vec![None; w],
+                prefix_consensus: None,
+                commit_generation: 0,
+                commit_arrived: 0,
+                commit_entries: vec![None; w],
+                commit_consensus: None,
             }),
             condvar: Condvar::new(),
             aborted: AtomicBool::new(false),
@@ -648,6 +847,10 @@ impl DpEpCoordinator {
 
     pub fn catalog(&self) -> &DpEpCatalog {
         &self.catalog
+    }
+
+    pub fn mode(&self) -> ExecutionMode {
+        ExecutionMode::from_u8(self.mode.load(Ordering::Acquire))
     }
 
     pub fn any_waiting_at_wave(&self) -> bool {
@@ -736,11 +939,27 @@ impl DpEpCoordinator {
 
     /// Exchanges collective wave proposals across all `W` ranks and returns the identical
     /// `(wake_epoch, DpEpWaveDecision)` to every rank.
+    #[cfg(test)]
     pub fn agree_wave(
         &self,
         rank: usize,
         proposal: DpEpRankProposal,
         stop: &AtomicBool,
+    ) -> Result<(u64, DpEpWaveDecision)> {
+        self.agree_wave_with_reentry(rank, proposal, false, stop, || false)
+    }
+
+    /// Exchanges Wide-mode collective wave proposals across all `W` ranks, optionally
+    /// re-entering [`ExecutionMode::Narrow`] at a clean idle boundary when every rank has
+    /// zero active/parked/pending requests and `can_reenter_narrow` confirms fleet ingress
+    /// fits within `dp_ep_narrow_max_fleet_concurrency`.
+    pub fn agree_wave_with_reentry(
+        &self,
+        rank: usize,
+        proposal: DpEpRankProposal,
+        rank_idle: bool,
+        stop: &AtomicBool,
+        can_reenter_narrow: impl FnOnce() -> bool,
     ) -> Result<(u64, DpEpWaveDecision)> {
         if rank >= self.catalog.world_size {
             return Err("DP-EP rank index out of range".into());
@@ -754,6 +973,7 @@ impl DpEpCoordinator {
         }
         let generation = state.wave_generation;
         state.wave_proposals[rank] = Some(proposal);
+        state.wave_rank_idle[rank] = rank_idle;
         state.wave_arrived += 1;
         if state.wave_arrived == self.catalog.world_size {
             let proposals: Vec<DpEpRankProposal> = state
@@ -761,8 +981,40 @@ impl DpEpCoordinator {
                 .iter_mut()
                 .map(|slot| slot.take().unwrap())
                 .collect();
-            let decision =
-                decide_dp_ep_wave(&self.catalog, &proposals, stop.load(Ordering::Acquire));
+            let all_idle = state.wave_rank_idle.iter().all(|&idle| idle);
+            state.wave_rank_idle.fill(false);
+            let stopped = stop.load(Ordering::Acquire);
+            let mut decision = decide_dp_ep_wave(&self.catalog, &proposals, stopped);
+            if !stopped
+                && decision == DpEpWaveDecision::Idle
+                && self.catalog.is_dual_catalog()
+                && all_idle
+            {
+                let reenter =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(can_reenter_narrow));
+                match reenter {
+                    Ok(true) => {
+                        self.mode
+                            .store(ExecutionMode::Narrow as u8, Ordering::Release);
+                        decision = DpEpWaveDecision::ReturnToNarrow;
+                    }
+                    Ok(false) => {}
+                    Err(payload) => {
+                        let err = crate::Error::execution(
+                            crate::ExecutionError::Worker,
+                            "DP-EP coordinator Wide -> Narrow re-entry callback panicked",
+                        );
+                        state.aborted.get_or_insert(err);
+                        self.aborted.store(true, Ordering::Release);
+                        state.wave_arrived = 0;
+                        state.wave_decision = None;
+                        state.wave_generation = generation.wrapping_add(1);
+                        self.condvar.notify_all();
+                        drop(state);
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            }
             let epoch = state.wake_epoch;
             state.wave_decision = Some((epoch, decision.clone()));
             state.wave_arrived = 0;
@@ -782,6 +1034,293 @@ impl DpEpCoordinator {
         };
         self.wave_waiters.fetch_sub(1, Ordering::Relaxed);
         result
+    }
+
+    /// Synchronizes all `W` ranks at a dual-catalog Narrow-mode cycle boundary.
+    ///
+    /// Rejects duplicate arrivals within one generation, aborts if ranks disagree on
+    /// `(active_count, parked_count, pending_count)`, ORs per-rank `cancels` and `retry_deferred`
+    /// flags, and aborts waiting peers if `on_leader` panics. The leader rank executes
+    /// `on_leader(surviving, cancels, retry_deferred, rank0_step)` while all `W` ranks are paused
+    /// at the barrier, returning one identical [`NarrowCycleDecision`].
+    pub fn agree_narrow_cycle(
+        &self,
+        rank: usize,
+        status: NarrowRankStatus,
+        stop: &AtomicBool,
+        on_leader: impl FnOnce(
+            NarrowSurvivingCounts,
+            NarrowCancelMasks,
+            bool,
+            NarrowStep,
+        ) -> NarrowCycleDecision,
+    ) -> Result<(u64, NarrowCycleDecision)> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.narrow_statuses[rank].is_some() {
+            return Err(
+                "DP-EP rank submitted duplicate narrow cycle status in one generation".into(),
+            );
+        }
+        let generation = state.narrow_generation;
+        state.narrow_statuses[rank] = Some(status);
+        state.narrow_arrived += 1;
+        if state.narrow_arrived == self.catalog.world_size {
+            let mut statuses: Vec<NarrowRankStatus> = state
+                .narrow_statuses
+                .iter_mut()
+                .map(|slot| slot.take().unwrap())
+                .collect();
+            let expected_counts = (
+                statuses[0].active_count,
+                statuses[0].parked_count,
+                statuses[0].pending_count,
+            );
+            if let Some((bad_rank, bad)) = statuses.iter().enumerate().find(|(_, s)| {
+                (s.active_count, s.parked_count, s.pending_count) != expected_counts
+            }) {
+                let err = crate::Error::execution(
+                    crate::ExecutionError::State,
+                    format!(
+                        "DP-EP narrow rank {bad_rank} queue counts {:?} diverged from rank 0 {:?}",
+                        (bad.active_count, bad.parked_count, bad.pending_count),
+                        expected_counts
+                    ),
+                );
+                state.aborted.get_or_insert_with(|| err.clone());
+                self.aborted.store(true, Ordering::Release);
+                state.narrow_arrived = 0;
+                state.narrow_decision = None;
+                state.narrow_generation = generation.wrapping_add(1);
+                self.condvar.notify_all();
+                return Err(err);
+            }
+            let cancels = statuses
+                .iter()
+                .fold(NarrowCancelMasks::default(), |acc, s| acc.bit_or(s.cancels));
+            let retry_deferred = statuses.iter().any(|s| s.retry_deferred);
+            let surviving = NarrowSurvivingCounts {
+                active: expected_counts
+                    .0
+                    .saturating_sub(cancels.active.count_ones() as usize),
+                parked: expected_counts
+                    .1
+                    .saturating_sub(cancels.parked.count_ones() as usize),
+                pending: expected_counts
+                    .2
+                    .saturating_sub(cancels.pending.count_ones() as usize),
+            };
+            let rank0_step = statuses[0].proposed_step.take().unwrap_or(NarrowStep::Idle);
+            let decision = if stop.load(Ordering::Acquire) {
+                NarrowCycleDecision::Stop
+            } else {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    on_leader(surviving, cancels, retry_deferred, rank0_step)
+                })) {
+                    Ok(decision) => decision,
+                    Err(payload) => {
+                        let err = crate::Error::execution(
+                            crate::ExecutionError::Worker,
+                            "DP-EP coordinator narrow cycle leader callback panicked",
+                        );
+                        state.aborted.get_or_insert(err);
+                        self.aborted.store(true, Ordering::Release);
+                        state.narrow_arrived = 0;
+                        state.narrow_decision = None;
+                        state.narrow_generation = generation.wrapping_add(1);
+                        self.condvar.notify_all();
+                        drop(state);
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            };
+            if matches!(decision, NarrowCycleDecision::TransitionToWide { .. }) {
+                self.mode
+                    .store(ExecutionMode::Wide as u8, Ordering::Release);
+            }
+            let epoch = state.wake_epoch;
+            state.narrow_decision = Some((epoch, decision.clone()));
+            state.narrow_arrived = 0;
+            state.narrow_generation = generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Ok((epoch, decision));
+        }
+        self.wave_waiters.fetch_add(1, Ordering::Relaxed);
+        let result = loop {
+            if let Some(err) = &state.aborted {
+                break Err(err.clone());
+            }
+            if state.narrow_generation != generation {
+                break Ok(state.narrow_decision.clone().unwrap());
+            }
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        };
+        self.wave_waiters.fetch_sub(1, Ordering::Relaxed);
+        result
+    }
+
+    /// Reaches unanimous cross-rank admission and prefix-cache consensus during Narrow mode.
+    ///
+    /// Rejects duplicate rank arrivals within one generation. Non-capacity errors take
+    /// precedence over `AdmissionError::Capacity` (lowest rank wins) so the owning rank always
+    /// emits a deterministic rejection even when only a shadow rank fails. `use_prefix` is
+    /// `true` only when every rank succeeded with the exact same nonzero consumed length.
+    pub fn agree_narrow_prefix(
+        &self,
+        rank: usize,
+        local: std::result::Result<Option<u64>, crate::Error>,
+    ) -> Result<NarrowPrefixConsensus> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.prefix_entries[rank].is_some() {
+            return Err(
+                "DP-EP rank submitted duplicate narrow prefix proposal in one generation".into(),
+            );
+        }
+        let generation = state.prefix_generation;
+        state.prefix_entries[rank] = Some(local);
+        state.prefix_arrived += 1;
+        if state.prefix_arrived == self.catalog.world_size {
+            let entries: Vec<std::result::Result<Option<u64>, crate::Error>> = state
+                .prefix_entries
+                .iter_mut()
+                .map(|slot| slot.take().unwrap())
+                .collect();
+            let fatal = entries.iter().find_map(|entry| match entry {
+                Err(err) if !matches!(err, crate::Error::Admission(crate::AdmissionError::Capacity(_))) => {
+                    Some(err.clone())
+                }
+                _ => None,
+            });
+            let consensus = if let Some(err) = fatal {
+                NarrowPrefixConsensus::Rejected(err)
+            } else if entries.iter().any(Result::is_err) {
+                NarrowPrefixConsensus::CapacityDeferred
+            } else {
+                let first = entries.first().and_then(|e| e.as_ref().ok().copied().flatten());
+                let use_prefix = first.is_some_and(|len| {
+                    len > 0
+                        && entries
+                            .iter()
+                            .all(|e| matches!(e, Ok(Some(consumed)) if *consumed == len))
+                });
+                NarrowPrefixConsensus::Admit { use_prefix }
+            };
+            state.prefix_consensus = Some(consensus.clone());
+            state.prefix_arrived = 0;
+            state.prefix_generation = generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Ok(consensus);
+        }
+        loop {
+            if let Some(err) = &state.aborted {
+                return Err(err.clone());
+            }
+            if state.prefix_generation != generation {
+                return Ok(state.prefix_consensus.clone().unwrap());
+            }
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Reaches unanimous cross-rank agreement on committed `(slot, is_restore, consumed_tokens)`
+    /// after local scheduler reservation during Narrow admission.
+    ///
+    /// Rejects duplicate rank arrivals within one generation. Non-capacity errors take precedence
+    /// over `AdmissionError::Capacity` (lowest rank wins). When every rank succeeds on the same
+    /// slot but differs on initial phase or consumed prefix length, returns
+    /// [`NarrowCommitConsensus::RetryCold`] so every rank cancels its reservation and retries cold
+    /// in lockstep. Slot disagreement returns [`NarrowCommitConsensus::Diverged`].
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn agree_narrow_commit(
+        &self,
+        rank: usize,
+        local: std::result::Result<NarrowCommittedAdmission, crate::Error>,
+    ) -> Result<NarrowCommitConsensus> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.commit_entries[rank].is_some() {
+            return Err(
+                "DP-EP rank submitted duplicate narrow commit status in one generation".into(),
+            );
+        }
+        let generation = state.commit_generation;
+        state.commit_entries[rank] = Some(local);
+        state.commit_arrived += 1;
+        if state.commit_arrived == self.catalog.world_size {
+            let entries: Vec<std::result::Result<NarrowCommittedAdmission, crate::Error>> = state
+                .commit_entries
+                .iter_mut()
+                .map(|slot| slot.take().unwrap())
+                .collect();
+            let fatal = entries.iter().find_map(|entry| match entry {
+                Err(err)
+                    if !matches!(err, crate::Error::Admission(crate::AdmissionError::Capacity(_))) =>
+                {
+                    Some(err.clone())
+                }
+                _ => None,
+            });
+            let consensus = if let Some(err) = fatal {
+                NarrowCommitConsensus::Rejected(err)
+            } else if entries.iter().any(Result::is_err) {
+                NarrowCommitConsensus::CapacityDeferred
+            } else {
+                let first = *entries[0].as_ref().unwrap();
+                if let Some((bad_rank, bad)) = entries
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find_map(|(r, e)| {
+                        e.as_ref()
+                            .ok()
+                            .filter(|c| c.slot != first.slot)
+                            .map(|c| (r, *c))
+                    })
+                {
+                    NarrowCommitConsensus::Diverged(format!(
+                        "DP-EP narrow rank {bad_rank} committed slot {} instead of rank 0 slot {}",
+                        bad.slot, first.slot
+                    ))
+                } else if entries.iter().skip(1).any(|e| {
+                    let c = e.as_ref().unwrap();
+                    c.is_restore != first.is_restore || c.consumed_tokens != first.consumed_tokens
+                }) {
+                    NarrowCommitConsensus::RetryCold
+                } else {
+                    NarrowCommitConsensus::Committed(first)
+                }
+            };
+            state.commit_consensus = Some(consensus.clone());
+            state.commit_arrived = 0;
+            state.commit_generation = generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Ok(consensus);
+        }
+        loop {
+            if let Some(err) = &state.aborted {
+                return Err(err.clone());
+            }
+            if state.commit_generation != generation {
+                return Ok(state.commit_consensus.clone().unwrap());
+            }
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// Cooperatively waits after an `Idle` wave until either `wake_epoch` advances
@@ -1789,5 +2328,651 @@ mod tests {
             manifest.collective_class(narrow_unpaired),
             CollectiveClass::FullMainOnly
         );
+    }
+
+    #[test]
+    fn coordinator_dual_mode_transitions_and_cross_rank_prefix_consensus() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 4,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        assert_eq!(coord.mode(), ExecutionMode::Narrow);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1. Prefix consensus succeeds only on unanimous identical nonzero consumed length,
+        //    prefers non-capacity errors over CapacityDeferred, and reports CapacityDeferred.
+        let run_prefix =
+            |entries: [std::result::Result<Option<u64>, crate::Error>; 4]| -> NarrowPrefixConsensus {
+                let mut handles = Vec::new();
+                for (rank, entry) in entries.into_iter().enumerate() {
+                    let c = coord.clone();
+                    handles.push(std::thread::spawn(move || {
+                        c.agree_narrow_prefix(rank, entry).unwrap()
+                    }));
+                }
+                let out: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+                let tag = |x: &NarrowPrefixConsensus| match x {
+                    NarrowPrefixConsensus::Admit { use_prefix } => (0u8, *use_prefix, String::new()),
+                    NarrowPrefixConsensus::CapacityDeferred => (1, false, String::new()),
+                    NarrowPrefixConsensus::Rejected(e) => (2, false, e.to_string()),
+                };
+                assert!(out.windows(2).all(|w| tag(&w[0]) == tag(&w[1])));
+                out.into_iter().next().unwrap()
+            };
+        assert!(matches!(
+            run_prefix([Ok(Some(512)), Ok(Some(512)), Ok(Some(512)), Ok(Some(512))]),
+            NarrowPrefixConsensus::Admit { use_prefix: true }
+        ));
+        assert!(matches!(
+            run_prefix([Ok(None), Ok(Some(512)), Ok(None), Ok(None)]),
+            NarrowPrefixConsensus::Admit { use_prefix: false }
+        ));
+        assert!(matches!(
+            run_prefix([Ok(Some(256)), Ok(Some(512)), Ok(Some(512)), Ok(Some(512))]),
+            NarrowPrefixConsensus::Admit { use_prefix: false }
+        ));
+        assert!(matches!(
+            run_prefix([
+                Ok(Some(512)),
+                Err(crate::Error::admission(crate::AdmissionError::Capacity, "full")),
+                Ok(Some(512)),
+                Ok(Some(512)),
+            ]),
+            NarrowPrefixConsensus::CapacityDeferred
+        ));
+        assert!(matches!(
+            run_prefix([
+                Ok(Some(512)),
+                Err(crate::Error::admission(crate::AdmissionError::Capacity, "full")),
+                Err(crate::Error::admission(crate::AdmissionError::Invalid, "bad")),
+                Ok(Some(512)),
+            ]),
+            NarrowPrefixConsensus::Rejected(crate::Error::Admission(crate::AdmissionError::Invalid(_)))
+        ));
+
+        // 2. Narrow -> Wide transition flips mode atomically and ORs cancel masks.
+        let mut handles = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                let status = NarrowRankStatus {
+                    active_count: 3,
+                    parked_count: 1,
+                    pending_count: 1,
+                    cancels: NarrowCancelMasks {
+                        active: if rank == 2 { 1 << 1 } else { 0 },
+                        parked: if rank == 1 { 1 } else { 0 },
+                        pending: if rank == 3 { 1 } else { 0 },
+                    },
+                    retry_deferred: false,
+                    proposed_step: Some(NarrowStep::Idle),
+                };
+                c.agree_narrow_cycle(rank, status, &s, |surviving, cancels, retry, _| {
+                    assert!(!retry);
+                    assert_eq!(surviving.active, 2);
+                    assert_eq!(surviving.parked, 0);
+                    assert_eq!(surviving.pending, 0);
+                    NarrowCycleDecision::TransitionToWide { cancels }
+                })
+                .unwrap()
+                .1
+            }));
+        }
+        let expected_cancels = NarrowCancelMasks {
+            active: 1 << 1,
+            parked: 1,
+            pending: 1,
+        };
+        for h in handles {
+            assert_eq!(
+                h.join().unwrap(),
+                NarrowCycleDecision::TransitionToWide {
+                    cancels: expected_cancels,
+                }
+            );
+        }
+        assert_eq!(coord.mode(), ExecutionMode::Wide);
+
+        // 3. Wide -> Narrow re-entry happens only when all ranks are idle and can_reenter_narrow is true.
+        let mut handles = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                c.agree_wave_with_reentry(rank, DpEpRankProposal::default(), true, &s, || true)
+                    .unwrap()
+                    .1
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), DpEpWaveDecision::ReturnToNarrow);
+        }
+        assert_eq!(coord.mode(), ExecutionMode::Narrow);
+    }
+
+    #[test]
+    fn narrow_barriers_reject_duplicate_rank_and_abort_on_leader_panic() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 2,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+
+        // 1. Duplicate rank arrival rejected in agree_narrow_cycle.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let c0 = coord.clone();
+            let s0 = stop.clone();
+            let t0 = std::thread::spawn(move || {
+                c0.agree_narrow_cycle(0, NarrowRankStatus::default(), &s0, |_, cancels, _, step| {
+                    NarrowCycleDecision::Step { cancels, step }
+                })
+            });
+            for _ in 0..200 {
+                if coord.any_waiting_at_wave() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let dup = coord.agree_narrow_cycle(
+                0,
+                NarrowRankStatus::default(),
+                &stop,
+                |_, cancels, _, step| NarrowCycleDecision::Step { cancels, step },
+            );
+            assert!(dup.is_err(), "duplicate agree_narrow_cycle must fail");
+            // Rank 1 can still arrive and complete the generation cleanly.
+            let r1 = coord.agree_narrow_cycle(
+                1,
+                NarrowRankStatus::default(),
+                &stop,
+                |_, cancels, _, step| NarrowCycleDecision::Step { cancels, step },
+            );
+            assert!(r1.is_ok());
+            assert!(t0.join().unwrap().is_ok());
+        }
+
+        // 2. Duplicate rank arrival rejected in agree_narrow_prefix.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c0 = coord.clone();
+            let t0 = std::thread::spawn(move || c0.agree_narrow_prefix(0, Ok(Some(64))));
+            for _ in 0..200 {
+                if coord.state.lock().unwrap().prefix_arrived == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                coord.agree_narrow_prefix(0, Ok(Some(64))).is_err(),
+                "duplicate agree_narrow_prefix must fail"
+            );
+            assert!(matches!(
+                coord.agree_narrow_prefix(1, Ok(Some(64))).unwrap(),
+                NarrowPrefixConsensus::Admit { use_prefix: true }
+            ));
+            assert!(t0.join().unwrap().is_ok());
+        }
+
+        // 3. Cross-rank queue count divergence aborts coordinator and wakes peers.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let c0 = coord.clone();
+            let s0 = stop.clone();
+            let t0 = std::thread::spawn(move || {
+                c0.agree_narrow_cycle(
+                    0,
+                    NarrowRankStatus {
+                        active_count: 1,
+                        ..Default::default()
+                    },
+                    &s0,
+                    |_, cancels, _, step| NarrowCycleDecision::Step { cancels, step },
+                )
+            });
+            let r1 = coord.agree_narrow_cycle(
+                1,
+                NarrowRankStatus {
+                    active_count: 2,
+                    ..Default::default()
+                },
+                &stop,
+                |_, cancels, _, step| NarrowCycleDecision::Step { cancels, step },
+            );
+            assert!(r1.is_err());
+            assert!(t0.join().unwrap().is_err());
+            assert!(coord.is_aborted().is_some());
+        }
+
+        // 4. Panic inside on_leader aborts coordinator and unblocks waiting peer immediately.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let c0 = coord.clone();
+            let s0 = stop.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t0 = std::thread::spawn(move || {
+                let res = c0.agree_narrow_cycle(
+                    0,
+                    NarrowRankStatus::default(),
+                    &s0,
+                    |_, cancels, _, step| NarrowCycleDecision::Step { cancels, step },
+                );
+                let _ = tx.send(res.is_err());
+            });
+            for _ in 0..200 {
+                if coord.any_waiting_at_wave() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = coord.agree_narrow_cycle(
+                    1,
+                    NarrowRankStatus::default(),
+                    &stop,
+                    |_, _, _, _| -> NarrowCycleDecision { panic!("injected leader panic") },
+                );
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(rx.recv_timeout(Duration::from_millis(500)), Ok(true));
+            t0.join().unwrap();
+            assert!(coord.is_aborted().is_some());
+        }
+
+        // 5. Panic inside can_reenter_narrow aborts coordinator and unblocks waiting peer immediately.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog));
+            coord.mode.store(ExecutionMode::Wide as u8, Ordering::Release);
+            let stop = Arc::new(AtomicBool::new(false));
+            let c0 = coord.clone();
+            let s0 = stop.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t0 = std::thread::spawn(move || {
+                let res = c0.agree_wave_with_reentry(
+                    0,
+                    DpEpRankProposal::default(),
+                    true,
+                    &s0,
+                    || false,
+                );
+                let _ = tx.send(res.is_err());
+            });
+            for _ in 0..200 {
+                if coord.any_waiting_at_wave() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = coord.agree_wave_with_reentry(
+                    1,
+                    DpEpRankProposal::default(),
+                    true,
+                    &stop,
+                    || -> bool { panic!("injected reentry panic") },
+                );
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(rx.recv_timeout(Duration::from_millis(500)), Ok(true));
+            t0.join().unwrap();
+            assert!(coord.is_aborted().is_some());
+        }
+    }
+
+    #[test]
+    fn dp_ep_dual_mode_coordinator_bounded_invariants() {
+        // Bounded exhaustive state sweep over 3-rank prefix consensus outcomes and
+        // Narrow <-> Wide mode transitions across 24 cycles.
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 3,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        let outcomes = [0u8, 1, 2, 3, 4]; // None, Some(0), Some(64), Some(128), Capacity, plus Invalid below
+        let mk = |code: u8| -> std::result::Result<Option<u64>, crate::Error> {
+            match code {
+                0 => Ok(None),
+                1 => Ok(Some(0)),
+                2 => Ok(Some(64)),
+                3 => Ok(Some(128)),
+                4 => Err(crate::Error::admission(crate::AdmissionError::Capacity, "cap")),
+                _ => Err(crate::Error::admission(crate::AdmissionError::Invalid, "inv")),
+            }
+        };
+        let mut checked_prefix = 0usize;
+        for &a in &[0u8, 1, 2, 3, 4, 5] {
+            for &b in &outcomes {
+                for &c in &[0u8, 2, 4, 5] {
+                    let triplet = [a, b, c];
+                    let handles: Vec<_> = triplet
+                        .into_iter()
+                        .enumerate()
+                        .map(|(r, code)| {
+                            let cc = coord.clone();
+                            std::thread::spawn(move || cc.agree_narrow_prefix(r, mk(code)).unwrap())
+                        })
+                        .collect();
+                    let res: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+                    let expect_reject = triplet.contains(&5);
+                    let expect_cap = !expect_reject && triplet.contains(&4);
+                    let expect_hit = !expect_reject
+                        && !expect_cap
+                        && triplet[0] == triplet[1]
+                        && triplet[1] == triplet[2]
+                        && matches!(triplet[0], 2 | 3);
+                    for item in &res {
+                        match item {
+                            NarrowPrefixConsensus::Rejected(_) => assert!(expect_reject),
+                            NarrowPrefixConsensus::CapacityDeferred => assert!(expect_cap),
+                            NarrowPrefixConsensus::Admit { use_prefix } => {
+                                assert!(!expect_reject && !expect_cap);
+                                assert_eq!(*use_prefix, expect_hit);
+                            }
+                        }
+                    }
+                    checked_prefix += 1;
+                }
+            }
+        }
+        assert_eq!(checked_prefix, 120);
+
+        // Mode-transition round trips: Narrow -> Wide -> stay Wide (non-idle or !can_reenter) -> Narrow.
+        let stop = Arc::new(AtomicBool::new(false));
+        for round in 0..8usize {
+            assert_eq!(coord.mode(), ExecutionMode::Narrow);
+            let burst = round % 2 == 0;
+            let handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let cc = coord.clone();
+                    let ss = stop.clone();
+                    std::thread::spawn(move || {
+                        let status = NarrowRankStatus {
+                            active_count: 2,
+                            parked_count: 1,
+                            pending_count: 0,
+                            cancels: NarrowCancelMasks {
+                                active: if r == (round % 3) { 1 } else { 0 },
+                                parked: 0,
+                                pending: 0,
+                            },
+                            retry_deferred: false,
+                            proposed_step: Some(NarrowStep::Idle),
+                        };
+                        cc.agree_narrow_cycle(r, status, &ss, |surv, cancels, retry, step| {
+                            assert!(!retry);
+                            assert_eq!(surv.total(), 2);
+                            if burst {
+                                NarrowCycleDecision::TransitionToWide { cancels }
+                            } else {
+                                NarrowCycleDecision::Step { cancels, step }
+                            }
+                        })
+                        .unwrap()
+                        .1
+                    })
+                })
+                .collect();
+            let outs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(outs.windows(2).all(|w| w[0] == w[1]));
+            if !burst {
+                assert_eq!(coord.mode(), ExecutionMode::Narrow);
+                continue;
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Wide);
+            // Non-idle rank blocks ReturnToNarrow.
+            let stay_handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let cc = coord.clone();
+                    let ss = stop.clone();
+                    std::thread::spawn(move || {
+                        cc.agree_wave_with_reentry(r, DpEpRankProposal::default(), r != 1, &ss, || true)
+                            .unwrap()
+                            .1
+                    })
+                })
+                .collect();
+            for h in stay_handles {
+                assert_eq!(h.join().unwrap(), DpEpWaveDecision::Idle);
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Wide);
+            // All idle + can_reenter=false stays Wide.
+            let deny_handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let cc = coord.clone();
+                    let ss = stop.clone();
+                    std::thread::spawn(move || {
+                        cc.agree_wave_with_reentry(r, DpEpRankProposal::default(), true, &ss, || false)
+                            .unwrap()
+                            .1
+                    })
+                })
+                .collect();
+            for h in deny_handles {
+                assert_eq!(h.join().unwrap(), DpEpWaveDecision::Idle);
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Wide);
+            // All idle + can_reenter=true returns to Narrow atomically across all 3 ranks.
+            let ret_handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let cc = coord.clone();
+                    let ss = stop.clone();
+                    std::thread::spawn(move || {
+                        cc.agree_wave_with_reentry(r, DpEpRankProposal::default(), true, &ss, || true)
+                            .unwrap()
+                            .1
+                    })
+                })
+                .collect();
+            for h in ret_handles {
+                assert_eq!(h.join().unwrap(), DpEpWaveDecision::ReturnToNarrow);
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Narrow);
+        }
+        assert_eq!(coord.wave_waiters.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn narrow_cycle_ors_retry_deferred_and_commit_consensus_classifies_outcomes() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 3,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Any single rank requesting `retry_deferred` produces a unanimous `RetryDeferred` cycle.
+        for trigger_rank in [None, Some(0usize), Some(2usize)] {
+            let handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let c = coord.clone();
+                    let s = stop.clone();
+                    std::thread::spawn(move || {
+                        let status = NarrowRankStatus {
+                            active_count: 1,
+                            pending_count: 1,
+                            retry_deferred: trigger_rank == Some(r),
+                            proposed_step: Some(NarrowStep::Idle),
+                            ..Default::default()
+                        };
+                        c.agree_narrow_cycle(r, status, &s, |_, cancels, retry, step| {
+                            if retry {
+                                NarrowCycleDecision::RetryDeferred { cancels }
+                            } else {
+                                NarrowCycleDecision::Step { cancels, step }
+                            }
+                        })
+                        .unwrap()
+                        .1
+                    })
+                })
+                .collect();
+            let expected = if trigger_rank.is_some() {
+                NarrowCycleDecision::RetryDeferred {
+                    cancels: NarrowCancelMasks::default(),
+                }
+            } else {
+                NarrowCycleDecision::Step {
+                    cancels: NarrowCancelMasks::default(),
+                    step: NarrowStep::Idle,
+                }
+            };
+            for h in handles {
+                assert_eq!(h.join().unwrap(), expected);
+            }
+        }
+
+        let run_commit =
+            |entries: [std::result::Result<NarrowCommittedAdmission, crate::Error>; 3]| {
+                let handles: Vec<_> = entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(r, entry)| {
+                        let c = coord.clone();
+                        std::thread::spawn(move || c.agree_narrow_commit(r, entry).unwrap())
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            };
+        let restore70 = NarrowCommittedAdmission {
+            slot: 0,
+            is_restore: true,
+            consumed_tokens: 70,
+        };
+        let restore128 = NarrowCommittedAdmission {
+            slot: 0,
+            is_restore: true,
+            consumed_tokens: 128,
+        };
+        let cold0 = NarrowCommittedAdmission {
+            slot: 0,
+            is_restore: false,
+            consumed_tokens: 0,
+        };
+        let slot1 = NarrowCommittedAdmission {
+            slot: 1,
+            is_restore: true,
+            consumed_tokens: 70,
+        };
+        assert!(run_commit([Ok(restore70), Ok(restore70), Ok(restore70)])
+            .iter()
+            .all(|c| matches!(c, NarrowCommitConsensus::Committed(v) if *v == restore70)));
+        assert!(run_commit([Ok(cold0), Ok(restore70), Ok(restore70)])
+            .iter()
+            .all(|c| matches!(c, NarrowCommitConsensus::RetryCold)));
+        assert!(run_commit([Ok(restore70), Ok(restore128), Ok(restore70)])
+            .iter()
+            .all(|c| matches!(c, NarrowCommitConsensus::RetryCold)));
+        assert!(run_commit([Ok(restore70), Ok(slot1), Ok(restore70)])
+            .iter()
+            .all(|c| matches!(c, NarrowCommitConsensus::Diverged(_))));
+        assert!(run_commit([
+            Ok(restore70),
+            Err(crate::Error::admission(crate::AdmissionError::Capacity, "full")),
+            Ok(cold0),
+        ])
+        .iter()
+        .all(|c| matches!(c, NarrowCommitConsensus::CapacityDeferred)));
+        assert!(run_commit([
+            Err(crate::Error::admission(crate::AdmissionError::Capacity, "full")),
+            Err(crate::Error::admission(crate::AdmissionError::Invalid, "bad")),
+            Ok(restore70),
+        ])
+        .iter()
+        .all(|c| matches!(
+            c,
+            NarrowCommitConsensus::Rejected(crate::Error::Admission(
+                crate::AdmissionError::Invalid(_)
+            ))
+        )));
+
+        // Duplicate rank arrival within one commit generation fails without poisoning waiting peers.
+        let c0 = coord.clone();
+        let t0 = std::thread::spawn(move || c0.agree_narrow_commit(0, Ok(cold0)));
+        for _ in 0..200 {
+            if coord.state.lock().unwrap().commit_arrived == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(coord.agree_narrow_commit(0, Ok(cold0)).is_err());
+        let c1 = coord.clone();
+        let t1 = std::thread::spawn(move || c1.agree_narrow_commit(1, Ok(cold0)));
+        assert!(matches!(
+            coord.agree_narrow_commit(2, Ok(cold0)).unwrap(),
+            NarrowCommitConsensus::Committed(v) if v == cold0
+        ));
+        assert!(t0.join().unwrap().is_ok());
+        assert!(t1.join().unwrap().is_ok());
     }
 }

@@ -66,6 +66,33 @@ pub struct ReasoningCut {
 }
 
 impl Prompt {
+    pub(super) fn clone_for_replica(&self) -> Self {
+        Self {
+            tokens: self.tokens.clone(),
+            message_boundaries: self.message_boundaries.clone(),
+            data: self.data.clone(),
+            conditioned_inputs: self.conditioned_inputs.clone(),
+            conditioning: self.conditioning.clone(),
+            sampling: self.sampling.clone(),
+            core_parameters: self.core_parameters.clone(),
+            max_new_tokens: self.max_new_tokens,
+            reasoning_cut: self.reasoning_cut.clone(),
+            stop_sequences: self.stop_sequences.clone(),
+            stop_strings: self.stop_strings.clone(),
+            grammar: self
+                .grammar
+                .as_ref()
+                .map(crate::grammar::RequestGrammar::deep_clone),
+            grammar_reasoning: self.grammar_reasoning.clone(),
+            tml_guard: self.tml_guard.clone(),
+            ignore_eos: self.ignore_eos,
+            logprobs: self.logprobs,
+            logprob_token_ids: self.logprob_token_ids.clone(),
+            prompt_logprobs: self.prompt_logprobs,
+            preserve_message_anchor: self.preserve_message_anchor,
+        }
+    }
+
     fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
         // optional observation. A reasoning cut's forced tokens are part of `after`.
@@ -363,6 +390,10 @@ struct Incoming {
     /// multi-token header/protocol violation. Consumed on the next generated token
     /// so the request immediately returns to unconstrained pipelined decoding.
     one_shot_mask: Option<Vec<i32>>,
+    /// True on non-owner ranks holding a lockstep Narrow-mode replica; suppresses all
+    /// HTTP channel writes, admission notifications, outcome counters, and client-side
+    /// cancellation side effects while keeping scheduler/KV/grammar state bit-identical.
+    shadow_replica: bool,
 }
 
 /// Reason an [`Incoming`] request is parked until admission can make progress.
@@ -504,6 +535,9 @@ impl RowRestoreLatency {
 }
 impl Drop for Incoming {
     fn drop(&mut self) {
+        if self.shadow_replica {
+            return;
+        }
         if let Some(outcome) = self.host_lookup_outcome {
             self.metrics.host_lookup_outcome(outcome);
         }
@@ -511,6 +545,39 @@ impl Drop for Incoming {
 }
 
 impl Incoming {
+    pub(super) fn clone_shadow_replica(&self) -> Self {
+        let (events, _unused_rx) = async_mpsc::channel(1);
+        Self {
+            _capacity: None,
+            _rank_load: None,
+            arrival_ns: self.arrival_ns,
+            publications: Default::default(),
+            prompt: self.prompt.clone_for_replica(),
+            events,
+            admission: Mutex::new(None),
+            first_token: std::cell::Cell::new(None),
+            cancelled: self.cancelled.clone(),
+            failure: Arc::new(Mutex::new(None)),
+            outcome: RequestOutcome::new(self.metrics.clone(), false),
+            metrics: self.metrics.clone(),
+            observation: self.observation,
+            host_lookup: false,
+            readmitted: self.readmitted,
+            prompt_score_end: self.prompt_score_end,
+            prompt_scored: self.prompt_scored,
+            blocked: None,
+            pool_lookup: None,
+            pool_lookup_started: None,
+            pool_lookup_reissued: false,
+            host_lookup_outcome: None,
+            pool_plan: None,
+            restore_wait: RestoreWait::default(),
+            grammar_reasoning_mode: self.grammar_reasoning_mode,
+            one_shot_mask: self.one_shot_mask.clone(),
+            shadow_replica: true,
+        }
+    }
+
     fn speculative_grammar_reasoning(&self) -> bool {
         self.prompt.grammar.is_some()
             && self.grammar_reasoning_mode.unwrap_or_else(|| {
@@ -591,6 +658,9 @@ impl Incoming {
     }
 
     fn finish_cancelled(&self, carried: Carried) {
+        if self.shadow_replica {
+            return;
+        }
         self.outcome.record_cancelled();
         self.emit(GenerationEvent::Finished {
             prompt_tokens: carried.prompt_tokens.unwrap_or(self.prompt.tokens.len()),
@@ -603,6 +673,9 @@ impl Incoming {
     }
 
     fn notify_admission(&self, result: Result<()>) {
+        if self.shadow_replica {
+            return;
+        }
         if let Some(sender) = self
             .admission
             .lock()
@@ -613,15 +686,27 @@ impl Incoming {
         }
     }
     fn fail(&self, error: Error) {
+        if self.shadow_replica {
+            return;
+        }
         self.finish_error(error, GenerationEvent::Error);
     }
     fn reject_admission(&self, error: Error) {
+        if self.shadow_replica {
+            return;
+        }
         self.finish_error(error, GenerationEvent::AdmissionRejected);
     }
     fn record_cancelled(&self) {
+        if self.shadow_replica {
+            return;
+        }
         self.outcome.record_cancelled();
     }
     fn emit_finished(&self, event: GenerationEvent) {
+        if self.shadow_replica {
+            return;
+        }
         if self
             .failure
             .lock()
@@ -650,6 +735,9 @@ impl Incoming {
         }
     }
     fn event_budget_exceeded(&self) {
+        if self.shadow_replica {
+            return;
+        }
         // Admission budgets the complete response, so a full queue is a
         // producer invariant violation, not a slow or disconnected reader.
         self.fail(Error::execution(
@@ -659,6 +747,9 @@ impl Incoming {
         self.cancelled.store(true, Ordering::Release);
     }
     fn finish_error(&self, error: Error, event: fn(Error) -> GenerationEvent) {
+        if self.shadow_replica {
+            return;
+        }
         let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         if failure.is_some() {
             return;
@@ -683,6 +774,9 @@ impl Incoming {
         token: u32,
         reused_prompt_tokens: impl FnOnce() -> Result<u64>,
     ) -> Result<()> {
+        if self.shadow_replica {
+            return Ok(());
+        }
         if let Some(sender) = self.first_token.take() {
             let _ = sender.send(Ok(reused_prompt_tokens()?));
         }
@@ -700,6 +794,13 @@ impl Incoming {
             &event,
             GenerationEvent::Token(_) | GenerationEvent::LogprobToken(_) | GenerationEvent::Protocol(_)
         );
+        if self.shadow_replica {
+            if publishes {
+                self.publications
+                    .set(self.publications.get().saturating_add(1));
+            }
+            return;
+        }
         match self.events.try_send(event) {
             Ok(()) if publishes => {
                 self.publications
@@ -948,6 +1049,7 @@ enum RuntimeIngress {
         senders: Vec<mpsc::SyncSender<Vec<Incoming>>>,
         router: Arc<crate::execution::dp_ep::DpRouter>,
         coordinator: Arc<crate::execution::dp_ep::DpEpCoordinator>,
+        dual_ingress: Option<Arc<dp_ep_runtime::DualModeIngress>>,
     },
 }
 
@@ -974,7 +1076,13 @@ impl RuntimeIngress {
                 senders,
                 router,
                 coordinator,
+                dual_ingress,
             } => {
+                if let Some(dual) = dual_ingress {
+                    dual.try_enqueue(incoming_group)?;
+                    coordinator.wake_all();
+                    return Ok(());
+                }
                 // Multi-item groups (such as `/v1/completions` `n > 1` choices sharing one
                 // prompt, or multi-prompt batches) hash the leading prompt's prefix and route
                 // atomically to one rank so group admission is all-or-nothing and shared
@@ -1587,6 +1695,7 @@ impl ModelRuntime {
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
+                shadow_replica: false,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -1766,6 +1875,10 @@ struct Worker<'a> {
     can_toggle_grammar_in_place: bool,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
+    dual_catalog: Option<(
+        crate::execution::dp_ep::ExecutionMode,
+        crate::scheduler::SchedulerCatalog,
+    )>,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1788,6 +1901,13 @@ fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut S
             shutdown.error.get_or_insert(error.into());
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NarrowAdmitOutcome {
+    Admitted { owned_cache_delta: (u64, u64, u64) },
+    CapacityDeferred,
+    Rejected,
 }
 
 impl<'a> Worker<'a> {
@@ -1828,6 +1948,7 @@ impl<'a> Worker<'a> {
                 || sampling_graphs_bind_grammar_enabled(config),
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
+            dual_catalog: None,
         }
     }
 
@@ -2363,7 +2484,7 @@ impl<'a> Worker<'a> {
                 }
             };
             self.admissions[slot] = Some(request_admission);
-            if !incoming.readmitted {
+            if !incoming.readmitted && !incoming.shadow_replica {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
             }
             if !pending_pool_answer {
@@ -2432,10 +2553,565 @@ impl<'a> Worker<'a> {
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
+    fn active_count(&self) -> usize {
+        self.active.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    fn owned_active_count(&self) -> usize {
+        self.active
+            .iter()
+            .filter(|slot| slot.as_ref().is_some_and(|a| !a.incoming.shadow_replica))
+            .count()
+    }
+
+    fn owned_pending_count(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|inc| !inc.shadow_replica)
+            .count()
+    }
+
+    fn narrow_cancel_masks(&self) -> crate::execution::dp_ep::NarrowCancelMasks {
+        let mut active = 0u64;
+        for (slot, entry) in self.active.iter().enumerate().take(64) {
+            if entry
+                .as_ref()
+                .is_some_and(|a| a.incoming.cancelled.load(Ordering::Acquire))
+            {
+                active |= 1u64 << slot;
+            }
+        }
+        let mut parked = 0u64;
+        for (idx, (inc, _)) in self.parked.iter().enumerate().take(64) {
+            if inc.cancelled.load(Ordering::Acquire) {
+                parked |= 1u64 << idx;
+            }
+        }
+        let mut pending = 0u64;
+        for (idx, inc) in self.pending.iter().enumerate().take(64) {
+            if inc.cancelled.load(Ordering::Acquire) {
+                pending |= 1u64 << idx;
+            }
+        }
+        crate::execution::dp_ep::NarrowCancelMasks {
+            active,
+            parked,
+            pending,
+        }
+    }
+
+    fn cancel_narrow_queues(
+        &mut self,
+        cancels: crate::execution::dp_ep::NarrowCancelMasks,
+    ) -> Result<bool> {
+        let mut cancelled_any = false;
+        for slot in 0..self.active.len().min(64) {
+            if cancels.active & (1u64 << slot) == 0 {
+                continue;
+            }
+            if let Some(active) = self.clear_active_slot(slot) {
+                let live = self.scheduler.request(active.request)?;
+                let generated = active
+                    .pending_grammar_park
+                    .as_ref()
+                    .map_or(live.generated_tokens, |park| park.emitted);
+                active.incoming.finish_cancelled(Carried {
+                    prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
+                    generated_tokens: active.carried.generated_tokens + generated,
+                    reused_prompt_tokens: Some(
+                        active
+                            .carried
+                            .reused_prompt_tokens
+                            .unwrap_or(live.reused_prompt_tokens()),
+                    ),
+                    ..active.carried
+                });
+                self.scheduler.cancel(active.request)?;
+                cancelled_any = true;
+            }
+        }
+        if cancels.parked != 0 {
+            let mut idx = 0usize;
+            let old = std::mem::take(&mut self.parked);
+            for (incoming, parked) in old {
+                if idx < 64 && (cancels.parked & (1u64 << idx)) != 0 {
+                    incoming.finish_cancelled(parked.carried);
+                    cancelled_any = true;
+                } else {
+                    self.parked.push_back((incoming, parked));
+                }
+                idx += 1;
+            }
+        }
+        if cancels.pending != 0 {
+            let mut idx = 0usize;
+            let old = std::mem::take(&mut self.pending);
+            for incoming in old {
+                if idx < 64 && (cancels.pending & (1u64 << idx)) != 0 {
+                    incoming.record_cancelled();
+                    cancelled_any = true;
+                } else {
+                    self.pending.push_back(incoming);
+                }
+                idx += 1;
+            }
+        }
+        Ok(cancelled_any)
+    }
+
+    /// Zero-copy Narrow -> Wide handoff helper: drops non-owned shadow-replica slots
+    /// silently without touching HTTP channels or published shared prefix snapshots.
+    fn drop_shadow_replica_slots(&mut self) -> Result<()> {
+        for slot in 0..self.active.len() {
+            if self.active[slot]
+                .as_ref()
+                .is_some_and(|a| a.incoming.shadow_replica)
+            {
+                let active = self.clear_active_slot(slot).unwrap();
+                self.scheduler.cancel(active.request)?;
+            }
+        }
+        self.parked.retain(|(incoming, _)| !incoming.shadow_replica);
+        self.pending.retain(|incoming| !incoming.shadow_replica);
+        Ok(())
+    }
+
+    /// Runs one bounded FIFO retry pass over `self.parked` and, once `self.parked` drains,
+    /// over `self.pending`. Stops at the first `CapacityDeferred` entry without spinning so
+    /// active requests can step and free KV pages. If a single request hits capacity while zero
+    /// requests are active on the fleet, rejects it explicitly instead of stalling forever.
+    fn retry_narrow_deferred_once(
+        &mut self,
+        rank: usize,
+        coordinator: &crate::execution::dp_ep::DpEpCoordinator,
+        fleet_metrics: &dp_ep_runtime::DpEpFleetMetrics,
+    ) -> Result<bool> {
+        let mut hit_capacity = false;
+        let parked_len = self.parked.len();
+        for _ in 0..parked_len {
+            let Some((incoming, parked)) = self.parked.pop_front() else {
+                break;
+            };
+            match self.admit_narrow_item(rank, incoming, Some(parked), coordinator)? {
+                NarrowAdmitOutcome::Admitted { owned_cache_delta } => {
+                    fleet_metrics.record_owned_cache(owned_cache_delta);
+                }
+                NarrowAdmitOutcome::Rejected => {}
+                NarrowAdmitOutcome::CapacityDeferred => {
+                    if self.active_count() == 0
+                        && let Some((inc, _)) = self.parked.pop_front()
+                    {
+                        inc.reject_admission(Error::admission(
+                            AdmissionError::Capacity,
+                            "request exceeds per-rank KV cache capacity when fleet is idle",
+                        ));
+                    } else {
+                        hit_capacity = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !hit_capacity && self.parked.is_empty() {
+            let pending_len = self.pending.len();
+            for _ in 0..pending_len {
+                let Some(incoming) = self.pending.pop_front() else {
+                    break;
+                };
+                match self.admit_narrow_item(rank, incoming, None, coordinator)? {
+                    NarrowAdmitOutcome::Admitted { owned_cache_delta } => {
+                        fleet_metrics.record_owned_cache(owned_cache_delta);
+                    }
+                    NarrowAdmitOutcome::Rejected => {}
+                    NarrowAdmitOutcome::CapacityDeferred => {
+                        if self.active_count() == 0
+                            && let Some(inc) = self.pending.pop_front()
+                        {
+                            inc.reject_admission(Error::admission(
+                                AdmissionError::Capacity,
+                                "request exceeds per-rank KV cache capacity when fleet is idle",
+                            ));
+                        } else {
+                            hit_capacity = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(hit_capacity)
+    }
+
+    /// Lockstep Narrow-mode admission with unanimous cross-rank prefix-cache consensus.
+    ///
+    /// Every rank runs `plan_admission_with_core_parameters` independently and exchanges its
+    /// `Result<Option<u64>, Error>` across `agree_narrow_prefix`. Non-capacity rejections
+    /// propagate to the owner rank so no request is silently dropped; `Capacity` defers
+    /// unanimously on every rank; `Restore` runs only when all `W` ranks match an identical
+    /// nonzero consumed prefix length in Stage 1 and preserve the identical committed
+    /// `(slot, phase, consumed_tokens)` tuple in Stage 2 (`agree_narrow_commit`). If a subset of
+    /// ranks falls back to cold `Initialize` during Stage 2 reservation (for example, under
+    /// asymmetric snapshot-page aliasing), every rank cancels its tentative handle and retries
+    /// admission cold (`Lookup::default()`) together.
+    fn admit_narrow_item(
+        &mut self,
+        rank: usize,
+        mut incoming: Incoming,
+        parked: Option<Parked<'a>>,
+        coordinator: &crate::execution::dp_ep::DpEpCoordinator,
+    ) -> Result<NarrowAdmitOutcome> {
+        use crate::execution::dp_ep::{
+            NarrowCommitConsensus, NarrowCommittedAdmission, NarrowPrefixConsensus,
+        };
+        self.scheduler
+            .advance_to(super::observation::monotonic_ns())?;
+        let mut stats_before = self.scheduler.stats();
+        let speculative = !self.config.speculative_widths.is_empty();
+        let spec = incoming.spec(speculative);
+        let unmasked_reasoning = incoming.speculative_grammar_reasoning();
+        let grammar_mask_active = incoming.prompt.grammar.is_some() && !unmasked_reasoning;
+        let device_grammar_enabled =
+            incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
+        let plan_result = if incoming.prompt.prompt_logprobs {
+            Err(Error::admission(
+                AdmissionError::Feature,
+                "prompt logprobs are not supported with data-parallel expert-parallel serving",
+            ))
+        } else if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
+            Err(Error::admission(
+                AdmissionError::Invalid,
+                "logprobs are not available in this model core",
+            ))
+        } else {
+            self.scheduler
+                .plan_admission_with_core_parameters(&spec, &incoming.prompt.core_parameters)
+        };
+        let local_proposal = match &plan_result {
+            Ok(plan) => Ok(plan.has_prefix_hit().then_some(plan.resident_tokens())),
+            Err(error) => Err(error.clone()),
+        };
+        let use_prefix = match coordinator.agree_narrow_prefix(rank, local_proposal)? {
+            NarrowPrefixConsensus::Admit { use_prefix } => use_prefix,
+            NarrowPrefixConsensus::Rejected(error) => {
+                incoming.reject_admission(error);
+                return Ok(NarrowAdmitOutcome::Rejected);
+            }
+            NarrowPrefixConsensus::CapacityDeferred => {
+                match parked {
+                    Some(parked) => self.parked.push_front((incoming, parked)),
+                    None => self.pending.push_front(incoming),
+                }
+                return Ok(NarrowAdmitOutcome::CapacityDeferred);
+            }
+        };
+        let mut plan = plan_result.expect("Admit consensus guarantees local plan succeeded");
+        let expected_prefix = plan.resident_tokens();
+        let mut cold_retry = if use_prefix {
+            let mut cold_plan = plan.clone();
+            cold_plan.clear_lookup();
+            Some((spec.clone(), cold_plan))
+        } else {
+            plan.clear_lookup();
+            None
+        };
+        let checkpoint_accounting = parked
+            .as_ref()
+            .map(|parked| parked.checkpoint_accounting.clone());
+        let describe_commit = |scheduler: &RequestScheduler,
+                               admitted: &Result<crate::scheduler::Admitted>|
+         -> std::result::Result<NarrowCommittedAdmission, Error> {
+            match admitted {
+                Ok(admitted) => {
+                    let live = scheduler.request(admitted.handle)?;
+                    let is_restore = match live.phase {
+                        RequestPhase::Restore => true,
+                        RequestPhase::Initialize => false,
+                        other => {
+                            return Err(Error::execution(
+                                ExecutionError::State,
+                                format!(
+                                    "unexpected narrow admission phase {other:?} on slot {}",
+                                    admitted.handle.slot
+                                ),
+                            ));
+                        }
+                    };
+                    Ok(NarrowCommittedAdmission {
+                        slot: admitted.handle.slot,
+                        is_restore,
+                        consumed_tokens: live.consumed_tokens,
+                    })
+                }
+                Err(error) => Err(error.clone()),
+            }
+        };
+        let abort_state = |scheduler: &mut RequestScheduler,
+                           admitted: Result<crate::scheduler::Admitted>,
+                           msg: String|
+         -> Error {
+            if let Ok(admitted) = admitted {
+                let _ = scheduler.cancel(admitted.handle);
+            }
+            let err = Error::execution(ExecutionError::State, msg);
+            coordinator.abort(err.clone());
+            err
+        };
+        let mut admitted = self.scheduler.admit_planned_with_checkpoint_accounting(
+            spec,
+            plan,
+            None,
+            checkpoint_accounting.clone(),
+        );
+        let mut retried_cold = false;
+        let handle = loop {
+            let local_commit = describe_commit(&self.scheduler, &admitted);
+            match coordinator.agree_narrow_commit(rank, local_commit)? {
+                NarrowCommitConsensus::Committed(committed) => {
+                    let restore_allowed = use_prefix && !retried_cold;
+                    let valid = if committed.is_restore {
+                        restore_allowed && committed.consumed_tokens == expected_prefix
+                    } else {
+                        committed.consumed_tokens == 0
+                    };
+                    if !valid {
+                        return Err(abort_state(
+                            &mut self.scheduler,
+                            admitted,
+                            format!(
+                                "narrow admission committed unexpected prefix state (is_restore={}, consumed_tokens={}, restore_allowed={restore_allowed}, expected_prefix={expected_prefix})",
+                                committed.is_restore, committed.consumed_tokens
+                            ),
+                        ));
+                    }
+                    break admitted
+                        .expect("Committed consensus guarantees handle")
+                        .handle;
+                }
+                NarrowCommitConsensus::RetryCold => {
+                    if let Ok(adm) = admitted
+                        && let Err(err) = self.scheduler.cancel(adm.handle)
+                    {
+                        coordinator.abort(err.clone());
+                        return Err(err);
+                    }
+                    let Some((cold_spec, cold_plan)) = cold_retry.take() else {
+                        let err = Error::execution(
+                            ExecutionError::State,
+                            "DP-EP narrow cold admission phase or prefix length diverged across ranks",
+                        );
+                        coordinator.abort(err.clone());
+                        return Err(err);
+                    };
+                    // Reset baseline so owned cache telemetry counts the committed cold admission
+                    // rather than the cancelled tentative prefix restore.
+                    stats_before = self.scheduler.stats();
+                    retried_cold = true;
+                    admitted = self.scheduler.admit_planned_with_checkpoint_accounting(
+                        cold_spec,
+                        cold_plan,
+                        None,
+                        checkpoint_accounting.clone(),
+                    );
+                }
+                NarrowCommitConsensus::Rejected(error) => {
+                    if let Ok(adm) = admitted {
+                        let _ = self.scheduler.cancel(adm.handle);
+                    }
+                    incoming.reject_admission(error);
+                    return Ok(NarrowAdmitOutcome::Rejected);
+                }
+                NarrowCommitConsensus::CapacityDeferred => {
+                    if let Ok(adm) = admitted {
+                        let _ = self.scheduler.cancel(adm.handle);
+                    }
+                    match parked {
+                        Some(parked) => self.parked.push_front((incoming, parked)),
+                        None => self.pending.push_front(incoming),
+                    }
+                    return Ok(NarrowAdmitOutcome::CapacityDeferred);
+                }
+                NarrowCommitConsensus::Diverged(msg) => {
+                    return Err(abort_state(&mut self.scheduler, admitted, msg));
+                }
+            }
+        };
+        incoming.blocked = None;
+        let setup: Result<(
+            Vec<crate::frontend::images::PreparedImageInput>,
+            crate::model::Admission,
+            Parked<'a>,
+        )> = (|| {
+            self.scheduler.set_arrival(
+                handle,
+                incoming.arrival_ns,
+                parked
+                    .as_ref()
+                    .and_then(|parked| parked.carried.last_output_ns),
+            )?;
+            self.scheduler
+                .set_prefill_spans(handle, &incoming.prompt.data.spans)?;
+            let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
+            for image in incoming
+                .prompt
+                .conditioned_inputs
+                .iter()
+                .filter(|image| image.token_span.end <= consumed)
+            {
+                image.release_decoded();
+            }
+            let selected_images: Vec<_> = incoming
+                .prompt
+                .conditioned_inputs
+                .iter()
+                .filter(|input| input.token_span.end > consumed)
+                .cloned()
+                .collect();
+            let inputs = conditioned_inputs_from_images(&selected_images);
+            self.scheduler.set_conditioned_inputs(handle, &inputs)?;
+            let initial_prompt_tokens = parked
+                .as_ref()
+                .and_then(|parked| parked.carried.prompt_tokens)
+                .unwrap_or(incoming.prompt.tokens.len());
+            let request_admission = crate::model::Admission::from_continuation_with_mask(
+                self.config,
+                handle,
+                &incoming.prompt,
+                initial_prompt_tokens,
+                incoming.prompt.ignore_eos,
+                grammar_mask_active,
+                device_grammar_enabled,
+                incoming.one_shot_mask.clone(),
+            )?;
+            let parked = match parked {
+                Some(parked) => parked,
+                None => {
+                    let stops = super::stops::TokenStops::new(
+                        incoming.prompt.stop_sequences.clone(),
+                        self.config.contract.vocabulary,
+                    )?;
+                    let text_stops = if incoming.prompt.stop_strings.is_empty() {
+                        None
+                    } else {
+                        let mut stops = super::stops::TextStops::new(
+                            self.frontend,
+                            incoming.prompt.stop_strings.clone(),
+                        )?;
+                        if incoming.prompt.logprobs {
+                            stops.track(self.frontend);
+                        }
+                        Some(stops)
+                    };
+                    Parked {
+                        stops,
+                        text_stops,
+                        last_token: None,
+                        carried: Carried::default(),
+                        checkpoint_accounting: Default::default(),
+                        reasoning: incoming
+                            .prompt
+                            .reasoning_cut
+                            .as_mut()
+                            .map(|cut| {
+                                super::output::Decoder::new(
+                                    self.frontend,
+                                    &self.config.eos_token_ids,
+                                    cut.output
+                                        .take()
+                                        .or_else(|| incoming.prompt.grammar_reasoning.clone()),
+                                )
+                            })
+                            .or_else(|| {
+                                incoming.prompt.grammar_reasoning.as_ref().map(|output| {
+                                    super::output::Decoder::new(
+                                        self.frontend,
+                                        &self.config.eos_token_ids,
+                                        Some(output.clone()),
+                                    )
+                                })
+                            }),
+                        held_logprobs: VecDeque::new(),
+                    }
+                }
+            };
+            Ok((selected_images, request_admission, parked))
+        })();
+        let local_setup = match &setup {
+            Ok(_) => Ok(None),
+            Err(error) => Err(error.clone()),
+        };
+        match coordinator.agree_narrow_prefix(rank, local_setup)? {
+            NarrowPrefixConsensus::Admit { .. } => {}
+            NarrowPrefixConsensus::Rejected(error) => {
+                self.scheduler.cancel(handle)?;
+                incoming.fail(error);
+                return Ok(NarrowAdmitOutcome::Rejected);
+            }
+            NarrowPrefixConsensus::CapacityDeferred => {
+                self.scheduler.cancel(handle)?;
+                incoming.fail(Error::admission(
+                    AdmissionError::Capacity,
+                    "narrow admission setup failed due to capacity",
+                ));
+                return Ok(NarrowAdmitOutcome::Rejected);
+            }
+        }
+        let (selected_images, request_admission, parked) =
+            setup.expect("Admit consensus guarantees setup succeeded");
+        let slot = handle.slot as usize;
+        self.admissions[slot] = Some(request_admission);
+        let stats_after = self.scheduler.stats();
+        let owned_cache_delta = if !incoming.shadow_replica {
+            if !incoming.readmitted {
+                self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+            }
+            (
+                stats_after
+                    .cache_lookups
+                    .saturating_sub(stats_before.cache_lookups),
+                stats_after
+                    .cache_hits
+                    .saturating_sub(stats_before.cache_hits),
+                stats_after
+                    .reused_tokens
+                    .saturating_sub(stats_before.reused_tokens),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        incoming.clear_pool_lookup();
+        incoming.restore_wait = RestoreWait::default();
+        incoming.notify_admission(Ok(()));
+        self.active[slot] = Some(Active {
+            request: handle,
+            stops: parked.stops,
+            text_stops: parked.text_stops,
+            incoming,
+            last_token: parked.last_token,
+            next_image: 0,
+            selected_images,
+            prepared_image: None,
+            carried: parked.carried,
+            checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
+            held_logprobs: parked.held_logprobs,
+            reasoning: parked.reasoning,
+            pending_grammar_park: None,
+        });
+        Ok(NarrowAdmitOutcome::Admitted { owned_cache_delta })
+    }
+
     fn complete(
         &mut self,
         kind: GraphKind,
+        completion: crate::execution::FrameCompletion,
+    ) -> Result<()> {
+        self.complete_with_metrics(kind, completion, true)
+    }
+
+    fn complete_with_metrics(
+        &mut self,
+        kind: GraphKind,
         mut completion: crate::execution::FrameCompletion,
+        record_step_metrics: bool,
     ) -> Result<()> {
         // Reject completions if an async weight-transfer channel faulted during or before replay
         // so outputs computed over stale or invalidated VRAM weights are never published.
@@ -2478,10 +3154,17 @@ impl<'a> Worker<'a> {
             let step = self.scheduler.submitted_step(completion.fence)?;
             for (row, lane) in step.lanes.iter().enumerate() {
                 let kind = step.lane_kind(row);
+                let slot = lane.request.slot as usize;
+                let is_shadow = self.active[slot]
+                    .as_ref()
+                    .is_some_and(|active| active.incoming.shadow_replica);
+                if is_shadow {
+                    continue;
+                }
                 let Ok(live) = self.scheduler.request(lane.request) else {
                     continue;
                 };
-                let record = &completion.records[lane.request.slot as usize];
+                let record = &completion.records[slot];
                 if !matches!(record.status, 1 | 2) {
                     continue;
                 }
@@ -2515,31 +3198,43 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
+        let owned_generated = generated
+            .iter()
+            .filter(|token| {
+                !self.active[token.request.slot as usize]
+                    .as_ref()
+                    .is_some_and(|active| active.incoming.shadow_replica)
+            })
+            .count();
         self.metrics
-            .progress(prefill, generated.len(), accepted, draft_rounds,
+            .progress(prefill, owned_generated, accepted, draft_rounds,
                 verification_drafts, verification_rounds);
-        self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
+        if record_step_metrics {
+            self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
+        }
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
         }
-        self.metrics.scheduler_trace.completed(
-            super::observation::monotonic_ns(),
-            completion.fence,
-            completion.graph_index,
-            &measured_step,
-            completion.timing,
-            selection,
-            if matches!(selection.origin, crate::scheduler::TimingOrigin::Acceptance) {
-                self.scheduler.acceptance_credit_ns()
-            } else { self.scheduler.refresh_credit_ns() },
-        );
-        if kind == GraphKind::Speculative {
-            self.metrics.speculative_completed(
-                measured_step.batch_capacity, measured_step.token_capacity,
-                measured_step.draft_tokens,
-                completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
-                &completion.records,
+        if record_step_metrics {
+            self.metrics.scheduler_trace.completed(
+                super::observation::monotonic_ns(),
+                completion.fence,
+                completion.graph_index,
+                &measured_step,
+                completion.timing,
+                selection,
+                if matches!(selection.origin, crate::scheduler::TimingOrigin::Acceptance) {
+                    self.scheduler.acceptance_credit_ns()
+                } else { self.scheduler.refresh_credit_ns() },
             );
+            if kind == GraphKind::Speculative {
+                self.metrics.speculative_completed(
+                    measured_step.batch_capacity, measured_step.token_capacity,
+                    measured_step.draft_tokens,
+                    completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
+                    &completion.records,
+                );
+            }
         }
         if kind == GraphKind::ScoredPrefill {
             let lane = &measured_step.lanes[0];
@@ -3302,6 +3997,17 @@ impl<'a> Worker<'a> {
     }
 
     fn publish(&mut self) -> Result<bool> {
+        self.publish_inner(true)
+    }
+
+    /// Publishes completions during lockstep Narrow mode without branching on raw
+    /// unsynchronized `incoming.cancelled` flags; cancellations are synchronized at the
+    /// next `agree_narrow_cycle` barrier across all ranks.
+    fn publish_narrow(&mut self) -> Result<bool> {
+        self.publish_inner(false)
+    }
+
+    fn publish_inner(&mut self, check_cancel: bool) -> Result<bool> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let mut progress = false;
@@ -3372,7 +4078,7 @@ impl<'a> Worker<'a> {
                         let mut budget_stop = false;
                         if request.incoming.prompt.reasoning_cut.is_some()
                             && generated == request.incoming.prompt.max_new_tokens
-                            && !request.incoming.cancelled.load(Ordering::Acquire)
+                            && (!check_cancel || !request.incoming.cancelled.load(Ordering::Acquire))
                             && (request.incoming.prompt.ignore_eos
                                 || !request.last_token.is_some_and(|token| {
                                     self.config.eos_token_ids.contains(&token)
@@ -3442,12 +4148,17 @@ impl<'a> Worker<'a> {
                                             .map_or(published_ns, |prev| prev.max(published_ns)),
                                     );
                                 }
-                                self.metrics
-                                    .reasoning_budget_cuts
-                                    .fetch_add(1, Ordering::Relaxed);
-                                self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+                                if !request.incoming.shadow_replica {
+                                    self.metrics
+                                        .reasoning_budget_cuts
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+                                }
                             }
-                            if !abandon && request.incoming.cancelled.load(Ordering::Acquire) {
+                            if !abandon
+                                && check_cancel
+                                && request.incoming.cancelled.load(Ordering::Acquire)
+                            {
                                 continue;
                             }
                             if abandon {
@@ -5136,6 +5847,7 @@ mod tests {
             restore_wait: RestoreWait::default(),
             grammar_reasoning_mode: None,
             one_shot_mask: None,
+            shadow_replica: false,
         };
         (
             incoming,

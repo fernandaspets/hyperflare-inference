@@ -263,6 +263,7 @@ impl Fixture {
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
+                shadow_replica: false,
             },
             Generation {
                 events: receiver,

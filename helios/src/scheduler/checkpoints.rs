@@ -85,6 +85,34 @@ pub(super) struct CapturePlan {
     budget: bool,
 }
 
+/// Rank-independent checkpoint-capture directive exported by rank 0 for lockstep Narrow
+/// execution. Peer ranks re-quote snapshot reservations against their own local prefix cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LockedCapture {
+    pub(super) slot: u32,
+    accounting: CheckpointAccounting,
+    anchor: usize,
+    cut: Option<Cut>,
+    reserve_guard: bool,
+    unknown: bool,
+    budget: bool,
+}
+
+impl CapturePlan {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(super) fn to_locked(&self) -> LockedCapture {
+        LockedCapture {
+            slot: self.handle.slot,
+            accounting: self.accounting.clone(),
+            anchor: self.anchor,
+            cut: self.cut,
+            reserve_guard: self.reserve_guard,
+            unknown: self.unknown,
+            budget: self.budget,
+        }
+    }
+}
+
 impl CapturePlan {
     pub(super) fn requires_feedback(&self) -> bool {
         self.cut.is_some() || self.reserve_guard
@@ -1043,6 +1071,120 @@ impl RequestScheduler {
             });
         }
         plans
+    }
+
+    /// Re-quotes rank-0-authoritative checkpoint directives against this rank's local snapshot
+    /// pool so peer ranks never reuse another rank's eviction `CheckpointId`s.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(super) fn requote_locked_captures(
+        &self,
+        step: &ScheduledStep,
+        locked: &[LockedCapture],
+    ) -> Result<Vec<CapturePlan>> {
+        let mut plans = Vec::with_capacity(locked.len());
+        let multi_prefill = step
+            .lanes
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| step.lane_kind(*row).is_prefill())
+            .count()
+            > 1;
+        let mut pool: Option<cache_memory::SnapshotQuotePool<'_>> = None;
+        for entry in locked {
+            let lane = step
+                .lanes
+                .iter()
+                .find(|lane| lane.request.slot == entry.slot)
+                .ok_or("locked checkpoint capture references unscheduled slot")?;
+            let request = self.request(lane.request)?;
+            let cut = entry.cut;
+            let anchor = entry.anchor;
+            let reserve_guard = entry.reserve_guard && request.anchor_guard.is_none();
+            let end = lane.start_position as usize + lane.tokens;
+            let rank = RetentionRank {
+                use_epoch: entry.accounting.demand_epoch,
+                role: cut.map_or(RetentionRole::Endpoint, |c| c.role),
+                consumed_tokens: end as u64,
+            };
+            let rows = usize::from(cut.is_some()) + usize::from(reserve_guard);
+            let planned_rows = entry
+                .accounting
+                .cuts
+                .len()
+                .saturating_sub(usize::from(request.anchor_guard.is_some()))
+                .max(rows);
+            let protected_budget = cut
+                .filter(|c| c.role == RetentionRole::Endpoint)
+                .map(|c| (c.endpoint as u64).saturating_sub(request.prefix_tokens));
+            let wait_snapshots = pool.as_ref().map_or(1, |pool| {
+                self.free_snapshots
+                    .len()
+                    .saturating_sub(pool.free_snapshot_count())
+                    + 1
+            });
+            let needs_quote = !(cut.is_some_and(|c| c.role == RetentionRole::Anchor)
+                && request.anchor_guard.is_some())
+                && rows > 0;
+            let quote = if needs_quote {
+                if multi_prefill {
+                    let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
+                    pool.quote_snapshots_preserving_with_budget(
+                        rows,
+                        planned_rows,
+                        0,
+                        rank,
+                        protected_budget,
+                    )
+                } else {
+                    self.quote_snapshots_preserving_with_budget(
+                        rows,
+                        planned_rows,
+                        0,
+                        rank,
+                        protected_budget,
+                    )
+                }
+            } else {
+                None
+            };
+            if needs_quote
+                && let Some(pool) = pool.as_mut()
+            {
+                let committed_quote = if cut.is_some_and(|c| c.role == RetentionRole::Anchor) {
+                    if rows == 1 && planned_rows == 1 {
+                        quote.clone()
+                    } else {
+                        pool.quote_snapshots(1, 0, rank)
+                    }
+                } else if quote.is_some() {
+                    quote.clone()
+                } else if reserve_guard && request.anchor_guard.is_none() {
+                    let guard_rank = RetentionRank {
+                        use_epoch: entry.accounting.demand_epoch,
+                        role: RetentionRole::Anchor,
+                        consumed_tokens: anchor as u64,
+                    };
+                    pool.quote_snapshots(1, 0, guard_rank)
+                } else {
+                    None
+                };
+                if let Some(committed) = committed_quote {
+                    pool.apply_quote(&committed);
+                }
+            }
+            plans.push(CapturePlan {
+                handle: lane.request,
+                accounting: entry.accounting.clone(),
+                anchor,
+                cut,
+                quote,
+                reserve_guard,
+                wait_snapshots,
+                unknown: entry.unknown,
+                budget: entry.budget,
+            });
+        }
+        Ok(plans)
     }
 
     pub(super) fn checkpoint_anchor_waiting(&self, plans: &[CapturePlan]) -> bool {

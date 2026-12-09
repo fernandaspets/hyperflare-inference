@@ -14,7 +14,9 @@ use super::{
 /// Snapshot of ready collective work on one rank for DP-EP wave proposals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DpEpReadySummary {
+    pub ready_resume_lanes: usize,
     pub ready_decode_lanes: usize,
+    pub ready_decode_tokens: usize,
     pub max_decode_width: usize,
     pub ready_prefill_lanes: usize,
     pub ready_encoder_prefill_lanes: usize,
@@ -3187,6 +3189,14 @@ impl RequestScheduler {
                 continue;
             };
             match self.request_kind(r) {
+                Some(GraphKind::Resume) => {
+                    let through = r.scheduled_consumed;
+                    if through <= self.limits.max_sequence_tokens as u64
+                        && self.pages_through(r, through) <= r.reserved_pages.len()
+                    {
+                        summary.ready_resume_lanes += 1;
+                    }
+                }
                 Some(GraphKind::Speculative) => {
                     let tokens = self.speculative_tokens(r, max_spec_width);
                     let through = r.scheduled_consumed.saturating_add(tokens as u64);
@@ -3195,6 +3205,8 @@ impl RequestScheduler {
                         && self.pages_through(r, through) <= r.reserved_pages.len()
                     {
                         summary.ready_decode_lanes += 1;
+                        summary.ready_decode_tokens =
+                            summary.ready_decode_tokens.saturating_add(tokens);
                         summary.max_decode_width = summary.max_decode_width.max(tokens);
                     }
                 }
@@ -3204,6 +3216,8 @@ impl RequestScheduler {
                         && self.pages_through(r, through) <= r.reserved_pages.len()
                     {
                         summary.ready_decode_lanes += 1;
+                        summary.ready_decode_tokens =
+                            summary.ready_decode_tokens.saturating_add(1);
                         summary.max_decode_width = summary.max_decode_width.max(1);
                     }
                 }
@@ -3264,16 +3278,108 @@ impl RequestScheduler {
     /// Plans one rank-local step (`Snapshot`, `Init`, `Restore`, `Vision`, or `Resume`)
     /// without invoking cross-rank collective scheduling.
     pub fn plan_rank_local(&self) -> Option<ScheduledPlan> {
-        if !self.submissions.is_empty() {
-            return None;
-        }
-        for kind in [
+        self.plan_rank_local_kinds(&[
             GraphKind::Snapshot,
             GraphKind::Init,
             GraphKind::Restore,
             GraphKind::Vision,
             GraphKind::Resume,
-        ] {
+        ])
+    }
+
+    /// Plans one rank-local state maintenance step (`Snapshot`, `Init`, `Restore`, or `Vision`)
+    /// excluding `Resume`. Used in dual-catalog narrow mode where `narrow-resume*` executes
+    /// as a lockstep collective across all ranks.
+    pub fn plan_rank_local_maintenance(&self) -> Option<ScheduledPlan> {
+        self.plan_rank_local_kinds(&[
+            GraphKind::Snapshot,
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Vision,
+        ])
+    }
+
+    /// Plans one rank-local `Snapshot` capture step without cross-rank collectives.
+    pub fn plan_rank_local_snapshot(&self) -> Option<ScheduledPlan> {
+        self.plan_rank_local_kinds(&[GraphKind::Snapshot])
+    }
+
+    /// Plans a `Resume` step capped to an explicit `batch_capacity` (for narrow lockstep
+    /// `narrow-resume*` execution across all ranks).
+    pub fn plan_resume_shape(&self, batch_capacity: usize) -> Option<ScheduledPlan> {
+        if !self.submissions.is_empty() || batch_capacity == 0 {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: 0,
+            kind: GraphKind::Resume,
+            batch: batch_capacity,
+            tokens: 1,
+            prefill: 0,
+            packed: 0,
+        };
+        let duration_ns = self.costs.duration_key(key)?;
+        let mut lanes = Vec::with_capacity(batch_capacity);
+        let mut epochs = Vec::with_capacity(batch_capacity);
+        for entry in &self.slots {
+            if lanes.len() >= batch_capacity {
+                break;
+            }
+            let Some(r) = entry
+                .request
+                .as_ref()
+                .filter(|r| self.eligible(r) && self.request_kind(r) == Some(GraphKind::Resume))
+            else {
+                continue;
+            };
+            let tokens = self.lane_tokens(r, GraphKind::Resume, 1);
+            let through = r.scheduled_consumed.saturating_add(tokens as u64);
+            if through > self.limits.max_sequence_tokens as u64
+                || self.pages_through(r, through) > r.reserved_pages.len()
+            {
+                continue;
+            }
+            epochs.push(r.epoch);
+            lanes.push(ScheduledLane {
+                request: r.handle,
+                start_position: r.scheduled_consumed,
+                tokens,
+            });
+        }
+        if lanes.is_empty() {
+            return None;
+        }
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Resume,
+            batch_capacity,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes,
+            requires_feedback: true,
+        };
+        let mut plan = ScheduledPlan {
+            owner: self.plan_owner.clone(),
+            step,
+            epochs,
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: self.selected_cost(key),
+            checkpoint_plans: Vec::new(),
+        };
+        plan.step.requires_feedback = self.plan_requires_feedback(&plan);
+        Some(plan)
+    }
+
+    fn plan_rank_local_kinds(&self, kinds: &[GraphKind]) -> Option<ScheduledPlan> {
+        if !self.submissions.is_empty() {
+            return None;
+        }
+        for &kind in kinds {
             if kind == GraphKind::Vision {
                 for entry in &self.slots {
                     let Some(r) = entry.request.as_ref().filter(|r| {

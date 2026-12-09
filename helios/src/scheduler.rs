@@ -580,6 +580,46 @@ pub struct ScheduledPlan {
     cold_seed_prefill: bool,
 }
 
+/// Single lane inside a rank-0-authoritative lockstep DP-EP Narrow step plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LockedStepLane {
+    pub slot: u32,
+    pub start_position: u64,
+    pub tokens: usize,
+}
+
+/// Rank-independent snapshot of a rank-0 [`ScheduledPlan`] broadcast across all DP-EP ranks
+/// during Narrow mode so peers execute identical lanes, token counts, and checkpoint cuts
+/// instead of re-running local cost- or clock-dependent planners.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LockedStepPlan {
+    pub kind: GraphKind,
+    pub batch_capacity: usize,
+    pub token_capacity: usize,
+    pub packed_token_capacity: usize,
+    pub draft_tokens: usize,
+    pub lanes: Vec<LockedStepLane>,
+    pub captures: Vec<checkpoints::LockedCapture>,
+}
+
+/// Swappable per-family graph catalog and measured [`cost::ActionCosts`] for dual-catalog
+/// DP-EP serving so Wide and Narrow modes share one KV pool without cross-family shape or
+/// timing pollution.
+#[cfg(feature = "server")]
+pub(crate) struct SchedulerCatalog {
+    capabilities: SchedulerCapabilities,
+    speculative_widths: Vec<usize>,
+    speculative_fixed_width: Option<usize>,
+    speculative_catalog: Vec<(usize, Vec<usize>)>,
+    prefill_catalog: Vec<usize>,
+    terminal_prefill_catalog: Vec<usize>,
+    terminal_prefill_window: usize,
+    scored_prefill_catalog: Vec<usize>,
+    packed_prefill_catalog: Vec<(GraphKind, usize, usize, usize)>,
+    mixed_catalog: Vec<(usize, usize, usize)>,
+    costs: cost::ActionCosts,
+}
+
 impl ScheduledPlan {
     pub fn estimated_duration_ns(&self) -> u64 {
         self.estimated_duration_ns
@@ -654,6 +694,16 @@ impl AdmissionPlan {
     /// Consumed count of the GPU checkpoint the lookup matched; zero on a miss.
     pub fn resident_tokens(&self) -> u64 {
         self.lookup.consumed_tokens
+    }
+    /// True when the GPU prefix lookup matched a resident checkpoint.
+    #[cfg(feature = "server")]
+    pub(crate) fn has_prefix_hit(&self) -> bool {
+        self.lookup.checkpoint.is_some()
+    }
+    /// Discards the local GPU prefix lookup so admission runs cold (`Init` + prefill).
+    #[cfg(feature = "server")]
+    pub(crate) fn clear_lookup(&mut self) {
+        self.lookup = Lookup::default();
     }
 }
 
@@ -1276,6 +1326,190 @@ impl RequestScheduler {
             self.refresh_speculative_catalog();
         }
         Ok(())
+    }
+
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn capabilities(&self) -> &SchedulerCapabilities {
+        &self.capabilities
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn into_catalog(self) -> SchedulerCatalog {
+        SchedulerCatalog {
+            capabilities: self.capabilities,
+            speculative_widths: self.speculative_widths,
+            speculative_fixed_width: self.speculative_fixed_width,
+            speculative_catalog: self.speculative_catalog,
+            prefill_catalog: self.prefill_catalog,
+            terminal_prefill_catalog: self.terminal_prefill_catalog,
+            terminal_prefill_window: self.terminal_prefill_window,
+            scored_prefill_catalog: self.scored_prefill_catalog,
+            packed_prefill_catalog: self.packed_prefill_catalog,
+            mixed_catalog: self.mixed_catalog,
+            costs: self.costs,
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn swap_catalog(&mut self, other: &mut SchedulerCatalog) -> Result<()> {
+        if !self.submissions.is_empty() {
+            return Err("cannot switch scheduler graph catalog with in-flight submissions".into());
+        }
+        std::mem::swap(&mut self.capabilities, &mut other.capabilities);
+        std::mem::swap(&mut self.speculative_widths, &mut other.speculative_widths);
+        std::mem::swap(
+            &mut self.speculative_fixed_width,
+            &mut other.speculative_fixed_width,
+        );
+        std::mem::swap(&mut self.speculative_catalog, &mut other.speculative_catalog);
+        std::mem::swap(&mut self.prefill_catalog, &mut other.prefill_catalog);
+        std::mem::swap(
+            &mut self.terminal_prefill_catalog,
+            &mut other.terminal_prefill_catalog,
+        );
+        std::mem::swap(
+            &mut self.terminal_prefill_window,
+            &mut other.terminal_prefill_window,
+        );
+        std::mem::swap(
+            &mut self.scored_prefill_catalog,
+            &mut other.scored_prefill_catalog,
+        );
+        std::mem::swap(
+            &mut self.packed_prefill_catalog,
+            &mut other.packed_prefill_catalog,
+        );
+        std::mem::swap(&mut self.mixed_catalog, &mut other.mixed_catalog);
+        std::mem::swap(&mut self.costs, &mut other.costs);
+        self.costs
+            .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
+        self.candidates =
+            std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * REQUEST_LANES));
+        *self.checkpoint_selections.borrow_mut() = None;
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn export_locked_plan(&self, plan: &ScheduledPlan) -> LockedStepPlan {
+        LockedStepPlan {
+            kind: plan.step.kind,
+            batch_capacity: plan.step.batch_capacity,
+            token_capacity: plan.step.token_capacity,
+            packed_token_capacity: plan.step.packed_token_capacity,
+            draft_tokens: plan.step.draft_tokens,
+            lanes: plan
+                .step
+                .lanes
+                .iter()
+                .map(|lane| LockedStepLane {
+                    slot: lane.request.slot,
+                    start_position: lane.start_position,
+                    tokens: lane.tokens,
+                })
+                .collect(),
+            captures: plan
+                .checkpoint_plans
+                .iter()
+                .map(checkpoints::CapturePlan::to_locked)
+                .collect(),
+        }
+    }
+
+    /// Materializes a rank-0-authoritative [`LockedStepPlan`] against this rank's local live
+    /// request handles, epochs, and snapshot pool without re-running local cut/cost selection.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn materialize_locked_plan(&self, locked: &LockedStepPlan) -> Result<ScheduledPlan> {
+        if !self.submissions.is_empty() {
+            return Err("cannot materialize lockstep narrow plan with in-flight submissions".into());
+        }
+        if locked.lanes.is_empty() || locked.lanes.len() > locked.batch_capacity {
+            return Err("lockstep narrow plan has invalid lane count".into());
+        }
+        let key = cost::Key {
+            drafts: locked.draft_tokens,
+            kind: locked.kind,
+            batch: locked.batch_capacity,
+            tokens: locked.token_capacity,
+            prefill: 0,
+            packed: locked.packed_token_capacity,
+        };
+        let duration_ns = self
+            .costs
+            .duration_key(key)
+            .ok_or("lockstep narrow plan shape missing from active scheduler catalog")?;
+        let expected_kind = match locked.kind {
+            GraphKind::TerminalPrefill => GraphKind::Prefill,
+            other => other,
+        };
+        let mut lanes = Vec::with_capacity(locked.lanes.len());
+        let mut epochs = Vec::with_capacity(locked.lanes.len());
+        for entry in &locked.lanes {
+            let r = self
+                .slots
+                .get(entry.slot as usize)
+                .and_then(|s| s.request.as_ref())
+                .ok_or("dual-catalog narrow plan slot is not active on peer rank")?;
+            if !self.eligible(r) || self.request_kind(r) != Some(expected_kind) {
+                return Err(format!(
+                    "dual-catalog narrow plan diverged on slot {}: expected {expected_kind:?}, got {:?}",
+                    entry.slot,
+                    self.request_kind(r)
+                )
+                .into());
+            }
+            if r.scheduled_consumed != entry.start_position {
+                return Err(format!(
+                    "dual-catalog narrow plan position diverged on slot {}: expected {}, got {}",
+                    entry.slot, entry.start_position, r.scheduled_consumed
+                )
+                .into());
+            }
+            let through = entry
+                .start_position
+                .checked_add(entry.tokens as u64)
+                .ok_or("lockstep narrow plan token overflow")?;
+            if through > self.limits.max_sequence_tokens as u64
+                || self.pages_through(r, through) > r.reserved_pages.len()
+            {
+                return Err(format!(
+                    "dual-catalog narrow plan exceeds reserved bounds on slot {}",
+                    entry.slot
+                )
+                .into());
+            }
+            epochs.push(r.epoch);
+            lanes.push(ScheduledLane {
+                request: r.handle,
+                start_position: entry.start_position,
+                tokens: entry.tokens,
+            });
+        }
+        let step = ScheduledStep {
+            draft_tokens: locked.draft_tokens,
+            kind: locked.kind,
+            batch_capacity: locked.batch_capacity,
+            token_capacity: locked.token_capacity,
+            packed_token_capacity: locked.packed_token_capacity,
+            mixed: None,
+            lanes,
+            requires_feedback: true,
+        };
+        step.validate_mixed()?;
+        let checkpoint_plans = self.requote_locked_captures(&step, &locked.captures)?;
+        let mut plan = ScheduledPlan {
+            owner: self.plan_owner.clone(),
+            step,
+            epochs,
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: self.selected_cost(key),
+            checkpoint_plans,
+        };
+        plan.step.requires_feedback = self.plan_requires_feedback(&plan);
+        Ok(plan)
     }
 
     pub fn estimated_duration_ns(&self, step: &ScheduledStep) -> Option<u64> {

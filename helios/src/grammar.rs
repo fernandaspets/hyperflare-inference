@@ -678,6 +678,20 @@ pub struct RequestGrammar {
 }
 
 impl RequestGrammar {
+    /// Creates an independent clone of this grammar parser and its current mask state.
+    pub fn deep_clone(&self) -> Self {
+        Self {
+            matcher: self.matcher.deep_clone(),
+            mask: self.mask.clone(),
+            tokenizer_vocab: self.tokenizer_vocab,
+            eos_ids: Arc::clone(&self.eos_ids),
+            accepting: self.accepting,
+            stopped: self.stopped,
+            mask_dirty: self.mask_dirty,
+            error: self.error.clone(),
+        }
+    }
+
     /// Int32 words with token t stored in bit (t % 32) of word (t / 32).
     /// Padded model IDs and the mask of a stopped or failed parser are zero.
     pub fn mask(&self) -> &[i32] {

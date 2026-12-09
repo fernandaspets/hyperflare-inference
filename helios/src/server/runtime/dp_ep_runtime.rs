@@ -8,6 +8,7 @@
 //! lockstep collective wave coordinator.
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,17 +25,23 @@ use crate::{
         ExecutionManifest, FrameCompletion, GraphExecutor, GraphKind, RankPeers, Upload,
         dp_ep::{
             DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpGraphInfo, DpEpRankAction,
-            DpEpRankProposal, DpEpWaveDecision, DpRouter, PrefillProposal,
+            DpEpRankProposal, DpEpWaveDecision, DpRouter, ExecutionMode, NarrowCancelMasks,
+            NarrowCycleDecision, NarrowRankStatus, NarrowStep, NarrowSurvivingCounts,
+            PrefillProposal,
         },
     },
     model::ModelConfig,
-    scheduler::{PolicyConfig, ScheduledPlan, ScheduledStep, SchedulerStats},
+    scheduler::{
+        PolicyConfig, RequestScheduler, ScheduledPlan, ScheduledStep, SchedulerCatalog,
+        SchedulerStats,
+    },
 };
 
 use super::{
-    ImagePreparation, Incoming, ModelRuntime, RuntimeIngress, Worker,
+    ImagePreparation, Incoming, ModelRuntime, NarrowAdmitOutcome, RuntimeIngress, Worker,
     check_async_transfers_health, collect_async_transfer_health, collect_engram_stats,
-    configure_scheduler, observe_submission, validate_sampling_admissions,
+    configure_scheduler, configure_scheduler_for_graphs, observe_submission,
+    validate_sampling_admissions,
 };
 
 /// Minimal rank execution seam allowing production [`GraphExecutor`] execution and
@@ -92,12 +99,6 @@ impl RankBackend for GraphExecutor {
     }
 }
 
-struct DpEpFleetMetricsState {
-    ranks: Vec<(SchedulerStats, usize)>,
-    total: SchedulerStats,
-    total_pending: usize,
-}
-
 fn apply_scheduler_stats_delta(
     total: &mut SchedulerStats,
     old: SchedulerStats,
@@ -144,18 +145,40 @@ fn apply_scheduler_stats_delta(
     );
 }
 
+#[derive(Default)]
+struct RankMetricsSlot {
+    stats: SchedulerStats,
+    active: usize,
+    pending: usize,
+    last_raw_cache: (u64, u64, u64),
+}
+
+struct FleetMetricsState {
+    ranks: Vec<RankMetricsSlot>,
+    owned_cache: (u64, u64, u64),
+    total: SchedulerStats,
+    total_pending: usize,
+}
+
 /// Aggregates per-rank scheduler gauges into the server's fleet-wide [`Metrics`].
+///
+/// Physical KV pool counters (`free_pages`, `free_slots`, `cached_pages`, snapshots) are
+/// summed across all `W` independent rank pools. Logical request ownership counters
+/// (`active_requests`, `pending`, `cache_lookups`, `cache_hits`, `reused_tokens`) count
+/// each request once on its deterministic owner rank so `W`-way Narrow replication never
+/// inflates logical fleet totals by `W`.
 pub(super) struct DpEpFleetMetrics {
     metrics: Arc<super::super::metrics::Metrics>,
-    state: Mutex<DpEpFleetMetricsState>,
+    state: Mutex<FleetMetricsState>,
 }
 
 impl DpEpFleetMetrics {
     pub fn new(metrics: Arc<super::super::metrics::Metrics>, world_size: usize) -> Self {
         Self {
             metrics,
-            state: Mutex::new(DpEpFleetMetricsState {
-                ranks: vec![(SchedulerStats::default(), 0); world_size],
+            state: Mutex::new(FleetMetricsState {
+                ranks: (0..world_size).map(|_| RankMetricsSlot::default()).collect(),
+                owned_cache: (0, 0, 0),
                 total: SchedulerStats::default(),
                 total_pending: 0,
             }),
@@ -163,15 +186,89 @@ impl DpEpFleetMetrics {
     }
 
     pub fn update(&self, rank: usize, stats: SchedulerStats, pending: usize) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(&(old_stats, old_pending)) = state.ranks.get(rank) else {
-            return;
+        self.update_with_ownership(rank, stats, stats.active_requests, pending, false);
+    }
+
+    pub(super) fn update_worker(&self, rank: usize, worker: &Worker<'_>, in_narrow: bool) {
+        let stats = worker.scheduler.stats();
+        let active = if in_narrow {
+            worker.owned_active_count()
+        } else {
+            stats.active_requests
         };
-        if old_stats == stats && old_pending == pending {
+        let pending = if in_narrow {
+            worker.owned_pending_count()
+        } else {
+            worker.pending.len()
+        };
+        self.update_with_ownership(rank, stats, active, pending, in_narrow);
+    }
+
+    pub(super) fn record_owned_cache(&self, delta: (u64, u64, u64)) {
+        if delta == (0, 0, 0) {
             return;
         }
-        state.ranks[rank] = (stats, pending);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.owned_cache.0 = state.owned_cache.0.saturating_add(delta.0);
+        state.owned_cache.1 = state.owned_cache.1.saturating_add(delta.1);
+        state.owned_cache.2 = state.owned_cache.2.saturating_add(delta.2);
+        state.total.cache_lookups = state.owned_cache.0;
+        state.total.cache_hits = state.owned_cache.1;
+        state.total.reused_tokens = state.owned_cache.2;
+        // Keep `state` locked across gauge publication so concurrent rank updates cannot
+        // interleave torn or reordered fleet-total writes (callers may still sample rank-local
+        // `stats` in arbitrary order before acquiring the lock).
+        self.metrics.scheduler(state.total);
+        self.metrics
+            .pending
+            .store(state.total_pending as u64, Ordering::Relaxed);
+    }
+
+    fn update_with_ownership(
+        &self,
+        rank: usize,
+        stats: SchedulerStats,
+        active: usize,
+        pending: usize,
+        in_narrow: bool,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = state.ranks.get_mut(rank) else {
+            return;
+        };
+        let raw_cache = (stats.cache_lookups, stats.cache_hits, stats.reused_tokens);
+        if slot.stats == stats
+            && slot.active == active
+            && slot.pending == pending
+            && slot.last_raw_cache == raw_cache
+        {
+            return;
+        }
+        let old_stats = slot.stats;
+        let old_active = slot.active;
+        let old_pending = slot.pending;
+        let delta = (
+            raw_cache.0.saturating_sub(slot.last_raw_cache.0),
+            raw_cache.1.saturating_sub(slot.last_raw_cache.1),
+            raw_cache.2.saturating_sub(slot.last_raw_cache.2),
+        );
+        slot.last_raw_cache = raw_cache;
+        slot.stats = stats;
+        slot.active = active;
+        slot.pending = pending;
+        if !in_narrow {
+            state.owned_cache.0 = state.owned_cache.0.saturating_add(delta.0);
+            state.owned_cache.1 = state.owned_cache.1.saturating_add(delta.1);
+            state.owned_cache.2 = state.owned_cache.2.saturating_add(delta.2);
+        }
+        let prev_active_total = state.total.active_requests;
         apply_scheduler_stats_delta(&mut state.total, old_stats, stats);
+        state.total.active_requests = prev_active_total
+            .wrapping_sub(old_active)
+            .wrapping_add(active);
+        state.total.cache_lookups = state.owned_cache.0;
+        state.total.cache_hits = state.owned_cache.1;
+        state.total.reused_tokens = state.owned_cache.2;
         state.total_pending = state
             .total_pending
             .wrapping_sub(old_pending)
@@ -187,10 +284,10 @@ impl DpEpFleetMetrics {
 
     pub fn clear_pending(&self, rank: usize) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_, pending)) = state.ranks.get_mut(rank) else {
+        let Some(slot) = state.ranks.get_mut(rank) else {
             return;
         };
-        let old_pending = std::mem::take(pending);
+        let old_pending = std::mem::take(&mut slot.pending);
         if old_pending == 0 {
             return;
         }
@@ -277,6 +374,287 @@ fn validate_dp_ep_rank_manifests(
     Ok(catalog)
 }
 
+struct DualIngressInner {
+    closed: bool,
+    queued_items: usize,
+    queue: VecDeque<Vec<Incoming>>,
+    narrow_batches: Vec<VecDeque<Incoming>>,
+    wide_queues: Vec<VecDeque<Incoming>>,
+}
+
+/// Bounded, closable fleet ingress gate for dual-catalog DP-EP deployments.
+///
+/// Request groups enqueue atomically into one FIFO queue; wave-boundary barrier leaders
+/// inspect queue depth and image-conditioning requirements against
+/// `dp_ep_narrow_max_fleet_concurrency`, either replicating each request across all `W` ranks
+/// (real HTTP `Incoming` on its deterministic [`DpRouter`] owner, silent shadow replicas on
+/// peer ranks) or draining directly into per-rank Wide queues on `Narrow -> Wide` handoff
+/// while keeping multi-item groups co-located on one rank.
+pub(super) struct DualModeIngress {
+    router: Arc<DpRouter>,
+    world_size: usize,
+    max_queue: usize,
+    inner: Mutex<DualIngressInner>,
+}
+
+impl DualModeIngress {
+    pub(super) fn new(router: Arc<DpRouter>, world_size: usize, max_queue: usize) -> Self {
+        Self {
+            router,
+            world_size,
+            max_queue: max_queue.max(1),
+            inner: Mutex::new(DualIngressInner {
+                closed: false,
+                queued_items: 0,
+                queue: VecDeque::new(),
+                narrow_batches: (0..world_size).map(|_| VecDeque::new()).collect(),
+                wide_queues: (0..world_size).map(|_| VecDeque::new()).collect(),
+            }),
+        }
+    }
+
+    pub(super) fn try_enqueue(&self, items: Vec<Incoming>) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return Err(Error::admission(
+                crate::AdmissionError::Unavailable,
+                "native model worker disconnected",
+            ));
+        }
+        Self::purge_cancelled(&mut inner);
+        if inner.queued_items.saturating_add(items.len()) > self.max_queue {
+            return Err(Error::admission(
+                crate::AdmissionError::Capacity,
+                "native request queue is full",
+            ));
+        }
+        inner.queued_items += items.len();
+        inner.queue.push_back(items);
+        Ok(())
+    }
+
+    fn purge_cancelled(inner: &mut DualIngressInner) {
+        let mut remaining = 0usize;
+        inner.queue.retain_mut(|group| {
+            group.retain(|incoming| {
+                let cancelled = incoming.cancelled.load(Ordering::Acquire);
+                if cancelled {
+                    incoming.record_cancelled();
+                }
+                !cancelled
+            });
+            remaining += group.len();
+            !group.is_empty()
+        });
+        inner.queued_items = remaining;
+    }
+
+    fn has_image_conditioned(inner: &DualIngressInner) -> bool {
+        inner
+            .queue
+            .iter()
+            .flatten()
+            .any(|inc| !inc.prompt.conditioned_inputs.is_empty())
+    }
+
+    fn assign_group_owner(&self, group: &mut [Incoming]) -> usize {
+        if group.len() == 1 {
+            let (owner, guard) = self.router.route(&group[0].prompt.tokens);
+            group[0]._rank_load = Some(guard);
+            owner
+        } else {
+            let (owner, guards) = self.router.route_group(&group[0].prompt.tokens, group.len());
+            for (incoming, guard) in group.iter_mut().zip(guards) {
+                incoming._rank_load = Some(guard);
+            }
+            owner
+        }
+    }
+
+    fn route_queue_to_wide(&self, inner: &mut DualIngressInner) {
+        Self::purge_cancelled(inner);
+        while let Some(mut group) = inner.queue.pop_front() {
+            let owner = self.assign_group_owner(&mut group);
+            inner.wide_queues[owner].extend(group);
+        }
+        inner.queued_items = 0;
+    }
+
+    fn decide_narrow_leader(
+        &self,
+        narrow_lanes: usize,
+        surviving: NarrowSurvivingCounts,
+        cancels: NarrowCancelMasks,
+        retry_deferred: bool,
+        rank0_step: NarrowStep,
+    ) -> NarrowCycleDecision {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::purge_cancelled(&mut inner);
+        let queued = inner.queued_items;
+        let has_wide_only = Self::has_image_conditioned(&inner);
+        if has_wide_only || surviving.total().saturating_add(queued) > narrow_lanes {
+            self.route_queue_to_wide(&mut inner);
+            return NarrowCycleDecision::TransitionToWide { cancels };
+        }
+        if cancels.any() {
+            return NarrowCycleDecision::Step {
+                cancels,
+                step: NarrowStep::Idle,
+            };
+        }
+        if retry_deferred && (surviving.parked > 0 || surviving.pending > 0) {
+            return NarrowCycleDecision::RetryDeferred {
+                cancels: NarrowCancelMasks::default(),
+            };
+        }
+        if queued > 0 && surviving.total() < narrow_lanes {
+            let mut budget = queued.min(narrow_lanes - surviving.total());
+            let mut taken = 0usize;
+            while budget > 0 {
+                let Some(mut group) = inner.queue.pop_front() else {
+                    break;
+                };
+                if group.len() > budget {
+                    let remainder = group.split_off(budget);
+                    inner.queue.push_front(remainder);
+                }
+                let owner = self.assign_group_owner(&mut group);
+                let count = group.len();
+                for incoming in group {
+                    for r in 0..self.world_size {
+                        if r != owner {
+                            inner.narrow_batches[r].push_back(incoming.clone_shadow_replica());
+                        }
+                    }
+                    inner.narrow_batches[owner].push_back(incoming);
+                }
+                inner.queued_items = inner.queued_items.saturating_sub(count);
+                budget -= count;
+                taken += count;
+            }
+            return NarrowCycleDecision::Admit {
+                cancels: NarrowCancelMasks::default(),
+                count: taken,
+            };
+        }
+        NarrowCycleDecision::Step {
+            cancels: NarrowCancelMasks::default(),
+            step: rank0_step,
+        }
+    }
+
+    fn take_narrow_batch(&self, rank: usize, count: usize) -> Vec<Incoming> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = &mut inner.narrow_batches[rank];
+        let n = count.min(batch.len());
+        batch.drain(..n).collect()
+    }
+
+    fn drain_wide_for_rank(&self, rank: usize, coordinator: &DpEpCoordinator) -> Vec<Incoming> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if coordinator.mode() == ExecutionMode::Wide {
+            self.route_queue_to_wide(&mut inner);
+        }
+        inner.wide_queues[rank].drain(..).collect()
+    }
+
+    fn can_reenter_narrow(&self, narrow_lanes: usize) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::purge_cancelled(&mut inner);
+        inner.wide_queues.iter().all(VecDeque::is_empty)
+            && !Self::has_image_conditioned(&inner)
+            && inner.queued_items <= narrow_lanes
+    }
+
+    pub(super) fn close_and_fail_all(&self, error: &Error) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
+        inner.queued_items = 0;
+        for group in inner.queue.drain(..) {
+            for incoming in group {
+                incoming.fail(error.clone());
+            }
+        }
+        for q in &mut inner.narrow_batches {
+            for incoming in q.drain(..) {
+                incoming.fail(error.clone());
+            }
+        }
+        for q in &mut inner.wide_queues {
+            for incoming in q.drain(..) {
+                incoming.fail(error.clone());
+            }
+        }
+    }
+}
+
+fn build_scheduler_for_graphs(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    scheduler_graphs: &[crate::execution::GraphDescriptor],
+    policy: PolicyConfig,
+) -> Result<RequestScheduler> {
+    configure_scheduler_for_graphs(config, manifest, scheduler_graphs, policy)
+}
+
+/// Configures a per-rank [`RequestScheduler`] containing strictly wide (`!is_narrow()`)
+/// graphs from `config` and `manifest`.
+pub(super) fn configure_rank_scheduler(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    policy: PolicyConfig,
+) -> Result<RequestScheduler> {
+    configure_scheduler(config, manifest, policy)
+}
+
+/// Configures isolated wide and narrow scheduler catalogs sharing one KV pool.
+///
+/// On pure DP-EP manifests (`dp_ep_narrow_max_fleet_concurrency == 0` or no `narrow-*` graphs), returns
+/// the wide scheduler and `None`. On dual-catalog manifests, returns the narrow scheduler
+/// active at startup alongside the inactive wide [`SchedulerCatalog`] for mode switches.
+pub(super) fn configure_dual_rank_scheduler(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    policy: PolicyConfig,
+) -> Result<(RequestScheduler, Option<(ExecutionMode, SchedulerCatalog)>)> {
+    let wide_scheduler = configure_rank_scheduler(config, manifest, policy)?;
+    if config.parallelism.dp_ep_narrow_max_fleet_concurrency() == 0
+        || !manifest.graphs.iter().any(|g| g.is_narrow())
+    {
+        return Ok((wide_scheduler, None));
+    }
+    let narrow_graphs: Vec<_> = manifest
+        .graphs
+        .iter()
+        .filter(|g| {
+            g.is_narrow()
+                || matches!(
+                    g.kind,
+                    GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot
+                )
+        })
+        .cloned()
+        .collect();
+    let narrow_scheduler = build_scheduler_for_graphs(config, manifest, &narrow_graphs, policy)?;
+    Ok((
+        narrow_scheduler,
+        Some((ExecutionMode::Narrow, wide_scheduler.into_catalog())),
+    ))
+}
+
+fn sync_scheduler_mode(worker: &mut Worker<'_>, target: ExecutionMode) -> Result<()> {
+    if let Some((active_mode, inactive_catalog)) = worker.dual_catalog.as_mut()
+        && *active_mode != target
+    {
+        worker.scheduler.swap_catalog(inactive_catalog)?;
+        *active_mode = target;
+    }
+    Ok(())
+}
+
 /// Launches `world_size` independent per-rank worker threads sharing one [`DpEpCoordinator`].
 ///
 /// # Safety
@@ -310,14 +688,17 @@ pub(super) unsafe fn start_dp_ep_runtime(
     manifests.push(rank0_manifest);
     manifests.extend(peer_manifests);
     let catalog = validate_dp_ep_rank_manifests(&config, &manifests)?;
-    let coordinator = Arc::new(DpEpCoordinator::new(catalog));
-    let router = Arc::new(DpRouter::new(world_size, config.limits.max_active));
-
     let fleet_slots = config
         .limits
         .max_active
         .checked_mul(world_size)
         .ok_or("DP-EP fleet active slot capacity overflow")?;
+    let dual_catalog = catalog.is_dual_catalog();
+    let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+    let router = Arc::new(DpRouter::new(world_size, config.limits.max_active));
+    let dual_queue_cap = queue_capacity.saturating_add(fleet_slots);
+    let dual_ingress =
+        dual_catalog.then(|| Arc::new(DualModeIngress::new(router.clone(), world_size, dual_queue_cap)));
     let fleet_pages = config
         .limits
         .pages
@@ -361,6 +742,7 @@ pub(super) unsafe fn start_dp_ep_runtime(
         let r_metrics = metrics.clone();
         let r_fleet = fleet_metrics.clone();
         let r_coord = coordinator.clone();
+        let r_dual = dual_ingress.clone();
         let r_finished = finished.clone();
         let r_finished_ranks = finished_ranks.clone();
 
@@ -377,6 +759,7 @@ pub(super) unsafe fn start_dp_ep_runtime(
                     &r_metrics,
                     &r_fleet,
                     &r_coord,
+                    r_dual.as_deref(),
                     rx,
                     queue_capacity,
                     policy,
@@ -399,6 +782,7 @@ pub(super) unsafe fn start_dp_ep_runtime(
             senders,
             router,
             coordinator,
+            dual_ingress,
         },
         stop,
         healthy,
@@ -696,6 +1080,7 @@ fn run_dp_ep_rank_thread(
     metrics: &super::super::metrics::Metrics,
     fleet_metrics: &DpEpFleetMetrics,
     coordinator: &DpEpCoordinator,
+    dual_ingress: Option<&DualModeIngress>,
     receiver: mpsc::Receiver<Vec<Incoming>>,
     queue_capacity: usize,
     policy: PolicyConfig,
@@ -710,7 +1095,8 @@ fn run_dp_ep_rank_thread(
         // confirms all rank streams have drained; this rank thread exclusively owns `executor`.
         || unsafe { GraphExecutor::new_unstarted(manifest) },
         |executor| {
-            let scheduler = configure_scheduler(config, executor.manifest(), policy)?;
+            let (scheduler, dual_catalog_state) =
+                configure_dual_rank_scheduler(config, executor.manifest(), policy)?;
             let inputs = crate::model::Inputs::new(config, executor.manifest())?;
             let mut worker = Worker::new(
                 config,
@@ -722,11 +1108,12 @@ fn run_dp_ep_rank_thread(
                 queue_capacity,
             );
             worker.inputs = Some(inputs);
+            worker.dual_catalog = dual_catalog_state;
             if worker.config.contract.vision.enabled() {
                 worker.image_preparation = Some(ImagePreparation::new(None));
             }
             worker.check_async_transfers()?;
-            fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
+            fleet_metrics.update_worker(rank, &worker, coordinator.mode() == ExecutionMode::Narrow);
             Ok(worker)
         },
     ) {
@@ -735,7 +1122,14 @@ fn run_dp_ep_rank_thread(
     };
 
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_dp_ep_rank(rank, &mut worker, &mut executor, coordinator, fleet_metrics)
+        run_dp_ep_rank_with_ingress(
+            rank,
+            &mut worker,
+            &mut executor,
+            coordinator,
+            fleet_metrics,
+            dual_ingress,
+        )
     }));
     let error = match run {
         Ok(Ok(())) => None,
@@ -752,6 +1146,12 @@ fn run_dp_ep_rank_thread(
             Some(err)
         }
     };
+    if let Some(dual) = dual_ingress {
+        let final_error = error.clone().unwrap_or_else(|| {
+            Error::execution(ExecutionError::Closed, "DP-EP model runtime stopped")
+        });
+        dual.close_and_fail_all(&final_error);
+    }
     finalize_dp_ep_rank_shutdown(rank, &mut worker, &mut executor, coordinator, fleet_metrics, error)
 }
 
@@ -789,7 +1189,8 @@ fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
     shutdown
 }
 
-/// Executes one DP-EP rank's serving loop over any [`RankBackend`].
+/// Executes one DP-EP rank's serving loop over any [`RankBackend`] (pure Wide mode).
+#[allow(dead_code)]
 pub(super) fn run_dp_ep_rank<B: RankBackend>(
     rank: usize,
     worker: &mut Worker<'_>,
@@ -797,11 +1198,222 @@ pub(super) fn run_dp_ep_rank<B: RankBackend>(
     coordinator: &DpEpCoordinator,
     fleet_metrics: &DpEpFleetMetrics,
 ) -> Result<()> {
+    run_dp_ep_rank_with_ingress(rank, worker, backend, coordinator, fleet_metrics, None)
+}
+
+/// Executes one DP-EP rank's serving loop over any [`RankBackend`], supporting dual-mode
+/// (`Narrow` <-> `Wide`) transitions when `dual_ingress` is present on a dual-catalog core.
+pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    fleet_metrics: &DpEpFleetMetrics,
+    dual_ingress: Option<&DualModeIngress>,
+) -> Result<()> {
     let mut prefill_wait_waves = 0usize;
     let mut decode_wait_waves = 0usize;
+    // Advisory local hint OR'd across all ranks inside `agree_narrow_cycle`; never branch on it
+    // directly to enter an all-rank admission barrier.
+    let mut narrow_want_retry_deferred = true;
     loop {
         if !worker.stop.load(Ordering::Acquire) {
             worker.check_async_transfers()?;
+        }
+        let mode = coordinator.mode();
+        sync_scheduler_mode(worker, mode)?;
+        if mode == ExecutionMode::Narrow
+            && let Some(dual) = dual_ingress
+        {
+            // Drain strictly rank-local `Snapshot` captures before barrier proposal so uneven
+            // unpinned post-Wide snapshot tables cannot desync cross-rank phase or active counts.
+            let mut drained_snapshot = false;
+            while let Some(snap_plan) = worker.scheduler.plan_rank_local_snapshot() {
+                let graph_index = crate::model::catalog::select_shape_with_drafts(
+                    worker.config,
+                    backend.manifest(),
+                    snap_plan.kind,
+                    snap_plan.batch_capacity,
+                    snap_plan.token_capacity,
+                    snap_plan.prefill_capacity(),
+                    snap_plan.packed_token_capacity,
+                    snap_plan.draft_tokens,
+                    crate::execution::SamplingMode::General,
+                )?;
+                execute_active_single_phase_with_metrics(
+                    worker,
+                    backend,
+                    coordinator,
+                    graph_index,
+                    &snap_plan,
+                    rank == 0,
+                )?;
+                let _ = worker.publish_narrow()?;
+                drained_snapshot = true;
+            }
+            if drained_snapshot {
+                narrow_want_retry_deferred = true;
+                fleet_metrics.update_worker(rank, worker, true);
+            }
+            let cancels = worker.narrow_cancel_masks();
+            let active_count = worker.active_count();
+            let parked_count = worker.parked.len();
+            let pending_count = worker.pending.len();
+            let has_deferred = parked_count > 0 || pending_count > 0;
+            let retry_deferred = has_deferred && (narrow_want_retry_deferred || active_count == 0);
+            let proposed_step = if rank == 0 {
+                Some(plan_narrow_step(
+                    worker,
+                    backend,
+                    coordinator.catalog(),
+                    prefill_wait_waves,
+                    decode_wait_waves,
+                )?)
+            } else {
+                None
+            };
+            let narrow_lanes = coordinator.catalog().dp_ep_narrow_max_fleet_concurrency;
+            let (wake_epoch, decision) = coordinator.agree_narrow_cycle(
+                rank,
+                NarrowRankStatus {
+                    active_count,
+                    parked_count,
+                    pending_count,
+                    cancels,
+                    retry_deferred,
+                    proposed_step,
+                },
+                worker.stop,
+                |surviving, c_masks, retry, r0_step| {
+                    dual.decide_narrow_leader(narrow_lanes, surviving, c_masks, retry, r0_step)
+                },
+            )?;
+            match decision {
+                NarrowCycleDecision::Stop => return Ok(()),
+                NarrowCycleDecision::TransitionToWide { cancels } => {
+                    if cancels.any() {
+                        worker.cancel_narrow_queues(cancels)?;
+                    }
+                    worker.drop_shadow_replica_slots()?;
+                    fleet_metrics.update_worker(rank, worker, true);
+                    sync_scheduler_mode(worker, ExecutionMode::Wide)?;
+                    prefill_wait_waves = 0;
+                    decode_wait_waves = 0;
+                    narrow_want_retry_deferred = true;
+                    let wide_items = dual.drain_wide_for_rank(rank, coordinator);
+                    if !wide_items.is_empty() {
+                        worker.enqueue(wide_items);
+                    }
+                    fleet_metrics.update_worker(rank, worker, false);
+                }
+                NarrowCycleDecision::RetryDeferred { cancels } => {
+                    if cancels.any() {
+                        let _ = worker.cancel_narrow_queues(cancels)?;
+                    }
+                    // Bounded pass-once FIFO retry executed unanimously by every rank so local
+                    // snapshot drain or publication differences cannot split barrier participation.
+                    let hit_capacity =
+                        worker.retry_narrow_deferred_once(rank, coordinator, fleet_metrics)?;
+                    narrow_want_retry_deferred = !hit_capacity;
+                    fleet_metrics.update_worker(rank, worker, true);
+                }
+                NarrowCycleDecision::Admit { cancels, count } => {
+                    if cancels.any() && worker.cancel_narrow_queues(cancels)? {
+                        narrow_want_retry_deferred = true;
+                    }
+                    let batch = dual.take_narrow_batch(rank, count);
+                    let mut defer_tail =
+                        !worker.parked.is_empty() || !worker.pending.is_empty();
+                    for incoming in batch {
+                        if defer_tail {
+                            worker.pending.push_back(incoming);
+                            continue;
+                        }
+                        match worker.admit_narrow_item(rank, incoming, None, coordinator)? {
+                            NarrowAdmitOutcome::Admitted { owned_cache_delta } => {
+                                fleet_metrics.record_owned_cache(owned_cache_delta);
+                            }
+                            NarrowAdmitOutcome::Rejected => {}
+                            NarrowAdmitOutcome::CapacityDeferred => {
+                                if worker.active_count() == 0
+                                    && let Some(inc) = worker.pending.pop_front()
+                                {
+                                    inc.reject_admission(Error::admission(
+                                        crate::AdmissionError::Capacity,
+                                        "request exceeds per-rank KV cache capacity when fleet is idle",
+                                    ));
+                                } else {
+                                    // `admit_narrow_item` pushed the deferred request to the front
+                                    // of `pending` (empty before this call); append any remaining
+                                    // batch items behind it to preserve FIFO order.
+                                    defer_tail = true;
+                                    narrow_want_retry_deferred = false;
+                                }
+                            }
+                        }
+                    }
+                    fleet_metrics.update_worker(rank, worker, true);
+                }
+                NarrowCycleDecision::Step { cancels, step } => {
+                    if cancels.any() {
+                        if worker.cancel_narrow_queues(cancels)? {
+                            narrow_want_retry_deferred = true;
+                        }
+                        fleet_metrics.update_worker(rank, worker, true);
+                        continue;
+                    }
+                    match step {
+                        NarrowStep::Idle => {
+                            if worker.active_count() == 0
+                                && worker.parked.is_empty()
+                                && worker.pending.is_empty()
+                            {
+                                worker.scheduler.assert_idle()?;
+                            }
+                            coordinator.wait_idle(
+                                wake_epoch,
+                                worker.stop,
+                                Duration::from_millis(2),
+                            )?;
+                        }
+                        other => {
+                            let summary = worker.scheduler.dp_ep_ready_summary();
+                            let offered_prefill = summary.ready_prefill_lanes > 0;
+                            let offered_decode = summary.ready_decode_lanes > 0;
+                            let (did_prefill, did_decode) = execute_narrow_step(
+                                rank,
+                                worker,
+                                backend,
+                                coordinator,
+                                other,
+                            )?;
+                            if offered_prefill && !did_prefill {
+                                prefill_wait_waves = prefill_wait_waves.saturating_add(1);
+                            } else {
+                                prefill_wait_waves = 0;
+                            }
+                            if offered_decode && !did_decode {
+                                decode_wait_waves = decode_wait_waves.saturating_add(1);
+                            } else {
+                                decode_wait_waves = 0;
+                            }
+                            let published = worker.publish_narrow()?;
+                            if published || worker.active_count() < active_count {
+                                narrow_want_retry_deferred = true;
+                            }
+                            fleet_metrics.update_worker(rank, worker, true);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(dual) = dual_ingress {
+            let wide_items = dual.drain_wide_for_rank(rank, coordinator);
+            if !wide_items.is_empty() {
+                worker.enqueue(wide_items);
+            }
         }
         let mut progress = false;
         match worker.admit()? {
@@ -877,10 +1489,28 @@ pub(super) fn run_dp_ep_rank<B: RankBackend>(
         if local_steps > 0 && (offered_prefill || offered_decode) {
             coordinator.wake_all();
         }
+        let rank_idle = worker.active_count() == 0
+            && worker.parked.is_empty()
+            && worker.pending.is_empty()
+            && worker.scheduler.plan_rank_local().is_none();
+        let narrow_lanes = coordinator.catalog().dp_ep_narrow_max_fleet_concurrency;
 
-        let (wake_epoch, decision) = coordinator.agree_wave(rank, proposal, worker.stop)?;
+        let (wake_epoch, decision) = coordinator.agree_wave_with_reentry(
+            rank,
+            proposal,
+            rank_idle,
+            worker.stop,
+            || dual_ingress.is_some_and(|dual| dual.can_reenter_narrow(narrow_lanes)),
+        )?;
         let (did_prefill, did_decode) = match decision {
             DpEpWaveDecision::Stop => return Ok(()),
+            DpEpWaveDecision::ReturnToNarrow => {
+                sync_scheduler_mode(worker, ExecutionMode::Narrow)?;
+                prefill_wait_waves = 0;
+                decode_wait_waves = 0;
+                narrow_want_retry_deferred = true;
+                continue;
+            }
             DpEpWaveDecision::Idle => {
                 worker.scheduler.assert_idle()?;
                 if worker.scheduler.plan_rank_local().is_none() {
@@ -919,6 +1549,209 @@ pub(super) fn run_dp_ep_rank<B: RankBackend>(
     }
 }
 
+fn plan_narrow_step<B: RankBackend>(
+    worker: &Worker<'_>,
+    backend: &B,
+    catalog: &DpEpCatalog,
+    prefill_wait_waves: usize,
+    decode_wait_waves: usize,
+) -> Result<NarrowStep> {
+    // 1. Shared state maintenance (`Snapshot`, `Init`, `Restore`), excluding `Resume`.
+    if let Some(plan) = worker.scheduler.plan_rank_local_maintenance() {
+        let graph_index = crate::model::catalog::select_shape_with_drafts(
+            worker.config,
+            backend.manifest(),
+            plan.kind,
+            plan.batch_capacity,
+            plan.token_capacity,
+            plan.prefill_capacity(),
+            plan.packed_token_capacity,
+            plan.draft_tokens,
+            crate::execution::SamplingMode::General,
+        )?;
+        return Ok(NarrowStep::Maintenance {
+            graph_index,
+            plan: worker.scheduler.export_locked_plan(&plan),
+        });
+    }
+
+    let summary = worker.scheduler.dp_ep_ready_summary();
+    if summary.ready_scored_prefill_lanes > 0 {
+        return Err(Error::admission(
+            crate::AdmissionError::Feature,
+            "prompt logprobs are not supported with data-parallel expert-parallel serving",
+        ));
+    }
+    // 2. Exact-prompt cache hit resume runs lockstep `narrow-resume*` across all `W` ranks
+    //    (never wide `resume*` on rank 0 alone).
+    if summary.ready_resume_lanes > 0 {
+        let graph_index = catalog
+            .narrow_resume_for(summary.ready_resume_lanes)
+            .ok_or("dual-catalog DP-EP deployment lacks covering narrow-resume graph")?;
+        let info = catalog.graph(graph_index);
+        debug_assert!(info.is_narrow);
+        let plan = worker
+            .scheduler
+            .plan_resume_shape(info.batch_capacity)
+            .ok_or("dual-catalog narrow resume shape missing from scheduler catalog")?;
+        return Ok(NarrowStep::Resume {
+            graph_index,
+            plan: worker.scheduler.export_locked_plan(&plan),
+        });
+    }
+
+    // 3. Narrow compute: strictly `narrow-*` prefill vs. `narrow-*` speculative/decode.
+    let prefill = if summary.ready_prefill_lanes > 0 {
+        select_best_prefill_proposal_family(worker, catalog, summary, true)
+    } else {
+        None
+    };
+    let decode = if summary.ready_decode_lanes > 0 {
+        best_decode_graph_family(worker, catalog, summary, true)
+    } else {
+        None
+    };
+    let choose_prefill = match (&prefill, decode) {
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => return Ok(NarrowStep::Idle),
+        (Some(_), Some(_)) => {
+            decode_wait_waves < 2
+                || (prefill_wait_waves >= 3 && prefill_wait_waves - 3 > decode_wait_waves - 2)
+        }
+    };
+    if choose_prefill {
+        let (pf, plan) = prefill.unwrap();
+        let info = catalog.graph(pf.graph_index);
+        debug_assert!(info.is_narrow);
+        Ok(NarrowStep::Compute {
+            graph_index: pf.graph_index,
+            packed_prefill: pf.packed,
+            plan: worker.scheduler.export_locked_plan(&plan),
+        })
+    } else {
+        let graph_index = decode.unwrap();
+        let info = catalog.graph(graph_index);
+        debug_assert!(info.is_narrow);
+        let plan = if info.kind == GraphKind::Speculative {
+            worker.scheduler.plan_speculative_shape(
+                info.batch_capacity,
+                info.token_capacity,
+                info.draft_tokens,
+                info.packed_token_capacity,
+            )
+        } else if info.kind == GraphKind::Decode {
+            worker.scheduler.plan_decode_shape(info.batch_capacity)
+        } else {
+            None
+        }
+        .ok_or("dual-catalog narrow decode shape failed to plan on rank 0")?;
+        Ok(NarrowStep::Compute {
+            graph_index,
+            packed_prefill: false,
+            plan: worker.scheduler.export_locked_plan(&plan),
+        })
+    }
+}
+
+fn execute_narrow_step<B: RankBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    step: NarrowStep,
+) -> Result<(bool, bool)> {
+    let catalog = coordinator.catalog();
+    let record_step_metrics = rank == 0;
+    match step {
+        NarrowStep::Idle => Ok((false, false)),
+        NarrowStep::Maintenance { graph_index, plan } => {
+            let materialized = worker.scheduler.materialize_locked_plan(&plan)?;
+            execute_active_single_phase_with_metrics(
+                worker,
+                backend,
+                coordinator,
+                graph_index,
+                &materialized,
+                record_step_metrics,
+            )?;
+            Ok((false, false))
+        }
+        NarrowStep::Resume { graph_index, plan } => {
+            debug_assert!(catalog.graph(graph_index).is_narrow);
+            let materialized = worker.scheduler.materialize_locked_plan(&plan)?;
+            execute_active_single_phase_with_metrics(
+                worker,
+                backend,
+                coordinator,
+                graph_index,
+                &materialized,
+                record_step_metrics,
+            )?;
+            Ok((false, false))
+        }
+        NarrowStep::Compute {
+            graph_index,
+            packed_prefill: _,
+            plan,
+        } => {
+            let info = catalog.graph(graph_index);
+            debug_assert!(info.is_narrow);
+            let materialized = worker.scheduler.materialize_locked_plan(&plan)?;
+            let is_prefill = info.kind.is_prefill();
+            execute_active_single_phase_with_metrics(
+                worker,
+                backend,
+                coordinator,
+                graph_index,
+                &materialized,
+                record_step_metrics,
+            )?;
+            Ok((is_prefill, !is_prefill))
+        }
+    }
+}
+
+fn best_decode_graph_family(
+    worker: &Worker<'_>,
+    catalog: &DpEpCatalog,
+    summary: crate::scheduler::DpEpReadySummary,
+    narrow: bool,
+) -> Option<usize> {
+    if !worker.config.speculative_widths.is_empty() {
+        let want_width = summary.max_decode_width.max(1);
+        let want_tokens = summary
+            .ready_decode_tokens
+            .max(summary.ready_decode_lanes);
+        best_speculative_graph_family(
+            catalog,
+            summary.ready_decode_lanes,
+            want_width,
+            want_tokens,
+            narrow,
+            worker.config.speculative_fixed_width,
+        )
+    } else {
+        catalog
+            .graphs
+            .iter()
+            .filter(|g| {
+                g.is_narrow == narrow
+                    && g.kind == GraphKind::Decode
+                    && g.batch_capacity >= summary.ready_decode_lanes
+            })
+            .min_by_key(|g| (g.batch_capacity, g.index))
+            .or_else(|| {
+                catalog
+                    .graphs
+                    .iter()
+                    .filter(|g| g.is_narrow == narrow && g.kind == GraphKind::Decode)
+                    .max_by_key(|g| g.batch_capacity)
+            })
+            .map(|g| g.index)
+    }
+}
+
 fn build_rank_proposal(
     worker: &Worker<'_>,
     catalog: &DpEpCatalog,
@@ -936,16 +1769,23 @@ fn build_rank_proposal(
         if !worker.config.speculative_widths.is_empty() {
             let want_width = summary.max_decode_width.max(1);
             let fixed_width = worker.config.speculative_fixed_width;
-            if let Some(graph_index) =
-                best_speculative_graph(catalog, summary.ready_decode_lanes, want_width, fixed_width)
-            {
+            let want_tokens = summary
+                .ready_decode_tokens
+                .max(summary.ready_decode_lanes);
+            if let Some(graph_index) = best_speculative_graph(
+                catalog,
+                summary.ready_decode_lanes,
+                want_width,
+                want_tokens,
+                fixed_width,
+            ) {
                 proposal.decode = Some(DecodeProposal {
                     graph_index,
                     lanes: summary.ready_decode_lanes,
                 });
             }
             if let Some(w1) = catalog.smallest_width_one_for(summary.ready_decode_lanes)
-                && speculative_graph_allowed_for_fixed(catalog, catalog.graph(w1), fixed_width)
+                && speculative_graph_allowed_for_fixed(catalog, catalog.speculative_indices.as_slice(), catalog.graph(w1), fixed_width)
             {
                 proposal.width_one_decode = Some(DecodeProposal {
                     graph_index: w1,
@@ -986,18 +1826,22 @@ fn build_rank_proposal(
 }
 
 /// Mirrors `RequestScheduler::speculative_graphs`: when `fixed_width` is pinned and a
-/// batch capacity includes that width, suppress alternate widths for that batch.
+/// batch capacity within `family_indices` includes that width, suppress alternate widths
+/// for that batch.
 fn speculative_graph_allowed_for_fixed(
     catalog: &DpEpCatalog,
+    family_indices: &[usize],
     graph: &DpEpGraphInfo,
     fixed_width: Option<usize>,
 ) -> bool {
     match fixed_width {
         Some(fixed) => {
             graph.token_capacity == fixed
-                || !catalog.speculative_indices.iter().any(|&idx| {
+                || !family_indices.iter().any(|&idx| {
                     let other = &catalog.graphs[idx];
-                    other.batch_capacity == graph.batch_capacity && other.token_capacity == fixed
+                    other.kind == GraphKind::Speculative
+                        && other.batch_capacity == graph.batch_capacity
+                        && other.token_capacity == fixed
                 })
         }
         None => true,
@@ -1008,30 +1852,93 @@ fn best_speculative_graph(
     catalog: &DpEpCatalog,
     lanes: usize,
     want_width: usize,
+    want_tokens: usize,
     fixed_width: Option<usize>,
 ) -> Option<usize> {
-    if fixed_width.is_none()
-        && want_width <= 1
-        && let Some(w1) = catalog.smallest_width_one_for(lanes)
-    {
-        return Some(w1);
+    best_speculative_graph_family(catalog, lanes, want_width, want_tokens, false, fixed_width)
+}
+
+fn best_speculative_graph_family(
+    catalog: &DpEpCatalog,
+    lanes: usize,
+    want_width: usize,
+    want_tokens: usize,
+    narrow: bool,
+    fixed_width: Option<usize>,
+) -> Option<usize> {
+    if fixed_width.is_none() && want_width <= 1 {
+        let w1 = if narrow {
+            catalog.narrow_speculative_width_one_for(lanes)
+        } else {
+            catalog.smallest_width_one_for(lanes)
+        };
+        if w1.is_some() {
+            return w1;
+        }
     }
-    let specs = || {
-        catalog
-            .speculative_indices
+    let want_packed = want_tokens.max(lanes);
+    let effective_packed = |g: &DpEpGraphInfo| {
+        if g.packed_token_capacity > 0 {
+            g.packed_token_capacity
+        } else {
+            g.batch_capacity.saturating_mul(g.token_capacity)
+        }
+    };
+    let family_indices = if narrow {
+        catalog.narrow_indices.as_slice()
+    } else {
+        catalog.speculative_indices.as_slice()
+    };
+    let family_specs = || {
+        family_indices
             .iter()
             .map(|&idx| &catalog.graphs[idx])
-            .filter(|g| speculative_graph_allowed_for_fixed(catalog, g, fixed_width))
+            .filter(|g| {
+                g.kind == GraphKind::Speculative
+                    && speculative_graph_allowed_for_fixed(catalog, family_indices, g, fixed_width)
+            })
     };
-    specs()
-        .filter(|g| g.token_capacity >= want_width && g.batch_capacity >= lanes)
-        .min_by_key(|g| (g.batch_capacity, g.token_capacity, g.packed_token_capacity, g.index))
-        .or_else(|| {
-            specs()
-                .filter(|g| g.batch_capacity >= lanes)
-                .max_by_key(|g| (g.token_capacity, std::cmp::Reverse(g.batch_capacity)))
+    family_specs()
+        .filter(|g| {
+            g.token_capacity >= want_width
+                && g.batch_capacity >= lanes
+                && effective_packed(g) >= want_packed
         })
-        .or_else(|| specs().max_by_key(|g| (g.batch_capacity, g.token_capacity)))
+        .min_by_key(|g| (g.batch_capacity, g.token_capacity, effective_packed(g), g.index))
+        .or_else(|| {
+            family_specs()
+                .filter(|g| g.token_capacity >= want_width && g.batch_capacity >= lanes)
+                .max_by_key(|g| {
+                    (
+                        effective_packed(g),
+                        std::cmp::Reverse(g.batch_capacity),
+                        std::cmp::Reverse(g.token_capacity),
+                        std::cmp::Reverse(g.index),
+                    )
+                })
+        })
+        .or_else(|| {
+            family_specs()
+                .filter(|g| g.batch_capacity >= lanes)
+                .max_by_key(|g| {
+                    (
+                        g.token_capacity,
+                        effective_packed(g),
+                        std::cmp::Reverse(g.batch_capacity),
+                        std::cmp::Reverse(g.index),
+                    )
+                })
+        })
+        .or_else(|| {
+            family_specs().max_by_key(|g| {
+                (
+                    g.batch_capacity,
+                    g.token_capacity,
+                    effective_packed(g),
+                    std::cmp::Reverse(g.index),
+                )
+            })
+        })
         .map(|g| g.index)
 }
 
@@ -1040,17 +1947,59 @@ fn select_best_prefill_proposal(
     catalog: &DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
 ) -> Option<(PrefillProposal, ScheduledPlan)> {
+    select_best_prefill_proposal_family(worker, catalog, summary, false)
+}
+
+fn select_best_prefill_proposal_family(
+    worker: &Worker<'_>,
+    catalog: &DpEpCatalog,
+    summary: crate::scheduler::DpEpReadySummary,
+    narrow: bool,
+) -> Option<(PrefillProposal, ScheduledPlan)> {
     // 1. Prefer multi-lane packed prefill when >= 2 non-scored prefill lanes fit a
     //    declared packed prefill graph.
     if summary.ready_prefill_lanes >= 2 {
         let mut best_packed: Option<(PrefillProposal, ScheduledPlan)> = None;
         for kind in [GraphKind::TerminalPrefill, GraphKind::Prefill] {
-            let indices = catalog.packed_prefill_indices_for(kind);
+            let narrow_packed: Vec<usize> = if narrow {
+                catalog
+                    .narrow_indices
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        let g = &catalog.graphs[idx];
+                        g.packed_prefill && g.kind == kind
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let indices = if narrow {
+                narrow_packed.as_slice()
+            } else {
+                catalog.packed_prefill_indices_for(kind)
+            };
             if indices.is_empty() {
                 continue;
             }
+            let has_standalone_packed_prefill = if narrow {
+                kind == GraphKind::Prefill
+                    && indices.iter().any(|&idx| {
+                        let g = &catalog.graphs[idx];
+                        !catalog.narrow_indices.iter().any(|&twin_idx| {
+                            let twin = &catalog.graphs[twin_idx];
+                            twin.packed_prefill
+                                && twin.kind == GraphKind::TerminalPrefill
+                                && twin.batch_capacity == g.batch_capacity
+                                && twin.token_capacity == g.token_capacity
+                                && twin.packed_token_capacity == g.packed_token_capacity
+                        })
+                    })
+            } else {
+                catalog.has_standalone_packed_prefill
+            };
             let (ready_lanes, ready_tokens) =
-                if kind == GraphKind::TerminalPrefill || catalog.has_standalone_packed_prefill {
+                if kind == GraphKind::TerminalPrefill || has_standalone_packed_prefill {
                     (
                         summary.ready_terminal_prefill_lanes + summary.ready_encoder_prefill_lanes,
                         summary.ready_terminal_prefill_tokens
@@ -1125,14 +2074,35 @@ fn select_best_prefill_proposal(
 
     let target_tokens = summary.max_single_prefill_tokens;
     for &kind in kinds {
-        let indices = catalog.single_prefill_indices_for(kind);
+        let mut narrow_single: Vec<usize> = if narrow {
+            catalog
+                .narrow_indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let g = &catalog.graphs[idx];
+                    g.kind == kind && g.batch_capacity == 1 && !g.packed_prefill
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if narrow {
+            narrow_single.sort_by_key(|&idx| (catalog.graphs[idx].token_capacity, idx));
+        }
+        let indices = if narrow {
+            narrow_single.as_slice()
+        } else {
+            catalog.single_prefill_indices_for(kind)
+        };
         if indices.is_empty() {
             continue;
         }
         // Probe the first sorted bucket covering `target_tokens` (or the first largest bucket
         // when `target_tokens` exceeds the catalog max) so the common case plans once instead
         // of allocating a `ScheduledPlan` and checkpoints for every smaller/larger bucket.
-        let raw_pos = indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < target_tokens);
+        let raw_pos =
+            indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < target_tokens);
         let probe_pos = if raw_pos < indices.len() {
             raw_pos
         } else {
@@ -1299,6 +2269,17 @@ fn execute_active_single_phase<B: RankBackend>(
     graph_index: usize,
     plan: &ScheduledPlan,
 ) -> Result<()> {
+    execute_active_single_phase_with_metrics(worker, backend, coordinator, graph_index, plan, true)
+}
+
+fn execute_active_single_phase_with_metrics<B: RankBackend>(
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    graph_index: usize,
+    plan: &ScheduledPlan,
+    record_step_metrics: bool,
+) -> Result<()> {
     worker
         .scheduler
         .advance_to(super::super::observation::monotonic_ns())?;
@@ -1370,16 +2351,18 @@ fn execute_active_single_phase<B: RankBackend>(
         blocks_following,
         true,
     )?;
-    observe_submission(worker.metrics, &worker.scheduler, plan, backend.outstanding())?;
-    worker.metrics.scheduler_trace.submitted(
-        super::super::observation::monotonic_ns(),
-        graph_index,
-        plan,
-        blocks_following,
-    );
+    if record_step_metrics {
+        observe_submission(worker.metrics, &worker.scheduler, plan, backend.outstanding())?;
+        worker.metrics.scheduler_trace.submitted(
+            super::super::observation::monotonic_ns(),
+            graph_index,
+            plan,
+            blocks_following,
+        );
+    }
     let completion = poll_until_fence(backend, fence, coordinator, worker.metrics)?;
     let kind = backend.manifest().graphs[completion.graph_index].kind;
-    worker.complete(kind, completion)
+    worker.complete_with_metrics(kind, completion, record_step_metrics)
 }
 
 fn execute_zero_live<B: RankBackend>(
@@ -1557,6 +2540,7 @@ mod tests {
         wave_entries: Mutex<Vec<(usize, CollectiveClass, usize, usize, bool)>>,
         observed_waves: Mutex<Vec<Vec<(usize, CollectiveClass, usize, bool)>>>,
         observed_submit_flags: Mutex<Vec<(usize, GraphKind, bool, bool, bool)>>,
+        observed_launches: Mutex<Vec<(usize, String, GraphKind, bool, usize)>>,
         fail_rank_at_wave: Option<(usize, usize)>,
     }
 
@@ -1569,8 +2553,34 @@ mod tests {
                 wave_entries: Mutex::new(Vec::with_capacity(world_size)),
                 observed_waves: Mutex::new(Vec::new()),
                 observed_submit_flags: Mutex::new(Vec::new()),
+                observed_launches: Mutex::new(Vec::new()),
                 fail_rank_at_wave: None,
             }
+        }
+
+        fn record_launch(
+            &self,
+            rank: usize,
+            name: &str,
+            kind: GraphKind,
+            is_narrow: bool,
+            live_rows: usize,
+        ) {
+            self.observed_launches.lock().unwrap().push((
+                rank,
+                name.to_owned(),
+                kind,
+                is_narrow,
+                live_rows,
+            ));
+        }
+
+        fn clear_launches(&self) {
+            self.observed_launches.lock().unwrap().clear();
+        }
+
+        fn launches(&self) -> Vec<(usize, String, GraphKind, bool, usize)> {
+            self.observed_launches.lock().unwrap().clone()
         }
 
         fn with_failure(mut self, rank: usize, wave: usize) -> Self {
@@ -1793,6 +2803,13 @@ mod tests {
                 .unwrap_or(0)
                 .max(0) as usize;
 
+            self.fabric.record_launch(
+                self.rank,
+                &graph.name,
+                graph.kind,
+                graph.is_narrow(),
+                live_rows,
+            );
             if class != CollectiveClass::RankLocal {
                 self.fabric.collective_sync(
                     self.rank,
@@ -2376,6 +3393,7 @@ mod tests {
             restore_wait: super::super::RestoreWait::default(),
             grammar_reasoning_mode: None,
             one_shot_mask: None,
+            shadow_replica: false,
         };
         let generation_id = super::super::Generation {
             events: receiver,
@@ -3301,6 +4319,7 @@ mod tests {
                 senders,
                 router: router.clone(),
                 coordinator: coordinator.clone(),
+                dual_ingress: None,
             },
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
@@ -3430,6 +4449,7 @@ mod tests {
                 senders,
                 router: router.clone(),
                 coordinator,
+                dual_ingress: None,
             },
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
@@ -4169,6 +5189,7 @@ mod tests {
                         senders,
                         router: Arc::clone(&router),
                         coordinator,
+                        dual_ingress: None,
                     },
                     stop: Arc::new(AtomicBool::new(false)),
                     healthy: Arc::new(AtomicBool::new(true)),
@@ -4598,15 +5619,15 @@ mod tests {
             width_one_speculative_indices: vec![0, 3],
         };
         // With fixed_width = Some(4), batch 1 suppresses widths 1 and 2 in favor of width 4.
-        assert_eq!(best_speculative_graph(&catalog, 1, 1, Some(4)), Some(2));
-        assert_eq!(best_speculative_graph(&catalog, 1, 2, Some(4)), Some(2));
-        assert_eq!(best_speculative_graph(&catalog, 1, 4, Some(4)), Some(2));
+        assert_eq!(best_speculative_graph(&catalog, 1, 1, 1, Some(4)), Some(2));
+        assert_eq!(best_speculative_graph(&catalog, 1, 2, 2, Some(4)), Some(2));
+        assert_eq!(best_speculative_graph(&catalog, 1, 4, 4, Some(4)), Some(2));
         // Batch 8 has no width-4 graph, so width 1 remains eligible (matching scheduler.rs:1250).
-        assert_eq!(best_speculative_graph(&catalog, 8, 1, Some(4)), Some(3));
-        assert_eq!(best_speculative_graph(&catalog, 8, 4, Some(4)), Some(3));
+        assert_eq!(best_speculative_graph(&catalog, 8, 1, 8, Some(4)), Some(3));
+        assert_eq!(best_speculative_graph(&catalog, 8, 4, 32, Some(4)), Some(3));
         // Adaptive mode (fixed_width = None) selects the tightest covering width.
-        assert_eq!(best_speculative_graph(&catalog, 1, 1, None), Some(0));
-        assert_eq!(best_speculative_graph(&catalog, 1, 2, None), Some(1));
+        assert_eq!(best_speculative_graph(&catalog, 1, 1, 1, None), Some(0));
+        assert_eq!(best_speculative_graph(&catalog, 1, 2, 2, None), Some(1));
     }
 
     #[test]
@@ -4838,5 +5859,1904 @@ mod tests {
         fleet.clear_pending(0);
         fleet.clear_pending(99);
         assert_eq!(metrics.snapshot(true).pending, 0);
+    }
+
+    fn dual_catalog_fixture(narrow_lanes: usize) -> (ModelConfig, ExecutionManifest, Frontend) {
+        let (mut config, mut manifest, frontend) = dp_ep_test_config_and_manifest();
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 1024,
+            ep_max_local_tokens: 1024,
+            dp_ep_narrow_max_fleet_concurrency: narrow_lanes,
+        };
+        let mut extra_graphs = Vec::new();
+        let mut extra_contracts = Vec::new();
+        let narrow_batch_cap = narrow_lanes.next_power_of_two();
+        for g in &manifest.graphs {
+            let mirror = match g.kind {
+                GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                    g.batch_capacity <= narrow_batch_cap
+                }
+                GraphKind::Resume | GraphKind::Speculative => g.batch_capacity <= narrow_batch_cap,
+                _ => false,
+            };
+            if mirror {
+                let mut narrow = g.clone();
+                narrow.name = format!("narrow-{}", g.name);
+                extra_graphs.push(narrow);
+                let mut sem = config.contract.graph(&g.name).unwrap().clone();
+                sem.graph = format!("narrow-{}", g.name);
+                extra_contracts.push(sem);
+            }
+        }
+        manifest.graphs.extend(extra_graphs);
+        config.contract.graphs.extend(extra_contracts);
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+        (config, manifest, frontend)
+    }
+
+    fn make_dual_incoming(
+        prompt: Prompt,
+        metrics: Arc<super::super::super::metrics::Metrics>,
+    ) -> (Incoming, super::super::Generation) {
+        let (events, receiver) = tokio::sync::mpsc::channel(256);
+        let (admission, admitted) = tokio::sync::oneshot::channel();
+        let (first_token, first_token_ready) = tokio::sync::oneshot::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let failure = Arc::new(Mutex::new(None));
+        let outcome = super::super::RequestOutcome::new(metrics.clone(), false);
+        let incoming = Incoming {
+            _capacity: None,
+            _rank_load: None,
+            arrival_ns: 1,
+            publications: Default::default(),
+            prompt_score_end: 0,
+            prompt_scored: 0,
+            prompt,
+            events,
+            admission: Mutex::new(Some(admission)),
+            first_token: std::cell::Cell::new(Some(first_token)),
+            cancelled: cancelled.clone(),
+            failure: failure.clone(),
+            outcome: outcome.clone(),
+            metrics,
+            observation: None,
+            host_lookup: false,
+            readmitted: false,
+            blocked: None,
+            pool_lookup: None,
+            pool_lookup_started: None,
+            pool_lookup_reissued: false,
+            host_lookup_outcome: None,
+            pool_plan: None,
+            restore_wait: super::super::RestoreWait::default(),
+            grammar_reasoning_mode: None,
+            one_shot_mask: None,
+            shadow_replica: false,
+        };
+        let generation = super::super::Generation {
+            events: receiver,
+            _capacity: None,
+            admission: admitted,
+            first_token: Some(first_token_ready),
+            cancelled,
+            failure,
+            outcome,
+            enqueue_ns: None,
+        };
+        (incoming, generation)
+    }
+
+    fn spawn_dual_mode_cluster(
+        config: Arc<ModelConfig>,
+        manifest: ExecutionManifest,
+        frontend: Arc<Frontend>,
+        fabric: Arc<MockEpFabric>,
+        grammar_target: Vec<u32>,
+    ) -> (
+        Arc<DpEpCoordinator>,
+        Arc<DpRouter>,
+        Arc<DualModeIngress>,
+        Arc<super::super::super::metrics::Metrics>,
+        Arc<AtomicBool>,
+        Vec<mpsc::SyncSender<Vec<Incoming>>>,
+        Vec<JoinHandle<Result<()>>>,
+    ) {
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let dual_ingress = Arc::new(DualModeIngress::new(router.clone(), 4, 64));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut senders = Vec::with_capacity(4);
+        let mut threads = Vec::new();
+        for rank in 0..4 {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(32);
+            senders.push(tx);
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_dual = dual_ingress.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            let r_target = grammar_target.clone();
+            threads.push(thread::spawn(move || {
+                let (scheduler, dual_catalog_state) =
+                    configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
+                let mut worker = Worker::new(
+                    &r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 32,
+                );
+                worker.inputs = Some(inputs);
+                worker.dual_catalog = dual_catalog_state;
+                r_fleet.update_worker(rank, &worker, r_coord.mode() == ExecutionMode::Narrow);
+                let mut backend =
+                    MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, r_target);
+                let result = run_dp_ep_rank_with_ingress(
+                    rank,
+                    &mut worker,
+                    &mut backend,
+                    &r_coord,
+                    &r_fleet,
+                    Some(&r_dual),
+                );
+                let final_error = match &result {
+                    Err(err) => {
+                        r_coord.abort(err.clone());
+                        err.clone()
+                    }
+                    Ok(()) => Error::execution(ExecutionError::Closed, "DP-EP test runtime stopped"),
+                };
+                r_dual.close_and_fail_all(&final_error);
+                worker.fail_all(&final_error);
+                result
+            }));
+        }
+        (coordinator, router, dual_ingress, metrics, stop, senders, threads)
+    }
+
+    fn drain_generation(mut stream: super::super::Generation) -> (Vec<u32>, u64, &'static str, crate::output::Termination) {
+        let mut toks = Vec::new();
+        while let Some(ev) = stream.events.blocking_recv() {
+            match ev {
+                GenerationEvent::Token(t) => toks.push(t),
+                GenerationEvent::Finished {
+                    reused_prompt_tokens,
+                    reason,
+                    termination,
+                    ..
+                } => return (toks, reused_prompt_tokens, reason, termination),
+                GenerationEvent::Error(e) | GenerationEvent::AdmissionRejected(e) => {
+                    panic!("unexpected request failure: {e}");
+                }
+                _ => {}
+            }
+        }
+        panic!("generation stream closed before Finished");
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_narrow_c1_plain_speculative_and_grammar_uses_only_narrow_compute() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let mut grammar_target: Vec<u32> = b"{\"tool\":\"ok\"}".iter().map(|&b| b as u32).collect();
+        grammar_target.push(256);
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) = spawn_dual_mode_cluster(
+            config.clone(),
+            manifest,
+            frontend,
+            fabric.clone(),
+            grammar_target,
+        );
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 1. Plain C1 speculative decode in Narrow mode.
+        let p1 = plain_prompt(vec![65, 66, 67, 68, 69, 70], 10, None);
+        let (inc1, stream1) = make_dual_incoming(p1, metrics.clone());
+        dual_ingress.try_enqueue(vec![inc1]).unwrap();
+        coordinator.wake_all();
+        let (toks1, _, _, _) = drain_generation(stream1);
+        assert_eq!(toks1.len(), 10);
+
+        // 2. Grammar-constrained C2 in Narrow mode (<= dp_ep_narrow_max_fleet_concurrency = 2).
+        let tok = byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "tool": { "const": "ok" } },
+            "required": ["tool"],
+            "additionalProperties": false
+        });
+        let m_a = compiler.compile_json_schema(&schema).unwrap();
+        let m_b = compiler.compile_json_schema(&schema).unwrap();
+        let (inc_a, stream_a) = make_dual_incoming(
+            plain_prompt(vec![71, 72, 73, 74], 24, Some(m_a)),
+            metrics.clone(),
+        );
+        let (inc_b, stream_b) = make_dual_incoming(
+            plain_prompt(vec![75, 76, 77, 78], 24, Some(m_b)),
+            metrics.clone(),
+        );
+        dual_ingress.try_enqueue(vec![inc_a, inc_b]).unwrap();
+        coordinator.wake_all();
+        for stream in [stream_a, stream_b] {
+            let (toks, _, reason, _) = drain_generation(stream);
+            assert_eq!(reason, "stop");
+            let out: String = toks
+                .iter()
+                .filter(|&&t| t < 256)
+                .map(|&t| t as u8 as char)
+                .collect();
+            assert_eq!(out, "{\"tool\":\"ok\"}");
+            assert_eq!(toks.last().copied(), Some(256));
+        }
+
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+        let launches = fabric.launches();
+        let wide_compute: Vec<_> = launches
+            .iter()
+            .filter(|(_, _, kind, is_narrow, _)| {
+                !*is_narrow
+                    && !matches!(
+                        kind,
+                        GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
+                    )
+            })
+            .collect();
+        assert!(
+            wide_compute.is_empty(),
+            "Narrow mode must never launch wide compute graphs: {wide_compute:?}"
+        );
+        assert!(
+            launches
+                .iter()
+                .any(|(_, name, _, is_narrow, _)| *is_narrow && name.starts_with("narrow-speculative")),
+            "expected narrow-speculative launches"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_narrow_exact_prompt_hit_runs_lockstep_narrow_resume_never_wide() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) = spawn_dual_mode_cluster(
+            config,
+            manifest,
+            frontend,
+            fabric.clone(),
+            Vec::new(),
+        );
+
+        let prompt_tokens: Vec<u32> = (0..43).map(|i| 65 + (i % 26)).collect();
+        // Round 0: cold prefill + snapshot on all 4 ranks.
+        let (inc0, s0) = make_dual_incoming(plain_prompt(prompt_tokens.clone(), 6, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc0]).unwrap();
+        coordinator.wake_all();
+        let (toks0, reused0, _, _) = drain_generation(s0);
+        assert_eq!(toks0.len(), 6);
+        assert_eq!(reused0, 0);
+
+        // Round 1: exact-prompt hit must Restore on all 4 ranks and run lockstep narrow-resume1 (never wide resume1).
+        fabric.clear_launches();
+        let (inc1, s1) = make_dual_incoming(plain_prompt(prompt_tokens.clone(), 6, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc1]).unwrap();
+        coordinator.wake_all();
+        let (toks1, reused1, _, _) = drain_generation(s1);
+        assert_eq!(toks1.len(), 6);
+        assert_eq!(reused1, 43);
+
+        let launches = fabric.launches();
+        let restore_ranks: std::collections::BTreeSet<usize> = launches
+            .iter()
+            .filter(|(_, _, kind, _, _)| *kind == GraphKind::Restore)
+            .map(|(r, _, _, _, _)| *r)
+            .collect();
+        assert_eq!(restore_ranks, [0, 1, 2, 3].into_iter().collect());
+        let narrow_resume_ranks: std::collections::BTreeSet<usize> = launches
+            .iter()
+            .filter(|(_, name, kind, is_narrow, _)| {
+                *kind == GraphKind::Resume && *is_narrow && name.starts_with("narrow-")
+            })
+            .map(|(r, _, _, _, _)| *r)
+            .collect();
+        assert_eq!(narrow_resume_ranks, [0, 1, 2, 3].into_iter().collect());
+        assert!(
+            launches
+                .iter()
+                .all(|(_, _, kind, is_narrow, _)| !(*kind == GraphKind::Resume && !*is_narrow)),
+            "Narrow exact-prompt hit must NEVER run wide resume*: {launches:?}"
+        );
+
+        // Round 2: max_new_tokens == 1 exact-prompt hit finishes cleanly in narrow-resume1.
+        let (inc2, s2) = make_dual_incoming(plain_prompt(prompt_tokens, 1, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc2]).unwrap();
+        coordinator.wake_all();
+        let (toks2, reused2, _, _) = drain_generation(s2);
+        assert_eq!(toks2.len(), 1);
+        assert_eq!(reused2, 43);
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_cross_rank_prefix_consensus_blocks_wide_only_phantom_restore() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) = spawn_dual_mode_cluster(
+            config,
+            manifest,
+            frontend,
+            fabric.clone(),
+            Vec::new(),
+        );
+
+        // Burst 4 distinct prompts (> narrow_lanes = 2) so each prompt is cached on ONLY ONE rank in Wide mode.
+        let wide_only_prompt: Vec<u32> = (0..45).map(|i| 80 + (i % 20)).collect();
+        let mut batch = Vec::new();
+        let mut streams = Vec::new();
+        for idx in 0..4u32 {
+            let prompt = if idx == 0 {
+                wide_only_prompt.clone()
+            } else {
+                (0..40).map(|i| 40 + idx * 7 + (i % 15)).collect()
+            };
+            let (inc, stream) = make_dual_incoming(plain_prompt(prompt, 4, None), metrics.clone());
+            batch.push(inc);
+            streams.push(stream);
+        }
+        dual_ingress.try_enqueue(batch).unwrap();
+        coordinator.wake_all();
+        for s in streams {
+            let (toks, _, _, _) = drain_generation(s);
+            assert_eq!(toks.len(), 4);
+        }
+        // Wait for clean idle-boundary Wide -> Narrow re-entry.
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            coordinator.mode(),
+            ExecutionMode::Narrow,
+            "fleet must re-enter Narrow mode once Wide burst drains to zero active requests"
+        );
+
+        // Now submit `wide_only_prompt` in Narrow mode: only 1 rank has it cached!
+        // Cross-rank prefix consensus must reject the 1-rank hit -> cold Init + narrow-prefill + Snapshot on all 4 ranks.
+        fabric.clear_launches();
+        let (inc_cold, s_cold) = make_dual_incoming(
+            plain_prompt(wide_only_prompt.clone(), 4, None),
+            metrics.clone(),
+        );
+        dual_ingress.try_enqueue(vec![inc_cold]).unwrap();
+        coordinator.wake_all();
+        let (toks_cold, reused_cold, _, _) = drain_generation(s_cold);
+        assert_eq!(toks_cold.len(), 4);
+        assert_eq!(
+            reused_cold, 0,
+            "Wide-only single-rank prefix must NOT trigger a phantom Restore in Narrow mode"
+        );
+        let cold_launches = fabric.launches();
+        assert!(
+            cold_launches
+                .iter()
+                .all(|(_, _, kind, _, _)| *kind != GraphKind::Restore && *kind != GraphKind::Resume),
+            "expected cold Init + narrow-prefill fallback without Restore/Resume: {cold_launches:?}"
+        );
+
+        // Now all 4 ranks cached `wide_only_prompt` in lockstep; the next Narrow request MUST hit unanimous Restore -> narrow-resume!
+        fabric.clear_launches();
+        let (inc_hit, s_hit) =
+            make_dual_incoming(plain_prompt(wide_only_prompt, 4, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_hit]).unwrap();
+        coordinator.wake_all();
+        let (toks_hit, reused_hit, _, _) = drain_generation(s_hit);
+        assert_eq!(toks_hit.len(), 4);
+        assert_eq!(reused_hit, 45);
+        assert!(fabric.launches().iter().any(|(_, name, kind, is_narrow, _)| {
+            *kind == GraphKind::Resume && *is_narrow && name.starts_with("narrow-")
+        }));
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_midflight_zero_copy_narrow_to_wide_burst_and_wide_to_narrow_reentry() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) = spawn_dual_mode_cluster(
+            config,
+            manifest,
+            frontend,
+            fabric.clone(),
+            Vec::new(),
+        );
+
+        // Start a longer request in Narrow mode and wait until it has emitted its first token in Narrow.
+        let (inc_long, mut stream_long) =
+            make_dual_incoming(plain_prompt(vec![65, 66, 67, 68], 40, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_long]).unwrap();
+        coordinator.wake_all();
+        let first_tok = stream_long.first_token.take().unwrap().blocking_recv().unwrap();
+        assert!(first_tok.is_ok());
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Burst 5 concurrent requests mid-flight (1 + 5 = 6 > narrow_lanes = 2) -> zero-copy Narrow -> Wide handoff.
+        let mut burst_in = Vec::new();
+        let mut burst_streams = Vec::new();
+        for i in 0..5u32 {
+            let prompt: Vec<u32> = (0..16).map(|k| 70 + i * 5 + (k % 10)).collect();
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt, 12, None), metrics.clone());
+            burst_in.push(inc);
+            burst_streams.push(s);
+        }
+        dual_ingress.try_enqueue(burst_in).unwrap();
+        coordinator.wake_all();
+
+        // Both the pre-existing Narrow request (continued zero-copy in Wide) and all 5 burst requests complete cleanly.
+        let (long_toks, _, _, _) = drain_generation(stream_long);
+        assert_eq!(long_toks.len(), 40);
+        for s in burst_streams {
+            let (toks, _, _, _) = drain_generation(s);
+            assert_eq!(toks.len(), 12);
+        }
+        let saw_wide_compute = fabric.launches().iter().any(|(_, _, kind, is_narrow, _)| {
+            !*is_narrow && matches!(kind, GraphKind::Speculative | GraphKind::Prefill | GraphKind::TerminalPrefill)
+        });
+        assert!(saw_wide_compute, "expected wide compute graphs during burst");
+
+        // After draining to 0 active requests, fleet re-enters Narrow mode cleanly.
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Post-drain C1 request runs strictly on narrow-* compute graphs.
+        fabric.clear_launches();
+        let (inc_post, stream_post) =
+            make_dual_incoming(plain_prompt(vec![90, 91, 92, 93], 8, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_post]).unwrap();
+        coordinator.wake_all();
+        let (post_toks, _, _, _) = drain_generation(stream_post);
+        assert_eq!(post_toks.len(), 8);
+        assert!(
+            fabric.launches().iter().all(|(_, _, kind, is_narrow, _)| {
+                *is_narrow
+                    || matches!(
+                        kind,
+                        GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
+                    )
+            }),
+            "post-reentry C1 request must run strictly on narrow-* compute graphs"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_narrow_midflight_cancel_keeps_sibling_alive_without_deadlock() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) = spawn_dual_mode_cluster(
+            config,
+            manifest,
+            frontend,
+            fabric,
+            Vec::new(),
+        );
+
+        let (inc0, mut s0) =
+            make_dual_incoming(plain_prompt(vec![65, 66, 67, 68], 48, None), metrics.clone());
+        let (inc1, s1) =
+            make_dual_incoming(plain_prompt(vec![75, 76, 77, 78], 16, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc0, inc1]).unwrap();
+        coordinator.wake_all();
+
+        let _ = s0.first_token.take().unwrap().blocking_recv().unwrap();
+        s0.cancel();
+        let (_, _, _, term0) = drain_generation(s0);
+        assert!(matches!(
+            term0,
+            crate::output::Termination::Cancelled | crate::output::Termination::OutputLimit
+        ));
+
+        let (toks1, _, _, _) = drain_generation(s1);
+        assert_eq!(toks1.len(), 16);
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_narrow_peer_device_error_unwinds_all_ranks_without_deadlock() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024).with_failure(2, 1));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) = spawn_dual_mode_cluster(
+            config,
+            manifest,
+            frontend,
+            fabric,
+            Vec::new(),
+        );
+
+        let (inc, mut stream) =
+            make_dual_incoming(plain_prompt(vec![65, 66, 67, 68], 16, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc]).unwrap();
+        coordinator.wake_all();
+
+        let mut saw_error = false;
+        while let Some(ev) = stream.events.blocking_recv() {
+            if matches!(ev, GenerationEvent::Error(_)) {
+                saw_error = true;
+                break;
+            }
+        }
+        assert!(saw_error, "expected peer device error to fail Narrow request");
+        assert!(coordinator.is_aborted().is_some());
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        let mut err_count = 0usize;
+        for h in threads {
+            if h.join().unwrap().is_err() {
+                err_count += 1;
+            }
+        }
+        assert!(err_count >= 1);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    fn dual_budget_cut(close: Vec<u32>, after: u32) -> super::super::ReasoningCut {
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = Some(crate::model::contract::ReasoningParser {
+            kind: crate::model::contract::ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let close_tok = close[0];
+        super::super::ReasoningCut {
+            close,
+            after,
+            output: Some(crate::output::OutputConfig {
+                syntax,
+                content: crate::output::tagged::OutputConfig {
+                    structured: false,
+                    start: crate::output::tagged::OutputStart::Reasoning,
+                    tools: vec![],
+                },
+                control_tokens: vec![(close_tok, "</think>".into())],
+            }),
+        }
+    }
+
+    fn spawn_dual_mode_runtime(
+        config: Arc<ModelConfig>,
+        manifest: ExecutionManifest,
+        frontend: Arc<Frontend>,
+        fabric: Arc<MockEpFabric>,
+        queue_capacity: usize,
+    ) -> (
+        ModelRuntime,
+        Arc<DpEpCoordinator>,
+        Arc<DpRouter>,
+        Arc<DualModeIngress>,
+        usize,
+    ) {
+        let world_size = 4usize;
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(world_size, config.limits.max_active));
+        let fleet_slots = config.limits.max_active * world_size;
+        let total_permits = queue_capacity + fleet_slots;
+        let dual_ingress = Arc::new(DualModeIngress::new(router.clone(), world_size, total_permits));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * world_size as u32,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), world_size));
+        let stop = Arc::new(AtomicBool::new(false));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
+        let finished_ranks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let capacity = Arc::new(tokio::sync::Semaphore::new(total_permits));
+        let mut senders = Vec::with_capacity(world_size);
+        let mut threads = Vec::with_capacity(world_size);
+        for rank in 0..world_size {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(queue_capacity.max(1));
+            senders.push(tx);
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_health = healthy.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_dual = dual_ingress.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            let r_finished = finished.clone();
+            let r_finished_ranks = finished_ranks.clone();
+            threads.push(thread::spawn(move || {
+                let (scheduler, dual_catalog_state) =
+                    configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())
+                        .unwrap();
+                let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest).unwrap();
+                let mut worker = Worker::new(
+                    &r_cfg,
+                    &r_fe,
+                    &r_stop,
+                    &r_metrics,
+                    scheduler,
+                    rx,
+                    queue_capacity.max(1),
+                );
+                worker.inputs = Some(inputs);
+                worker.dual_catalog = dual_catalog_state;
+                r_fleet.update_worker(rank, &worker, r_coord.mode() == ExecutionMode::Narrow);
+                let mut backend =
+                    MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, Vec::new());
+                let result = run_dp_ep_rank_with_ingress(
+                    rank,
+                    &mut worker,
+                    &mut backend,
+                    &r_coord,
+                    &r_fleet,
+                    Some(&r_dual),
+                );
+                let error = match result {
+                    Ok(()) => None,
+                    Err(err) => {
+                        r_coord.abort(err.clone());
+                        Some(err)
+                    }
+                };
+                let final_error = error.clone().unwrap_or_else(|| {
+                    Error::execution(ExecutionError::Closed, "DP-EP model runtime stopped")
+                });
+                r_dual.close_and_fail_all(&final_error);
+                worker.fail_all(&final_error);
+                r_health.store(false, Ordering::Release);
+                if r_finished_ranks.fetch_add(1, Ordering::AcqRel) + 1 == world_size {
+                    *r_finished.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    r_finished.1.notify_all();
+                }
+                Shutdown {
+                    drained: error.is_none(),
+                    error,
+                }
+            }));
+        }
+        let runtime = ModelRuntime {
+            ingress: RuntimeIngress::DpEp {
+                senders,
+                router: router.clone(),
+                coordinator: coordinator.clone(),
+                dual_ingress: Some(dual_ingress.clone()),
+            },
+            stop,
+            healthy,
+            config,
+            event_capacity: 256,
+            input_store: None,
+            capacity,
+            threads: Mutex::new(threads),
+            shutdown: Mutex::new(None),
+            finished,
+            metrics,
+        };
+        (runtime, coordinator, router, dual_ingress, total_permits)
+    }
+
+    #[test]
+    fn dual_ingress_rejects_enqueue_after_fail_all() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let dual = DualModeIngress::new(router, 4, 2);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        // Bounded capacity: 1 item fits, a 2-item group overflowing max_queue=2 is rejected
+        // atomically without partial enqueue, and a 2nd single item fits.
+        let (inc_a, mut stream_a) =
+            make_dual_incoming(plain_prompt(vec![65, 66], 4, None), metrics.clone());
+        dual.try_enqueue(vec![inc_a]).unwrap();
+        let (inc_over1, _s_over1) =
+            make_dual_incoming(plain_prompt(vec![67, 68], 4, None), metrics.clone());
+        let (inc_over2, _s_over2) =
+            make_dual_incoming(plain_prompt(vec![69, 70], 4, None), metrics.clone());
+        let cap_err = dual.try_enqueue(vec![inc_over1, inc_over2]).unwrap_err();
+        assert!(matches!(cap_err, Error::Admission(crate::AdmissionError::Capacity(_))), "got {cap_err:?}");
+        assert_eq!(dual.inner.lock().unwrap().queued_items, 1);
+
+        // close_and_fail_all fails buffered requests and permanently rejects later enqueues.
+        dual.close_and_fail_all(&Error::execution(ExecutionError::Closed, "stopped"));
+        assert!(matches!(
+            stream_a.events.try_recv(),
+            Ok(GenerationEvent::Error(_))
+        ));
+        let (inc_late, mut stream_late) =
+            make_dual_incoming(plain_prompt(vec![65, 66, 67], 4, None), metrics);
+        let closed_err = dual.try_enqueue(vec![inc_late]).unwrap_err();
+        assert!(matches!(closed_err, Error::Admission(crate::AdmissionError::Unavailable(_))), "got {closed_err:?}");
+        let inner = dual.inner.lock().unwrap();
+        assert_eq!(inner.queue.len(), 0);
+        assert_eq!(inner.queued_items, 0);
+        drop(inner);
+        assert!(matches!(
+            stream_late.events.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        // ModelRuntime::generate_many returns Unavailable post-close without leaking permits.
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (runtime, _coord, _router, rt_dual, total_permits) = spawn_dual_mode_runtime(
+            Arc::new(config),
+            manifest,
+            Arc::new(frontend),
+            fabric,
+            4,
+        );
+        rt_dual.close_and_fail_all(&Error::execution(ExecutionError::Closed, "rank exited"));
+        let err = runtime
+            .generate_many(vec![plain_prompt(vec![65, 66, 67], 4, None)])
+            .err()
+            .expect("generate_many after close_and_fail_all must fail");
+        assert!(matches!(err, Error::Admission(crate::AdmissionError::Unavailable(_))), "got {err:?}");
+        assert_eq!(runtime.capacity.available_permits(), total_permits);
+        let _ = runtime.close();
+    }
+
+    #[test]
+    fn narrow_capacity_deferral_and_asymmetric_reject() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 3; // page_tokens=64 -> each 70-token prompt needs 2 pages.
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(
+                config.clone(),
+                manifest,
+                frontend,
+                fabric,
+                Vec::new(),
+            );
+        let p1 = plain_prompt(vec![65; 70], 4, None);
+        let p2 = plain_prompt(vec![66; 70], 4, None);
+        let (inc1, s1) = make_dual_incoming(p1, metrics.clone());
+        let (inc2, mut s2) = make_dual_incoming(p2, metrics.clone());
+        dual_ingress.try_enqueue(vec![inc1, inc2]).unwrap();
+        coordinator.wake_all();
+        let (t1, _, _, _) = drain_generation(s1);
+        assert_eq!(t1.len(), 4);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut t2 = Vec::new();
+        let mut finished2 = false;
+        while std::time::Instant::now() < deadline {
+            match s2.events.try_recv() {
+                Ok(GenerationEvent::Token(t)) => t2.push(t),
+                Ok(GenerationEvent::Finished { .. }) => {
+                    finished2 = true;
+                    break;
+                }
+                Ok(GenerationEvent::Error(e) | GenerationEvent::AdmissionRejected(e)) => {
+                    panic!("unexpected req2 error: {e}");
+                }
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        assert!(
+            finished2 && t2.len() == 4,
+            "KV-capacity-deferred Narrow request hung in worker.pending (finished={finished2}, tokens={})",
+            t2.len()
+        );
+
+        // An oversized request exceeding the entire idle pool (3 * 64 = 192 tokens) must be
+        // rejected with AdmissionRejected rather than deferring forever when idle.
+        let (inc_big, mut s_big) =
+            make_dual_incoming(plain_prompt(vec![67; 210], 4, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_big]).unwrap();
+        coordinator.wake_all();
+        let ev = s_big.events.blocking_recv();
+        assert!(
+            matches!(ev, Some(GenerationEvent::AdmissionRejected(_))),
+            "oversized idle Narrow request must be rejected, got {ev:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn narrow_parked_capacity_exhaustion_is_bounded() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 4; // 4 * 64 = 256 tokens per rank.
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(
+                config.clone(),
+                manifest,
+                frontend,
+                fabric,
+                Vec::new(),
+            );
+        // p1 holds 3 pages (130..142 tokens). p2 initially fits in 1 page (58 + 2 = 60 <= 64),
+        // then its reasoning_cut appends 10 close tokens (70 > 64 -> needs 2 pages), so p2
+        // parks under capacity exhaustion while p1 is still active. Bounded pass-once retry
+        // must let p1 finish instead of spinning infinitely on worker.parked, then resume p2.
+        let p1 = plain_prompt(vec![65; 130], 12, None);
+        let mut p2 = plain_prompt(vec![66; 58], 2, None);
+        p2.reasoning_cut = Some(dual_budget_cut(vec![126; 10], 4));
+        let (inc1, s1) = make_dual_incoming(p1, metrics.clone());
+        let (inc2, s2) = make_dual_incoming(p2, metrics.clone());
+        dual_ingress.try_enqueue(vec![inc1, inc2]).unwrap();
+        coordinator.wake_all();
+        let (t1, _, _, _) = drain_generation(s1);
+        let (t2, _, _, _) = drain_generation(s2);
+        assert_eq!(t1.len(), 12);
+        assert!(t2.len() >= 2, "parked reasoning_cut request must complete: {t2:?}");
+        assert_eq!(
+            metrics.snapshot(true).reasoning_budget_cuts,
+            1,
+            "reasoning_budget_cuts must be counted once across all 4 Narrow ranks"
+        );
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn narrow_asymmetric_peer_rejection_notifies_owner() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let (owner_inc, mut owner_stream) =
+            make_dual_incoming(plain_prompt(vec![65; 12], 4, None), metrics.clone());
+        let mut peer_incs: Vec<Incoming> = (1..4)
+            .map(|r| {
+                let mut rep = owner_inc.clone_shadow_replica();
+                if r == 1 {
+                    // Trigger AdmissionError::Invalid only on shadow rank 1 (max_top_logprobs == 0).
+                    rep.prompt.logprobs = true;
+                }
+                rep
+            })
+            .collect();
+        let mut all_incs = Vec::with_capacity(4);
+        all_incs.push(owner_inc);
+        all_incs.append(&mut peer_incs);
+        let mut handles = Vec::new();
+        for (rank, inc) in all_incs.into_iter().enumerate() {
+            let cfg = config.clone();
+            let fe = frontend.clone();
+            let mf = manifest.clone();
+            let m = metrics.clone();
+            let c = coord.clone();
+            handles.push(thread::spawn(move || {
+                let stop = AtomicBool::new(false);
+                let (_tx, rx) = mpsc::sync_channel(8);
+                let (sched, dual_cat) =
+                    configure_dual_rank_scheduler(&cfg, &mf, PolicyConfig::default()).unwrap();
+                let mut worker = Worker::new(&cfg, &fe, &stop, &m, sched, rx, 8);
+                worker.dual_catalog = dual_cat;
+                worker.admit_narrow_item(rank, inc, None, &c).unwrap()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), NarrowAdmitOutcome::Rejected);
+        }
+        assert!(
+            matches!(
+                owner_stream.events.try_recv(),
+                Ok(GenerationEvent::AdmissionRejected(_))
+            ),
+            "owner must receive AdmissionRejected when a shadow rank rejects admission"
+        );
+    }
+
+    #[test]
+    fn dual_mode_escalates_image_conditioned_prompt_to_wide() {
+        use crate::frontend::images::{
+            ImageDescription, ImageEncoding, ImageGeometry, ImageInput, ImageLimits,
+            ImageProcessor, ImageSettings, PreparedImageInput,
+        };
+        let (config, _, _) = dual_catalog_fixture(2);
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let dual = DualModeIngress::new(router, 4, 8);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let mut prompt = plain_prompt(vec![65; 24], 4, None);
+        let processor = Arc::new(
+            ImageProcessor::load(ImageSettings::Moonvit {}, ImageLimits::default()).unwrap(),
+        );
+        prompt.conditioned_inputs.push(PreparedImageInput::new(
+            ImageInput {
+                description: ImageDescription {
+                    identity: [1; 32],
+                    width: 112,
+                    height: 112,
+                    geometry: ImageGeometry {
+                        height: 112,
+                        width: 112,
+                        grid_thw: [1, 8, 8],
+                        patches: 64,
+                        tokens: 16,
+                    },
+                },
+                source: processor.encoded_source(ImageEncoding::Png, Arc::from(&b"png"[..]), None),
+            },
+            4..20,
+            0..16,
+            processor,
+        ));
+        let (inc, _stream) = make_dual_incoming(prompt, metrics.clone());
+        dual.try_enqueue(vec![inc]).unwrap();
+        assert!(
+            !dual.can_reenter_narrow(2),
+            "Wide must not re-enter Narrow while an image-conditioned prompt is queued"
+        );
+        let decision = dual.decide_narrow_leader(
+            2,
+            NarrowSurvivingCounts::default(),
+            NarrowCancelMasks::default(),
+            false,
+            NarrowStep::Idle,
+        );
+        assert!(
+            matches!(decision, NarrowCycleDecision::TransitionToWide { .. }),
+            "image-conditioned prompt must escalate to Wide instead of stalling in Narrow: {decision:?}"
+        );
+        // Multi-item groups drained to Wide stay co-located on a single owner rank.
+        let (g0, _sg0) = make_dual_incoming(plain_prompt(vec![70; 12], 4, None), metrics.clone());
+        let (g1, _sg1) = make_dual_incoming(plain_prompt(vec![70; 12], 4, None), metrics);
+        dual.try_enqueue(vec![g0, g1]).unwrap();
+        {
+            let mut inner = dual.inner.lock().unwrap();
+            for q in &mut inner.wide_queues {
+                q.clear();
+            }
+            dual.route_queue_to_wide(&mut inner);
+            let non_empty: Vec<usize> = inner
+                .wide_queues
+                .iter()
+                .map(VecDeque::len)
+                .filter(|&n| n > 0)
+                .collect();
+            assert_eq!(non_empty, vec![2], "multi-item group must route to one rank");
+        }
+    }
+
+    #[test]
+    fn separate_wide_and_narrow_scheduler_catalogs() {
+        let (mut config, mut manifest, frontend) = dual_catalog_fixture(2);
+        // Keep wide terminal_prefill256 while stripping narrow-terminal_prefill* so
+        // narrow-prefill256 is standalone (no narrow terminal twin).
+        assert!(
+            manifest
+                .graphs
+                .iter()
+                .any(|g| !g.is_narrow() && g.kind == GraphKind::TerminalPrefill),
+            "fixture must include wide terminal_prefill"
+        );
+        manifest
+            .graphs
+            .retain(|g| !(g.is_narrow() && g.kind == GraphKind::TerminalPrefill));
+        // Add a narrow-only narrow-resume3 (absent from wide) and confirm Wide never sees it.
+        let nr1 = manifest
+            .graphs
+            .iter()
+            .find(|g| g.is_narrow() && g.kind == GraphKind::Resume && g.batch_capacity == 1)
+            .unwrap()
+            .clone();
+        let mut nr3 = nr1.clone();
+        nr3.name = "narrow-resume3".into();
+        nr3.batch_capacity = 3;
+        nr3.packed_token_capacity = 3 * nr1.token_capacity;
+        let mut nr3_sem = config.contract.graph(&nr1.name).unwrap().clone();
+        nr3_sem.graph = nr3.name.clone();
+        manifest.graphs.push(nr3);
+        config.contract.graphs.push(nr3_sem);
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let stop = AtomicBool::new(false);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let (_tx, rx) = mpsc::sync_channel(8);
+        let (sched, dual_cat) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, sched, rx, 8);
+        worker.dual_catalog = dual_cat;
+        let backend = MockRankBackend::new(
+            0,
+            manifest.clone(),
+            &config,
+            Arc::new(MockEpFabric::new(1, 1024)),
+            Vec::new(),
+        );
+        let tokens: Vec<u32> = vec![65; 40];
+        let h = worker
+            .scheduler
+            .admit(crate::scheduler::RequestSpec {
+                prompt_logprobs: false,
+                message_boundaries: vec![],
+                prompt: tokens,
+                conditioning: vec![],
+                max_new_tokens: 4,
+                grammar_constrained: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let init = worker.scheduler.plan_rank_local_maintenance().unwrap();
+        worker
+            .scheduler
+            .commit(&init, crate::cache::Fence(1))
+            .unwrap();
+        let mut recs = vec![crate::execution::CompletionRecord::default(); 4];
+        recs[h.slot as usize] = crate::execution::CompletionRecord {
+            generation: h.generation as i64,
+            submission_sequence: 1,
+            consumed_tokens: 0,
+            generated_tokens: 0,
+            token_id: -1,
+            status: 1,
+            ..Default::default()
+        };
+        worker
+            .scheduler
+            .complete(crate::cache::Fence(1), &recs, Default::default())
+            .unwrap();
+        let step = plan_narrow_step(&worker, &backend, &catalog, 0, 0).unwrap();
+        assert!(
+            matches!(step, NarrowStep::Compute { .. }),
+            "standalone narrow-prefill256 must run even when wide has terminal_prefill256, got {step:?}"
+        );
+        // Swap to Wide and confirm narrow-resume3 never leaked into the Wide catalog while
+        // wide terminal_prefill IS active.
+        sync_scheduler_mode(&mut worker, ExecutionMode::Wide).unwrap();
+        assert!(
+            worker
+                .scheduler
+                .capabilities()
+                .completion_inputs
+                .iter()
+                .all(|((kind, batch, ..), _)| !(*kind == GraphKind::Resume && *batch == 3)),
+            "narrow-only resume3 leaked into Wide scheduler catalog"
+        );
+        let wide_plan = worker.scheduler.plan_single_prefill(GraphKind::TerminalPrefill, 256);
+        assert!(
+            wide_plan.is_some(),
+            "Wide scheduler must retain wide terminal_prefill256 after swap"
+        );
+
+        // best_speculative_graph_family fits packed_token_capacity instead of picking
+        // the lowest packed_token_capacity by tuple order.
+        let spec_catalog = DpEpCatalog {
+            world_size: 4,
+            ep_hetero_recv_tokens: 1024,
+            ep_max_local_tokens: 1024,
+            dp_ep_narrow_max_fleet_concurrency: 2,
+            graphs: vec![
+                DpEpGraphInfo {
+                    index: 0,
+                    kind: GraphKind::Speculative,
+                    collective_class: CollectiveClass::FullMainOnly,
+                    batch_capacity: 2,
+                    token_capacity: 8,
+                    packed_token_capacity: 4,
+                    prefill_capacity: 0,
+                    confidence_width: 0,
+                    effective_tokens: 4,
+                    draft_tokens: 7,
+                    packed_prefill: false,
+                    single_strip: true,
+                    is_narrow: true,
+                },
+                DpEpGraphInfo {
+                    index: 1,
+                    kind: GraphKind::Speculative,
+                    collective_class: CollectiveClass::FullMainOnly,
+                    batch_capacity: 2,
+                    token_capacity: 8,
+                    packed_token_capacity: 16,
+                    prefill_capacity: 0,
+                    confidence_width: 0,
+                    effective_tokens: 16,
+                    draft_tokens: 7,
+                    packed_prefill: false,
+                    single_strip: true,
+                    is_narrow: true,
+                },
+            ],
+            wide_indices: vec![],
+            narrow_indices: vec![0, 1],
+            zero_live_full_main: None,
+            zero_live_encoder: None,
+            has_standalone_packed_prefill: false,
+            single_prefill_indices: vec![],
+            single_terminal_prefill_indices: vec![],
+            packed_prefill_indices: vec![],
+            packed_terminal_prefill_indices: vec![],
+            decode_indices: vec![],
+            speculative_indices: vec![],
+            width_one_speculative_indices: vec![],
+        };
+        assert_eq!(
+            best_speculative_graph_family(&spec_catalog, 2, 8, 16, true, None),
+            Some(1),
+            "must select p=16 over lower-index p=4 when 2 lanes need 16 tokens"
+        );
+        assert_eq!(
+            best_speculative_graph_family(&spec_catalog, 2, 3, 4, true, None),
+            Some(0),
+            "must still pick tightest fitting p=4 when 2 lanes need 4 tokens"
+        );
+        assert_eq!(
+            best_speculative_graph_family(&spec_catalog, 2, 8, 24, true, None),
+            Some(1),
+            "when want_tokens exceeds all packed caps, must fall back to largest p=16"
+        );
+    }
+
+    #[test]
+    fn shadow_replica_tracks_publications_for_lockstep_scheduler() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        // Shadow replica tracks publication counts identically to the owner rank.
+        let (owner, _stream) =
+            make_dual_incoming(plain_prompt(vec![65; 8], 4, None), metrics.clone());
+        let shadow = owner.clone_shadow_replica();
+        owner.emit(GenerationEvent::Token(66));
+        shadow.emit(GenerationEvent::Token(66));
+        assert_eq!(
+            shadow.publications.get(),
+            owner.publications.get(),
+            "shadow replica must track publications so scheduler.published_output stays synchronized"
+        );
+
+        // Post-Wide cost/policy divergence on a 250-token prompt with anchor boundary at 200:
+        // rank 0 exports LockedStepPlan and rank 1 materializes the exact same lane token count
+        // with freshly re-quoted local checkpoints.
+        let mut policy0 = PolicyConfig::default();
+        policy0.checkpoint_extra_work_fraction = 0.0;
+        let mut policy1 = PolicyConfig::default();
+        policy1.checkpoint_extra_work_fraction = 1.0;
+        let (mut sched0, _) =
+            configure_dual_rank_scheduler(&config, &manifest, policy0).unwrap();
+        let (mut sched1, _) =
+            configure_dual_rank_scheduler(&config, &manifest, policy1).unwrap();
+        let spec = crate::scheduler::RequestSpec {
+            prompt_logprobs: false,
+            message_boundaries: vec![200],
+            prompt: vec![65; 250],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        };
+        let h0 = sched0.admit(spec.clone()).unwrap();
+        let h1 = sched1.admit(spec).unwrap();
+        for (sched, h) in [(&mut sched0, h0), (&mut sched1, h1)] {
+            let init = sched.plan_rank_local_maintenance().unwrap();
+            sched.commit(&init, crate::cache::Fence(1)).unwrap();
+            let mut recs = vec![crate::execution::CompletionRecord::default(); 4];
+            recs[h.slot as usize] = crate::execution::CompletionRecord {
+                generation: h.generation as i64,
+                submission_sequence: 1,
+                status: 1,
+                token_id: -1,
+                ..Default::default()
+            };
+            sched
+                .complete(crate::cache::Fence(1), &recs, Default::default())
+                .unwrap();
+        }
+        let plan0 = sched0
+            .plan_single_prefill(GraphKind::Prefill, 256)
+            .or_else(|| sched0.plan_single_prefill(GraphKind::TerminalPrefill, 256))
+            .expect("rank 0 prefill plan");
+        let locked = sched0.export_locked_plan(&plan0);
+        let plan1 = sched1
+            .materialize_locked_plan(&locked)
+            .expect("rank 1 must materialize rank 0's locked plan");
+        let tokens0: Vec<usize> = plan0.lanes.iter().map(|l| l.tokens).collect();
+        let tokens1: Vec<usize> = plan1.lanes.iter().map(|l| l.tokens).collect();
+        assert_eq!(tokens0, tokens1, "materialized Narrow lane tokens must match rank 0");
+        sched0.commit(&plan0, crate::cache::Fence(2)).unwrap();
+        sched1.commit(&plan1, crate::cache::Fence(2)).unwrap();
+
+        // publish_narrow ignores raw unsynchronized incoming.cancelled loads during
+        // reasoning_cut parking so rank 0 and rank 1 park identically until the barrier cancel mask.
+        let stop = AtomicBool::new(false);
+        let mut p = plain_prompt(vec![65; 10], 1, None);
+        p.reasoning_cut = Some(dual_budget_cut(vec![126], 4));
+        let (inc0, _s0) = make_dual_incoming(p, metrics.clone());
+        let inc1 = inc0.clone_shadow_replica();
+        let mut parked_counts = Vec::new();
+        for (rank_idx, inc) in [inc0, inc1].into_iter().enumerate() {
+            let (_tx, rx) = mpsc::sync_channel(8);
+            let (sched, dual_cat) =
+                configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+            let mut w = Worker::new(&config, &frontend, &stop, &metrics, sched, rx, 8);
+            w.dual_catalog = dual_cat;
+            w.enqueue(vec![inc]);
+            let _ = w.admit().unwrap();
+            let h = w.active[0].as_ref().unwrap().request;
+            let init = w.scheduler.plan_rank_local_maintenance().unwrap();
+            w.scheduler.commit(&init, crate::cache::Fence(1)).unwrap();
+            let mut recs = vec![crate::execution::CompletionRecord::default(); 4];
+            recs[h.slot as usize] = crate::execution::CompletionRecord {
+                generation: h.generation as i64,
+                submission_sequence: 1,
+                consumed_tokens: 0,
+                generated_tokens: 0,
+                token_id: -1,
+                status: 1,
+                ..Default::default()
+            };
+            w.scheduler
+                .complete(crate::cache::Fence(1), &recs, Default::default())
+                .unwrap();
+            let pf = w
+                .scheduler
+                .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+                .expect("terminal prefill plan");
+            w.scheduler.commit(&pf, crate::cache::Fence(2)).unwrap();
+            let mut pf_recs = vec![crate::execution::CompletionRecord::default(); 4];
+            pf_recs[h.slot as usize] = crate::execution::CompletionRecord {
+                generation: h.generation as i64,
+                submission_sequence: 2,
+                consumed_tokens: 10,
+                generated_tokens: 1,
+                token_id: 66,
+                status: 2,
+                ..Default::default()
+            };
+            w.scheduler
+                .complete(crate::cache::Fence(2), &pf_recs, Default::default())
+                .unwrap();
+            if let Some(snap) = w.scheduler.plan_rank_local_snapshot() {
+                w.scheduler.commit(&snap, crate::cache::Fence(3)).unwrap();
+                let mut snap_recs = vec![crate::execution::CompletionRecord::default(); 4];
+                snap_recs[h.slot as usize] = crate::execution::CompletionRecord {
+                    generation: h.generation as i64,
+                    submission_sequence: 3,
+                    consumed_tokens: 10,
+                    generated_tokens: 1,
+                    token_id: -1,
+                    status: 1,
+                    ..Default::default()
+                };
+                w.scheduler
+                    .complete(crate::cache::Fence(3), &snap_recs, Default::default())
+                    .unwrap();
+            }
+            if rank_idx == 1 {
+                w.active[0]
+                    .as_ref()
+                    .unwrap()
+                    .incoming
+                    .cancelled
+                    .store(true, Ordering::Release);
+            }
+            let _ = w.publish_narrow().unwrap();
+            parked_counts.push((w.active_count(), w.parked.len()));
+        }
+        assert_eq!(
+            parked_counts,
+            vec![(0, 1), (0, 1)],
+            "both ranks must park identically under publish_narrow despite mid-step cancelled flag"
+        );
+    }
+
+    #[test]
+    fn narrow_metrics_not_inflated_by_world_size() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let per_rank_pages = config.limits.pages as u64;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, _router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(config, manifest, frontend, fabric, Vec::new());
+        let prompt_tokens: Vec<u32> = (0..43).map(|i| 65 + (i % 26)).collect();
+
+        // Cold request: 43 prefill tokens, 10 generated tokens.
+        let (inc0, s0) = make_dual_incoming(
+            plain_prompt(prompt_tokens.clone(), 10, None),
+            metrics.clone(),
+        );
+        dual_ingress.try_enqueue(vec![inc0]).unwrap();
+        coordinator.wake_all();
+        let (t0, reused0, _, _) = drain_generation(s0);
+        assert_eq!(t0.len(), 10);
+        assert_eq!(reused0, 0);
+
+        // Exact-prompt hit: 43 reused tokens, 0 new prefill tokens, 6 generated tokens.
+        let (inc1, s1) =
+            make_dual_incoming(plain_prompt(prompt_tokens, 6, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc1]).unwrap();
+        coordinator.wake_all();
+        let (t1, reused1, _, _) = drain_generation(s1);
+        assert_eq!(t1.len(), 6);
+        assert_eq!(reused1, 43);
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        let snap = metrics.snapshot(true);
+        let prom = metrics.render();
+        assert_eq!(snap.generated_tokens, 16, "generated_tokens inflated: {snap:?}");
+        assert_eq!(snap.prefill_tokens, 43, "prefill_tokens inflated: {snap:?}");
+        assert_eq!(snap.reused_tokens, 43, "reused_tokens inflated: {snap:?}");
+        assert_eq!(snap.active, 0, "idle active gauge must be 0: {snap:?}");
+        assert!(
+            snap.accepted_drafts <= snap.generated_tokens,
+            "accepted_drafts inflated above generated_tokens: {snap:?}"
+        );
+        assert!(
+            snap.verification_rounds <= snap.generated_tokens,
+            "verification_rounds inflated: {snap:?}"
+        );
+        assert!(
+            snap.draft_steps <= snap.generated_tokens * 2,
+            "draft_steps inflated: {snap:?}"
+        );
+        assert_eq!(
+            snap.free_pages + snap.cached_pages,
+            per_rank_pages * 4,
+            "physical free_pages + cached_pages must remain 4x per-rank pool sum: {snap:?}"
+        );
+        assert!(
+            prom.contains("flare_cache_lookups_total 2\n"),
+            "cache_lookups_total must be 2 (not 8), got:\n{}",
+            prom.lines()
+                .filter(|l| l.contains("cache_"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(
+            prom.contains("flare_cache_hits_total 1\n"),
+            "cache_hits_total must be 1 (not 4), got:\n{}",
+            prom.lines()
+                .filter(|l| l.contains("cache_"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_responses_match_bounded_lifecycle_invariants() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (runtime, coordinator, router, _dual, total_permits) =
+            spawn_dual_mode_runtime(config, manifest, frontend, fabric.clone(), 4);
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 1. Narrow C1 request through public ModelRuntime::generate_many.
+        let mut g1 = runtime
+            .generate_many(vec![plain_prompt(vec![65; 12], 6, None)])
+            .unwrap();
+        let (t1, _, _, _) = drain_generation(g1.pop().unwrap());
+        assert_eq!(t1.len(), 6);
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+        // Wait for the owning rank to run `clear_active_slot` and drop `Incoming._capacity` after
+        // transmitting `GenerationEvent::Finished`, before checking synchronous rejection permits.
+        for _ in 0..2000 {
+            if runtime.capacity.available_permits() == total_permits {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(runtime.capacity.available_permits(), total_permits);
+
+        // 2. Atomic prompt_logprobs rejection leaves permits and Narrow mode intact.
+        let mut bad = plain_prompt(vec![66; 8], 4, None);
+        bad.prompt_logprobs = true;
+        let bad_err = runtime
+            .generate_many(vec![plain_prompt(vec![67; 8], 4, None), bad])
+            .err()
+            .expect("prompt_logprobs must be rejected on DP-EP");
+        assert!(matches!(bad_err, Error::Admission(crate::AdmissionError::Feature(_))), "got {bad_err:?}");
+        assert_eq!(runtime.capacity.available_permits(), total_permits);
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 3. Capacity overflow batch (> total_permits) rejected atomically without permit leak.
+        let too_many: Vec<_> = (0..=total_permits)
+            .map(|i| plain_prompt(vec![68 + (i as u32 % 10); 8], 2, None))
+            .collect();
+        let cap_err = runtime
+            .generate_many(too_many)
+            .err()
+            .expect("oversized batch must hit AdmissionError::Capacity");
+        assert!(matches!(cap_err, Error::Admission(crate::AdmissionError::Capacity(_))), "got {cap_err:?}");
+        assert_eq!(runtime.capacity.available_permits(), total_permits);
+
+        // 4. Mid-flight Narrow -> Wide burst (5 concurrent + 2-item sibling group) & Wide -> Narrow re-entry.
+        let mut long_g = runtime
+            .generate_many(vec![plain_prompt(vec![70; 10], 24, None)])
+            .unwrap();
+        let mut long_stream = long_g.pop().unwrap();
+        let _ = long_stream
+            .first_token
+            .take()
+            .unwrap()
+            .blocking_recv()
+            .unwrap();
+        let burst: Vec<_> = (0..4u32)
+            .map(|i| plain_prompt(vec![72 + i; 14], 6, None))
+            .collect();
+        let burst_streams = runtime.generate_many(burst).unwrap();
+        let group_streams = runtime
+            .generate_many(vec![
+                plain_prompt(vec![80; 14], 6, None),
+                plain_prompt(vec![80; 14], 6, None),
+            ])
+            .unwrap();
+        assert_eq!(drain_generation(long_stream).0.len(), 24);
+        for s in burst_streams.into_iter().chain(group_streams) {
+            assert_eq!(drain_generation(s).0.len(), 6);
+        }
+        assert!(
+            fabric.launches().iter().any(|(_, _, kind, is_narrow, _)| {
+                !*is_narrow
+                    && matches!(
+                        kind,
+                        GraphKind::Speculative | GraphKind::Prefill | GraphKind::TerminalPrefill
+                    )
+            }),
+            "burst must exercise Wide compute graphs"
+        );
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 5. Mid-flight cancel in Narrow alongside surviving sibling.
+        let mut pair = runtime
+            .generate_many(vec![
+                plain_prompt(vec![82; 10], 40, None),
+                plain_prompt(vec![83; 10], 8, None),
+            ])
+            .unwrap();
+        let sib = pair.pop().unwrap();
+        let mut victim = pair.pop().unwrap();
+        let _ = victim.first_token.take().unwrap().blocking_recv().unwrap();
+        victim.cancel();
+        let (_, _, _, v_term) = drain_generation(victim);
+        assert!(matches!(
+            v_term,
+            crate::output::Termination::Cancelled | crate::output::Termination::OutputLimit
+        ));
+        assert_eq!(drain_generation(sib).0.len(), 8);
+
+        // 6. Clean close, post-close Unavailable rejection, full permit/load/outcome conservation.
+        let shutdown = runtime.close();
+        assert!(shutdown.drained && shutdown.error.is_none(), "shutdown: {shutdown:?}");
+        let post_err = runtime
+            .generate_many(vec![plain_prompt(vec![90; 8], 4, None)])
+            .err()
+            .expect("generate_many after close must fail");
+        assert!(matches!(post_err, Error::Admission(crate::AdmissionError::Unavailable(_))), "got {post_err:?}");
+        assert_eq!(runtime.capacity.available_permits(), total_permits);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+        let snap = runtime.metrics.snapshot(true);
+        let cancelled = runtime.metrics.cancelled.load(Ordering::Relaxed);
+        assert_eq!(
+            snap.completed + cancelled + snap.failed,
+            10,
+            "every accepted request must resolve to exactly one terminal outcome: completed={} cancelled={} failed={}",
+            snap.completed,
+            cancelled,
+            snap.failed
+        );
+    }
+
+    #[test]
+    fn narrow_asymmetric_snapshot_drain_with_deferred_request_does_not_deadlock() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 5;
+        config.limits.snapshots = 2;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let dual_ingress = Arc::new(DualModeIngress::new(router.clone(), 4, 16));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut senders = Vec::with_capacity(4);
+        let mut threads = Vec::new();
+        for rank in 0..4 {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+            senders.push(tx);
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_dual = dual_ingress.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            threads.push(thread::spawn(move || {
+                let (mut scheduler, dual_catalog_state) =
+                    configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                if rank == 0 {
+                    scheduler.share_snapshot_pages(&[0..0, 0..0])?;
+                } else {
+                    scheduler.share_snapshot_pages(&[0..5, 0..5])?;
+                }
+                let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
+                let mut worker =
+                    Worker::new(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 16);
+                worker.inputs = Some(inputs);
+                worker.dual_catalog = dual_catalog_state;
+                r_fleet.update_worker(rank, &worker, r_coord.mode() == ExecutionMode::Narrow);
+                let mut backend =
+                    MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, Vec::new());
+                run_dp_ep_rank_with_ingress(
+                    rank,
+                    &mut worker,
+                    &mut backend,
+                    &r_coord,
+                    &r_fleet,
+                    Some(&r_dual),
+                )
+            }));
+        }
+        // Each 140-token request needs 3 pages; with 5 pages per rank, p2 stays deferred in
+        // `worker.pending` while p1 executes. Only rank 0 has unaliased snapshot slots, so rank 0
+        // drains a rank-local `Snapshot` while peers do not.
+        let mut p1 = plain_prompt(vec![65; 140], 6, None);
+        p1.message_boundaries = vec![70];
+        let p2 = plain_prompt(vec![66; 140], 4, None);
+        let (inc1, mut s1) = make_dual_incoming(p1, metrics.clone());
+        let (inc2, mut s2) = make_dual_incoming(p2, metrics.clone());
+        dual_ingress.try_enqueue(vec![inc1, inc2]).unwrap();
+        coordinator.wake_all();
+
+        let wait_stream = |stream: &mut super::super::Generation, expected: usize| -> Result<()> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut count = 0usize;
+            while std::time::Instant::now() < deadline {
+                match stream.events.try_recv() {
+                    Ok(GenerationEvent::Token(_)) => count += 1,
+                    Ok(GenerationEvent::Finished { .. }) => {
+                        return if count == expected {
+                            Ok(())
+                        } else {
+                            Err(format!("expected {expected} tokens, got {count}").into())
+                        };
+                    }
+                    Ok(GenerationEvent::Error(e) | GenerationEvent::AdmissionRejected(e)) => {
+                        return Err(format!("unexpected stream error: {e}").into());
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        return Err("stream disconnected before Finished".into());
+                    }
+                }
+            }
+            Err(format!(
+                "timed out waiting for {expected} tokens (got {count}, any_waiting_at_wave={}, aborted={:?})",
+                coordinator.any_waiting_at_wave(),
+                coordinator.is_aborted()
+            )
+            .into())
+        };
+        let r1 = wait_stream(&mut s1, 6);
+        let r2 = if r1.is_ok() {
+            wait_stream(&mut s2, 4)
+        } else {
+            Ok(())
+        };
+        if r1.is_err() || r2.is_err() {
+            stop.store(true, Ordering::Release);
+            coordinator.abort("test timeout abort".into());
+            for h in threads {
+                let _ = h.join();
+            }
+            panic!("narrow asymmetric snapshot drain failed: r1={r1:?} r2={r2:?}");
+        }
+        let snapshot_ranks: std::collections::BTreeSet<usize> = fabric
+            .launches()
+            .into_iter()
+            .filter(|(_, _, kind, _, _)| *kind == GraphKind::Snapshot)
+            .map(|(rank, _, _, _, _)| rank)
+            .collect();
+        assert!(
+            snapshot_ranks.contains(&0) && snapshot_ranks.len() < 4,
+            "expected rank-local Snapshot drain on a strict subset of ranks including rank 0, got {snapshot_ranks:?}"
+        );
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn narrow_stage2_asymmetric_snapshot_alias_cold_fallback_stays_in_lockstep() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 7;
+        config.limits.snapshots = 4;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let aliases = [0..0, 4..7, 4..7, 4..7];
+        let unrelated = vec![50u32; 70];
+        let prefix = vec![65u32; 70];
+        let mut query = prefix.clone();
+        query.extend(std::iter::repeat_n(66u32, 200));
+
+        // Rank 1 owns the request so `owned_cache_delta` covers an owner that initially restored
+        // before rolling back to cold admission.
+        let (owner_inc, _owner_stream) =
+            make_dual_incoming(plain_prompt(query.clone(), 4, None), metrics.clone());
+        let rank_incs: Vec<Incoming> = (0..4)
+            .map(|r| {
+                if r == 1 {
+                    make_dual_incoming(plain_prompt(query.clone(), 4, None), metrics.clone()).0
+                } else {
+                    owner_inc.clone_shadow_replica()
+                }
+            })
+            .collect();
+        drop(owner_inc);
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let locked_init = Arc::new(Mutex::new(None));
+        let mut handles = Vec::new();
+        for (rank, inc) in rank_incs.into_iter().enumerate() {
+            let cfg = config.clone();
+            let fe = frontend.clone();
+            let mf = manifest.clone();
+            let m = metrics.clone();
+            let c = coord.clone();
+            let b = barrier.clone();
+            let l_init = locked_init.clone();
+            let unrelated_r = unrelated.clone();
+            let prefix_r = prefix.clone();
+            let aliases_r = aliases.clone();
+            handles.push(thread::spawn(move || {
+                let stop = AtomicBool::new(false);
+                let (_tx, rx) = mpsc::sync_channel(8);
+                let (mut sched, dual_cat) =
+                    configure_dual_rank_scheduler(&cfg, &mf, PolicyConfig::default()).unwrap();
+                sched.share_snapshot_pages(&aliases_r).unwrap();
+                let mut worker = Worker::new(&cfg, &fe, &stop, &m, sched, rx, 8);
+                worker.inputs = Some(crate::model::Inputs::new(&cfg, &mf).unwrap());
+                worker.dual_catalog = dual_cat;
+                let local_fabric = Arc::new(MockEpFabric::new(1, 1024));
+                let mut backend = MockRankBackend::new(0, mf, &cfg, local_fabric, Vec::new());
+
+                let warm = |worker: &mut Worker<'_>,
+                            backend: &mut MockRankBackend,
+                            tokens: Vec<u32>| {
+                    let (w_inc, _w_stream) =
+                        make_dual_incoming(plain_prompt(tokens, 1, None), m.clone());
+                    worker.enqueue(vec![w_inc]);
+                    let _ = worker.admit().unwrap();
+                    while worker.active_count() > 0 {
+                        if let Some(plan) = worker.scheduler.plan_rank_local() {
+                            let gi = crate::model::catalog::select_shape_with_drafts(
+                                worker.config,
+                                backend.manifest(),
+                                plan.kind,
+                                plan.batch_capacity,
+                                plan.token_capacity,
+                                plan.prefill_capacity(),
+                                plan.packed_token_capacity,
+                                plan.draft_tokens,
+                                crate::execution::SamplingMode::General,
+                            )
+                            .unwrap();
+                            execute_active_single_phase(worker, backend, &c, gi, &plan).unwrap();
+                        } else {
+                            let step =
+                                plan_narrow_step(worker, backend, c.catalog(), 0, 0).unwrap();
+                            execute_narrow_step(0, worker, backend, &c, step).unwrap();
+                        }
+                        let _ = worker.publish().unwrap();
+                    }
+                };
+                if rank == 0 {
+                    // Simulate prior Wide traffic occupying snapshot slot 0 (`0..0`).
+                    warm(&mut worker, &mut backend, unrelated_r);
+                }
+                warm(&mut worker, &mut backend, prefix_r);
+
+                let probe = worker
+                    .scheduler
+                    .plan_admission_with_core_parameters(
+                        &inc.spec(!cfg.speculative_widths.is_empty()),
+                        &inc.prompt.core_parameters,
+                    )
+                    .unwrap();
+                assert!(probe.has_prefix_hit(), "rank {rank} expected resident prefix hit");
+                assert_eq!(probe.resident_tokens(), 70, "rank {rank} resident mismatch");
+
+                b.wait();
+                let outcome = worker.admit_narrow_item(rank, inc, None, &c).unwrap();
+                let (slot, phase, consumed) = {
+                    let active = worker
+                        .active
+                        .iter()
+                        .flatten()
+                        .next()
+                        .expect("admitted active request");
+                    let live = worker.scheduler.request(active.request).unwrap();
+                    (active.request.slot, live.phase, live.consumed_tokens)
+                };
+                if rank == 0 {
+                    let plan = worker
+                        .scheduler
+                        .plan_rank_local_maintenance()
+                        .expect("rank 0 Init plan");
+                    assert_eq!(plan.kind, GraphKind::Init);
+                    *l_init.lock().unwrap() = Some(worker.scheduler.export_locked_plan(&plan));
+                }
+                b.wait();
+                let locked = l_init.lock().unwrap().clone().unwrap();
+                let materialized = worker
+                    .scheduler
+                    .materialize_locked_plan(&locked)
+                    .expect("all ranks must materialize rank 0's locked Init plan");
+                assert_eq!(materialized.kind, GraphKind::Init);
+                (rank, outcome, slot, phase, consumed)
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (rank, outcome, slot, phase, consumed) in &results {
+            assert_eq!(
+                *phase,
+                crate::scheduler::RequestPhase::Initialize,
+                "rank {rank} diverged from unanimous cold fallback: {results:?}"
+            );
+            assert_eq!(*consumed, 0, "rank {rank} consumed_tokens diverged: {results:?}");
+            assert_eq!(*slot, results[0].2, "rank {rank} slot diverged: {results:?}");
+            if *rank == 1 {
+                assert_eq!(
+                    *outcome,
+                    NarrowAdmitOutcome::Admitted {
+                        owned_cache_delta: (1, 0, 0),
+                    },
+                    "owner rank cache delta must reflect the committed cold admission"
+                );
+            } else {
+                assert_eq!(
+                    *outcome,
+                    NarrowAdmitOutcome::Admitted {
+                        owned_cache_delta: (0, 0, 0),
+                    }
+                );
+            }
+        }
     }
 }
