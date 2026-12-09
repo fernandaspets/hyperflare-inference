@@ -3953,3 +3953,156 @@ fn legacy_packed_prefill_dual_catalog_wide_and_narrow_limits_isolated() {
         vec![200, 1024]
     );
 }
+
+#[test]
+fn scheduler_and_input_packing_run_128_and_256_request_lanes() {
+    for lanes in [128usize, 256, 512] {
+        let mut cfg = config();
+        cfg.contract.vocabulary = 256;
+        cfg.contract.input_vocabulary = 256;
+        cfg.prepared_sequence_tokens = 256;
+        cfg.limits = SchedulerLimits {
+            request_slots: lanes,
+            max_active: lanes,
+            max_sequence_tokens: 256,
+            prefill_chunk_size: 256,
+            pages: (lanes as u32) * 4,
+            snapshots: 8,
+        };
+        cfg.speculative_widths = vec![];
+        cfg.speculative_token_capacity = 0;
+        let extra: Vec<_> = cfg
+            .contract
+            .graphs
+            .iter()
+            .filter(|g| {
+                g.graph.split('-').nth(1) == Some("4")
+                    && g.graph.split('-').nth(2) == Some("1")
+                    && matches!(
+                        g.kind,
+                        GraphOperation::Init
+                            | GraphOperation::Restore
+                            | GraphOperation::Snapshot
+                            | GraphOperation::Resume
+                            | GraphOperation::Decode
+                    )
+            })
+            .cloned()
+            .map(|mut g| {
+                let parts: Vec<_> = g.graph.split('-').collect();
+                g.graph = format!("{}-{lanes}-{}", parts[0], parts[2]);
+                g
+            })
+            .collect();
+        cfg.contract.graphs.extend(extra);
+        let mut m = manifest(&cfg);
+        for (idx, g) in m.graphs.iter_mut().enumerate() {
+            g.handle = idx + 1;
+            g.estimated_duration_ns = match g.kind {
+                GraphKind::Decode => 1_000_000,
+                _ => 10,
+            };
+        }
+        m.validate()
+            .unwrap_or_else(|err| panic!("manifest for {lanes} lanes rejected: {err}"));
+        let mut inputs = Inputs::new(&cfg, &m)
+            .unwrap_or_else(|err| panic!("Inputs::new for {lanes} lanes failed: {err}"));
+        let caps = scheduler_capabilities(&cfg);
+        let mut scheduler = RequestScheduler::new(cfg.identity, cfg.limits, caps)
+            .unwrap_or_else(|err| panic!("RequestScheduler::new for {lanes} lanes failed: {err}"));
+        scheduler.measured_graph_durations(&m.graphs).unwrap();
+        let mut admissions: Vec<Option<Admission>> = (0..lanes).map(|_| None).collect();
+        for i in 0..lanes {
+            let handle = scheduler
+                .admit(RequestSpec {
+                    message_boundaries: vec![],
+                    prompt: vec![7; 4],
+                    conditioning: vec![],
+                    max_new_tokens: 2,
+                    grammar_constrained: false,
+                    prompt_logprobs: false,
+                    growable_output: false,
+                    preserve_message_anchor: false,
+                })
+                .unwrap_or_else(|err| panic!("admit lane {i}/{lanes} failed: {err}"));
+            admissions[handle.slot as usize] = Some(Admission {
+                handle,
+                sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
+                max_new_tokens: 2,
+                prompt: vec![7; 4],
+                data: PromptData {
+                    positions: (0..4).map(|position| [position; 3]).collect(),
+                    vision_token_indices: vec![-1; 4],
+                    ..Default::default()
+                },
+                grammar: AdmissionGrammar::Disabled,
+                ignore_eos: false,
+                prompt_logprobs: false,
+            });
+        }
+        assert!(admissions[lanes - 1].is_some());
+        let mut next_fence = 1u64;
+        let mut saw_wide_init = false;
+        let mut saw_wide_decode = false;
+        let mut steps = 0usize;
+        while let Some(step) = scheduler.plan() {
+            steps += 1;
+            assert!(steps <= lanes * 4 + 16, "wide-lane lifecycle did not converge for {lanes}");
+            if step.kind == GraphKind::Init && step.lanes.len() == lanes {
+                assert_eq!(step.lanes.last().unwrap().request.slot as usize, lanes - 1);
+                saw_wide_init = true;
+            }
+            if step.kind == GraphKind::Decode && step.lanes.len() == lanes {
+                assert_eq!(step.lanes.last().unwrap().request.slot as usize, lanes - 1);
+                saw_wide_decode = true;
+            }
+            scheduler.commit(&step, Fence(next_fence)).unwrap();
+            pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions).unwrap();
+            let mut records = vec![CompletionRecord::default(); lanes];
+            for lane in &step.lanes {
+                let live = scheduler.request(lane.request).unwrap();
+                records[lane.request.slot as usize] = match step.kind {
+                    GraphKind::Init | GraphKind::Snapshot => CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: next_fence as i64,
+                        consumed_tokens: live.consumed_tokens as i64,
+                        generated_tokens: live.generated_tokens as i64,
+                        status: 1,
+                        token_id: -1,
+                        ..Default::default()
+                    },
+                    GraphKind::Prefill => CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: next_fence as i64,
+                        consumed_tokens: 4,
+                        generated_tokens: 1,
+                        status: 1,
+                        token_id: 11,
+                        ..Default::default()
+                    },
+                    GraphKind::Decode => CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: next_fence as i64,
+                        consumed_tokens: 5,
+                        generated_tokens: 2,
+                        status: 2,
+                        token_id: 12,
+                        ..Default::default()
+                    },
+                    other => panic!("unexpected graph kind {other:?}"),
+                };
+            }
+            scheduler
+                .complete(Fence(next_fence), &records, Default::default())
+                .unwrap();
+            next_fence += 1;
+        }
+        for admission in admissions.iter().flatten() {
+            scheduler.finish(admission.handle).unwrap();
+        }
+        assert_eq!(scheduler.free_slot_count(), lanes);
+        assert!(saw_wide_init, "expected full {lanes}-lane Init step");
+        assert!(saw_wide_decode, "expected full {lanes}-lane Decode step");
+    }
+}

@@ -412,3 +412,146 @@ fn multi_chunk_deferred_prefill_stays_encoder_only_until_terminal_chunk() {
     assert_eq!(standalone_summary.ready_encoder_prefill_lanes, 0);
     assert_eq!(standalone_summary.ready_terminal_prefill_lanes, 1);
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn coordinated_early_finish_mask_covers_slots_above_64() {
+    use crate::execution::{GraphDescriptor, LaneMask, SamplingMode};
+
+    let page_tokens = 4usize;
+    let total_pages = 74u32;
+    let limits = SchedulerLimits {
+        request_slots: 128,
+        max_active: 128,
+        max_sequence_tokens: 512,
+        prefill_chunk_size: 64,
+        pages: total_pages,
+        snapshots: 0,
+    };
+    let mut caps = scheduler(2, 16, 0).capabilities;
+    caps.page_tokens = page_tokens;
+    caps.completion_token_capacity = 1;
+    let mut s = RequestScheduler::new([7u8; 32], limits, caps).unwrap();
+    let graphs = vec![
+        GraphDescriptor {
+            name: "init-128".into(),
+            kind: GraphKind::Init,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 128,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        },
+        GraphDescriptor {
+            name: "prefill-64".into(),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            handle: 2,
+            batch_capacity: 1,
+            token_capacity: 64,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        },
+        GraphDescriptor {
+            name: "decode-1".into(),
+            kind: GraphKind::Decode,
+            sampling_mode: SamplingMode::General,
+            handle: 3,
+            batch_capacity: 1,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        },
+    ];
+    s.graph_durations(&graphs).unwrap();
+    s.prefill_graphs(&[64]).unwrap();
+
+    // Occupy slots 0..70 so the target growable decode request lands in slot 70 (> 64).
+    let mut placeholders = Vec::with_capacity(70);
+    for _ in 0..70 {
+        placeholders.push(s.admit(spec(1, 1)).unwrap());
+    }
+    let mut target_spec = spec(1, total_pages * (page_tokens as u32) + 8);
+    target_spec.growable_output = true;
+    let target = s.admit(target_spec).unwrap();
+    assert_eq!(target.slot, 70);
+    for h in placeholders {
+        s.cancel(h).unwrap();
+    }
+
+    // Initialize and prefill slot 70, then decode under coordinated preemption until its next
+    // decode horizon exceeds `limits.pages`.
+    let make_records = |handle: RequestHandle, fence: u64, consumed: i64, generated: i64, token: i64| {
+        let mut out = vec![CompletionRecord::default(); 128];
+        out[handle.slot as usize] = CompletionRecord {
+            generation: handle.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: consumed,
+            generated_tokens: generated,
+            token_id: token,
+            status: 1,
+            error_code: 0,
+            reserved: 0,
+            vector: None,
+        };
+        out
+    };
+    let mut fence = 1u64;
+    let init_step = s.plan_rank_local().unwrap();
+    s.commit(&init_step, Fence(fence)).unwrap();
+    s.complete(Fence(fence), &make_records(target, fence, 0, 0, -1), Default::default())
+        .unwrap();
+    fence += 1;
+
+    let pf = s.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+    s.commit(&pf, Fence(fence)).unwrap();
+    s.complete(Fence(fence), &make_records(target, fence, 1, 1, 42), Default::default())
+        .unwrap();
+    fence += 1;
+
+    s.set_coordinated_preemption(true).unwrap();
+    let mut consumed = 1i64;
+    let mut generated = 1i64;
+    let pressure = loop {
+        let pressure = s.inspect_reservation_pressure().unwrap();
+        if !pressure.finish_early_mask.is_empty() {
+            break pressure;
+        }
+        let step = s.plan_decode_shape(1).unwrap();
+        s.commit(&step, Fence(fence)).unwrap();
+        consumed += 1;
+        generated += 1;
+        s.complete(
+            Fence(fence),
+            &make_records(target, fence, consumed, generated, 42),
+            Default::default(),
+        )
+        .unwrap();
+        fence += 1;
+        assert!(
+            consumed <= (total_pages as i64) * (page_tokens as i64) + 4,
+            "expected finish_early_mask once slot 70 exceeds total_pages"
+        );
+    };
+    assert_eq!(pressure.finish_early_mask, LaneMask::default().with(70));
+    s.apply_coordinated_pressure(pressure.finish_early_mask, None)
+        .unwrap();
+    assert_eq!(s.request(target).unwrap().phase, RequestPhase::Finishing);
+    assert_eq!(s.stats().preemptions, 0);
+}

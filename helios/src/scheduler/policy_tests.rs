@@ -53,12 +53,12 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
     let mut s = engine(4, true);
     let handles = (0..2).map(|id| add(&mut s, id, 64, 128)).collect::<Vec<_>>();
     ready(&mut s, &handles);
-    let candidate = Candidate { host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: 1 << handles[0].slot,
+    let candidate = Candidate { host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: LaneMask::bit(handles[0].slot as usize),
         batch: 1, capacity: 1, packed_token_capacity: 1, prefill_capacity: 0, prefill_slot: None,
         work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), feedback: true, cold_seed_prefill: false,
         };
-    assert!(!s.dominates_padding(candidate, Candidate { batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate }));
-    assert!(!s.dominates_padding(candidate, Candidate { batch: 4, packed_token_capacity: 4, mask: 1 << handles[1].slot, ..candidate }));
+    assert!(!s.dominates_padding(candidate.clone(), Candidate { batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate.clone() }));
+    assert!(!s.dominates_padding(candidate.clone(), Candidate { batch: 4, packed_token_capacity: 4, mask: LaneMask::bit(handles[1].slot as usize), ..candidate }));
 }
 
 #[test]
@@ -73,13 +73,14 @@ fn prefill_keeps_candidate_without_resized_duration() {
     let (values, age_price, scale) = s.lane_values(s.window_remaining().unwrap());
     let mut candidates = Vec::new();
     s.candidates(&mut candidates, &values, age_price);
-    let mut candidate = *candidates.iter()
+    let mut candidate = candidates.iter()
         .find(|c| c.kind == GraphKind::Prefill && c.capacity == 128)
-        .unwrap();
+        .unwrap()
+        .clone();
     // The retained estimate stopped at a cut that the quoted selection omits.
     candidate.work = 100;
     assert_eq!(s.costs.duration(GraphKind::Prefill, 1, 256), None);
-    let plan = s.available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
+    let plan = s.available_plan(candidate.clone(), &values, age_price, scale, PlanOrigin::Ordinary)
         .unwrap();
     assert_eq!((plan.token_capacity, plan.lanes[0].tokens), (128, 128));
     assert_eq!(plan.estimated_duration_ns(), candidate.duration_ns);
@@ -1623,12 +1624,12 @@ fn delivery_reference_uses_batch_throughput_and_excludes_prefill_only_requests()
     let handles: Vec<_> = (1..=2).map(|id| add(&mut s, id, 64, 4096)).collect();
     ready(&mut s, &handles);
     let references = |s: &RequestScheduler| {
-        let rates = std::array::from_fn(|slot| {
+        let rates: Vec<_> = (0..s.slots.len()).map(|slot| {
             s.slots
                 .get(slot)
                 .and_then(|s| s.request.as_ref())
                 .and_then(|r| s.service_rates(r).1)
-        });
+        }).collect();
         s.delivery_references(&rates)
     };
     // Both decoders fit in a single batch (b = 2, K = 2): zero excluded wait and full served share.
@@ -3662,7 +3663,7 @@ fn terminal_cohort_matches_exhaustive_common_utility_scoring() {
         let batch = (mask.count_ones() as usize).next_power_of_two();
         let ns = s.costs.duration(GraphKind::Snapshot, batch, 1).unwrap();
         let ms = ns as f64 / 1e6;
-        let work = policy::bits(mask).map(|slot| values[slot].finish(ms, ms)).sum();
+        let work = policy::bits(LaneMask::from_u64(mask)).map(|slot| values[slot].finish(ms, ms)).sum();
         best = best.max(ValueRate::new(ns, work, age).score);
     }
     let plan = s.plan().unwrap();
@@ -3753,7 +3754,7 @@ fn host_prefix_allocator_honors_budget_and_gpu_allocator_preserves_lane_ceilings
     let mut scheduler = engine(2, true);
     let handles = [add(&mut scheduler, 1, 64, 32), add(&mut scheduler, 2, 64, 32)];
     ready(&mut scheduler, &handles);
-    let mask = handles.iter().fold(0, |mask, handle| mask | 1 << handle.slot);
+    let mask: LaneMask = handles.iter().map(|handle| handle.slot as usize).collect();
     let exact = scheduler.round_lengths(mask, 2, 7, 8, 5);
     assert_eq!(exact.iter().sum::<usize>(), 5);
     assert!(handles.iter().all(|handle| exact[handle.slot as usize] >= 1));
@@ -4105,7 +4106,7 @@ fn host_prefix_allocator_prices_the_configured_acceptance_transform() {
             else { profile.observe(0, 1, 0, true, Some(&[0.3; 15])); }
         }
     }
-    let mask = handles.iter().fold(0, |mask, handle| mask | 1 << handle.slot);
+    let mask: LaneMask = handles.iter().map(|handle| handle.slot as usize).collect();
     let mut values = [utility::LaneValue { output_token: 1.0, ..Default::default() }; REQUEST_LANES];
     values[handles[1].slot as usize].output_token = 2.0;
     let lengths = scheduler.prefix_lengths_with_values(mask, 2, 1, 2, 3, false, &values, false);
@@ -4267,7 +4268,7 @@ fn fixed_host_cohort_competes_by_full_prefix_utility_within_the_row_budget() {
     scheduler.packed_round_candidates(&mut candidates, &values, 0.0, false);
     let candidate = candidates.iter().find(|candidate|
         candidate.batch == 4 && candidate.packed_token_capacity == 8).unwrap();
-    let expected = handles[1..].iter().fold(0, |mask, handle| mask | 1 << handle.slot);
+    let expected: LaneMask = handles[1..].iter().map(|handle| handle.slot as usize).collect();
     assert_eq!(candidate.mask, expected);
     let lengths = scheduler.round_lengths(candidate.mask, candidate.batch, candidate.draft_tokens,
         candidate.capacity, candidate.packed_token_capacity);
@@ -4422,7 +4423,7 @@ fn fixed_host_cohort_enforces_lane_capacity_when_three_short_tails_would_be_more
     scheduler.packed_round_candidates(&mut candidates, &values, 0.0, false);
     let candidate = candidates.iter().find(|candidate|
         candidate.batch == 2 && candidate.packed_token_capacity == 8).unwrap();
-    assert_eq!(candidate.mask, (1 << handles[0].slot) | (1 << handles[1].slot));
+    assert_eq!(candidate.mask, LaneMask::bit(handles[0].slot as usize).with(handles[1].slot as usize));
 }
 
 
@@ -4485,11 +4486,11 @@ fn cached_host_prefix_ranks_match_greedy_allocation_for_every_small_cohort_order
                         if order.iter().fold(0, |mask, index| mask | 1 << index) != 15 { continue; }
                         for budget in [4, 5, 8, 13, 20, 32] {
                             let mut frontier = std::collections::BinaryHeap::new();
-                            let mut lengths = [0; REQUEST_LANES];
-                            let mut mask = 0;
+                            let mut lengths = vec![0; scheduler.slots.len()];
+                            let mut mask = LaneMask::EMPTY;
                             for (count, index) in order.into_iter().enumerate() {
                                 let slot = available[index];
-                                mask |= 1 << slot;
+                                mask.insert(slot);
                                 ranking.extend_cohort(slot, &mut lengths, &mut frontier, budget - count - 1);
                                 let reference = scheduler.prefix_lengths_with_values(mask, 4, 7, 8, budget,
                                     false, &values, optimistic);
@@ -8244,7 +8245,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
         draft_tokens: 0,
         packed_token_capacity: 0,
         kind: GraphKind::TerminalPrefill,
-        mask: 1u64 << slot,
+        mask: LaneMask::bit(slot),
         batch: 1,
         capacity: 2048,
         prefill_capacity: 0,
@@ -8256,7 +8257,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
         cold_seed_prefill: false,
     };
     let plan = s
-        .available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
+        .available_plan(candidate.clone(), &values, age_price, scale, PlanOrigin::Ordinary)
         .unwrap();
     assert_eq!(plan.kind, GraphKind::Prefill);
     assert!(
@@ -8465,7 +8466,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
         draft_tokens: 0,
         packed_token_capacity: 0,
         kind: GraphKind::TerminalPrefill,
-        mask: 1u64 << slot,
+        mask: LaneMask::bit(slot),
         batch: 1,
         capacity: 256,
         prefill_capacity: 0,
@@ -8477,7 +8478,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
         cold_seed_prefill: false,
     };
     let plan = s
-        .available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
+        .available_plan(candidate.clone(), &values, age_price, scale, PlanOrigin::Ordinary)
         .unwrap();
     assert_eq!(
         (plan.kind, plan.token_capacity, plan.lanes[0].tokens),
@@ -9025,7 +9026,6 @@ fn interpolated_unmeasured_prefill_returns_discovery_even_when_refresh_or_accept
     let ordinary_count = s.prune_padding(&mut candidates);
     let interp_512 = candidates[..ordinary_count]
         .iter()
-        .copied()
         .find(|c| c.kind == GraphKind::Prefill && c.capacity == 512)
         .expect("interpolated Prefill(512) candidate must be generated");
     assert!(interp_512.rate.duration_ns > 0);
@@ -9946,9 +9946,9 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
         let slot0 = wide_decoders[0].slot as usize;
         let slot2 = wide_decoders[2].slot as usize;
         let slot3 = wide_decoders[3].slot as usize;
-        assert_ne!(tied_mixed.mask & (1 << slot0), 0);
-        assert_ne!(tied_mixed.mask & (1 << slot2), 0);
-        assert_eq!(tied_mixed.mask & (1 << slot3), 0);
+        assert!(tied_mixed.mask.contains(slot0));
+        assert!(tied_mixed.mask.contains(slot2));
+        assert!(!tied_mixed.mask.contains(slot3));
 
         // Optimistic packed candidates and acceptance_probe share one optimistic curve cache
         // across packed and mixed pricing without mixing curve modes.
@@ -9961,7 +9961,7 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
             wide_decoders.len(),
             "optimistic packed_round_candidates must evaluate only wide decoders once (alpha={alpha})"
         );
-        let ordinary_winner = *candidates
+        let ordinary_winner = candidates
             .iter()
             .max_by(|a, b| a.rate.compare(b.rate))
             .unwrap();
@@ -10315,8 +10315,8 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         let choice = RequestScheduler::select_packed_prefill_cohort(&offers, 2, 128, Some(1))
             .expect("promoted lane must be reserved instead of crowded out by ready lanes");
         assert_eq!(choice.promoted_count(), 1);
-        assert_eq!(choice.promoted_mask, 1u64 << 2);
-        assert_eq!(choice.mask, (1u64 << 0) | (1u64 << 2));
+        assert_eq!(choice.promoted_mask, LaneMask::bit(2));
+        assert_eq!(choice.mask, LaneMask::from_u64((1u64 << 0) | (1u64 << 2)));
         assert_eq!(choice.selected(), 2);
     }
 
@@ -10332,7 +10332,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         ];
         let choice = RequestScheduler::select_packed_prefill_cohort(&offers_bw_gt_p, 2, 320, None)
             .expect("pairable cohort {1, 2} must be selected when slot 0 is unpairable");
-        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.mask, LaneMask::from_u64((1u64 << 1) | (1u64 << 2)));
         assert_eq!(choice.total_work, 320);
 
         // W == P: shape (2, 256, 256); A fills the entire packed budget by itself (`work == packed`).
@@ -10343,7 +10343,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         ];
         let choice = RequestScheduler::select_packed_prefill_cohort(&offers_w_eq_p, 2, 256, None)
             .expect("pairable cohort {1, 2} must be selected when slot 0 equals packed budget");
-        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.mask, LaneMask::from_u64((1u64 << 1) | (1u64 << 2)));
         assert_eq!(choice.total_work, 200);
 
         // Continuation mode (`promoted_limit = Some(1)`): a promoted lane that can only fit with
@@ -10356,8 +10356,8 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         ];
         let choice = RequestScheduler::select_packed_prefill_cohort(&offers_cont, 2, 256, Some(1))
             .expect("pairable promoted lane 1 must seed cohort with ready lane 2");
-        assert_eq!(choice.promoted_mask, 1u64 << 1);
-        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.promoted_mask, LaneMask::bit(1));
+        assert_eq!(choice.mask, LaneMask::from_u64((1u64 << 1) | (1u64 << 2)));
         assert_eq!(choice.total_work, 150);
 
         // Continuation mode (`promoted_limit = Some(2)`): an unpairable promoted lane (`work == P`)
@@ -10369,8 +10369,8 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         ];
         let choice = RequestScheduler::select_packed_prefill_cohort(&offers_cont2, 2, 320, Some(2))
             .expect("pairable promoted lane 1 must seed cohort when promoted lane 0 is unpairable");
-        assert_eq!(choice.promoted_mask, 1u64 << 1);
-        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.promoted_mask, LaneMask::bit(1));
+        assert_eq!(choice.mask, LaneMask::from_u64((1u64 << 1) | (1u64 << 2)));
         assert_eq!(choice.total_work, 320);
     }
 }
@@ -12158,7 +12158,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
     );
     // Also verify a prompt-only Mixed candidate does NOT count as an age-priced service candidate.
     let prompt_only_cand = Candidate {
-        host_lengths: None, draft_tokens: 0, kind: GraphKind::Mixed, mask: 1u64 << prompt.slot,
+        host_lengths: None, draft_tokens: 0, kind: GraphKind::Mixed, mask: LaneMask::bit(prompt.slot as usize),
         batch: 2, capacity: 1, packed_token_capacity: 0, prefill_capacity: 256,
         prefill_slot: Some(prompt.slot as usize), work: 256, duration_ns: 30 * MS,
         rate: ValueRate::new(30 * MS, 1.0, 1.0), feedback: false, cold_seed_prefill: false,
@@ -12167,7 +12167,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
 
     // A genuine decode-bearing Mixed candidate DOES qualify and its completion DOES clear backoff.
     let decode_mixed_cand = Candidate {
-        mask: (1u64 << prompt.slot) | (1u64 << dec.slot),
+        mask: LaneMask::bit(prompt.slot as usize).with(dec.slot as usize),
         ..prompt_only_cand
     };
     assert!(s.candidate_services_age_priced_lane(&decode_mixed_cand));

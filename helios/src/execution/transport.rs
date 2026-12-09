@@ -12,7 +12,7 @@ use crate::{
     cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
 };
 
-use super::{ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
+use super::{ExecutionManifest, GraphKind, LaneMask, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
 
 /// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
 /// Discrete GPUs keep the lowest-latency spin-yield loop without parking. On Linux integrated
@@ -473,7 +473,7 @@ impl ExecutionTiming {
 }
 
 struct Pending {
-    logprobs: u64,
+    logprobs: LaneMask,
     logprob_width: usize,
     logprob_token_ids: Vec<Vec<u32>>,
     prompt_rows: usize,
@@ -1307,7 +1307,7 @@ impl GraphExecutor {
         let frame = &mut resources.frames[index];
         let dispatched = Instant::now();
         resolved.stage(frame.input.bytes_mut(), index as i32, fence.0 as i64);
-        let logprobs = if self.copy_logprobs && !is_split_proposal { resolved.logprobs } else { 0 };
+        let logprobs = if self.copy_logprobs && !is_split_proposal { resolved.logprobs } else { LaneMask::EMPTY };
         let logprob_width = resolved.logprob_width;
         let logprob_token_ids = if self.copy_logprobs && !is_split_proposal {
             std::mem::take(&mut resolved.logprob_token_ids)
@@ -1443,7 +1443,7 @@ impl GraphExecutor {
                     }
                 }
                 downloads.flush(&mut submit_downloads)?;
-                if logprobs != 0 {
+                if !logprobs.is_empty() {
                     let b = self.manifest.buffer("completion_logprobs")?;
                     frame.logprobs.as_ref().unwrap().enqueue_pitched_copy(
                         &resources.copy, b.address + index * b.nbytes / 2,
@@ -1533,7 +1533,7 @@ impl GraphExecutor {
                 return Err(error);
             }
         };
-        let logprobs = if pending.logprobs != 0 {
+        let logprobs = if !pending.logprobs.is_empty() {
             // SAFETY: This frame's transfer event covers its sidecar; the source
             // and pinned destination remain owned until decoding completes.
             let readback = frame.logprobs.as_ref().unwrap();
@@ -1784,7 +1784,7 @@ pub(super) struct ResolvedUploads<'uploads, 'bytes, 'storage> {
     bindings: &'storage [ResolvedUpload],
     frame_index: ResolvedUpload,
     submission_sequence: ResolvedUpload,
-    pub(super) logprobs: u64,
+    pub(super) logprobs: LaneMask,
     logprob_width: usize,
     pub(super) logprob_token_ids: Vec<Vec<u32>>,
 }
@@ -1906,17 +1906,17 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
         storage.push(resolved);
     }
     let samples_output = graph.kind.samples() && !manifest.is_split_proposal(graph);
-    let mut logprobs = 0u64;
+    let mut logprobs = LaneMask::EMPTY;
     if samples_output {
         for upload in uploads.iter().filter(|u| u.buffer == "logprob_requested") {
             for (i, bytes) in upload.bytes.chunks_exact(size_of::<i32>()).enumerate() {
                 if i32::from_ne_bytes(bytes.try_into().unwrap()) != 0 {
-                    logprobs |= 1 << (upload.offset / size_of::<i32>() + i);
+                    logprobs.insert(upload.offset / size_of::<i32>() + i);
                 }
             }
         }
     }
-    let mut logprob_width = if logprobs != 0 {
+    let mut logprob_width = if !logprobs.is_empty() {
         (manifest.buffer("completion_logprobs")?.shape[3] / 2 - 1).min(super::MAX_TOP_LOGPROBS)
     } else {
         0
@@ -1942,7 +1942,7 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
         for (slot, count) in counts.bytes.chunks_exact(4).enumerate() {
             let count = i32::from_ne_bytes(count.try_into().unwrap());
             if !(0..=super::MAX_LOGPROB_TOKEN_IDS as i32).contains(&count)
-                || (count != 0 && logprobs & (1 << slot) == 0)
+                || (count != 0 && !logprobs.contains(slot))
             {
                 return Err("invalid logprob token ID count or request gate".into());
             }
@@ -2059,7 +2059,7 @@ pub(super) fn decode_logprobs(
     records: &[CompletionRecord],
     k: usize,
     fields: usize,
-    requested: u64,
+    requested: LaneMask,
     selections: &[Vec<u32>],
 ) -> Result<Vec<Vec<Option<TokenLogprobs>>>> {
     let token_capacity = records.first().and_then(|r| r.vector.as_ref()).map_or(DEFAULT_COMPLETION_TOKEN_CAPACITY, |v| v.tokens.len());
@@ -2080,7 +2080,7 @@ pub(super) fn decode_logprobs(
     for (slot, record) in records
         .iter()
         .enumerate()
-        .filter(|(slot, r)| matches!(r.status, 1 | 2) && requested & (1 << slot) != 0)
+        .filter(|(slot, r)| matches!(r.status, 1 | 2) && requested.contains(*slot))
     {
         let count = record
             .vector.as_ref()

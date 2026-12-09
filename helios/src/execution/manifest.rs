@@ -15,7 +15,185 @@ pub const DEFAULT_COMPLETION_TOKEN_CAPACITY: usize = 8;
 pub fn resolve_completion_token_capacity(value: u32) -> usize {
     if value == 0 { DEFAULT_COMPLETION_TOKEN_CAPACITY } else { value as usize }
 }
-pub const REQUEST_LANES: usize = 64;
+/// Upper bound on per-engine declared request lanes (`ExecutionManifest::max_active`).
+///
+/// Runtime allocations and input staging are sized from each core's declared `max_active` and
+/// `request_capacity()` (`max_active.next_power_of_two()`) rather than unconditionally
+/// materializing `REQUEST_LANES` rows. `ABI_VERSION` remains `6` because wire fields and device
+/// buffer layout formulas are already parameterized by `request_capacity()`.
+pub const REQUEST_LANES: usize = 512;
+const LANE_WORDS: usize = REQUEST_LANES / 64;
+
+/// Fixed-width slot bitset covering physical request lanes `0..REQUEST_LANES`.
+///
+/// Ordering compares words from most significant to least significant so tie-breaking matches
+/// unsigned big-integer bitmask order identically to a scalar mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct LaneMask([u64; LANE_WORDS]);
+
+impl LaneMask {
+    pub const EMPTY: Self = Self([0; LANE_WORDS]);
+
+    #[inline]
+    pub const fn bit(slot: usize) -> Self {
+        assert!(slot < REQUEST_LANES, "request lane index out of range");
+        let mut words = [0; LANE_WORDS];
+        words[slot / 64] = 1u64 << (slot % 64);
+        Self(words)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub const fn from_u64(low: u64) -> Self {
+        let mut words = [0; LANE_WORDS];
+        words[0] = low;
+        Self(words)
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.0 == [0; LANE_WORDS]
+    }
+
+    #[inline]
+    pub fn contains(self, slot: usize) -> bool {
+        slot < REQUEST_LANES && (self.0[slot / 64] & (1u64 << (slot % 64))) != 0
+    }
+
+    #[inline]
+    pub fn insert(&mut self, slot: usize) {
+        assert!(slot < REQUEST_LANES, "request lane index out of range");
+        self.0[slot / 64] |= 1u64 << (slot % 64);
+    }
+
+    #[inline]
+    pub fn with(mut self, slot: usize) -> Self {
+        self.insert(slot);
+        self
+    }
+
+    #[inline]
+    pub fn without(mut self, slot: usize) -> Self {
+        if slot < REQUEST_LANES {
+            self.0[slot / 64] &= !(1u64 << (slot % 64));
+        }
+        self
+    }
+
+    #[inline]
+    pub fn count_ones(self) -> u32 {
+        let mut total = 0u32;
+        let mut i = 0;
+        while i < LANE_WORDS {
+            total += self.0[i].count_ones();
+            i += 1;
+        }
+        total
+    }
+
+    #[inline]
+    pub fn count_before(self, slot: usize) -> usize {
+        assert!(slot <= REQUEST_LANES, "request lane index out of range");
+        let full = slot / 64;
+        let rem = slot % 64;
+        let mut total = 0usize;
+        for word in &self.0[..full] {
+            total += word.count_ones() as usize;
+        }
+        if rem != 0 {
+            total += (self.0[full] & ((1u64 << rem) - 1)).count_ones() as usize;
+        }
+        total
+    }
+
+    #[inline]
+    pub fn iter(self) -> impl Iterator<Item = usize> {
+        let mut word_idx = 0usize;
+        let mut current = self.0[0];
+        std::iter::from_fn(move || {
+            while current == 0 {
+                word_idx += 1;
+                if word_idx == LANE_WORDS {
+                    return None;
+                }
+                current = self.0[word_idx];
+            }
+            let bit = current.trailing_zeros() as usize;
+            current &= current - 1;
+            Some(word_idx * 64 + bit)
+        })
+    }
+}
+
+impl Ord for LaneMask {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        for i in (0..LANE_WORDS).rev() {
+            match self.0[i].cmp(&other.0[i]) {
+                std::cmp::Ordering::Equal => continue,
+                ordering => return ordering,
+            }
+        }
+        std::cmp::Ordering::Equal
+    }
+}
+
+impl PartialOrd for LaneMask {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::ops::BitOr for LaneMask {
+    type Output = Self;
+    #[inline]
+    fn bitor(mut self, rhs: Self) -> Self {
+        self |= rhs;
+        self
+    }
+}
+
+impl std::ops::BitOrAssign for LaneMask {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        for i in 0..LANE_WORDS {
+            self.0[i] |= rhs.0[i];
+        }
+    }
+}
+
+impl std::ops::BitAnd for LaneMask {
+    type Output = Self;
+    #[inline]
+    fn bitand(mut self, rhs: Self) -> Self {
+        for i in 0..LANE_WORDS {
+            self.0[i] &= rhs.0[i];
+        }
+        self
+    }
+}
+
+impl std::ops::Not for LaneMask {
+    type Output = Self;
+    #[inline]
+    fn not(mut self) -> Self {
+        for i in 0..LANE_WORDS {
+            self.0[i] = !self.0[i];
+        }
+        self
+    }
+}
+
+impl FromIterator<usize> for LaneMask {
+    fn from_iter<T: IntoIterator<Item = usize>>(iter: T) -> Self {
+        let mut mask = Self::EMPTY;
+        for slot in iter {
+            mask.insert(slot);
+        }
+        mask
+    }
+}
 /// Graph name prefix reserved for the narrow (low-concurrency TP-attention + EP-local-MoE)
 /// catalog embedded alongside the wide catalog in a dual-catalog DP-EP core.
 pub const NARROW_GRAPH_PREFIX: &str = "narrow-";
@@ -1007,16 +1185,19 @@ impl ExecutionManifest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.completion_token_capacity == 0 || self.completion_token_capacity > u32::MAX as usize
-            || self.completion_token_capacity.checked_add(COMPLETION_METADATA_FIELDS)
-                .and_then(|n| n.checked_mul(8 * REQUEST_LANES * 2)).is_none() {
+        if self.completion_token_capacity == 0 || self.completion_token_capacity > u32::MAX as usize {
             return Err("invalid completion token capacity".into());
         }
         if !(1..=REQUEST_LANES).contains(&self.max_active) {
             return Err(Error::execution(
                 ExecutionError::Manifest,
-                "max_active must be 1 through 64",
+                format!("max_active must be 1 through {REQUEST_LANES}"),
             ));
+        }
+        let capacity = self.request_capacity();
+        if self.completion_token_capacity.checked_add(COMPLETION_METADATA_FIELDS)
+            .and_then(|n| n.checked_mul(8 * capacity * 2)).is_none() {
+            return Err("invalid completion token capacity".into());
         }
         if self.input_frame_bytes == 0
             || !self.input_frame_bytes.is_multiple_of(8)

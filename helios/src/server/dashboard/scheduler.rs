@@ -137,7 +137,12 @@ impl SchedulerView {
     }
 
     fn request_detail(&self, handle: RequestHandle) -> Option<RequestDetail> {
-        self.detail.requests[handle.slot as usize].filter(|r| r.handle == handle)
+        self.detail
+            .requests
+            .get(handle.slot as usize)
+            .copied()
+            .flatten()
+            .filter(|r| r.handle == handle)
     }
 
     fn activity(
@@ -148,7 +153,7 @@ impl SchedulerView {
     ) -> Vec<Span<'static>> {
         let mut bins = vec![None; width];
         for sample in &self.samples {
-            if sample.generations[handle.slot as usize] != handle.generation {
+            if sample.generations.get(handle.slot as usize).copied().unwrap_or(0) != handle.generation {
                 continue;
             }
             let age = self.now_ns.saturating_sub(sample.at_ns);
@@ -550,8 +555,6 @@ mod tests {
     }
 
     fn sample(at_ns: u64, graph: usize, generation: u64, gpu_ns: Option<u64>) -> GraphSample {
-        let mut generations = [0; crate::execution::REQUEST_LANES];
-        generations[0] = generation;
         GraphSample {
             at_ns,
             fence: crate::cache::Fence(at_ns),
@@ -561,7 +564,7 @@ mod tests {
             queued: false,
             selection: Default::default(),
             credit_after_ns: 0.0,
-            generations,
+            generations: vec![generation],
         }
     }
 
@@ -581,7 +584,7 @@ mod tests {
             sample(9_800_000_000, 2, 2, Some(1_000_000)),
         ]);
         view.detail.at_ns = view.now_ns;
-        view.detail.requests[0] = Some(RequestDetail {
+        view.detail.requests.push(Some(RequestDetail {
             handle: RequestHandle {
                 slot: 0,
                 generation: 2,
@@ -593,7 +596,7 @@ mod tests {
             last_progress_ns: 9_990_000_000,
             last_output_ns: Some(9_985_000_000),
             published_deliveries: 2,
-        });
+        }));
         view.dispatch = Some(Dispatch {
             at_ns: view.now_ns,
             graph: 1,

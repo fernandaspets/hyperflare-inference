@@ -156,7 +156,7 @@ impl LoadOptions {
         let prepared = usize::try_from(execution.max_active)
             .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
         let active = self.max_concurrency.unwrap_or(prepared);
-        if !(1..=64).contains(&prepared) || active == 0 || active > prepared {
+        if !(1..=REQUEST_LANES).contains(&prepared) || active == 0 || active > prepared {
             return Err(invalid(format!(
                 "runtime concurrency must be 1 through the captured maximum {prepared}"
             )));
@@ -412,8 +412,9 @@ impl LoadOptions {
                 }
                 crate::execution::SamplingMode::try_from(graph.sampling_mode.as_str())?;
                 let speculative = kind == GraphKind::Speculative || (kind == GraphKind::Mixed && graph.speculation_enabled == Some(true));
+                let prepared_capacity = prepared.next_power_of_two();
                 let valid = match kind {
-                    GraphKind::Mixed => (2..=REQUEST_LANES as u64).contains(&graph.batch_capacity)
+                    GraphKind::Mixed => (2..=prepared_capacity as u64).contains(&graph.batch_capacity)
                         && graph.prefill_capacity >= 64 && graph.prefill_capacity.is_multiple_of(64)
                         && graph.prefill_capacity <= config["prefill_chunk_size"].as_u64().unwrap_or(0)
                         && graph.speculation_enabled.is_some()
@@ -433,7 +434,7 @@ impl LoadOptions {
                                         b,
                                         w,
                                         p,
-                                        REQUEST_LANES,
+                                        prepared_capacity,
                                         Some(chunk),
                                     )
                                 })
@@ -442,8 +443,8 @@ impl LoadOptions {
                     GraphKind::ScoredPrefill | GraphKind::Vision => {
                         graph.batch_capacity == 1 && graph.token_capacity > 0
                     }
-                    GraphKind::Speculative => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
-                    _ => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && graph.token_capacity == 1,
+                    GraphKind::Speculative => (1..=prepared_capacity as u64).contains(&graph.batch_capacity) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
+                    _ => (1..=prepared_capacity as u64).contains(&graph.batch_capacity) && graph.token_capacity == 1,
                 };
                 if !valid || graph.batch_capacity > prepared.next_power_of_two() as u64
                     || (kind != GraphKind::Mixed && graph.prefill_capacity != 0)
@@ -2344,7 +2345,7 @@ mod tests {
         execution.max_active = active as u64;
         execution.graphs.retain(|graph| graph.kind != "speculative" && graph.batch_capacity <= active.next_power_of_two() as u64);
         let state_templates: Vec<_> = execution.graphs.iter().filter(|graph| graph.batch_capacity == 4).cloned().collect();
-        for batch in [8u64, 16, 32, 64].into_iter().filter(|batch| *batch <= active.next_power_of_two() as u64) {
+        for batch in [8u64, 16, 32, 64, 128, 256, 512].into_iter().filter(|batch| *batch <= active.next_power_of_two() as u64) {
             for template in &state_templates {
                 let mut graph = template.clone();
                 graph.name = format!("{}-b{batch}-{:?}", graph.kind, graph.speculation_enabled);
@@ -2352,7 +2353,7 @@ mod tests {
                 execution.graphs.push(graph);
             }
         }
-        for batch in [1usize, 2, 4, 6, 8, 12, 16, 24, 32, 64].into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
+        for batch in [1usize, 2, 4, 6, 8, 12, 16, 24, 32, 64, 128, 256, 512].into_iter().filter(|batch| *batch <= active.next_power_of_two()) {
             execution.graphs.push(wire::ExecutionGraph {
                 name: format!("round-b{batch}-d0-w1-p{batch}"), kind: "speculative".into(),
                 sampling_mode: "general".into(), batch_capacity: batch as u64,
@@ -2412,6 +2413,40 @@ mod tests {
             previous = at_first.unwrap();
         }
         assert_eq!(expected, maximum + 1);
+    }
+
+    #[test]
+    fn selection_accepts_128_256_and_512_prepared_lanes_and_rejects_513() {
+        for prepared in [128usize, 256, 512] {
+            let mut ranks = [round_core(prepared, prepared, true)];
+            let mut cfg = round_config(prepared);
+            LoadOptions::default().select(&mut ranks, &mut cfg).unwrap();
+
+            let mut narrowed = [round_core(prepared, prepared, true)];
+            let mut narrowed_cfg = round_config(prepared);
+            LoadOptions {
+                max_concurrency: Some(prepared - 16),
+                ..Default::default()
+            }
+            .select(&mut narrowed, &mut narrowed_cfg)
+            .unwrap();
+            assert!(
+                narrowed[0]
+                    .execution
+                    .as_ref()
+                    .unwrap()
+                    .graphs
+                    .iter()
+                    .any(|g| g.batch_capacity == prepared as u64)
+            );
+        }
+        let mut oversized = [round_core(512, 512, true)];
+        oversized[0].execution.as_mut().unwrap().max_active = 513;
+        assert!(
+            LoadOptions::default()
+                .select(&mut oversized, &mut round_config(512))
+                .is_err()
+        );
     }
 
     #[test]

@@ -28,9 +28,9 @@ pub struct DpEpReadySummary {
 }
 
 pub(super) struct PackedCohort {
-    pub(super) mask: u64,
-    pub(super) promoted_mask: u64,
-    pub(super) lengths: [usize; REQUEST_LANES],
+    pub(super) mask: LaneMask,
+    pub(super) promoted_mask: LaneMask,
+    pub(super) lengths: Vec<usize>,
     pub(super) total_work: usize,
     pub(super) total_value: f64,
 }
@@ -138,14 +138,19 @@ struct PrefillSlotPlan {
 /// Each cache instance is bound to one `optimistic` mode so optimistic and ordinary curves never mix.
 pub(super) struct CurveCache {
     optimistic: bool,
-    entries: [Option<Vec<f64>>; REQUEST_LANES],
+    entries: Vec<Option<Vec<f64>>>,
 }
 
 impl CurveCache {
+    #[cfg(test)]
     pub(super) fn new(optimistic: bool) -> Self {
+        Self::with_slots(optimistic, REQUEST_LANES)
+    }
+
+    pub(super) fn with_slots(optimistic: bool, slots: usize) -> Self {
         Self {
             optimistic,
-            entries: std::array::from_fn(|_| None),
+            entries: vec![None; slots],
         }
     }
 
@@ -168,11 +173,11 @@ impl CurveCache {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Candidate {
     pub draft_tokens: usize,
     pub kind: GraphKind,
-    pub mask: u64,
+    pub mask: LaneMask,
     pub batch: usize,
     pub capacity: usize,
     pub packed_token_capacity: usize,
@@ -183,11 +188,11 @@ pub(super) struct Candidate {
     pub rate: ValueRate,
     pub feedback: bool,
     pub cold_seed_prefill: bool,
-    pub host_lengths: Option<[usize; REQUEST_LANES]>,
+    pub host_lengths: Option<Vec<usize>>,
 }
 
 impl Candidate {
-    pub(super) fn cost_key(self) -> cost::Key {
+    pub(super) fn cost_key(&self) -> cost::Key {
         cost::Key { drafts: self.draft_tokens,
             kind: self.kind,
             batch: self.batch,
@@ -205,14 +210,14 @@ impl RequestScheduler {
             || self.candidate_round_lengths(&smaller), || self.candidate_round_lengths(&larger))
     }
 
-    fn candidate_round_lengths(&self, candidate: &Candidate) -> [usize; REQUEST_LANES] {
-        candidate.host_lengths.unwrap_or_else(||
+    fn candidate_round_lengths(&self, candidate: &Candidate) -> Vec<usize> {
+        candidate.host_lengths.clone().unwrap_or_else(||
             self.round_lengths(candidate.mask, candidate.batch, candidate.draft_tokens,
                 candidate.capacity, candidate.packed_token_capacity))
     }
 
     fn dominates_padding_with(&self, smaller: &Candidate, larger: &Candidate,
-        short: impl FnOnce() -> [usize; REQUEST_LANES], long: impl FnOnce() -> [usize; REQUEST_LANES]) -> bool {
+        short: impl FnOnce() -> Vec<usize>, long: impl FnOnce() -> Vec<usize>) -> bool {
         let rows = |candidate: &Candidate| {
             if candidate.packed_token_capacity != 0 {
                 candidate.packed_token_capacity
@@ -273,9 +278,9 @@ impl RequestScheduler {
             };
             let mut order: Vec<_> = (0..candidates.len()).collect();
             order.sort_unstable_by_key(group);
-            let lengths: Vec<std::cell::OnceCell<[usize; REQUEST_LANES]>> =
+            let lengths: Vec<std::cell::OnceCell<Vec<usize>>> =
                 candidates.iter().map(|_| Default::default()).collect();
-            let length = |index: usize| *lengths[index].get_or_init(|| self.candidate_round_lengths(&candidates[index]));
+            let length = |index: usize| lengths[index].get_or_init(|| self.candidate_round_lengths(&candidates[index])).clone();
             let mut dominated = vec![false; candidates.len()];
             for peers in order.chunk_by(|a, b| group(a) == group(b)) {
                 for &index in peers {
@@ -638,7 +643,7 @@ impl RequestScheduler {
         (fit.natural_fit == capacity).then_some((0, false))
     }
 
-    fn is_unmeasured_candidate(&self, candidate: Candidate) -> bool {
+    fn is_unmeasured_candidate(&self, candidate: &Candidate) -> bool {
         candidate.rate.duration_ns == 0
             || self.costs.observation(candidate.cost_key()).and_then(|(_, observed, _)| observed).is_none()
     }
@@ -671,15 +676,16 @@ impl RequestScheduler {
     /// pricing the steady-state decode-batch efficiency gain (`K -> K + m`)
     /// unlocked over a bounded output horizon when queued prefills join an
     /// under-batched active decode cohort.
-    fn coalescing_prefill_log_bonus(&self) -> [f64; REQUEST_LANES] {
-        let mut bonus_log = [f64::NEG_INFINITY; REQUEST_LANES];
+    fn coalescing_prefill_log_bonus(&self) -> Vec<f64> {
+        let lanes = self.slots.len();
+        let mut bonus_log = vec![f64::NEG_INFINITY; lanes];
         if self.policy.coalescing_horizon_tokens <= 0.0 {
             return bonus_log;
         }
-        let mut decoder_slots = [0usize; REQUEST_LANES];
-        let mut decoder_rems = [0usize; REQUEST_LANES];
+        let mut decoder_slots = vec![0usize; lanes];
+        let mut decoder_rems = vec![0usize; lanes];
         let mut decoder_count = 0usize;
-        let mut prefillers = [(0usize, 0usize, 0usize); REQUEST_LANES];
+        let mut prefillers = vec![(0usize, 0usize, 0usize); lanes];
         let mut prefiller_count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry
@@ -829,8 +835,9 @@ impl RequestScheduler {
         bonus_log
     }
 
-    pub(super) fn lane_values(&self, window_ns: u64) -> ([LaneValue; REQUEST_LANES], f64, f64) {
-        let mut values = [LaneValue::default(); REQUEST_LANES];
+    pub(super) fn lane_values(&self, window_ns: u64) -> (Vec<LaneValue>, f64, f64) {
+        let lanes = self.slots.len();
+        let mut values = vec![LaneValue::default(); lanes];
         let count = self
             .slots
             .iter()
@@ -838,19 +845,22 @@ impl RequestScheduler {
             .filter(|r| self.request_kind(r).is_some())
             .count()
             .max(1);
-        let mut token_log = [f64::NEG_INFINITY; REQUEST_LANES];
-        let mut delivery_log = token_log;
+        let mut token_log = vec![f64::NEG_INFINITY; lanes];
+        let mut delivery_log = token_log.clone();
         let coalesce_log = self.coalescing_prefill_log_bonus();
-        let rates: [_; REQUEST_LANES] = std::array::from_fn(|slot| {
-            self.slots
-                .get(slot)
-                .and_then(|s| s.request.as_ref())
-                .filter(|r| self.request_kind(r).is_some())
-                .map(|r| self.service_rates(r))
-                .unwrap_or_default()
-        });
+        let rates: Vec<_> = (0..lanes)
+            .map(|slot| {
+                self.slots
+                    .get(slot)
+                    .and_then(|s| s.request.as_ref())
+                    .filter(|r| self.request_kind(r).is_some())
+                    .map(|r| self.service_rates(r))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let delivery_rates: Vec<_> = rates.iter().map(|&(_, d)| d).collect();
         let (references, incumbent_decode_batch_ms) =
-            self.delivery_references_and_decode_batch(&rates.map(|(_, d)| d));
+            self.delivery_references_and_decode_batch(&delivery_rates);
         let mut scale = 0.0f64
             .max(self.policy.output_token_value.ln())
             .max(self.policy.decode_age_price.ln())
@@ -1161,38 +1171,35 @@ impl RequestScheduler {
         capacity: usize,
         duration_ns: u64,
         first_offers: &[(usize, f64)],
-        values: &[LaneValue; REQUEST_LANES],
+        values: &[LaneValue],
         age_price: f64,
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
-    ) -> Option<(u64, ValueRate)> {
+    ) -> Option<(LaneMask, ValueRate)> {
         if !matches!(
             kind,
             GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
         ) {
             return None;
         }
-        let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        let lanes = self.slots.len();
+        let mut prefill_plans = vec![PrefillSlotPlan::default(); lanes];
         let mut min_solo_ordinary_seed: Option<usize> = None;
-        let mask = first_offers
-            .iter()
-            .fold(0, |mask, (slot, _)| mask | (1 << slot));
-        let fill = |selected: u64| {
+        let mask: LaneMask = first_offers.iter().map(|&(slot, _)| slot).collect();
+        let fill = |selected: LaneMask| {
             let count = selected.count_ones() as usize;
             if count == capacity {
                 return selected;
             }
-            let mut remaining = [(0, 0.0); REQUEST_LANES];
-            let mut n = 0;
+            let mut remaining = Vec::with_capacity(first_offers.len());
             for &offer in first_offers {
-                if selected & (1 << offer.0) == 0 {
-                    remaining[n] = offer;
-                    n += 1;
+                if !selected.contains(offer.0) {
+                    remaining.push(offer);
                 }
             }
-            selected | best_cohort::<REQUEST_LANES>(&remaining[..n], capacity - count)
+            selected | best_cohort(&remaining, capacity - count)
         };
-        let mut best: Option<(u64, ValueRate)> = None;
+        let mut best: Option<(LaneMask, ValueRate)> = None;
         let mut consider = |following: GraphKind, batch, width, prefill| {
             if following.is_prefill() {
                 let Some(predictor) = self.costs.prefill_entry(following, width) else {
@@ -1243,7 +1250,7 @@ impl RequestScheduler {
                     let total_ms = horizon as f64 / 1e6;
                     let mut value =
                         self.prefill_lane_value(request, following, work, values[slot]);
-                    let mut selected = 1u64 << slot;
+                    let mut selected = LaneMask::bit(slot);
                     self.fill_finishing_lanes(
                         mask,
                         &mut selected,
@@ -1278,13 +1285,13 @@ impl RequestScheduler {
                 } else {
                     GraphKind::Speculative
                 };
-                let mut prompt_offers = [(0usize, 0usize, 0u64, false); REQUEST_LANES];
+                let mut prompt_offers = vec![(0usize, 0usize, 0u64, false); lanes];
                 let mut prompt_count = 0usize;
                 for (slot, entry) in self.slots.iter().enumerate() {
                     let Some(request) = entry.request.as_ref() else {
                         continue;
                     };
-                    let offered = mask & (1 << slot) != 0;
+                    let offered = mask.contains(slot);
                     if offered && terminal_cleanup(request) {
                         continue;
                     }
@@ -1321,15 +1328,15 @@ impl RequestScheduler {
                     };
                     let total_ms = horizon as f64 / 1e6;
                     let preceding = if horizon == 0 { 0 } else { duration_ns };
-                    let mut preparing = [(0usize, 0.0); REQUEST_LANES];
-                    let mut ready = preparing;
-                    let mut finishing = preparing;
+                    let mut preparing = vec![(0usize, 0.0); lanes];
+                    let mut ready = vec![(0usize, 0.0); lanes];
+                    let mut finishing = vec![(0usize, 0.0); lanes];
                     let (mut p, mut r, mut f) = (0, 0, 0);
                     for (slot, entry) in self.slots.iter().enumerate() {
                         let Some(request) = entry.request.as_ref() else {
                             continue;
                         };
-                        let offered = mask & (1 << slot) != 0;
+                        let offered = mask.contains(slot);
                         if offered && terminal_cleanup(request) {
                             finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
                             f += 1;
@@ -1371,7 +1378,7 @@ impl RequestScheduler {
                     }
                     let preparing_prompt = usize::from(prompt.is_some_and(|(_, _, pr)| pr));
                     let Some((mut selected, _, mut value)) =
-                        best_two_stage_cohort::<REQUEST_LANES>(
+                        best_two_stage_cohort(
                             &preparing[..p],
                             &ready[..r],
                             &finishing[..f],
@@ -1394,7 +1401,7 @@ impl RequestScheduler {
                             curves,
                         );
                         if promoted {
-                            selected |= 1 << slot;
+                            selected.insert(slot);
                         }
                     }
                     let rate = ValueRate::new(horizon, value, age_price);
@@ -1426,9 +1433,9 @@ impl RequestScheduler {
             };
             let total_ms = horizon as f64 / 1e6;
             let first_ms = duration_ns as f64 / 1e6;
-            let mut preparing = [(0, 0.0); REQUEST_LANES];
-            let mut ready = preparing;
-            let mut finishing = preparing;
+            let mut preparing = vec![(0, 0.0); lanes];
+            let mut ready = vec![(0, 0.0); lanes];
+            let mut finishing = vec![(0, 0.0); lanes];
             let mut prompts: [Option<(usize, f64)>; 2] = [None, None];
             let (mut p, mut r, mut f) = (0, 0, 0);
             let mixed = following == GraphKind::Mixed;
@@ -1441,7 +1448,7 @@ impl RequestScheduler {
                 let Some(request) = entry.request.as_ref() else {
                     continue;
                 };
-                let offered = mask & (1 << slot) != 0;
+                let offered = mask.contains(slot);
                 if offered && terminal_cleanup(request) {
                     finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
                     f += 1;
@@ -1511,7 +1518,7 @@ impl RequestScheduler {
                 |(promoted, offer)| offer.map(|(slot, value)| Some((slot, value, promoted == 1))),
             )) {
                 let preparing_prompt = usize::from(prompt.is_some_and(|(_, _, promoted)| promoted));
-                let Some((selected, _, mut value)) = best_two_stage_cohort::<REQUEST_LANES>(
+                let Some((mut selected, _, mut value)) = best_two_stage_cohort(
                     &preparing[..p],
                     &ready[..r],
                     &finishing[..f],
@@ -1521,11 +1528,10 @@ impl RequestScheduler {
                 ) else {
                     continue;
                 };
-                let mut selected = selected;
                 if let Some((slot, work, promoted)) = prompt {
                     value += work;
                     if promoted {
-                        selected |= 1 << slot;
+                        selected.insert(slot);
                     }
                 }
                 let rate = ValueRate::new(horizon, value, age_price);
@@ -1659,20 +1665,18 @@ impl RequestScheduler {
                 best = Some((fill(selected), rate));
             }
         }
-        let mut terminal = [(0, 0.0); REQUEST_LANES];
-        let mut count = 0;
+        let mut terminal = Vec::new();
         for slot in
             bits(mask).filter(|s| terminal_cleanup(self.slots[*s].request.as_ref().unwrap()))
         {
             let ms = duration_ns as f64 / 1e6;
-            terminal[count] = (slot, values[slot].finish(ms, ms));
-            count += 1;
+            terminal.push((slot, values[slot].finish(ms, ms)));
         }
-        if count > 0 {
-            let selected = best_cohort::<REQUEST_LANES>(&terminal[..count], capacity);
-            let immediate = terminal[..count]
+        if !terminal.is_empty() {
+            let selected = best_cohort(&terminal, capacity);
+            let immediate = terminal
                 .iter()
-                .filter(|(s, _)| selected & (1 << s) != 0)
+                .filter(|(s, _)| selected.contains(*s))
                 .map(|(_, v)| v)
                 .sum();
             let rate = ValueRate::new(duration_ns, immediate, age_price);
@@ -1785,7 +1789,7 @@ impl RequestScheduler {
         horizon_ns: u64,
         value: LaneValue,
     ) -> f64 {
-        let mut curves = CurveCache::new(false);
+        let mut curves = CurveCache::with_slots(false, self.slots.len());
         self.cached_lane_value_for_tokens_within(
             r,
             kind,
@@ -1826,10 +1830,10 @@ impl RequestScheduler {
 
     #[allow(clippy::too_many_arguments)]
     fn add_prefill_candidate(
-        &self, output: &mut Vec<Candidate>, kind: GraphKind, capacity: usize, mask: u64,
-        values: &[LaneValue; REQUEST_LANES], age_price: f64,
+        &self, output: &mut Vec<Candidate>, kind: GraphKind, capacity: usize, mask: LaneMask,
+        values: &[LaneValue], age_price: f64,
         discovery: cost::PrefillDiscoveryAvailability,
-        prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
+        prefill_plans: &mut [PrefillSlotPlan],
     ) {
         let Some(predictor) = self.costs.prefill_entry(kind, capacity) else { return; };
         let mut winner: Option<(usize, usize, u64, ValueRate, bool)> = None;
@@ -1858,7 +1862,7 @@ impl RequestScheduler {
         // `materialize` computes the authoritative `plan_requires_feedback` after
         // checkpoint cuts and any prefill resizing are resolved.
         output.push(Candidate {
-            host_lengths: None, draft_tokens: 0, packed_token_capacity: 0, kind, mask: 1u64 << slot,
+            host_lengths: None, draft_tokens: 0, packed_token_capacity: 0, kind, mask: LaneMask::bit(slot),
             batch: 1, capacity, prefill_capacity: 0, prefill_slot: None, work, duration_ns, rate,
             feedback: !kind.pipelines(),
             cold_seed_prefill,
@@ -1903,8 +1907,7 @@ impl RequestScheduler {
                 min_ready_work = work;
             }
         }
-        let mut base = [0usize; REQUEST_LANES];
-        let mut pairable = 0usize;
+        let mut base = Vec::with_capacity(offers.len());
         for (i, &(_, work, _, promoted)) in offers.iter().enumerate() {
             let min_partner = if promoted && promoted_limit == Some(1) {
                 min_ready_work
@@ -1914,17 +1917,17 @@ impl RequestScheduler {
                 min1.0
             };
             if min_partner < usize::MAX && work.saturating_add(min_partner) <= packed {
-                base[pairable] = i;
-                pairable += 1;
+                base.push(i);
             }
         }
-        if pairable < 2 {
+        if base.len() < 2 {
             return None;
         }
+        let slot_len = offers.iter().map(|&(slot, ..)| slot + 1).max().unwrap_or(0);
         let mut best: Option<PackedCohort> = None;
         for by_density in [false, true] {
-            let mut order = base;
-            order[..pairable].sort_unstable_by(|&a, &b| {
+            let mut order = base.clone();
+            order.sort_unstable_by(|&a, &b| {
                 let (sa, wa, va, _) = offers[a];
                 let (sb, wb, vb, _) = offers[b];
                 let primary = if by_density {
@@ -1936,9 +1939,9 @@ impl RequestScheduler {
                 };
                 primary.then_with(|| wa.cmp(&wb)).then_with(|| sa.cmp(&sb))
             });
-            let mut mask = 0u64;
-            let mut promoted_mask = 0u64;
-            let mut lengths = [0usize; REQUEST_LANES];
+            let mut mask = LaneMask::EMPTY;
+            let mut promoted_mask = LaneMask::EMPTY;
+            let mut lengths = vec![0usize; slot_len];
             let mut total_work = 0usize;
             let mut total_value = 0.0f64;
 
@@ -1946,10 +1949,10 @@ impl RequestScheduler {
             // cannot crowd out all promoted lanes and spuriously reject a valid cohort.
             let mut seeded: Option<usize> = None;
             if promoted_limit.is_some() {
-                if let Some(&idx) = order[..pairable].iter().find(|&&i| offers[i].3) {
+                if let Some(&idx) = order.iter().find(|&&i| offers[i].3) {
                     let (slot, work, val, _) = offers[idx];
-                    mask |= 1u64 << slot;
-                    promoted_mask |= 1u64 << slot;
+                    mask.insert(slot);
+                    promoted_mask.insert(slot);
                     lengths[slot] = work;
                     total_work = work;
                     total_value = val;
@@ -1958,7 +1961,7 @@ impl RequestScheduler {
                     return None;
                 }
             }
-            for &idx in &order[..pairable] {
+            for &idx in &order {
                 if mask.count_ones() as usize == batch {
                     break;
                 }
@@ -1974,12 +1977,12 @@ impl RequestScheduler {
                 {
                     continue;
                 }
-                mask |= 1u64 << slot;
+                mask.insert(slot);
                 lengths[slot] = work;
                 total_work += work;
                 total_value += val;
                 if promoted {
-                    promoted_mask |= 1u64 << slot;
+                    promoted_mask.insert(slot);
                 }
             }
             if mask.count_ones() < 2 {
@@ -2011,34 +2014,32 @@ impl RequestScheduler {
     #[allow(clippy::too_many_arguments)]
     fn fill_finishing_lanes(
         &self,
-        mask: u64,
-        selected: &mut u64,
+        mask: LaneMask,
+        selected: &mut LaneMask,
         value: &mut f64,
         remaining_capacity: usize,
         first_ms: f64,
         total_ms: f64,
-        values: &[LaneValue; REQUEST_LANES],
+        values: &[LaneValue],
     ) {
         if remaining_capacity == 0 {
             return;
         }
-        let mut finishing = [(0usize, 0.0); REQUEST_LANES];
-        let mut f = 0;
+        let mut finishing = Vec::new();
         for (other_slot, other_entry) in self.slots.iter().enumerate() {
-            if mask & (1 << other_slot) == 0 || *selected & (1 << other_slot) != 0 {
+            if !mask.contains(other_slot) || selected.contains(other_slot) {
                 continue;
             }
             if other_entry.request.as_ref().is_some_and(terminal_cleanup) {
-                finishing[f] = (other_slot, values[other_slot].finish(first_ms, total_ms));
-                f += 1;
+                finishing.push((other_slot, values[other_slot].finish(first_ms, total_ms)));
             }
         }
-        if f > 0 {
-            let extra = best_cohort::<REQUEST_LANES>(&finishing[..f], remaining_capacity);
+        if !finishing.is_empty() {
+            let extra = best_cohort(&finishing, remaining_capacity);
             *selected |= extra;
-            *value += finishing[..f]
+            *value += finishing
                 .iter()
-                .filter(|(s, _)| extra & (1 << s) != 0)
+                .filter(|(s, _)| extra.contains(*s))
                 .map(|(_, v)| *v)
                 .sum::<f64>();
         }
@@ -2049,12 +2050,12 @@ impl RequestScheduler {
         kind: GraphKind,
         width: usize,
         non_terminal: bool,
-        values: &[LaneValue; REQUEST_LANES],
+        values: &[LaneValue],
         age_price: f64,
-        prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
-        continuation: Option<(u64, GraphKind)>,
-    ) -> ([(usize, usize, f64, bool); REQUEST_LANES], usize) {
-        let mut offers = [(0usize, 0usize, 0.0f64, false); REQUEST_LANES];
+        prefill_plans: &mut [PrefillSlotPlan],
+        continuation: Option<(LaneMask, GraphKind)>,
+    ) -> (Vec<(usize, usize, f64, bool)>, usize) {
+        let mut offers = vec![(0usize, 0usize, 0.0f64, false); self.slots.len()];
         let mut count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(request) = entry.request.as_ref() else {
@@ -2065,7 +2066,7 @@ impl RequestScheduler {
             }
             let promoted = match continuation {
                 Some((mask, current_kind)) => {
-                    let offered = mask & (1 << slot) != 0;
+                    let offered = mask.contains(slot);
                     let promoted = offered
                         && !terminal_cleanup(request)
                         && self.following_kind(request, current_kind) == Some(GraphKind::Prefill);
@@ -2143,11 +2144,11 @@ impl RequestScheduler {
     fn packed_prefill_candidates(
         &self,
         output: &mut Vec<Candidate>,
-        values: &[LaneValue; REQUEST_LANES],
+        values: &[LaneValue],
         age_price: f64,
         discovery: cost::PrefillDiscoveryAvailability,
         min_solo_ordinary_seed: Option<usize>,
-        prefill_plans: &mut [PrefillSlotPlan; REQUEST_LANES],
+        prefill_plans: &mut [PrefillSlotPlan],
     ) {
         let cold_seed_mode = age_price > 0.0
             && discovery.has_measured_decode
@@ -2263,8 +2264,8 @@ impl RequestScheduler {
         kind: GraphKind,
         batch: usize,
         capacity: usize,
-        mask: u64,
-        values: &[LaneValue; REQUEST_LANES],
+        mask: LaneMask,
+        values: &[LaneValue],
         age_price: f64,
         discovery: cost::PrefillDiscoveryAvailability,
         curves: &mut CurveCache,
@@ -2272,26 +2273,24 @@ impl RequestScheduler {
         let Some(duration_ns) = self.costs.duration(kind, batch, capacity) else {
             return;
         };
-        let mut offers = [(0usize, 0.0); REQUEST_LANES];
-        let mut count = 0;
+        let mut offers = Vec::with_capacity(mask.count_ones() as usize);
         for slot in bits(mask) {
             let r = self.slots[slot].request.as_ref().unwrap();
             if kind == GraphKind::Vision && capacity < r.vision_patches[0] {
                 continue;
             }
-            offers[count] = (
+            offers.push((
                 slot,
                 self.cached_lane_value(r, kind, capacity, duration_ns, values[slot], curves),
-            );
-            count += 1;
+            ));
         }
-        if count == 0 {
+        if offers.is_empty() {
             return;
         }
-        let selected = best_cohort::<REQUEST_LANES>(&offers[..count], batch);
-        let expected = offers[..count]
+        let selected = best_cohort(&offers, batch);
+        let expected = offers
             .iter()
-            .filter(|(s, _)| selected & (1 << s) != 0)
+            .filter(|(s, _)| selected.contains(*s))
             .map(|(_, v)| v)
             .sum();
         let drafts = if kind == GraphKind::Speculative { capacity - 1 } else { 0 };
@@ -2308,7 +2307,7 @@ impl RequestScheduler {
                 kind,
                 batch,
                 duration_ns,
-                &offers[..count],
+                &offers,
                 values,
                 age_price,
                 discovery,
@@ -2332,10 +2331,10 @@ impl RequestScheduler {
 
     pub(super) fn candidate_services_age_priced_lane(&self, c: &Candidate) -> bool {
         match c.kind {
-            GraphKind::Decode | GraphKind::Speculative | GraphKind::Resume => c.mask != 0,
+            GraphKind::Decode | GraphKind::Speculative | GraphKind::Resume => !c.mask.is_empty(),
             GraphKind::Mixed => {
                 c.prefill_slot
-                    .map_or(c.mask != 0, |slot| (c.mask & !(1u64 << slot)) != 0)
+                    .map_or(!c.mask.is_empty(), |slot| !c.mask.without(slot).is_empty())
             }
             GraphKind::Snapshot => bits(c.mask).any(|slot| {
                 self.slots[slot]
@@ -2347,7 +2346,7 @@ impl RequestScheduler {
         }
     }
 
-    fn eligible_mask(&self, kind: GraphKind) -> u64 {
+    fn eligible_mask(&self, kind: GraphKind) -> LaneMask {
         let expected = if kind == GraphKind::TerminalPrefill {
             GraphKind::Prefill
         } else {
@@ -2361,20 +2360,20 @@ impl RequestScheduler {
                     .request
                     .as_ref()
                     .filter(|r| self.eligible(r) && self.request_kind(r) == Some(expected))
-                    .map(|_| 1u64 << slot)
+                    .map(|_| slot)
             })
-            .fold(0, |a, b| a | b)
+            .collect()
     }
 
     pub(super) fn candidates(
         &self,
         output: &mut Vec<Candidate>,
-        values: &[LaneValue; REQUEST_LANES],
+        values: &[LaneValue],
         age_price: f64,
     ) {
         output.clear();
         // Request and forecast state stay fixed within a candidate pass; evaluate each lane curve at most once.
-        let mut curves = CurveCache::new(false);
+        let mut curves = CurveCache::with_slots(false, self.slots.len());
         self.mixed_candidates_with_curves(output, values, age_price, false, &mut curves);
         self.packed_round_candidates_with_curves(output, values, age_price, false, &mut curves);
         let mut discovery = self.costs.prefill_discovery_availability();
@@ -2386,7 +2385,7 @@ impl RequestScheduler {
             // without changing candidate emission order on normal passes.
             for kind in [GraphKind::Resume, GraphKind::Decode] {
                 let mask = self.eligible_mask(kind);
-                if mask == 0 {
+                if mask.is_empty() {
                     continue;
                 }
                 for &batch in self.costs.batches(kind) {
@@ -2397,7 +2396,7 @@ impl RequestScheduler {
             }
             let has_terminal_cleanup_snapshot = {
                 let snap_mask = self.eligible_mask(GraphKind::Snapshot);
-                snap_mask != 0
+                !snap_mask.is_empty()
                     && bits(snap_mask).any(|slot| {
                         self.slots[slot]
                             .request
@@ -2415,7 +2414,7 @@ impl RequestScheduler {
                     .iter()
                     .any(|c| self.candidate_services_age_priced_lane(c));
         }
-        let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        let mut prefill_plans = vec![PrefillSlotPlan::default(); self.slots.len()];
         for kind in [
             GraphKind::Prefill,
             GraphKind::TerminalPrefill,
@@ -2431,7 +2430,7 @@ impl RequestScheduler {
                 continue;
             }
             let mask = self.eligible_mask(kind);
-            if mask == 0 {
+            if mask.is_empty() {
                 continue;
             }
             if kind.is_prefill() {
@@ -2496,7 +2495,7 @@ impl RequestScheduler {
                     continue;
                 }
                 let mask = self.eligible_mask(kind);
-                if mask == 0 {
+                if mask.is_empty() {
                     continue;
                 }
                 for &capacity in self.prefill_catalog(kind) {
@@ -2531,22 +2530,23 @@ impl RequestScheduler {
     pub(super) fn mixed_candidates(
         &self,
         output: &mut Vec<Candidate>,
-        values: &[LaneValue; REQUEST_LANES],
+        values: &[LaneValue],
         age_price: f64,
         optimistic: bool,
     ) {
-        let mut curves = CurveCache::new(optimistic);
+        let mut curves = CurveCache::with_slots(optimistic, self.slots.len());
         self.mixed_candidates_with_curves(output, values, age_price, optimistic, &mut curves);
     }
 
     pub(super) fn mixed_candidates_with_curves(
         &self,
         output: &mut Vec<Candidate>,
-        values: &[LaneValue; REQUEST_LANES],
+        values: &[LaneValue],
         age_price: f64,
         optimistic: bool,
         curves: &mut CurveCache,
     ) {
+        let lanes = self.slots.len();
         let decode = if self.speculative_widths.is_empty() {
             GraphKind::Decode
         } else {
@@ -2559,9 +2559,9 @@ impl RequestScheduler {
             let decode_ns = predictor.map_or(0, |p| p.predict(0, 0));
             let prefill_unmeasured = predictor.is_none_or(|p| !p.has_positive_fill());
             let variable_cost = predictor.is_some_and(|p| !p.is_constant());
-            let mut decoder_slots = [0usize; REQUEST_LANES];
+            let mut decoder_slots = vec![0usize; lanes];
             let mut decoder_count = 0usize;
-            let mut prefill_slots = [(0usize, 0usize, 0u64); REQUEST_LANES];
+            let mut prefill_slots = vec![(0usize, 0usize, 0u64); lanes];
             let mut prefill_count = 0usize;
             for (slot, entry) in self.slots.iter().enumerate() {
                 let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r)) else {
@@ -2593,11 +2593,11 @@ impl RequestScheduler {
                     _ => {}
                 }
             }
-            let mut score_decoders = |duration_ns: u64, limit: usize| -> (u64, f64) {
+            let mut score_decoders = |duration_ns: u64, limit: usize| -> (LaneMask, f64) {
                 if decoder_count == 0 || limit == 0 {
-                    return (0, 0.0);
+                    return (LaneMask::EMPTY, 0.0);
                 }
-                let mut decoders = [(0usize, 0.0); REQUEST_LANES];
+                let mut decoders = vec![(0usize, 0.0); decoder_count];
                 for (idx, &slot) in decoder_slots[..decoder_count].iter().enumerate() {
                     let r = self.slots[slot].request.as_ref().unwrap();
                     let val = if optimistic {
@@ -2611,10 +2611,10 @@ impl RequestScheduler {
                     };
                     decoders[idx] = (slot, val);
                 }
-                let mask = best_cohort::<REQUEST_LANES>(&decoders[..decoder_count], limit);
-                let expected = decoders[..decoder_count]
+                let mask = best_cohort(&decoders, limit);
+                let expected = decoders
                     .iter()
-                    .filter(|(s, _)| mask & (1 << s) != 0)
+                    .filter(|(s, _)| mask.contains(*s))
                     .map(|(_, v)| *v)
                     .sum::<f64>();
                 (mask, expected)
@@ -2626,7 +2626,7 @@ impl RequestScheduler {
                     .any(|&(b, w, smaller)| b == batch && w == width && smaller < prefill);
             if !skip_unmeasured_decode {
                 let (decode_mask, decode_expected) = score_decoders(decode_ns, batch);
-                if decode_mask != 0 {
+                if !decode_mask.is_empty() {
                     output.push(Candidate {
                         host_lengths: None,
                         draft_tokens: 0,
@@ -2650,7 +2650,7 @@ impl RequestScheduler {
             }
             let best_prompt = if variable_cost {
                 let pred = predictor.unwrap();
-                let mut best: Option<(usize, u64, u64, ValueRate)> = None;
+                let mut best: Option<(usize, LaneMask, u64, ValueRate)> = None;
                 for &(slot, work, start_pos) in &prefill_slots[..prefill_count] {
                     let slot_ns = pred.predict(work, start_pos);
                     let r = self.slots[slot].request.as_ref().unwrap();
@@ -2661,7 +2661,7 @@ impl RequestScheduler {
                         values[slot],
                     );
                     let (mut mask, mut expected) = score_decoders(slot_ns, batch - 1);
-                    mask |= 1 << slot;
+                    mask.insert(slot);
                     expected += prompt_value;
                     let rate = ValueRate::new(slot_ns, expected, age_price);
                     if best.is_none_or(|(best_slot, _, _, best_rate)| {
@@ -2691,7 +2691,7 @@ impl RequestScheduler {
                 }
                 best_value.map(|(slot, value)| {
                     let (mut mask, mut expected) = score_decoders(decode_ns, batch - 1);
-                    mask |= 1 << slot;
+                    mask.insert(slot);
                     expected += value;
                     (
                         slot,
@@ -2733,8 +2733,8 @@ impl RequestScheduler {
         self.candidates(&mut candidates, &values, age_price);
         let ordinary_count = self.prune_padding(&mut candidates);
         let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
-        let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
-        if self.is_unmeasured_candidate(ordinary) {
+        let ordinary = candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?.clone();
+        if self.is_unmeasured_candidate(&ordinary) {
             return self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Discovery);
         }
         if self.refresh_ready() {
@@ -2744,9 +2744,9 @@ impl RequestScheduler {
             let mut best: Option<(u64, cost::Key, Candidate)> = None;
             let mut choices = Vec::new();
             for (order, target) in targets {
-                if best.is_some_and(|(best_order, _, _)| best_order < order) { break; }
+                if best.as_ref().is_some_and(|(best_order, _, _)| *best_order < order) { break; }
                 choices.clear();
-                choices.extend(candidates.iter().copied().filter(|candidate| {
+                choices.extend(candidates.iter().filter(|candidate| {
                     if candidate.cost_key() != target {
                         return false;
                     }
@@ -2805,9 +2805,9 @@ impl RequestScheduler {
                     }
                     true
                 }));
-                if let Some(candidate) = choices.iter().copied().max_by(compare) {
-                    if best.is_none_or(|(_, _, previous)| compare(&candidate, &previous).is_gt()) {
-                        best = Some((order, target, candidate));
+                if let Some(&candidate) = choices.iter().max_by(|a, b| compare(a, b)) {
+                    if best.as_ref().is_none_or(|(_, _, previous)| compare(candidate, previous).is_gt()) {
+                        best = Some((order, target, candidate.clone()));
                     }
                 }
             }
@@ -2816,7 +2816,7 @@ impl RequestScheduler {
             }
         }
         if self.refresh.acceptance_ready() && self.speculative_fixed_width.is_none() {
-            if let Some(candidate) = self.acceptance_probe(ordinary, &values, age_price) {
+            if let Some(candidate) = self.acceptance_probe(&ordinary, &values, age_price) {
                 return self.available_plan(candidate, &values, age_price, log_scale, PlanOrigin::AcceptanceStart(ordinary.duration_ns));
             }
         }
@@ -2850,7 +2850,7 @@ impl RequestScheduler {
     pub(super) fn available_plan(
         &self,
         mut candidate: Candidate,
-        values: &[LaneValue; REQUEST_LANES],
+        values: &[LaneValue],
         age_price: f64,
         log_scale: f64,
         mut origin: PlanOrigin,
@@ -2876,7 +2876,7 @@ impl RequestScheduler {
                         )));
             if actual_work != work || kind_changed {
                 if let Some(resized) =
-                    self.resize_prefill(candidate, request, cut, values, age_price)
+                    self.resize_prefill(candidate.clone(), request, cut, values, age_price)
                 {
                     candidate = resized;
                     origin = if candidate.duration_ns == 0 {
@@ -2899,10 +2899,10 @@ impl RequestScheduler {
                 candidate.capacity,
                 candidate.packed_token_capacity,
             );
-            let host = candidate.host_lengths.unwrap_or([0; REQUEST_LANES]);
+            let host = candidate.host_lengths.as_deref().unwrap_or(&[]);
             let mut changed = false;
             let mut compatible = true;
-            let mut new_lengths = [0usize; REQUEST_LANES];
+            let mut new_lengths = vec![0usize; self.slots.len()];
             let mut new_work = 0usize;
             let mut new_value = 0.0f64;
             for slot in bits(candidate.mask) {
@@ -2911,7 +2911,7 @@ impl RequestScheduler {
                 let actual_work = self.prefill_work_through(request, lane_limit, cut);
                 let terminal_only =
                     self.prefill_requires_terminal_completion_for_age(request, cut, age_price);
-                if actual_work != host[slot] {
+                if actual_work != host.get(slot).copied().unwrap_or(0) {
                     changed = true;
                 }
                 if actual_work == 0
@@ -2935,10 +2935,10 @@ impl RequestScheduler {
             if matches!(origin, PlanOrigin::Ordinary | PlanOrigin::Discovery) {
                 if changed || !fits_packed {
                     if let Some(resized) =
-                        self.resize_packed_prefill(candidate, values, age_price)
+                        self.resize_packed_prefill(&candidate, values, age_price)
                     {
                         candidate = resized;
-                        origin = if self.is_unmeasured_candidate(candidate) {
+                        origin = if self.is_unmeasured_candidate(&candidate) {
                             PlanOrigin::Discovery
                         } else {
                             PlanOrigin::Ordinary
@@ -2967,11 +2967,11 @@ impl RequestScheduler {
 
     fn resize_packed_prefill(
         &self,
-        candidate: Candidate,
-        values: &[LaneValue; REQUEST_LANES],
+        candidate: &Candidate,
+        values: &[LaneValue],
         age_price: f64,
     ) -> Option<Candidate> {
-        let mut quoted_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+        let mut quoted_plans = vec![PrefillSlotPlan::default(); self.slots.len()];
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(request) = entry.request.as_ref() else {
                 continue;
@@ -3029,16 +3029,15 @@ impl RequestScheduler {
         let retained = self.prune_padding(&mut rebuilt);
         if let Some(best) = rebuilt[..retained]
             .iter()
-            .copied()
             .max_by(|a, b| self.compare_candidates(a, b))
         {
-            return Some(best);
+            return Some(best.clone());
         }
         let solo_retained = self.prune_padding(&mut solo);
         solo[..solo_retained]
             .iter()
-            .copied()
             .max_by(|a, b| self.compare_candidates(a, b))
+            .cloned()
     }
 
     fn resize_prefill(
@@ -3046,7 +3045,7 @@ impl RequestScheduler {
         mut candidate: Candidate,
         request: &LiveRequest,
         cut: Option<usize>,
-        values: &[LaneValue; REQUEST_LANES],
+        values: &[LaneValue],
         age_price: f64,
     ) -> Option<Candidate> {
         let mixed = candidate.kind == GraphKind::Mixed;
@@ -3097,7 +3096,7 @@ impl RequestScheduler {
         let mut expected = self.prefill_lane_value(request, kind, work, values[slot]);
         if mixed {
             let decode = if self.speculative_widths.is_empty() { GraphKind::Decode } else { GraphKind::Speculative };
-            expected += bits(candidate.mask & !(1 << slot)).map(|slot| {
+            expected += bits(candidate.mask.without(slot)).map(|slot| {
                 let r = self.slots[slot].request.as_ref().unwrap();
                 let tokens = self.lane_tokens(r, decode, candidate.capacity);
                 values[slot].decode(
@@ -3120,6 +3119,7 @@ impl RequestScheduler {
         log_scale: f64,
         origin: PlanOrigin,
     ) -> ScheduledPlan {
+        let cost_key = candidate.cost_key();
         let lengths = (candidate.packed_token_capacity != 0).then(||
             candidate.host_lengths.unwrap_or_else(||
                 self.round_lengths_optimistic(candidate.mask, candidate.batch, candidate.draft_tokens,
@@ -3160,7 +3160,7 @@ impl RequestScheduler {
             checkpoint_plans: Vec::new(),
             cold_seed_prefill: candidate.cold_seed_prefill && origin == PlanOrigin::Discovery,
             origin,
-            selected_cost: self.selected_cost(candidate.cost_key()),
+            selected_cost: self.selected_cost(cost_key),
             owner: self.plan_owner.clone(),
             epochs,
             estimated_duration_ns: candidate.duration_ns,
@@ -3174,7 +3174,7 @@ impl RequestScheduler {
                     prefill_capacity: candidate.prefill_capacity,
                     prefill_row: candidate
                         .prefill_slot
-                        .map(|s| (candidate.mask & ((1u64 << s) - 1)).count_ones() as usize),
+                        .map(|s| candidate.mask.count_before(s)),
                     speculative: !self.speculative_widths.is_empty(),
                 }),
                 lanes,
@@ -3844,9 +3844,9 @@ impl RequestScheduler {
             .map(|(_, _, _, slot, tokens)| (slot, tokens))
             .collect();
         selected_slots.sort_by_key(|&(slot, _)| slot);
-        let mut mask = 0u64;
+        let mut mask = LaneMask::EMPTY;
         for &(slot, _) in &selected_slots {
-            mask |= 1u64 << slot;
+            mask.insert(slot);
         }
         if selected_slots.is_empty() {
             return None;
@@ -4013,27 +4013,27 @@ impl RequestScheduler {
                             && self.request_kind(r) == Some(expected)
                             && request.is_none_or(|h| h == r.handle)
                     })
-                    .map(|_| 1u64 << slot)
+                    .map(|_| slot)
             })
-            .fold(0, |a, b| a | b);
+            .collect();
         let mut candidates = Vec::new();
         let discovery = cost::PrefillDiscoveryAvailability::default();
         if kind.is_prefill() {
-            let mut prefill_plans = [PrefillSlotPlan::default(); REQUEST_LANES];
+            let mut prefill_plans = vec![PrefillSlotPlan::default(); self.slots.len()];
             for &capacity in self.prefill_catalog(kind) {
                 self.add_prefill_candidate(
                     &mut candidates, kind, capacity, mask, &values, age_price, discovery, &mut prefill_plans,
                 );
             }
         } else {
-            let mut curves = CurveCache::new(false);
+            let mut curves = CurveCache::with_slots(false, self.slots.len());
             for &batch in self.costs.batches(kind) {
                 self.add_candidate(
                     &mut candidates, kind, batch, 1, mask, &values, age_price, discovery, &mut curves,
                 );
             }
         }
-        let candidate = *candidates
+        let candidate = candidates
             .iter()
             .max_by(|a, b| {
                 a.rate
@@ -4041,8 +4041,9 @@ impl RequestScheduler {
                     .then(a.mask.count_ones().cmp(&b.mask.count_ones()))
                     .then(b.batch.cmp(&a.batch))
             })
-            .expect("requested lifecycle operation must be feasible");
-        let origin = if self.is_unmeasured_candidate(candidate) { PlanOrigin::Discovery } else { PlanOrigin::Ordinary };
+            .expect("requested lifecycle operation must be feasible")
+            .clone();
+        let origin = if self.is_unmeasured_candidate(&candidate) { PlanOrigin::Discovery } else { PlanOrigin::Ordinary };
         self.materialize(candidate, scale, origin)
     }
 }
@@ -4057,15 +4058,8 @@ pub(super) fn terminal_cleanup(request: &LiveRequest) -> bool {
         })
 }
 
-pub(super) fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let slot = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        Some(slot)
-    })
+pub(super) fn bits(mask: LaneMask) -> impl Iterator<Item = usize> {
+    mask.iter()
 }
 
 pub(super) fn scratch() -> std::cell::RefCell<Vec<Candidate>> {

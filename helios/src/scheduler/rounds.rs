@@ -331,7 +331,7 @@ impl Forecast {
 }
 
 pub(super) struct Forecasts {
-    requests: [Option<Forecast>; REQUEST_LANES],
+    requests: Vec<Option<Forecast>>,
     pub(super) population: Vec<f32>,
     population_weight: Vec<f32>,
     calibration: Vec<DepthCalibration>,
@@ -339,14 +339,19 @@ pub(super) struct Forecasts {
 }
 
 impl Forecasts {
+    #[cfg(test)]
     pub(super) fn new(token_capacity: usize) -> Self {
+        Self::with_slots(token_capacity, REQUEST_LANES)
+    }
+
+    pub(super) fn with_slots(token_capacity: usize, slots: usize) -> Self {
         let depths = token_capacity - 1;
         let population: Vec<f32> = (0..depths)
             .map(|i| 0.5f32.powi(i as i32 + 1)).collect();
         let population_weight = vec![POPULATION_PRIOR_WEIGHT; depths];
         let calibration = vec![DepthCalibration::new(0.5); depths];
         Self {
-            requests: std::array::from_fn(|_| None),
+            requests: (0..slots).map(|_| None).collect(),
             population,
             population_weight,
             calibration,
@@ -454,12 +459,12 @@ impl Forecasts {
 
 pub(super) struct HostPrefixRanking {
     probabilities: Vec<Vec<f64>>,
-    ranks_by_slot: [Vec<usize>; REQUEST_LANES],
+    ranks_by_slot: Vec<Vec<usize>>,
     slots_by_rank: Vec<usize>,
 }
 
 impl HostPrefixRanking {
-    pub(super) fn extend_cohort(&self, slot: usize, lengths: &mut [usize; REQUEST_LANES],
+    pub(super) fn extend_cohort(&self, slot: usize, lengths: &mut [usize],
         frontier: &mut std::collections::BinaryHeap<usize>, draft_budget: usize) {
         lengths[slot] = 1;
         for &rank in &self.ranks_by_slot[slot] {
@@ -526,19 +531,19 @@ impl RequestScheduler {
             (b, d, w, p) == (batch, drafts, width, packed) && allocation == crate::execution::PrefixAllocation::Gpu)
     }
 
-    fn round_ceilings(&self, mask: u64, drafts: usize, width: usize) -> [usize; REQUEST_LANES] {
-        std::array::from_fn(|slot| {
-            if mask & (1 << slot) == 0 { 0 } else {
+    fn round_ceilings(&self, mask: LaneMask, drafts: usize, width: usize) -> Vec<usize> {
+        (0..self.slots.len()).map(|slot| {
+            if !mask.contains(slot) { 0 } else {
                 self.speculative_tokens(self.slots[slot].request.as_ref().unwrap(), width.min(drafts + 1))
             }
-        })
+        }).collect()
     }
 
-    pub(super) fn round_lengths(&self, mask: u64, batch: usize, drafts: usize, width: usize, packed: usize) -> [usize; REQUEST_LANES] {
+    pub(super) fn round_lengths(&self, mask: LaneMask, batch: usize, drafts: usize, width: usize, packed: usize) -> Vec<usize> {
         self.round_lengths_optimistic(mask, batch, drafts, width, packed, false)
     }
 
-    pub(super) fn round_lengths_optimistic(&self, mask: u64, batch: usize, drafts: usize, width: usize, packed: usize, optimistic: bool) -> [usize; REQUEST_LANES] {
+    pub(super) fn round_lengths_optimistic(&self, mask: LaneMask, batch: usize, drafts: usize, width: usize, packed: usize, optimistic: bool) -> Vec<usize> {
         let ceilings = self.round_ceilings(mask, drafts, width);
         if self.gpu_prefix_allocation(batch, drafts, width, packed)
             || self.speculative_fixed_width.is_some() || ceilings.iter().sum::<usize>() <= packed {
@@ -548,14 +553,15 @@ impl RequestScheduler {
         self.prefix_lengths_with_values(mask, batch, drafts, width, packed, true, &values, optimistic)
     }
 
-    pub(super) fn estimated_round_lengths(&self, mask: u64, batch: usize, drafts: usize, width: usize, packed: usize, optimistic: bool) -> [usize; REQUEST_LANES] {
+    pub(super) fn estimated_round_lengths(&self, mask: LaneMask, batch: usize, drafts: usize, width: usize, packed: usize, optimistic: bool) -> Vec<usize> {
         let (values, _, _) = self.lane_values(self.window_remaining().unwrap_or(0));
         self.prefix_lengths_with_values(mask, batch, drafts, width, packed, false, &values, optimistic)
     }
 
-    pub(super) fn prefix_lengths_with_values(&self, mask: u64, batch: usize, drafts: usize, width: usize, packed: usize,
-        preserve_gpu_ceilings: bool, values: &[LaneValue; REQUEST_LANES], optimistic: bool) -> [usize; REQUEST_LANES] {
-        let mut lengths = [0; REQUEST_LANES];
+    pub(super) fn prefix_lengths_with_values(&self, mask: LaneMask, batch: usize, drafts: usize, width: usize, packed: usize,
+        preserve_gpu_ceilings: bool, values: &[LaneValue], optimistic: bool) -> Vec<usize> {
+        let lanes = self.slots.len();
+        let mut lengths = vec![0; lanes];
         let ceiling = self.round_ceilings(mask, drafts, width);
         let gpu = self.gpu_prefix_allocation(batch, drafts, width, packed);
         if (gpu && preserve_gpu_ceilings) || (!gpu && self.speculative_fixed_width.is_some())
@@ -563,8 +569,8 @@ impl RequestScheduler {
         for slot in bits(mask) { lengths[slot] = 1; }
         let remaining = packed.saturating_sub(mask.count_ones() as usize);
         if remaining == 0 { return lengths; }
-        let probabilities: [Vec<f64>; REQUEST_LANES] = std::array::from_fn(|slot| {
-            if mask & (1 << slot) == 0 { return Vec::new(); }
+        let probabilities: Vec<Vec<f64>> = (0..lanes).map(|slot| {
+            if !mask.contains(slot) { return Vec::new(); }
             let request = self.slots[slot].request.as_ref().unwrap();
             if gpu { self.speculative_curve(request, optimistic) }
             else {
@@ -575,7 +581,7 @@ impl RequestScheduler {
                         powered * values[slot].output_token
                     }).collect()
             }
-        });
+        }).collect();
         let mut positions = Vec::new();
         for slot in bits(mask) {
             for depth in 0..ceiling[slot].saturating_sub(1) {
@@ -590,8 +596,9 @@ impl RequestScheduler {
     }
 
     pub(super) fn host_prefix_ranking(&self, available: &[usize], drafts: usize, width: usize,
-        values: &[LaneValue; REQUEST_LANES], optimistic: bool) -> HostPrefixRanking {
-        let mut probabilities = vec![vec![0.0; self.capabilities.completion_token_capacity - 1]; REQUEST_LANES];
+        values: &[LaneValue], optimistic: bool) -> HostPrefixRanking {
+        let lanes = self.slots.len();
+        let mut probabilities = vec![vec![0.0; self.capabilities.completion_token_capacity - 1]; lanes];
         let mut scores = Vec::new();
         for &slot in available {
             let request = self.slots[slot].request.as_ref().unwrap();
@@ -608,7 +615,7 @@ impl RequestScheduler {
             }
         }
         rank_prefixes(&mut scores);
-        let mut ranks_by_slot = std::array::from_fn(|_| Vec::new());
+        let mut ranks_by_slot = vec![Vec::new(); lanes];
         let mut slots_by_rank = Vec::with_capacity(scores.len());
         for (rank, &(_, _, slot)) in scores.iter().enumerate() {
             ranks_by_slot[slot].push(rank);
@@ -784,20 +791,20 @@ impl RequestScheduler {
 
 impl RequestScheduler {
     fn fixed_round_candidate(&self, shape: &cost::PackedRoundShape, prefixes: &[(usize, usize, f64)],
-        values: &[LaneValue; REQUEST_LANES], age: f64) -> Option<Candidate> {
+        values: &[LaneValue], age: f64) -> Option<Candidate> {
         let offers: Vec<_> = prefixes.iter().filter_map(|&(slot, length, expected)| {
             (length != 0 && length <= shape.tokens).then(||
                 (slot, length, values[slot].decode(expected, shape.nanos as f64 / 1e6)))
         }).collect();
         let &(_, first_length, _) = offers.first()?;
         let scores: Vec<_> = offers.iter().map(|&(slot, _, value)| (slot, value)).collect();
-        let unconstrained = best_cohort::<REQUEST_LANES>(&scores, shape.batch);
-        let full_rows: usize = offers.iter().filter(|&&(slot, _, _)| unconstrained & (1 << slot) != 0)
+        let unconstrained = best_cohort(&scores, shape.batch);
+        let full_rows: usize = offers.iter().filter(|&&(slot, _, _)| unconstrained.contains(slot))
             .map(|offer| offer.1).sum();
         let mask = if full_rows <= shape.tokens {
             unconstrained
         } else if offers.iter().all(|&(_, length, _)| length == first_length) {
-            best_cohort::<REQUEST_LANES>(&scores, shape.batch.min(shape.tokens / first_length))
+            best_cohort(&scores, shape.batch.min(shape.tokens / first_length))
         } else {
             let budget = shape.tokens.min(offers.iter().map(|offer| offer.1).sum());
             let mut lengths: Vec<_> = offers.iter().map(|offer| offer.1).collect();
@@ -813,7 +820,7 @@ impl RequestScheduler {
             let stride = budget + 1;
             let layers = if cardinality { count + 1 } else { 1 };
             let mut states = vec![None; layers * stride];
-            states[0] = Some((0.0, 0u64));
+            states[0] = Some((0.0, LaneMask::EMPTY));
             let maximum_length = offers.iter().map(|offer| offer.1).max().unwrap();
             for (index, &(slot, length, value)) in offers.iter().enumerate() {
                 let first = usize::from(cardinality);
@@ -824,9 +831,9 @@ impl RequestScheduler {
                     let upper = budget.min(length + if cardinality { previous * maximum_length } else { budget });
                     for rows in (lower..=upper).rev() {
                         let Some((before, mask)) = states[previous * stride + rows - length] else { continue; };
-                        let candidate = (before + value, mask | (1 << slot));
+                        let candidate = (before + value, mask.with(slot));
                         let destination = &mut states[lanes * stride + rows];
-                        if destination.is_none_or(|old: (f64, u64)| candidate.0 > old.0
+                        if destination.is_none_or(|old: (f64, LaneMask)| candidate.0 > old.0
                             || candidate.0 == old.0 && (candidate.1.count_ones() > old.1.count_ones()
                                 || candidate.1.count_ones() == old.1.count_ones() && candidate.1 < old.1)) {
                             *destination = Some(candidate);
@@ -837,12 +844,12 @@ impl RequestScheduler {
             states.into_iter().flatten().max_by(|a, b| a.0.total_cmp(&b.0)
                 .then(a.1.count_ones().cmp(&b.1.count_ones())).then(b.1.cmp(&a.1)))?.1
         };
-        if mask == 0 { return None; }
-        let value = offers.iter().filter(|&&(slot, _, _)| mask & (1 << slot) != 0)
+        if mask.is_empty() { return None; }
+        let value = offers.iter().filter(|&&(slot, _, _)| mask.contains(slot))
             .map(|offer| offer.2).sum();
-        let mut host_lengths = [0; REQUEST_LANES];
+        let mut host_lengths = vec![0; self.slots.len()];
         for &(slot, length, _) in &offers {
-            if mask & (1 << slot) != 0 { host_lengths[slot] = length; }
+            if mask.contains(slot) { host_lengths[slot] = length; }
         }
         Some(Candidate { host_lengths: Some(host_lengths), draft_tokens: shape.drafts, kind: GraphKind::Speculative,
             mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
@@ -852,14 +859,14 @@ impl RequestScheduler {
 
     #[cfg(test)]
     pub(super) fn packed_round_candidates(&self, output: &mut Vec<Candidate>,
-        values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool) {
-        let mut curves = CurveCache::new(optimistic);
+        values: &[LaneValue], age: f64, optimistic: bool) {
+        let mut curves = CurveCache::with_slots(optimistic, self.slots.len());
         self.packed_round_candidates_with_curves(output, values, age, optimistic, &mut curves);
     }
 
     /// Price packed speculative rounds while reusing per-lane powered curves for the same `optimistic` mode.
     pub(super) fn packed_round_candidates_with_curves(&self, output: &mut Vec<Candidate>,
-        values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool, curves: &mut CurveCache) {
+        values: &[LaneValue], age: f64, optimistic: bool, curves: &mut CurveCache) {
         let available: Vec<_> = self.slots.iter().enumerate().filter_map(|(slot, entry)| {
             let request = entry.request.as_ref()?;
             (request.phase == RequestPhase::Decode && self.eligible(request)).then_some(slot)
@@ -918,7 +925,7 @@ impl RequestScheduler {
                     score * values[slot].output_token).collect();
                 let slot_prices: Vec<_> = scores.iter().map(|&(_, _, slot)|
                     values[slot].output_token).collect();
-                let mut ranks: [Vec<usize>; REQUEST_LANES] = std::array::from_fn(|_| Vec::new());
+                let mut ranks: Vec<Vec<usize>> = vec![Vec::new(); self.slots.len()];
                 for (rank, &(_, _, slot)) in scores.iter().enumerate() { ranks[slot].push(rank); }
                 let surplus = if self.gpu_confidence() {
                     self.forecasts.surplus_table(depth_cap)
@@ -935,9 +942,10 @@ impl RequestScheduler {
                     self.host_prefix_ranking(&available, shape.drafts, shape.width, values, optimistic)))
             };
             let nanos = shape.nanos;
-            let mut base = [0.0; REQUEST_LANES];
-            let mut full = [0.0; REQUEST_LANES];
-            let mut limits = [0; REQUEST_LANES];
+            let lane_slots = self.slots.len();
+            let mut base = vec![0.0; lane_slots];
+            let mut full = vec![0.0; lane_slots];
+            let mut limits = vec![0; lane_slots];
             for &slot in &available {
                 let request = self.slots[slot].request.as_ref().unwrap();
                 base[slot] = values[slot].decode(1.0, nanos as f64 / 1e6);
@@ -945,7 +953,7 @@ impl RequestScheduler {
                     .map(|&rank| gains[rank]).sum::<f64>();
                 limits[slot] = self.speculative_tokens(request, (shape.drafts + 1).min(shape.width));
             }
-            let mut best: Option<(u64, f64, Option<[usize; REQUEST_LANES]>)> = None;
+            let mut best: Option<(LaneMask, f64, Option<Vec<usize>>)> = None;
             // Alternate bounded orderings expose long useful prefixes, delivery
             // fairness, and short tails. Every cohort is priced by its causal
             // prefix allocation and the full measured physical B/D/W/P round.
@@ -962,13 +970,13 @@ impl RequestScheduler {
                 }
                 order.sort_unstable_by(rank);
                 frontier.clear();
-                let mut host_lengths = [0; REQUEST_LANES];
+                let mut host_lengths = vec![0; lane_slots];
                 // A lane's value changes only when its host prefix length does.
-                let mut lane_terms = [(0, 0.0); REQUEST_LANES];
+                let mut lane_terms = vec![(0, 0.0); lane_slots];
                 let (mut mask, mut pending_value, mut draft_value, mut draft_cap, mut total_ceiling_drafts) =
-                    (0u64, 0., 0., 0., 0usize);
+                    (LaneMask::EMPTY, 0., 0., 0., 0usize);
                 for (count, &(slot, _)) in order.iter().take(shape.batch.min(shape.tokens)).enumerate() {
-                    mask |= 1 << slot;
+                    mask.insert(slot);
                     pending_value += base[slot];
                     let value = if let Some(ranking) = &host_ranking {
                         ranking.extend_cohort(slot, &mut host_lengths, &mut frontier, shape.tokens - count - 1);
@@ -1006,11 +1014,11 @@ impl RequestScheduler {
                         };
                         pending_value + effective_draft
                     };
-                    if best.is_none_or(|(old_mask, old_value, _)|
-                        value > old_value || (value == old_value &&
+                    if best.as_ref().is_none_or(|(old_mask, old_value, _)|
+                        value > *old_value || (value == *old_value &&
                             (mask.count_ones(), std::cmp::Reverse(mask)) >
-                            (old_mask.count_ones(), std::cmp::Reverse(old_mask)))) {
-                        best = Some((mask, value, host_ranking.as_ref().map(|_| host_lengths)));
+                            (old_mask.count_ones(), std::cmp::Reverse(*old_mask)))) {
+                        best = Some((mask, value, host_ranking.as_ref().map(|_| host_lengths.clone())));
                     }
                 }
             }

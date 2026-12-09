@@ -17,7 +17,7 @@ use std::{
 
 use crate::{
     Error, Result,
-    execution::{CollectiveClass, ExecutionManifest, GraphKind, SamplingMode},
+    execution::{CollectiveClass, ExecutionManifest, GraphKind, LaneMask, SamplingMode},
     model::ParallelismContract,
 };
 
@@ -498,25 +498,72 @@ pub(crate) enum NarrowStep {
     },
 }
 
-/// Unanimous cross-rank cancellation bitmasks across active slots and deferred FIFO queues.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Unanimous cross-rank cancellation bitsets across active slots and deferred FIFO queues.
+///
+/// Backed by lazily grown 64-bit word vectors so common cycles with zero cancellations perform
+/// no heap allocation while arbitrarily wide active cohorts and deferred queues never truncate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NarrowCancelMasks {
-    pub active: u64,
-    pub parked: u64,
-    pub pending: u64,
+    pub active: Vec<u64>,
+    pub parked: Vec<u64>,
+    pub pending: Vec<u64>,
 }
 
 impl NarrowCancelMasks {
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    pub fn any(self) -> bool {
-        (self.active | self.parked | self.pending) != 0
+    pub fn set_word_bit(words: &mut Vec<u64>, index: usize) {
+        let word = index / 64;
+        if words.len() <= word {
+            words.resize(word + 1, 0);
+        }
+        words[word] |= 1u64 << (index % 64);
     }
 
-    fn bit_or(self, other: Self) -> Self {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn has_word_bit(words: &[u64], index: usize) -> bool {
+        words
+            .get(index / 64)
+            .is_some_and(|word| (*word & (1u64 << (index % 64))) != 0)
+    }
+
+    fn count_words(words: &[u64]) -> usize {
+        words.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    fn or_words(left: &[u64], right: &[u64]) -> Vec<u64> {
+        let len = left.len().max(right.len());
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(left.get(i).copied().unwrap_or(0) | right.get(i).copied().unwrap_or(0));
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn from_u64(active: u64, parked: u64, pending: u64) -> Self {
+        let wrap = |word: u64| if word == 0 { Vec::new() } else { vec![word] };
         Self {
-            active: self.active | other.active,
-            parked: self.parked | other.parked,
-            pending: self.pending | other.pending,
+            active: wrap(active),
+            parked: wrap(parked),
+            pending: wrap(pending),
+        }
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn any(&self) -> bool {
+        self.active.iter().any(|&w| w != 0)
+            || self.parked.iter().any(|&w| w != 0)
+            || self.pending.iter().any(|&w| w != 0)
+    }
+
+    fn bit_or(&self, other: &Self) -> Self {
+        Self {
+            active: Self::or_words(&self.active, &other.active),
+            parked: Self::or_words(&self.parked, &other.parked),
+            pending: Self::or_words(&self.pending, &other.pending),
         }
     }
 }
@@ -525,7 +572,7 @@ impl NarrowCancelMasks {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NarrowReservationPressure {
     /// Active growable decode slots whose next decode horizon exceeds `limits.pages`.
-    pub finish_early_mask: u64,
+    pub finish_early_mask: LaneMask,
     /// True when at least one active growable decode slot fits within `limits.pages` but still
     /// lacks enough free or reclaimable unpinned pages for its next decode horizon.
     pub starved: bool,
@@ -545,7 +592,7 @@ impl NarrowReservationPressure {
 #[cfg_attr(not(feature = "server"), allow(dead_code))]
 pub(crate) enum NarrowPressureAction {
     /// Finish the masked decoding slots early without preemption because they exceed `limits.pages`.
-    FinishEarly(u64),
+    FinishEarly(LaneMask),
     /// Preempt and park the agreed newest preemptable decode slot so its backing pages release.
     PreemptSlot(u32),
 }
@@ -1184,13 +1231,13 @@ impl DpEpCoordinator {
             }
             let cancels = statuses
                 .iter()
-                .fold(NarrowCancelMasks::default(), |acc, s| acc.bit_or(s.cancels));
+                .fold(NarrowCancelMasks::default(), |acc, s| acc.bit_or(&s.cancels));
             let pressure = statuses
                 .iter()
                 .fold(NarrowReservationPressure::default(), |acc, s| {
                     acc.bit_or(s.pressure)
                 });
-            let pressure_action = if pressure.finish_early_mask != 0 {
+            let pressure_action = if !pressure.finish_early_mask.is_empty() {
                 Some(NarrowPressureAction::FinishEarly(pressure.finish_early_mask))
             } else if pressure.starved {
                 let Some(slot) = expected_newest_decode else {
@@ -1208,13 +1255,13 @@ impl DpEpCoordinator {
             let surviving = NarrowSurvivingCounts {
                 active: expected_counts
                     .0
-                    .saturating_sub(cancels.active.count_ones() as usize),
+                    .saturating_sub(NarrowCancelMasks::count_words(&cancels.active)),
                 parked: expected_counts
                     .1
-                    .saturating_sub(cancels.parked.count_ones() as usize),
+                    .saturating_sub(NarrowCancelMasks::count_words(&cancels.parked)),
                 pending: expected_counts
                     .2
-                    .saturating_sub(cancels.pending.count_ones() as usize),
+                    .saturating_sub(NarrowCancelMasks::count_words(&cancels.pending)),
             };
             let rank0_step = statuses[0].proposed_step.take().unwrap_or(NarrowStep::Idle);
             let decision = if stop.load(Ordering::Acquire) {
@@ -2568,11 +2615,11 @@ mod tests {
                     active_count: 3,
                     parked_count: 1,
                     pending_count: 1,
-                    cancels: NarrowCancelMasks {
-                        active: if rank == 2 { 1 << 1 } else { 0 },
-                        parked: if rank == 1 { 1 } else { 0 },
-                        pending: if rank == 3 { 1 } else { 0 },
-                    },
+                    cancels: NarrowCancelMasks::from_u64(
+                        if rank == 2 { 1 << 1 } else { 0 },
+                        if rank == 1 { 1 } else { 0 },
+                        if rank == 3 { 1 } else { 0 },
+                    ),
                     retry_deferred: false,
                     proposed_step: Some(NarrowStep::Idle),
                     ..Default::default()
@@ -2589,16 +2636,12 @@ mod tests {
                 .1
             }));
         }
-        let expected_cancels = NarrowCancelMasks {
-            active: 1 << 1,
-            parked: 1,
-            pending: 1,
-        };
+        let expected_cancels = NarrowCancelMasks::from_u64(1 << 1, 1, 1);
         for h in handles {
             assert_eq!(
                 h.join().unwrap(),
                 NarrowCycleDecision::TransitionToWide {
-                    cancels: expected_cancels,
+                    cancels: expected_cancels.clone(),
                 }
             );
         }
@@ -2895,11 +2938,11 @@ mod tests {
                             active_count: 2,
                             parked_count: 1,
                             pending_count: 0,
-                            cancels: NarrowCancelMasks {
-                                active: if r == (round % 3) { 1 } else { 0 },
-                                parked: 0,
-                                pending: 0,
-                            },
+                            cancels: NarrowCancelMasks::from_u64(
+                                if r == (round % 3) { 1 } else { 0 },
+                                0,
+                                0,
+                            ),
                             retry_deferred: false,
                             proposed_step: Some(NarrowStep::Idle),
                             ..Default::default()
@@ -3185,12 +3228,20 @@ mod tests {
         };
         let none = NarrowReservationPressure::default();
         let starved = NarrowReservationPressure {
-            finish_early_mask: 0,
+            finish_early_mask: LaneMask::default(),
             starved: true,
         };
         let finish0 = NarrowReservationPressure {
-            finish_early_mask: 1,
+            finish_early_mask: LaneMask::default().with(0),
             starved: false,
+        };
+        let finish130 = NarrowReservationPressure {
+            finish_early_mask: LaneMask::default().with(130),
+            starved: false,
+        };
+        let finish255 = NarrowReservationPressure {
+            finish_early_mask: LaneMask::default().with(255),
+            starved: true,
         };
         for out in run_pressure([none, starved, none], Some(1)) {
             assert_eq!(
@@ -3204,7 +3255,17 @@ mod tests {
             assert_eq!(
                 out.unwrap().1,
                 NarrowCycleDecision::RelievePressure {
-                    action: NarrowPressureAction::FinishEarly(1),
+                    action: NarrowPressureAction::FinishEarly(LaneMask::default().with(0)),
+                }
+            );
+        }
+        for out in run_pressure([finish130, none, finish255], Some(1)) {
+            assert_eq!(
+                out.unwrap().1,
+                NarrowCycleDecision::RelievePressure {
+                    action: NarrowPressureAction::FinishEarly(
+                        LaneMask::default().with(130).with(255),
+                    ),
                 }
             );
         }
@@ -3305,5 +3366,29 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(500)).unwrap().is_err());
         waiter.join().unwrap();
         assert!(prep_coord.is_aborted().is_some());
+    }
+
+    #[test]
+    fn narrow_cancel_masks_preserve_indices_above_64_without_empty_alloc() {
+        let empty = NarrowCancelMasks::default();
+        assert!(!empty.any());
+        assert_eq!(empty.active.capacity(), 0);
+        assert_eq!(empty.parked.capacity(), 0);
+        assert_eq!(empty.pending.capacity(), 0);
+
+        let mut m0 = NarrowCancelMasks::default();
+        NarrowCancelMasks::set_word_bit(&mut m0.active, 130);
+        let mut m1 = NarrowCancelMasks::default();
+        NarrowCancelMasks::set_word_bit(&mut m1.parked, 70);
+        NarrowCancelMasks::set_word_bit(&mut m1.pending, 520);
+        let merged = m0.bit_or(&m1);
+        assert!(merged.any());
+        assert!(NarrowCancelMasks::has_word_bit(&merged.active, 130));
+        assert!(NarrowCancelMasks::has_word_bit(&merged.parked, 70));
+        assert!(NarrowCancelMasks::has_word_bit(&merged.pending, 520));
+        assert!(!NarrowCancelMasks::has_word_bit(&merged.active, 2));
+        assert_eq!(NarrowCancelMasks::count_words(&merged.active), 1);
+        assert_eq!(NarrowCancelMasks::count_words(&merged.parked), 1);
+        assert_eq!(NarrowCancelMasks::count_words(&merged.pending), 1);
     }
 }

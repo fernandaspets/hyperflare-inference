@@ -33,7 +33,7 @@ use crate::cache::{
     Lookup, PageId, PrefixCheckpointCache, PrefixHistory, PrefixKey, Publication, PublishResult,
     Reclaimable, SnapshotId, StateSnapshot, RetentionRole, RetentionRank,
 };
-use crate::execution::{CompletionRecord, GraphKind, REQUEST_LANES};
+use crate::execution::{CompletionRecord, GraphKind, LaneMask, REQUEST_LANES};
 use flare_selene::{InboundTicket, PublishedCheckpoint};
 use crate::{Result, Shutdown};
 
@@ -646,8 +646,8 @@ struct Submission {
     step: ScheduledStep,
     expected_finish_ns: u64,
     estimated_duration_ns: u64,
-    participants: [Option<service::ServiceParticipant>; REQUEST_LANES],
-    expected_tokens: [f64; REQUEST_LANES],
+    participants: Vec<Option<service::ServiceParticipant>>,
+    expected_tokens: Vec<f64>,
     origin: PlanOrigin,
     timing: SubmittedTiming,
     cold_seed_prefill: bool,
@@ -814,7 +814,7 @@ pub struct RequestScheduler {
 #[cfg(feature = "server")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReservationPressure {
-    pub finish_early_mask: u64,
+    pub finish_early_mask: LaneMask,
     pub starved: bool,
 }
 
@@ -875,7 +875,7 @@ impl RequestScheduler {
             limits.snapshots,
             capabilities.page_tokens,
         )?;
-        let forecasts = rounds::Forecasts::new(capabilities.completion_token_capacity);
+        let forecasts = rounds::Forecasts::with_slots(capabilities.completion_token_capacity, limits.max_active);
         Ok(Self {
             plan_owner: Arc::new(()),
             limits,
@@ -1375,7 +1375,7 @@ impl RequestScheduler {
         self.costs
             .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
         // Each graph contributes at most one candidate per request slot.
-        self.candidates = std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * REQUEST_LANES));
+        self.candidates = std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * self.slots.len()));
         if !self.speculative_widths.is_empty() && self.speculative_catalog.is_empty() {
             self.refresh_speculative_catalog();
         }
@@ -1438,7 +1438,7 @@ impl RequestScheduler {
         self.costs
             .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
         self.candidates =
-            std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * REQUEST_LANES));
+            std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * self.slots.len()));
         *self.checkpoint_selections.borrow_mut() = None;
         Ok(())
     }
@@ -1486,15 +1486,15 @@ impl RequestScheduler {
                     pressure.starved = true;
                 }
             } else if request.pending == 0 {
-                if slot >= u64::BITS as usize {
+                if slot >= REQUEST_LANES {
                     return Err(crate::Error::execution(
                         crate::ExecutionError::State,
                         format!(
-                            "coordinated early finish slot {slot} exceeds 64-slot narrow control mask"
+                            "coordinated early finish slot {slot} exceeds {REQUEST_LANES}-slot narrow control mask"
                         ),
                     ));
                 }
-                pressure.finish_early_mask |= 1u64 << slot;
+                pressure.finish_early_mask.insert(slot);
             }
         }
         Ok(pressure)
@@ -1506,7 +1506,7 @@ impl RequestScheduler {
     #[cfg(feature = "server")]
     pub(crate) fn apply_coordinated_pressure(
         &mut self,
-        finish_early_mask: u64,
+        finish_early_mask: LaneMask,
         preempt_slot: Option<u32>,
     ) -> Result<()> {
         let decode_handle = |slots: &[Slot], slot: usize, action: &str| -> Result<RequestHandle> {
@@ -1528,11 +1528,8 @@ impl RequestScheduler {
                     )
                 })
         };
-        if finish_early_mask != 0 {
-            for slot in 0..u64::BITS as usize {
-                if finish_early_mask & (1u64 << slot) == 0 {
-                    continue;
-                }
+        if !finish_early_mask.is_empty() {
+            for slot in finish_early_mask.iter() {
                 let handle = decode_handle(&self.slots, slot, "early finish")?;
                 self.finish_early(handle, false)?;
             }
@@ -3169,16 +3166,17 @@ impl RequestScheduler {
         }
         let expected_lengths = (step.kind == GraphKind::Speculative && self.gpu_prefix_allocation(step.batch_capacity,
             step.draft_tokens, step.token_capacity, step.packed_token_capacity)).then(|| {
-            let mask = step.lanes.iter().fold(0, |mask, lane| mask | 1 << lane.request.slot);
+            let mask: LaneMask = step.lanes.iter().map(|lane| lane.request.slot as usize).collect();
             self.estimated_round_lengths(mask, step.batch_capacity, step.draft_tokens, step.token_capacity, step.packed_token_capacity, false)
         });
-        let expected_tokens = std::array::from_fn(|slot| step.lanes.iter().enumerate()
-            .find(|(_, lane)| lane.request.slot as usize == slot).map_or(0.0, |(row, lane)| {
-                if step.lane_kind(row) == GraphKind::Speculative {
-                    self.expected_speculative_tokens(self.request(lane.request).unwrap(), expected_lengths.as_ref().map_or(lane.tokens, |lengths| lengths[slot]))
-                } else if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume) { 1.0 }
-                else if step.lane_kind(row).is_prefill() { lane.tokens as f64 } else { 0.0 }
-            }));
+        let mut expected_tokens = vec![0.0; self.slots.len()];
+        for (row, lane) in step.lanes.iter().enumerate() {
+            let slot = lane.request.slot as usize;
+            expected_tokens[slot] = if step.lane_kind(row) == GraphKind::Speculative {
+                self.expected_speculative_tokens(self.request(lane.request).unwrap(), expected_lengths.as_ref().map_or(lane.tokens, |lengths| lengths[slot]))
+            } else if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume) { 1.0 }
+            else if step.lane_kind(row).is_prefill() { lane.tokens as f64 } else { 0.0 };
+        }
         let participants = self.service_participants();
         let submitted_timing = SubmittedTiming {
             retained_ns: plan.selected_cost.retained_ns,
@@ -3469,7 +3467,7 @@ impl RequestScheduler {
         let collect_calibration = confidence.is_some() && gpu_confidence;
         let mut population = Vec::new();
         let mut calibration = Vec::new();
-        let mut useful_tokens = [0u64; REQUEST_LANES];
+        let mut useful_tokens = vec![0u64; self.slots.len()];
         let mut generated = Vec::new();
         let mut boundaries = Vec::new();
         let mut captures = Vec::new();

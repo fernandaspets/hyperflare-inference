@@ -1375,11 +1375,12 @@ impl ModelRuntime {
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_finished = finished.clone();
         let mut metrics =
-            super::metrics::Metrics::new(
+            super::metrics::Metrics::with_request_capacity(
                 config.limits.pages,
                 config.contract.cache.page_tokens,
                 config.decode_weight_bytes,
                 config.completion_token_capacity,
+                config.limits.request_capacity(),
             );
         metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
         metrics.async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
@@ -2015,21 +2016,23 @@ impl<'a> Worker<'a> {
                 SchedulerDetail {
                     at_ns: super::observation::monotonic_ns(),
                     outstanding: executor.outstanding(),
-                    requests: std::array::from_fn(|slot| {
-                        let active = self.active.get(slot)?.as_ref()?;
-                        let live = self.scheduler.request(active.request).ok()?;
-                        let accounting = live.accounting();
-                        Some(RequestDetail {
-                            handle: live.handle,
-                            phase: live.phase,
-                            consumed: live.consumed_tokens,
-                            prompt: live.prompt_tokens,
-                            generated: live.generated_tokens,
-                            last_progress_ns: accounting.last_progress_ns,
-                            last_output_ns: accounting.last_output_ns,
-                            published_deliveries: accounting.published_deliveries,
+                    requests: (0..self.active.len())
+                        .map(|slot| {
+                            let active = self.active.get(slot)?.as_ref()?;
+                            let live = self.scheduler.request(active.request).ok()?;
+                            let accounting = live.accounting();
+                            Some(RequestDetail {
+                                handle: live.handle,
+                                phase: live.phase,
+                                consumed: live.consumed_tokens,
+                                prompt: live.prompt_tokens,
+                                generated: live.generated_tokens,
+                                last_progress_ns: accounting.last_progress_ns,
+                                last_output_ns: accounting.last_output_ns,
+                                published_deliveries: accounting.published_deliveries,
+                            })
                         })
-                    }),
+                        .collect(),
                 }
             });
             if !progress {
@@ -2579,28 +2582,29 @@ impl<'a> Worker<'a> {
     }
 
     fn narrow_cancel_masks(&self) -> crate::execution::dp_ep::NarrowCancelMasks {
-        let mut active = 0u64;
-        for (slot, entry) in self.active.iter().enumerate().take(64) {
+        use crate::execution::dp_ep::NarrowCancelMasks;
+        let mut active = Vec::new();
+        for (slot, entry) in self.active.iter().enumerate() {
             if entry
                 .as_ref()
                 .is_some_and(|a| a.incoming.cancelled.load(Ordering::Acquire))
             {
-                active |= 1u64 << slot;
+                NarrowCancelMasks::set_word_bit(&mut active, slot);
             }
         }
-        let mut parked = 0u64;
-        for (idx, (inc, _)) in self.parked.iter().enumerate().take(64) {
+        let mut parked = Vec::new();
+        for (idx, (inc, _)) in self.parked.iter().enumerate() {
             if inc.cancelled.load(Ordering::Acquire) {
-                parked |= 1u64 << idx;
+                NarrowCancelMasks::set_word_bit(&mut parked, idx);
             }
         }
-        let mut pending = 0u64;
-        for (idx, inc) in self.pending.iter().enumerate().take(64) {
+        let mut pending = Vec::new();
+        for (idx, inc) in self.pending.iter().enumerate() {
             if inc.cancelled.load(Ordering::Acquire) {
-                pending |= 1u64 << idx;
+                NarrowCancelMasks::set_word_bit(&mut pending, idx);
             }
         }
-        crate::execution::dp_ep::NarrowCancelMasks {
+        NarrowCancelMasks {
             active,
             parked,
             pending,
@@ -2677,9 +2681,10 @@ impl<'a> Worker<'a> {
         &mut self,
         cancels: crate::execution::dp_ep::NarrowCancelMasks,
     ) -> Result<bool> {
+        use crate::execution::dp_ep::NarrowCancelMasks;
         let mut cancelled_any = false;
-        for slot in 0..self.active.len().min(64) {
-            if cancels.active & (1u64 << slot) == 0 {
+        for slot in 0..self.active.len() {
+            if !NarrowCancelMasks::has_word_bit(&cancels.active, slot) {
                 continue;
             }
             if let Some(active) = self.clear_active_slot(slot) {
@@ -2703,11 +2708,11 @@ impl<'a> Worker<'a> {
                 cancelled_any = true;
             }
         }
-        if cancels.parked != 0 {
+        if !cancels.parked.is_empty() {
             let mut idx = 0usize;
             let old = std::mem::take(&mut self.parked);
             for (incoming, parked) in old {
-                if idx < 64 && (cancels.parked & (1u64 << idx)) != 0 {
+                if NarrowCancelMasks::has_word_bit(&cancels.parked, idx) {
                     incoming.finish_cancelled(parked.carried);
                     cancelled_any = true;
                 } else {
@@ -2716,11 +2721,11 @@ impl<'a> Worker<'a> {
                 idx += 1;
             }
         }
-        if cancels.pending != 0 {
+        if !cancels.pending.is_empty() {
             let mut idx = 0usize;
             let old = std::mem::take(&mut self.pending);
             for incoming in old {
-                if idx < 64 && (cancels.pending & (1u64 << idx)) != 0 {
+                if NarrowCancelMasks::has_word_bit(&cancels.pending, idx) {
                     incoming.record_cancelled();
                     cancelled_any = true;
                 } else {
@@ -3339,7 +3344,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
+        let mut burst_counts = vec![0u32; self.active.len()];
         for token in &generated {
             burst_counts[token.request.slot as usize] += 1;
         }
@@ -3418,7 +3423,7 @@ impl<'a> Worker<'a> {
         let mut guard_transitions: Vec<GuardTransition> = Vec::new();
         let speculative = !self.config.speculative_widths.is_empty();
         let can_toggle_in_place = self.can_toggle_grammar_in_place;
-        let mut positions = [0usize; crate::execution::REQUEST_LANES];
+        let mut positions = vec![0usize; self.active.len()];
         for token in generated {
             let slot = token.request.slot as usize;
             let position = positions[slot];
@@ -4599,26 +4604,39 @@ impl<'a> Worker<'a> {
                 .map(|submitted| submitted.requires_feedback),
             Some(feedback),
         );
-        let mut flags = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
-        let mut counts = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
+        let gate_bytes = self.config.limits.request_capacity() * size_of::<i32>();
+        let mut flags = if self.config.max_top_logprobs != 0 {
+            vec![0u8; gate_bytes]
+        } else {
+            Vec::new()
+        };
+        let mut counts = if self.config.logprob_token_id_capacity != 0 {
+            vec![0u8; gate_bytes]
+        } else {
+            Vec::new()
+        };
         let mut selections = Vec::new();
-        for lane in &step.lanes {
-            let slot = lane.request.slot as usize;
-            if let Some(active) = &self.active[slot] {
-                let start = slot * size_of::<i32>();
-                let end = start + size_of::<i32>();
-                if active.incoming.prompt.logprobs {
-                    flags[start..end].copy_from_slice(&1i32.to_ne_bytes());
-                }
-                let ids = &active.incoming.prompt.logprob_token_ids;
-                counts[start..end].copy_from_slice(&(ids.len() as i32).to_ne_bytes());
-                if !ids.is_empty() {
-                    selections.push((
-                        slot,
-                        ids.iter()
-                            .flat_map(|id| id.to_ne_bytes())
-                            .collect::<Vec<_>>(),
-                    ));
+        if !flags.is_empty() || !counts.is_empty() {
+            for lane in &step.lanes {
+                let slot = lane.request.slot as usize;
+                if let Some(active) = &self.active[slot] {
+                    let start = slot * size_of::<i32>();
+                    let end = start + size_of::<i32>();
+                    if !flags.is_empty() && active.incoming.prompt.logprobs {
+                        flags[start..end].copy_from_slice(&1i32.to_ne_bytes());
+                    }
+                    if !counts.is_empty() {
+                        let ids = &active.incoming.prompt.logprob_token_ids;
+                        counts[start..end].copy_from_slice(&(ids.len() as i32).to_ne_bytes());
+                        if !ids.is_empty() {
+                            selections.push((
+                                slot,
+                                ids.iter()
+                                    .flat_map(|id| id.to_ne_bytes())
+                                    .collect::<Vec<_>>(),
+                            ));
+                        }
+                    }
                 }
             }
         }

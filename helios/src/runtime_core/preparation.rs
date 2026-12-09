@@ -883,7 +883,9 @@ mod tests {
         // Out-of-bounds dp_ep_narrow_max_fleet_concurrency (> REQUEST_LANES) or negative is rejected.
         let mut too_many_lanes = dual.clone();
         too_many_lanes.parameters[1].value = Some(wire::PreparationValue {
-            value: Some(wire::preparation_value::Value::UintValue(65)),
+            value: Some(wire::preparation_value::Value::UintValue(
+                crate::execution::REQUEST_LANES as u64 + 1,
+            )),
         });
         assert!(parallelism_from_preparation(Some(&too_many_lanes), 4).is_err());
 

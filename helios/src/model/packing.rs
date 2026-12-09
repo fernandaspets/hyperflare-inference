@@ -8,7 +8,7 @@
 
 use crate::{
     Result,
-    execution::{Dtype, ExecutionManifest, GraphKind, REQUEST_LANES, Upload},
+    execution::{Dtype, ExecutionManifest, GraphKind, Upload},
     model::{
         InputStep, ModelConfig,
         contract::*,
@@ -124,7 +124,8 @@ impl BoundContract {
 pub struct Inputs {
     contract: BoundContract,
     staging: UploadBatch,
-    pages: Vec<[(u64, usize); REQUEST_LANES]>,
+    pages: Vec<Vec<(u64, usize)>>,
+    lookahead: Vec<(usize, usize)>,
     /// Grammar-mask byte ranges (buffer, offset, length) that already hold an unconstrained mask.
     unconstrained_masks: Vec<(String, usize, usize)>,
     integers: Vec<i64>,
@@ -385,7 +386,11 @@ impl Inputs {
         Ok(Self {
             contract: BoundContract { graphs },
             staging: UploadBatch::default(),
-            pages: vec![[(0, 0); REQUEST_LANES]; config.contract.cache.page_tables.len()],
+            pages: vec![
+                vec![(0, 0); config.limits.request_capacity().max(manifest.request_capacity())];
+                config.contract.cache.page_tables.len()
+            ],
+            lookahead: vec![(0, 0); config.limits.request_capacity().max(manifest.request_capacity())],
             unconstrained_masks: Vec::new(),
             integers: Vec::with_capacity(maximum),
             core_parameters: Vec::with_capacity(core_parameter_capacity),
@@ -638,7 +643,12 @@ impl Inputs {
         // and graphs without that input may replace its contents.
         self.unconstrained_masks.retain(|(name, _, _)|
             graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
-        let mut lookahead = [(0usize, 0usize); REQUEST_LANES];
+        let lanes = frame.step.lanes.len();
+        if self.lookahead.len() < lanes {
+            self.lookahead.resize(lanes, (0, 0));
+        }
+        let lookahead = &mut self.lookahead[..lanes];
+        lookahead.fill((0, 0));
         if let Some(la_input) = graph
             .inputs
             .iter()

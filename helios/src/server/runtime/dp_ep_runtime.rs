@@ -753,11 +753,12 @@ pub(super) unsafe fn start_dp_ep_runtime(
         .checked_mul(world_size as u32)
         .ok_or("DP-EP fleet KV page capacity overflow")?;
     let capacity = Arc::new(tokio::sync::Semaphore::new(queue_capacity + fleet_slots));
-    let mut metrics = super::super::metrics::Metrics::new(
+    let mut metrics = super::super::metrics::Metrics::with_request_capacity(
         fleet_pages,
         config.contract.cache.page_tokens,
         config.decode_weight_bytes,
         config.completion_token_capacity,
+        config.limits.request_capacity(),
     );
     metrics.engram = engram_stats;
     metrics.async_transfer_health = async_transfer_health;
@@ -1293,7 +1294,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             let has_deferred = parked_count > 0 || pending_count > 0;
             let retry_deferred = has_deferred && (narrow_want_retry_deferred || active_count == 0);
             let proposed_step = if rank == 0 {
-                if pressure.finish_early_mask != 0 || pressure.starved {
+                if !pressure.finish_early_mask.is_empty() || pressure.starved {
                     Some(NarrowStep::Idle)
                 } else {
                     Some(plan_narrow_step(
@@ -1357,7 +1358,9 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                 NarrowCycleDecision::RelievePressure { action } => {
                     let (finish_early_mask, preempt_slot) = match action {
                         NarrowPressureAction::FinishEarly(mask) => (mask, None),
-                        NarrowPressureAction::PreemptSlot(slot) => (0, Some(slot)),
+                        NarrowPressureAction::PreemptSlot(slot) => {
+                            (crate::execution::LaneMask::default(), Some(slot))
+                        }
                     };
                     worker
                         .scheduler
@@ -2516,10 +2519,20 @@ fn submit_staged_backend<B: RankBackend>(
     blocks_following: bool,
     include_logprobs: bool,
 ) -> Result<()> {
-    let mut flags = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
-    let mut counts = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
+    let gate_bytes = worker.config.limits.request_capacity() * size_of::<i32>();
+    let mut flags = if worker.config.max_top_logprobs != 0 {
+        vec![0u8; gate_bytes]
+    } else {
+        Vec::new()
+    };
+    let mut counts = if worker.config.logprob_token_id_capacity != 0 {
+        vec![0u8; gate_bytes]
+    } else {
+        Vec::new()
+    };
     let mut selections = Vec::new();
     if include_logprobs
+        && (!flags.is_empty() || !counts.is_empty())
         && let Some(step) = step
     {
         for lane in &step.lanes {
@@ -2527,18 +2540,20 @@ fn submit_staged_backend<B: RankBackend>(
             if let Some(active) = &worker.active[slot] {
                 let start = slot * size_of::<i32>();
                 let end = start + size_of::<i32>();
-                if active.incoming.prompt.logprobs {
+                if !flags.is_empty() && active.incoming.prompt.logprobs {
                     flags[start..end].copy_from_slice(&1i32.to_ne_bytes());
                 }
-                let ids = &active.incoming.prompt.logprob_token_ids;
-                counts[start..end].copy_from_slice(&(ids.len() as i32).to_ne_bytes());
-                if !ids.is_empty() {
-                    selections.push((
-                        slot,
-                        ids.iter()
-                            .flat_map(|id| id.to_ne_bytes())
-                            .collect::<Vec<_>>(),
-                    ));
+                if !counts.is_empty() {
+                    let ids = &active.incoming.prompt.logprob_token_ids;
+                    counts[start..end].copy_from_slice(&(ids.len() as i32).to_ne_bytes());
+                    if !ids.is_empty() {
+                        selections.push((
+                            slot,
+                            ids.iter()
+                                .flat_map(|id| id.to_ne_bytes())
+                                .collect::<Vec<_>>(),
+                        ));
+                    }
                 }
             }
         }
@@ -8525,5 +8540,154 @@ mod tests {
         assert_eq!(worker.scheduler.newest_preemptable_decode_slot(), Some(0));
         worker.scheduler.set_coordinated_preemption(false).unwrap();
         assert_eq!(worker.scheduler.stats().preemptions, 1);
+    }
+
+    #[test]
+    fn dp4_ep4_serves_128_and_256_lanes_per_rank_across_wide_slots() {
+        for lanes_per_rank in [128usize, 256] {
+            let world_size = 4usize;
+            let mut config = ModelConfig {
+                completion_token_capacity: 8,
+                max_top_logprobs: 0,
+                logprob_token_id_capacity: 0,
+                prepared_sequence_tokens: 256,
+                contract: testing::metadata(),
+                identity: [53; 32],
+                model_id: "dpep-wide-lanes".into(),
+                limits: SchedulerLimits {
+                    request_slots: lanes_per_rank,
+                    max_active: lanes_per_rank,
+                    max_sequence_tokens: 256,
+                    prefill_chunk_size: 256,
+                    pages: (lanes_per_rank as u32) * 2,
+                    snapshots: 8,
+                },
+                eos_token_ids: vec![256],
+                sampling_ranges: SamplingRanges::default(),
+                sampling_defaults: SamplingParameters::default(),
+                max_new_tokens: 8,
+                speculative_widths: vec![1, 8],
+                speculative_fixed_width: None,
+                speculative_token_capacity: lanes_per_rank * 8,
+                decode_weight_bytes: 0,
+                parallelism: ParallelismContract::DpEp {
+                    world_size,
+                    ep_hetero_recv_tokens: lanes_per_rank * 32,
+                    ep_max_local_tokens: lanes_per_rank * 8,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
+                },
+            };
+            config.contract.vocabulary = 260;
+            config.contract.input_vocabulary = 260;
+            config.contract.graphs.retain(|g| {
+                g.kind != crate::model::contract::GraphOperation::Speculative
+                    || matches!(g.graph.split('-').nth(2), Some("1") | Some("8"))
+            });
+            let extra: Vec<_> = config
+                .contract
+                .graphs
+                .iter()
+                .filter(|g| {
+                    g.graph.split('-').nth(1) == Some("4")
+                        && matches!(
+                            g.kind,
+                            crate::model::contract::GraphOperation::Init
+                                | crate::model::contract::GraphOperation::Restore
+                                | crate::model::contract::GraphOperation::Snapshot
+                                | crate::model::contract::GraphOperation::Resume
+                                | crate::model::contract::GraphOperation::Decode
+                                | crate::model::contract::GraphOperation::Speculative
+                        )
+                })
+                .cloned()
+                .map(|mut g| {
+                    let parts: Vec<_> = g.graph.split('-').collect();
+                    g.graph = format!("{}-{lanes_per_rank}-{}", parts[0], parts[2]);
+                    g
+                })
+                .collect();
+            config.contract.graphs.extend(extra);
+            let mut manifest = testing::manifest(&config);
+            for (idx, g) in manifest.graphs.iter_mut().enumerate() {
+                g.handle = idx + 1;
+            }
+            manifest.validate().unwrap();
+            let (_, _, frontend) = dp_ep_test_config_and_manifest();
+            let config = Arc::new(config);
+            let frontend = Arc::new(frontend);
+            let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+            let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+            let router = Arc::new(DpRouter::new(world_size, lanes_per_rank));
+            let fabric = Arc::new(MockEpFabric::new(world_size, lanes_per_rank * 32));
+            let metrics = Arc::new(super::super::super::metrics::Metrics::with_request_capacity(
+                config.limits.pages * world_size as u32,
+                config.contract.cache.page_tokens,
+                0,
+                config.completion_token_capacity,
+                config.limits.request_capacity(),
+            ));
+            let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), world_size));
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut senders = Vec::with_capacity(world_size);
+            let mut threads = Vec::with_capacity(world_size);
+            for rank in 0..world_size {
+                let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(lanes_per_rank + 16);
+                senders.push(tx);
+                let cfg = config.clone();
+                let fe = frontend.clone();
+                let st = stop.clone();
+                let m = metrics.clone();
+                let fm = fleet_metrics.clone();
+                let coord = coordinator.clone();
+                let fab = fabric.clone();
+                let man = manifest.clone();
+                threads.push(thread::spawn(move || {
+                    let scheduler =
+                        configure_rank_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
+                    let mut worker =
+                        Worker::new(&cfg, &fe, &st, &m, scheduler, rx, lanes_per_rank + 16);
+                    worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
+                    let mut backend = MockRankBackend::new(rank, man, &cfg, fab, vec![65, 66, 256]);
+                    let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
+                    if let Err(err) = &res {
+                        coord.abort(err.clone());
+                    }
+                    res
+                }));
+            }
+            let total_requests = lanes_per_rank * world_size;
+            let mut receivers = Vec::with_capacity(total_requests);
+            for i in 0..total_requests {
+                let prompt = plain_prompt(vec![65 + (i % 180) as u32, (i / 180) as u32 + 1, 70, 71], 2, None);
+                let (rank, guard) = router.route(&prompt.tokens);
+                let (inc, gen_handle) = make_incoming(prompt, metrics.clone(), guard);
+                senders[rank].send(vec![inc]).unwrap();
+                receivers.push(gen_handle);
+            }
+            coordinator.wake_all();
+            for mut handle in receivers {
+                let mut done = false;
+                while let Some(ev) = handle.events.blocking_recv() {
+                    match ev {
+                        GenerationEvent::Finished { generated_tokens, .. } => {
+                            assert_eq!(generated_tokens, 2);
+                            done = true;
+                            break;
+                        }
+                        GenerationEvent::Error(e) | GenerationEvent::AdmissionRejected(e) => {
+                            panic!("unexpected wide DP-EP failure (lanes={lanes_per_rank}): {e}");
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(done, "request stream ended early (lanes={lanes_per_rank})");
+            }
+            stop.store(true, Ordering::Release);
+            drop(senders);
+            coordinator.wake_all();
+            for t in threads {
+                t.join().unwrap().unwrap();
+            }
+        }
     }
 }

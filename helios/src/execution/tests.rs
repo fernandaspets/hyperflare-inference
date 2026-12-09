@@ -928,14 +928,14 @@ fn logprob_readback_uses_only_emitted_positions_and_validates_chosen_ids() {
             row[3] = (-2f32).to_bits() as i32;
         }
         let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        let decoded = transport::decode_logprobs(&bytes, &records, k, fields, 1 << 2, &[]).unwrap();
+        let decoded = transport::decode_logprobs(&bytes, &records, k, fields, LaneMask::bit(2), &[]).unwrap();
         assert!(decoded[0].iter().all(Option::is_none));
         assert_eq!(decoded[2][0].as_ref().unwrap().token, 7);
         assert_eq!(decoded[2][1].as_ref().unwrap().logprob, -3.);
         assert_eq!(decoded[2][0].as_ref().unwrap().top.len(), 1);
         assert!(decoded[2][2..].iter().all(Option::is_none));
         records[2].vector.as_mut().unwrap().tokens[0] = 4;
-        assert!(transport::decode_logprobs(&bytes, &records, k, fields, 1 << 2, &[]).is_err());
+        assert!(transport::decode_logprobs(&bytes, &records, k, fields, LaneMask::bit(2), &[]).is_err());
         records[2].vector.as_mut().unwrap().tokens[0] = 7;
     }
 }
@@ -1096,7 +1096,7 @@ fn explicit_logprob_decoding_preserves_order_appends_sample_and_honors_pitch() {
                     records,
                     MAX_TOP_LOGPROBS,
                     fields,
-                    2,
+                    LaneMask::from_u64(2),
                     &selections,
                 )
             };
@@ -1297,7 +1297,7 @@ fn core_sized_logprobs_and_survival_decode_active_and_padding_rows() {
         let start = capacity * fields;
         words[start..start + 4].copy_from_slice(&[42, (-0.5f32).to_bits() as i32, 42, (-0.5f32).to_bits() as i32]);
         let bytes: Vec<_> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
-        let decoded = transport::decode_logprobs(&bytes, &records, 1, fields, 2, &[vec![], vec![]]).unwrap();
+        let decoded = transport::decode_logprobs(&bytes, &records, 1, fields, LaneMask::from_u64(2), &[vec![], vec![]]).unwrap();
         assert_eq!(decoded[1].len(), capacity);
         assert_eq!(decoded[1][0].as_ref().unwrap().token, 42);
         assert!(decoded[0].iter().all(Option::is_none));
@@ -1796,4 +1796,146 @@ fn split_proposal_skips_stale_completion_records_while_non_proposal_rejects_them
         .expect("split proposal must synthesize idle completion records");
     assert_eq!(records.len(), capacity);
     assert!(records.iter().all(|r| r.status == 0 && r.token_id == -1));
+}
+
+#[test]
+fn manifest_and_transport_accept_128_256_and_512_lanes_and_reject_513() {
+    let fields = VECTOR_RECORD_FIELDS;
+    for max_active in [128usize, 256, 512] {
+        let mut value = manifest();
+        value.max_active = max_active;
+        let capacity = value.request_capacity();
+        value.buffers[2].shape = vec![2, capacity, fields];
+        value.buffers[2].strides = vec![capacity * fields, fields, 1];
+        value.buffers[2].nbytes = 2 * capacity * fields * 8;
+        let mut cursor = 0x10000usize;
+        for buf in &mut value.buffers {
+            buf.address = cursor;
+            cursor += (buf.nbytes + 255) & !255;
+        }
+        value.graphs[0].batch_capacity = capacity;
+        value.validate().unwrap_or_else(|err| {
+            panic!("manifest with max_active={max_active} should validate: {err}")
+        });
+        let raw = vec![0u8; capacity * fields * 8];
+        let decoded = transport::decode_records(&raw, crate::cache::Fence(1), capacity, fields)
+            .unwrap_or_else(|err| panic!("decode_records failed for capacity={capacity}: {err}"));
+        assert_eq!(decoded.len(), capacity);
+        let survival = vec![vec![-1.0f32; MAX_DRAFT_TOKENS]; capacity];
+        validate_speculative_survival(&survival, &decoded).unwrap_or_else(|err| {
+            panic!("validate_speculative_survival failed for capacity={capacity}: {err}")
+        });
+    }
+    let mut oversized = manifest();
+    oversized.max_active = 513;
+    let capacity = oversized.request_capacity();
+    oversized.buffers[2].shape = vec![2, capacity, fields];
+    oversized.buffers[2].strides = vec![capacity * fields, fields, 1];
+    oversized.buffers[2].nbytes = 2 * capacity * fields * 8;
+    let mut cursor = 0x10000usize;
+    for buf in &mut oversized.buffers {
+        buf.address = cursor;
+        cursor += (buf.nbytes + 255) & !255;
+    }
+    let err = oversized.validate().unwrap_err();
+    assert!(err.to_string().contains("max_active must be 1 through 512"), "{err}");
+}
+
+#[test]
+fn lane_mask_ordering_and_logprob_resolution_cover_slots_above_64() {
+    assert!(LaneMask::bit(64) > LaneMask::bit(63));
+    assert!(LaneMask::bit(511) > LaneMask::bit(256));
+    let combined = LaneMask::bit(3).with(64).with(129).with(511);
+    assert_eq!(combined.count_ones(), 4);
+    assert_eq!(combined.count_before(129), 2);
+    assert_eq!(combined.count_before(511), 3);
+    assert_eq!(combined.iter().collect::<Vec<_>>(), vec![3, 64, 129, 511]);
+
+    let token_capacity = 8;
+    let fields = 4;
+    for capacity in [128usize, 256, 512] {
+        let target_slot = capacity - 1;
+        let mut m = manifest();
+        m.completion_token_capacity = token_capacity;
+        m.max_active = capacity;
+        let comp_fields = COMPLETION_METADATA_FIELDS + token_capacity;
+        m.buffers[2].shape = vec![2, capacity, comp_fields];
+        m.buffers[2].strides = vec![capacity * comp_fields, comp_fields, 1];
+        m.buffers[2].nbytes = 2 * capacity * comp_fields * 8;
+        let mut cursor = 0x10000usize;
+        for buf in &mut m.buffers {
+            buf.address = cursor;
+            cursor += (buf.nbytes + 255) & !255;
+        }
+        let next_addr = cursor;
+        let logprob_bytes = 2 * capacity * token_capacity * fields * size_of::<i32>();
+        let gate_bytes = capacity * size_of::<i32>();
+        m.buffers.push(BufferDescriptor {
+            name: "completion_logprobs".into(),
+            address: next_addr,
+            nbytes: logprob_bytes,
+            dtype: Dtype::Int32,
+            shape: vec![2, capacity, token_capacity, fields],
+            strides: vec![
+                capacity * token_capacity * fields,
+                token_capacity * fields,
+                fields,
+                1,
+            ],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "logprob_requested".into(),
+            address: next_addr + ((logprob_bytes + 255) & !255),
+            nbytes: gate_bytes,
+            dtype: Dtype::Int32,
+            shape: vec![capacity],
+            strides: vec![1],
+        });
+        let gate_offset = m.input_frame_bytes;
+        m.input_frame_bytes += (gate_bytes + 7) & !7;
+        m.graphs[0].kind = GraphKind::Decode;
+        m.graphs[0].batch_capacity = capacity;
+        m.graphs[0].input_bindings.push(InputBinding {
+            buffer_name: "logprob_requested".into(),
+            host_offset: gate_offset,
+            nbytes: gate_bytes,
+        });
+        m.validate().unwrap();
+
+        let mut flags = vec![0i32; capacity];
+        flags[target_slot] = 1;
+        let flag_bytes: Vec<u8> = flags.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let uploads = [
+            Upload {
+                buffer: "logprob_requested",
+                offset: 0,
+                bytes: &flag_bytes,
+            },
+        ];
+        let mut storage = Vec::new();
+        let resolved = transport::validate_uploads(&m, 0, &uploads, &mut storage).unwrap();
+        assert_eq!(resolved.logprobs, LaneMask::bit(target_slot));
+
+        let mut records = vec![CompletionRecord::idle(token_capacity); capacity];
+        records[target_slot].status = 1;
+        records[target_slot].generation = 1;
+        records[target_slot].submission_sequence = 1;
+        records[target_slot].token_id = 42;
+        let vector = records[target_slot].vector.as_mut().unwrap();
+        vector.emitted_count = 1;
+        vector.tokens[0] = 42;
+        let mut words = vec![0i32; capacity * token_capacity * fields];
+        let start = target_slot * token_capacity * fields;
+        words[start..start + 4].copy_from_slice(&[
+            42,
+            (-0.25f32).to_bits() as i32,
+            42,
+            (-0.25f32).to_bits() as i32,
+        ]);
+        let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let decoded =
+            transport::decode_logprobs(&bytes, &records, 1, fields, resolved.logprobs, &[]).unwrap();
+        assert_eq!(decoded[target_slot][0].as_ref().unwrap().token, 42);
+        assert!(decoded[0][0].is_none());
+    }
 }

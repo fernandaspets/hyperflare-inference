@@ -844,8 +844,9 @@ impl ActionCosts {
             list.sort_unstable();
             list.dedup();
         }
+        let max_batch = entries.iter().map(|(key, _)| key.batch).max().unwrap_or(0);
         let mut costs = Self { entries, index, batches,
-            packed_round_durations: (0..=super::REQUEST_LANES)
+            packed_round_durations: (0..=max_batch)
                 .map(|_| vec![None; token_capacity + 1])
                 .collect(),
             ttl_ns: super::PolicyConfig::default().estimate_ttl_ns, ..Default::default() };

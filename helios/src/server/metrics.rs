@@ -326,12 +326,29 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
+    #[cfg(test)]
     pub fn new(total_pages: u32, page_tokens: usize, decode_weight_bytes: u64, token_capacity: usize) -> Self {
+        Self::with_request_capacity(
+            total_pages,
+            page_tokens,
+            decode_weight_bytes,
+            token_capacity,
+            crate::execution::REQUEST_LANES,
+        )
+    }
+
+    pub fn with_request_capacity(
+        total_pages: u32,
+        page_tokens: usize,
+        decode_weight_bytes: u64,
+        token_capacity: usize,
+        request_capacity: usize,
+    ) -> Self {
         Self {
             total_pages: total_pages as u64,
             page_tokens: page_tokens as u64,
             decode_weight_bytes,
-            speculative: (0..=crate::execution::REQUEST_LANES)
+            speculative: (0..=request_capacity)
                 .map(|_| (0..token_capacity).map(|_| RoundMetrics::default()).collect())
                 .collect(),
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),

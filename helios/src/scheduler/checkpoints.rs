@@ -1339,7 +1339,7 @@ impl RequestScheduler {
     pub(super) fn credit_checkpoint_decode(
         &mut self,
         step: &ScheduledStep,
-        useful: &[u64; REQUEST_LANES],
+        useful: &[u64],
         generated: &[GeneratedToken],
         timing: crate::execution::ExecutionTiming,
     ) {

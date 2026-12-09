@@ -41,6 +41,7 @@ mod tests;
 
 #[cfg(any(feature = "server", test))]
 pub(crate) use manifest::CollectiveClass;
+pub(crate) use manifest::LaneMask;
 
 pub use manifest::{
     ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,
