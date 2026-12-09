@@ -1301,7 +1301,7 @@ pub(super) fn capacities(
 ) -> Result<(u64, u64, u64)> {
     if cores.len() != available.len()
         || cores.is_empty()
-        || !(1..=64).contains(&active)
+        || !(1..=crate::execution::REQUEST_LANES as u64).contains(&active)
         || width == 0
         || page_tokens == 0
     {
@@ -3506,6 +3506,63 @@ mod tests {
         }
         assert!(capacities(&cores, &[1 << 30, 1 << 20], 4, 6, 64, limit, |_, _| Some(0)).is_err());
         assert!(capacities(&cores, &[1 << 30, 20 << 20], 4, 6, 64, None, |_, _| Some(0)).is_err());
+    }
+
+    #[test]
+    fn capacities_accepts_request_lanes_up_to_512_and_rejects_out_of_range() {
+        let single = [core(100 << 20, 2 << 20, 100_000)];
+        for active in [64u64, 65, 128] {
+            let (rows, pages, snapshots) =
+                capacities(&single, &[80 << 30], active, 1, 64, None, |_, _| Some(0))
+                    .unwrap_or_else(|err| panic!("expected active={active} to fit 80 GiB: {err}"));
+            assert_eq!(rows - snapshots, active + 1);
+            assert!(pages >= active * 128);
+        }
+        for active in [256u64, 512] {
+            let err = capacities(&single, &[80 << 30], active, 1, 64, None, |_, _| Some(0))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err.contains("invalid cache planning geometry"),
+                "active={active} must pass geometry validation: {err}"
+            );
+        }
+        for active in [64u64, 65, 128, 256, 512] {
+            let (rows, pages, snapshots) =
+                capacities(&single, &[256 << 30], active, 1, 64, None, |_, _| Some(0))
+                    .unwrap_or_else(|err| panic!("expected active={active} to fit 256 GiB: {err}"));
+            assert_eq!(rows - snapshots, active + 1);
+            assert!(pages >= active * 128);
+        }
+        let make_wide_rank = || {
+            let mut rank = core(8 << 20, 1 << 20, 100_000);
+            rank.allocations[0].sizing.as_mut().unwrap().maximum = 8192;
+            rank
+        };
+        let tp_ranks = [make_wide_rank(), make_wide_rank()];
+        for active in [65u64, 128, 256, 512] {
+            let (rows, pages, snapshots) = capacities(
+                &tp_ranks,
+                &[256 << 30, 256 << 30],
+                active,
+                6,
+                64,
+                None,
+                |_, _| Some(0),
+            )
+            .unwrap_or_else(|err| panic!("expected TP active={active} width=6 to succeed: {err}"));
+            assert_eq!(rows - snapshots, 1 + active * 6);
+            assert!(pages >= active * 128);
+        }
+        for invalid_active in [0u64, crate::execution::REQUEST_LANES as u64 + 1] {
+            let err = capacities(&single, &[256 << 30], invalid_active, 1, 64, None, |_, _| Some(0))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("invalid cache planning geometry"),
+                "expected invalid geometry for active={invalid_active}, got: {err}"
+            );
+        }
     }
 
     #[test]

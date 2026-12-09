@@ -2450,6 +2450,77 @@ mod tests {
     }
 
     #[test]
+    fn select_and_plan_caches_accept_65_128_256_and_512_request_lanes() {
+        let with_cache_allocs = |prepared: usize| {
+            let mut rank = round_core(prepared, prepared.next_power_of_two(), true);
+            for (name, capacity, unit_bytes, maximum) in [
+                ("state", 0, 8u64 << 20, 8192u64),
+                ("kv", 1, 1u64 << 20, 100_000u64),
+            ] {
+                rank.allocations.push(Allocation {
+                    name: name.into(),
+                    nbytes: 0,
+                    alignment: 65536,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(if capacity == 0 { 0x1_0000_0000 } else { 0x20_0000_0000 }),
+                    memory: Memory::Device,
+                    sizing: Some(wire::Sizing {
+                        capacity,
+                        unit_bytes,
+                        minimum: 0,
+                        maximum,
+                    }),
+                });
+            }
+            rank
+        };
+        for prepared in [65usize, 128, 256, 512] {
+            let mut ranks = [with_cache_allocs(prepared)];
+            let mut cfg = round_config(prepared.next_power_of_two());
+            LoadOptions::default().select(&mut ranks, &mut cfg).unwrap();
+            let active = cfg["max_active"].as_u64().unwrap();
+            assert_eq!(active, prepared as u64);
+            let (rows, pages, snapshots) = super::super::memory::capacities(
+                &ranks,
+                &[256 << 30],
+                active,
+                6,
+                64,
+                None,
+                |_, _| Some(0),
+            )
+            .unwrap_or_else(|err| panic!("load planning failed for prepared={prepared}: {err}"));
+            assert_eq!(rows - snapshots, 1 + active * 6);
+            assert!(pages >= active * 128);
+        }
+        let mut narrowed = [with_cache_allocs(128)];
+        let mut narrowed_cfg = round_config(128);
+        LoadOptions {
+            max_concurrency: Some(65),
+            ..Default::default()
+        }
+        .select(&mut narrowed, &mut narrowed_cfg)
+        .unwrap();
+        let active = narrowed_cfg["max_active"].as_u64().unwrap();
+        assert_eq!(active, 65);
+        let (rows, pages, snapshots) = super::super::memory::capacities(
+            &narrowed,
+            &[256 << 30],
+            active,
+            6,
+            64,
+            None,
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(rows - snapshots, 1 + 65 * 6);
+        assert!(pages >= 65 * 128);
+    }
+
+    #[test]
     fn complete_round_selection_uses_true_captured_depth_and_retains_wide_targets() {
         for requested in [1usize, 2, 3, 4, 5] {
             let mut ranks = [round_core(8, 48, true), round_core(8, 48, true)];
