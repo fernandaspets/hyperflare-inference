@@ -3804,12 +3804,13 @@ fn is_reserved_primary_tensor(name: &str) -> bool {
 }
 
 fn companion_path_priority(relative: &str) -> u8 {
+    let is_layout_weight = relative.starts_with("weights/tp") || relative.starts_with("weights/dp");
     if relative.starts_with("weights/shared/")
         || relative.starts_with("weights/shard-")
         || relative.starts_with("weights/canonical/")
     {
         0
-    } else if relative.starts_with("weights/") && !relative.starts_with("weights/tp") {
+    } else if relative.starts_with("weights/") && !is_layout_weight {
         1
     } else if relative.starts_with("weights/") {
         2
@@ -13616,5 +13617,24 @@ mod tests {
             "conflicting PayloadDescriptor.nbytes for one PayloadId must be rejected"
         );
         assert!(!conflict_out.exists());
+    }
+
+    #[test]
+    fn companion_path_priority_ranks_dp_ep_weights_below_canonical_paths() {
+        assert_eq!(companion_path_priority("weights/shared/w.safetensors"), 0);
+        assert_eq!(companion_path_priority("weights/layer-000.safetensors"), 1);
+        assert_eq!(
+            companion_path_priority("weights/tp4/rank-0/layer-000.safetensors"),
+            2
+        );
+        assert_eq!(
+            companion_path_priority("weights/dp4ep4/rank-0/layer-000.safetensors"),
+            2
+        );
+        assert!(
+            companion_path_priority("weights/layer-000.safetensors")
+                < companion_path_priority("weights/dp4ep4/rank-0/layer-000.safetensors")
+        );
+        assert_eq!(companion_path_priority("deployments/gb202-dp4ep4/graph.bin"), 3);
     }
 }
