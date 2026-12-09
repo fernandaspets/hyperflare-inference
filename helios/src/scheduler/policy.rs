@@ -1023,9 +1023,10 @@ impl RequestScheduler {
                 for &(batch, ref widths) in &self.speculative_catalog {
                     for &width in widths {
                         if let Some(ns) = self.speculative_duration(r, batch, width) {
+                            let grammar_width = self.packed_grammar_width_for_batch_width(batch, width);
                             let expected = self.cached_expected_tokens(
                                 r,
-                                self.speculative_tokens(r, width),
+                                self.speculative_tokens_with_grammar(r, width, grammar_width),
                                 false,
                                 curves,
                             );
@@ -3184,6 +3185,7 @@ impl RequestScheduler {
             .speculative_fixed_width
             .or_else(|| self.speculative_widths.last().copied())
             .unwrap_or(1);
+        let mut spec_requests = Vec::new();
         for entry in &self.slots {
             let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r)) else {
                 continue;
@@ -3198,16 +3200,11 @@ impl RequestScheduler {
                     }
                 }
                 Some(GraphKind::Speculative) => {
-                    let tokens = self.speculative_tokens(r, max_spec_width);
-                    let through = r.scheduled_consumed.saturating_add(tokens as u64);
-                    if tokens > 0
-                        && through <= self.limits.max_sequence_tokens as u64
-                        && self.pages_through(r, through) <= r.reserved_pages.len()
+                    let min_through = r.scheduled_consumed.saturating_add(1);
+                    if min_through <= self.limits.max_sequence_tokens as u64
+                        && self.pages_through(r, min_through) <= r.reserved_pages.len()
                     {
-                        summary.ready_decode_lanes += 1;
-                        summary.ready_decode_tokens =
-                            summary.ready_decode_tokens.saturating_add(tokens);
-                        summary.max_decode_width = summary.max_decode_width.max(tokens);
+                        spec_requests.push(r);
                     }
                 }
                 Some(GraphKind::Decode) => {
@@ -3270,6 +3267,38 @@ impl RequestScheduler {
                     }
                 }
                 _ => {}
+            }
+        }
+        if !spec_requests.is_empty() {
+            let ready_spec = spec_requests.len();
+            let covering_batch = self
+                .speculative_catalog
+                .iter()
+                .filter(|(_, widths)| widths.iter().any(|&w| w > 1))
+                .map(|&(batch, _)| batch)
+                .find(|&batch| batch >= ready_spec)
+                .or_else(|| {
+                    self.speculative_catalog
+                        .iter()
+                        .filter(|(_, widths)| widths.iter().any(|&w| w > 1))
+                        .map(|&(batch, _)| batch)
+                        .max()
+                });
+            let grammar_width = covering_batch.map_or(0, |batch| {
+                self.packed_grammar_width_for_batch(batch, max_spec_width)
+            });
+            for r in spec_requests {
+                let tokens = self.speculative_tokens_with_grammar(r, max_spec_width, grammar_width);
+                let through = r.scheduled_consumed.saturating_add(tokens as u64);
+                if tokens > 0
+                    && through <= self.limits.max_sequence_tokens as u64
+                    && self.pages_through(r, through) <= r.reserved_pages.len()
+                {
+                    summary.ready_decode_lanes += 1;
+                    summary.ready_decode_tokens =
+                        summary.ready_decode_tokens.saturating_add(tokens);
+                    summary.max_decode_width = summary.max_decode_width.max(tokens);
+                }
             }
         }
         summary
@@ -3793,9 +3822,13 @@ impl RequestScheduler {
             }) else {
                 continue;
             };
-            let tokens = self
-                .speculative_tokens(r, token_capacity)
-                .min(max_lane_tokens);
+            let tokens = self.speculative_tokens_for_shape(
+                r,
+                batch_capacity,
+                draft_tokens,
+                token_capacity,
+                packed_token_capacity,
+            );
             if tokens == 0 {
                 continue;
             }

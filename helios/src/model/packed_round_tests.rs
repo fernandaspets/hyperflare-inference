@@ -1042,7 +1042,9 @@ fn packed_grammar_rows_upload_neutralize_unconstrained_and_invalidate_cache_on_e
     .unwrap();
     scheduler.graph_durations(&manifest.graphs).unwrap();
     scheduler.enable_speculation(&config.speculative_widths).unwrap();
-    scheduler.set_packed_grammar_width(8).unwrap();
+    scheduler
+        .set_packed_grammar_shapes(&[(2, 7, 8, 8, 8)])
+        .unwrap();
     let h0 = scheduler
         .admit(RequestSpec {
             prompt_logprobs: false,

@@ -469,30 +469,41 @@ fn split_speculative_packed_grammar_width_swap_prepare_pages_and_retarget() {
     wide.enable_speculation(&[1, 8]).unwrap();
     wide.prefill_graphs(&[64]).unwrap();
     wide.speculative_graphs(&[(1, 1), (1, 8)]).unwrap();
-    assert!(wide.set_packed_grammar_width(9).is_err());
-    wide.set_packed_grammar_width(8).unwrap();
-    assert_eq!(wide.packed_grammar_width(), 8);
+    assert!(wide.set_packed_grammar_shapes(&[(1, 7, 8, 8, 9)]).is_err());
+    assert!(wide.set_packed_grammar_shapes(&[(1, 7, 8, 8, 0)]).is_err());
+    assert!(
+        wide.set_packed_grammar_shapes(&[(1, 7, 8, 8, 4), (1, 7, 8, 8, 8)])
+            .is_err()
+    );
+    wide.set_packed_grammar_shapes(&[(1, 7, 8, 2, 8), (1, 7, 8, 8, 8)])
+        .unwrap();
+    assert_eq!(wide.packed_grammar_width_for_shape(1, 7, 8, 8), 8);
+    assert_eq!(wide.packed_grammar_width_for_shape(1, 7, 8, 2), 8);
+    assert_eq!(wide.packed_grammar_width_for_shape(2, 7, 8, 16), 0);
 
     let mut narrow = RequestScheduler::new([1u8; 32], limits, caps).unwrap();
     narrow.graph_durations(&graphs).unwrap();
     narrow.enable_speculation(&[1, 8]).unwrap();
     narrow.prefill_graphs(&[64]).unwrap();
     narrow.speculative_graphs(&[(1, 1), (1, 8)]).unwrap();
-    narrow.set_packed_grammar_width(0).unwrap();
-    assert_eq!(narrow.packed_grammar_width(), 0);
+    narrow.set_packed_grammar_shapes(&[]).unwrap();
+    assert_eq!(narrow.packed_grammar_width_for_shape(1, 7, 8, 8), 0);
 
     let mut narrow_cat = narrow.into_catalog();
     wide.swap_catalog(&mut narrow_cat).unwrap();
-    assert_eq!(wide.packed_grammar_width(), 0);
+    assert_eq!(wide.packed_grammar_width_for_shape(1, 7, 8, 8), 0);
     wide.swap_catalog(&mut narrow_cat).unwrap();
-    assert_eq!(wide.packed_grammar_width(), 8);
+    assert_eq!(wide.packed_grammar_width_for_shape(1, 7, 8, 8), 8);
 
     // Admit a grammar-constrained request positioned at a page boundary (15 tokens, page_tokens=8
     // -> 2 pages initially, 8-token decode horizon reaches 23 -> requires promoting 1 extra page).
     let mut gspec = spec(15, 16);
     gspec.grammar_constrained = true;
     let handle = wide.admit(gspec).unwrap();
-    assert!(wide.set_packed_grammar_width(4).is_err(), "cannot change width post-admission");
+    assert!(
+        wide.set_packed_grammar_shapes(&[(1, 7, 8, 8, 4)]).is_err(),
+        "cannot change packed grammar shapes post-admission"
+    );
     init(&mut wide, 1);
     let pf = wide.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
     wide.commit(&pf, Fence(2)).unwrap();

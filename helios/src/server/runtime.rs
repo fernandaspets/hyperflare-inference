@@ -1251,7 +1251,7 @@ fn configure_scheduler_for_graphs(
     }
     scheduler.enable_speculation(&config.speculative_widths)?;
     scheduler.fixed_speculative_width(config.speculative_fixed_width)?;
-    scheduler.set_packed_grammar_width(split_catalog.packed_grammar_width())?;
+    scheduler.set_packed_grammar_shapes(&split_catalog.packed_grammar_shapes())?;
     scheduler.mixed_graphs(
         &graphs
             .iter()

@@ -615,7 +615,7 @@ pub(crate) struct SchedulerCatalog {
     capabilities: SchedulerCapabilities,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
-    packed_grammar_width: usize,
+    packed_grammar_shapes: Vec<(usize, usize, usize, usize, usize)>,
     speculative_catalog: Vec<(usize, Vec<usize>)>,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
@@ -768,7 +768,7 @@ pub struct RequestScheduler {
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
-    packed_grammar_width: usize,
+    packed_grammar_shapes: Vec<(usize, usize, usize, usize, usize)>,
     speculative_catalog: Vec<(usize, Vec<usize>)>,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
@@ -892,7 +892,7 @@ impl RequestScheduler {
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
-            packed_grammar_width: 0,
+            packed_grammar_shapes: Vec::new(),
             speculative_catalog: Default::default(),
             prefill_catalog: prefill_capacities(limits.prefill_chunk_size).collect(),
             terminal_prefill_catalog: Vec::new(),
@@ -1289,22 +1289,74 @@ impl RequestScheduler {
         Ok(())
     }
 
-    /// Configures the per-position verification width backed by the manifest's
-    /// `packed_grammar_mask` buffer (`0` restricts grammar-constrained lanes to width 1).
-    pub fn set_packed_grammar_width(&mut self, width: usize) -> Result<()> {
+    /// Configures the per-shape per-position verification widths backed by `packed_grammar_mask`
+    /// (`(batch, drafts, width, packed, grammar_width)`). Speculative shapes absent from this list
+    /// restrict grammar-constrained lanes to width 1.
+    pub fn set_packed_grammar_shapes(
+        &mut self,
+        shapes: &[(usize, usize, usize, usize, usize)],
+    ) -> Result<()> {
         if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
-            return Err("packed grammar width must be configured before admission".into());
+            return Err("packed grammar shapes must be configured before admission".into());
         }
-        if width > self.capabilities.completion_token_capacity {
-            return Err("packed grammar width exceeds completion capacity".into());
+        let mut normalized: Vec<(usize, usize, usize, usize, usize)> =
+            Vec::with_capacity(shapes.len());
+        for &(batch, drafts, width, packed, grammar_width) in shapes {
+            if batch == 0
+                || batch > self.limits.request_slots
+                || width <= 1
+                || width > self.capabilities.completion_token_capacity
+                || packed < batch
+                || grammar_width == 0
+                || grammar_width > self.capabilities.completion_token_capacity
+            {
+                return Err("packed grammar shape exceeds runtime capacity".into());
+            }
+            let key = (batch, drafts, width, packed);
+            if let Some(&(_, _, _, _, existing)) = normalized
+                .iter()
+                .find(|&&(b, d, w, p, _)| (b, d, w, p) == key)
+            {
+                if existing != grammar_width {
+                    return Err("conflicting packed grammar widths for identical shape".into());
+                }
+                continue;
+            }
+            normalized.push((batch, drafts, width, packed, grammar_width));
         }
-        self.packed_grammar_width = width;
+        self.packed_grammar_shapes = normalized;
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn packed_grammar_width(&self) -> usize {
-        self.packed_grammar_width
+    pub(crate) fn packed_grammar_width_for_shape(
+        &self,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        self.packed_grammar_shapes
+            .iter()
+            .find_map(|&(b, d, w, p, gw)| {
+                ((b, d, w, p) == (batch, drafts, width, packed)).then_some(gw)
+            })
+            .unwrap_or(0)
+    }
+
+    pub(super) fn packed_grammar_width_for_batch_width(&self, batch: usize, width: usize) -> usize {
+        self.packed_grammar_shapes
+            .iter()
+            .filter_map(|&(b, _, w, _, gw)| (b == batch && w == width).then_some(gw))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn packed_grammar_width_for_batch(&self, batch: usize, max_width: usize) -> usize {
+        self.packed_grammar_shapes
+            .iter()
+            .filter_map(|&(b, _, w, _, gw)| (b == batch && w <= max_width).then_some(gw.min(w)))
+            .max()
+            .unwrap_or(0)
     }
     pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
         self.speculative_catalog
@@ -1379,7 +1431,7 @@ impl RequestScheduler {
             capabilities: self.capabilities,
             speculative_widths: self.speculative_widths,
             speculative_fixed_width: self.speculative_fixed_width,
-            packed_grammar_width: self.packed_grammar_width,
+            packed_grammar_shapes: self.packed_grammar_shapes,
             speculative_catalog: self.speculative_catalog,
             prefill_catalog: self.prefill_catalog,
             terminal_prefill_catalog: self.terminal_prefill_catalog,
@@ -1403,8 +1455,8 @@ impl RequestScheduler {
             &mut other.speculative_fixed_width,
         );
         std::mem::swap(
-            &mut self.packed_grammar_width,
-            &mut other.packed_grammar_width,
+            &mut self.packed_grammar_shapes,
+            &mut other.packed_grammar_shapes,
         );
         std::mem::swap(&mut self.speculative_catalog, &mut other.speculative_catalog);
         std::mem::swap(&mut self.prefill_catalog, &mut other.prefill_catalog);
@@ -3073,15 +3125,56 @@ impl RequestScheduler {
     }
 
     fn speculative_tokens(&self, request: &LiveRequest, width: usize) -> usize {
+        self.speculative_tokens_with_grammar(request, width, 0)
+    }
+
+    pub(super) fn speculative_tokens_with_grammar(
+        &self,
+        request: &LiveRequest,
+        width: usize,
+        grammar_width: usize,
+    ) -> usize {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
         let proposal = if request.grammar_constrained {
-            self.packed_grammar_width.max(1)
+            grammar_width.max(1)
         } else {
             width
         };
         width.min(context).min(output).min(proposal)
+    }
+
+    pub(super) fn speculative_tokens_for_shape(
+        &self,
+        request: &LiveRequest,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        let grammar_width = self.packed_grammar_width_for_shape(batch, drafts, width, packed);
+        self.speculative_tokens_with_grammar(
+            request,
+            width.min(drafts.saturating_add(1)),
+            grammar_width,
+        )
+    }
+
+    fn grammar_token_cap_for_shape(
+        &self,
+        request: &LiveRequest,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        if request.grammar_constrained {
+            self.packed_grammar_width_for_shape(batch, drafts, width, packed)
+                .max(1)
+        } else {
+            usize::MAX
+        }
     }
 
     /// Promotes any reserved KV pages required for `plan`'s token horizon into each
@@ -3200,7 +3293,15 @@ impl RequestScheduler {
                 );
             }
             for (lane, &agreed) in step.lanes.iter_mut().zip(agreed_lengths) {
-                let ceiling = lane.tokens.min(max_lane_tokens);
+                let request = self.request(lane.request)?;
+                let grammar_cap = self.grammar_token_cap_for_shape(
+                    request,
+                    batch_capacity,
+                    draft_tokens,
+                    step.token_capacity,
+                    packed_token_capacity,
+                );
+                let ceiling = lane.tokens.min(max_lane_tokens).min(grammar_cap);
                 if agreed == 0 || agreed > ceiling {
                     return Err(
                         "agreed split verification lane length exceeds planned bounds".into(),
@@ -3223,7 +3324,15 @@ impl RequestScheduler {
             }
         } else {
             for lane in &mut step.lanes {
-                lane.tokens = lane.tokens.min(max_lane_tokens).max(1);
+                let request = self.request(lane.request)?;
+                let grammar_cap = self.grammar_token_cap_for_shape(
+                    request,
+                    batch_capacity,
+                    draft_tokens,
+                    step.token_capacity,
+                    packed_token_capacity,
+                );
+                lane.tokens = lane.tokens.min(max_lane_tokens).min(grammar_cap).max(1);
             }
             if !gpu_alloc {
                 let mask = step
@@ -3239,10 +3348,19 @@ impl RequestScheduler {
                     false,
                 );
                 for lane in &mut step.lanes {
+                    let request = self.request(lane.request)?;
+                    let grammar_cap = self.grammar_token_cap_for_shape(
+                        request,
+                        batch_capacity,
+                        draft_tokens,
+                        step.token_capacity,
+                        packed_token_capacity,
+                    );
                     lane.tokens = lane
                         .tokens
                         .min(lengths[lane.request.slot as usize])
                         .min(max_lane_tokens)
+                        .min(grammar_cap)
                         .max(1);
                 }
             }

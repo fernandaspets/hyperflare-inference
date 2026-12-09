@@ -150,6 +150,34 @@ impl SplitCatalog {
         self.packed_grammar
     }
 
+    /// Returns `(batch, drafts, width, packed, grammar_width)` for every split verification graph
+    /// in this catalog that explicitly binds `packed_grammar_mask`.
+    pub fn packed_grammar_shapes(&self) -> Vec<(usize, usize, usize, usize, usize)> {
+        let Some(layout) = self.packed_grammar else {
+            return Vec::new();
+        };
+        let mut shapes = Vec::new();
+        for ladder in &self.ladders {
+            let grammar_width = layout.width.min(ladder.token_capacity);
+            if grammar_width <= 1 {
+                continue;
+            }
+            for entry in &ladder.verifiers {
+                if entry.binds_packed_grammar_mask {
+                    shapes.push((
+                        ladder.batch_capacity,
+                        ladder.draft_tokens,
+                        ladder.token_capacity,
+                        entry.packed_token_capacity,
+                        grammar_width,
+                    ));
+                }
+            }
+        }
+        shapes
+    }
+
+    #[cfg(test)]
     pub fn packed_grammar_width(&self) -> usize {
         self.packed_grammar.map_or(0, |layout| layout.width)
     }
@@ -554,22 +582,28 @@ mod tests {
             vec![(4, 4, false), (5, 8, false)]
         );
 
-        // Family-scoped construction isolates packed_grammar_width per family.
+        // Family-scoped construction isolates packed_grammar_shapes per family.
         let wide_only = SplitCatalog::from_manifest_family(&manifest, false);
         assert_eq!(wide_only.packed_grammar_width(), 8);
+        assert_eq!(
+            wide_only.packed_grammar_shapes(),
+            vec![(1, 7, 8, 2, 8), (1, 7, 8, 8, 8)]
+        );
         assert!(wide_only.ladder(true, 1, 8, 7).is_none());
 
         let narrow_only = SplitCatalog::from_manifest_family(&manifest, true);
         assert_eq!(narrow_only.packed_grammar_width(), 0);
+        assert!(narrow_only.packed_grammar_shapes().is_empty());
         assert!(narrow_only.ladder(false, 1, 8, 7).is_none());
         assert!(narrow_only.ladder(true, 1, 8, 7).is_some());
 
-        // Without packed_grammar_mask bound on any verifier, packed_grammar_width drops to 0.
+        // Without packed_grammar_mask bound on any verifier, packed_grammar_shapes is empty.
         for g in &mut manifest.graphs {
             g.input_bindings.clear();
         }
         let catalog_no_mask = SplitCatalog::from_manifest(&manifest);
         assert_eq!(catalog_no_mask.packed_grammar_width(), 0);
+        assert!(catalog_no_mask.packed_grammar_shapes().is_empty());
         assert!(catalog_no_mask.ladder(false, 1, 8, 7).is_some());
         assert!(catalog_no_mask.ladder(true, 1, 8, 7).is_some());
     }

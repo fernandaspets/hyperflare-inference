@@ -34,7 +34,18 @@ impl RequestScheduler {
                 } else if let Some(lengths) = estimated {
                     lengths[slot]
                 } else {
-                    self.speculative_tokens(self.slots[slot].request.as_ref().unwrap(), candidate.capacity)
+                    let request = self.slots[slot].request.as_ref().unwrap();
+                    if candidate.kind == GraphKind::Speculative {
+                        self.speculative_tokens_for_shape(
+                            request,
+                            candidate.batch,
+                            candidate.draft_tokens,
+                            candidate.capacity,
+                            candidate.packed_token_capacity,
+                        )
+                    } else {
+                        self.speculative_tokens(request, candidate.capacity)
+                    }
                 }
             })
         };

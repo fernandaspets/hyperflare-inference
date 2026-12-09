@@ -158,9 +158,12 @@ impl RequestScheduler {
                         let mut n = 0usize;
                         let mut total_tokens = 0usize;
                         for slot in policy::bits(mask) {
-                            let length = self.speculative_tokens(
+                            let length = self.speculative_tokens_for_shape(
                                 self.slots[slot].request.as_ref().unwrap(),
+                                shape.batch,
+                                shape.drafts,
                                 shape.width,
+                                shape.tokens,
                             );
                             if shape.drafts + 1 >= length && shape.tokens >= length {
                                 eligible_lanes[n] = (slot, length);
@@ -332,7 +335,13 @@ impl RequestScheduler {
                 } else {
                     for &(batch, ref widths) in &self.speculative_catalog {
                         for &width in widths {
-                            let tokens = self.speculative_tokens(request, width);
+                            let grammar_width =
+                                self.packed_grammar_width_for_batch_width(batch, width);
+                            let tokens = self.speculative_tokens_with_grammar(
+                                request,
+                                width,
+                                grammar_width,
+                            );
                             if tokens > 0 {
                                 let curve = curve.get_or_insert_with(|| self.powered_curve(request, false));
                                 consider(
