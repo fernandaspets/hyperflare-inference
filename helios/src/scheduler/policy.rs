@@ -3170,11 +3170,6 @@ impl RequestScheduler {
         plan
     }
 
-    /// True if any physical request slot currently holds a live request.
-    pub fn has_live_requests(&self) -> bool {
-        self.slots.iter().any(|slot| slot.request.is_some())
-    }
-
     /// Summarizes ready decode and prefill work on this rank for DP-EP wave proposals.
     pub fn dp_ep_ready_summary(&self) -> DpEpReadySummary {
         let mut summary = DpEpReadySummary::default();
@@ -3245,8 +3240,12 @@ impl RequestScheduler {
                         .copied()
                         .find(|&c| c >= work)
                         .unwrap_or(max_chunk);
+                    let terminal_only = self.prefill_requires_terminal_completion(r, cut);
                     let resolved = self.resolve_prefill_kind(r, cap, work, cut);
-                    if resolved == GraphKind::Prefill && !r.deferred_prefill {
+                    if !terminal_only
+                        && resolved == GraphKind::Prefill
+                        && self.is_non_terminal_prefill(GraphKind::Prefill, cap)
+                    {
                         summary.ready_encoder_prefill_lanes += 1;
                         summary.ready_encoder_prefill_tokens =
                             summary.ready_encoder_prefill_tokens.saturating_add(work);
@@ -3456,13 +3455,12 @@ impl RequestScheduler {
             {
                 continue;
             }
+            let terminal_only = self.prefill_requires_terminal_completion(r, cut);
             let resolved = self.resolve_prefill_kind(r, capacity, work, cut);
-            if kind == GraphKind::Prefill && (resolved != GraphKind::Prefill || r.deferred_prefill)
-            {
+            if kind == GraphKind::Prefill && (terminal_only || resolved != GraphKind::Prefill) {
                 continue;
             }
-            let prefers =
-                resolved == kind || (kind == GraphKind::TerminalPrefill && r.deferred_prefill);
+            let prefers = resolved == kind || (kind == GraphKind::TerminalPrefill && terminal_only);
             if best.is_none_or(|(b_pref, b_work, b_slot)| {
                 (prefers, work, std::cmp::Reverse(slot))
                     > (b_pref, b_work, std::cmp::Reverse(b_slot))
@@ -3579,7 +3577,7 @@ impl RequestScheduler {
                 cut,
             );
             let prefers = match kind {
-                GraphKind::TerminalPrefill => r.deferred_prefill || !can_use_non_terminal,
+                GraphKind::TerminalPrefill => terminal_only || !can_use_non_terminal,
                 GraphKind::Prefill => can_use_non_terminal,
                 _ => false,
             };

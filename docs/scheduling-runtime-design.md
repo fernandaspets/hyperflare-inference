@@ -563,11 +563,6 @@ while synchronizing every cross-rank collective graph through
   strictly greater excess wait beyond `MAX_PREFILL_WAIT_WAVES` (`3`), sorting
   contending ranks by wait age so neither incompatible prefills nor decode can
   starve.
-- **Simulator boundary:** `scripts/scheduling_sim/` models single-resource TP
-  graph selection, timing refresh, and speculative calibration; it does not
-  model multi-rank DP-EP wave election or cross-rank routing, which are covered
-  by deterministic CPU multi-thread barrier tests, bounded state-space tests,
-  and single-fault mutation checks in `helios`.
 
 ## Verification
 

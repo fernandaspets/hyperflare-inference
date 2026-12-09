@@ -41,6 +41,8 @@ pub(crate) struct DpEpGraphInfo {
     pub batch_capacity: usize,
     pub token_capacity: usize,
     pub packed_token_capacity: usize,
+    pub prefill_capacity: usize,
+    pub confidence_width: usize,
     pub draft_tokens: usize,
     pub effective_tokens: usize,
     pub single_strip: bool,
@@ -112,6 +114,8 @@ impl DpEpCatalog {
                 batch_capacity: graph.batch_capacity,
                 token_capacity: graph.token_capacity,
                 packed_token_capacity: graph.packed_token_capacity,
+                prefill_capacity: graph.prefill_capacity,
+                confidence_width: graph.confidence_width,
                 draft_tokens: graph.draft_tokens,
                 effective_tokens,
                 single_strip,
@@ -876,6 +880,62 @@ mod tests {
         guards.pop();
         assert_eq!(router.loads()[rg], 2);
         drop(guards);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn router_spill_path_respects_cap_with_headroom_and_balances_past_saturation() {
+        let cap = 4usize;
+        let router = Arc::new(DpRouter::new(4, cap));
+        let prefix = vec![99u32, 88, 77, 66];
+        let (preferred, probe) = router.route(&prefix);
+        drop(probe);
+
+        // Preload preferred rank up to the cap while peers retain headroom (0, 0, 0).
+        // Spill path must stay within `cap` on every rank for both single and group routes.
+        let mut held = Vec::new();
+        let (r_fill, g_fill) = router.route_group(&prefix, cap);
+        assert_eq!(r_fill, preferred);
+        held.extend(g_fill);
+        let (r_spill_single, g_spill_single) = router.route(&prefix);
+        assert_ne!(r_spill_single, preferred);
+        assert!(router.loads().iter().all(|&load| load <= cap));
+        held.push(g_spill_single);
+        let (r_spill_group, g_spill_group) = router.route_group(&prefix, 2);
+        assert_ne!(r_spill_group, preferred);
+        assert_ne!(r_spill_group, r_spill_single);
+        assert!(router.loads().iter().all(|&load| load <= cap));
+        held.extend(g_spill_group);
+        drop(held);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // Saturate all four ranks evenly at [4, 4, 4, 4]. ModelRuntime intentionally allows
+        // queuing past fleet_slots up to ingress queue_capacity; verify the spill fallback
+        // spreads follow-on multi-item groups and single requests across least-loaded ranks
+        // instead of piling repeatedly onto `preferred`.
+        let mut sat = Vec::new();
+        for _ in 0..4 {
+            let (_, g) = router.route_group(&prefix, cap);
+            sat.extend(g);
+        }
+        assert_eq!(router.loads(), vec![cap, cap, cap, cap]);
+
+        let mut overflow_ranks = Vec::new();
+        for _ in 0..4 {
+            let (r, g) = router.route_group(&prefix, 2);
+            overflow_ranks.push(r);
+            sat.extend(g);
+        }
+        overflow_ranks.sort_unstable();
+        assert_eq!(overflow_ranks, vec![0, 1, 2, 3]);
+        assert_eq!(router.loads(), vec![cap + 2; 4]);
+
+        let (r_next_a, ga) = router.route(&prefix);
+        let (r_next_b, gb) = router.route(&prefix);
+        assert_ne!(r_next_a, r_next_b);
+        sat.push(ga);
+        sat.push(gb);
+        drop(sat);
         assert_eq!(router.loads(), vec![0, 0, 0, 0]);
     }
 

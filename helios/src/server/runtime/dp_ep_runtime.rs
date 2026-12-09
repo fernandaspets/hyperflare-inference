@@ -23,8 +23,8 @@ use crate::{
     execution::{
         ExecutionManifest, FrameCompletion, GraphExecutor, GraphKind, RankPeers, Upload,
         dp_ep::{
-            DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpRankAction, DpEpRankProposal,
-            DpEpWaveDecision, DpRouter, PrefillProposal,
+            DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpGraphInfo, DpEpRankAction,
+            DpEpRankProposal, DpEpWaveDecision, DpRouter, PrefillProposal,
         },
     },
     model::ModelConfig,
@@ -91,65 +91,97 @@ impl RankBackend for GraphExecutor {
     }
 }
 
+struct DpEpFleetMetricsState {
+    ranks: Vec<(SchedulerStats, usize)>,
+    total: SchedulerStats,
+    total_pending: usize,
+}
+
+fn apply_scheduler_stats_delta(
+    total: &mut SchedulerStats,
+    old: SchedulerStats,
+    new: SchedulerStats,
+) {
+    macro_rules! delta {
+        ($($field:ident),+ $(,)?) => {
+            let SchedulerStats { $($field: _),+ } = old;
+            $(
+                total.$field = total.$field.wrapping_sub(old.$field).wrapping_add(new.$field);
+            )+
+        };
+    }
+    delta!(
+        cache_lookups,
+        cache_hits,
+        reused_tokens,
+        snapshot_publications,
+        snapshot_evictions,
+        message_checkpoints,
+        prompt_checkpoints,
+        active_requests,
+        free_slots,
+        retiring_slots,
+        free_pages,
+        free_snapshots,
+        snapshot_capacity,
+        snapshot_backing_pages,
+        cached_checkpoints,
+        cached_pages,
+        host_lookups,
+        host_hits,
+        host_reused_tokens,
+        inbound_waiting,
+        preemptions,
+        checkpoint_anchor_captures,
+        checkpoint_message_captures,
+        checkpoint_endpoint_captures,
+        checkpoint_skip_unknown_cost,
+        checkpoint_skip_work_budget,
+        checkpoint_skip_storage,
+        checkpoint_extra_work_ns,
+        checkpoint_anchor_guards,
+    );
+}
+
 /// Aggregates per-rank scheduler gauges into the server's fleet-wide [`Metrics`].
 pub(super) struct DpEpFleetMetrics {
     metrics: Arc<super::super::metrics::Metrics>,
-    ranks: Mutex<Vec<(SchedulerStats, usize)>>,
+    state: Mutex<DpEpFleetMetricsState>,
 }
 
 impl DpEpFleetMetrics {
     pub fn new(metrics: Arc<super::super::metrics::Metrics>, world_size: usize) -> Self {
         Self {
             metrics,
-            ranks: Mutex::new(vec![(SchedulerStats::default(), 0); world_size]),
+            state: Mutex::new(DpEpFleetMetricsState {
+                ranks: vec![(SchedulerStats::default(), 0); world_size],
+                total: SchedulerStats::default(),
+                total_pending: 0,
+            }),
         }
     }
 
     pub fn update(&self, rank: usize, stats: SchedulerStats, pending: usize) {
-        let mut ranks = self.ranks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = ranks.get_mut(rank) {
-            *slot = (stats, pending);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&(old_stats, old_pending)) = state.ranks.get(rank) else {
+            return;
+        };
+        if old_stats == stats && old_pending == pending {
+            return;
         }
-        let mut total = SchedulerStats::default();
-        let mut total_pending = 0usize;
-        for &(s, p) in ranks.iter() {
-            total.cache_lookups += s.cache_lookups;
-            total.cache_hits += s.cache_hits;
-            total.reused_tokens += s.reused_tokens;
-            total.snapshot_publications += s.snapshot_publications;
-            total.snapshot_evictions += s.snapshot_evictions;
-            total.message_checkpoints += s.message_checkpoints;
-            total.prompt_checkpoints += s.prompt_checkpoints;
-            total.active_requests += s.active_requests;
-            total.free_slots += s.free_slots;
-            total.retiring_slots += s.retiring_slots;
-            total.free_pages += s.free_pages;
-            total.free_snapshots += s.free_snapshots;
-            total.snapshot_capacity += s.snapshot_capacity;
-            total.snapshot_backing_pages += s.snapshot_backing_pages;
-            total.cached_checkpoints += s.cached_checkpoints;
-            total.cached_pages += s.cached_pages;
-            total.host_lookups += s.host_lookups;
-            total.host_hits += s.host_hits;
-            total.host_reused_tokens += s.host_reused_tokens;
-            total.inbound_waiting += s.inbound_waiting;
-            total.preemptions += s.preemptions;
-            total.checkpoint_anchor_captures += s.checkpoint_anchor_captures;
-            total.checkpoint_message_captures += s.checkpoint_message_captures;
-            total.checkpoint_endpoint_captures += s.checkpoint_endpoint_captures;
-            total.checkpoint_skip_unknown_cost += s.checkpoint_skip_unknown_cost;
-            total.checkpoint_skip_work_budget += s.checkpoint_skip_work_budget;
-            total.checkpoint_skip_storage += s.checkpoint_skip_storage;
-            total.checkpoint_extra_work_ns += s.checkpoint_extra_work_ns;
-            total.checkpoint_anchor_guards += s.checkpoint_anchor_guards;
-            total_pending += p;
-        }
-        // Keep `ranks` locked across gauge publication so concurrent rank updates cannot
-        // reorder and overwrite newer fleet totals with stale snapshots.
-        self.metrics.scheduler(total);
+        state.ranks[rank] = (stats, pending);
+        apply_scheduler_stats_delta(&mut state.total, old_stats, stats);
+        state.total_pending = state
+            .total_pending
+            .wrapping_sub(old_pending)
+            .wrapping_add(pending);
+        // Keep `state` locked across gauge publication so concurrent rank updates cannot
+        // interleave torn or reordered fleet-total writes (callers may still sample rank-local
+        // `stats` in arbitrary order before acquiring the lock).
+        self.metrics.scheduler(state.total);
         self.metrics
             .pending
-            .store(total_pending as u64, Ordering::Relaxed);
+            .store(state.total_pending as u64, Ordering::Relaxed);
     }
 }
 
@@ -191,7 +223,13 @@ fn validate_dp_ep_rank_manifests(
     for (rank, manifest) in manifests.iter().enumerate().skip(1) {
         let peer_catalog = DpEpCatalog::from_manifest(manifest, config.parallelism)
             .map_err(|err| Error::from(format!("DP-EP rank {rank} catalog build failed: {err}")))?;
-        if peer_catalog.graphs != catalog.graphs {
+        if peer_catalog.graphs != catalog.graphs
+            || !manifests[0]
+                .graphs
+                .iter()
+                .zip(&manifest.graphs)
+                .all(|(a, b)| a.name == b.name)
+        {
             return Err(Error::from(format!(
                 "DP-EP rank {rank} graph catalog differs from rank 0"
             )));
@@ -739,6 +777,17 @@ pub(super) fn run_dp_ep_rank<B: RankBackend>(
                 coordinator.wake_all();
             }
         }
+        // Flush slots retired during admission (such as local cancellation into `Finishing`)
+        // and immediately re-admit queued work before proposing a wave or entering `wait_idle`.
+        if progress && worker.publish()? {
+            match worker.admit()? {
+                std::ops::ControlFlow::Continue(admitted) => progress |= admitted,
+                std::ops::ControlFlow::Break(()) => {
+                    worker.stop.store(true, Ordering::Release);
+                    coordinator.wake_all();
+                }
+            }
+        }
         // Drain rank-local work (`Snapshot`, `Init`, `Restore`, `Vision`, `Resume`) without
         // blocking peer ranks. Yield after one local step whenever a peer is already waiting
         // at the collective wave barrier so local bursts cannot starve collective waves.
@@ -852,15 +901,18 @@ fn build_rank_proposal(
     if summary.ready_decode_lanes > 0 {
         if !worker.config.speculative_widths.is_empty() {
             let want_width = summary.max_decode_width.max(1);
+            let fixed_width = worker.config.speculative_fixed_width;
             if let Some(graph_index) =
-                best_speculative_graph(catalog, summary.ready_decode_lanes, want_width)
+                best_speculative_graph(catalog, summary.ready_decode_lanes, want_width, fixed_width)
             {
                 proposal.decode = Some(DecodeProposal {
                     graph_index,
                     lanes: summary.ready_decode_lanes,
                 });
             }
-            if let Some(w1) = catalog.smallest_width_one_for(summary.ready_decode_lanes) {
+            if let Some(w1) = catalog.smallest_width_one_for(summary.ready_decode_lanes)
+                && speculative_graph_allowed_for_fixed(catalog, catalog.graph(w1), fixed_width)
+            {
                 proposal.width_one_decode = Some(DecodeProposal {
                     graph_index: w1,
                     lanes: summary.ready_decode_lanes,
@@ -899,13 +951,44 @@ fn build_rank_proposal(
     (proposal, cached_prefill_plan)
 }
 
-fn best_speculative_graph(catalog: &DpEpCatalog, lanes: usize, want_width: usize) -> Option<usize> {
-    if want_width <= 1
+/// Mirrors `RequestScheduler::speculative_graphs`: when `fixed_width` is pinned and a
+/// batch capacity includes that width, suppress alternate widths for that batch.
+fn speculative_graph_allowed_for_fixed(
+    catalog: &DpEpCatalog,
+    graph: &DpEpGraphInfo,
+    fixed_width: Option<usize>,
+) -> bool {
+    match fixed_width {
+        Some(fixed) => {
+            graph.token_capacity == fixed
+                || !catalog.speculative_indices.iter().any(|&idx| {
+                    let other = &catalog.graphs[idx];
+                    other.batch_capacity == graph.batch_capacity && other.token_capacity == fixed
+                })
+        }
+        None => true,
+    }
+}
+
+fn best_speculative_graph(
+    catalog: &DpEpCatalog,
+    lanes: usize,
+    want_width: usize,
+    fixed_width: Option<usize>,
+) -> Option<usize> {
+    if fixed_width.is_none()
+        && want_width <= 1
         && let Some(w1) = catalog.smallest_width_one_for(lanes)
     {
         return Some(w1);
     }
-    let specs = || catalog.speculative_indices.iter().map(|&idx| &catalog.graphs[idx]);
+    let specs = || {
+        catalog
+            .speculative_indices
+            .iter()
+            .map(|&idx| &catalog.graphs[idx])
+            .filter(|g| speculative_graph_allowed_for_fixed(catalog, g, fixed_width))
+    };
     specs()
         .filter(|g| g.token_capacity >= want_width && g.batch_capacity >= lanes)
         .min_by_key(|g| (g.batch_capacity, g.token_capacity, g.packed_token_capacity, g.index))
@@ -1006,18 +1089,60 @@ fn select_best_prefill_proposal(
             &[GraphKind::TerminalPrefill, GraphKind::Prefill]
         };
 
+    let target_tokens = summary.max_single_prefill_tokens;
     for &kind in kinds {
-        let mut best: Option<(usize, usize, ScheduledPlan)> = None;
-        for &idx in catalog.single_prefill_indices_for(kind) {
+        let indices = catalog.single_prefill_indices_for(kind);
+        if indices.is_empty() {
+            continue;
+        }
+        // Probe the first sorted bucket covering `target_tokens` (or the first largest bucket
+        // when `target_tokens` exceeds the catalog max) so the common case plans once instead
+        // of allocating a `ScheduledPlan` and checkpoints for every smaller/larger bucket.
+        let raw_pos = indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < target_tokens);
+        let probe_pos = if raw_pos < indices.len() {
+            raw_pos
+        } else {
+            let max_cap = catalog.graphs[*indices.last().unwrap()].token_capacity;
+            indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < max_cap)
+        };
+        let probe_info = &catalog.graphs[indices[probe_pos]];
+        let mut best: Option<(usize, usize, usize, ScheduledPlan)> = None;
+        if let Some(plan) = worker
+            .scheduler
+            .plan_single_prefill(kind, probe_info.token_capacity)
+        {
+            let work = plan.lanes[0].tokens;
+            if work >= target_tokens.min(probe_info.token_capacity) {
+                return Some((
+                    PrefillProposal {
+                        graph_index: probe_info.index,
+                        lanes: 1,
+                        work_tokens: work,
+                        packed: false,
+                    },
+                    plan,
+                ));
+            }
+            best = Some((probe_pos, probe_info.index, work, plan));
+        }
+        for (pos, &idx) in indices.iter().enumerate() {
+            if pos == probe_pos {
+                continue;
+            }
             let info = &catalog.graphs[idx];
             if let Some(plan) = worker.scheduler.plan_single_prefill(kind, info.token_capacity) {
                 let work = plan.lanes[0].tokens;
-                if best.as_ref().is_none_or(|(_, best_work, _)| work > *best_work) {
-                    best = Some((info.index, work, plan));
+                if best.as_ref().is_none_or(|&(best_pos, _, best_work, _)| {
+                    work > best_work || (work == best_work && pos < best_pos)
+                }) {
+                    best = Some((pos, info.index, work, plan));
+                }
+                if work >= target_tokens {
+                    break;
                 }
             }
         }
-        if let Some((graph_index, work_tokens, plan)) = best {
+        if let Some((_, graph_index, work_tokens, plan)) = best {
             return Some((
                 PrefillProposal {
                     graph_index,
@@ -4244,5 +4369,252 @@ mod tests {
         }
         assert!(visited.len() > 200, "explored states={}", visited.len());
         assert!(checked_edges > 1000, "checked_edges={checked_edges}");
+    }
+
+    #[test]
+    fn dp4_ep4_build_rank_proposal_honors_speculative_fixed_width_when_want_width_is_smaller() {
+        let (mut config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        config.speculative_fixed_width = Some(8);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let stop = AtomicBool::new(false);
+        let (_tx, rx) = mpsc::sync_channel(8);
+        let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+        let summary = crate::scheduler::DpEpReadySummary {
+            ready_decode_lanes: 1,
+            max_decode_width: 1,
+            ..Default::default()
+        };
+        let (proposal, _) = build_rank_proposal(&worker, &catalog, summary, 0, 0);
+        let decode = proposal.decode.expect("expected speculative decode proposal");
+        assert_eq!(
+            catalog.graph(decode.graph_index).token_capacity,
+            8,
+            "fixed speculative width 8 must not downgrade to width 1 when batch 1 has width 8"
+        );
+        assert!(
+            proposal.width_one_decode.is_none(),
+            "width_one_decode must not offer width 1 at a batch where speculative_fixed_width=8 exists"
+        );
+    }
+
+    #[test]
+    fn dp4_ep4_validate_rank_manifests_rejects_name_confidence_and_prefill_capacity_mismatch() {
+        let (mut config, mut rank0, _frontend) = dp_ep_test_config_and_manifest();
+        let renamed = format!("{}_alt", rank0.graphs[0].name);
+        let mut renamed_sem = config.contract.graph(&rank0.graphs[0].name).unwrap().clone();
+        renamed_sem.graph = renamed.clone();
+        config.contract.graphs.push(renamed_sem);
+
+        // 1. Graph name mismatch across ranks.
+        let mut peer_name = rank0.clone();
+        peer_name.graphs[0].name = renamed;
+        let err = validate_dp_ep_rank_manifests(
+            &config,
+            &[rank0.clone(), peer_name, rank0.clone(), rank0.clone()],
+        )
+        .expect_err("mismatched graph name must fail cross-rank parity");
+        assert!(
+            err.to_string().contains("differs from rank 0"),
+            "unexpected name parity error: {err}"
+        );
+
+        // 2. confidence_width mismatch across ranks on a speculative graph (both ranks carry
+        //    a valid `proposal_confidence` buffer so `catalog::validate` passes and cross-rank
+        //    manifest parity itself rejects the mismatch).
+        let spec_idx = rank0
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Speculative && g.token_capacity == 8)
+            .expect("expected speculative width-8 graph");
+        let draft_depth = rank0.graphs[spec_idx].draft_tokens;
+        let next_addr = rank0
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0x10000)
+            .next_multiple_of(64);
+        rank0.buffers.push(crate::execution::BufferDescriptor {
+            name: "proposal_confidence".into(),
+            address: next_addr,
+            nbytes: 2 * 4 * draft_depth * 4,
+            dtype: crate::execution::Dtype::Float32,
+            shape: vec![2, 4, draft_depth],
+            strides: vec![4 * draft_depth, draft_depth, 1],
+        });
+        let mut peer_conf = rank0.clone();
+        peer_conf.graphs[spec_idx].confidence_width = draft_depth;
+        let err = validate_dp_ep_rank_manifests(
+            &config,
+            &[rank0.clone(), peer_conf, rank0.clone(), rank0.clone()],
+        )
+        .expect_err("mismatched confidence_width must fail cross-rank parity");
+        assert!(
+            err.to_string().contains("differs from rank 0"),
+            "unexpected confidence_width parity error: {err}"
+        );
+
+        // 3. prefill_capacity mismatch across ranks on a Mixed graph.
+        let prefill_row_addr = rank0
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0x10000)
+            .next_multiple_of(64);
+        rank0.buffers.push(crate::execution::BufferDescriptor {
+            name: "prefill_row".into(),
+            address: prefill_row_addr,
+            nbytes: 4,
+            dtype: crate::execution::Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+        });
+        let prefill_row_offset = rank0.input_frame_bytes.next_multiple_of(4);
+        rank0.input_frame_bytes = prefill_row_offset + 8;
+        let mut mixed0 = rank0.graphs[spec_idx].clone();
+        mixed0.handle = rank0.graphs.iter().map(|g| g.handle).max().unwrap_or(0) + 1;
+        mixed0.name = "mixed_b2_w8_p64".into();
+        mixed0.kind = GraphKind::Mixed;
+        mixed0.batch_capacity = 2;
+        mixed0.token_capacity = 8;
+        mixed0.prefill_capacity = 64;
+        mixed0.packed_token_capacity = 0;
+        mixed0.draft_tokens = 0;
+        mixed0.input_bindings.push(crate::execution::InputBinding {
+            buffer_name: "prefill_row".into(),
+            host_offset: prefill_row_offset,
+            nbytes: 4,
+        });
+        let mut mixed_sem = config.contract.graph(&rank0.graphs[spec_idx].name).unwrap().clone();
+        mixed_sem.graph = mixed0.name.clone();
+        mixed_sem.kind = crate::model::contract::GraphOperation::Mixed;
+        config.contract.graphs.push(mixed_sem);
+        let mut peer_prefill = rank0.clone();
+        rank0.graphs.push(mixed0.clone());
+        mixed0.prefill_capacity = 128;
+        peer_prefill.graphs.push(mixed0);
+        let err = validate_dp_ep_rank_manifests(
+            &config,
+            &[rank0.clone(), peer_prefill, rank0.clone(), rank0.clone()],
+        )
+        .expect_err("mismatched prefill_capacity must fail cross-rank parity");
+        assert!(
+            err.to_string().contains("differs from rank 0"),
+            "unexpected prefill_capacity parity error: {err}"
+        );
+    }
+
+    #[test]
+    fn best_speculative_graph_filters_intermediate_and_falls_back_when_batch_lacks_fixed() {
+        let make_spec = |index: usize, batch: usize, width: usize| DpEpGraphInfo {
+            index,
+            kind: GraphKind::Speculative,
+            collective_class: if width > 1 {
+                crate::execution::CollectiveClass::DraftAndMain
+            } else {
+                crate::execution::CollectiveClass::FullMainOnly
+            },
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: batch * width,
+            prefill_capacity: 0,
+            confidence_width: 0,
+            draft_tokens: width.saturating_sub(1),
+            effective_tokens: batch * width,
+            single_strip: true,
+            packed_prefill: false,
+        };
+        let catalog = DpEpCatalog {
+            world_size: 4,
+            ep_hetero_recv_tokens: 1024,
+            ep_max_local_tokens: 1024,
+            graphs: vec![
+                make_spec(0, 1, 1),
+                make_spec(1, 1, 2),
+                make_spec(2, 1, 4),
+                make_spec(3, 8, 1),
+            ],
+            zero_live_full_main: Some(0),
+            zero_live_encoder: None,
+            has_standalone_packed_prefill: false,
+            single_prefill_indices: vec![],
+            single_terminal_prefill_indices: vec![],
+            packed_prefill_indices: vec![],
+            packed_terminal_prefill_indices: vec![],
+            decode_indices: vec![],
+            speculative_indices: vec![0, 1, 2, 3],
+            width_one_speculative_indices: vec![0, 3],
+        };
+        // With fixed_width = Some(4), batch 1 suppresses widths 1 and 2 in favor of width 4.
+        assert_eq!(best_speculative_graph(&catalog, 1, 1, Some(4)), Some(2));
+        assert_eq!(best_speculative_graph(&catalog, 1, 2, Some(4)), Some(2));
+        assert_eq!(best_speculative_graph(&catalog, 1, 4, Some(4)), Some(2));
+        // Batch 8 has no width-4 graph, so width 1 remains eligible (matching scheduler.rs:1250).
+        assert_eq!(best_speculative_graph(&catalog, 8, 1, Some(4)), Some(3));
+        assert_eq!(best_speculative_graph(&catalog, 8, 4, Some(4)), Some(3));
+        // Adaptive mode (fixed_width = None) selects the tightest covering width.
+        assert_eq!(best_speculative_graph(&catalog, 1, 1, None), Some(0));
+        assert_eq!(best_speculative_graph(&catalog, 1, 2, None), Some(1));
+    }
+
+    #[test]
+    fn dp4_ep4_fleet_metrics_delta_handles_noop_increment_decrement_and_oob() {
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(256, 64, 0, 8));
+        let fleet = DpEpFleetMetrics::new(metrics.clone(), 4);
+        let r0 = SchedulerStats {
+            cache_lookups: 5,
+            cache_hits: 3,
+            reused_tokens: 120,
+            active_requests: 2,
+            free_pages: 40,
+            ..Default::default()
+        };
+        let r2 = SchedulerStats {
+            cache_lookups: 4,
+            cache_hits: 4,
+            reused_tokens: 200,
+            active_requests: 1,
+            free_pages: 55,
+            ..Default::default()
+        };
+        fleet.update(0, r0, 3);
+        // Repeating identical stats is a clean no-op without doubling totals.
+        fleet.update(0, r0, 3);
+        fleet.update(2, r2, 1);
+        // Out-of-range rank updates are safely ignored.
+        fleet.update(9, r2, 7);
+        let snap = metrics.snapshot(true);
+        assert_eq!(snap.active, 3);
+        assert_eq!(snap.pending, 4);
+        assert_eq!(snap.free_pages, 95);
+
+        let r0_next = SchedulerStats {
+            cache_lookups: 6,
+            cache_hits: 4,
+            reused_tokens: 184,
+            active_requests: 1,
+            free_pages: 52,
+            ..Default::default()
+        };
+        fleet.update(0, r0_next, 0);
+        let snap2 = metrics.snapshot(true);
+        assert_eq!(snap2.active, 2);
+        assert_eq!(snap2.pending, 1);
+        assert_eq!(snap2.free_pages, 107);
+
+        fleet.update(0, SchedulerStats::default(), 0);
+        fleet.update(2, SchedulerStats::default(), 0);
+        let snap3 = metrics.snapshot(true);
+        assert_eq!(snap3.active, 0);
+        assert_eq!(snap3.pending, 0);
+        assert_eq!(snap3.free_pages, 0);
     }
 }

@@ -305,3 +305,110 @@ fn plan_decode_shape_rotates_slots_by_last_use_without_starving_high_slots() {
     }
     assert_eq!(counts, [4, 4, 4], "every decode slot must make equal progress");
 }
+
+#[test]
+fn multi_chunk_deferred_prefill_stays_encoder_only_until_terminal_chunk() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_single = |kind: GraphKind, width: usize| GraphDescriptor {
+        name: format!("{kind:?}-1x{width}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    // Case A: Paired single-lane Prefill and TerminalPrefill at [256, 512].
+    // A 1,600-token prompt spans four chunks (512, 512, 512, 64). Setting
+    // `deferred_prefill = true` after chunk 0 must keep non-terminal chunks 1 and 2
+    // on EncoderOnly `GraphKind::Prefill` until chunk 3 fits in `max_terminal = 512`.
+    let mut s = scheduler(2, 256, 0);
+    s.prefill_graphs(&[256, 512]).unwrap();
+    s.terminal_prefill_graphs(&[256, 512]).unwrap();
+    let mut graphs = tests::duration_graphs(2);
+    for width in [256, 512] {
+        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+            if !graphs.iter().any(|g| {
+                g.kind == kind
+                    && g.batch_capacity == 1
+                    && g.token_capacity == width
+                    && g.packed_token_capacity == 0
+            }) {
+                graphs.push(make_single(kind, width));
+            }
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+
+    let h = s.admit(spec(1600, 4)).unwrap();
+    init(&mut s, 1);
+
+    let mut fence = 2u64;
+    for chunk_idx in 0..3 {
+        let summary = s.dp_ep_ready_summary();
+        assert_eq!(
+            summary.ready_encoder_prefill_lanes, 1,
+            "chunk {chunk_idx} should be classified as encoder-only prefill (deferred_prefill={})",
+            s.request(h).unwrap().deferred_prefill
+        );
+        assert_eq!(
+            summary.ready_terminal_prefill_lanes, 0,
+            "chunk {chunk_idx} must not be forced onto terminal prefill"
+        );
+        let plan = s
+            .plan_single_prefill(GraphKind::Prefill, 512)
+            .unwrap_or_else(|| {
+                panic!(
+                    "chunk {chunk_idx} should schedule on non-terminal Prefill(512) (deferred_prefill={})",
+                    s.request(h).unwrap().deferred_prefill
+                )
+            });
+        assert_eq!(plan.kind, GraphKind::Prefill);
+        assert_eq!(plan.lanes[0].tokens, 512);
+        s.commit(&plan, Fence(fence)).unwrap();
+        let consumed = ((chunk_idx + 1) * 512) as i64;
+        s.complete(
+            Fence(fence),
+            &records(h, fence, consumed, 0, -1, 1),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(
+            s.request(h).unwrap().deferred_prefill,
+            "non-terminal chunk {chunk_idx} should leave deferred_prefill set"
+        );
+        fence += 1;
+    }
+
+    // Final chunk (64 tokens remaining <= max_terminal 512) requires TerminalPrefill.
+    let final_summary = s.dp_ep_ready_summary();
+    assert_eq!(final_summary.ready_encoder_prefill_lanes, 0);
+    assert_eq!(final_summary.ready_terminal_prefill_lanes, 1);
+    assert!(
+        s.plan_single_prefill(GraphKind::Prefill, 256).is_none(),
+        "final chunk must not schedule on non-terminal Prefill"
+    );
+    let final_plan = s
+        .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+        .expect("final chunk must schedule on TerminalPrefill(256)");
+    assert_eq!(final_plan.lanes[0].tokens, 64);
+
+    // Case B: Unpaired standalone Prefill (no TerminalPrefill twin) is FullMainOnly,
+    // so dp_ep_ready_summary must not classify it into ready_encoder_prefill_*.
+    let mut standalone = scheduler(2, 256, 0);
+    standalone.prefill_graphs(&[256, 512]).unwrap();
+    standalone.measured_graph_durations(&graphs).unwrap();
+    let _hs = standalone.admit(spec(1600, 4)).unwrap();
+    init(&mut standalone, 1);
+    let standalone_summary = standalone.dp_ep_ready_summary();
+    assert_eq!(standalone_summary.ready_encoder_prefill_lanes, 0);
+    assert_eq!(standalone_summary.ready_terminal_prefill_lanes, 1);
+}
