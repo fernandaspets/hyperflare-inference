@@ -24,6 +24,8 @@ mod watchdog;
 pub use rank_stream::RankStream;
 pub use ranks::RankPeers;
 mod transport;
+#[cfg(test)]
+pub(crate) use transport::decode_frame_records;
 pub(crate) use transport::validate_speculative_survival;
 mod worker;
 pub use parallel::{TensorParallelExecutor, serve_rank};
@@ -42,10 +44,11 @@ pub(crate) use manifest::CollectiveClass;
 
 pub use manifest::{
     ABI_VERSION, AsyncTransferHealth, BufferDescriptor, CollectiveHealth, Dtype, ExecutionManifest,
-    GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind, PersistentWorkerControl,
-    PersistentWorkerDescriptor, PersistentWorkerReader, PersistentWorkerSnapshot, PrefixAllocation,
-    InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS, DEFAULT_COMPLETION_TOKEN_CAPACITY,
-    COMPLETION_METADATA_FIELDS, resolve_completion_token_capacity,
-    MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, NARROW_GRAPH_PREFIX, PROMPT_FIELDS, REQUEST_LANES,
-    SamplingMode, WorkerState, is_narrow_graph_name,
+    GraphDescriptor, TuningGraphDescriptor, TunedBinding, GraphKind, PackedGrammarLayout,
+    PersistentWorkerControl, PersistentWorkerDescriptor, PersistentWorkerReader,
+    PersistentWorkerSnapshot, PrefixAllocation, InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS,
+    DEFAULT_COMPLETION_TOKEN_CAPACITY, COMPLETION_METADATA_FIELDS,
+    resolve_completion_token_capacity, MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS,
+    NARROW_GRAPH_PREFIX, PROMPT_FIELDS, REQUEST_LANES, SamplingMode, SpeculativeRole, WorkerState,
+    is_narrow_graph_name, is_split_proposal_shape,
 };

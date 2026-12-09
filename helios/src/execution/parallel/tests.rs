@@ -349,6 +349,7 @@ fn completed(status: i64) -> FrameCompletion {
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        packed_grammar_drafts: None,
         fence: Fence(3),
         graph_index: 2,
         timing: Default::default(),
@@ -928,6 +929,7 @@ mod coordinator_tests {
             prompt_logprobs: None,
             proposal_confidence: None,
             speculative_survival: None,
+            packed_grammar_drafts: None,
             timing: Default::default(),
         }
     }

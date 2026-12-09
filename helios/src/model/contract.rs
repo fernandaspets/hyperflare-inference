@@ -729,9 +729,20 @@ impl PreparedContract {
                     || manifest.buffer(&binding.buffer)?.dtype != crate::execution::Dtype::Int32 {
                     return Err("speculative lengths require one int32 submission-row binding".into());
                 }
-                if !prefix.is_empty() && descriptor.draft_tokens > 0
-                    && descriptor.confidence_width != descriptor.draft_tokens {
+                if !prefix.is_empty()
+                    && descriptor.draft_tokens > 0
+                    && descriptor.confidence_width != descriptor.draft_tokens
+                    && !manifest.is_split_verify(descriptor)
+                {
                     return Err("device prefix allocation requires declared proposal confidence output".into());
+                }
+                if descriptor.binds_packed_grammar_mask() {
+                    let layout = manifest
+                        .packed_grammar_layout()
+                        .ok_or("packed_grammar_mask binding lacks a validated layout")?;
+                    if layout.mask_words < self.vocabulary.div_ceil(32) {
+                        return Err("packed_grammar_mask width does not cover the model vocabulary".into());
+                    }
                 }
             } else if !prefix.is_empty() {
                 return Err("speculative prefix ceilings require a speculative operation".into());

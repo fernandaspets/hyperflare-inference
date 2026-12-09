@@ -115,7 +115,7 @@ impl GraphKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum SamplingMode {
     General,
 }
@@ -163,6 +163,19 @@ pub enum PrefixAllocation {
     Gpu,
 }
 
+/// Structural execution role of a `GraphKind::Speculative` graph within a manifest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum SpeculativeRole {
+    /// Width-one continuation (`token_capacity == 1, draft_tokens == 0`).
+    WidthOne,
+    /// Single-launch proposal + verification round (`token_capacity > 1`).
+    Fused,
+    /// Phase-1 split draft proposal (`token_capacity > 1, packed_token_capacity == batch_capacity, confidence_width == draft_tokens > 0`), paired with a `SplitVerify`.
+    SplitProposal,
+    /// Phase-2 split target verification (`token_capacity > 1, packed_token_capacity > batch_capacity, confidence_width == 0`), paired with a `SplitProposal`.
+    SplitVerify,
+}
+
 /// Structural cross-rank collective barrier class for data-parallel / expert-parallel scheduling.
 #[cfg(any(feature = "server", test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -171,10 +184,37 @@ pub(crate) enum CollectiveClass {
     RankLocal,
     /// Non-terminal prefill stopping at the encoder boundary (manifest also declares a matching `TerminalPrefill` twin).
     EncoderOnly,
-    /// Full main-model forward collective (decode, non-draft speculative, terminal/unpaired/scored prefill, width-one mixed).
+    /// Full main-model forward collective (decode, non-draft/width-one speculative, split verification, terminal/unpaired/scored prefill, width-one mixed).
     FullMainOnly,
-    /// Fused draft + main collective (learned-draft speculative with `token_capacity > 1 && draft_tokens > 0`, or speculative mixed with `token_capacity > 1`).
+    /// Draft-only collective (paired phase-1 split speculative proposal).
+    DraftOnly,
+    /// Fused draft + main collective (learned-draft fused speculative with `token_capacity > 1 && draft_tokens > 0`, or speculative mixed with `token_capacity > 1`).
     DraftAndMain,
+}
+
+/// Geometry of optional per-position packed grammar buffers for split verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PackedGrammarLayout {
+    pub batch_capacity: usize,
+    pub width: usize,
+    pub draft_depth: usize,
+    pub mask_words: usize,
+}
+
+/// Structural predicate identifying a phase-1 split speculative proposal shape.
+pub fn is_split_proposal_shape(
+    kind: GraphKind,
+    batch: usize,
+    tokens: usize,
+    packed: usize,
+    drafts: usize,
+    confidence_width: usize,
+) -> bool {
+    kind == GraphKind::Speculative
+        && tokens > 1
+        && packed == batch
+        && drafts > 0
+        && confidence_width == drafts
 }
 
 #[derive(Clone, Debug)]
@@ -235,6 +275,25 @@ pub struct GraphDescriptor {
 impl GraphDescriptor {
     pub fn is_narrow(&self) -> bool {
         is_narrow_graph_name(&self.name)
+    }
+
+    /// True when this graph's shape matches phase-1 split speculative proposal.
+    pub fn is_split_proposal(&self) -> bool {
+        is_split_proposal_shape(
+            self.kind,
+            self.batch_capacity,
+            self.token_capacity,
+            self.packed_token_capacity,
+            self.draft_tokens,
+            self.confidence_width,
+        )
+    }
+
+    /// True when this graph binds the per-position packed verification grammar mask.
+    pub fn binds_packed_grammar_mask(&self) -> bool {
+        self.input_bindings
+            .iter()
+            .any(|binding| binding.buffer_name == "packed_grammar_mask")
     }
 
     pub fn packed_tokens(&self) -> usize {
@@ -664,6 +723,119 @@ impl ExecutionManifest {
         self.request_capacity() * self.completion_fields() * 8
     }
 
+    /// True when the manifest declares a paired phase-1 split proposal and phase-2 split verifier
+    /// for `(is_narrow, batch, tokens, drafts, sampling_mode)`.
+    pub fn has_split_pair(
+        &self,
+        is_narrow: bool,
+        batch: usize,
+        tokens: usize,
+        drafts: usize,
+        sampling_mode: SamplingMode,
+    ) -> bool {
+        if tokens <= 1 || drafts == 0 {
+            return false;
+        }
+        let has_proposal = self.graphs.iter().any(|graph| {
+            graph.is_narrow() == is_narrow
+                && graph.sampling_mode == sampling_mode
+                && graph.is_split_proposal()
+                && graph.batch_capacity == batch
+                && graph.token_capacity == tokens
+                && graph.draft_tokens == drafts
+        });
+        let has_verify = self.graphs.iter().any(|graph| {
+            graph.is_narrow() == is_narrow
+                && graph.sampling_mode == sampling_mode
+                && graph.kind == GraphKind::Speculative
+                && graph.batch_capacity == batch
+                && graph.token_capacity == tokens
+                && graph.draft_tokens == drafts
+                && graph.confidence_width == 0
+                && graph.packed_token_capacity > graph.batch_capacity
+        });
+        has_proposal && has_verify
+    }
+
+    /// Structural role of a speculative graph within this manifest, or `None` for non-speculative kinds.
+    ///
+    /// A `SplitProposal` (`P == B, confidence_width == D > 0`) and `SplitVerify` (`P > B, confidence_width == 0`)
+    /// are classified as split roles only when both phases exist for the same
+    /// `(is_narrow, batch, width, drafts, sampling_mode)`, leaving legacy single-phase catalogs unchanged.
+    pub fn speculative_role(&self, graph: &GraphDescriptor) -> Option<SpeculativeRole> {
+        if graph.kind != GraphKind::Speculative {
+            return None;
+        }
+        if graph.token_capacity == 1 {
+            return Some(SpeculativeRole::WidthOne);
+        }
+        if graph.is_split_proposal()
+            && self.has_split_pair(
+                graph.is_narrow(),
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+                graph.sampling_mode,
+            )
+        {
+            return Some(SpeculativeRole::SplitProposal);
+        }
+        if graph.confidence_width == 0
+            && graph.draft_tokens > 0
+            && graph.packed_token_capacity > graph.batch_capacity
+            && self.has_split_pair(
+                graph.is_narrow(),
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+                graph.sampling_mode,
+            )
+        {
+            return Some(SpeculativeRole::SplitVerify);
+        }
+        Some(SpeculativeRole::Fused)
+    }
+
+    pub fn is_split_proposal(&self, graph: &GraphDescriptor) -> bool {
+        self.speculative_role(graph) == Some(SpeculativeRole::SplitProposal)
+    }
+
+    pub fn is_split_verify(&self, graph: &GraphDescriptor) -> bool {
+        self.speculative_role(graph) == Some(SpeculativeRole::SplitVerify)
+    }
+
+    /// True when executing `graph` consumes offloaded embedding-table staging rows.
+    /// Phase-1 split proposals run only draft layers and do not consume target-layer embedding events.
+    pub fn graph_consumes_engram(&self, graph: &GraphDescriptor) -> bool {
+        crate::engram::consumes(graph.kind) && !self.is_split_proposal(graph)
+    }
+
+    /// Geometry of declared contiguous per-position split verification grammar buffers, if both exist.
+    pub fn packed_grammar_layout(&self) -> Option<PackedGrammarLayout> {
+        let drafts = self.buffers.iter().find(|b| b.name == "packed_grammar_drafts")?;
+        let mask = self.buffers.iter().find(|b| b.name == "packed_grammar_mask")?;
+        if drafts.dtype != Dtype::Int32
+            || mask.dtype != Dtype::Int32
+            || drafts.shape.len() != 2
+            || mask.shape.len() != 3
+            || drafts.strides != [drafts.shape[1], 1]
+            || mask.strides
+                != [
+                    mask.shape[1].checked_mul(mask.shape[2])?,
+                    mask.shape[2],
+                    1,
+                ]
+        {
+            return None;
+        }
+        Some(PackedGrammarLayout {
+            batch_capacity: drafts.shape[0].min(mask.shape[0]),
+            width: mask.shape[1],
+            draft_depth: drafts.shape[1],
+            mask_words: mask.shape[2],
+        })
+    }
+
     /// Structural collective barrier class of `graph` for data-parallel / expert-parallel coordination.
     #[cfg(any(feature = "server", test))]
     pub(crate) fn collective_class(&self, graph: &GraphDescriptor) -> CollectiveClass {
@@ -703,13 +875,19 @@ impl ExecutionManifest {
                     CollectiveClass::FullMainOnly
                 }
             }
-            GraphKind::Speculative => {
-                if graph.token_capacity > 1 && graph.draft_tokens > 0 {
-                    CollectiveClass::DraftAndMain
-                } else {
+            GraphKind::Speculative => match self.speculative_role(graph) {
+                Some(SpeculativeRole::WidthOne) | Some(SpeculativeRole::SplitVerify) => {
                     CollectiveClass::FullMainOnly
                 }
-            }
+                Some(SpeculativeRole::SplitProposal) => CollectiveClass::DraftOnly,
+                Some(SpeculativeRole::Fused) | None => {
+                    if graph.token_capacity > 1 && graph.draft_tokens > 0 {
+                        CollectiveClass::DraftAndMain
+                    } else {
+                        CollectiveClass::FullMainOnly
+                    }
+                }
+            },
         }
     }
 
@@ -963,6 +1141,44 @@ impl ExecutionManifest {
                 return Err("readiness timestamps require two contiguous int64 frames of three timestamps per interval".into());
             }
         }
+        let packed_drafts = self
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "packed_grammar_drafts");
+        if let Some(buffer) = packed_drafts {
+            if buffer.dtype != Dtype::Int32
+                || buffer.shape.len() != 2
+                || buffer.shape[0] == 0
+                || buffer.shape[0] > self.request_capacity()
+                || !(1..self.completion_token_capacity).contains(&buffer.shape[1])
+                || buffer.strides != [buffer.shape[1], 1]
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "packed_grammar_drafts requires a contiguous int32[batch, draft_depth] buffer within request and completion bounds",
+                ));
+            }
+        }
+        let packed_mask = self
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "packed_grammar_mask");
+        if let Some(buffer) = packed_mask {
+            let row_stride = buffer.shape.get(1).and_then(|w| buffer.shape.get(2).and_then(|m| w.checked_mul(*m)));
+            if buffer.dtype != Dtype::Int32
+                || buffer.shape.len() != 3
+                || buffer.shape[0] == 0
+                || buffer.shape[0] > self.request_capacity()
+                || !(2..=self.completion_token_capacity).contains(&buffer.shape[1])
+                || buffer.shape[2] == 0
+                || row_stride.is_none_or(|stride| buffer.strides != [stride, buffer.shape[2], 1])
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "packed_grammar_mask requires a contiguous int32[batch, width, words] buffer within request and completion bounds",
+                ));
+            }
+        }
         self.validate_tuning()?;
         if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {
             return Err(Error::execution(
@@ -1069,7 +1285,7 @@ impl ExecutionManifest {
             for binding in &graph.input_bindings {
                 if !bound.insert(binding.buffer_name.as_str())
                     || ["completion_records", "completion_logprobs", "prompt_logprobs", "readiness_timestamps",
-                        "completion_speculative_survival"].contains(&binding.buffer_name.as_str())
+                        "completion_speculative_survival", "packed_grammar_drafts"].contains(&binding.buffer_name.as_str())
                 {
                     return Err(Error::execution(
                         ExecutionError::Manifest,
@@ -1100,6 +1316,36 @@ impl ExecutionManifest {
                             "one buffer has different host offsets across graphs",
                         ));
                     }
+                }
+            }
+            if bound.contains("packed_grammar_mask") {
+                if self.speculative_role(graph) != Some(SpeculativeRole::SplitVerify) {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "packed_grammar_mask input binding requires a paired split verification graph: {}",
+                            graph.name
+                        ),
+                    ));
+                }
+                let (Some(mask), Some(drafts)) = (packed_mask, packed_drafts) else {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "packed_grammar_mask input binding requires declared packed_grammar_drafts and packed_grammar_mask buffers",
+                    ));
+                };
+                if mask.shape[0] < graph.batch_capacity
+                    || mask.shape[1] < graph.token_capacity
+                    || drafts.shape[0] < graph.batch_capacity
+                    || drafts.shape[1] < graph.draft_tokens
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "packed grammar buffers do not cover split verification geometry for {}",
+                            graph.name
+                        ),
+                    ));
                 }
             }
             if bound.contains("prompt_target_tokens") != (graph.kind == GraphKind::ScoredPrefill) {

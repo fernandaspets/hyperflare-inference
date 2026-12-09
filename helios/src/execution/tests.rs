@@ -1027,7 +1027,7 @@ fn packed_combined_peer_agreement_checks_the_complete_committed_vector() {
     vector.offered_drafts = 1;
     let record = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(vector), ..Default::default() };
-    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
+    let completion = || FrameCompletion { speculative_survival: None, packed_grammar_drafts: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![record.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     for mutation in 0..5 {
         let root = completion(); let mut peer = completion();
@@ -1049,7 +1049,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
     let active = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(TokenVector { verification_width: 6, tokens: vec![-1; 16], ..Default::default() }),
         ..Default::default() };
-    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
+    let mut root = FrameCompletion { speculative_survival: None, packed_grammar_drafts: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![active.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     root.records[3].status = 0;
     let mut peer_records = root.records.clone();
@@ -1063,7 +1063,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
         let bytes: Vec<_> = records.iter().flat_map(|r| r.fields()).flat_map(i64::to_le_bytes).collect();
         transport::decode_records(&bytes, crate::cache::Fence(1), 4, VECTOR_RECORD_FIELDS).unwrap();
     }
-    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, records: peer_records, fence: root.fence, graph_index: root.graph_index,
+    let mut peer = FrameCompletion { speculative_survival: None, packed_grammar_drafts: None, prompt_logprobs: None, records: peer_records, fence: root.fence, graph_index: root.graph_index,
         timing: Default::default(), logprobs: None, proposal_confidence: None };
     parallel::agree_speculative(&root, &peer).unwrap();
     peer.records[3].generation += 1;
@@ -1639,4 +1639,161 @@ fn collective_class_classifies_validated_mixed_and_speculative_graphs() {
         scored_manifest.collective_class(&scored_manifest.graphs[0]),
         CollectiveClass::FullMainOnly
     );
+}
+
+#[test]
+fn split_speculative_roles_partition_by_narrow_and_validate_packed_grammar() {
+    let mut value = manifest();
+    let base_offset = value.input_frame_bytes;
+    value.completion_token_capacity = 8;
+    value.max_active = 4;
+    let completion = value.buffers.iter_mut().find(|b| b.name == "completion_records").unwrap();
+    completion.shape = vec![2, 4, COMPLETION_METADATA_FIELDS + 8];
+    completion.strides = vec![4 * (COMPLETION_METADATA_FIELDS + 8), COMPLETION_METADATA_FIELDS + 8, 1];
+    completion.nbytes = 2 * 4 * (COMPLETION_METADATA_FIELDS + 8) * 8;
+    value.buffers.push(BufferDescriptor {
+        name: "proposal_confidence".into(),
+        address: 0x4000_0000,
+        nbytes: 2 * 4 * 7 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![2, 4, 7],
+        strides: vec![28, 7, 1],
+    });
+    value.buffers.push(BufferDescriptor {
+        name: "packed_grammar_drafts".into(),
+        address: 0x5000_0000,
+        nbytes: 4 * 7 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![4, 7],
+        strides: vec![7, 1],
+    });
+    let mask_nbytes = 4 * 8 * 2 * 4;
+    value.buffers.push(BufferDescriptor {
+        name: "packed_grammar_mask".into(),
+        address: 0x6000_0000,
+        nbytes: mask_nbytes,
+        dtype: Dtype::Int32,
+        shape: vec![4, 8, 2],
+        strides: vec![16, 2, 1],
+    });
+    value.input_frame_bytes = base_offset + mask_nbytes;
+    let base_inputs = value.graphs[0].input_bindings.clone();
+    let mut next_handle = 1usize;
+    let mut make = |name: &str, batch: usize, tokens: usize, packed: usize, drafts: usize, conf: usize, bind_mask: bool| {
+        let mut inputs = base_inputs.clone();
+        if bind_mask {
+            inputs.push(InputBinding {
+                buffer_name: "packed_grammar_mask".into(),
+                host_offset: base_offset,
+                nbytes: mask_nbytes,
+            });
+        }
+        let handle = next_handle;
+        next_handle += 1;
+        GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle,
+            batch_capacity: batch,
+            token_capacity: tokens,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            draft_tokens: drafts,
+            confidence_width: conf,
+            estimated_duration_ns: 0,
+            input_bindings: inputs,
+            tuned_bindings: vec![],
+        }
+    };
+    value.graphs = vec![
+        make("speculative1x1", 1, 1, 1, 0, 0, false),
+        make("packed-proposal2x8-drafts7", 2, 8, 2, 7, 7, false),
+        make("packed-verify2x8-drafts7-tokens8", 2, 8, 8, 7, 0, true),
+        make("packed-speculative2x8-drafts7-tokens8", 2, 8, 8, 7, 7, false),
+        // Wide-only proposal at B=4 must not pair with narrow-only verifier at B=4.
+        make("packed-proposal4x8-drafts7", 4, 8, 4, 7, 7, false),
+        make("narrow-packed-verify4x8-drafts7-tokens8", 4, 8, 8, 7, 0, false),
+    ];
+    value.validate().unwrap();
+    assert_eq!(value.speculative_role(&value.graphs[0]), Some(SpeculativeRole::WidthOne));
+    assert_eq!(value.speculative_role(&value.graphs[1]), Some(SpeculativeRole::SplitProposal));
+    assert_eq!(value.speculative_role(&value.graphs[2]), Some(SpeculativeRole::SplitVerify));
+    assert_eq!(value.speculative_role(&value.graphs[3]), Some(SpeculativeRole::Fused));
+    assert_eq!(value.speculative_role(&value.graphs[4]), Some(SpeculativeRole::Fused));
+    assert_eq!(value.speculative_role(&value.graphs[5]), Some(SpeculativeRole::Fused));
+    assert_eq!(value.collective_class(&value.graphs[1]), CollectiveClass::DraftOnly);
+    assert_eq!(value.collective_class(&value.graphs[2]), CollectiveClass::FullMainOnly);
+    assert!(!value.graph_consumes_engram(&value.graphs[1]));
+    assert!(value.graph_consumes_engram(&value.graphs[2]));
+    assert_eq!(
+        value.packed_grammar_layout(),
+        Some(PackedGrammarLayout { batch_capacity: 4, width: 8, draft_depth: 7, mask_words: 2 })
+    );
+
+    // Binding packed_grammar_mask on the unpaired narrow verifier must fail.
+    let mut bad_unpaired = value.clone();
+    bad_unpaired.graphs[5].input_bindings.push(InputBinding {
+        buffer_name: "packed_grammar_mask".into(),
+        host_offset: base_offset,
+        nbytes: mask_nbytes,
+    });
+    assert!(bad_unpaired.validate().is_err());
+
+    // Binding packed_grammar_drafts as a graph input must fail.
+    let mut bad_input = value.clone();
+    bad_input.input_frame_bytes += 4 * 7 * 4;
+    bad_input.graphs[1].input_bindings.push(InputBinding {
+        buffer_name: "packed_grammar_drafts".into(),
+        host_offset: base_offset + mask_nbytes,
+        nbytes: 4 * 7 * 4,
+    });
+    assert!(bad_input.validate().is_err());
+
+    // Non-contiguous packed_grammar_mask strides must fail.
+    let mut bad_stride = value.clone();
+    bad_stride.buffers.iter_mut().find(|b| b.name == "packed_grammar_mask").unwrap().strides = vec![32, 2, 1];
+    assert!(bad_stride.packed_grammar_layout().is_none());
+    assert!(bad_stride.validate().is_err());
+}
+
+#[test]
+fn split_proposal_skips_stale_completion_records_while_non_proposal_rejects_them() {
+    let capacity = 4usize;
+    let token_capacity = 8usize;
+    let fields = COMPLETION_METADATA_FIELDS + token_capacity;
+    let mut stale = vec![CompletionRecord::idle(token_capacity); capacity];
+    stale[0] = CompletionRecord {
+        generation: 1,
+        submission_sequence: 1,
+        consumed_tokens: 0,
+        generated_tokens: 0,
+        token_id: -1,
+        status: 1,
+        vector: Some(TokenVector {
+            emitted_count: 0,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            model_reserved: -1,
+            draft_cache_consumed: 0,
+            verification_width: 1,
+            tokens: vec![-1; token_capacity],
+        }),
+        ..Default::default()
+    };
+    let mut bytes = Vec::with_capacity(capacity * fields * 8);
+    for record in &stale {
+        for field in record.fields() {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    let err = decode_frame_records(false, &bytes, crate::cache::Fence(3), capacity, fields, token_capacity)
+        .expect_err("non-proposal must reject stale prior-frame completion record");
+    assert!(err.to_string().contains("invalid or stale device completion record"), "{err}");
+
+    let records = decode_frame_records(true, &bytes, crate::cache::Fence(3), capacity, fields, token_capacity)
+        .expect("split proposal must synthesize idle completion records");
+    assert_eq!(records.len(), capacity);
+    assert!(records.iter().all(|r| r.status == 0 && r.token_id == -1));
 }

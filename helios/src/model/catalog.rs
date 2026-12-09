@@ -107,7 +107,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         {
             return Err(format!("unsupported narrow serving graph kind {:?}", graph.kind).into());
         }
-        select_family_shape_with_drafts(
+        select_family_shape_with_role(
             config,
             manifest,
             graph.kind,
@@ -116,6 +116,7 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             graph.prefill_capacity,
             graph.packed_token_capacity,
             graph.draft_tokens,
+            manifest.speculative_role(graph),
             graph.sampling_mode,
             is_narrow,
         )?;
@@ -416,6 +417,39 @@ pub fn select_family_shape_with_drafts(
     batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize, mode: SamplingMode,
     narrow: bool,
 ) -> Result<usize> {
+    let role = if kind == GraphKind::Speculative {
+        if tokens == 1 {
+            Some(crate::execution::SpeculativeRole::WidthOne)
+        } else if manifest.graphs.iter().any(|graph| {
+            graph.is_narrow() == narrow
+                && graph.kind == kind
+                && graph.batch_capacity == batch
+                && graph.token_capacity == tokens
+                && graph.prefill_capacity == prefill
+                && graph.packed_token_capacity == packed
+                && graph.draft_tokens == drafts
+                && graph.sampling_mode == mode
+                && manifest.speculative_role(graph) == Some(crate::execution::SpeculativeRole::Fused)
+        }) {
+            Some(crate::execution::SpeculativeRole::Fused)
+        } else {
+            Some(crate::execution::SpeculativeRole::SplitVerify)
+        }
+    } else {
+        None
+    };
+    select_family_shape_with_role(
+        config, manifest, kind, batch, tokens, prefill, packed, drafts, role, mode, narrow,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_family_shape_with_role(
+    config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
+    batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize,
+    role: Option<crate::execution::SpeculativeRole>, mode: SamplingMode,
+    narrow: bool,
+) -> Result<usize> {
     let declared = (1..=config.limits.request_slots).contains(&batch)
         && (!narrow || config.parallelism.is_dual_catalog())
         && match kind {
@@ -481,6 +515,7 @@ pub fn select_family_shape_with_drafts(
             && graph.packed_token_capacity == packed
             && graph.draft_tokens == drafts
             && graph.sampling_mode == mode
+            && (role.is_none() || manifest.speculative_role(graph) == role)
     });
     let (index, _) = matches.next().ok_or_else(|| {
         format!("prepared model lacks {kind:?}/{mode:?} graph with batch {batch}, tokens {tokens}")
@@ -579,5 +614,136 @@ mod tests {
         init_config.contract.graphs.push(init_contract);
         bad_init.graphs.push(init_graph);
         assert!(validate(&init_config, &bad_init).is_err());
+    }
+
+    #[test]
+    fn split_verify_allows_zero_confidence_only_when_paired_and_checks_vocab_words() {
+        use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+        use crate::model::contract::{InputIndexing, ValueSource};
+
+        let mut config = test_config();
+        config.speculative_widths = (1..=8).collect();
+        config.speculative_token_capacity = 32;
+        let mut manifest = testing::manifest(&config);
+        let words = config.contract.vocabulary.div_ceil(32);
+        let req_cap = manifest.request_capacity();
+        let conf_offset = manifest.input_frame_bytes;
+        let prefix_nbytes = req_cap * 4;
+        let mask_nbytes = 2 * 8 * words * 4;
+        manifest.buffers.push(BufferDescriptor {
+            name: "proposal_confidence".into(),
+            address: 0x3000_0000,
+            nbytes: 2 * req_cap * 7 * 4,
+            dtype: Dtype::Float32,
+            shape: vec![2, req_cap, 7],
+            strides: vec![req_cap * 7, 7, 1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "speculative_prefix_limits".into(),
+            address: 0x3100_0000,
+            nbytes: prefix_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![req_cap],
+            strides: vec![1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "packed_grammar_drafts".into(),
+            address: 0x3200_0000,
+            nbytes: 2 * 7 * 4,
+            dtype: Dtype::Int32,
+            shape: vec![2, 7],
+            strides: vec![7, 1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "packed_grammar_mask".into(),
+            address: 0x3300_0000,
+            nbytes: mask_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![2, 8, words],
+            strides: vec![8 * words, words, 1],
+        });
+        manifest.input_frame_bytes = conf_offset + prefix_nbytes + mask_nbytes;
+        let template_graph = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 1 && g.token_capacity == 1)
+            .unwrap()
+            .clone();
+        let template_contract = config.contract.graph(&template_graph.name).unwrap().clone();
+        let next_handle = manifest
+            .graphs
+            .iter()
+            .map(|g| g.handle)
+            .chain(manifest.tuning_graphs.iter().map(|g| g.handle))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut prop_graph = template_graph.clone();
+        prop_graph.name = "packed-proposal1x8-drafts7".into();
+        prop_graph.handle = next_handle;
+        prop_graph.token_capacity = 8;
+        prop_graph.packed_token_capacity = 1;
+        prop_graph.draft_tokens = 7;
+        prop_graph.confidence_width = 7;
+        prop_graph.input_bindings.push(InputBinding {
+            buffer_name: "speculative_prefix_limits".into(),
+            host_offset: conf_offset,
+            nbytes: prefix_nbytes,
+        });
+        let mut verify_graph = prop_graph.clone();
+        verify_graph.name = "packed-verify1x8-drafts7-tokens8".into();
+        verify_graph.handle = next_handle + 1;
+        verify_graph.packed_token_capacity = 8;
+        verify_graph.confidence_width = 0;
+        verify_graph.input_bindings.push(InputBinding {
+            buffer_name: "packed_grammar_mask".into(),
+            host_offset: conf_offset + prefix_nbytes,
+            nbytes: mask_nbytes,
+        });
+        let make_contract = |name: &str| {
+            let mut c = template_contract.clone();
+            c.graph = name.into();
+            c.inputs.retain(|i| i.source != ValueSource::QueryLength);
+            c.inputs.push(testing::binding(
+                "speculative_prefix_limits",
+                ValueSource::SpeculativePrefixLimit,
+                InputIndexing::SubmissionRow,
+                0,
+                0,
+            ));
+            c
+        };
+        manifest.graphs.retain(|g| {
+            !(g.kind == GraphKind::Speculative && g.batch_capacity == 1 && g.token_capacity == 8)
+        });
+        config.contract.graphs.retain(|c| manifest.graphs.iter().any(|g| g.name == c.graph));
+        manifest.graphs.push(prop_graph);
+        manifest.graphs.push(verify_graph);
+        config.contract.graphs.push(make_contract("packed-proposal1x8-drafts7"));
+        config.contract.graphs.push(make_contract("packed-verify1x8-drafts7-tokens8"));
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        validate(&config, &manifest).unwrap();
+
+        // Removing the proposal orphans verify (classified Fused), so confidence_width=0 fails closed.
+        let mut unpaired = manifest.clone();
+        unpaired.graphs.retain(|g| g.name != "packed-proposal1x8-drafts7");
+        unpaired.graphs.iter_mut().for_each(|g| g.input_bindings.retain(|b| b.buffer_name != "packed_grammar_mask"));
+        let err = validate(&config, &unpaired).unwrap_err();
+        assert!(
+            err.to_string().contains("device prefix allocation requires declared proposal confidence output"),
+            "{err}"
+        );
+
+        // Undersized packed_grammar_mask vocabulary words must fail PreparedContract::validate.
+        let mut short_vocab = config.clone();
+        short_vocab.contract.vocabulary = words * 32 + 1;
+        short_vocab.contract.input_vocabulary = short_vocab.contract.vocabulary;
+        let err = validate(&short_vocab, &manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("packed_grammar_mask width does not cover the model vocabulary"),
+            "{err}"
+        );
     }
 }

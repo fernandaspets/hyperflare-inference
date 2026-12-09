@@ -751,9 +751,62 @@ impl ActionCosts {
     }
 
     pub fn prepared(graphs: &[GraphDescriptor], token_capacity: usize) -> Result<Self> {
+        let mut split_proposals = std::collections::HashSet::new();
+        let mut split_verifiers = std::collections::HashSet::new();
+        for graph in graphs {
+            let pair_key = (
+                graph.is_narrow(),
+                graph.sampling_mode,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+            );
+            if graph.is_split_proposal() {
+                split_proposals.insert(pair_key);
+            } else if graph.kind == GraphKind::Speculative
+                && graph.token_capacity > 1
+                && graph.confidence_width == 0
+                && graph.draft_tokens > 0
+                && graph.packed_token_capacity > graph.batch_capacity
+            {
+                split_verifiers.insert(pair_key);
+            }
+        }
+        let split_pairs: std::collections::HashSet<_> = split_proposals
+            .intersection(&split_verifiers)
+            .copied()
+            .collect();
+        let split_batch_widths: std::collections::HashSet<_> = split_pairs
+            .iter()
+            .map(|&(narrow, mode, batch, width, _)| (narrow, mode, batch, width))
+            .collect();
         let mut entries = Vec::with_capacity(graphs.len());
         let mut index = std::collections::HashMap::with_capacity(graphs.len());
         for graph in graphs {
+            let pair_key = (
+                graph.is_narrow(),
+                graph.sampling_mode,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+            );
+            if graph.is_split_proposal() && split_pairs.contains(&pair_key) {
+                continue;
+            }
+            let is_fused = graph.kind == GraphKind::Speculative
+                && graph.token_capacity > 1
+                && graph.confidence_width > 0
+                && !graph.is_split_proposal();
+            if is_fused
+                && split_batch_widths.contains(&(
+                    graph.is_narrow(),
+                    graph.sampling_mode,
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                ))
+            {
+                continue;
+            }
             let key = Key {
                 drafts: graph.draft_tokens,
                 kind: graph.kind,

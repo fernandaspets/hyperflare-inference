@@ -1280,7 +1280,9 @@ fn configure_scheduler_for_graphs(
     scheduler.speculative_graphs(
         &graphs
             .iter()
-            .filter(|graph| matches!(graph.kind, GraphKind::Speculative))
+            .filter(|graph| {
+                graph.kind == GraphKind::Speculative && !manifest.is_split_proposal(graph)
+            })
             .map(|graph| (graph.batch_capacity, graph.token_capacity))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()

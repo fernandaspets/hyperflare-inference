@@ -297,11 +297,100 @@ impl LoadOptions {
                 return Err(invalid("rank concurrency capacities differ"));
             }
             let all_serving_names: HashSet<_> = execution.graphs.iter().map(|graph| graph.name.clone()).collect();
+            let split_proposals: HashSet<(bool, String, u64, u64, u32)> = execution
+                .graphs
+                .iter()
+                .filter_map(|graph| {
+                    let kind = crate::execution::GraphKind::try_from(graph.kind.as_str()).ok()?;
+                    let drafts = graph.draft_tokens?;
+                    crate::execution::is_split_proposal_shape(
+                        kind,
+                        usize::try_from(graph.batch_capacity).ok()?,
+                        usize::try_from(graph.token_capacity).ok()?,
+                        usize::try_from(graph.packed_token_capacity).ok()?,
+                        drafts as usize,
+                        graph.confidence_width as usize,
+                    )
+                    .then_some((
+                        crate::execution::is_narrow_graph_name(&graph.name),
+                        graph.sampling_mode.clone(),
+                        graph.batch_capacity,
+                        graph.token_capacity,
+                        drafts,
+                    ))
+                })
+                .collect();
+            let split_verifiers: HashSet<(bool, String, u64, u64, u32)> = execution
+                .graphs
+                .iter()
+                .filter_map(|graph| {
+                    let kind = crate::execution::GraphKind::try_from(graph.kind.as_str()).ok()?;
+                    let drafts = graph.draft_tokens?;
+                    (kind == crate::execution::GraphKind::Speculative
+                        && graph.token_capacity > 1
+                        && graph.confidence_width == 0
+                        && drafts > 0
+                        && graph.packed_token_capacity > graph.batch_capacity)
+                        .then_some((
+                            crate::execution::is_narrow_graph_name(&graph.name),
+                            graph.sampling_mode.clone(),
+                            graph.batch_capacity,
+                            graph.token_capacity,
+                            drafts,
+                        ))
+                })
+                .collect();
+            let split_pairs: HashSet<(bool, String, u64, u64, u32)> = split_proposals
+                .intersection(&split_verifiers)
+                .cloned()
+                .collect();
+            let wire_speculative_role = |graph: &super::wire::ExecutionGraph| -> Option<crate::execution::SpeculativeRole> {
+                use crate::execution::{GraphKind, SpeculativeRole, is_narrow_graph_name};
+                if GraphKind::try_from(graph.kind.as_str()).ok() != Some(GraphKind::Speculative) {
+                    return None;
+                }
+                if graph.token_capacity == 1 {
+                    return Some(SpeculativeRole::WidthOne);
+                }
+                if let Some(drafts) = graph.draft_tokens {
+                    let key = (
+                        is_narrow_graph_name(&graph.name),
+                        graph.sampling_mode.clone(),
+                        graph.batch_capacity,
+                        graph.token_capacity,
+                        drafts,
+                    );
+                    if split_pairs.contains(&key) {
+                        if let (Ok(b), Ok(t), Ok(p)) = (
+                            usize::try_from(graph.batch_capacity),
+                            usize::try_from(graph.token_capacity),
+                            usize::try_from(graph.packed_token_capacity),
+                        ) && crate::execution::is_split_proposal_shape(
+                            GraphKind::Speculative,
+                            b,
+                            t,
+                            p,
+                            drafts as usize,
+                            graph.confidence_width as usize,
+                        ) {
+                            return Some(SpeculativeRole::SplitProposal);
+                        }
+                        if graph.confidence_width == 0
+                            && drafts > 0
+                            && graph.packed_token_capacity > graph.batch_capacity
+                        {
+                            return Some(SpeculativeRole::SplitVerify);
+                        }
+                    }
+                }
+                Some(SpeculativeRole::Fused)
+            };
             let mut names = HashSet::new();
             let mut variants = HashSet::new();
             for graph in &execution.graphs {
                 use crate::execution::{GraphKind, is_narrow_graph_name};
                 let is_narrow = is_narrow_graph_name(&graph.name);
+                let role = wire_speculative_role(graph);
                 if is_narrow && !dual_catalog {
                     return Err(invalid(
                         "narrow serving graphs require a dual-catalog DP-EP deployment",
@@ -377,7 +466,7 @@ impl LoadOptions {
                     || (kind == GraphKind::Speculative && graph.token_capacity > 1 && graph.packed_token_capacity > token_capacity)
                     || !names.insert(graph.name.clone())
                     || !variants.insert((is_narrow, graph.kind.clone(), graph.sampling_mode.clone(), graph.batch_capacity,
-                        graph.token_capacity, graph.prefill_capacity, graph.packed_token_capacity, graph.draft_tokens, graph.draft_source, graph.speculation_enabled)) {
+                        graph.token_capacity, graph.prefill_capacity, graph.packed_token_capacity, graph.draft_tokens, graph.draft_source, graph.speculation_enabled, role)) {
                     return Err(invalid("invalid or duplicate serving graph variant"));
                 }
             }
@@ -411,6 +500,8 @@ impl LoadOptions {
                 0
             };
             execution.graphs.retain(|graph| {
+                let is_split_proposal = wire_speculative_role(graph)
+                    == Some(crate::execution::SpeculativeRole::SplitProposal);
                 within_family_batch_limit(
                     graph,
                     active,
@@ -426,16 +517,55 @@ impl LoadOptions {
                             && widths.contains(&(graph.token_capacity as usize))
                             && (graph.token_capacity == 1 || fixed.is_none_or(|width| graph.token_capacity == width as u64)))
                     && (graph.kind != "speculative" || graph.token_capacity == 1
+                        || is_split_proposal
                         || graph.packed_token_capacity <= selected_token_capacity
                             && self.mtp_verification_token_budget.is_none_or(|budget|
                                 graph.packed_token_capacity == (budget as u64).min(graph.batch_capacity * graph.token_capacity)))
             });
+            let prune_orphan_split_graphs = |graphs: &mut Vec<super::wire::ExecutionGraph>| {
+                let split_key = |g: &super::wire::ExecutionGraph| {
+                    (
+                        crate::execution::is_narrow_graph_name(&g.name),
+                        g.sampling_mode.clone(),
+                        g.batch_capacity,
+                        g.token_capacity,
+                        g.draft_tokens,
+                    )
+                };
+                let surviving_verifiers: HashSet<_> = graphs
+                    .iter()
+                    .filter(|g| {
+                        wire_speculative_role(g)
+                            == Some(crate::execution::SpeculativeRole::SplitVerify)
+                    })
+                    .map(split_key)
+                    .collect();
+                let surviving_proposals: HashSet<_> = graphs
+                    .iter()
+                    .filter(|g| {
+                        wire_speculative_role(g)
+                            == Some(crate::execution::SpeculativeRole::SplitProposal)
+                    })
+                    .map(split_key)
+                    .collect();
+                graphs.retain(|graph| match wire_speculative_role(graph) {
+                    Some(crate::execution::SpeculativeRole::SplitProposal) => {
+                        surviving_verifiers.contains(&split_key(graph))
+                    }
+                    Some(crate::execution::SpeculativeRole::SplitVerify) => {
+                        surviving_proposals.contains(&split_key(graph))
+                    }
+                    _ => true,
+                });
+            };
+            prune_orphan_split_graphs(&mut execution.graphs);
             let mut depths = std::collections::HashMap::new();
             for graph in &execution.graphs {
                 if let Some(depth) = graph.draft_tokens {
                     let key = (crate::execution::is_narrow_graph_name(&graph.name),
                         graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
-                        graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone());
+                        graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone(),
+                        wire_speculative_role(graph));
                     let selected = depths.entry(key).or_insert(depth);
                     *selected = (*selected).max(depth);
                 }
@@ -443,7 +573,9 @@ impl LoadOptions {
             execution.graphs.retain(|graph| graph.draft_tokens.is_none_or(|depth|
                 depths[&(crate::execution::is_narrow_graph_name(&graph.name),
                     graph.kind.clone(), graph.batch_capacity, graph.token_capacity,
-                    graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone())] == depth));
+                    graph.packed_token_capacity, graph.prefill_capacity, graph.sampling_mode.clone(),
+                    wire_speculative_role(graph))] == depth));
+            prune_orphan_split_graphs(&mut execution.graphs);
             for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
                 if !execution.graphs.iter().any(|g| !crate::execution::is_narrow_graph_name(&g.name)
                     && g.kind == kind && (kind != "speculative" || g.token_capacity == 1)) {
@@ -482,7 +614,8 @@ impl LoadOptions {
                 for batch in speculative_batches {
                     if batch * 2 <= selected_token_capacity
                         && !execution.graphs.iter().any(|g| !crate::execution::is_narrow_graph_name(&g.name)
-                            && g.kind == "speculative" && g.batch_capacity == batch && g.token_capacity > 1)
+                            && g.kind == "speculative" && g.batch_capacity == batch && g.token_capacity > 1
+                            && wire_speculative_role(g) != Some(crate::execution::SpeculativeRole::SplitProposal))
                     {
                         return Err(invalid(format!("rank {rank} lacks speculative graph for batch {batch} within selected generation geometry")));
                     }
@@ -568,6 +701,8 @@ impl LoadOptions {
                         crate::execution::is_narrow_graph_name(&g.name)
                             && g.kind == "speculative"
                             && g.token_capacity > 1
+                            && wire_speculative_role(g)
+                                != Some(crate::execution::SpeculativeRole::SplitProposal)
                     })
                 {
                     return Err(invalid(format!(
@@ -799,8 +934,17 @@ pub(super) fn fixed_batch_staging(
             .iter()
             .filter(|g| {
                 base(g)
-                    && crate::execution::GraphKind::try_from(g.kind.as_str())
-                        .is_ok_and(crate::engram::consumes)
+                    && crate::execution::GraphKind::try_from(g.kind.as_str()).is_ok_and(|kind| {
+                        crate::engram::consumes(kind)
+                            && !crate::execution::is_split_proposal_shape(
+                                kind,
+                                g.batch_capacity as usize,
+                                g.token_capacity as usize,
+                                g.packed_token_capacity as usize,
+                                g.draft_tokens.unwrap_or(0) as usize,
+                                g.confidence_width as usize,
+                            )
+                    })
             })
             .map(|g| g.packed_tokens())
             .max()
@@ -3197,6 +3341,141 @@ mod tests {
             .select(&mut short_rungs, &mut cfg())
             .expect_err("select must reject narrow catalog missing covering rung");
         assert!(err.to_string().contains("narrow catalog must cover"), "{err}");
+    }
+
+    #[test]
+    fn dual_catalog_split_speculative_prunes_orphans_and_filters_budgets() {
+        let build = || {
+            let mut rank = core();
+            let execution = rank.execution.as_mut().unwrap();
+            execution.completion_token_capacity = 8;
+            execution.max_active = 4;
+            execution.graphs.retain(|g| g.kind != "speculative" && g.kind != "decode");
+            execution.graphs.push(wire::ExecutionGraph {
+                name: "narrow-prefill512".into(),
+                kind: "prefill".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: 1,
+                token_capacity: 512,
+                ..Default::default()
+            });
+            for (prefix, batches) in [("", vec![1u64, 2, 4]), ("narrow-", vec![1u64, 2])] {
+                for batch in batches {
+                    if !prefix.is_empty() {
+                        execution.graphs.push(wire::ExecutionGraph {
+                            name: format!("{prefix}resume{batch}"),
+                            kind: "resume".into(),
+                            sampling_mode: "general".into(),
+                            batch_capacity: batch,
+                            token_capacity: 1,
+                            ..Default::default()
+                        });
+                    }
+                    execution.graphs.push(wire::ExecutionGraph {
+                        name: format!("{prefix}speculative{batch}x1"),
+                        kind: "speculative".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: batch,
+                        token_capacity: 1,
+                        packed_token_capacity: batch,
+                        draft_tokens: Some(0),
+                        verify_tokens: Some(1),
+                        draft_source: 1,
+                        speculation_enabled: Some(true),
+                        ..Default::default()
+                    });
+                    execution.graphs.push(wire::ExecutionGraph {
+                        name: format!("{prefix}packed-proposal{batch}x8-drafts7"),
+                        kind: "speculative".into(),
+                        sampling_mode: "general".into(),
+                        batch_capacity: batch,
+                        token_capacity: 8,
+                        packed_token_capacity: batch,
+                        draft_tokens: Some(7),
+                        verify_tokens: Some(8),
+                        draft_source: 1,
+                        confidence_width: 7,
+                        speculation_enabled: Some(true),
+                        ..Default::default()
+                    });
+                    for packed in [batch + 1, batch * 4, batch * 8] {
+                        execution.graphs.push(wire::ExecutionGraph {
+                            name: format!("{prefix}packed-verify{batch}x8-drafts7-tokens{packed}"),
+                            kind: "speculative".into(),
+                            sampling_mode: "general".into(),
+                            batch_capacity: batch,
+                            token_capacity: 8,
+                            packed_token_capacity: packed,
+                            draft_tokens: Some(7),
+                            verify_tokens: Some(8),
+                            draft_source: 1,
+                            confidence_width: 0,
+                            speculation_enabled: Some(true),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            // Coexisting fused speculative graph at wide B=2, P=8 must not collide with SplitVerify.
+            execution.graphs.push(wire::ExecutionGraph {
+                name: "packed-speculative2x8-drafts7-tokens8".into(),
+                kind: "speculative".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: 2,
+                token_capacity: 8,
+                packed_token_capacity: 8,
+                draft_tokens: Some(7),
+                verify_tokens: Some(8),
+                draft_source: 1,
+                confidence_width: 7,
+                speculation_enabled: Some(true),
+                ..Default::default()
+            });
+            refresh_graph_resources(&mut rank);
+            rank
+        };
+        let cfg = || {
+            serde_json::json!({
+                "speculative_token_capacity": 32,
+                "speculative_widths": [1, 2, 3, 4, 5, 6, 7, 8],
+                "prefill_chunk_size": 512,
+                "parallelism": {
+                    "mode": "dp_ep",
+                    "world_size": 4,
+                    "ep_hetero_recv_tokens": 8192,
+                    "dp_ep_narrow_max_fleet_concurrency": 2,
+                },
+            })
+        };
+
+        let mut ranks = [build(), build(), build(), build()];
+        LoadOptions::default().select(&mut ranks, &mut cfg()).unwrap();
+        let names: HashSet<_> = ranks[0].execution.as_ref().unwrap().graphs.iter().map(|g| g.name.as_str()).collect();
+        assert!(names.contains("packed-proposal1x8-drafts7"));
+        assert!(names.contains("packed-verify1x8-drafts7-tokens8"));
+        assert!(names.contains("narrow-packed-proposal2x8-drafts7"));
+        assert!(names.contains("narrow-packed-verify2x8-drafts7-tokens16"));
+        assert!(names.contains("packed-speculative2x8-drafts7-tokens8"));
+        assert!(names.contains("packed-verify2x8-drafts7-tokens8"));
+
+        // Exact verification token budget retains paired SplitProposal across wide and narrow.
+        let mut ranks = [build(), build(), build(), build()];
+        LoadOptions { mtp_verification_token_budget: Some(16), ..Default::default() }
+            .select(&mut ranks, &mut cfg())
+            .unwrap();
+        let names: HashSet<_> = ranks[0].execution.as_ref().unwrap().graphs.iter().map(|g| g.name.as_str()).collect();
+        assert!(names.contains("packed-proposal4x8-drafts7"));
+        assert!(names.contains("packed-verify4x8-drafts7-tokens16"));
+        assert!(names.contains("narrow-packed-proposal2x8-drafts7"));
+        assert!(names.contains("narrow-packed-verify2x8-drafts7-tokens16"));
+
+        // Budget 1 drops all SplitVerify and must prune orphan SplitProposal graphs too.
+        let mut ranks = [build(), build(), build(), build()];
+        LoadOptions { mtp_max_verification_token_budget: Some(1), ..Default::default() }
+            .select(&mut ranks, &mut cfg())
+            .unwrap();
+        let kept = &ranks[0].execution.as_ref().unwrap().graphs;
+        assert!(!kept.iter().any(|g| g.name.contains("packed-proposal") || g.name.contains("packed-verify")));
     }
 
 }

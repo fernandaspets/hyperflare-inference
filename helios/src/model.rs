@@ -456,6 +456,9 @@ pub fn scheduler_capabilities_for_graphs<'a>(
     }
     let mut capabilities = scheduler_capabilities(config);
     for graph in graphs {
+        if manifest.is_split_proposal(graph) {
+            continue;
+        }
         let semantics = config.contract.graph(&graph.name)?;
         let inputs: Vec<_> = semantics.inputs.iter().filter(|binding|
             matches!(binding.source, ValueSource::PendingToken | ValueSource::PromptAndPendingToken)
@@ -463,9 +466,12 @@ pub fn scheduler_capabilities_for_graphs<'a>(
                     && matches!(binding.source, ValueSource::ConsumedTokens | ValueSource::SnapshotConsumedTokens))
             .map(|binding| binding.buffer.clone()).collect();
         if !inputs.is_empty() {
-            capabilities.completion_inputs.push(((graph.kind, graph.batch_capacity,
+            let key = (graph.kind, graph.batch_capacity,
                 graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity,
-                graph.prefill_capacity), inputs));
+                graph.prefill_capacity);
+            if !capabilities.completion_inputs.iter().any(|(existing, _)| *existing == key) {
+                capabilities.completion_inputs.push((key, inputs));
+            }
         }
         if graph.kind == GraphKind::Speculative {
             let allocation = if semantics.inputs.iter().any(|binding|
@@ -474,8 +480,11 @@ pub fn scheduler_capabilities_for_graphs<'a>(
             } else {
                 crate::execution::PrefixAllocation::Host
             };
-            capabilities.speculative_allocations.push((graph.batch_capacity,
-                graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity, allocation));
+            let entry = (graph.batch_capacity,
+                graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity, allocation);
+            if !capabilities.speculative_allocations.contains(&entry) {
+                capabilities.speculative_allocations.push(entry);
+            }
         }
     }
     Ok(capabilities)
