@@ -394,6 +394,9 @@ struct Incoming {
     /// HTTP channel writes, admission notifications, outcome counters, and client-side
     /// cancellation side effects while keeping scheduler/KV/grammar state bit-identical.
     shadow_replica: bool,
+    /// Monotonic identifier assigned identically to the owner and every shadow replica when a
+    /// request enters lockstep DP-EP narrow mode (`0` outside dual-mode ingress assignment).
+    pub(super) narrow_request_id: u64,
 }
 
 /// Reason an [`Incoming`] request is parked until admission can make progress.
@@ -575,6 +578,7 @@ impl Incoming {
             grammar_reasoning_mode: self.grammar_reasoning_mode,
             one_shot_mask: self.one_shot_mask.clone(),
             shadow_replica: true,
+            narrow_request_id: self.narrow_request_id,
         }
     }
 
@@ -1696,6 +1700,7 @@ impl ModelRuntime {
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
                 shadow_replica: false,
+                narrow_request_id: 0,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -2598,6 +2603,72 @@ impl<'a> Worker<'a> {
             parked,
             pending,
         }
+    }
+
+    /// Computes a deterministic order-sensitive FNV-1a digest across active Narrow slot
+    /// identities, lifecycle phases, and token positions followed by `parked` and `pending` FIFO
+    /// queues so cross-rank queue permutations fail closed at the cycle barrier.
+    fn narrow_queue_fingerprint(&self) -> Result<u64> {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mix_bytes = |hash: &mut u64, bytes: &[u8]| {
+            for &byte in bytes {
+                *hash ^= u64::from(byte);
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let mix_incoming = |hash: &mut u64, inc: &Incoming| {
+            mix_bytes(hash, &inc.narrow_request_id.to_le_bytes());
+            mix_bytes(hash, &(inc.prompt.tokens.len() as u64).to_le_bytes());
+            mix_bytes(hash, &inc.prompt.max_new_tokens.to_le_bytes());
+            mix_bytes(hash, &inc.prompt.sampling.seed.to_le_bytes());
+            mix_bytes(
+                hash,
+                &inc.prompt.tokens.first().copied().unwrap_or(0).to_le_bytes(),
+            );
+            mix_bytes(
+                hash,
+                &inc.prompt.tokens.last().copied().unwrap_or(0).to_le_bytes(),
+            );
+        };
+        for (slot, entry) in self.active.iter().enumerate() {
+            let Some(active) = entry.as_ref() else {
+                continue;
+            };
+            let live = self.scheduler.request(active.request)?;
+            let phase_tag: u8 = match live.phase {
+                RequestPhase::Initialize => 1,
+                RequestPhase::Restore => 2,
+                RequestPhase::Vision => 3,
+                RequestPhase::Prefill => 4,
+                RequestPhase::Resume => 5,
+                RequestPhase::Decode => 6,
+                RequestPhase::Snapshot => 7,
+                RequestPhase::Finishing => 8,
+                RequestPhase::Inbound => 9,
+            };
+            mix_bytes(&mut hash, &[0x01, phase_tag]);
+            mix_bytes(&mut hash, &(slot as u64).to_le_bytes());
+            mix_incoming(&mut hash, &active.incoming);
+            mix_bytes(&mut hash, &live.consumed_tokens.to_le_bytes());
+            mix_bytes(&mut hash, &live.scheduled_consumed().to_le_bytes());
+            mix_bytes(
+                &mut hash,
+                &[
+                    u8::from(live.preempted()),
+                    u8::from(live.paused_for_park()),
+                    u8::from(active.pending_grammar_park.is_some()),
+                ],
+            );
+        }
+        for (incoming, _) in &self.parked {
+            mix_bytes(&mut hash, &[0x02]);
+            mix_incoming(&mut hash, incoming);
+        }
+        for incoming in &self.pending {
+            mix_bytes(&mut hash, &[0x03]);
+            mix_incoming(&mut hash, incoming);
+        }
+        Ok(hash)
     }
 
     fn cancel_narrow_queues(
@@ -5848,6 +5919,7 @@ mod tests {
             grammar_reasoning_mode: None,
             one_shot_mask: None,
             shadow_replica: false,
+            narrow_request_id: 0,
         };
         (
             incoming,

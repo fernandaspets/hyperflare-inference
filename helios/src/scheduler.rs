@@ -280,6 +280,11 @@ impl LiveRequest {
         self.pending
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn scheduled_consumed(&self) -> u64 {
+        self.scheduled_consumed
+    }
+
     pub fn deferred_prefill(&self) -> bool {
         self.deferred_prefill
     }
@@ -793,6 +798,19 @@ pub struct RequestScheduler {
     /// writeback to promote to the urgent gate cadence until checkpoints unpin.
     pinned_eviction_pressure: bool,
     admissions: u64,
+    /// When true (lockstep DP-EP narrow mode), `refill_reservations` still refills free and
+    /// reclaimable unpinned pages but leaves `finish_early` and `preempt_newest` to the
+    /// fleet-wide cycle barrier.
+    coordinated_preemption: bool,
+}
+
+/// Deferred growable-decode reservation pressure reported while coordinated cross-rank
+/// preemption is enabled.
+#[cfg(feature = "server")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReservationPressure {
+    pub finish_early_mask: u64,
+    pub starved: bool,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -895,6 +913,7 @@ impl RequestScheduler {
             compacted_ancestors: HashMap::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
+            coordinated_preemption: false,
         })
     }
 
@@ -1386,6 +1405,109 @@ impl RequestScheduler {
         self.candidates =
             std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * REQUEST_LANES));
         *self.checkpoint_selections.borrow_mut() = None;
+        Ok(())
+    }
+
+    /// Defers unilateral early finishes and preemptions inside `refill_reservations` while ranks
+    /// execute lockstep DP-EP narrow cycles. Disabling coordinated preemption immediately runs
+    /// `refill_reservations` so any locally starved request transitions in Wide mode rather than
+    /// remaining ineligible without further completions.
+    #[cfg(feature = "server")]
+    pub(crate) fn set_coordinated_preemption(&mut self, enabled: bool) -> Result<()> {
+        let was_enabled = self.coordinated_preemption;
+        self.coordinated_preemption = enabled;
+        if was_enabled && !enabled {
+            self.refill_reservations()?;
+        }
+        Ok(())
+    }
+
+    /// Reclaims evictable unpinned snapshots into active growable decode reservations and reports
+    /// remaining shortfall that requires unanimous cross-rank early finish or preemption.
+    #[cfg(feature = "server")]
+    pub(crate) fn inspect_reservation_pressure(&mut self) -> Result<ReservationPressure> {
+        self.refill_reservations()?;
+        let mut pressure = ReservationPressure::default();
+        for slot in 0..self.slots.len() {
+            let Some(request) = self.slots[slot].request.as_ref() else {
+                continue;
+            };
+            if !request.growable_output
+                || request.preempted
+                || request.paused_for_park
+                || request.phase != RequestPhase::Decode
+                || self.fits_next_rounds(request)
+            {
+                continue;
+            }
+            let held = request.shared_pages.len()
+                + request.private_pages.len()
+                + request.reserved_pages.len();
+            let missing = self
+                .pages_through(request, request.scheduled_consumed + self.decode_horizon())
+                .saturating_sub(request.reserved_pages.len());
+            if held + missing <= self.limits.pages as usize {
+                if self.submissions.is_empty() || self.pending_page_count() < missing {
+                    pressure.starved = true;
+                }
+            } else if request.pending == 0 {
+                if slot >= u64::BITS as usize {
+                    return Err(crate::Error::execution(
+                        crate::ExecutionError::State,
+                        format!(
+                            "coordinated early finish slot {slot} exceeds 64-slot narrow control mask"
+                        ),
+                    ));
+                }
+                pressure.finish_early_mask |= 1u64 << slot;
+            }
+        }
+        Ok(pressure)
+    }
+
+    /// Applies a fleet-agreed reservation-pressure action across identical DP-EP narrow slots.
+    /// Nonzero `finish_early_mask` bits finish those decoding slots without preemption; otherwise
+    /// `preempt_slot` records one preemption and parks the targeted slot via `finish_early`.
+    #[cfg(feature = "server")]
+    pub(crate) fn apply_coordinated_pressure(
+        &mut self,
+        finish_early_mask: u64,
+        preempt_slot: Option<u32>,
+    ) -> Result<()> {
+        let decode_handle = |slots: &[Slot], slot: usize, action: &str| -> Result<RequestHandle> {
+            slots
+                .get(slot)
+                .and_then(|entry| entry.request.as_ref())
+                .filter(|request| {
+                    request.growable_output
+                        && !request.preempted
+                        && !request.paused_for_park
+                        && request.phase == RequestPhase::Decode
+                        && request.pending == 0
+                })
+                .map(|request| request.handle)
+                .ok_or_else(|| {
+                    crate::Error::execution(
+                        crate::ExecutionError::State,
+                        format!("coordinated {action} targeted non-decoding slot {slot}"),
+                    )
+                })
+        };
+        if finish_early_mask != 0 {
+            for slot in 0..u64::BITS as usize {
+                if finish_early_mask & (1u64 << slot) == 0 {
+                    continue;
+                }
+                let handle = decode_handle(&self.slots, slot, "early finish")?;
+                self.finish_early(handle, false)?;
+            }
+            return Ok(());
+        }
+        if let Some(slot) = preempt_slot {
+            let handle = decode_handle(&self.slots, slot as usize, "preemption")?;
+            self.stats.preemptions += 1;
+            self.finish_early(handle, true)?;
+        }
         Ok(())
     }
 
@@ -1885,7 +2007,7 @@ impl RequestScheduler {
             pages.append(&mut request.reserved_pages);
             request.reserved_pages = pages;
             let request = self.slots[slot].request.as_ref().unwrap();
-            if self.fits_next_rounds(request) {
+            if self.fits_next_rounds(request) || self.coordinated_preemption {
                 continue;
             }
             let held = request.shared_pages.len()
@@ -1910,12 +2032,9 @@ impl RequestScheduler {
         Ok(())
     }
 
-    /// Finishes the newest growable decoder without work in flight through its terminal
-    /// checkpoint, when backing allows one, so its pages return to the cache or the free
-    /// list. The runtime readmits the request's history instead of completing it.
-    fn preempt_newest(&mut self) -> Result<()> {
-        let victim = self
-            .slots
+    /// Slot index of the newest growable decoder without work in flight eligible for preemption.
+    pub(crate) fn newest_preemptable_decode_slot(&self) -> Option<u32> {
+        self.slots
             .iter()
             .filter_map(|slot| slot.request.as_ref())
             .filter(|request| {
@@ -1926,10 +2045,17 @@ impl RequestScheduler {
                     && request.pending == 0
             })
             .max_by_key(|request| request.admission_order)
-            .map(|request| request.handle);
-        let Some(handle) = victim else {
+            .map(|request| request.handle.slot)
+    }
+
+    /// Finishes the newest growable decoder without work in flight through its terminal
+    /// checkpoint, when backing allows one, so its pages return to the cache or the free
+    /// list. The runtime readmits the request's history instead of completing it.
+    fn preempt_newest(&mut self) -> Result<()> {
+        let Some(slot) = self.newest_preemptable_decode_slot() else {
             return Ok(());
         };
+        let handle = self.slots[slot as usize].request.as_ref().unwrap().handle;
         self.stats.preemptions += 1;
         self.finish_early(handle, true)
     }

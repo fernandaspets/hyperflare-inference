@@ -264,6 +264,7 @@ impl Fixture {
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
                 shadow_replica: false,
+                narrow_request_id: 0,
             },
             Generation {
                 events: receiver,

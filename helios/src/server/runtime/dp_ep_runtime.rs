@@ -26,8 +26,8 @@ use crate::{
         dp_ep::{
             DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpGraphInfo, DpEpRankAction,
             DpEpRankProposal, DpEpWaveDecision, DpRouter, ExecutionMode, NarrowCancelMasks,
-            NarrowCycleDecision, NarrowRankStatus, NarrowStep, NarrowSurvivingCounts,
-            PrefillProposal,
+            NarrowCycleDecision, NarrowPressureAction, NarrowRankStatus, NarrowReservationPressure,
+            NarrowStep, NarrowSurvivingCounts, PrefillProposal,
         },
     },
     model::ModelConfig,
@@ -377,6 +377,7 @@ fn validate_dp_ep_rank_manifests(
 struct DualIngressInner {
     closed: bool,
     queued_items: usize,
+    next_narrow_request_id: u64,
     queue: VecDeque<Vec<Incoming>>,
     narrow_batches: Vec<VecDeque<Incoming>>,
     wide_queues: Vec<VecDeque<Incoming>>,
@@ -406,6 +407,7 @@ impl DualModeIngress {
             inner: Mutex::new(DualIngressInner {
                 closed: false,
                 queued_items: 0,
+                next_narrow_request_id: 1,
                 queue: VecDeque::new(),
                 narrow_batches: (0..world_size).map(|_| VecDeque::new()).collect(),
                 wide_queues: (0..world_size).map(|_| VecDeque::new()).collect(),
@@ -488,6 +490,7 @@ impl DualModeIngress {
         narrow_lanes: usize,
         surviving: NarrowSurvivingCounts,
         cancels: NarrowCancelMasks,
+        pressure_action: Option<NarrowPressureAction>,
         retry_deferred: bool,
         rank0_step: NarrowStep,
     ) -> NarrowCycleDecision {
@@ -504,6 +507,9 @@ impl DualModeIngress {
                 cancels,
                 step: NarrowStep::Idle,
             };
+        }
+        if let Some(action) = pressure_action {
+            return NarrowCycleDecision::RelievePressure { action };
         }
         if retry_deferred && (surviving.parked > 0 || surviving.pending > 0) {
             return NarrowCycleDecision::RetryDeferred {
@@ -523,7 +529,10 @@ impl DualModeIngress {
                 }
                 let owner = self.assign_group_owner(&mut group);
                 let count = group.len();
-                for incoming in group {
+                for mut incoming in group {
+                    let request_id = inner.next_narrow_request_id;
+                    inner.next_narrow_request_id = request_id.wrapping_add(1).max(1);
+                    incoming.narrow_request_id = request_id;
                     for r in 0..self.world_size {
                         if r != owner {
                             inner.narrow_batches[r].push_back(incoming.clone_shadow_replica());
@@ -646,13 +655,52 @@ pub(super) fn configure_dual_rank_scheduler(
 }
 
 fn sync_scheduler_mode(worker: &mut Worker<'_>, target: ExecutionMode) -> Result<()> {
-    if let Some((active_mode, inactive_catalog)) = worker.dual_catalog.as_mut()
-        && *active_mode != target
-    {
-        worker.scheduler.swap_catalog(inactive_catalog)?;
-        *active_mode = target;
+    if let Some((active_mode, inactive_catalog)) = worker.dual_catalog.as_mut() {
+        if *active_mode != target {
+            worker.scheduler.swap_catalog(inactive_catalog)?;
+            *active_mode = target;
+        }
+        worker
+            .scheduler
+            .set_coordinated_preemption(target == ExecutionMode::Narrow)?;
     }
     Ok(())
+}
+
+/// Drains every pending rank-local `Snapshot` capture before calling `worker.publish_narrow()`
+/// once so slots that complete or park on the same step append to `worker.parked` in ascending
+/// slot order on every rank regardless of rank-local snapshot retention differences.
+fn drain_narrow_local_snapshots_and_publish<B: RankBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+) -> Result<bool> {
+    let mut drained_snapshot = false;
+    while let Some(snap_plan) = worker.scheduler.plan_rank_local_snapshot() {
+        let graph_index = crate::model::catalog::select_shape_with_drafts(
+            worker.config,
+            backend.manifest(),
+            snap_plan.kind,
+            snap_plan.batch_capacity,
+            snap_plan.token_capacity,
+            snap_plan.prefill_capacity(),
+            snap_plan.packed_token_capacity,
+            snap_plan.draft_tokens,
+            crate::execution::SamplingMode::General,
+        )?;
+        execute_active_single_phase_with_metrics(
+            worker,
+            backend,
+            coordinator,
+            graph_index,
+            &snap_plan,
+            rank == 0,
+        )?;
+        drained_snapshot = true;
+    }
+    let published = worker.publish_narrow()?;
+    Ok(drained_snapshot || published)
 }
 
 /// Launches `world_size` independent per-rank worker threads sharing one [`DpEpCoordinator`].
@@ -1225,36 +1273,19 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
         if mode == ExecutionMode::Narrow
             && let Some(dual) = dual_ingress
         {
-            // Drain strictly rank-local `Snapshot` captures before barrier proposal so uneven
-            // unpinned post-Wide snapshot tables cannot desync cross-rank phase or active counts.
-            let mut drained_snapshot = false;
-            while let Some(snap_plan) = worker.scheduler.plan_rank_local_snapshot() {
-                let graph_index = crate::model::catalog::select_shape_with_drafts(
-                    worker.config,
-                    backend.manifest(),
-                    snap_plan.kind,
-                    snap_plan.batch_capacity,
-                    snap_plan.token_capacity,
-                    snap_plan.prefill_capacity(),
-                    snap_plan.packed_token_capacity,
-                    snap_plan.draft_tokens,
-                    crate::execution::SamplingMode::General,
-                )?;
-                execute_active_single_phase_with_metrics(
-                    worker,
-                    backend,
-                    coordinator,
-                    graph_index,
-                    &snap_plan,
-                    rank == 0,
-                )?;
-                let _ = worker.publish_narrow()?;
-                drained_snapshot = true;
-            }
-            if drained_snapshot {
+            // Drain all strictly rank-local `Snapshot` captures before publishing once in slot order
+            // so uneven snapshot retention cannot desync phase, active counts, or `worker.parked`.
+            if drain_narrow_local_snapshots_and_publish(rank, worker, backend, coordinator)? {
                 narrow_want_retry_deferred = true;
                 fleet_metrics.update_worker(rank, worker, true);
             }
+            let local_pressure = worker.scheduler.inspect_reservation_pressure()?;
+            let pressure = NarrowReservationPressure {
+                finish_early_mask: local_pressure.finish_early_mask,
+                starved: local_pressure.starved,
+            };
+            let newest_decode_slot = worker.scheduler.newest_preemptable_decode_slot();
+            let queue_fingerprint = worker.narrow_queue_fingerprint()?;
             let cancels = worker.narrow_cancel_masks();
             let active_count = worker.active_count();
             let parked_count = worker.parked.len();
@@ -1262,13 +1293,17 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             let has_deferred = parked_count > 0 || pending_count > 0;
             let retry_deferred = has_deferred && (narrow_want_retry_deferred || active_count == 0);
             let proposed_step = if rank == 0 {
-                Some(plan_narrow_step(
-                    worker,
-                    backend,
-                    coordinator.catalog(),
-                    prefill_wait_waves,
-                    decode_wait_waves,
-                )?)
+                if pressure.finish_early_mask != 0 || pressure.starved {
+                    Some(NarrowStep::Idle)
+                } else {
+                    Some(plan_narrow_step(
+                        worker,
+                        backend,
+                        coordinator.catalog(),
+                        prefill_wait_waves,
+                        decode_wait_waves,
+                    )?)
+                }
             } else {
                 None
             };
@@ -1279,13 +1314,23 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     active_count,
                     parked_count,
                     pending_count,
+                    queue_fingerprint,
+                    newest_decode_slot,
+                    pressure,
                     cancels,
                     retry_deferred,
                     proposed_step,
                 },
                 worker.stop,
-                |surviving, c_masks, retry, r0_step| {
-                    dual.decide_narrow_leader(narrow_lanes, surviving, c_masks, retry, r0_step)
+                |surviving, c_masks, pressure_action, retry, r0_step| {
+                    dual.decide_narrow_leader(
+                        narrow_lanes,
+                        surviving,
+                        c_masks,
+                        pressure_action,
+                        retry,
+                        r0_step,
+                    )
                 },
             )?;
             match decision {
@@ -1297,6 +1342,9 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     worker.drop_shadow_replica_slots()?;
                     fleet_metrics.update_worker(rank, worker, true);
                     sync_scheduler_mode(worker, ExecutionMode::Wide)?;
+                    // Publish or park any owned request immediately finished or preempted when
+                    // leaving coordinated Narrow preemption before entering the Wide idle barrier.
+                    let _ = worker.publish()?;
                     prefill_wait_waves = 0;
                     decode_wait_waves = 0;
                     narrow_want_retry_deferred = true;
@@ -1305,6 +1353,25 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                         worker.enqueue(wide_items);
                     }
                     fleet_metrics.update_worker(rank, worker, false);
+                }
+                NarrowCycleDecision::RelievePressure { action } => {
+                    let (finish_early_mask, preempt_slot) = match action {
+                        NarrowPressureAction::FinishEarly(mask) => (mask, None),
+                        NarrowPressureAction::PreemptSlot(slot) => (0, Some(slot)),
+                    };
+                    worker
+                        .scheduler
+                        .apply_coordinated_pressure(finish_early_mask, preempt_slot)?;
+                    let progressed = drain_narrow_local_snapshots_and_publish(
+                        rank,
+                        worker,
+                        backend,
+                        coordinator,
+                    )?;
+                    if progressed || worker.active_count() < active_count {
+                        narrow_want_retry_deferred = true;
+                    }
+                    fleet_metrics.update_worker(rank, worker, true);
                 }
                 NarrowCycleDecision::RetryDeferred { cancels } => {
                     if cancels.any() {
@@ -1397,8 +1464,13 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                             } else {
                                 decode_wait_waves = 0;
                             }
-                            let published = worker.publish_narrow()?;
-                            if published || worker.active_count() < active_count {
+                            let progressed = drain_narrow_local_snapshots_and_publish(
+                                rank,
+                                worker,
+                                backend,
+                                coordinator,
+                            )?;
+                            if progressed || worker.active_count() < active_count {
                                 narrow_want_retry_deferred = true;
                             }
                             fleet_metrics.update_worker(rank, worker, true);
@@ -1663,32 +1735,12 @@ fn execute_narrow_step<B: RankBackend>(
 ) -> Result<(bool, bool)> {
     let catalog = coordinator.catalog();
     let record_step_metrics = rank == 0;
-    match step {
-        NarrowStep::Idle => Ok((false, false)),
-        NarrowStep::Maintenance { graph_index, plan } => {
-            let materialized = worker.scheduler.materialize_locked_plan(&plan)?;
-            execute_active_single_phase_with_metrics(
-                worker,
-                backend,
-                coordinator,
-                graph_index,
-                &materialized,
-                record_step_metrics,
-            )?;
-            Ok((false, false))
-        }
+    let (graph_index, plan, outcome) = match step {
+        NarrowStep::Idle => return Ok((false, false)),
+        NarrowStep::Maintenance { graph_index, plan } => (graph_index, plan, (false, false)),
         NarrowStep::Resume { graph_index, plan } => {
             debug_assert!(catalog.graph(graph_index).is_narrow);
-            let materialized = worker.scheduler.materialize_locked_plan(&plan)?;
-            execute_active_single_phase_with_metrics(
-                worker,
-                backend,
-                coordinator,
-                graph_index,
-                &materialized,
-                record_step_metrics,
-            )?;
-            Ok((false, false))
+            (graph_index, plan, (false, false))
         }
         NarrowStep::Compute {
             graph_index,
@@ -1697,19 +1749,29 @@ fn execute_narrow_step<B: RankBackend>(
         } => {
             let info = catalog.graph(graph_index);
             debug_assert!(info.is_narrow);
-            let materialized = worker.scheduler.materialize_locked_plan(&plan)?;
             let is_prefill = info.kind.is_prefill();
-            execute_active_single_phase_with_metrics(
-                worker,
-                backend,
-                coordinator,
-                graph_index,
-                &materialized,
-                record_step_metrics,
-            )?;
-            Ok((is_prefill, !is_prefill))
+            (graph_index, plan, (is_prefill, !is_prefill))
         }
-    }
+    };
+    let materialized = match worker.scheduler.materialize_locked_plan(&plan) {
+        Ok(materialized) => materialized,
+        Err(err) => {
+            return Err(coordinator
+                .agree_narrow_prepare(rank, Err(err.clone()))
+                .err()
+                .unwrap_or(err));
+        }
+    };
+    execute_active_single_phase_inner(
+        worker,
+        backend,
+        coordinator,
+        graph_index,
+        &materialized,
+        record_step_metrics,
+        Some(rank),
+    )?;
+    Ok(outcome)
 }
 
 fn best_decode_graph_family(
@@ -2280,66 +2342,105 @@ fn execute_active_single_phase_with_metrics<B: RankBackend>(
     plan: &ScheduledPlan,
     record_step_metrics: bool,
 ) -> Result<()> {
-    worker
-        .scheduler
-        .advance_to(super::super::observation::monotonic_ns())?;
-    validate_sampling_admissions(plan, &worker.admissions)?;
-    let fence = backend.next_fence()?;
-    worker.scheduler.commit(plan, fence)?;
-    {
-        let inputs = worker
-            .inputs
-            .as_mut()
-            .expect("worker inputs initialized before submission");
-        if plan.kind == GraphKind::Vision {
-            let request = worker.active[plan.lanes[0].request.slot as usize]
+    execute_active_single_phase_inner(
+        worker,
+        backend,
+        coordinator,
+        graph_index,
+        plan,
+        record_step_metrics,
+        None,
+    )
+}
+
+fn execute_active_single_phase_inner<B: RankBackend>(
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    graph_index: usize,
+    plan: &ScheduledPlan,
+    record_step_metrics: bool,
+    narrow_prepare_rank: Option<usize>,
+) -> Result<()> {
+    let staged = (|| -> Result<(Fence, bool, bool)> {
+        worker
+            .scheduler
+            .advance_to(super::super::observation::monotonic_ns())?;
+        validate_sampling_admissions(plan, &worker.admissions)?;
+        let fence = backend.next_fence()?;
+        worker.scheduler.commit(plan, fence)?;
+        {
+            let inputs = worker
+                .inputs
                 .as_mut()
-                .ok_or("missing active vision request")?;
-            inputs.pack_vision(
-                plan,
-                worker.config,
-                request.request,
+                .expect("worker inputs initialized before submission");
+            if plan.kind == GraphKind::Vision {
+                let request = worker.active[plan.lanes[0].request.slot as usize]
+                    .as_mut()
+                    .ok_or("missing active vision request")?;
+                inputs.pack_vision(
+                    plan,
+                    worker.config,
+                    request.request,
+                    worker
+                        .scheduler
+                        .request(request.request)?
+                        .image_slot
+                        .ok_or("vision request lacks an image feature slot")?,
+                    request
+                        .prepared_image
+                        .as_ref()
+                        .ok_or("missing selected vision inputs")?,
+                    0,
+                    usize::try_from(
+                        worker.scheduler.request(request.request)?.feature_index(
+                            i32::try_from(
+                                request.selected_images[request.next_image]
+                                    .feature_range
+                                    .start,
+                            )
+                            .map_err(|_| "conditioned feature index exceeds integer range")?,
+                        )?,
+                    )
+                    .map_err(|_| "conditioned feature destination is negative")?,
+                )?;
+                request.prepared_image = None;
+                request.next_image += 1;
+                worker.preparing_image = None;
                 worker
                     .scheduler
-                    .request(request.request)?
-                    .image_slot
-                    .ok_or("vision request lacks an image feature slot")?,
-                request
-                    .prepared_image
-                    .as_ref()
-                    .ok_or("missing selected vision inputs")?,
-                0,
-                usize::try_from(
-                    worker.scheduler.request(request.request)?.feature_index(
-                        i32::try_from(
-                            request.selected_images[request.next_image]
-                                .feature_range
-                                .start,
-                        )
-                        .map_err(|_| "conditioned feature index exceeds integer range")?,
-                    )?,
-                )
-                .map_err(|_| "conditioned feature destination is negative")?,
-            )?;
-            request.prepared_image = None;
-            request.next_image += 1;
-            worker.preparing_image = None;
-            worker
-                .scheduler
-                .conditioned_inputs_ready(request.request, false)?;
-        } else {
-            crate::model::pack_inputs_for_graph(
-                inputs,
-                worker.config,
-                &worker.scheduler,
-                plan,
-                &worker.admissions,
-                graph_index,
-            )?;
+                    .conditioned_inputs_ready(request.request, false)?;
+            } else {
+                crate::model::pack_inputs_for_graph(
+                    inputs,
+                    worker.config,
+                    &worker.scheduler,
+                    plan,
+                    &worker.admissions,
+                    graph_index,
+                )?;
+            }
         }
-    }
-    let requires_empty_queue = worker.scheduler.plan_requires_empty_queue(plan);
-    let blocks_following = worker.scheduler.submitted_step(fence)?.requires_feedback;
+        let requires_empty_queue = worker.scheduler.plan_requires_empty_queue(plan);
+        let blocks_following = worker.scheduler.submitted_step(fence)?.requires_feedback;
+        Ok((fence, requires_empty_queue, blocks_following))
+    })();
+    let (fence, requires_empty_queue, blocks_following) = if let Some(rank) = narrow_prepare_rank {
+        match staged {
+            Ok(triple) => {
+                coordinator.agree_narrow_prepare(rank, Ok(()))?;
+                triple
+            }
+            Err(err) => {
+                return Err(coordinator
+                    .agree_narrow_prepare(rank, Err(err.clone()))
+                    .err()
+                    .unwrap_or(err));
+            }
+        }
+    } else {
+        staged?
+    };
     submit_staged_backend(
         worker,
         backend,
@@ -3394,6 +3495,7 @@ mod tests {
             grammar_reasoning_mode: None,
             one_shot_mask: None,
             shadow_replica: false,
+            narrow_request_id: 0,
         };
         let generation_id = super::super::Generation {
             events: receiver,
@@ -5936,6 +6038,7 @@ mod tests {
             grammar_reasoning_mode: None,
             one_shot_mask: None,
             shadow_replica: false,
+            narrow_request_id: 0,
         };
         let generation = super::super::Generation {
             events: receiver,
@@ -6888,6 +6991,7 @@ mod tests {
             2,
             NarrowSurvivingCounts::default(),
             NarrowCancelMasks::default(),
+            None,
             false,
             NarrowStep::Idle,
         );
@@ -7681,7 +7785,16 @@ mod tests {
                         } else {
                             let step =
                                 plan_narrow_step(worker, backend, c.catalog(), 0, 0).unwrap();
-                            execute_narrow_step(0, worker, backend, &c, step).unwrap();
+                            let (gi, locked) = match step {
+                                NarrowStep::Maintenance { graph_index, plan }
+                                | NarrowStep::Resume { graph_index, plan }
+                                | NarrowStep::Compute {
+                                    graph_index, plan, ..
+                                } => (graph_index, plan),
+                                NarrowStep::Idle => break,
+                            };
+                            let mat = worker.scheduler.materialize_locked_plan(&locked).unwrap();
+                            execute_active_single_phase(worker, backend, &c, gi, &mat).unwrap();
                         }
                         let _ = worker.publish().unwrap();
                     }
@@ -7758,5 +7871,657 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn run_narrow_asymmetric_starvation_case(aliased_rank: usize) {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 8;
+        config.limits.snapshots = 4;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let dual_ingress = Arc::new(DualModeIngress::new(router.clone(), 4, 16));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let aliases = [0..0, 5..8, 5..8, 5..8];
+        let unrelated = vec![50u32; 70];
+        let prefix = vec![65u32; 70];
+
+        let mut threads = Vec::new();
+        for rank in 0..4 {
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_dual = dual_ingress.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            let r_ready = ready_tx.clone();
+            let r_aliases = aliases.clone();
+            let r_unrelated = unrelated.clone();
+            let r_prefix = prefix.clone();
+            threads.push(thread::spawn(move || -> Result<u64> {
+                let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+                let (mut scheduler, dual_catalog_state) =
+                    configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                scheduler.share_snapshot_pages(&r_aliases)?;
+                let mut worker =
+                    Worker::new(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 16);
+                worker.inputs = Some(crate::model::Inputs::new(&r_cfg, &r_manifest)?);
+                worker.dual_catalog = dual_catalog_state;
+                let warm_fabric = Arc::new(MockEpFabric::new(1, 1024));
+                let mut warm_backend =
+                    MockRankBackend::new(0, r_manifest.clone(), &r_cfg, warm_fabric, Vec::new());
+                let warm = |worker: &mut Worker<'_>,
+                            backend: &mut MockRankBackend,
+                            tokens: Vec<u32>|
+                 -> Result<()> {
+                    let (w_inc, _w_stream) =
+                        make_dual_incoming(plain_prompt(tokens, 1, None), r_metrics.clone());
+                    worker.enqueue(vec![w_inc]);
+                    let _ = worker.admit()?;
+                    while worker.active_count() > 0 {
+                        if let Some(plan) = worker.scheduler.plan_rank_local() {
+                            let gi = crate::model::catalog::select_shape_with_drafts(
+                                worker.config,
+                                backend.manifest(),
+                                plan.kind,
+                                plan.batch_capacity,
+                                plan.token_capacity,
+                                plan.prefill_capacity(),
+                                plan.packed_token_capacity,
+                                plan.draft_tokens,
+                                crate::execution::SamplingMode::General,
+                            )?;
+                            execute_active_single_phase(worker, backend, &r_coord, gi, &plan)?;
+                        } else {
+                            let step = plan_narrow_step(worker, backend, r_coord.catalog(), 0, 0)?;
+                            let (gi, locked) = match step {
+                                NarrowStep::Maintenance { graph_index, plan }
+                                | NarrowStep::Resume { graph_index, plan }
+                                | NarrowStep::Compute {
+                                    graph_index, plan, ..
+                                } => (graph_index, plan),
+                                NarrowStep::Idle => break,
+                            };
+                            let mat = worker.scheduler.materialize_locked_plan(&locked)?;
+                            execute_active_single_phase(worker, backend, &r_coord, gi, &mat)?;
+                        }
+                        let _ = worker.publish()?;
+                    }
+                    Ok(())
+                };
+                if rank == aliased_rank {
+                    warm(&mut worker, &mut warm_backend, r_unrelated)?;
+                }
+                warm(&mut worker, &mut warm_backend, r_prefix.clone())?;
+                let probe_spec = plain_prompt(r_prefix, 250, None);
+                let (probe_inc, _probe_stream) = make_dual_incoming(probe_spec, r_metrics.clone());
+                let probe = worker.scheduler.plan_admission_with_core_parameters(
+                    &probe_inc.spec(!r_cfg.speculative_widths.is_empty()),
+                    &probe_inc.prompt.core_parameters,
+                )?;
+                let st = worker.scheduler.stats();
+                assert!(
+                    probe.has_prefix_hit() && probe.resident_tokens() == 70,
+                    "rank {rank} missing warmed prefix: hit={} resident={} stats={st:?}",
+                    probe.has_prefix_hit(),
+                    probe.resident_tokens()
+                );
+                if rank == aliased_rank {
+                    assert_eq!(st.snapshot_backing_pages, 3);
+                    assert_eq!(st.free_pages, 3);
+                } else {
+                    assert_eq!(st.snapshot_backing_pages, 0);
+                    assert_eq!(st.free_pages, 7);
+                }
+                r_fleet.update_worker(rank, &worker, r_coord.mode() == ExecutionMode::Narrow);
+                let _ = r_ready.send(());
+                let mut backend =
+                    MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, Vec::new());
+                backend.next_fence = warm_backend.next_fence;
+                let res = run_dp_ep_rank_with_ingress(
+                    rank,
+                    &mut worker,
+                    &mut backend,
+                    &r_coord,
+                    &r_fleet,
+                    Some(&r_dual),
+                );
+                if let Err(err) = &res {
+                    r_coord.abort(err.clone());
+                }
+                res?;
+                Ok(worker.scheduler.stats().preemptions)
+            }));
+        }
+        drop(ready_tx);
+        for _ in 0..4 {
+            ready_rx.recv().expect("rank thread failed during warmup");
+        }
+
+        let (inc, mut stream) = make_dual_incoming(plain_prompt(prefix, 250, None), metrics);
+        dual_ingress.try_enqueue(vec![inc]).unwrap();
+        coordinator.wake_all();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut generated = 0usize;
+        let mut finished = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(err) = coordinator.is_aborted() {
+                stop.store(true, Ordering::Release);
+                coordinator.wake_all();
+                for h in threads {
+                    let _ = h.join();
+                }
+                panic!(
+                    "aliased_rank={aliased_rank} aborted after {generated} tokens: {err:?}"
+                );
+            }
+            match stream.events.try_recv() {
+                Ok(GenerationEvent::Token(_) | GenerationEvent::LogprobToken(_)) => {
+                    generated += 1;
+                }
+                Ok(GenerationEvent::Finished { .. }) => {
+                    finished = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        if !finished {
+            coordinator.abort("test timeout abort".into());
+        }
+        let preemptions: Vec<Result<u64>> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(
+            finished && generated == 250,
+            "aliased_rank={aliased_rank} expected 250 tokens (finished={finished}, generated={generated}, aborted={:?}, preemptions={preemptions:?})",
+            coordinator.is_aborted()
+        );
+        let counts: Vec<u64> = preemptions.into_iter().map(|r| r.unwrap()).collect();
+        assert!(
+            counts[0] >= 1 && counts.iter().all(|&c| c == counts[0]),
+            "aliased_rank={aliased_rank} expected unanimous nonzero preemption counts across all ranks, got {counts:?}"
+        );
+        let restore_ranks: std::collections::BTreeSet<usize> = fabric
+            .launches()
+            .into_iter()
+            .filter(|(_, _, kind, _, _)| *kind == GraphKind::Restore)
+            .map(|(rank, _, _, _, _)| rank)
+            .collect();
+        assert_eq!(
+            restore_ranks.len(),
+            4,
+            "aliased_rank={aliased_rank} expected initial unanimous Restore across all 4 ranks, got {restore_ranks:?}"
+        );
+        assert_eq!(coordinator.is_aborted().map(|e| e.to_string()), None);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn narrow_asymmetric_reservation_starvation_on_leader_preempts_in_lockstep() {
+        run_narrow_asymmetric_starvation_case(0);
+    }
+
+    #[test]
+    fn narrow_asymmetric_reservation_starvation_on_peer_preempts_in_lockstep() {
+        run_narrow_asymmetric_starvation_case(1);
+    }
+
+    fn run_narrow_asymmetric_terminal_snapshot_order_case(len_a: usize, len_b: usize) {
+        struct RecordingBackend {
+            inner: MockRankBackend,
+            snapshot_ns: u64,
+            prefills: Arc<Mutex<Vec<(usize, i64)>>>,
+        }
+
+        impl RankBackend for RecordingBackend {
+            fn manifest(&self) -> &ExecutionManifest {
+                self.inner.manifest()
+            }
+            fn next_fence(&self) -> Result<Fence> {
+                self.inner.next_fence()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn submit_step(
+                &mut self,
+                graph_index: usize,
+                uploads: &[Upload<'_>],
+                requires_empty_queue: bool,
+                blocks_following: bool,
+            ) -> Result<Option<Fence>> {
+                let kind = self.inner.manifest().graphs[graph_index].kind;
+                if kind.is_prefill() {
+                    let read_i32s = |name: &str| -> Vec<i32> {
+                        uploads
+                            .iter()
+                            .find(|u| u.buffer == name && u.offset == 0)
+                            .map(|u| {
+                                u.bytes
+                                    .chunks_exact(4)
+                                    .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let live_rows = read_i32s("live_rows")
+                        .first()
+                        .copied()
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    let slots = read_i32s("row_slot_ids");
+                    let qlens = read_i32s("query_lengths");
+                    let tokens: Vec<i64> = uploads
+                        .iter()
+                        .find(|u| u.buffer == "token_ids" && u.offset == 0)
+                        .map(|u| {
+                            u.bytes
+                                .chunks_exact(8)
+                                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut offset = 0usize;
+                    let mut log = self.prefills.lock().unwrap();
+                    for row in 0..live_rows {
+                        let slot = slots[row] as usize;
+                        let first_tok = tokens.get(offset).copied().unwrap_or(-1);
+                        log.push((slot, first_tok));
+                        offset += qlens.get(row).copied().unwrap_or(0).max(0) as usize;
+                    }
+                }
+                self.inner.submit_step(
+                    graph_index,
+                    uploads,
+                    requires_empty_queue,
+                    blocks_following,
+                )
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                let mut done = self.inner.poll()?;
+                if let Some(comp) = done.as_mut()
+                    && self.inner.manifest().graphs[comp.graph_index].kind == GraphKind::Snapshot
+                {
+                    comp.timing.gpu_ns[0] = Some(self.snapshot_ns);
+                }
+                Ok(done)
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+        }
+
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 16;
+        config.limits.snapshots = 3;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let dual_ingress = Arc::new(DualModeIngress::new(router.clone(), 4, 16));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let prefill_logs: Vec<Arc<Mutex<Vec<(usize, i64)>>>> =
+            (0..4).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+        let (done_tx, done_rx) = mpsc::channel::<(usize, Result<()>)>();
+
+        for rank in 0..4 {
+            let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_dual = dual_ingress.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            let r_prefills = prefill_logs[rank].clone();
+            let r_done = done_tx.clone();
+            thread::spawn(move || {
+                let res = (|| -> Result<()> {
+                    let (mut scheduler, dual_catalog_state) =
+                        configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                    if rank == 0 {
+                        scheduler.share_snapshot_pages(&[0..0, 0..0, 0..0])?;
+                    } else {
+                        scheduler.share_snapshot_pages(&[0..16, 0..16, 0..16])?;
+                    }
+                    let mut worker =
+                        Worker::new(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 16);
+                    worker.inputs = Some(crate::model::Inputs::new(&r_cfg, &r_manifest)?);
+                    worker.dual_catalog = dual_catalog_state;
+                    r_fleet.update_worker(rank, &worker, r_coord.mode() == ExecutionMode::Narrow);
+                    let mut backend = RecordingBackend {
+                        inner: MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, Vec::new()),
+                        snapshot_ns: 1_000,
+                        prefills: r_prefills,
+                    };
+                    run_dp_ep_rank_with_ingress(
+                        rank,
+                        &mut worker,
+                        &mut backend,
+                        &r_coord,
+                        &r_fleet,
+                        Some(&r_dual),
+                    )
+                })();
+                if let Err(err) = &res {
+                    r_coord.abort(err.clone());
+                }
+                let _ = r_done.send((rank, res));
+            });
+        }
+        drop(done_tx);
+
+        let wait_stream = |stream: &mut super::super::Generation| -> Result<usize> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut count = 0usize;
+            while std::time::Instant::now() < deadline {
+                if let Some(err) = coordinator.is_aborted() {
+                    return Err(err);
+                }
+                match stream.events.try_recv() {
+                    Ok(GenerationEvent::Token(_) | GenerationEvent::LogprobToken(_)) => count += 1,
+                    Ok(GenerationEvent::Finished { .. }) => return Ok(count),
+                    Ok(_) => {}
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        return Err("stream disconnected before Finished".into());
+                    }
+                }
+            }
+            Err("timed out waiting for stream completion".into())
+        };
+
+        // Warm one short request so rank 0 discovers the low measured Snapshot duration.
+        let (warm_inc, mut warm_stream) =
+            make_dual_incoming(plain_prompt(vec![90; 16], 1, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![warm_inc]).unwrap();
+        coordinator.wake_all();
+        assert_eq!(wait_stream(&mut warm_stream).unwrap(), 1);
+
+        let mut pa = plain_prompt(vec![65; len_a], 35, None);
+        pa.reasoning_cut = Some(dual_budget_cut(vec![126], 4));
+        let mut pb = plain_prompt(vec![66; len_b], 35, None);
+        pb.reasoning_cut = Some(dual_budget_cut(vec![126], 4));
+        let (inc_a, mut stream_a) = make_dual_incoming(pa, metrics.clone());
+        let (inc_b, mut stream_b) = make_dual_incoming(pb, metrics);
+        dual_ingress.try_enqueue(vec![inc_a, inc_b]).unwrap();
+        coordinator.wake_all();
+
+        let ra = wait_stream(&mut stream_a);
+        let rb = wait_stream(&mut stream_b);
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+
+        let join_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut exited = Vec::new();
+        while exited.len() < 4 {
+            let rem = join_deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match done_rx.recv_timeout(rem) {
+                Ok(entry) => exited.push(entry),
+                Err(_) => break,
+            }
+        }
+        let hung_ranks = 4 - exited.len();
+        let observed: Vec<Vec<(usize, i64)>> = prefill_logs
+            .iter()
+            .map(|l| l.lock().unwrap().clone())
+            .collect();
+        assert_eq!(
+            hung_ranks,
+            0,
+            "ranks stranded after exit: ra={ra:?} rb={rb:?} aborted={:?} observed={observed:?}",
+            coordinator.is_aborted()
+        );
+        assert_eq!(ra.unwrap(), 39);
+        assert_eq!(rb.unwrap(), 39);
+        for (rank, res) in exited {
+            res.unwrap_or_else(|err| panic!("rank {rank} exited with error: {err:?}"));
+        }
+        for rank in 1..4 {
+            assert_eq!(
+                observed[rank], observed[0],
+                "rank {rank} prefill slot/token sequence diverged from rank 0: {observed:?}"
+            );
+        }
+        let snap_counts: Vec<usize> = (0..4)
+            .map(|r| {
+                fabric
+                    .launches()
+                    .into_iter()
+                    .filter(|(rank, _, kind, _, _)| *rank == r && *kind == GraphKind::Snapshot)
+                    .count()
+            })
+            .collect();
+        assert!(
+            snap_counts[0] >= 2 && snap_counts[1..].iter().all(|&c| c == 0),
+            "expected asymmetric terminal Snapshot capture on rank 0 only, got {snap_counts:?}"
+        );
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn narrow_asymmetric_terminal_snapshot_preserves_parked_order_for_equal_lengths() {
+        run_narrow_asymmetric_terminal_snapshot_order_case(32, 32);
+    }
+
+    #[test]
+    fn narrow_asymmetric_terminal_snapshot_preserves_parked_order_for_mismatched_lengths() {
+        run_narrow_asymmetric_terminal_snapshot_order_case(32, 50);
+    }
+
+    #[test]
+    fn narrow_execute_step_prepare_barrier_prevents_stranding_peer_in_collective() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let locked_step = Arc::new(Mutex::new(None));
+        let ready = Arc::new(std::sync::Barrier::new(4));
+        let (done_tx, done_rx) = mpsc::channel::<(usize, Result<(bool, bool)>)>();
+
+        for rank in 0..4 {
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_mf = manifest.clone();
+            let r_metrics = metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_fabric = fabric.clone();
+            let r_step = locked_step.clone();
+            let r_ready = ready.clone();
+            let r_done = done_tx.clone();
+            thread::spawn(move || {
+                let stop = AtomicBool::new(false);
+                let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(4);
+                let (scheduler, dual_cat) =
+                    configure_dual_rank_scheduler(&r_cfg, &r_mf, PolicyConfig::default()).unwrap();
+                let mut worker = Worker::new(&r_cfg, &r_fe, &stop, &r_metrics, scheduler, rx, 4);
+                worker.inputs = Some(crate::model::Inputs::new(&r_cfg, &r_mf).unwrap());
+                worker.dual_catalog = dual_cat;
+                let prompt_len = if rank == 0 { 64 } else { 32 };
+                let (inc, _stream) = make_dual_incoming(
+                    plain_prompt(vec![65; prompt_len], 4, None),
+                    r_metrics.clone(),
+                );
+                worker.enqueue(vec![inc]);
+                let _ = worker.admit().unwrap();
+                // Run rank-local Init independently so all ranks sit at RequestPhase::Prefill.
+                let local_fabric = Arc::new(MockEpFabric::new(1, 1024));
+                let mut init_backend =
+                    MockRankBackend::new(0, r_mf.clone(), &r_cfg, local_fabric, Vec::new());
+                let init_plan = worker.scheduler.plan_rank_local_maintenance().unwrap();
+                let init_gi = crate::model::catalog::select_shape_with_drafts(
+                    worker.config,
+                    init_backend.manifest(),
+                    init_plan.kind,
+                    init_plan.batch_capacity,
+                    init_plan.token_capacity,
+                    init_plan.prefill_capacity(),
+                    init_plan.packed_token_capacity,
+                    init_plan.draft_tokens,
+                    crate::execution::SamplingMode::General,
+                )
+                .unwrap();
+                execute_active_single_phase(&mut worker, &mut init_backend, &r_coord, init_gi, &init_plan)
+                    .unwrap();
+                let mut backend =
+                    MockRankBackend::new(rank, r_mf, &r_cfg, r_fabric, Vec::new());
+                backend.next_fence = init_backend.next_fence;
+                if rank == 0 {
+                    let step =
+                        plan_narrow_step(&worker, &backend, r_coord.catalog(), 0, 0).unwrap();
+                    *r_step.lock().unwrap() = Some(step);
+                }
+                r_ready.wait();
+                let step = r_step.lock().unwrap().clone().unwrap();
+                let res = execute_narrow_step(rank, &mut worker, &mut backend, &r_coord, step);
+                let _ = r_done.send((rank, res));
+            });
+        }
+        drop(done_tx);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut results = Vec::new();
+        while results.len() < 4 {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            results.push(
+                done_rx
+                    .recv_timeout(rem)
+                    .expect("rank stranded in execute_narrow_step despite prepare barrier"),
+            );
+        }
+        for (rank, res) in results {
+            assert!(res.is_err(), "rank {rank} unexpectedly succeeded on divergent step");
+        }
+        assert!(
+            fabric.launches().is_empty(),
+            "no rank may invoke backend.submit_step when pre-submit staging fails: {:?}",
+            fabric.launches()
+        );
+        assert!(coordinator.is_aborted().is_some());
+    }
+
+    #[test]
+    fn narrow_leaving_coordinated_preemption_flushes_deferred_pressure() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 8;
+        config.limits.snapshots = 4;
+        let stop = AtomicBool::new(false);
+        let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(8);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = DpEpCoordinator::new(catalog);
+        let (mut scheduler, dual_cat) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        scheduler.share_snapshot_pages(&[0..0, 5..8, 5..8, 5..8]).unwrap();
+        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+        worker.inputs = Some(crate::model::Inputs::new(&config, &manifest).unwrap());
+        worker.dual_catalog = dual_cat;
+        let local_fabric = Arc::new(MockEpFabric::new(1, 1024));
+        let mut backend = MockRankBackend::new(0, manifest, &config, local_fabric, Vec::new());
+
+        let step_once = |worker: &mut Worker<'_>, backend: &mut MockRankBackend| {
+            let (gi, plan) = if let Some(plan) = worker.scheduler.plan_rank_local() {
+                let gi = crate::model::catalog::select_shape_with_drafts(
+                    worker.config,
+                    backend.manifest(),
+                    plan.kind,
+                    plan.batch_capacity,
+                    plan.token_capacity,
+                    plan.prefill_capacity(),
+                    plan.packed_token_capacity,
+                    plan.draft_tokens,
+                    crate::execution::SamplingMode::General,
+                )
+                .unwrap();
+                (gi, plan)
+            } else {
+                let step = plan_narrow_step(worker, backend, coordinator.catalog(), 0, 0).unwrap();
+                let (gi, locked) = match step {
+                    NarrowStep::Maintenance { graph_index, plan }
+                    | NarrowStep::Resume { graph_index, plan }
+                    | NarrowStep::Compute {
+                        graph_index, plan, ..
+                    } => (graph_index, plan),
+                    NarrowStep::Idle => panic!("unexpected Idle while warming/stepping"),
+                };
+                let mat = worker.scheduler.materialize_locked_plan(&locked).unwrap();
+                (gi, mat)
+            };
+            execute_active_single_phase(worker, backend, &coordinator, gi, &plan).unwrap();
+        };
+        let prefix = vec![65u32; 70];
+        for tokens in [vec![50u32; 70], prefix.clone()] {
+            let (inc, _stream) = make_dual_incoming(plain_prompt(tokens, 1, None), metrics.clone());
+            worker.enqueue(vec![inc]);
+            let _ = worker.admit().unwrap();
+            while worker.active_count() > 0 {
+                step_once(&mut worker, &mut backend);
+                let _ = worker.publish().unwrap();
+            }
+        }
+        worker.scheduler.set_coordinated_preemption(true).unwrap();
+        let (inc, _stream) = make_dual_incoming(plain_prompt(prefix, 250, None), metrics.clone());
+        worker.enqueue(vec![inc]);
+        let _ = worker.admit().unwrap();
+        loop {
+            let pressure = worker.scheduler.inspect_reservation_pressure().unwrap();
+            if pressure.starved {
+                break;
+            }
+            step_once(&mut worker, &mut backend);
+        }
+        assert_eq!(worker.scheduler.stats().preemptions, 0);
+        assert_eq!(worker.scheduler.newest_preemptable_decode_slot(), Some(0));
+        worker.scheduler.set_coordinated_preemption(false).unwrap();
+        assert_eq!(worker.scheduler.stats().preemptions, 1);
     }
 }
