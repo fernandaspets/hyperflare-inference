@@ -951,6 +951,59 @@ enum RuntimeIngress {
     },
 }
 
+impl RuntimeIngress {
+    fn is_dp_ep(&self) -> bool {
+        matches!(self, Self::DpEp { .. })
+    }
+
+    fn wake_coordinator(&self) {
+        if let Self::DpEp { coordinator, .. } = self {
+            coordinator.wake_all();
+        }
+    }
+
+    fn send(&self, mut incoming_group: Vec<Incoming>) -> Result<()> {
+        match self {
+            Self::Single(sender) => send_incoming_group(
+                sender,
+                incoming_group,
+                "native request queue is full",
+                "native model worker disconnected",
+            ),
+            Self::DpEp {
+                senders,
+                router,
+                coordinator,
+            } => {
+                // Multi-item groups (such as `/v1/completions` `n > 1` choices sharing one
+                // prompt, or multi-prompt batches) hash the leading prompt's prefix and route
+                // atomically to one rank so group admission is all-or-nothing and shared
+                // prompts reuse one rank's KV cache.
+                let chosen = if incoming_group.len() == 1 {
+                    let (chosen, guard) = router.route(&incoming_group[0].prompt.tokens);
+                    incoming_group[0]._rank_load = Some(guard);
+                    chosen
+                } else {
+                    let (chosen, guards) =
+                        router.route_group(&incoming_group[0].prompt.tokens, incoming_group.len());
+                    for (incoming, guard) in incoming_group.iter_mut().zip(guards) {
+                        incoming._rank_load = Some(guard);
+                    }
+                    chosen
+                };
+                send_incoming_group(
+                    &senders[chosen],
+                    incoming_group,
+                    "native DP-EP rank request queue is full",
+                    "native DP-EP rank worker disconnected",
+                )?;
+                coordinator.wake_all();
+                Ok(())
+            }
+        }
+    }
+}
+
 pub struct ModelRuntime {
     ingress: RuntimeIngress,
     stop: Arc<AtomicBool>,
@@ -1375,9 +1428,7 @@ impl ModelRuntime {
     }
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
-        if let RuntimeIngress::DpEp { coordinator, .. } = &self.ingress {
-            coordinator.wake_all();
-        }
+        self.ingress.wake_coordinator();
     }
     pub fn config(&self) -> &ModelConfig {
         &self.config
@@ -1464,7 +1515,7 @@ impl ModelRuntime {
         let mut incoming_group = Vec::with_capacity(prompts.len());
         let mut generations = Vec::with_capacity(prompts.len());
         for prompt in prompts {
-            if matches!(self.ingress, RuntimeIngress::DpEp { .. }) && prompt.prompt_logprobs {
+            if self.ingress.is_dp_ep() && prompt.prompt_logprobs {
                 return Err(Error::admission(
                     AdmissionError::Feature,
                     "prompt logprobs are not supported with data-parallel expert-parallel serving",
@@ -1536,45 +1587,7 @@ impl ModelRuntime {
                 enqueue_ns,
             });
         }
-        match &self.ingress {
-            RuntimeIngress::Single(sender) => {
-                send_incoming_group(
-                    sender,
-                    incoming_group,
-                    "native request queue is full",
-                    "native model worker disconnected",
-                )?;
-            }
-            RuntimeIngress::DpEp {
-                senders,
-                router,
-                coordinator,
-            } => {
-                // Multi-item groups (such as `/v1/completions` `n > 1` choices sharing one
-                // prompt, or multi-prompt batches) hash the leading prompt's prefix and route
-                // atomically to one rank so group admission is all-or-nothing and shared
-                // prompts reuse one rank's KV cache.
-                let chosen = if incoming_group.len() == 1 {
-                    let (chosen, guard) = router.route(&incoming_group[0].prompt.tokens);
-                    incoming_group[0]._rank_load = Some(guard);
-                    chosen
-                } else {
-                    let (chosen, guards) =
-                        router.route_group(&incoming_group[0].prompt.tokens, incoming_group.len());
-                    for (incoming, guard) in incoming_group.iter_mut().zip(guards) {
-                        incoming._rank_load = Some(guard);
-                    }
-                    chosen
-                };
-                send_incoming_group(
-                    &senders[chosen],
-                    incoming_group,
-                    "native DP-EP rank request queue is full",
-                    "native DP-EP rank worker disconnected",
-                )?;
-                coordinator.wake_all();
-            }
-        }
+        self.ingress.send(incoming_group)?;
         Ok(generations)
     }
     pub fn close(&self) -> Shutdown {
@@ -1589,9 +1602,7 @@ impl ModelRuntime {
             return shutdown;
         }
         self.stop.store(true, Ordering::Release);
-        if let RuntimeIngress::DpEp { coordinator, .. } = &self.ingress {
-            coordinator.wake_all();
-        }
+        self.ingress.wake_coordinator();
         let handles = std::mem::take(&mut *threads);
         let shutdown = if handles.is_empty() {
             Shutdown {
