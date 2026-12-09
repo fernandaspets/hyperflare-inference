@@ -198,7 +198,9 @@ provenance fields (`version`, `recipe`, `source_identity`,
 
 - `DEPLOYMENT`: deployment-local options (capacities, compiler, transport,
   tuning, speculative shapes, and optional signed DP-EP topology parameters
-  `dp_ep` and `ep_hetero_recv_tokens`); ignored by combination and cached-weight reuse.
+  `dp_ep` and `ep_hetero_recv_tokens`); ignored by combination and cached-weight
+  reuse except that `dp_ep` parallelism mode (and rank count when combining
+  DP-EP deployments) must match.
 - `COMBINE`: shared semantics (`language_model_only`, `mla_compute_mode`,
   `speculation.vocabulary_parallel_sampling`) that must agree across combined
   deployments without constraining target-only weight reuse.

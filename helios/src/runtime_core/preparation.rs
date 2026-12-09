@@ -384,12 +384,33 @@ fn scope_slice(
         .collect()
 }
 
+fn same_dp_ep_mode(a: &wire::PreparationManifest, b: &wire::PreparationManifest) -> bool {
+    matches!((dp_ep_flag(a), dp_ep_flag(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Return whether two parsed parallelism contracts may coexist in one combined
+/// core: tensor-parallel deployments may mix sizes, while DP-EP deployments
+/// must all use DP-EP with the same world size.
+pub fn parallelism_compatible_for_combine(
+    a: crate::model::ParallelismContract,
+    b: crate::model::ParallelismContract,
+) -> bool {
+    use crate::model::ParallelismContract::{DpEp, Tp};
+    match (a, b) {
+        (Tp, Tp) => true,
+        (DpEp { world_size: wa, .. }, DpEp { world_size: wb, .. }) => wa == wb,
+        _ => false,
+    }
+}
+
 /// Compare two resolved preparation manifests for multi-deployment combination.
 ///
-/// Provenance (`recipe`, checkpoint repository/revision, and local-checkpoint flag)
-/// and all non-deployment-scoped parameters (`combine`, `target_weight`, and
-/// `draft_weight`) must agree. Preparer `source_identity`, `reproduction_args`, and
-/// `deployment`-scoped parameters may differ between combined deployments.
+/// Provenance (`recipe`, checkpoint repository/revision, and local-checkpoint flag),
+/// all non-deployment-scoped parameters (`combine`, `target_weight`, and
+/// `draft_weight`), and the `DEPLOYMENT`-scoped `dp_ep` mode must agree (malformed
+/// `dp_ep` parameters fail closed as incompatible). Preparer `source_identity`,
+/// `reproduction_args`, and other `deployment`-scoped parameters may differ
+/// between combined deployments.
 pub fn compatible_for_combine(
     a: Option<&wire::PreparationManifest>,
     b: Option<&wire::PreparationManifest>,
@@ -399,6 +420,7 @@ pub fn compatible_for_combine(
     };
     let deployment = wire::PreparationParameterScope::Deployment as i32;
     same_provenance(a, b)
+        && same_dp_ep_mode(a, b)
         && scope_slice(a, |scope| scope != deployment)
             == scope_slice(b, |scope| scope != deployment)
 }
@@ -406,7 +428,8 @@ pub fn compatible_for_combine(
 /// Compare a cached deployment's preparation manifest against the current export's
 /// preparation manifest for `--reuse-weights`.
 ///
-/// Provenance and `target_weight`-scoped parameters must agree. `draft_weight`-scoped
+/// Provenance, the `DEPLOYMENT`-scoped `dp_ep` mode (failing closed when malformed),
+/// and `target_weight`-scoped parameters must agree. `draft_weight`-scoped
 /// parameters must agree whenever the current export declares any draft-weight
 /// parameter; target-only exports (for example `--no-mtp`) omit draft-weight
 /// parameters and can reuse target weights from a cached core that also has a draft.
@@ -414,7 +437,7 @@ pub fn compatible_for_weight_reuse(
     previous: &wire::PreparationManifest,
     expected: &wire::PreparationManifest,
 ) -> bool {
-    if !same_provenance(previous, expected) {
+    if !same_provenance(previous, expected) || !same_dp_ep_mode(previous, expected) {
         return false;
     }
     let target = wire::PreparationParameterScope::TargetWeight as i32;
@@ -906,5 +929,39 @@ mod tests {
             parallelism_from_preparation(Some(&inactive_valid), 4).unwrap(),
             crate::model::ParallelismContract::Tp
         );
+    }
+
+    #[test]
+    fn compatibility_isolates_dp_ep_from_tp_and_malformed_flags() {
+        let tp = base_manifest();
+        let mut tp_explicit = base_manifest();
+        tp_explicit.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(false),
+        ));
+        let mut dp_ep = base_manifest();
+        dp_ep.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(true),
+        ));
+        let mut malformed = base_manifest();
+        malformed.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Combine,
+            param_bool(true),
+        ));
+
+        assert!(compatible_for_combine(Some(&tp), Some(&tp_explicit)));
+        assert!(compatible_for_weight_reuse(&tp, &tp_explicit));
+        assert!(compatible_for_combine(Some(&dp_ep), Some(&dp_ep)));
+        assert!(compatible_for_weight_reuse(&dp_ep, &dp_ep));
+        assert!(!compatible_for_combine(Some(&tp), Some(&dp_ep)));
+        assert!(!compatible_for_combine(Some(&dp_ep), Some(&tp)));
+        assert!(!compatible_for_weight_reuse(&tp, &dp_ep));
+        assert!(!compatible_for_weight_reuse(&dp_ep, &tp));
+        assert!(!compatible_for_combine(Some(&malformed), Some(&malformed)));
+        assert!(!compatible_for_weight_reuse(&malformed, &malformed));
     }
 }

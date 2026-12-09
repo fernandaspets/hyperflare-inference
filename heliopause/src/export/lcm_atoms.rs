@@ -33,7 +33,10 @@ use helios_core::{
         reader::{self, Metadata},
         schema::{self, Catalog, RankPayloadUse, wire as pwire},
     },
-    runtime_core::{Publisher, compatible_for_combine, resolve_preparation, wire as runtime},
+    runtime_core::{
+        Publisher, compatible_for_combine, parallelism_compatible_for_combine,
+        parallelism_from_preparation, resolve_preparation, wire as runtime,
+    },
 };
 use ring::{
     digest::{Context as Sha256Context, SHA256},
@@ -1196,9 +1199,18 @@ fn deployment_preparation_compatible(
     a: &pwire::DeploymentBody,
     b: &pwire::DeploymentBody,
 ) -> Result<bool> {
-    let a = resolve_preparation(a.preparation.as_ref(), a.rebuild.as_ref())?;
-    let b = resolve_preparation(b.preparation.as_ref(), b.rebuild.as_ref())?;
-    Ok(compatible_for_combine(a.as_deref(), b.as_deref()))
+    let a_prep = resolve_preparation(a.preparation.as_ref(), a.rebuild.as_ref())?;
+    let b_prep = resolve_preparation(b.preparation.as_ref(), b.rebuild.as_ref())?;
+    let world_a = schema::effective_tensor_parallel(a)
+        .map(|w| w as usize)
+        .unwrap_or(a.ranks.len());
+    let world_b = schema::effective_tensor_parallel(b)
+        .map(|w| w as usize)
+        .unwrap_or(b.ranks.len());
+    let pa = parallelism_from_preparation(a_prep.as_deref(), world_a)?;
+    let pb = parallelism_from_preparation(b_prep.as_deref(), world_b)?;
+    Ok(compatible_for_combine(a_prep.as_deref(), b_prep.as_deref())
+        && parallelism_compatible_for_combine(pa, pb))
 }
 
 fn format_divergence_entries(per_dep_rank: &BTreeMap<(String, u32), String>) -> Vec<(String, String)> {
@@ -1222,17 +1234,18 @@ fn format_divergence_entries(per_dep_rank: &BTreeMap<(String, u32), String>) -> 
 }
 
 fn non_atom_path_priority(relative: &str) -> (u8, usize, String) {
+    let is_layout_weight = relative.starts_with("weights/tp") || relative.starts_with("weights/dp");
     let tier = if relative.starts_with("weights/shared/") {
         0
     } else if relative.starts_with("weights/shard-") {
         1
     } else if relative.starts_with("weights/")
-        && !relative.starts_with("weights/tp")
+        && !is_layout_weight
         && !relative.starts_with("weights/tuned/")
         && !relative.starts_with("weights/atoms/")
     {
         2
-    } else if relative.starts_with("weights/tp") {
+    } else if is_layout_weight {
         3
     } else if relative.starts_with("deployments/") {
         4
@@ -5312,5 +5325,47 @@ mod tests {
         .to_string();
         assert!(err.contains("no remaining deployments after exclusions"), "{err}");
         assert!(!empty_out.exists());
+    }
+
+    #[test]
+    fn dp_ep_non_atom_weights_share_tier_3_and_reject_mixed_combine() {
+        assert_eq!(
+            super::non_atom_path_priority("weights/tp4/rank-0/w.safetensors").0,
+            3
+        );
+        assert_eq!(
+            super::non_atom_path_priority("weights/dp4ep4/rank-0/w.safetensors").0,
+            3
+        );
+        assert_eq!(
+            super::non_atom_path_priority("weights/canonical/w.safetensors").0,
+            2
+        );
+        let body = |tp: u32, dp_ep: bool| pwire::DeploymentBody {
+            tensor_parallel: tp,
+            preparation: Some(runtime::PreparationManifest {
+                version: helios_core::runtime_core::PREPARATION_MANIFEST_VERSION,
+                recipe: "moe".into(),
+                checkpoint_repository: "owner/model".into(),
+                checkpoint_revision: "rev".into(),
+                parameters: if dp_ep {
+                    vec![runtime::PreparationParameter {
+                        key: "dp_ep".into(),
+                        scope: runtime::PreparationParameterScope::Deployment as i32,
+                        value: Some(runtime::PreparationValue {
+                            value: Some(runtime::preparation_value::Value::BoolValue(true)),
+                        }),
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!super::deployment_preparation_compatible(&body(4, false), &body(4, true)).unwrap());
+        assert!(!super::deployment_preparation_compatible(&body(2, true), &body(4, true)).unwrap());
+        assert!(super::deployment_preparation_compatible(&body(4, true), &body(4, true)).unwrap());
+        assert!(super::deployment_preparation_compatible(&body(2, false), &body(4, false)).unwrap());
     }
 }
