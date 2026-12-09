@@ -165,12 +165,21 @@ Under contract version 3, a prepared model may additionally declare multi-reques
 `1 <= W <= P`, 64-aligned `max(64, B) <= P <= B * W`,
 `P <= prefill_chunk_size`, `draft_tokens == 0`). Single-request prefill (`B == 1`)
 retains `packed_token_capacity == 0`, and `SCORED_PREFILL` stays `B == 1`.
-Packed prefill is text-only: shared validation forbids `IMAGE_FEATURE_SLOT`,
+Packed prefill is text-only: Ignition exports omit `IMAGE_FEATURE_SLOT`,
 `IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, and `IMAGE_RIGHT_CONTEXT` when
-`B >= 2`. `PACKED_TOKEN` spans `P` rows; shared packing sets per-lane
-`QUERY_LENGTH` and `SAMPLE_ENABLED` (enabling sampling independently per
-completing lane), packs active tokens contiguously within `P`, and rejects
-image-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
+`B >= 2` and declare the per-request query ceiling directly in `token_capacity`
+(`W`). For permanent core compatibility
+([core-principles.md](../docs/core-principles.md#6-permanent-model-core-compatibility))
+with packed prefill cores exported before separate per-request `token_capacity`
+declarations, Helios accepts optional neutral vision metadata bindings (never
+`IMAGE_TENSOR`) on `B >= 2` prefill graphs, unconditionally stages `-1` for
+slot/index and `0` for context metadata while rejecting image-conditioned lanes,
+and clamps per-lane scheduled and packed query length to `min(W, 1024)` when
+`W == P` alongside neutral vision metadata bindings. `PACKED_TOKEN` spans `P`
+rows; shared packing sets per-lane `QUERY_LENGTH` and `SAMPLE_ENABLED`
+(enabling sampling independently per completing lane), packs active tokens
+contiguously within `P`, and rejects image-conditioned lanes or sums exceeding
+`P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
 
 ### Complete speculative generation
 

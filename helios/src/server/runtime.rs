@@ -5778,6 +5778,7 @@ mod tests {
             SchedulerCapabilities {
                 completion_token_capacity: 16,
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 vocabulary: 248320,
                 page_tokens: 64,
                 vision: crate::model::VisionCapabilities {
@@ -6055,6 +6056,7 @@ mod tests {
             SchedulerCapabilities {
                 completion_token_capacity: 16,
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 vocabulary: 6,
                 page_tokens: 64,
                 vision: crate::model::testing::metadata().vision,
@@ -6750,6 +6752,7 @@ mod tests {
             SchedulerCapabilities {
                 completion_token_capacity: 16,
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 vocabulary: 248320,
                 page_tokens: 64,
                 vision: crate::model::VisionCapabilities {

@@ -421,6 +421,7 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
             .unwrap_or(0),
         completion_inputs: vec![],
         speculative_allocations: vec![],
+        packed_prefill_query_limits: vec![],
         state_rows_per_request: Some(
             config
                 .contract
@@ -484,6 +485,34 @@ pub fn scheduler_capabilities_for_graphs<'a>(
                 graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity, allocation);
             if !capabilities.speculative_allocations.contains(&entry) {
                 capabilities.speculative_allocations.push(entry);
+            }
+        }
+        if matches!(graph.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && graph.batch_capacity >= 2
+        {
+            let limit = packing::effective_packed_prefill_query_limit(
+                graph.kind,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+                semantics,
+            );
+            if limit < graph.token_capacity {
+                let key = (
+                    graph.kind,
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                    graph.packed_token_capacity,
+                );
+                if let Some((_, existing)) = capabilities
+                    .packed_prefill_query_limits
+                    .iter_mut()
+                    .find(|(shape, _)| *shape == key)
+                {
+                    *existing = (*existing).min(limit);
+                } else {
+                    capabilities.packed_prefill_query_limits.push((key, limit));
+                }
             }
         }
     }

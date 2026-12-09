@@ -1580,9 +1580,10 @@ impl RequestScheduler {
                 }
             }
             let non_terminal = self.is_non_terminal_prefill_step(following, batch, width, packed);
+            let lane_limit = self.packed_prefill_query_limit(following, batch, width, packed);
             let (offers, n) = self.packed_prefill_offers(
                 following,
-                width,
+                lane_limit,
                 non_terminal,
                 values,
                 age_price,
@@ -2168,9 +2169,10 @@ impl RequestScheduler {
                 }
             }
             let non_terminal = self.is_non_terminal_prefill_step(kind, batch, width, packed);
+            let lane_limit = self.packed_prefill_query_limit(kind, batch, width, packed);
             let (offers, count) = self.packed_prefill_offers(
                 kind,
-                width,
+                lane_limit,
                 non_terminal,
                 values,
                 age_price,
@@ -2762,6 +2764,12 @@ impl RequestScheduler {
                             return false;
                         }
                     } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
+                        let lane_limit = self.packed_prefill_query_limit(
+                            candidate.kind,
+                            candidate.batch,
+                            candidate.capacity,
+                            candidate.packed_token_capacity,
+                        );
                         let non_terminal = self.is_non_terminal_prefill_step(
                             candidate.kind,
                             candidate.batch,
@@ -2772,7 +2780,7 @@ impl RequestScheduler {
                         for slot in bits(candidate.mask) {
                             let request = self.slots[slot].request.as_ref().unwrap();
                             let cut = self.checkpoint_cut(request);
-                            let work = self.prefill_work_through(request, candidate.capacity, cut);
+                            let work = self.prefill_work_through(request, lane_limit, cut);
                             let terminal_only = self
                                 .prefill_requires_terminal_completion_for_age(
                                     request, cut, age_price,
@@ -2879,6 +2887,12 @@ impl RequestScheduler {
                 }
             }
         } else if candidate.kind.is_prefill() && candidate.batch >= 2 {
+            let lane_limit = self.packed_prefill_query_limit(
+                candidate.kind,
+                candidate.batch,
+                candidate.capacity,
+                candidate.packed_token_capacity,
+            );
             let non_terminal = self.is_non_terminal_prefill_step(
                 candidate.kind,
                 candidate.batch,
@@ -2894,7 +2908,7 @@ impl RequestScheduler {
             for slot in bits(candidate.mask) {
                 let request = self.slots[slot].request.as_ref().unwrap();
                 let cut = self.checkpoint_cut(request);
-                let actual_work = self.prefill_work_through(request, candidate.capacity, cut);
+                let actual_work = self.prefill_work_through(request, lane_limit, cut);
                 let terminal_only =
                     self.prefill_requires_terminal_completion_for_age(request, cut, age_price);
                 if actual_work != host[slot] {
@@ -3636,6 +3650,12 @@ impl RequestScheduler {
             prefill: 0,
             packed: packed_token_capacity,
         };
+        let lane_limit = self.packed_prefill_query_limit(
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
         let duration_ns = self.costs.duration_key(key)?;
         let non_terminal = self.is_non_terminal_prefill_step(
             kind,
@@ -3661,7 +3681,7 @@ impl RequestScheduler {
             };
             let cut = self.checkpoint_cut(r);
             let terminal_only = self.prefill_requires_terminal_completion(r, cut);
-            let max_work = self.prefill_work_through(r, token_capacity, cut);
+            let max_work = self.prefill_work_through(r, lane_limit, cut);
             if max_work == 0
                 || !self.packed_prefill_lane_compatible(
                     r,
@@ -3703,7 +3723,7 @@ impl RequestScheduler {
             let r = self.slots[slot].request.as_ref().unwrap();
             let cut = self.checkpoint_cut(r);
             let terminal_only = self.prefill_requires_terminal_completion(r, cut);
-            let take = self.prefill_work_through(r, token_capacity.min(remaining), cut);
+            let take = self.prefill_work_through(r, lane_limit.min(remaining), cut);
             if take == 0 {
                 continue;
             }

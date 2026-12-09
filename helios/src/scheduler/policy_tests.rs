@@ -113,6 +113,7 @@ fn engine_with_geometry(
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request,
             core_parameters: vec![],
         },
@@ -1159,6 +1160,7 @@ fn interactive_engine(active: usize, speculative: bool) -> RequestScheduler {
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -3248,6 +3250,7 @@ fn feedback_window_engine(rows: Option<usize>, policy: PolicyConfig) -> RequestS
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: rows,
             core_parameters: vec![],
         },
@@ -4685,6 +4688,7 @@ fn prefill_catalog_engine(
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -6271,6 +6275,7 @@ fn retention_engine(pages: u32, snapshots: u32) -> RequestScheduler {
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -7856,6 +7861,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -8071,6 +8077,7 @@ fn continuation_candidate_excludes_oversized_padded_unmeasured_prefill() {
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
             },
@@ -8156,6 +8163,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -8284,6 +8292,7 @@ fn deferred_prefill_never_selects_non_terminal_catalog_capacity_when_needs_termi
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -8383,6 +8392,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -8509,6 +8519,7 @@ fn service_rates_falls_back_to_measured_prefill_when_terminal_unmeasured_under_a
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
             },
@@ -8630,6 +8641,7 @@ fn service_rates_prefers_faster_feasible_prefill_over_slower_measured_terminal_u
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
             },
@@ -8865,6 +8877,7 @@ fn add_candidate_excludes_oversized_unmeasured_terminal_prefill_above_prefill_na
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -8951,6 +8964,7 @@ fn interpolated_unmeasured_prefill_returns_discovery_even_when_refresh_or_accept
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -10002,6 +10016,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         draft_pages_per_request: 0,
         completion_inputs: vec![],
         speculative_allocations: vec![],
+        packed_prefill_query_limits: vec![],
         core_parameters: vec![],
         state_rows_per_request: Some(1),
     };
@@ -11287,6 +11302,7 @@ fn gb10_short_warmup_extrapolates_upward_and_avoids_monolithic_prefill_stall() {
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -11454,6 +11470,7 @@ fn gb10_cold_start_with_active_decoders_seeds_smallest_prefill_then_extrapolates
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
             },
@@ -11597,6 +11614,7 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
             },
@@ -11679,6 +11697,7 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
             completion_token_capacity: 1, vocabulary: 1024, page_tokens: 128,
             vision: crate::model::VisionCapabilities::disabled(), draft_pages_per_request: 0,
             completion_inputs: vec![], speculative_allocations: vec![],
+ packed_prefill_query_limits: vec![],
             state_rows_per_request: None, core_parameters: vec![],
         },
     )
@@ -11779,6 +11798,7 @@ fn fast_gpu_upward_extrapolation_still_discovers_large_prefill_immediately() {
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -11871,6 +11891,7 @@ fn cold_seed_missing_gpu_timing_yields_to_waiting_decoder_then_retries_and_no_de
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
             },
@@ -12053,6 +12074,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -12301,6 +12323,7 @@ fn throughput_preset_with_terminal_cleanup_activates_cold_seed_and_backoff_yield
             draft_pages_per_request: 0,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },
@@ -12416,6 +12439,7 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
             },
@@ -12598,5 +12622,176 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
         (burst_plan.kind, burst_plan.batch_capacity, burst_plan.packed_token_capacity),
         (GraphKind::TerminalPrefill, 16, 2048),
         "zero-age concurrent burst must preserve immediate full packed discovery"
+    );
+}
+
+#[test]
+fn legacy_packed_prefill_query_limits_validate_and_govern_refresh_continuation_and_commit() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+    let base_limits = SchedulerLimits {
+        max_active: 16,
+        request_slots: 16,
+        max_sequence_tokens: 16384,
+        prefill_chunk_size: 4096,
+        pages: 1024,
+        snapshots: 64,
+    };
+    let make_caps = |limits: Vec<((GraphKind, usize, usize, usize), usize)>| SchedulerCapabilities {
+        completion_token_capacity: 16,
+        vocabulary: 1024,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities::disabled(),
+        draft_pages_per_request: 0,
+        completion_inputs: vec![],
+        speculative_allocations: vec![],
+        packed_prefill_query_limits: limits,
+        state_rows_per_request: Some(1),
+        core_parameters: vec![],
+    };
+
+    // 1. Invalid packed_prefill_query_limits are rejected at scheduler construction.
+    for bad in [
+        vec![((GraphKind::TerminalPrefill, 4, 4096, 4096), 0)],
+        vec![((GraphKind::TerminalPrefill, 4, 4096, 4096), 4097)],
+        vec![((GraphKind::TerminalPrefill, 1, 4096, 4096), 1024)],
+        vec![((GraphKind::Decode, 4, 4096, 4096), 1024)],
+        vec![((GraphKind::TerminalPrefill, 4, 4096, 4095), 1024)],
+    ] {
+        assert!(
+            RequestScheduler::new([9; 32], base_limits, make_caps(bad.clone())).is_err(),
+            "expected invalid packed_prefill_query_limits {bad:?} to be rejected"
+        );
+    }
+
+    // 2. Build a scheduler with solo 2048/4096 and legacy packed (TerminalPrefill, 16, 4096, 4096)
+    //    clamped to 1024 tokens per lane.
+    let mut s = RequestScheduler::new(
+        [9; 32],
+        base_limits,
+        make_caps(vec![((GraphKind::TerminalPrefill, 16, 4096, 4096), 1024)]),
+    )
+    .unwrap();
+    s.prefill_graphs(&[2048, 4096]).unwrap();
+    s.terminal_prefill_graphs(&[2048, 4096]).unwrap();
+    s.packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 16, 4096, 4096)])
+        .unwrap();
+    let graphs = vec![
+        GraphDescriptor {
+            name: "init-16".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 16, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "decode-16".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 16, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "tprefill-2048".into(), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 3, batch_capacity: 1, token_capacity: 2048,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "tprefill-4096".into(), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 4, batch_capacity: 1, token_capacity: 4096,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "packed-16-4096".into(), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 5, batch_capacity: 16, token_capacity: 4096,
+            packed_token_capacity: 4096, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+    ];
+    s.graph_durations(&graphs).unwrap();
+    set_cost(&mut s, GraphKind::Init, 16, 1, MS);
+    set_cost(&mut s, GraphKind::Decode, 16, 1, 10 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 2048, 20 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 4096, 40 * MS);
+    s.costs.observe(
+        &ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 16,
+            token_capacity: 4096,
+            packed_token_capacity: 4096,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: true,
+        },
+        gpu_time(2 * MS),
+    );
+
+    // 3. Continuation valuation during Init (two 2000-token prompts) + ordinary packed plan.
+    let h0 = add(&mut s, 1, 2000, 16);
+    let h1 = add(&mut s, 2, 2000, 16);
+    let init = s.plan().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    assert_eq!(init.lanes.len(), 2);
+    let f1 = Fence(1);
+    s.commit(&init, f1).unwrap();
+    s.advance_to(s.now_ns + MS).unwrap();
+    complete_timed(&mut s, &init, f1, 0, true, gpu_time(MS));
+
+    let packed = s.plan().unwrap();
+    assert_eq!(
+        (packed.kind, packed.batch_capacity, packed.token_capacity, packed.packed_token_capacity),
+        (GraphKind::TerminalPrefill, 16, 4096, 4096)
+    );
+    assert_eq!(
+        packed.lanes.iter().map(|l| l.tokens).collect::<Vec<_>>(),
+        vec![1024, 1024],
+        "ordinary packed prefill selection must respect the 1024 per-lane query limit"
+    );
+
+    // 4. Refresh probe on stale legacy packed prefill also clamps every lane to 1024.
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(s.now_ns + ttl + MS).unwrap();
+    // Refresh solo 2048 so only packed 16x4096 is stale and refreshable while solo is fresh.
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 2048, 2 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 4096, 4 * MS);
+    s.refresh.credit_ns = 1e9;
+    let refresh_plan = s.plan().unwrap();
+    if refresh_plan.batch_capacity >= 2 {
+        assert!(
+            refresh_plan.lanes.iter().all(|l| l.tokens <= 1024),
+            "refresh probe on legacy packed prefill must clamp lanes to <= 1024, got {:?}",
+            refresh_plan.lanes.iter().map(|l| l.tokens).collect::<Vec<_>>()
+        );
+    }
+
+    // 5. materialize_locked_plan and commit both reject an oversized legacy lane (> 1024).
+    let bad_locked = LockedStepPlan {
+        kind: GraphKind::TerminalPrefill,
+        batch_capacity: 16,
+        token_capacity: 4096,
+        packed_token_capacity: 4096,
+        draft_tokens: 0,
+        lanes: vec![
+            LockedStepLane { slot: h0.slot, start_position: 0, tokens: 1025 },
+            LockedStepLane { slot: h1.slot, start_position: 0, tokens: 64 },
+        ],
+        captures: vec![],
+    };
+    let err = s
+        .materialize_locked_plan(&bad_locked)
+        .expect_err("materialize_locked_plan must reject lane > packed_prefill_query_limit");
+    assert!(
+        err.to_string().contains("exceeds per-request query limit"),
+        "unexpected error: {err}"
+    );
+
+    let mut bad_plan = packed.clone();
+    bad_plan.step.lanes[0].tokens = 1025;
+    let err = s
+        .commit(&bad_plan, Fence(2))
+        .expect_err("commit must reject lane > packed_prefill_query_limit");
+    assert!(
+        err.to_string().contains("exceeds per-request query limit"),
+        "unexpected error: {err}"
     );
 }

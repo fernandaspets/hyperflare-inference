@@ -2301,6 +2301,7 @@ mod tests {
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
             },

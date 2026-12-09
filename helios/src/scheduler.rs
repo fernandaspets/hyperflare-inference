@@ -104,6 +104,11 @@ pub struct SchedulerCapabilities {
     /// Graphs requiring these values drain before another generation round.
     pub completion_inputs: Vec<((GraphKind, usize, usize, usize, usize, usize), Vec<String>)>,
     pub speculative_allocations: Vec<(usize, usize, usize, usize, crate::execution::PrefixAllocation)>,
+    /// Effective per-request query-length ceilings stricter than declared `token_capacity` for
+    /// packed prefill graphs declaring `token_capacity == packed_token_capacity` alongside neutral
+    /// vision metadata bindings, keyed by
+    /// `(kind, batch_capacity, token_capacity, packed_token_capacity)`.
+    pub packed_prefill_query_limits: Vec<((GraphKind, usize, usize, usize), usize)>,
     /// Execution state rows each active request holds; None, the widest speculative graph's width.
     pub state_rows_per_request: Option<usize>,
     /// Core-declared FP32 forward parameters validated and hashed into every admission plan.
@@ -836,6 +841,20 @@ impl RequestScheduler {
             || capabilities.draft_pages_per_request > limits.pages as usize
             || capabilities.vocabulary == 0
             || capabilities.vocabulary > i32::MAX as usize
+            || capabilities.packed_prefill_query_limits.iter().any(
+                |&((kind, batch, width, packed), limit)| {
+                    !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                        || !crate::execution::valid_packed_prefill_geometry(
+                            batch,
+                            width,
+                            packed,
+                            REQUEST_LANES,
+                            None,
+                        )
+                        || limit == 0
+                        || limit > width
+                },
+            )
         {
             return Err("invalid model scheduling capabilities".into());
         }
@@ -1017,6 +1036,22 @@ impl RequestScheduler {
         }
         self.packed_prefill_catalog = catalog;
         Ok(())
+    }
+
+    pub(super) fn packed_prefill_query_limit(
+        &self,
+        kind: GraphKind,
+        batch: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        self.capabilities
+            .packed_prefill_query_limits
+            .iter()
+            .filter(|&&(shape, _)| shape == (kind, batch, width, packed))
+            .map(|&(_, limit)| limit)
+            .min()
+            .map_or(width, |limit| limit.min(width))
     }
 
     fn recompute_terminal_prefill_window(&mut self) {
@@ -1617,6 +1652,19 @@ impl RequestScheduler {
             requires_feedback: true,
         };
         step.validate_mixed()?;
+        if matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && step.batch_capacity >= 2
+        {
+            let lane_limit = self.packed_prefill_query_limit(
+                step.kind,
+                step.batch_capacity,
+                step.token_capacity,
+                step.packed_token_capacity,
+            );
+            if step.lanes.iter().any(|lane| lane.tokens > lane_limit) {
+                return Err("lockstep narrow packed prefill lane exceeds per-request query limit".into());
+            }
+        }
         let checkpoint_plans = self.requote_locked_captures(&step, &locked.captures)?;
         let mut plan = ScheduledPlan {
             owner: self.plan_owner.clone(),
@@ -3045,6 +3093,19 @@ impl RequestScheduler {
         }
         let step = &plan.step;
         step.validate_mixed()?;
+        if matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && step.batch_capacity >= 2
+        {
+            let lane_limit = self.packed_prefill_query_limit(
+                step.kind,
+                step.batch_capacity,
+                step.token_capacity,
+                step.packed_token_capacity,
+            );
+            if step.lanes.iter().any(|lane| lane.tokens > lane_limit) {
+                return Err("packed prefill lane exceeds per-request query limit".into());
+            }
+        }
         if fence <= self.submitted || fence.0 > i64::MAX as u64 {
             return Err("submission fences must increase within int64 range".into());
         }

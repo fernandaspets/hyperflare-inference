@@ -16,6 +16,48 @@ use crate::{
     },
 };
 
+/// Conservative per-request query-length ceiling for packed prefill cores exported before
+/// separate per-request `token_capacity` declarations, which declare
+/// `token_capacity == packed_token_capacity` alongside neutral vision metadata bindings while
+/// compiling a device-side per-lane ceiling of at least `min(packed_token_capacity, 1024)`.
+pub(crate) const LEGACY_PACKED_PREFILL_MAX_QUERY_TOKENS: usize = 1024;
+
+pub(crate) fn is_vision_metadata_source(source: ValueSource) -> bool {
+    matches!(
+        source,
+        ValueSource::ImageFeatureSlot
+            | ValueSource::ImageFeatureIndex
+            | ValueSource::ImageLeftContext
+            | ValueSource::ImageRightContext
+    )
+}
+
+pub(crate) fn has_neutral_vision_metadata_bindings(semantics: &GraphContract) -> bool {
+    semantics
+        .inputs
+        .iter()
+        .any(|binding| is_vision_metadata_source(binding.source))
+}
+
+pub(crate) fn effective_packed_prefill_query_limit(
+    kind: GraphKind,
+    batch_capacity: usize,
+    token_capacity: usize,
+    packed_token_capacity: usize,
+    semantics: &GraphContract,
+) -> usize {
+    if matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+        && batch_capacity >= 2
+        && packed_token_capacity != 0
+        && token_capacity == packed_token_capacity
+        && has_neutral_vision_metadata_bindings(semantics)
+    {
+        token_capacity.min(LEGACY_PACKED_PREFILL_MAX_QUERY_TOKENS)
+    } else {
+        token_capacity
+    }
+}
+
 struct BoundInput {
     binding: ValueBinding,
     dtype: Dtype,
@@ -33,6 +75,7 @@ struct BoundGraph {
     batch: usize,
     tokens: usize,
     packed_tokens: usize,
+    packed_prefill_query_limit: usize,
     prefill: usize,
 }
 
@@ -150,7 +193,7 @@ impl Inputs {
                             LiveRows | PrefillRow => binding.indexing == Scalar,
                             ImageFeatureSlot => binding.indexing == Scalar && elements == 1
                                 && (matches!(graph.kind, GraphKind::Vision | GraphKind::Mixed)
-                                    || (graph.kind.is_prefill() && graph.batch_capacity == 1)),
+                                    || graph.kind.is_prefill()),
                             PageTable | LiveStateRows => binding.indexing == RequestRow,
                             PromptToken | PromptTargetToken
                             | PromptLookaheadToken
@@ -160,7 +203,7 @@ impl Inputs {
                             | ImageLeftContext
                             | ImageRightContext => {
                                 binding.indexing == PackedToken
-                                    && !(graph.kind.is_prefill() && graph.batch_capacity >= 2)
+                                    && (graph.kind == GraphKind::Mixed || graph.kind.is_prefill())
                             }
                             PendingToken => matches!(binding.indexing, SubmissionRow | PackedToken),
                             Constant => binding.indexing != PackedToken,
@@ -304,6 +347,13 @@ impl Inputs {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let packed_prefill_query_limit = effective_packed_prefill_query_limit(
+                    graph.kind,
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                    graph.packed_token_capacity,
+                    semantics,
+                );
                 Ok(BoundGraph {
                     semantics: semantics.clone(),
                     inputs,
@@ -312,6 +362,7 @@ impl Inputs {
                     batch: graph.batch_capacity,
                     tokens: graph.token_capacity,
                     packed_tokens: graph.packed_token_capacity,
+                    packed_prefill_query_limit,
                     prefill: graph.prefill_capacity,
                 })
             })
@@ -544,11 +595,33 @@ impl Inputs {
         if graph.kind.is_prefill() && graph.batch >= 2 {
             let mut total_tokens = 0usize;
             for lane in &frame.step.lanes {
-                if lane.tokens > graph.tokens {
+                if lane.tokens > graph.packed_prefill_query_limit {
                     return Err("packed prefill lane exceeds per-request token capacity".into());
                 }
                 let live = frame.scheduler.request(lane.request)?;
                 if live.image_slot.is_some() {
+                    return Err("packed prefill graph does not support image-conditioned lanes".into());
+                }
+                let slot = lane.request.slot as usize;
+                let admission = frame.admissions[slot]
+                    .as_ref()
+                    .ok_or("missing packing admission")?;
+                let start = usize::try_from(lane.start_position)
+                    .map_err(|_| "prompt offset overflow")?;
+                let end = start
+                    .checked_add(lane.tokens)
+                    .ok_or("prompt extent overflow")?;
+                if admission
+                    .data
+                    .spans
+                    .iter()
+                    .any(|span| span.start < end && span.end > start)
+                    || admission
+                        .data
+                        .vision_token_indices
+                        .get(start..end)
+                        .is_some_and(|indices| indices.iter().any(|&index| index >= 0))
+                {
                     return Err("packed prefill graph does not support image-conditioned lanes".into());
                 }
                 total_tokens = total_tokens
@@ -632,10 +705,14 @@ impl Inputs {
                         ValueSource::Constant => 0,
                         ValueSource::LiveRows => frame.step.lanes.len() as i64,
                         ValueSource::ImageFeatureSlot => {
-                            match frame.step.lanes.iter().enumerate().find(|(row, _)|
-                                frame.step.lane_kind(*row).is_prefill()) {
-                                Some((_, lane)) => frame.scheduler.request(lane.request)?.image_slot.map_or(-1, |slot| slot as i64),
-                                None => -1,
+                            if graph.kind.is_prefill() && graph.batch >= 2 {
+                                -1
+                            } else {
+                                match frame.step.lanes.iter().enumerate().find(|(row, _)|
+                                    frame.step.lane_kind(*row).is_prefill()) {
+                                    Some((_, lane)) => frame.scheduler.request(lane.request)?.image_slot.map_or(-1, |slot| slot as i64),
+                                    None => -1,
+                                }
                             }
                         }
                         ValueSource::PrefillRow => frame
@@ -854,6 +931,9 @@ impl Inputs {
                                     .iter()
                                     .flatten(),
                             ),
+                            ImageFeatureIndex if graph.kind.is_prefill() && graph.batch >= 2 => {
+                                values.resize(lane.tokens, -1);
+                            }
                             ImageFeatureIndex => values.extend(
                                 admission
                                     .data
@@ -870,6 +950,11 @@ impl Inputs {
                                     })
                                     .collect::<Result<Vec<_>>>()?,
                             ),
+                            ImageLeftContext | ImageRightContext
+                                if graph.kind.is_prefill() && graph.batch >= 2 =>
+                            {
+                                values.resize(lane.tokens, 0);
+                            }
                             _ => {
                                 values.resize(lane.tokens, 0);
                                 for span in admission
