@@ -2421,6 +2421,22 @@ impl NativeModel {
         &self.server_config
     }
 
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn for_session_config_test(server_config: serde_json::Value) -> Self {
+        Self {
+            _core_files: Vec::new(),
+            ranks: Vec::new(),
+            server_config,
+            engram: Vec::new(),
+            offload: Default::default(),
+            copy_gate: None,
+            gpu_codec_cubins: Vec::new(),
+            cluster: None,
+            roce: Vec::new(),
+            preloaded_frontend: None,
+        }
+    }
+
     /// This file's rank of a multi-host model, or None when every rank is local.
     pub fn cluster(&self) -> Option<&ClusterRank> {
         self.cluster.as_ref()

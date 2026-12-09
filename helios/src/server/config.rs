@@ -316,26 +316,7 @@ impl Bootstrap {
             sampling_ranges,
             speculative_token_capacity: usize::try_from(integer("speculative_token_capacity", Some(0))?).map_err(|_| "speculative token capacity exceeds usize")?,
             decode_weight_bytes: integer("decode_weight_bytes", Some(0))?,
-            parallelism: {
-                let parallelism = object
-                    .get("parallelism")
-                    .filter(|v| !v.is_null())
-                    .map(|v| {
-                        serde_json::from_value::<crate::model::ParallelismContract>(v.clone())
-                            .map_err(|error| {
-                                crate::Error::from(crate::ExecutionError::Manifest(
-                                    crate::Failure::caused_by(
-                                        format!("invalid parallelism metadata: {error}"),
-                                        error,
-                                    ),
-                                ))
-                            })
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                parallelism.validate()?;
-                parallelism
-            },
+            parallelism: parse_parallelism(object.get("parallelism"))?,
             speculative_fixed_width: object
                 .get("speculative_fixed_width")
                 .filter(|v| !v.is_null())
@@ -542,6 +523,29 @@ impl ServerConfig {
 
 pub(crate) fn image_limits(vision: &crate::model::VisionCapabilities, context_tokens: usize) -> Result<ImageLimits> {
     ImageLimits::for_vision(vision, context_tokens)
+}
+
+pub(super) fn parse_parallelism(
+    value: Option<&serde_json::Value>,
+) -> Result<crate::model::ParallelismContract> {
+    let parallelism = value
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            serde_json::from_value::<crate::model::ParallelismContract>(v.clone()).map_err(
+                |error| {
+                    crate::Error::from(crate::ExecutionError::Manifest(
+                        crate::Failure::caused_by(
+                            format!("invalid parallelism metadata: {error}"),
+                            error,
+                        ),
+                    ))
+                },
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
+    parallelism.validate()?;
+    Ok(parallelism)
 }
 
 #[cfg(test)]
