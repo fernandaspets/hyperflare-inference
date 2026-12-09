@@ -697,6 +697,7 @@ mod tests {
             world_size: 4,
             ep_hetero_recv_tokens: 8192,
             ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
         };
         let router = router::<()>(&cfg, &["dp-ep-alias".into()], None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

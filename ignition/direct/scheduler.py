@@ -184,7 +184,10 @@ class Layout:
                     key += (signature.packed_token_capacity, signature.draft_tokens)
                 elif signature.kind in ("prefill", "terminal_prefill") and signature.batch_capacity >= 2:
                     key += (signature.packed_token_capacity,)
-                graphs[key] = name
+                # Exercise the narrow family consistently when wide and narrow graphs share a
+                # signature; prepared catalog order must not select different execution arithmetic.
+                if key not in graphs or name.startswith("narrow-"):
+                    graphs[key] = name
         return cls(capacity=buffers["row_slot_ids"].numel(), max_active=model.max_active,
                    context=config["max_sequence_tokens"], page_tokens=config["model_contract"]["cache"]["page_tokens"],
                    table_width=buffers["page_tables"].shape[1], pages=config["pages"],

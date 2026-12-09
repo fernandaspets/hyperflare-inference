@@ -395,7 +395,11 @@ fn completion(
         proposal_confidence: None,
         speculative_survival: None,
         fence: Fence(sequence),
-        graph_index: 0,
+        graph_index: worker
+            .inputs
+            .as_ref()
+            .and_then(|inputs| inputs.unique_graph_index(step))
+            .unwrap_or(0),
         timing: Default::default(),
         records: records.into(),
     }
@@ -12078,7 +12082,11 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
                 proposal_confidence: None,
                 speculative_survival: None,
                 fence: Fence(seq),
-                graph_index: 0,
+                graph_index: worker
+                    .inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.unique_graph_index(&step))
+                    .unwrap_or(0),
                 timing: Default::default(),
                 records: records.into(),
             };

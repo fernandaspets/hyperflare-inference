@@ -32,20 +32,35 @@ calls, CUDA allocation, compilation, or capture during serving. Missing variants
 or inconsistent contracts fail startup; out-of-capacity requests fail admission.
 
 Signed deployment preparation metadata may declare `dp_ep = true` (and optional
-`ep_hetero_recv_tokens` and `ep_max_local_tokens`) on a single-host multi-rank
-core (`world_size >= 2`). `NativeModel::load` parses these into
-`ParallelismContract::DpEp`, rejects multi-host `dp_ep` and host prefix-cache
-offload with `dp_ep`, allocates an independent per-rank Engram delivery queue
-backed by per-process deduplicated read-only host weight and scale planes
-(`ResidentPlanes`), and `ExecutionManifest::collective_class` classifies each
-graph structurally (`RankLocal`, `EncoderOnly`, `FullMainOnly`, `DraftAndMain`).
-Single-strip heterogeneous collective wave eligibility is derived strictly from
-the declared `ep_max_local_tokens` metadata and fails closed to homogeneous
-waves when `ep_max_local_tokens` is absent or zero. Multi-rank DP-EP serving
-also rejects host-hashed Engram tables (tables lacking a device request
-mailbox), non-empty `persistent_workers`, and mismatched per-rank graph or
-tuning-graph catalogs at startup, and rejects `prompt_logprobs`
-(`ScoredPrefill`) requests at admission.
+`ep_hetero_recv_tokens`, `ep_max_local_tokens`, and
+`dp_ep_narrow_max_fleet_concurrency`) on a single-host multi-rank core
+(`world_size >= 2`). For compatibility with earlier dual-catalog cores,
+`parallelism_from_preparation` also accepts the `dp_ep_narrow_lanes` deployment
+parameter when `dp_ep_narrow_max_fleet_concurrency` is absent or carries an
+identical value, and rejects manifests where the two keys disagree or either is
+malformed. `NativeModel::load` parses these into `ParallelismContract::DpEp`
+(normalizing serialized output to `dp_ep_narrow_max_fleet_concurrency`), rejects
+multi-host `dp_ep`, host prefix-cache offload with `dp_ep`, and a positive
+narrow concurrency bound without `dp_ep`, allocates an independent per-rank
+Engram delivery queue backed by per-process deduplicated read-only host weight
+and scale planes (`ResidentPlanes`), and `ExecutionManifest::collective_class`
+classifies each graph structurally (`RankLocal`, `EncoderOnly`, `FullMainOnly`,
+`DraftAndMain`). Single-strip heterogeneous collective wave eligibility is
+derived strictly from the declared `ep_max_local_tokens` metadata and fails
+closed to homogeneous waves when `ep_max_local_tokens` is absent or zero.
+Multi-rank DP-EP serving also rejects host-hashed Engram tables (tables lacking
+a device request mailbox), non-empty `persistent_workers`, and mismatched
+per-rank graph or tuning-graph catalogs at startup, and rejects
+`prompt_logprobs` (`ScoredPrefill`) requests at admission. When
+`dp_ep_narrow_max_fleet_concurrency > 0`, the deployment carries a `narrow-*`
+compute graph family (`Prefill`, optional `TerminalPrefill` / packed prefill,
+`Resume`, and `Speculative` or `Decode` up to
+`dp_ep_narrow_max_fleet_concurrency` fleet-wide simultaneous requests) alongside
+the wide catalog while sharing `Init`, `Restore`, `Snapshot`, and `Vision`;
+load-time selection and catalog validation partition the wide and narrow
+families independently, reject `narrow-*` graphs on non-dual-catalog cores, and
+classify `narrow-resume*` as `FullMainOnly` because narrow resume runs
+collective sharded-head sampling across all ranks.
 
 Execution ABI, prepared model contract, and container payload format are
 independent version domains. ABI labels do not gate loading; Helios validates

@@ -23,7 +23,7 @@ use crate::{
 };
 pub use admission::{Admission, AdmissionGrammar};
 pub use contract::PreparedContract;
-pub use inputs::{InputStep, pack_inputs};
+pub use inputs::{InputStep, pack_inputs, pack_inputs_for_graph};
 pub use packing::Inputs;
 
 pub type CoreParameters = std::collections::BTreeMap<String, f32>;
@@ -98,7 +98,10 @@ fn is_zero(value: &usize) -> bool {
 ///
 /// Tensor-parallel cores broadcast one shared batch across all ranks; data-parallel /
 /// expert-parallel cores assign independent request cohorts and KV pools to each rank
-/// while synchronizing cross-rank collective graphs.
+/// while synchronizing cross-rank collective graphs. Dual-catalog DP-EP cores additionally
+/// declare `dp_ep_narrow_max_fleet_concurrency > 0` (also decoded from the compatibility
+/// `dp_ep_narrow_lanes` alias) and carry a `narrow-*` graph catalog for low-concurrency
+/// replicated serving alongside the wide catalog.
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core", feature = "server"),
     derive(serde::Serialize, serde::Deserialize),
@@ -120,6 +123,15 @@ pub enum ParallelismContract {
             serde(default, skip_serializing_if = "is_zero")
         )]
         ep_max_local_tokens: usize,
+        #[cfg_attr(
+            any(feature = "frontend", feature = "runtime-core", feature = "server"),
+            serde(
+                default,
+                alias = "dp_ep_narrow_lanes",
+                skip_serializing_if = "is_zero"
+            )
+        )]
+        dp_ep_narrow_max_fleet_concurrency: usize,
     },
 }
 
@@ -134,11 +146,40 @@ impl ParallelismContract {
             Self::DpEp { world_size, .. } => world_size,
         }
     }
+
+    pub fn dp_ep_narrow_max_fleet_concurrency(self) -> usize {
+        match self {
+            Self::Tp => 0,
+            Self::DpEp {
+                dp_ep_narrow_max_fleet_concurrency,
+                ..
+            } => dp_ep_narrow_max_fleet_concurrency,
+        }
+    }
+
+    pub fn is_dual_catalog(self) -> bool {
+        self.dp_ep_narrow_max_fleet_concurrency() > 0
+    }
+
     pub fn validate(self) -> Result<()> {
-        if let Self::DpEp { world_size, .. } = self
-            && world_size < 2
+        if let Self::DpEp {
+            world_size,
+            dp_ep_narrow_max_fleet_concurrency,
+            ..
+        } = self
         {
-            return Err("data-parallel expert-parallel topology requires at least two ranks".into());
+            if world_size < 2 {
+                return Err(
+                    "data-parallel expert-parallel topology requires at least two ranks".into(),
+                );
+            }
+            if dp_ep_narrow_max_fleet_concurrency > crate::execution::REQUEST_LANES {
+                return Err(format!(
+                    "dp_ep_narrow_max_fleet_concurrency ({dp_ep_narrow_max_fleet_concurrency}) exceeds maximum request lanes ({})",
+                    crate::execution::REQUEST_LANES
+                )
+                .into());
+            }
         }
         Ok(())
     }
@@ -397,12 +438,24 @@ pub fn scheduler_capabilities_with_manifest(
     config: &ModelConfig,
     manifest: &ExecutionManifest,
 ) -> Result<SchedulerCapabilities> {
+    scheduler_capabilities_for_graphs(
+        config,
+        manifest,
+        manifest.graphs.iter().filter(|graph| !graph.is_narrow()),
+    )
+}
+
+pub fn scheduler_capabilities_for_graphs<'a>(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    graphs: impl IntoIterator<Item = &'a crate::execution::GraphDescriptor>,
+) -> Result<SchedulerCapabilities> {
     use contract::ValueSource;
     if config.completion_token_capacity != manifest.completion_token_capacity {
         return Err("model completion capacity differs from its execution manifest".into());
     }
     let mut capabilities = scheduler_capabilities(config);
-    for graph in &manifest.graphs {
+    for graph in graphs {
         let semantics = config.contract.graph(&graph.name)?;
         let inputs: Vec<_> = semantics.inputs.iter().filter(|binding|
             matches!(binding.source, ValueSource::PendingToken | ValueSource::PromptAndPendingToken)

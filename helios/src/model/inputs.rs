@@ -17,6 +17,7 @@ pub struct InputStep<'a> {
     pub config: &'a ModelConfig,
     pub scheduler: &'a RequestScheduler,
     pub step: &'a ScheduledStep,
+    pub graph_index: Option<usize>,
     pub admissions: &'a [Option<Admission>],
     pub slots: [i32; REQUEST_LANES],
     pub generations: [i64; REQUEST_LANES],
@@ -31,6 +32,32 @@ pub fn pack_inputs(
     scheduler: &RequestScheduler,
     step: &ScheduledStep,
     admissions: &[Option<Admission>],
+) -> Result<()> {
+    pack_inputs_inner(inputs, config, scheduler, step, admissions, None)
+}
+
+/// Pack inputs bound explicitly to `graph_index` in `manifest.graphs`.
+///
+/// Required whenever a manifest carries equal-shape wide and `narrow-*` graphs so input
+/// staging and mask-cache invalidation always follow the selected graph's own contract.
+pub fn pack_inputs_for_graph(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    graph_index: usize,
+) -> Result<()> {
+    pack_inputs_inner(inputs, config, scheduler, step, admissions, Some(graph_index))
+}
+
+fn pack_inputs_inner(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    graph_index: Option<usize>,
 ) -> Result<()> {
     step.validate_mixed()?;
     if let Some(mixed) = &step.mixed {
@@ -50,6 +77,7 @@ pub fn pack_inputs(
         config,
         scheduler,
         step,
+        graph_index,
         admissions,
         slots: [-1; REQUEST_LANES],
         generations: [0; REQUEST_LANES],

@@ -106,6 +106,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(export_synchronize, module)?)?;
     module.add_function(wrap_pyfunction!(export_reset_peer_storage, module)?)?;
     module.add_function(wrap_pyfunction!(export_serving, module)?)?;
+    module.add_function(wrap_pyfunction!(export_validate_preparation_manifest, module)?)?;
     module.add_class::<NativeExportStage>()?;
     module.add_class::<NativeRankOutput>()?;
     super::recorder::register(module)?;
@@ -1322,19 +1323,7 @@ pub(crate) fn serving_metadata(
         ));
     }
     if let Some(preparation) = preparation {
-        let manifest: super::wire::PreparationManifest =
-            message("PreparationManifest", &preparation)?;
-        if manifest
-            .parameters
-            .iter()
-            .any(|parameter| parameter.key == "speculation.history_drafts")
-        {
-            return Err(super::invalid(
-                "history_drafts is unsupported and cannot be exported",
-            ));
-        }
-        helios_core::runtime_core::validate_preparation_manifest(&manifest)?;
-        index.preparation = Some(manifest);
+        index.preparation = Some(parse_and_validate_preparation_manifest(&preparation)?);
     }
     if let Some(rebuild) = rebuild {
         #[allow(deprecated)]
@@ -1369,6 +1358,32 @@ pub(crate) fn serving_metadata(
     }
     index.contract = Some(contract);
     Ok(assets.clone())
+}
+
+fn parse_and_validate_preparation_manifest(
+    preparation: &serde_json::Value,
+) -> super::Result<super::wire::PreparationManifest> {
+    let manifest: super::wire::PreparationManifest = message("PreparationManifest", preparation)?;
+    if manifest
+        .parameters
+        .iter()
+        .any(|parameter| parameter.key == "speculation.history_drafts")
+    {
+        return Err(super::invalid(
+            "history_drafts is unsupported and cannot be exported",
+        ));
+    }
+    helios_core::runtime_core::validate_preparation_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+#[pyfunction]
+fn export_validate_preparation_manifest(manifest: &str) -> PyResult<()> {
+    let value: serde_json::Value =
+        serde_json::from_str(manifest).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    parse_and_validate_preparation_manifest(&value)
+        .map(|_| ())
+        .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
@@ -1866,6 +1881,33 @@ mod tests {
                 .to_string()
                 .contains("unsupported and cannot be exported")
         );
+
+        let entries: Vec<String> = (0..300)
+            .map(|i| format!("narrow-packed-speculative24x8-drafts7-tokens{i:04}"))
+            .collect();
+        let joined = entries.join(",");
+        assert!(joined.len() > 8192);
+        let mut large = base();
+        large["preparation_manifest"]["reproduction_args"] = serde_json::json!([
+            "ignition", "export", "owner/model@abc123",
+            "--deployment-items", joined
+        ]);
+        large["preparation_manifest"]["parameters"] = serde_json::json!([
+            {
+                "key": "deployment_items",
+                "scope": "PREPARATION_PARAMETER_SCOPE_DEPLOYMENT",
+                "value": {
+                    "list_value": {
+                        "values": entries.iter().map(|name| serde_json::json!({"string_value": name})).collect::<Vec<_>>()
+                    }
+                }
+            }
+        ]);
+        parse_and_validate_preparation_manifest(&large["preparation_manifest"]).unwrap();
+        let mut index = super::super::wire::ModelIndex::default();
+        serving_metadata(&mut index, &large).unwrap();
+        let prep = index.preparation.expect("large preparation manifest embedded");
+        assert_eq!(prep.reproduction_args[4].len(), joined.len());
     }
     #[test]
     fn execution_buffers_resolve_allocation_relative_offsets() {

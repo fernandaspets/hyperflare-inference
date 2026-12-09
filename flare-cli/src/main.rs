@@ -873,9 +873,29 @@ fn serve_ready_summary(
     parallelism: flare_helios::model::ParallelismContract,
     per_rank_max_active: usize,
 ) -> String {
-    if let flare_helios::model::ParallelismContract::DpEp { world_size, .. } = parallelism {
+    if let flare_helios::model::ParallelismContract::DpEp {
+        world_size,
+        ep_hetero_recv_tokens,
+        dp_ep_narrow_max_fleet_concurrency,
+        ..
+    } = parallelism
+    {
+        let topology = if dp_ep_narrow_max_fleet_concurrency > 0 {
+            if ep_hetero_recv_tokens > 0 {
+                format!(
+                    "DP{world_size}-EP{world_size} (hetero recv {}, narrow<={dp_ep_narrow_max_fleet_concurrency} fleet)",
+                    inspect::thousands(ep_hetero_recv_tokens as u64),
+                )
+            } else {
+                format!(
+                    "DP{world_size}-EP{world_size} (narrow<={dp_ep_narrow_max_fleet_concurrency} fleet)"
+                )
+            }
+        } else {
+            format!("DP{world_size}-EP{world_size}")
+        };
         return format!(
-            "http://{address} · {context_tokens} tokens/request · DP{world_size}-EP{world_size} · {} fleet slots ({per_rank_max_active}/rank) · {world_size} independent KV pools",
+            "http://{address} · {context_tokens} tokens/request · {topology} · {} fleet slots ({per_rank_max_active}/rank) · {world_size} independent KV pools",
             per_rank_max_active.saturating_mul(world_size),
         );
     }
@@ -1165,10 +1185,25 @@ mod tests {
                     world_size: 4,
                     ep_hetero_recv_tokens: 8192,
                     ep_max_local_tokens: 4096,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
                 },
                 64,
             ),
             "http://127.0.0.1:8000 · 131072 tokens/request · DP4-EP4 · 256 fleet slots (64/rank) · 4 independent KV pools"
+        );
+        assert_eq!(
+            super::serve_ready_summary(
+                "127.0.0.1:8000",
+                131072,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 8192,
+                    ep_max_local_tokens: 4096,
+                    dp_ep_narrow_max_fleet_concurrency: 32,
+                },
+                64,
+            ),
+            "http://127.0.0.1:8000 · 131072 tokens/request · DP4-EP4 (hetero recv 8,192, narrow<=32 fleet) · 256 fleet slots (64/rank) · 4 independent KV pools"
         );
     }
 
@@ -1180,6 +1215,7 @@ mod tests {
             world_size: 4,
             ep_hetero_recv_tokens: 8192,
             ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 0,
         };
         let parse_run = |extra: &[&str]| {
             let mut argv = vec!["flare", "run", "model.safetensors"];

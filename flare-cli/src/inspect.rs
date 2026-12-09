@@ -326,7 +326,7 @@ fn render_dynamic_rank_rows(canvas: &mut Canvas, rank: &Value, capitalized: bool
     }
 }
 
-fn dp_ep_info(value: &Value) -> Option<(u64, u64)> {
+fn dp_ep_info(value: &Value) -> Option<(u64, u64, u64)> {
     if value["mode"].as_str() != Some("dp_ep") {
         return None;
     }
@@ -335,10 +335,23 @@ fn dp_ep_info(value: &Value) -> Option<(u64, u64)> {
         return None;
     }
     let hetero = value["ep_hetero_recv_tokens"].as_u64().unwrap_or(0);
-    Some((world, hetero))
+    let narrow = value["dp_ep_narrow_max_fleet_concurrency"]
+        .as_u64()
+        .unwrap_or(0);
+    Some((world, hetero, narrow))
 }
 
-fn format_dp_ep_topology(world: u64, hetero: u64) -> String {
+fn format_dp_ep_topology(world: u64, hetero: u64, narrow: u64) -> String {
+    if narrow > 0 {
+        return if hetero > 0 {
+            format!(
+                "DP{world}-EP{world} (hetero recv {}, narrow<={narrow} fleet) · {world} independent KV pools",
+                thousands(hetero),
+            )
+        } else {
+            format!("DP{world}-EP{world} (narrow<={narrow} fleet) · {world} independent KV pools")
+        };
+    }
     let mut label = format!("DP{world}-EP{world}");
     if hetero > 0 {
         let _ = write!(label, " · hetero recv {}", thousands(hetero));
@@ -369,8 +382,8 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
     let number = |v: &Value| v.as_u64().map_or_else(|| "—".into(), thousands);
     for deployment in value["deployments"].as_array().into_iter().flatten() {
         canvas.heading(&format!("Deployment {}", text(&deployment["id"])));
-        if let Some((world, hetero)) = dp_ep_info(&deployment["parallelism"]) {
-            canvas.row("Parallelism", &format_dp_ep_topology(world, hetero));
+        if let Some((world, hetero, narrow)) = dp_ep_info(&deployment["parallelism"]) {
+            canvas.row("Parallelism", &format_dp_ep_topology(world, hetero, narrow));
         } else {
             canvas.row("Tensor parallel", &number(&deployment["tensor_parallel"]));
         }
@@ -400,7 +413,7 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
             "Prefill",
             &format!("{} tokens", number(&deployment["prefill_chunk_size"])),
         );
-        if let Some((world, _)) = dp_ep_info(&deployment["parallelism"])
+        if let Some((world, _, _)) = dp_ep_info(&deployment["parallelism"])
             && let Some(per_rank) = deployment["max_active"].as_u64()
         {
             canvas.row(
@@ -964,7 +977,7 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         "prefill chunk",
         &format!("{} tokens", thousands(u64_of(&model["prefill_chunk_size"]))),
     );
-    if let Some((world, _)) = dp_ep_info(&model["parallelism"]) {
+    if let Some((world, _, _)) = dp_ep_info(&model["parallelism"]) {
         let per_rank = u64_of(&model["max_active"]);
         canvas.row(
             "concurrency",
@@ -1098,13 +1111,13 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                 canvas.row("export", &text(&cluster["export_id"]));
             }
             None => {
-                if let Some((world, hetero)) = dp_ep_info(&model["parallelism"]) {
+                if let Some((world, hetero, narrow)) = dp_ep_info(&model["parallelism"]) {
                     canvas.row(
                         "ranks",
                         &format!(
                             "{} on one host ({})",
                             ranks.len(),
-                            format_dp_ep_topology(world, hetero),
+                            format_dp_ep_topology(world, hetero, narrow),
                         ),
                     );
                 } else {
@@ -1201,7 +1214,7 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             "prefill chunk",
             &format!("{} tokens", thousands(u64_of(&model["prefill_chunk_size"]))),
         );
-        if let Some((world, _)) = dp_ep_info(&model["parallelism"]) {
+        if let Some((world, _, _)) = dp_ep_info(&model["parallelism"]) {
             canvas.number(
                 "concurrency",
                 &format!(
@@ -2221,5 +2234,16 @@ mod tests {
         assert!(plain.contains("DP4-EP4 · hetero recv 8,192"), "{plain}");
         assert!(plain.contains("256 fleet requests (64 per rank)"), "{plain}");
         assert!(!plain.contains("Tensor parallel"), "{plain}");
+
+        // Dual-catalog payload deployment reports narrow<=32 fleet and independent KV pools.
+        let mut dual_payload = payload;
+        dual_payload["deployments"][0]["parallelism"]["dp_ep_narrow_max_fleet_concurrency"] =
+            json!(32);
+        let dual_plain = render_payload(&dual_payload, Canvas::sized(120, false));
+        assert!(
+            dual_plain
+                .contains("DP4-EP4 (hetero recv 8,192, narrow<=32 fleet) · 4 independent KV pools"),
+            "{dual_plain}"
+        );
     }
 }

@@ -59,6 +59,9 @@ fixture tests in `tests/direct/test_core_parameters_cuda.py`).
   Pages are refcounted smallest-first. Admitted requests batch `init` or
   exact-prompt `restore` (followed by `resume`), alternate single-chunk prefill
   with decode rounds, and publish prompt-endpoint snapshots sharing full pages.
+  When wide and `narrow-*` graphs share a prepared signature, `Layout.of`
+  selects the narrow variant deterministically, including for exact-prompt
+  resume, so catalog order never chooses a different execution arithmetic path.
 - **Decode policy (`ignition/direct/policy.py`) and scheduling clock.**
   Rectangular decode-round selection mirrors Helios's `select_plan`
   (`helios/src/scheduler/policy.rs`,

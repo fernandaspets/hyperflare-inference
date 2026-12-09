@@ -459,3 +459,42 @@ def test_recipe_declared_speculative_method_metadata_cli_display_and_planning():
     with pytest.raises(UsageError, match="does not prepare this proposal method"):
         undeclared = replace(params, speculation=replace(spec, method="other-method"))
         undeclared.validate(ParameterContext(recipe=recipe, checkpoint=recipe.checkpoints[0], root=undeclared, defaults=params))
+
+
+def test_pre_gpu_manifest_validation_runs_on_cpu_and_surfaces_usage_errors(monkeypatch):
+    import json
+    from ignition.cli import serve
+
+    recipes = _recipes()
+    alpha, _, _ = recipes
+    seen: list[dict] = []
+
+    def fake_validator(raw: str) -> None:
+        parsed = json.loads(raw)
+        seen.append(parsed)
+        for arg in parsed["reproduction_args"]:
+            if "\n" in arg:
+                raise ValueError("invalid reproduction_args entry: contains control character")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(export_validate_preparation_manifest=fake_validator),
+    )
+
+    manifest = rebuild_manifest.validate_export_argv(
+        ["export", "alpha-1b", "--gpus", "0", "--max-concurrency", "8", "--alpha-mode", "auto"],
+        recipes=recipes,
+        gpus=(_gpu(0),),
+    )
+    assert len(seen) == 1
+    assert manifest["recipe"] == "alpha"
+    assert manifest["source_identity"] == "preflight"
+
+    # _prepare_and_validate_manifest maps native ValueError into UsageError pre-GPU.
+    model = ResolvedModel(alpha, alpha.checkpoints[0])
+    plan = planning.plan(alpha, alpha.checkpoints[0], (_gpu(0),), selected=(0,))
+    bad = dict(manifest, reproduction_args=[*manifest["reproduction_args"], "bad\narg"])
+    monkeypatch.setattr(rebuild_manifest, "from_plan", lambda *a, **k: bad)
+    with pytest.raises(UsageError, match="invalid export preparation manifest"):
+        serve._prepare_and_validate_manifest(model, plan)

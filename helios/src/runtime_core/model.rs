@@ -1681,9 +1681,10 @@ impl NativeModel {
                     slots -= 1;
                     let mut smaller_catalog = false;
                     for core in cores.iter_mut() {
-                        smaller_catalog |= super::selection::reduce_batch_catalog(
+                        smaller_catalog |= super::selection::reduce_batch_catalog_with_narrow(
                             core,
                             slots,
+                            parallelism.dp_ep_narrow_max_fleet_concurrency(),
                             codec_gpu_module.as_deref(),
                         )?;
                     }
@@ -1698,6 +1699,25 @@ impl NativeModel {
                 };
                 if slots != prepared_active {
                     model.server_config["max_active"] = slots.into();
+                    if let crate::model::ParallelismContract::DpEp {
+                        world_size,
+                        ep_hetero_recv_tokens,
+                        ep_max_local_tokens,
+                        dp_ep_narrow_max_fleet_concurrency,
+                    } = parallelism
+                        && dp_ep_narrow_max_fleet_concurrency > slots
+                    {
+                        let clamped = crate::model::ParallelismContract::DpEp {
+                            world_size,
+                            ep_hetero_recv_tokens,
+                            ep_max_local_tokens,
+                            dp_ep_narrow_max_fleet_concurrency: slots,
+                        };
+                        model.server_config["parallelism"] =
+                            serde_json::to_value(clamped).map_err(|error| {
+                                invalid(format!("cannot serialize parallelism contract: {error}"))
+                            })?;
+                    }
                     stage_progress
                         .phase("Select concurrency", None)
                         .finish(format!(
@@ -3578,6 +3598,7 @@ mod identity_tests {
             world_size: 4,
             ep_hetero_recv_tokens: 8192,
             ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
         };
         let mut dp_deliveries = Vec::new();
         for local in 0..4 {

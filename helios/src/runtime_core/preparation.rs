@@ -28,13 +28,24 @@ pub const PREPARATION_MANIFEST_VERSION: u32 = 1;
 const MAX_PARAMETERS: usize = 512;
 const MAX_KEY_BYTES: usize = 128;
 const MAX_STRING_BYTES: usize = 4096;
-const MAX_LIST_VALUES: usize = 256;
+const MAX_LIST_VALUES: usize = 65_536;
+const MAX_TOTAL_LIST_VALUES: usize = 65_536;
 const MAX_VALUE_DEPTH: usize = 4;
-const MAX_REPRODUCTION_ARGS: usize = 1024;
+const MAX_REPRODUCTION_ARGS: usize = 4096;
+const MAX_REPRODUCTION_ARG_BYTES: usize = 4 << 20;
+const MAX_REPRODUCTION_ARGS_BYTES: usize = 16 << 20;
 
 fn check_bounded_text(value: &str, limit: usize, what: &str) -> Result<()> {
-    if value.len() > limit || value.chars().any(char::is_control) {
-        return Err(invalid(format!("invalid {what}")));
+    if value.len() > limit {
+        return Err(invalid(format!(
+            "invalid {what}: length {} exceeds maximum {limit} bytes",
+            value.len()
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "invalid {what}: contains control character"
+        )));
     }
     Ok(())
 }
@@ -51,7 +62,11 @@ fn validate_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_value(value: &wire::PreparationValue, depth: usize) -> Result<()> {
+fn validate_value(
+    value: &wire::PreparationValue,
+    depth: usize,
+    remaining_list_values: &mut usize,
+) -> Result<()> {
     use wire::preparation_value::Value as Kind;
     match value.value.as_ref() {
         Some(Kind::BoolValue(_) | Kind::IntValue(_) | Kind::UintValue(_)) => Ok(()),
@@ -71,8 +86,14 @@ fn validate_value(value: &wire::PreparationValue, depth: usize) -> Result<()> {
             if list.values.len() > MAX_LIST_VALUES {
                 return Err(invalid("preparation parameter list exceeds maximum length"));
             }
+            let Some(next_remaining) = remaining_list_values.checked_sub(list.values.len()) else {
+                return Err(invalid(
+                    "preparation parameter list values exceed manifest budget",
+                ));
+            };
+            *remaining_list_values = next_remaining;
             for item in &list.values {
-                validate_value(item, depth + 1)?;
+                validate_value(item, depth + 1, remaining_list_values)?;
             }
             Ok(())
         }
@@ -107,16 +128,30 @@ pub fn validate_preparation_manifest(manifest: &wire::PreparationManifest) -> Re
     if manifest.reproduction_args.len() > MAX_REPRODUCTION_ARGS {
         return Err(invalid("reproduction_args exceeds maximum entry count"));
     }
-    for arg in &manifest.reproduction_args {
+    let mut total_arg_bytes = 0usize;
+    for (index, arg) in manifest.reproduction_args.iter().enumerate() {
         if arg.is_empty() {
             return Err(invalid("reproduction_args entries must be non-empty"));
         }
-        check_bounded_text(arg, MAX_STRING_BYTES, "reproduction_args entry")?;
+        check_bounded_text(
+            arg,
+            MAX_REPRODUCTION_ARG_BYTES,
+            &format!("reproduction_args entry[{index}]"),
+        )?;
+        total_arg_bytes = total_arg_bytes
+            .checked_add(arg.len())
+            .filter(|&total| total <= MAX_REPRODUCTION_ARGS_BYTES)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "reproduction_args total length exceeds maximum {MAX_REPRODUCTION_ARGS_BYTES} bytes"
+                ))
+            })?;
     }
     if manifest.parameters.len() > MAX_PARAMETERS {
         return Err(invalid("preparation parameters exceed maximum count"));
     }
     let mut previous_key: Option<&str> = None;
+    let mut remaining_list_values = MAX_TOTAL_LIST_VALUES;
     for parameter in &manifest.parameters {
         validate_key(&parameter.key)?;
         if previous_key.is_some_and(|prev| prev >= parameter.key.as_str()) {
@@ -134,7 +169,7 @@ pub fn validate_preparation_manifest(manifest: &wire::PreparationManifest) -> Re
             .value
             .as_ref()
             .ok_or_else(|| invalid("preparation parameter value is required"))?;
-        validate_value(value, 0)?;
+        validate_value(value, 0, &mut remaining_list_values)?;
     }
     Ok(())
 }
@@ -334,13 +369,15 @@ pub fn parallelism_from_preparation(
     };
     let find = |key: &str| find_deployment_parameter(manifest, key);
     let dp_ep = dp_ep_flag(manifest)?;
-    let parse_nonnegative = |key: &str| -> Result<usize> {
+    let parse_optional_nonnegative = |key: &str| -> Result<Option<usize>> {
         match find(key)? {
-            None => Ok(0),
+            None => Ok(None),
             Some(param) => match param.value.as_ref().and_then(|v| v.value.as_ref()) {
                 Some(Kind::UintValue(v)) => usize::try_from(*v)
+                    .map(Some)
                     .map_err(|_| invalid(format!("{key} exceeds platform bounds"))),
                 Some(Kind::IntValue(v)) if *v >= 0 => usize::try_from(*v)
+                    .map(Some)
                     .map_err(|_| invalid(format!("{key} exceeds platform bounds"))),
                 _ => Err(invalid(format!(
                     "preparation parameter {key} must be a nonnegative integer"
@@ -348,15 +385,33 @@ pub fn parallelism_from_preparation(
             },
         }
     };
-    let ep_hetero_recv_tokens = parse_nonnegative("ep_hetero_recv_tokens")?;
-    let ep_max_local_tokens = parse_nonnegative("ep_max_local_tokens")?;
+    let canonical_narrow = parse_optional_nonnegative("dp_ep_narrow_max_fleet_concurrency")?;
+    let legacy_narrow = parse_optional_nonnegative("dp_ep_narrow_lanes")?;
+    let (narrow_key, dp_ep_narrow_max_fleet_concurrency) = match (canonical_narrow, legacy_narrow) {
+        (Some(canonical), Some(legacy)) if canonical != legacy => {
+            return Err(invalid(format!(
+                "preparation parameters dp_ep_narrow_max_fleet_concurrency ({canonical}) and dp_ep_narrow_lanes ({legacy}) disagree"
+            )));
+        }
+        (Some(canonical), _) => ("dp_ep_narrow_max_fleet_concurrency", canonical),
+        (None, Some(legacy)) => ("dp_ep_narrow_lanes", legacy),
+        (None, None) => ("dp_ep_narrow_max_fleet_concurrency", 0),
+    };
+    let ep_hetero_recv_tokens = parse_optional_nonnegative("ep_hetero_recv_tokens")?.unwrap_or(0);
+    let ep_max_local_tokens = parse_optional_nonnegative("ep_max_local_tokens")?.unwrap_or(0);
     if !dp_ep {
+        if dp_ep_narrow_max_fleet_concurrency > 0 {
+            return Err(invalid(format!(
+                "preparation parameter {narrow_key} requires dp_ep = true"
+            )));
+        }
         return Ok(crate::model::ParallelismContract::Tp);
     }
     let contract = crate::model::ParallelismContract::DpEp {
         world_size,
         ep_hetero_recv_tokens,
         ep_max_local_tokens,
+        dp_ep_narrow_max_fleet_concurrency,
     };
     contract.validate()?;
     Ok(contract)
@@ -775,6 +830,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             }
         );
         let serialized = serde_json::to_value(parsed).unwrap();
@@ -782,8 +838,60 @@ mod tests {
             serialized.get("ep_max_local_tokens").is_none(),
             "zero ep_max_local_tokens should be omitted for wire compatibility"
         );
+        assert!(serialized.get("dp_ep_narrow_max_fleet_concurrency").is_none());
         let decoded: ParallelismContract = serde_json::from_value(serialized).unwrap();
         assert_eq!(decoded, parsed);
+
+        let mut dual = manifest.clone();
+        dual.parameters.insert(
+            1,
+            param(
+                "dp_ep_narrow_max_fleet_concurrency",
+                wire::PreparationParameterScope::Deployment,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::UintValue(32)),
+                },
+            ),
+        );
+        let parsed_dual = parallelism_from_preparation(Some(&dual), 4).unwrap();
+        assert_eq!(
+            parsed_dual,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 32,
+            }
+        );
+        assert!(parsed_dual.is_dual_catalog());
+        let serialized_dual = serde_json::to_value(parsed_dual).unwrap();
+        assert_eq!(serialized_dual["dp_ep_narrow_max_fleet_concurrency"], 32);
+        let decoded_dual: ParallelismContract = serde_json::from_value(serialized_dual).unwrap();
+        assert_eq!(decoded_dual, parsed_dual);
+
+        // Positive dp_ep_narrow_max_fleet_concurrency without dp_ep = true is rejected.
+        let mut narrow_without_dp_ep = base_manifest();
+        narrow_without_dp_ep.parameters.push(param(
+            "dp_ep_narrow_max_fleet_concurrency",
+            wire::PreparationParameterScope::Deployment,
+            wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(16)),
+            },
+        ));
+        assert!(parallelism_from_preparation(Some(&narrow_without_dp_ep), 4).is_err());
+
+        // Out-of-bounds dp_ep_narrow_max_fleet_concurrency (> REQUEST_LANES) or negative is rejected.
+        let mut too_many_lanes = dual.clone();
+        too_many_lanes.parameters[1].value = Some(wire::PreparationValue {
+            value: Some(wire::preparation_value::Value::UintValue(65)),
+        });
+        assert!(parallelism_from_preparation(Some(&too_many_lanes), 4).is_err());
+
+        let mut negative_lanes = dual.clone();
+        negative_lanes.parameters[1].value = Some(wire::PreparationValue {
+            value: Some(wire::preparation_value::Value::IntValue(-4)),
+        });
+        assert!(parallelism_from_preparation(Some(&negative_lanes), 4).is_err());
 
         manifest.parameters.push(param(
             "ep_max_local_tokens",
@@ -799,6 +907,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 2048,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             }
         );
         let serialized_strip = serde_json::to_value(parsed_strip).unwrap();
@@ -875,14 +984,21 @@ mod tests {
         for world_size in [0usize, 1, 2, 3, 4, 8, 64, usize::MAX] {
             for hetero in [0usize, 1, 256, 8192, usize::MAX] {
                 for strip in [0usize, 1, 2048, 4096, usize::MAX] {
-                    let c = ParallelismContract::DpEp {
-                        world_size,
-                        ep_hetero_recv_tokens: hetero,
-                        ep_max_local_tokens: strip,
-                    };
-                    assert_eq!(c.validate().is_ok(), world_size >= 2);
-                    assert_eq!(c.is_dp_ep(), true);
-                    assert_eq!(c.world_size(), world_size);
+                    for narrow in [0usize, 1, 32, crate::execution::REQUEST_LANES, crate::execution::REQUEST_LANES + 1] {
+                        let c = ParallelismContract::DpEp {
+                            world_size,
+                            ep_hetero_recv_tokens: hetero,
+                            ep_max_local_tokens: strip,
+                            dp_ep_narrow_max_fleet_concurrency: narrow,
+                        };
+                        assert_eq!(
+                            c.validate().is_ok(),
+                            world_size >= 2 && narrow <= crate::execution::REQUEST_LANES
+                        );
+                        assert!(c.is_dp_ep());
+                        assert_eq!(c.world_size(), world_size);
+                        assert_eq!(c.is_dual_catalog(), narrow > 0);
+                    }
                 }
             }
         }
@@ -933,6 +1049,7 @@ mod tests {
                                         world_size,
                                         ep_hetero_recv_tokens: 0,
                                         ep_max_local_tokens: int_val as usize,
+                                        dp_ep_narrow_max_fleet_concurrency: 0,
                                     }
                                 );
                             }
@@ -1196,5 +1313,239 @@ mod tests {
         assert!(!compatible_for_weight_reuse(&dp_ep, &tp));
         assert!(!compatible_for_combine(Some(&malformed), Some(&malformed)));
         assert!(!compatible_for_weight_reuse(&malformed, &malformed));
+    }
+
+    #[test]
+    fn validation_accepts_large_reproduction_args_and_list_parameters_within_budget() {
+        let entries: Vec<String> = (0..512)
+            .map(|i| format!("narrow-packed-speculative24x8-drafts7-tokens{i:04}"))
+            .collect();
+        let joined = entries.join(",");
+        assert!(joined.len() > MAX_STRING_BYTES);
+        assert!(entries.len() > 256);
+
+        let mut manifest = base_manifest();
+        manifest.reproduction_args.push("--deployment-items".into());
+        manifest.reproduction_args.push(joined);
+        manifest.parameters.insert(
+            0,
+            param(
+                "deployment_items",
+                wire::PreparationParameterScope::Deployment,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::ListValue(
+                        wire::PreparationValueList {
+                            values: entries.into_iter().map(param_string).collect(),
+                        },
+                    )),
+                },
+            ),
+        );
+        validate_preparation_manifest(&manifest).unwrap();
+        let decoded =
+            wire::PreparationManifest::decode(manifest.encode_to_vec().as_slice()).unwrap();
+        validate_preparation_manifest(&decoded).unwrap();
+    }
+
+    #[test]
+    fn validation_rejects_control_chars_and_excessive_reproduction_args_or_lists() {
+        let mut with_control = base_manifest();
+        with_control.reproduction_args.push("init1\nprefill1024".into());
+        let err = validate_preparation_manifest(&with_control).unwrap_err();
+        assert!(err.to_string().contains("reproduction_args entry"), "{err}");
+        assert!(err.to_string().contains("control character"), "{err}");
+
+        let mut oversized_arg = base_manifest();
+        oversized_arg
+            .reproduction_args
+            .push("g".repeat(MAX_REPRODUCTION_ARG_BYTES + 1));
+        let err = validate_preparation_manifest(&oversized_arg).unwrap_err();
+        assert!(err.to_string().contains("reproduction_args entry"), "{err}");
+        assert!(err.to_string().contains("exceeds maximum"), "{err}");
+
+        let mut oversized_total = base_manifest();
+        let chunk = "g".repeat(MAX_REPRODUCTION_ARG_BYTES);
+        for _ in 0..=(MAX_REPRODUCTION_ARGS_BYTES / MAX_REPRODUCTION_ARG_BYTES) {
+            oversized_total.reproduction_args.push(chunk.clone());
+        }
+        let err = validate_preparation_manifest(&oversized_total).unwrap_err();
+        assert!(
+            err.to_string().contains("reproduction_args total length"),
+            "{err}"
+        );
+
+        let mut oversized_list = base_manifest();
+        oversized_list.parameters.insert(
+            0,
+            param(
+                "deployment_items",
+                wire::PreparationParameterScope::Deployment,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::ListValue(
+                        wire::PreparationValueList {
+                            values: vec![param_string("g"); MAX_LIST_VALUES + 1],
+                        },
+                    )),
+                },
+            ),
+        );
+        let err = validate_preparation_manifest(&oversized_list).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum length"), "{err}");
+
+        let mut over_budget = base_manifest();
+        let half = MAX_TOTAL_LIST_VALUES / 2 + 1;
+        over_budget.parameters.insert(
+            0,
+            param(
+                "deployment_items_a",
+                wire::PreparationParameterScope::Deployment,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::ListValue(
+                        wire::PreparationValueList {
+                            values: vec![param_string("a"); half],
+                        },
+                    )),
+                },
+            ),
+        );
+        over_budget.parameters.insert(
+            1,
+            param(
+                "deployment_items_b",
+                wire::PreparationParameterScope::Deployment,
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::ListValue(
+                        wire::PreparationValueList {
+                            values: vec![param_string("b"); half],
+                        },
+                    )),
+                },
+            ),
+        );
+        let err = validate_preparation_manifest(&over_budget).unwrap_err();
+        assert!(err.to_string().contains("manifest budget"), "{err}");
+    }
+
+    #[test]
+    fn parallelism_from_preparation_accepts_canonical_and_legacy_narrow_keys_and_rejects_conflicts() {
+        use crate::model::ParallelismContract;
+        let uint = |v: u64| wire::PreparationValue {
+            value: Some(wire::preparation_value::Value::UintValue(v)),
+        };
+        let manifest_with = |entries: &[(&str, wire::PreparationValue)]| {
+            let mut m = base_manifest();
+            for (k, v) in entries {
+                m.parameters
+                    .push(param(k, wire::PreparationParameterScope::Deployment, v.clone()));
+            }
+            m
+        };
+
+        // Canonical key parses into dual-catalog DP-EP and emits the canonical JSON field name.
+        let canonical = manifest_with(&[
+            ("dp_ep", param_bool(true)),
+            ("dp_ep_narrow_max_fleet_concurrency", uint(32)),
+        ]);
+        let parsed_canonical = parallelism_from_preparation(Some(&canonical), 4).unwrap();
+        assert!(parsed_canonical.is_dual_catalog());
+        let json_canonical = serde_json::to_value(parsed_canonical).unwrap();
+        assert_eq!(json_canonical["dp_ep_narrow_max_fleet_concurrency"], 32);
+        assert!(json_canonical.get("dp_ep_narrow_lanes").is_none());
+
+        // Compatibility key parses identically and normalizes serialized output to the canonical name.
+        let legacy = manifest_with(&[
+            ("dp_ep", param_bool(true)),
+            ("dp_ep_narrow_lanes", uint(32)),
+        ]);
+        let parsed_legacy = parallelism_from_preparation(Some(&legacy), 4).unwrap();
+        assert_eq!(parsed_legacy, parsed_canonical);
+        let json_legacy = serde_json::to_value(parsed_legacy).unwrap();
+        assert_eq!(json_legacy["dp_ep_narrow_max_fleet_concurrency"], 32);
+        assert!(json_legacy.get("dp_ep_narrow_lanes").is_none());
+
+        // Both keys present with matching values parse identically.
+        let both_equal = manifest_with(&[
+            ("dp_ep", param_bool(true)),
+            ("dp_ep_narrow_lanes", uint(32)),
+            ("dp_ep_narrow_max_fleet_concurrency", uint(32)),
+        ]);
+        assert_eq!(
+            parallelism_from_preparation(Some(&both_equal), 4).unwrap(),
+            parsed_canonical
+        );
+
+        // Both keys present with conflicting values fail closed (with and without dp_ep = true).
+        for dp_ep_flag in [true, false] {
+            let conflict = manifest_with(&[
+                ("dp_ep", param_bool(dp_ep_flag)),
+                ("dp_ep_narrow_lanes", uint(16)),
+                ("dp_ep_narrow_max_fleet_concurrency", uint(32)),
+            ]);
+            let err = parallelism_from_preparation(Some(&conflict), 4).unwrap_err();
+            assert!(err.to_string().contains("disagree"), "{err}");
+        }
+
+        // Malformed compatibility key is still rejected when the canonical key is valid.
+        let mut malformed_legacy = manifest_with(&[
+            ("dp_ep", param_bool(true)),
+            ("dp_ep_narrow_max_fleet_concurrency", uint(32)),
+        ]);
+        malformed_legacy.parameters.push(wire::PreparationParameter {
+            key: "dp_ep_narrow_lanes".into(),
+            scope: wire::PreparationParameterScope::Deployment as i32,
+            value: None,
+        });
+        assert!(parallelism_from_preparation(Some(&malformed_legacy), 4).is_err());
+
+        // Malformed canonical key is rejected regardless of dp_ep flag.
+        let bad_canonical = manifest_with(&[
+            ("dp_ep", param_bool(false)),
+            (
+                "dp_ep_narrow_max_fleet_concurrency",
+                wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::IntValue(-1)),
+                },
+            ),
+        ]);
+        assert!(parallelism_from_preparation(Some(&bad_canonical), 4).is_err());
+
+        // Positive canonical key without dp_ep = true fails closed naming the canonical key.
+        let canonical_without_dp_ep =
+            manifest_with(&[("dp_ep_narrow_max_fleet_concurrency", uint(16))]);
+        let err = parallelism_from_preparation(Some(&canonical_without_dp_ep), 4).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("dp_ep_narrow_max_fleet_concurrency requires dp_ep = true"),
+            "{err}"
+        );
+        let legacy_without_dp_ep = manifest_with(&[("dp_ep_narrow_lanes", uint(16))]);
+        let err = parallelism_from_preparation(Some(&legacy_without_dp_ep), 4).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("dp_ep_narrow_lanes requires dp_ep = true"),
+            "{err}"
+        );
+
+        // JSON deserialization accepts either field name, omits when zero, and rejects duplicates or unknown fields.
+        let from_legacy_json: ParallelismContract = serde_json::from_value(serde_json::json!({
+            "mode": "dp_ep",
+            "world_size": 4,
+            "dp_ep_narrow_lanes": 32,
+        }))
+        .unwrap();
+        assert_eq!(from_legacy_json, parsed_canonical);
+        let duplicate_json = serde_json::from_value::<ParallelismContract>(serde_json::json!({
+            "mode": "dp_ep",
+            "world_size": 4,
+            "dp_ep_narrow_lanes": 32,
+            "dp_ep_narrow_max_fleet_concurrency": 32,
+        }));
+        assert!(duplicate_json.is_err());
+        let unknown_json = serde_json::from_value::<ParallelismContract>(serde_json::json!({
+            "mode": "dp_ep",
+            "world_size": 4,
+            "dp_ep_narrow_unknown": 32,
+        }));
+        assert!(unknown_json.is_err());
     }
 }

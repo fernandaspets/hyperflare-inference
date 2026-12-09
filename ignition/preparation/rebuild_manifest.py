@@ -22,8 +22,6 @@ import math
 import re
 import weakref
 
-from . import runtime_core_pb2 as proto
-
 STABLE = 'stable'
 TUNED = 'tuned'
 
@@ -487,11 +485,17 @@ def _preparation_value(value):
     raise TypeError(f'unsupported preparation parameter value type: {type(value).__name__}')
 
 
-def from_plan(model, plan, *, compiled_forwards=None, multi_host=None, prog=None):
+def from_plan(model, plan, *, compiled_forwards=None, multi_host=None, prog=None, source_identity=None):
     """Build a `PreparationManifest` exclusively from `plan.parameters` and checkpoint provenance."""
     from dataclasses import replace
     from ignition.parameters import ParameterContext, ParameterScope
-    from .source_identity import source_identity
+
+    if source_identity is None:
+        from .source_identity import source_identity as compute_source_identity
+
+        source_id = compute_source_identity()
+    else:
+        source_id = source_identity
 
     params = plan.parameters
     updates = {}
@@ -528,7 +532,7 @@ def from_plan(model, plan, *, compiled_forwards=None, multi_host=None, prog=None
     return {
         'version': 1,
         'recipe': plan.recipe.name,
-        'source_identity': source_identity(),
+        'source_identity': source_id,
         'checkpoint_repository': plan.checkpoint.repository,
         'checkpoint_revision': plan.checkpoint.revision if model.directory is None else '',
         'local_checkpoint': model.directory is not None,
@@ -538,6 +542,115 @@ def from_plan(model, plan, *, compiled_forwards=None, multi_host=None, prog=None
         ),
         'parameters': parameters,
     }
+
+
+def validate_preparation_manifest(manifest):
+    """Validate a PreparationManifest dict through the native Heliopause exporter on CPU."""
+    import json
+    import flare_heliopause
+
+    validator = getattr(flare_heliopause, 'export_validate_preparation_manifest', None)
+    if validator is None:
+        raise RuntimeError(
+            'installed flare_heliopause lacks export_validate_preparation_manifest; '
+            'rebuild and reinstall ./heliopause'
+        )
+    validator(json.dumps(manifest))
+
+
+def validate_export_argv(
+    argv,
+    *,
+    recipes=(),
+    gpus=None,
+    default_gpu_count=4,
+    free_gib=95,
+    capability=(12, 0),
+    prog='ignition',
+    source_identity='preflight',
+):
+    """Parse an `export` argv on CPU, derive its plan, and validate its manifest natively.
+
+    Runs without NVML, CUDA, PyTorch, or checkpoint weights so pre-dispatch checks can
+    reject invalid `reproduction_args` or manifest parameters before taking GPUs.
+    When `gpus` is omitted, synthesizes enough synthetic GPUs of `free_gib` GiB and
+    compute `capability` to cover any explicit `--gpus` / `--tuning-gpus` indices and
+    `--ranks`, falling back to `default_gpu_count` when no GPU indices are passed.
+    """
+    from dataclasses import replace
+    from ignition import planning
+    from ignition.cli import parse_args
+    from ignition.cli.config import Configuration
+    from ignition.cli.preparation import Host, derive, resolve_parameters
+    from ignition.cli.serve import _check_host_shape, _checkpoint_fabric
+    from ignition.errors import UsageError
+    from ignition.parameters import explicit_flags_from_args
+    from ignition.registry import active_prog, active_recipes, resolve
+
+    recipes = tuple(recipes)
+    with active_recipes(recipes), active_prog(prog):
+        args = parse_args(argv, recipes=recipes, prog=prog)
+        if args.command != 'export':
+            raise UsageError("validate_export_argv requires an 'export' command")
+        _check_host_shape(args)
+        _checkpoint_fabric(args)
+        if args.ranks > 1 and args.tuning_gpus is not None:
+            raise UsageError('--tuning-gpus applies to local preparation; multi-host ranks retain their sharding')
+        configuration = Configuration.load(args.config)
+        model_name = configuration.model if args.model is None else args.model
+        if model_name is None:
+            raise UsageError('no MODEL given and defaults.model is not set in the configuration file')
+        model = resolve(model_name, configuration.directory('hub_cache'), recipes=recipes)
+
+        if gpus is None:
+            requested = []
+            if args.gpus:
+                requested.extend(planning.parse_gpus(args.gpus))
+            if args.tuning_gpus:
+                requested.extend(planning.parse_gpus(args.tuning_gpus))
+            min_count = (max(requested) + 1) if requested else max(1, default_gpu_count)
+            count = max(min_count, args.ranks)
+            gib = 1 << 30
+            total_gib = max(free_gib + 1, free_gib)
+            gpus = tuple(
+                planning.Gpu(i, 'CPU-Preflight-GPU', f'GPU-preflight-{i:04d}',
+                             total_gib * gib, free_gib * gib, capability)
+                for i in range(count)
+            )
+        else:
+            gpus = tuple(gpus)
+        host = Host(gpus, None)
+
+        if args.ranks > 1:
+            parameters = resolve_parameters(model, args, configuration, multi_host=True)
+            selected_gpus = gpus[:args.ranks]
+            plan = planning.plan(
+                model.recipe,
+                model.checkpoint,
+                selected_gpus,
+                selected=tuple(range(len(selected_gpus))),
+                parameters=parameters,
+                reserve_bytes=configuration.reserve_bytes,
+                explicit_flags=explicit_flags_from_args(args),
+            )
+            plan = replace(plan, hub_cache=configuration.directory('hub_cache'))
+        else:
+            parameters = resolve_parameters(model, args, configuration, multi_host=False)
+            plan = derive(
+                configuration,
+                model,
+                host,
+                gpus=args.gpus,
+                parameters=parameters,
+                tuning_gpus=args.tuning_gpus,
+                explicit_flags=explicit_flags_from_args(args),
+            )
+
+        manifest = from_plan(model, plan, prog=prog, source_identity=source_identity)
+        validate_preparation_manifest(manifest)
+        # Confirm canonical reproduction_args round-trip cleanly through the CLI parser.
+        parse_args(list(manifest['reproduction_args'])[1:], recipes=recipes, prog=prog)
+        return manifest
 
 
 def weight_views(roots):
@@ -670,6 +783,8 @@ def rebuild_weights_metadata(roots):
 
 def validate_weights(bundle):
     """Check catalog references before a preparation tool uses them; serving ignores this metadata."""
+    from . import runtime_core_pb2 as proto
+
     if not bundle.HasField('rebuild_weights'):
         return
     catalog = bundle.rebuild_weights
@@ -698,3 +813,86 @@ def validate_weights(bundle):
         if not name or name in names:
             raise ValueError('duplicate or empty unavailable prepared-weight name')
         names.add(name)
+
+
+def _load_recipes_from_modules(module_names):
+    import importlib
+    from ignition.declaration import Recipe
+
+    loaded = []
+    for name in module_names:
+        module = importlib.import_module(name)
+        if hasattr(module, 'RECIPES'):
+            loaded.extend(module.RECIPES)
+        elif hasattr(module, 'RECIPE'):
+            loaded.append(module.RECIPE)
+        else:
+            found = [value for value in vars(module).values() if isinstance(value, Recipe)]
+            if not found:
+                raise ValueError(f'module {name!r} defines neither RECIPE nor RECIPES')
+            loaded.extend(found)
+    return tuple(loaded)
+
+
+def _cli_main(argv=None) -> int:
+    import argparse
+    import json
+    from ignition import planning
+
+    parser = argparse.ArgumentParser(
+        prog='python -m ignition.preparation.rebuild_manifest',
+        description='Validate an export command and its PreparationManifest natively on CPU without GPUs.',
+    )
+    parser.add_argument(
+        '--recipe-module', action='append', default=[], metavar='MODULE',
+        help='Python module exporting RECIPE or RECIPES (repeatable)',
+    )
+    parser.add_argument('--gpu-count', type=int, default=None, help='synthetic GPU count (default: auto)')
+    parser.add_argument('--free-gib', type=int, default=95, help='synthetic free GiB per GPU (default: 95)')
+    parser.add_argument('--capability', default='12.0', help='synthetic compute capability MAJOR.MINOR (default: 12.0)')
+    parser.add_argument('--prog', default='ignition', help='program name for reproduction_args (default: ignition)')
+    parser.add_argument('export_argv', nargs=argparse.REMAINDER, help='export argv starting with `export` (after `--`)')
+
+    ns = parser.parse_args(argv)
+    tokens = list(ns.export_argv)
+    if tokens and tokens[0] == '--':
+        tokens = tokens[1:]
+    if not tokens:
+        parser.error('expected export arguments after `--` (for example: `-- export MODEL ...`)')
+    major_s, dot, minor_s = ns.capability.partition('.')
+    if not dot:
+        parser.error(f'invalid --capability {ns.capability!r}; expected MAJOR.MINOR')
+    capability = (int(major_s), int(minor_s))
+    recipes = _load_recipes_from_modules(ns.recipe_module)
+    gpus = None
+    if ns.gpu_count is not None:
+        gib = 1 << 30
+        total_gib = max(ns.free_gib + 1, ns.free_gib)
+        gpus = tuple(
+            planning.Gpu(i, 'CPU-Preflight-GPU', f'GPU-preflight-{i:04d}',
+                         total_gib * gib, ns.free_gib * gib, capability)
+            for i in range(ns.gpu_count)
+        )
+    manifest = validate_export_argv(
+        tokens,
+        recipes=recipes,
+        gpus=gpus,
+        free_gib=ns.free_gib,
+        capability=capability,
+        prog=ns.prog,
+    )
+    repro = manifest['reproduction_args']
+    summary = {
+        'ok': True,
+        'recipe': manifest['recipe'],
+        'reproduction_args_count': len(repro),
+        'max_reproduction_arg_bytes': max((len(arg.encode('utf-8')) for arg in repro), default=0),
+        'total_reproduction_args_bytes': sum(len(arg.encode('utf-8')) for arg in repro),
+        'parameter_count': len(manifest['parameters']),
+    }
+    print(json.dumps(summary))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(_cli_main())

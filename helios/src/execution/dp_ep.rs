@@ -47,6 +47,7 @@ pub(crate) struct DpEpGraphInfo {
     pub effective_tokens: usize,
     pub single_strip: bool,
     pub packed_prefill: bool,
+    pub is_narrow: bool,
 }
 
 /// Manifest-derived DP-EP graph catalog shared by every rank thread.
@@ -55,25 +56,28 @@ pub(crate) struct DpEpCatalog {
     pub world_size: usize,
     pub ep_hetero_recv_tokens: usize,
     pub ep_max_local_tokens: usize,
+    pub dp_ep_narrow_max_fleet_concurrency: usize,
     pub graphs: Vec<DpEpGraphInfo>,
+    pub wide_indices: Vec<usize>,
+    pub narrow_indices: Vec<usize>,
     pub zero_live_full_main: Option<usize>,
     pub zero_live_encoder: Option<usize>,
-    /// True when the catalog contains at least one packed `Prefill` graph with no
-    /// matching packed `TerminalPrefill` twin of the same `(B, W, P)` geometry.
+    /// True when the wide catalog contains at least one packed `Prefill` graph with no
+    /// matching wide packed `TerminalPrefill` twin of the same `(B, W, P)` geometry.
     pub has_standalone_packed_prefill: bool,
-    /// Pre-sorted single-lane `Prefill` graph indices ascending by `(token_capacity, index)`.
+    /// Pre-sorted wide single-lane `Prefill` graph indices ascending by `(token_capacity, index)`.
     pub single_prefill_indices: Vec<usize>,
-    /// Pre-sorted single-lane `TerminalPrefill` graph indices ascending by `(token_capacity, index)`.
+    /// Pre-sorted wide single-lane `TerminalPrefill` graph indices ascending by `(token_capacity, index)`.
     pub single_terminal_prefill_indices: Vec<usize>,
-    /// Packed `Prefill` graph indices (`batch_capacity >= 2`).
+    /// Wide packed `Prefill` graph indices (`batch_capacity >= 2`).
     pub packed_prefill_indices: Vec<usize>,
-    /// Packed `TerminalPrefill` graph indices (`batch_capacity >= 2`).
+    /// Wide packed `TerminalPrefill` graph indices (`batch_capacity >= 2`).
     pub packed_terminal_prefill_indices: Vec<usize>,
-    /// `Decode` graph indices.
+    /// Wide `Decode` graph indices.
     pub decode_indices: Vec<usize>,
-    /// `Speculative` graph indices.
+    /// Wide `Speculative` graph indices.
     pub speculative_indices: Vec<usize>,
-    /// Width-one `Speculative` graph indices sorted ascending by `(batch_capacity, index)`.
+    /// Wide width-one `Speculative` graph indices sorted ascending by `(batch_capacity, index)`.
     pub width_one_speculative_indices: Vec<usize>,
 }
 
@@ -86,12 +90,15 @@ impl DpEpCatalog {
             world_size,
             ep_hetero_recv_tokens,
             ep_max_local_tokens,
+            dp_ep_narrow_max_fleet_concurrency,
         } = parallelism
         else {
             return Err("DP-EP catalog requires a DP-EP parallelism contract".into());
         };
         parallelism.validate()?;
         let mut graphs = Vec::with_capacity(manifest.graphs.len());
+        let mut wide_indices = Vec::new();
+        let mut narrow_indices = Vec::new();
         for (index, graph) in manifest.graphs.iter().enumerate() {
             // Compile-time guard: DP-EP wave election assumes general sampling graphs.
             // Any future non-General variant must be explicitly handled or rejected here.
@@ -107,6 +114,12 @@ impl DpEpCatalog {
             // Derive single-strip eligibility solely from prepared metadata; fail closed
             // when strip capacity is undeclared (`ep_max_local_tokens == 0`).
             let single_strip = ep_max_local_tokens > 0 && effective_tokens <= ep_max_local_tokens;
+            let is_narrow = graph.is_narrow();
+            if is_narrow {
+                narrow_indices.push(index);
+            } else {
+                wide_indices.push(index);
+            }
             graphs.push(DpEpGraphInfo {
                 index,
                 kind: graph.kind,
@@ -120,12 +133,20 @@ impl DpEpCatalog {
                 effective_tokens,
                 single_strip,
                 packed_prefill,
+                is_narrow,
             });
+        }
+        if dp_ep_narrow_max_fleet_concurrency > 0 && narrow_indices.is_empty() {
+            return Err("dual-catalog DP-EP deployment declares dp_ep_narrow_max_fleet_concurrency > 0 but has no narrow-* graphs".into());
+        }
+        if dp_ep_narrow_max_fleet_concurrency == 0 && !narrow_indices.is_empty() {
+            return Err("pure DP-EP deployment contains narrow-* graphs without dp_ep_narrow_max_fleet_concurrency > 0".into());
         }
         let zero_live_full_main = graphs
             .iter()
             .filter(|g| {
-                g.kind != GraphKind::ScoredPrefill
+                !g.is_narrow
+                    && g.kind != GraphKind::ScoredPrefill
                     && g.collective_class == CollectiveClass::FullMainOnly
                     && g.single_strip
             })
@@ -134,7 +155,8 @@ impl DpEpCatalog {
         let zero_live_encoder = graphs
             .iter()
             .filter(|g| {
-                g.kind != GraphKind::ScoredPrefill
+                !g.is_narrow
+                    && g.kind != GraphKind::ScoredPrefill
                     && g.collective_class == CollectiveClass::EncoderOnly
                     && g.single_strip
             })
@@ -149,6 +171,9 @@ impl DpEpCatalog {
         let mut speculative_indices = Vec::new();
         let mut width_one_speculative_indices = Vec::new();
         for g in &graphs {
+            if g.is_narrow {
+                continue;
+            }
             match g.kind {
                 GraphKind::Prefill if g.packed_prefill => packed_prefill_indices.push(g.index),
                 GraphKind::Prefill if g.batch_capacity == 1 => single_prefill_indices.push(g.index),
@@ -186,7 +211,10 @@ impl DpEpCatalog {
             world_size,
             ep_hetero_recv_tokens,
             ep_max_local_tokens,
+            dp_ep_narrow_max_fleet_concurrency,
             graphs,
+            wide_indices,
+            narrow_indices,
             zero_live_full_main,
             zero_live_encoder,
             has_standalone_packed_prefill,
@@ -198,6 +226,10 @@ impl DpEpCatalog {
             speculative_indices,
             width_one_speculative_indices,
         })
+    }
+
+    pub fn is_dual_catalog(&self) -> bool {
+        self.dp_ep_narrow_max_fleet_concurrency > 0
     }
 
     pub fn graph(&self, index: usize) -> &DpEpGraphInfo {
@@ -237,6 +269,36 @@ impl DpEpCatalog {
             .copied()
             .find(|&idx| self.graphs[idx].batch_capacity >= lanes)
             .or_else(|| self.width_one_speculative_indices.last().copied())
+    }
+
+    #[allow(dead_code)]
+    pub fn narrow_resume_for(&self, lanes: usize) -> Option<usize> {
+        if lanes == 0 || !self.is_dual_catalog() {
+            return None;
+        }
+        self.narrow_indices
+            .iter()
+            .map(|&idx| &self.graphs[idx])
+            .filter(|g| g.kind == GraphKind::Resume && g.batch_capacity >= lanes)
+            .min_by_key(|g| (g.batch_capacity, g.index))
+            .map(|g| g.index)
+    }
+
+    #[allow(dead_code)]
+    pub fn narrow_speculative_width_one_for(&self, lanes: usize) -> Option<usize> {
+        if lanes == 0 || !self.is_dual_catalog() {
+            return None;
+        }
+        self.narrow_indices
+            .iter()
+            .map(|&idx| &self.graphs[idx])
+            .filter(|g| {
+                g.kind == GraphKind::Speculative
+                    && g.token_capacity == 1
+                    && g.batch_capacity >= lanes
+            })
+            .min_by_key(|g| (g.batch_capacity, g.index))
+            .map(|g| g.index)
     }
 }
 
@@ -818,6 +880,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -837,6 +900,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 2048,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -852,6 +916,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -948,6 +1013,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -1030,6 +1096,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 2048,
                 ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -1046,6 +1113,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 2048,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -1061,6 +1129,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -1109,6 +1178,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -1150,6 +1220,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -1187,6 +1258,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -1206,6 +1278,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -1411,6 +1484,7 @@ mod tests {
                     world_size: 3,
                     ep_hetero_recv_tokens: hetero_budget,
                     ep_max_local_tokens: max_local,
+                dp_ep_narrow_max_fleet_concurrency: 0,
                 },
             )
             .unwrap();
@@ -1537,6 +1611,7 @@ mod tests {
                 world_size: 3,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         )
         .unwrap();
@@ -1609,5 +1684,110 @@ mod tests {
             }
             assert_eq!(c.wave_waiters.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn dual_catalog_partitions_narrow_and_wide_graphs_and_keeps_zero_live_anchors_wide() {
+        let mut manifest = dp_ep_manifest();
+        // Pure DP-EP rejects narrow-* graphs when dp_ep_narrow_max_fleet_concurrency == 0.
+        let mut with_narrow = manifest.clone();
+        with_narrow.graphs.push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        with_narrow.graphs.push(graph(
+            "narrow-terminal_prefill256",
+            GraphKind::TerminalPrefill,
+            1,
+            256,
+            0,
+            0,
+        ));
+        with_narrow
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        with_narrow
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        assert!(
+            DpEpCatalog::from_manifest(
+                &with_narrow,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
+                }
+            )
+            .is_err()
+        );
+        // Dual-catalog contract without narrow-* graphs is rejected.
+        assert!(
+            DpEpCatalog::from_manifest(
+                &manifest,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                    dp_ep_narrow_max_fleet_concurrency: 4,
+                }
+            )
+            .is_err()
+        );
+
+        let catalog = DpEpCatalog::from_manifest(
+            &with_narrow,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 4,
+            },
+        )
+        .unwrap();
+        assert!(catalog.is_dual_catalog());
+        assert_eq!(catalog.wide_indices.len(), manifest.graphs.len());
+        assert_eq!(catalog.narrow_indices.len(), 4);
+        // Wide zero-live anchors and width-1 lookup remain strictly wide.
+        assert_eq!(catalog.zero_live_full_main, Some(7));
+        assert_eq!(catalog.zero_live_encoder, Some(1));
+        assert!(!catalog.graph(catalog.zero_live_full_main.unwrap()).is_narrow);
+        assert!(!catalog.graph(catalog.zero_live_encoder.unwrap()).is_narrow);
+        assert_eq!(catalog.smallest_width_one_for(1), Some(7));
+        for slice in [
+            &catalog.single_prefill_indices,
+            &catalog.single_terminal_prefill_indices,
+            &catalog.packed_prefill_indices,
+            &catalog.packed_terminal_prefill_indices,
+            &catalog.decode_indices,
+            &catalog.speculative_indices,
+            &catalog.width_one_speculative_indices,
+        ] {
+            assert!(
+                slice.iter().all(|&idx| !catalog.graph(idx).is_narrow),
+                "precomputed wide index slice leaked narrow graph: {slice:?}"
+            );
+        }
+        // Narrow lookups find the narrow family and classify narrow-resume as collective FullMainOnly.
+        let narrow_resume = catalog.narrow_resume_for(1).unwrap();
+        assert_eq!(catalog.graph(narrow_resume).collective_class, CollectiveClass::FullMainOnly);
+        let narrow_prefill = catalog
+            .narrow_indices
+            .iter()
+            .copied()
+            .find(|&idx| catalog.graph(idx).kind == GraphKind::Prefill)
+            .unwrap();
+        assert_eq!(
+            catalog.graph(narrow_prefill).collective_class,
+            CollectiveClass::EncoderOnly
+        );
+        assert!(catalog.narrow_speculative_width_one_for(1).is_some());
+        manifest.graphs.push(graph("narrow-prefill128", GraphKind::Prefill, 1, 128, 0, 0));
+        // A narrow prefill without a narrow terminal twin is FullMainOnly even if a wide terminal twin existed.
+        manifest
+            .graphs
+            .push(graph("terminal_prefill128", GraphKind::TerminalPrefill, 1, 128, 0, 0));
+        let narrow_unpaired = manifest.graphs.iter().find(|g| g.name == "narrow-prefill128").unwrap();
+        assert_eq!(
+            manifest.collective_class(narrow_unpaired),
+            CollectiveClass::FullMainOnly
+        );
     }
 }

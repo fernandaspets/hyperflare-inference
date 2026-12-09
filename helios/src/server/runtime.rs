@@ -1100,16 +1100,34 @@ fn validate_rank_process_offload(
 }
 
 /// Build and configure a [`RequestScheduler`] from `config`, `manifest`, and `policy`.
-/// Shared between single-rank/TP workers and per-rank DP-EP workers so graph-catalog
+/// Shared between single-rank/TP workers and per-rank wide DP-EP workers so graph-catalog
 /// wiring cannot drift across serving modes.
+///
+/// Dual-catalog manifests carry both wide and `narrow-*` graphs; the default scheduler tracks
+/// only the wide (`!is_narrow()`) family so graph shape keys remain unique.
 fn configure_scheduler(
     config: &ModelConfig,
     manifest: &ExecutionManifest,
     policy: crate::scheduler::PolicyConfig,
 ) -> Result<RequestScheduler> {
-    let capabilities = crate::model::scheduler_capabilities_with_manifest(config, manifest)?;
+    let wide_graphs: Vec<_> = manifest
+        .graphs
+        .iter()
+        .filter(|graph| !graph.is_narrow())
+        .cloned()
+        .collect();
+    configure_scheduler_for_graphs(config, manifest, &wide_graphs, policy)
+}
+
+fn configure_scheduler_for_graphs(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    graphs: &[crate::execution::GraphDescriptor],
+    policy: crate::scheduler::PolicyConfig,
+) -> Result<RequestScheduler> {
+    let capabilities = crate::model::scheduler_capabilities_for_graphs(config, manifest, graphs)?;
     let mut scheduler = RequestScheduler::new(config.identity, config.limits, capabilities)?;
-    scheduler.graph_durations(&manifest.graphs)?;
+    scheduler.graph_durations(graphs)?;
     scheduler.configure_policy(policy)?;
     if let Some(cache) = &manifest.cache
         && !cache.snapshot_pages.is_empty()
@@ -1119,8 +1137,7 @@ fn configure_scheduler(
     scheduler.enable_speculation(&config.speculative_widths)?;
     scheduler.fixed_speculative_width(config.speculative_fixed_width)?;
     scheduler.mixed_graphs(
-        &manifest
-            .graphs
+        &graphs
             .iter()
             .filter(|g| g.kind == GraphKind::Mixed)
             .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
@@ -1130,7 +1147,7 @@ fn configure_scheduler(
     let mut terminal = Vec::new();
     let mut prefill = Vec::new();
     let mut packed = Vec::new();
-    for graph in &manifest.graphs {
+    for graph in graphs {
         match (graph.kind, graph.batch_capacity) {
             (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
             (GraphKind::TerminalPrefill, 1) => terminal.push(graph.token_capacity),
@@ -1149,8 +1166,7 @@ fn configure_scheduler(
     scheduler.prefill_graphs(&prefill)?;
     scheduler.packed_prefill_graphs(&packed)?;
     scheduler.speculative_graphs(
-        &manifest
-            .graphs
+        &graphs
             .iter()
             .filter(|graph| matches!(graph.kind, GraphKind::Speculative))
             .map(|graph| (graph.batch_capacity, graph.token_capacity))
@@ -2439,7 +2455,7 @@ impl<'a> Worker<'a> {
                     self.inputs
                         .as_ref()
                         .unwrap()
-                        .completion_contract(&measured_step)?,
+                        .completion_contract_for_graph(completion.graph_index, &measured_step)?,
                     measured_step.lane_kind(row),
                     record,
                 )?;
@@ -3696,7 +3712,17 @@ impl<'a> Worker<'a> {
         Ok((self.scheduler.plan(), false))
     }
 
+    #[cfg(test)]
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
+        self.reserve_and_pack_graph(step, fence, None)
+    }
+
+    fn reserve_and_pack_graph(
+        &mut self,
+        step: &ScheduledPlan,
+        fence: crate::cache::Fence,
+        graph_index: Option<usize>,
+    ) -> Result<()> {
         self.scheduler.commit(step, fence)?;
         let inputs = self
             .inputs
@@ -3734,6 +3760,15 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if let Some(graph_index) = graph_index {
+            crate::model::pack_inputs_for_graph(
+                inputs,
+                self.config,
+                &self.scheduler,
+                step,
+                &self.admissions,
+                graph_index,
+            )?;
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -3772,7 +3807,7 @@ impl<'a> Worker<'a> {
         }
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
-        self.reserve_and_pack(step, fence)?;
+        self.reserve_and_pack_graph(step, fence, Some(graph))?;
         debug_assert_eq!(
             self.scheduler
                 .submitted_step(fence)
@@ -6468,6 +6503,7 @@ mod tests {
                 world_size: 4,
                 ep_hetero_recv_tokens: 8192,
                 ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
             },
         };
         let mut manifest = crate::model::testing::manifest(&config);

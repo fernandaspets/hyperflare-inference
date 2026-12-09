@@ -16,6 +16,13 @@ pub fn resolve_completion_token_capacity(value: u32) -> usize {
     if value == 0 { DEFAULT_COMPLETION_TOKEN_CAPACITY } else { value as usize }
 }
 pub const REQUEST_LANES: usize = 64;
+/// Graph name prefix reserved for the narrow (low-concurrency TP-attention + EP-local-MoE)
+/// catalog embedded alongside the wide catalog in a dual-catalog DP-EP core.
+pub const NARROW_GRAPH_PREFIX: &str = "narrow-";
+
+pub fn is_narrow_graph_name(name: &str) -> bool {
+    name.starts_with(NARROW_GRAPH_PREFIX)
+}
 pub const MAX_TOP_LOGPROBS: usize = 20;
 pub const MAX_LOGPROB_TOKEN_IDS: usize = 128;
 // Each token/logprob pair occupies two int32 words, starting with the chosen token.
@@ -226,6 +233,10 @@ pub struct GraphDescriptor {
 }
 
 impl GraphDescriptor {
+    pub fn is_narrow(&self) -> bool {
+        is_narrow_graph_name(&self.name)
+    }
+
     pub fn packed_tokens(&self) -> usize {
         if self.packed_token_capacity != 0 {
             return self.packed_token_capacity;
@@ -660,11 +671,18 @@ impl ExecutionManifest {
             GraphKind::Init
             | GraphKind::Restore
             | GraphKind::Snapshot
-            | GraphKind::Resume
             | GraphKind::Vision => CollectiveClass::RankLocal,
+            GraphKind::Resume => {
+                if graph.is_narrow() {
+                    CollectiveClass::FullMainOnly
+                } else {
+                    CollectiveClass::RankLocal
+                }
+            }
             GraphKind::Prefill => {
                 let has_terminal_twin = self.graphs.iter().any(|candidate| {
                     candidate.kind == GraphKind::TerminalPrefill
+                        && candidate.is_narrow() == graph.is_narrow()
                         && candidate.batch_capacity == graph.batch_capacity
                         && candidate.token_capacity == graph.token_capacity
                         && candidate.packed_token_capacity == graph.packed_token_capacity
