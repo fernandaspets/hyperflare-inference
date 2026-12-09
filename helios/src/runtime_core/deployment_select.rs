@@ -1160,11 +1160,8 @@ fn extract_engram_profile(
         has_tables: true,
         ..Default::default()
     };
-    let max_tokens_all_ranks = ranks
-        .iter()
-        .map(rank_engram_max_tokens)
-        .max()
-        .unwrap_or(0);
+    let rank_max_tokens: Vec<u64> = ranks.iter().map(rank_engram_max_tokens).collect();
+    let max_tokens_all_ranks = rank_max_tokens.iter().copied().max().unwrap_or(0);
 
     for table in &catalog.tables {
         let (weight_row_bytes, scale_row_bytes) =
@@ -1202,13 +1199,17 @@ fn extract_engram_profile(
                 .checked_add(unpartitioned_scale)
                 .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
             if per_rank_delivery {
-                for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
+                for ((rank, &max_tokens), rank_profile) in ranks
+                    .iter()
+                    .zip(&rank_max_tokens)
+                    .zip(rank_profiles.iter_mut())
+                {
                     let heads = rank_engram_heads(rank, table);
                     let staging = table_staging_bytes(
                         weight_row_bytes,
                         scale_row_bytes,
                         heads,
-                        rank_engram_max_tokens(rank),
+                        max_tokens,
                     )?;
                     rank_profile.engram.staging_bytes = rank_profile
                         .engram
@@ -1243,7 +1244,11 @@ fn extract_engram_profile(
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))?;
             }
         } else {
-            for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
+            for ((rank, &tokens), rank_profile) in ranks
+                .iter()
+                .zip(&rank_max_tokens)
+                .zip(rank_profiles.iter_mut())
+            {
                 let mut raw_weight = 0u64;
                 let mut raw_scale = 0u64;
                 for shard in table.shards.iter().filter(|s| s.rank == rank.rank) {
@@ -1283,7 +1288,6 @@ fn extract_engram_profile(
                     .checked_add(rank_scale)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
                 let heads = rank_engram_heads(rank, table);
-                let tokens = rank_engram_max_tokens(rank);
                 let staging = table_staging_bytes(weight_row_bytes, scale_row_bytes, heads, tokens)?;
                 rank_profile.engram.staging_bytes = rank_profile
                     .engram

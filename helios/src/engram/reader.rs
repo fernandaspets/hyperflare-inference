@@ -142,6 +142,7 @@ impl ResidentPlanes {
                         self.plane.clone(),
                         PlaneEntry::Failed("resident embedding plane loader panicked".into()),
                     );
+                    drop(entries);
                     self.planes.ready.notify_all();
                 }
             }
@@ -158,12 +159,14 @@ impl ResidentPlanes {
                 let loaded = Arc::new(resident);
                 entries.insert(plane.clone(), PlaneEntry::Loaded(Arc::clone(&loaded)));
                 guard.armed = false;
+                drop(entries);
                 self.ready.notify_all();
                 Ok((loaded, true))
             }
             Err(error) => {
                 entries.insert(plane.clone(), PlaneEntry::Failed(error.to_string()));
                 guard.armed = false;
+                drop(entries);
                 self.ready.notify_all();
                 Err(error)
             }
