@@ -191,8 +191,12 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   cores, where `fleet slots = N * world_size` and bare `--max-concurrency` or
   config `max_concurrency` is rejected unless overridden by
   `--max-concurrency-per-rank` or `max_concurrency_per_rank`;
-  `--max-concurrency-per-rank` / config `max_concurrency_per_rank` is rejected
-  on TP / single-GPU cores; validated against the authenticated catalog
+  `--max-concurrency-per-rank` or explicit per-model
+  `[models.<name>] max_concurrency_per_rank` is rejected on TP / single-GPU
+  cores, while host-level `[defaults] max_concurrency_per_rank` applies only to
+  DP-EP cores (leaving TP / single-GPU cores on `[defaults] max_concurrency` or
+  their core-declared default when unset); validated against the authenticated
+  catalog
   parallelism before capability selection, trust prompts, and payload
   verification) and `--mtp-draft-tokens`
   must fit prepared capacities (concurrency 3 uses batch-4). Actual `D` is
