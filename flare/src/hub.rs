@@ -3490,13 +3490,17 @@ fn install_ready(
             enforce_legacy_tensor_parallel(&verified, &sizes)?;
         }
         let signed = verified.identity().map_err(|error| error.to_string())?;
+        let dp_ep = verified
+            .parallelism()
+            .map_err(|error| error.to_string())?
+            .is_dp_ep();
         let platform =
             if flare_helios::core::naming::PLATFORMS.contains(&signed.hardware.as_str()) {
                 Some(signed.hardware.as_str())
             } else {
                 None
             };
-        let candidate = acquisition_candidate(platform, &[signed.tensor_parallel], false, None)?;
+        let candidate = acquisition_candidate(platform, &[signed.tensor_parallel], dp_ep, None)?;
         let store = cache::Root::open(model_root).map_err(|error| error.to_string())?;
         let model_key = legacy_key(repository)?;
         // Existing legacy entries keep their historical core-hash names.
