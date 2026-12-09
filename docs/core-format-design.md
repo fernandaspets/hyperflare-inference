@@ -479,7 +479,8 @@ unreferenced blobs and abandoned staging trees whose locks are free.
 Published entries use `<platform>-tp<N>-<UTC timestamp>` (minute resolution),
 or `<platform>-dp<N>ep<N>-<UTC timestamp>` (`N >= 2`) when the signed `dp_ep`
 preparation parameter is true (for example `gb202-dp4ep4-202612050943`, across
-direct cache export, core conversion, and Hub acquisition), joining multi-TP
+direct cache export, core conversion, Hub acquisition, Orbit agent installation,
+and peer distribution receiver staging), joining multi-TP
 selections ascending (`gb202-tp1+tp2-202610170923`, or `unknown-device-...`
 without authenticated `hardware_identity`). Default single-host DP-EP
 deployment IDs use `<hardware>-dp<N>ep<N>` (with `-pool` when dynamic extents

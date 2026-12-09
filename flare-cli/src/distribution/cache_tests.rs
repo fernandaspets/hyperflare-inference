@@ -1398,3 +1398,20 @@ fn export_signed_payload_distribution_fixture() {
     )
     .unwrap();
 }
+
+#[test]
+fn verify_plan_metadata_rejects_mismatched_dp_ep_flag() {
+    let temp = tempfile::tempdir().unwrap();
+    let (files, _specs, mut plan) = fixture(temp.path(), "export-dp-ep-mismatch");
+    let primary = files
+        .iter()
+        .find(|path| path.file_name().and_then(|n| n.to_str()) == Some("model.safetensors"))
+        .expect("primary fixture file");
+    assert!(!plan.dp_ep);
+    assert!(verify_plan_metadata(primary, &plan, plan.rank).is_ok());
+    plan.dp_ep = true;
+    let err = verify_plan_metadata(primary, &plan, plan.rank)
+        .err()
+        .expect("mismatched plan.dp_ep must be rejected");
+    assert!(err.to_string().contains("planned verified identity"), "{err}");
+}

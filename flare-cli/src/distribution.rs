@@ -743,8 +743,10 @@ fn verify_local_core(core: &AuthorizedCore, plan: &Plan) -> Result<(), Failure> 
     let cluster_ok = identity.cluster.as_ref().is_some_and(|cluster| {
         cluster.world as usize == plan.topology.links.len() && cluster.export == plan.export
     });
+    let parallelism = runtime_core::core_parallelism(core).map_err(|e| e.to_string())?;
     if identity.model != plan.model
         || identity.tensor_parallel != plan.tensor_parallel
+        || parallelism.is_dp_ep() != plan.dp_ep
         || !cluster_ok
     {
         return Err("local core differs from the planned verified identity".into());
@@ -794,8 +796,10 @@ fn verify_plan_metadata(
     let cluster_ok = identity.cluster.as_ref().is_some_and(|cluster| {
         cluster.world as usize == plan.topology.links.len() && cluster.export == plan.export
     });
+    let parallelism = core.parallelism().map_err(|e| e.to_string())?;
     if identity.model != plan.model
         || identity.tensor_parallel != plan.tensor_parallel
+        || parallelism.is_dp_ep() != plan.dp_ep
         || !cluster_ok
     {
         return Err("received rank differs from the planned verified identity".into());

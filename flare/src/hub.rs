@@ -17749,6 +17749,38 @@ pub(crate) mod tests {
         assert!(full.starts_with("gb202-dp4ep4-"), "{full}");
         let rank_only = acquisition_candidate(platform.as_deref(), &sizes, dp_ep, Some(2)).unwrap();
         assert!(rank_only.starts_with("gb202-dp4ep4-rank2-"), "{rank_only}");
+
+        {
+            let mut out = std::fs::File::create(temp.path().join("graph.safetensors")).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    container::COMPANION_TENSOR,
+                    graph_stored.len() as u64,
+                    Source::Bytes(graph_stored),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let model_root = temp.path().join("models");
+        let options = HubOptions {
+            core_cache: Some(model_root.clone()),
+            ..Default::default()
+        };
+        let installed = install_ready(
+            "publisher/dp-ep-model",
+            &primary,
+            &options,
+            &model_root,
+            0,
+            std::slice::from_ref(&publisher),
+        )
+        .unwrap();
+        assert!(
+            installed.id().starts_with("gb202-dp4ep4-"),
+            "{}",
+            installed.id()
+        );
     }
 }
 
