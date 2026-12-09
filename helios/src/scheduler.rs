@@ -3134,6 +3134,44 @@ impl RequestScheduler {
         draft_tokens: usize,
         packed_token_capacity: usize,
     ) -> Result<ScheduledPlan> {
+        self.retarget_split_verify_inner(
+            plan,
+            batch_capacity,
+            draft_tokens,
+            packed_token_capacity,
+            None,
+        )
+    }
+
+    /// Retargets a planned speculative step to a phase-2 split verification graph shape using
+    /// fleet-agreed per-lane token lengths broadcast across lockstep Narrow DP-EP ranks,
+    /// avoiding rank-local timing/cost recomputation under host prefix allocation.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn retarget_split_verify_locked(
+        &self,
+        plan: &ScheduledPlan,
+        batch_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+        agreed_lane_tokens: &[usize],
+    ) -> Result<ScheduledPlan> {
+        self.retarget_split_verify_inner(
+            plan,
+            batch_capacity,
+            draft_tokens,
+            packed_token_capacity,
+            Some(agreed_lane_tokens),
+        )
+    }
+
+    fn retarget_split_verify_inner(
+        &self,
+        plan: &ScheduledPlan,
+        batch_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+        agreed_lane_tokens: Option<&[usize]>,
+    ) -> Result<ScheduledPlan> {
         if !Arc::ptr_eq(&plan.owner, &self.plan_owner) {
             return Err("execution plan belongs to another scheduler".into());
         }
@@ -3149,33 +3187,64 @@ impl RequestScheduler {
         step.packed_token_capacity = packed_token_capacity;
         step.requires_feedback = true;
         let max_lane_tokens = step.token_capacity.min(draft_tokens.saturating_add(1));
-        for lane in &mut step.lanes {
-            lane.tokens = lane.tokens.min(max_lane_tokens).max(1);
-        }
-        if !self.gpu_prefix_allocation(
+        let gpu_alloc = self.gpu_prefix_allocation(
             batch_capacity,
             draft_tokens,
             step.token_capacity,
             packed_token_capacity,
-        ) {
-            let mask = step
-                .lanes
-                .iter()
-                .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot));
-            let lengths = self.round_lengths_optimistic(
-                mask,
-                batch_capacity,
-                draft_tokens,
-                step.token_capacity,
-                packed_token_capacity,
-                false,
-            );
+        );
+        if let Some(agreed_lengths) = agreed_lane_tokens {
+            if agreed_lengths.len() != step.lanes.len() {
+                return Err(
+                    "agreed split verification lane length count differs from planned lanes".into(),
+                );
+            }
+            for (lane, &agreed) in step.lanes.iter_mut().zip(agreed_lengths) {
+                let ceiling = lane.tokens.min(max_lane_tokens);
+                if agreed == 0 || agreed > ceiling {
+                    return Err(
+                        "agreed split verification lane length exceeds planned bounds".into(),
+                    );
+                }
+                lane.tokens = agreed;
+            }
+            if !gpu_alloc {
+                let total = step
+                    .lanes
+                    .iter()
+                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))
+                    .ok_or("agreed split verification lane length sum overflow")?;
+                if total > packed_token_capacity {
+                    return Err(
+                        "agreed split verification lane lengths exceed packed token capacity"
+                            .into(),
+                    );
+                }
+            }
+        } else {
             for lane in &mut step.lanes {
-                lane.tokens = lane
-                    .tokens
-                    .min(lengths[lane.request.slot as usize])
-                    .min(max_lane_tokens)
-                    .max(1);
+                lane.tokens = lane.tokens.min(max_lane_tokens).max(1);
+            }
+            if !gpu_alloc {
+                let mask = step
+                    .lanes
+                    .iter()
+                    .fold(0u64, |mask, lane| mask | (1u64 << lane.request.slot));
+                let lengths = self.round_lengths_optimistic(
+                    mask,
+                    batch_capacity,
+                    draft_tokens,
+                    step.token_capacity,
+                    packed_token_capacity,
+                    false,
+                );
+                for lane in &mut step.lanes {
+                    lane.tokens = lane
+                        .tokens
+                        .min(lengths[lane.request.slot as usize])
+                        .min(max_lane_tokens)
+                        .max(1);
+                }
             }
         }
         step.validate_mixed()?;

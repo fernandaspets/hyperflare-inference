@@ -2814,8 +2814,20 @@ fn execute_narrow_split_speculative<B: RankBackend>(
                 let demand = demanded_verify_tokens(&confidence, &ceilings, draft_tokens);
                 ladder.verifier_for_demand(demand)
             };
+            let rank0_verify_plan = worker.scheduler.retarget_split_verify(
+                &plan,
+                batch_capacity,
+                draft_tokens,
+                chosen.packed_token_capacity,
+            )?;
+            let lane_tokens = rank0_verify_plan
+                .lanes
+                .iter()
+                .map(|lane| lane.tokens)
+                .collect();
             Some(NarrowSplitVerifyAgreement {
                 entry: chosen,
+                lane_tokens,
                 confidence,
                 packed_grammar_drafts: prop_completion.packed_grammar_drafts,
             })
@@ -2832,19 +2844,20 @@ fn execute_narrow_split_speculative<B: RankBackend>(
         }
     };
 
-    // Midpoint broadcast: rank 0's verifier choice, proposal confidence, and optional
-    // packed_grammar_drafts are shared identically across all W ranks.
+    // Midpoint broadcast: rank 0's verifier choice, per-lane token lengths, proposal confidence,
+    // and optional packed_grammar_drafts are shared identically across all W ranks.
     let agreed = coordinator.agree_narrow_split_verify(rank, ladder, rank0_agreement)?;
     debug_assert!(coordinator.catalog().graph(agreed.entry.graph_index).is_narrow);
 
     // Phase 2: Lockstep narrow-packed-verify* across all W ranks, gated by a pre-submit
     // staging barrier.
     let phase2_staged = (|| -> Result<(ScheduledPlan, Fence, bool, bool)> {
-        let verify_plan = worker.scheduler.retarget_split_verify(
+        let verify_plan = worker.scheduler.retarget_split_verify_locked(
             &plan,
             batch_capacity,
             draft_tokens,
             agreed.entry.packed_token_capacity,
+            &agreed.lane_tokens,
         )?;
         let packed_buffers = build_packed_grammar_for_verify(
             worker,
@@ -3272,8 +3285,10 @@ mod tests {
         observed_waves: Mutex<Vec<Vec<(usize, CollectiveClass, usize, bool)>>>,
         observed_submit_flags: Mutex<Vec<(usize, GraphKind, bool, bool, bool)>>,
         observed_launches: Mutex<Vec<(usize, String, GraphKind, bool, usize)>>,
+        observed_split_verify_lengths: Mutex<Vec<(usize, String, Vec<i32>)>>,
         fail_rank_at_wave: Option<(usize, usize)>,
         fail_proposal_rank: Option<(usize, bool)>,
+        prefill_gpu_ns_by_rank: Option<Vec<u64>>,
         multi_token_grammar_verifies: AtomicUsize,
         zero_live_packed_verifies: AtomicUsize,
     }
@@ -3288,8 +3303,10 @@ mod tests {
                 observed_waves: Mutex::new(Vec::new()),
                 observed_submit_flags: Mutex::new(Vec::new()),
                 observed_launches: Mutex::new(Vec::new()),
+                observed_split_verify_lengths: Mutex::new(Vec::new()),
                 fail_rank_at_wave: None,
                 fail_proposal_rank: None,
+                prefill_gpu_ns_by_rank: None,
                 multi_token_grammar_verifies: AtomicUsize::new(0),
                 zero_live_packed_verifies: AtomicUsize::new(0),
             }
@@ -3298,6 +3315,15 @@ mod tests {
         fn with_proposal_failure(mut self, rank: usize, is_narrow: bool) -> Self {
             self.fail_proposal_rank = Some((rank, is_narrow));
             self
+        }
+
+        fn with_prefill_gpu_ns_by_rank(mut self, ns: Vec<u64>) -> Self {
+            self.prefill_gpu_ns_by_rank = Some(ns);
+            self
+        }
+
+        fn split_verify_lengths(&self) -> Vec<(usize, String, Vec<i32>)> {
+            self.observed_split_verify_lengths.lock().unwrap().clone()
         }
 
         fn record_launch(
@@ -3853,6 +3879,31 @@ mod tests {
                         } else {
                             1
                         };
+                        let host_query_lengths = prefix_limits.is_empty() && !qlens.is_empty();
+                        if live_rows > 0 {
+                            let staged: Vec<i32> = (0..live_rows)
+                                .map(|row| {
+                                    prefix_limits
+                                        .get(row)
+                                        .or_else(|| qlens.get(row))
+                                        .copied()
+                                        .unwrap_or(1)
+                                })
+                                .collect();
+                            if host_query_lengths {
+                                let sum: usize = staged.iter().map(|&v| v.max(0) as usize).sum();
+                                assert!(
+                                    sum <= graph.packed_token_capacity,
+                                    "host QueryLength split verify sum {sum} exceeds packed capacity {}",
+                                    graph.packed_token_capacity
+                                );
+                            }
+                            self.fabric
+                                .observed_split_verify_lengths
+                                .lock()
+                                .unwrap()
+                                .push((self.rank, graph.name.clone(), staged));
+                        }
                         for row in 0..live_rows {
                             let slot = slots[row] as usize;
                             let requested = prefix_limits
@@ -3865,7 +3916,11 @@ mod tests {
                             let (generation_id, mut consumed, mut generated, max_new, eos, is_gram) =
                                 self.slots[slot];
                             let remaining_budget = (max_new - generated).max(1) as usize;
-                            let row_cap = requested.min(remaining_budget).min(per_row_budget);
+                            let row_cap = if host_query_lengths {
+                                requested.min(remaining_budget)
+                            } else {
+                                requested.min(remaining_budget).min(per_row_budget)
+                            };
                             let smask =
                                 &self.slot_mask[slot * self.words..(slot + 1) * self.words];
                             if is_gram && binds_packed_mask {
@@ -4093,12 +4148,26 @@ mod tests {
                 self.completion_frames[frame] = records.clone();
             }
 
+            let gpu_ns = if graph.kind.is_prefill()
+                && let Some(by_rank) = &self.fabric.prefill_gpu_ns_by_rank
+            {
+                by_rank[self.rank]
+            } else {
+                100_000
+            };
+            let wall_ns = if graph.kind.is_prefill()
+                && let Some(by_rank) = &self.fabric.prefill_gpu_ns_by_rank
+            {
+                by_rank[self.rank]
+            } else {
+                120_000
+            };
             self.pending = Some(FrameCompletion {
                 fence,
                 graph_index,
                 timing: ExecutionTiming {
                     gpu_ns: [
-                        Some(100_000),
+                        Some(gpu_ns),
                         None,
                         None,
                         None,
@@ -4116,7 +4185,7 @@ mod tests {
                         None,
                     ],
                     readiness: None,
-                    wall_ns: 120_000,
+                    wall_ns,
                     queued: false,
                 },
                 records: records.into(),
@@ -9955,5 +10024,104 @@ mod tests {
             assert!(results.iter().any(Result::is_err));
             assert_eq!(router.loads(), vec![0, 0, 0, 0]);
         }
+    }
+
+    #[test]
+    fn dp4_ep4_narrow_split_verify_host_query_length_agrees_under_rank_timing_skew() {
+        use crate::model::contract::{InputIndexing, ValueBinding, ValueSource};
+
+        let (mut config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+        let qlen_binding = manifest
+            .graphs
+            .iter()
+            .find(|g| g.name == "speculative2x1")
+            .unwrap()
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == "query_lengths")
+            .unwrap()
+            .clone();
+        for graph in &mut manifest.graphs {
+            if graph.name.starts_with("narrow-packed-verify2x8") {
+                graph
+                    .input_bindings
+                    .retain(|b| b.buffer_name != "speculative_prefix_limits");
+                graph.input_bindings.push(qlen_binding.clone());
+            }
+        }
+        for sem in &mut config.contract.graphs {
+            if sem.graph.starts_with("narrow-packed-verify2x8") {
+                sem.inputs
+                    .retain(|i| i.source != ValueSource::SpeculativePrefixLimit);
+                sem.inputs.push(ValueBinding {
+                    buffer: "query_lengths".into(),
+                    source: ValueSource::QueryLength,
+                    indexing: InputIndexing::SubmissionRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: String::new(),
+                });
+            }
+        }
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(
+            MockEpFabric::new(4, 1024)
+                .with_prefill_gpu_ns_by_rank(vec![1_000_000, 40_000_000, 40_000_000, 40_000_000]),
+        );
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(config, manifest, frontend, fabric.clone(), Vec::new());
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Two requests with different prompt lengths under rank-local prefill timing skew
+        // (1ms on rank 0 vs 40ms on ranks 1..3) trigger host QueryLength prefix allocation
+        // on narrow-packed-verify2x8-drafts7-tokens4.
+        let (inc0, stream0) =
+            make_dual_incoming(plain_prompt(vec![65; 8], 14, None), metrics.clone());
+        let (inc1, stream1) =
+            make_dual_incoming(plain_prompt(vec![66; 80], 14, None), metrics);
+        dual_ingress.try_enqueue(vec![inc0]).unwrap();
+        dual_ingress.try_enqueue(vec![inc1]).unwrap();
+        coordinator.wake_all();
+
+        let (toks0, _, _, _) = drain_generation(stream0);
+        let (toks1, _, _, _) = drain_generation(stream1);
+        assert_eq!(toks0.len(), 14);
+        assert_eq!(toks1.len(), 14);
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Group observed narrow-packed-verify2x8 launches in waves of 4 ranks and verify every
+        // rank staged identical per-lane query_lengths.
+        let verify2x8: Vec<_> = fabric
+            .split_verify_lengths()
+            .into_iter()
+            .filter(|(_, name, _)| name.starts_with("narrow-packed-verify2x8"))
+            .collect();
+        assert!(
+            verify2x8
+                .iter()
+                .any(|(_, name, _)| name == "narrow-packed-verify2x8-drafts7-tokens4"),
+            "expected narrow-packed-verify2x8-drafts7-tokens4 launches"
+        );
+        assert_eq!(verify2x8.len() % 4, 0);
+        for wave in verify2x8.chunks_exact(4) {
+            let expected = &wave[0].2;
+            for (rank, name, lengths) in wave {
+                assert_eq!(
+                    lengths, expected,
+                    "rank {rank} staged divergent query_lengths {lengths:?} vs {expected:?} on {name}"
+                );
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
     }
 }

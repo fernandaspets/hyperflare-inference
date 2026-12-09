@@ -51,11 +51,12 @@ pub(crate) enum DpEpSplitVerifyAction {
 }
 
 /// Authoritative Narrow-mode phase-2 split verification bundle broadcast by rank 0 at the
-/// midpoint barrier so every rank consumes identical verifier geometry, confidence, and
-/// draft token IDs.
+/// midpoint barrier so every rank consumes identical verifier geometry, per-lane token lengths,
+/// confidence, and draft token IDs.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NarrowSplitVerifyAgreement {
     pub entry: DpEpVerifyEntry,
+    pub lane_tokens: Vec<usize>,
     pub confidence: Vec<Vec<f32>>,
     pub packed_grammar_drafts: Option<Vec<Vec<i32>>>,
 }
@@ -1899,10 +1900,11 @@ impl DpEpCoordinator {
         Ok(state.midpoint_wide_actions.as_ref().unwrap()[rank])
     }
 
-    /// Broadcasts rank 0's authoritative Narrow-mode phase-2 verifier choice, proposal
-    /// confidence, and optional `packed_grammar_drafts` across all `W` ranks after lockstep
-    /// `narrow-packed-proposal*` completes so timing or floating-point drift across ranks
-    /// cannot launch mismatched `narrow-packed-verify*` graphs or divergent grammar masks.
+    /// Broadcasts rank 0's authoritative Narrow-mode phase-2 verifier choice, per-lane token
+    /// lengths, proposal confidence, and optional `packed_grammar_drafts` across all `W` ranks
+    /// after lockstep `narrow-packed-proposal*` completes so timing or floating-point drift across
+    /// ranks cannot launch mismatched `narrow-packed-verify*` graphs, divergent host query
+    /// lengths, or divergent grammar masks.
     pub fn agree_narrow_split_verify(
         &self,
         rank: usize,
@@ -1947,10 +1949,23 @@ impl DpEpCoordinator {
             return Err(err);
         }
         if let Some(agreement) = rank0_agreement {
-            if !ladder.verifiers.contains(&agreement.entry) {
+            let max_lane_tokens = ladder
+                .token_capacity
+                .min(ladder.draft_tokens.saturating_add(1));
+            let valid_lengths = !agreement.lane_tokens.is_empty()
+                && agreement.lane_tokens.len() <= ladder.batch_capacity
+                && agreement
+                    .lane_tokens
+                    .iter()
+                    .all(|&tokens| (1..=max_lane_tokens).contains(&tokens));
+            if !ladder.verifiers.contains(&agreement.entry) || !valid_lengths {
                 let err = crate::Error::execution(
                     crate::ExecutionError::State,
-                    "DP-EP narrow split verify choice is not a member of the active narrow ladder",
+                    if !valid_lengths {
+                        "DP-EP narrow split verify lane lengths are outside the active narrow ladder bounds"
+                    } else {
+                        "DP-EP narrow split verify choice is not a member of the active narrow ladder"
+                    },
                 );
                 state.aborted.get_or_insert_with(|| err.clone());
                 self.aborted.store(true, Ordering::Release);
@@ -4168,12 +4183,13 @@ mod tests {
             ]
         );
 
-        // 2. Narrow midpoint barrier broadcasts rank 0's chosen verifier, confidence, and
-        //    packed_grammar_drafts identically to all 4 ranks.
+        // 2. Narrow midpoint barrier broadcasts rank 0's chosen verifier, lane_tokens, confidence,
+        //    and packed_grammar_drafts identically to all 4 ranks.
         let chosen = narrow_ladder.verifiers[1];
         assert_eq!(chosen.packed_token_capacity, 4);
         let bundle = NarrowSplitVerifyAgreement {
             entry: chosen,
+            lane_tokens: vec![4],
             confidence: vec![vec![0.9; 7]],
             packed_grammar_drafts: Some(vec![vec![10, 11, 12, 13, 14, 15, 16]]),
         };
@@ -4232,6 +4248,7 @@ mod tests {
             }
             let foreign = NarrowSplitVerifyAgreement {
                 entry: wide_ladder.verifiers[0],
+                lane_tokens: vec![2],
                 confidence: vec![vec![0.9; 7]],
                 packed_grammar_drafts: None,
             };
@@ -4243,7 +4260,31 @@ mod tests {
             assert!(c3.is_aborted().is_some());
         }
 
-        // 5. Polarity mismatch (non-rank-0 supplying a choice) aborts waiting peers.
+        // 5. Invalid rank-0 lane_tokens (empty, zero, > batch_capacity, > width) abort waiting peers.
+        for bad_lanes in [vec![], vec![0], vec![1, 1], vec![9]] {
+            let c_bad = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c_bad_bg = c_bad.clone();
+            let nl = narrow_ladder.clone();
+            let t1 = std::thread::spawn(move || c_bad_bg.agree_narrow_split_verify(1, &nl, None));
+            while c_bad.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            let invalid = NarrowSplitVerifyAgreement {
+                entry: chosen,
+                lane_tokens: bad_lanes,
+                confidence: vec![vec![0.9; 7]],
+                packed_grammar_drafts: None,
+            };
+            assert!(
+                c_bad
+                    .agree_narrow_split_verify(0, &narrow_ladder, Some(invalid))
+                    .is_err()
+            );
+            assert!(t1.join().unwrap().is_err());
+            assert!(c_bad.is_aborted().is_some());
+        }
+
+        // 6. Polarity mismatch (non-rank-0 supplying a choice) aborts waiting peers.
         {
             let c4 = Arc::new(DpEpCoordinator::new(catalog));
             let c4_bg = c4.clone();
