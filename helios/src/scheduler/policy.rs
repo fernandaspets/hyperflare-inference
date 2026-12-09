@@ -246,7 +246,14 @@ impl RequestScheduler {
             return short == long;
         }
         if smaller.kind.is_prefill() {
-            return smaller.work == larger.work && smaller.host_lengths == larger.host_lengths;
+            return smaller.work == larger.work
+                && match (smaller.host_lengths.as_deref(), larger.host_lengths.as_deref()) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => {
+                        bits(smaller.mask).all(|slot| left[slot] == right[slot])
+                    }
+                    _ => false,
+                };
         }
         if smaller.capacity == larger.capacity && smaller.prefill_capacity == larger.prefill_capacity {
             return true;
@@ -1596,9 +1603,13 @@ impl RequestScheduler {
                 &mut prefill_plans,
                 Some((mask, kind)),
             );
-            let Some(choice) =
-                Self::select_packed_prefill_cohort(&offers[..n], batch, packed, Some(capacity))
-            else {
+            let Some(choice) = Self::select_packed_prefill_cohort(
+                &offers[..n],
+                self.slots.len(),
+                batch,
+                packed,
+                Some(capacity),
+            ) else {
                 continue;
             };
             if raw_ns == 0 && cold_seed_packed && !discovery.ordinary_cold_seed_exhausted {
@@ -1882,6 +1893,7 @@ impl RequestScheduler {
     /// slots, matching two-stage continuation semantics.
     pub(super) fn select_packed_prefill_cohort(
         offers: &[(usize, usize, f64, bool)],
+        slot_len: usize,
         batch: usize,
         packed: usize,
         promoted_limit: Option<usize>,
@@ -1923,7 +1935,7 @@ impl RequestScheduler {
         if base.len() < 2 {
             return None;
         }
-        let slot_len = offers.iter().map(|&(slot, ..)| slot + 1).max().unwrap_or(0);
+        debug_assert!(offers.iter().all(|&(slot, ..)| slot < slot_len));
         let mut best: Option<PackedCohort> = None;
         for by_density in [false, true] {
             let mut order = base.clone();
@@ -2180,9 +2192,13 @@ impl RequestScheduler {
                 prefill_plans,
                 None,
             );
-            let Some(choice) =
-                Self::select_packed_prefill_cohort(&offers[..count], batch, packed, None)
-            else {
+            let Some(choice) = Self::select_packed_prefill_cohort(
+                &offers[..count],
+                self.slots.len(),
+                batch,
+                packed,
+                None,
+            ) else {
                 continue;
             };
             if raw_duration_ns == 0 && cold_seed_mode && !discovery.ordinary_cold_seed_exhausted {

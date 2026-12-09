@@ -10312,7 +10312,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
             (1, 64, 400.0, false),
             (2, 64, 100.0, true),
         ];
-        let choice = RequestScheduler::select_packed_prefill_cohort(&offers, 2, 128, Some(1))
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers, 3, 2, 128, Some(1))
             .expect("promoted lane must be reserved instead of crowded out by ready lanes");
         assert_eq!(choice.promoted_count(), 1);
         assert_eq!(choice.promoted_mask, LaneMask::bit(2));
@@ -10330,7 +10330,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
             (1, 160, 160.0, false),
             (2, 160, 160.0, false),
         ];
-        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_bw_gt_p, 2, 320, None)
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_bw_gt_p, 3, 2, 320, None)
             .expect("pairable cohort {1, 2} must be selected when slot 0 is unpairable");
         assert_eq!(choice.mask, LaneMask::from_u64((1u64 << 1) | (1u64 << 2)));
         assert_eq!(choice.total_work, 320);
@@ -10341,7 +10341,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
             (1, 100, 100.0, false),
             (2, 100, 100.0, false),
         ];
-        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_w_eq_p, 2, 256, None)
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_w_eq_p, 3, 2, 256, None)
             .expect("pairable cohort {1, 2} must be selected when slot 0 equals packed budget");
         assert_eq!(choice.mask, LaneMask::from_u64((1u64 << 1) | (1u64 << 2)));
         assert_eq!(choice.total_work, 200);
@@ -10354,7 +10354,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
             (1, 50, 50.0, true),
             (2, 100, 100.0, false),
         ];
-        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_cont, 2, 256, Some(1))
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_cont, 3, 2, 256, Some(1))
             .expect("pairable promoted lane 1 must seed cohort with ready lane 2");
         assert_eq!(choice.promoted_mask, LaneMask::bit(1));
         assert_eq!(choice.mask, LaneMask::from_u64((1u64 << 1) | (1u64 << 2)));
@@ -10367,7 +10367,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
             (1, 160, 160.0, true),
             (2, 160, 160.0, false),
         ];
-        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_cont2, 2, 320, Some(2))
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_cont2, 3, 2, 320, Some(2))
             .expect("pairable promoted lane 1 must seed cohort when promoted lane 0 is unpairable");
         assert_eq!(choice.promoted_mask, LaneMask::bit(1));
         assert_eq!(choice.mask, LaneMask::from_u64((1u64 << 1) | (1u64 << 2)));
@@ -12794,4 +12794,166 @@ fn legacy_packed_prefill_query_limits_validate_and_govern_refresh_continuation_a
         err.to_string().contains("exceeds per-request query limit"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn packed_prefill_pruning_ignores_unselected_trailing_offered_slots() {
+    use crate::execution::GraphDescriptor;
+    let limits = SchedulerLimits {
+        max_active: 4,
+        request_slots: 4,
+        max_sequence_tokens: 4096,
+        prefill_chunk_size: 1024,
+        pages: 2048,
+        snapshots: 64,
+    };
+    let caps = SchedulerCapabilities {
+        completion_token_capacity: 8,
+        vocabulary: 32000,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities::disabled(),
+        draft_pages_per_request: 0,
+        completion_inputs: vec![],
+        speculative_allocations: vec![],
+        packed_prefill_query_limits: vec![],
+        core_parameters: vec![],
+        state_rows_per_request: Some(1),
+    };
+    let mut graphs = vec![];
+    for batch in [1usize, 2, 4] {
+        for kind in [
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Snapshot,
+            GraphKind::Resume,
+            GraphKind::Decode,
+        ] {
+            graphs.push(GraphDescriptor {
+                name: format!("{kind:?}-{batch}"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: 1,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+    }
+    for cap in [512usize, 1024] {
+        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+            graphs.push(GraphDescriptor {
+                name: format!("{kind:?}-1-{cap}"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: cap,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+    }
+    let packed_shapes = [
+        (GraphKind::Prefill, 2, 512, 1024, 2_000_000u64),
+        (GraphKind::TerminalPrefill, 2, 512, 1024, 20_000_000u64),
+        (GraphKind::Prefill, 4, 512, 1024, 1_900_000u64),
+    ];
+    let catalog: Vec<_> = packed_shapes
+        .iter()
+        .map(|&(kind, batch, width, packed, _)| (kind, batch, width, packed))
+        .collect();
+    for &(kind, batch, width, packed, _) in &packed_shapes {
+        graphs.push(GraphDescriptor {
+            name: format!("{kind:?}-{batch}-{width}-{packed}"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            prefill_capacity: 0,
+            packed_token_capacity: packed,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+    }
+    let mut s = RequestScheduler::new([0; 32], limits, caps).unwrap();
+    s.prefill_graphs(&[512, 1024]).unwrap();
+    s.terminal_prefill_graphs(&[512, 1024]).unwrap();
+    s.packed_prefill_graphs(&catalog).unwrap();
+    s.measured_graph_durations(&graphs).unwrap();
+    for batch in [1, 2, 4] {
+        for kind in [
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Snapshot,
+            GraphKind::Resume,
+            GraphKind::Decode,
+        ] {
+            set_cost(&mut s, kind, batch, 1, MS);
+        }
+    }
+    set_cost(&mut s, GraphKind::Prefill, 1, 512, 5 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 512, 5 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 1024, 10 * MS);
+    set_cost(&mut s, GraphKind::TerminalPrefill, 1, 1024, 10 * MS);
+    for &(kind, batch, width, packed, nanos) in &packed_shapes {
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: packed,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: !kind.pipelines(),
+        };
+        s.costs.set_measured(&step, nanos);
+    }
+    let h0 = add(&mut s, 1, 1536, 16);
+    let h1 = add(&mut s, 2, 1536, 16);
+    let h2 = add(&mut s, 3, 1, 16);
+    assert_eq!((h0.slot, h1.slot, h2.slot), (0, 1, 2));
+    for h in [h0, h1, h2] {
+        initialize(&mut s, h);
+    }
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Prefill);
+    assert_eq!(plan.packed_token_capacity, 1024);
+    let planned_lanes: Vec<_> = plan
+        .lanes
+        .iter()
+        .map(|lane| (lane.request.slot, lane.tokens))
+        .collect();
+    assert_eq!(planned_lanes, vec![(0, 512), (1, 512)]);
+    assert_eq!(
+        plan.batch_capacity, 2,
+        "padded batch=4 packed prefill must be pruned when cohort and per-lane lengths match batch=2"
+    );
+    let narrow_offers = [(0, 512, 10.0, false), (1, 512, 10.0, false)];
+    let wide_offers = [
+        (0, 512, 10.0, false),
+        (1, 512, 10.0, false),
+        (129, 1, 0.1, false),
+    ];
+    let c_narrow =
+        RequestScheduler::select_packed_prefill_cohort(&narrow_offers, 130, 2, 1024, None).unwrap();
+    let c_wide =
+        RequestScheduler::select_packed_prefill_cohort(&wide_offers, 130, 4, 1024, None).unwrap();
+    assert_eq!(c_narrow.mask, c_wide.mask);
+    assert_eq!(c_narrow.lengths.len(), 130);
+    assert_eq!(c_narrow.lengths, c_wide.lengths);
 }
