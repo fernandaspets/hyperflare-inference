@@ -341,6 +341,29 @@ fn dp_ep_info(value: &Value) -> Option<(u64, u64, u64)> {
     Some((world, hetero, narrow))
 }
 
+fn format_split_speculative(split: &Value) -> String {
+    let prefix = if split["schedule"].as_str() == Some("both") {
+        "fused + split"
+    } else {
+        "split"
+    };
+    let wide = u64_of(&split["wide_ladders"]);
+    let narrow = u64_of(&split["narrow_ladders"]);
+    let ladders = if narrow > 0 {
+        format!("{wide} wide, {narrow} narrow ladders")
+    } else if wide == 1 {
+        "1 ladder".into()
+    } else {
+        format!("{wide} ladders")
+    };
+    let grammar_width = u64_of(&split["packed_grammar_width"]);
+    if grammar_width > 0 {
+        format!("{prefix} ({ladders}; packed grammar width {grammar_width})")
+    } else {
+        format!("{prefix} ({ladders})")
+    }
+}
+
 fn format_dp_ep_topology(world: u64, hetero: u64, narrow: u64) -> String {
     if narrow > 0 {
         return if hetero > 0 {
@@ -1018,6 +1041,12 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         "speculation",
         &if list(&speculation["widths"]).is_empty() {
             "disabled".into()
+        } else if let Some(split) = speculation.get("split").filter(|v| v.is_object()) {
+            format!(
+                "widths {} · {}",
+                list(&speculation["widths"]),
+                format_split_speculative(split),
+            )
         } else {
             format!("widths {}", list(&speculation["widths"]))
         },
@@ -1365,6 +1394,9 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                     thousands(u64_of(&speculation["token_capacity"]))
                 ),
             );
+            if let Some(split) = speculation.get("split").filter(|v| v.is_object()) {
+                canvas.row("schedule", &format_split_speculative(split));
+            }
         }
         canvas.close();
     }
@@ -2245,5 +2277,45 @@ mod tests {
                 .contains("DP4-EP4 (hetero recv 8,192, narrow<=32 fleet) · 4 independent KV pools"),
             "{dual_plain}"
         );
+    }
+
+    #[test]
+    fn speculation_panel_renders_split_schedule_and_omits_it_when_absent() {
+        let mut value = document();
+        let baseline = render(&value, 120, false);
+        assert!(!baseline.contains("packed grammar width"), "{baseline}");
+        assert!(!baseline.contains("ladders"), "{baseline}");
+
+        value["speculation"]["split"] = json!({
+            "schedule": "split",
+            "wide_ladders": 10,
+            "narrow_ladders": 9,
+            "proposal_graphs": 19,
+            "verify_graphs": 73,
+            "packed_grammar_width": 8,
+        });
+        let split_plain = render(&value, 120, false);
+        assert!(
+            split_plain.contains("widths 5, 3 · split (10 wide, 9 narrow ladders; packed grammar width 8)"),
+            "{split_plain}"
+        );
+        value["contract"] = json!({});
+        let contract_plain = render(&value, 120, false);
+        assert!(
+            contract_plain.contains("schedule")
+                && contract_plain.contains("split (10 wide, 9 narrow ladders; packed grammar width 8)"),
+            "{contract_plain}"
+        );
+
+        value["speculation"]["split"] = json!({
+            "schedule": "both",
+            "wide_ladders": 4,
+            "narrow_ladders": 0,
+            "proposal_graphs": 4,
+            "verify_graphs": 12,
+        });
+        let both_plain = render(&value, 120, false);
+        assert!(both_plain.contains("fused + split (4 ladders)"), "{both_plain}");
+        assert!(!both_plain.contains("packed grammar width"), "{both_plain}");
     }
 }
