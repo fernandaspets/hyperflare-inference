@@ -1264,3 +1264,310 @@ fn packed_grammar_rows_upload_neutralize_unconstrained_and_invalidate_cache_on_e
         .collect();
     assert_eq!(pg_after_invalidate.len(), 2);
 }
+
+#[test]
+fn unbound_split_verify_preserves_2d_grammar_mask_while_bound_split_verify_neutralizes_it() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    use crate::model::contract::{InputIndexing, ValueBinding, ValueSource};
+
+    let mut config = config();
+    config.speculative_widths = (1..=8).collect();
+    config.speculative_token_capacity = 16;
+    let mut manifest = manifest(&config);
+    manifest
+        .graphs
+        .retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    config
+        .contract
+        .graphs
+        .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+
+    let slots = manifest.request_capacity();
+    let vocab_words = config.contract.vocabulary.div_ceil(32);
+    let mut next_addr = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(4096);
+    let mut next_host = manifest.input_frame_bytes.next_multiple_of(8);
+    let mut add_buf = |name: &str, dtype: Dtype, shape: Vec<usize>, host: bool| -> Option<InputBinding> {
+        let mut strides = vec![1usize; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+        let nbytes = shape.iter().product::<usize>() * dtype.size();
+        manifest.buffers.push(BufferDescriptor {
+            name: name.into(),
+            address: next_addr,
+            nbytes,
+            dtype,
+            shape,
+            strides,
+        });
+        next_addr = (next_addr + nbytes).next_multiple_of(4096);
+        if host {
+            let offset = next_host.next_multiple_of(dtype.size());
+            next_host = (offset + nbytes).next_multiple_of(8);
+            manifest.input_frame_bytes = next_host;
+            Some(InputBinding {
+                buffer_name: name.into(),
+                host_offset: offset,
+                nbytes,
+            })
+        } else {
+            None
+        }
+    };
+    let prefix_binding = add_buf("speculative_prefix_limits", Dtype::Int32, vec![slots], true).unwrap();
+    let _ = add_buf("proposal_confidence", Dtype::Float32, vec![2, slots, 7], false);
+    let _ = add_buf("packed_grammar_drafts", Dtype::Int32, vec![slots, 7], false);
+    let mask_binding = add_buf("packed_grammar_mask", Dtype::Int32, vec![slots, 8, vocab_words], true).unwrap();
+
+    let template_for = |batch: usize| {
+        let g = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == batch && g.token_capacity == 1)
+            .unwrap()
+            .clone();
+        let sem = config.contract.graph(&g.name).unwrap().clone();
+        (g, sem)
+    };
+    let (tpl1, sem1) = template_for(1);
+    let (tpl2, sem2) = template_for(2);
+    let make_bindings = |tpl: &crate::execution::GraphDescriptor, with_mask: bool| {
+        let mut b: Vec<_> = tpl
+            .input_bindings
+            .iter()
+            .filter(|b| b.buffer_name != "query_lengths")
+            .cloned()
+            .collect();
+        b.push(prefix_binding.clone());
+        if with_mask {
+            b.push(mask_binding.clone());
+        }
+        b
+    };
+    let make_sem = |tpl_sem: &crate::model::contract::GraphContract, name: &str| {
+        let mut s = tpl_sem.clone();
+        s.graph = name.into();
+        s.inputs.retain(|i| i.source != ValueSource::QueryLength);
+        s.inputs.push(ValueBinding {
+            buffer: "speculative_prefix_limits".into(),
+            source: ValueSource::SpeculativePrefixLimit,
+            indexing: InputIndexing::SubmissionRow,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+        s
+    };
+
+    // B=1 ladder binds packed_grammar_mask on verify; B=2 ladder does NOT bind packed_grammar_mask.
+    let prop1_idx = manifest.graphs.len();
+    let mut prop1 = tpl1.clone();
+    prop1.name = "packed-proposal1x8-drafts7".into();
+    prop1.token_capacity = 8;
+    prop1.draft_tokens = 7;
+    prop1.packed_token_capacity = 1;
+    prop1.confidence_width = 7;
+    prop1.input_bindings = make_bindings(&tpl1, false);
+    manifest.graphs.push(prop1);
+    config.contract.graphs.push(make_sem(&sem1, "packed-proposal1x8-drafts7"));
+
+    let verify1_bound_idx = manifest.graphs.len();
+    let mut verify1 = tpl1.clone();
+    verify1.name = "packed-verify1x8-drafts7-tokens8".into();
+    verify1.token_capacity = 8;
+    verify1.draft_tokens = 7;
+    verify1.packed_token_capacity = 8;
+    verify1.confidence_width = 0;
+    verify1.input_bindings = make_bindings(&tpl1, true);
+    manifest.graphs.push(verify1);
+    config.contract.graphs.push(make_sem(&sem1, "packed-verify1x8-drafts7-tokens8"));
+
+    let prop2_unbound_idx = manifest.graphs.len();
+    let mut prop2 = tpl2.clone();
+    prop2.name = "packed-proposal2x8-drafts7".into();
+    prop2.token_capacity = 8;
+    prop2.draft_tokens = 7;
+    prop2.packed_token_capacity = 2;
+    prop2.confidence_width = 7;
+    prop2.input_bindings = make_bindings(&tpl2, false);
+    manifest.graphs.push(prop2);
+    config.contract.graphs.push(make_sem(&sem2, "packed-proposal2x8-drafts7"));
+
+    let verify2_unbound_idx = manifest.graphs.len();
+    let mut verify2 = tpl2.clone();
+    verify2.name = "packed-verify2x8-drafts7-tokens8".into();
+    verify2.token_capacity = 8;
+    verify2.draft_tokens = 7;
+    verify2.packed_token_capacity = 8;
+    verify2.confidence_width = 0;
+    verify2.input_bindings = make_bindings(&tpl2, false);
+    manifest.graphs.push(verify2);
+    config.contract.graphs.push(make_sem(&sem2, "packed-verify2x8-drafts7-tokens8"));
+
+    for (idx, g) in manifest.graphs.iter_mut().enumerate() {
+        g.handle = idx + 1;
+    }
+
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        crate::model::scheduler_capabilities_with_manifest(&config, &manifest).unwrap(),
+    )
+    .unwrap();
+    let handle = scheduler
+        .admit(RequestSpec {
+            prompt_logprobs: false,
+            message_boundaries: Vec::new(),
+            prompt: vec![10u32; 8],
+            conditioning: Vec::new(),
+            max_new_tokens: 16,
+            grammar_constrained: true,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut slot_mask = vec![0i32; vocab_words];
+    slot_mask[0] = 0b1010;
+    let mut admissions: Vec<Option<Admission>> =
+        (0..config.limits.max_active).map(|_| None).collect();
+    admissions[handle.slot as usize] = Some(Admission {
+        prompt_logprobs: false,
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 16,
+        prompt: vec![10u32; 8],
+        data: PromptData {
+            positions: (0..8).map(|i| [i; 3]).collect(),
+            vision_token_indices: vec![-1; 8],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Masked(slot_mask),
+        ignore_eos: true,
+    });
+
+    // 1. Bound B=1 SplitProposal + SplitVerify neutralize 2-D sampling_grammar_mask.
+    let step1 = crate::scheduler::ScheduledStep {
+        draft_tokens: 7,
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        token_capacity: 8,
+        packed_token_capacity: 8,
+        mixed: None,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: handle,
+            start_position: 8,
+            tokens: 8,
+        }],
+        requires_feedback: true,
+    };
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &step1,
+        &admissions,
+        prop1_idx,
+        &[],
+    )
+    .unwrap();
+    let prop1_2d = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "sampling_grammar_mask")
+        .expect("bound ladder SplitProposal must neutralize 2-D sampling_grammar_mask");
+    assert!(prop1_2d.bytes.iter().all(|&b| b == 0xff));
+
+    let row_mask = vec![0x55i32; 8 * vocab_words];
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &step1,
+        &admissions,
+        verify1_bound_idx,
+        &[crate::model::PackedGrammarRow {
+            row: 0,
+            mask: &row_mask,
+        }],
+    )
+    .unwrap();
+    assert!(
+        inputs
+            .uploads()
+            .into_iter()
+            .any(|u| u.buffer == "packed_grammar_mask")
+    );
+
+    // 2. Immediately packing unbound B=2 SplitVerify (while neutral 2-D cache is hot) MUST
+    //    restore the constrained 2-D sampling_grammar_mask instead of leaving it at -1i32.
+    let step2 = crate::scheduler::ScheduledStep {
+        draft_tokens: 7,
+        kind: GraphKind::Speculative,
+        batch_capacity: 2,
+        token_capacity: 8,
+        packed_token_capacity: 8,
+        mixed: None,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: handle,
+            start_position: 8,
+            tokens: 1,
+        }],
+        requires_feedback: true,
+    };
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &step2,
+        &admissions,
+        verify2_unbound_idx,
+        &[],
+    )
+    .unwrap();
+    let verify2_2d = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "sampling_grammar_mask")
+        .expect("unbound SplitVerify must restore constrained 2-D sampling_grammar_mask");
+    assert_eq!(
+        i32::from_le_bytes(verify2_2d.bytes[..4].try_into().unwrap()),
+        0b1010,
+        "unbound SplitVerify must upload real constrained 2-D mask, not -1i32"
+    );
+    assert!(
+        inputs
+            .uploads()
+            .into_iter()
+            .all(|u| u.buffer != "packed_grammar_mask")
+    );
+
+    // 3. Unbound B=2 SplitProposal must also preserve constrained 2-D sampling_grammar_mask.
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &step2,
+        &admissions,
+        prop2_unbound_idx,
+        &[],
+    )
+    .unwrap();
+    let prop2_2d = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "sampling_grammar_mask")
+        .expect("unbound SplitProposal must upload constrained 2-D sampling_grammar_mask");
+    assert_eq!(
+        i32::from_le_bytes(prop2_2d.bytes[..4].try_into().unwrap()),
+        0b1010
+    );
+}

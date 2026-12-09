@@ -3289,6 +3289,7 @@ mod tests {
         fail_rank_at_wave: Option<(usize, usize)>,
         fail_proposal_rank: Option<(usize, bool)>,
         prefill_gpu_ns_by_rank: Option<Vec<u64>>,
+        emit_forbidden_token_when_unmasked: Option<u32>,
         multi_token_grammar_verifies: AtomicUsize,
         zero_live_packed_verifies: AtomicUsize,
     }
@@ -3307,6 +3308,7 @@ mod tests {
                 fail_rank_at_wave: None,
                 fail_proposal_rank: None,
                 prefill_gpu_ns_by_rank: None,
+                emit_forbidden_token_when_unmasked: None,
                 multi_token_grammar_verifies: AtomicUsize::new(0),
                 zero_live_packed_verifies: AtomicUsize::new(0),
             }
@@ -3319,6 +3321,11 @@ mod tests {
 
         fn with_prefill_gpu_ns_by_rank(mut self, ns: Vec<u64>) -> Self {
             self.prefill_gpu_ns_by_rank = Some(ns);
+            self
+        }
+
+        fn with_forbidden_probe(mut self, token: u32) -> Self {
+            self.emit_forbidden_token_when_unmasked = Some(token);
             self
         }
 
@@ -3781,11 +3788,21 @@ mod tests {
                             cap
                         ];
                         let mut draft_rows = vec![vec![0i32; drafts]; graph.batch_capacity];
+                        let proposal_binds_packed_mask = self.manifest.graphs.iter().any(|cand| {
+                            self.manifest.speculative_role(cand)
+                                == Some(SpeculativeRole::SplitVerify)
+                                && cand.is_narrow() == graph.is_narrow()
+                                && cand.sampling_mode == graph.sampling_mode
+                                && cand.batch_capacity == graph.batch_capacity
+                                && cand.token_capacity == graph.token_capacity
+                                && cand.draft_tokens == graph.draft_tokens
+                                && cand.binds_packed_grammar_mask()
+                        });
                         for row in 0..live_rows {
                             let slot = slots[row] as usize;
                             let (_gen_id, _consumed, generated, _max_new, eos, is_gram) =
                                 self.slots[slot];
-                            if is_gram && self.packed_grammar_layout.is_some() {
+                            if is_gram && proposal_binds_packed_mask {
                                 let smask =
                                     &self.slot_mask[slot * self.words..(slot + 1) * self.words];
                                 assert!(
@@ -3923,11 +3940,18 @@ mod tests {
                             };
                             let smask =
                                 &self.slot_mask[slot * self.words..(slot + 1) * self.words];
-                            if is_gram && binds_packed_mask {
-                                assert!(
-                                    smask.iter().all(|&w| w == -1),
-                                    "SplitVerify with packed_grammar must neutralize 2D sampling_grammar_mask"
-                                );
+                            if is_gram {
+                                if binds_packed_mask {
+                                    assert!(
+                                        smask.iter().all(|&w| w == -1),
+                                        "SplitVerify with packed_grammar must neutralize 2D sampling_grammar_mask"
+                                    );
+                                } else {
+                                    assert!(
+                                        smask.iter().any(|&w| w != -1),
+                                        "SplitVerify without packed_grammar_mask must preserve constrained 2D sampling_grammar_mask"
+                                    );
+                                }
                             }
                             let layout = self.packed_grammar_layout;
                             let mut emitted = Vec::with_capacity(row_cap);
@@ -3969,7 +3993,15 @@ mod tests {
                                         Self::mask_allows(pos_mask, want),
                                         "packed_grammar_mask rejected expected grammar token {want} at pos={pos} generated={generated}"
                                     );
-                                    want
+                                    if let Some(forbidden) =
+                                        self.fabric.emit_forbidden_token_when_unmasked
+                                        && forbidden != want
+                                        && Self::mask_allows(pos_mask, forbidden)
+                                    {
+                                        forbidden
+                                    } else {
+                                        want
+                                    }
                                 } else {
                                     b'A' as u32 + ((generated as u32 + pos as u32) % 26)
                                 };
@@ -10116,6 +10148,123 @@ mod tests {
                 );
             }
         }
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_narrow_unbound_split_verify_preserves_2d_sampling_grammar_mask() {
+        let (config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+        // Strip packed_grammar_mask from Narrow split verifiers while keeping it bound on
+        // Wide split verifiers (valid per catalog::validate).
+        for graph in &mut manifest.graphs {
+            if graph.is_narrow() {
+                graph
+                    .input_bindings
+                    .retain(|b| b.buffer_name != "packed_grammar_mask");
+            }
+        }
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024).with_forbidden_probe(65));
+        let mut grammar_target: Vec<u32> = b"{\"status\":\"ok\"}"
+            .iter()
+            .map(|&b| b as u32)
+            .collect();
+        grammar_target.push(256);
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(
+                config.clone(),
+                manifest,
+                frontend,
+                fabric.clone(),
+                grammar_target,
+            );
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        let tok = byte_tokenizer();
+        let compiler =
+            GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "status": { "const": "ok" } },
+            "required": ["status"],
+            "additionalProperties": false
+        });
+        let matcher_narrow = compiler.compile_json_schema(&schema).unwrap();
+
+        // Co-schedule 1 plain lane + 1 grammar-constrained lane in Narrow mode so
+        // narrow-packed-verify2x8* executes without packed_grammar_mask bound.
+        let (inc_plain, stream_plain) =
+            make_dual_incoming(plain_prompt(vec![70, 71, 72, 73], 12, None), metrics.clone());
+        let (inc_gram, stream_gram) = make_dual_incoming(
+            plain_prompt(vec![74, 75, 76, 77], 32, Some(matcher_narrow)),
+            metrics.clone(),
+        );
+        dual_ingress.try_enqueue(vec![inc_plain]).unwrap();
+        dual_ingress.try_enqueue(vec![inc_gram]).unwrap();
+        coordinator.wake_all();
+
+        let (plain_toks, _, _, _) = drain_generation(stream_plain);
+        assert_eq!(plain_toks.len(), 12);
+        let (gram_toks, _, gram_reason, _) = drain_generation(stream_gram);
+        assert_eq!(gram_reason, "stop");
+        let gram_out: String = gram_toks
+            .iter()
+            .filter(|&&t| t < 256)
+            .map(|&t| t as u8 as char)
+            .collect();
+        assert_eq!(gram_out, "{\"status\":\"ok\"}");
+        assert_eq!(gram_toks.last().copied(), Some(256));
+        assert!(
+            fabric
+                .launches()
+                .iter()
+                .any(|(_, name, _, is_narrow, _)| *is_narrow && name.starts_with("narrow-packed-verify2x8")),
+            "expected narrow-packed-verify2x8* to execute with co-scheduled grammar lane"
+        );
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Follow with a Wide burst (> narrow_lanes = 2) to prove Wide packed-verify* still
+        // neutralizes 2-D sampling_grammar_mask and runs multi-token packed_grammar_mask.
+        fabric.clear_launches();
+        let mut burst_streams = Vec::new();
+        for i in 0..3u32 {
+            let prompt: Vec<u32> = (0..10).map(|k| 80 + i * 17 + (k % 7)).collect();
+            let matcher = (i == 0).then(|| compiler.compile_json_schema(&schema).unwrap());
+            let (inc, stream) = make_dual_incoming(
+                plain_prompt(prompt, if i == 0 { 32 } else { 10 }, matcher),
+                metrics.clone(),
+            );
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            burst_streams.push((i == 0, stream));
+        }
+        coordinator.wake_all();
+        for (is_gram, stream) in burst_streams {
+            let (toks, _, reason, _) = drain_generation(stream);
+            if is_gram {
+                assert_eq!(reason, "stop");
+                let out: String = toks
+                    .iter()
+                    .filter(|&&t| t < 256)
+                    .map(|&t| t as u8 as char)
+                    .collect();
+                assert_eq!(out, "{\"status\":\"ok\"}");
+            } else {
+                assert_eq!(toks.len(), 10);
+            }
+        }
+        assert!(
+            fabric.multi_token_grammar_verifies.load(Ordering::Relaxed) >= 1,
+            "Wide bound packed-verify* must still emit multi-token packed-grammar steps"
+        );
 
         stop.store(true, Ordering::Release);
         coordinator.wake_all();

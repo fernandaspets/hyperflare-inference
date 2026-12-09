@@ -35,6 +35,7 @@ struct BoundGraph {
     kind: GraphKind,
     role: Option<SpeculativeRole>,
     binds_packed_grammar_mask: bool,
+    neutralizes_slot_grammar: bool,
     batch: usize,
     tokens: usize,
     packed_tokens: usize,
@@ -329,12 +330,28 @@ impl Inputs {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let role = manifest.speculative_role(graph);
+                let binds_packed_grammar_mask = graph.binds_packed_grammar_mask();
+                let neutralizes_slot_grammar = match role {
+                    Some(SpeculativeRole::SplitVerify) => binds_packed_grammar_mask,
+                    Some(SpeculativeRole::SplitProposal) => manifest.graphs.iter().any(|candidate| {
+                        manifest.speculative_role(candidate) == Some(SpeculativeRole::SplitVerify)
+                            && candidate.is_narrow() == graph.is_narrow()
+                            && candidate.sampling_mode == graph.sampling_mode
+                            && candidate.batch_capacity == graph.batch_capacity
+                            && candidate.token_capacity == graph.token_capacity
+                            && candidate.draft_tokens == graph.draft_tokens
+                            && candidate.binds_packed_grammar_mask()
+                    }),
+                    _ => false,
+                };
                 Ok(BoundGraph {
                     semantics: semantics.clone(),
                     inputs,
                     kind: graph.kind,
-                    role: manifest.speculative_role(graph),
-                    binds_packed_grammar_mask: graph.binds_packed_grammar_mask(),
+                    role,
+                    binds_packed_grammar_mask,
+                    neutralizes_slot_grammar,
                     drafts: graph.draft_tokens,
                     batch: graph.batch_capacity,
                     tokens: graph.token_capacity,
@@ -629,11 +646,7 @@ impl Inputs {
             frame.step,
             "submission has no resolved packing plan",
         )?;
-        let neutralize_slot_grammar = self.contract.packed_grammar.is_some()
-            && matches!(
-                graph.role,
-                Some(SpeculativeRole::SplitProposal | SpeculativeRole::SplitVerify)
-            );
+        let neutralize_slot_grammar = graph.neutralizes_slot_grammar;
         if graph.kind.is_prefill() && graph.batch >= 2 {
             let mut total_tokens = 0usize;
             for lane in &frame.step.lanes {
