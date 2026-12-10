@@ -1629,3 +1629,32 @@ fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
     assert!(cache.checkpoint(fresh).is_ok());
     assert!(cache.checkpoint(chain_head).is_ok());
 }
+
+#[test]
+fn matching_prefix_lengths_and_lookup_at_resolve_exact_ready_ancestors() {
+    let mut cache = cache();
+    let hist = history(3, 100);
+    let p64 = created(&mut cache, &hist, &proposal(None, 64, &[0], 0, 0));
+    let p120 = created(&mut cache, &hist, &proposal(Some(p64), 120, &[], 1, 0));
+    let _pending_p140 = created(&mut cache, &hist, &proposal(Some(p120), 140, &[1], 2, 5));
+    // Unrelated prefix in another bucket must not appear in matching lengths or lookup.
+    let other = history(2, 5000);
+    let _other_p64 = created(&mut cache, &other, &proposal(None, 64, &[2], 3, 0));
+
+    assert_eq!(cache.matching_prefix_lengths(&hist).unwrap(), vec![64, 120]);
+    assert_eq!(cache.lookup(&hist).unwrap().checkpoint, Some(p120));
+
+    let at_64 = cache.lookup_at(&hist, 64).unwrap();
+    assert_eq!(at_64.checkpoint, Some(p64));
+    assert_eq!(at_64.consumed_tokens, 64);
+    assert_eq!(at_64.pages, vec![PageId(0)]);
+
+    let at_120 = cache.lookup_at(&hist, 120).unwrap();
+    assert_eq!(at_120.checkpoint, Some(p120));
+    assert_eq!(at_120.consumed_tokens, 120);
+
+    // Pending (unready) checkpoint and absent/zero lengths resolve to default empty Lookup.
+    assert_eq!(cache.lookup_at(&hist, 140).unwrap(), Lookup::default());
+    assert_eq!(cache.lookup_at(&hist, 96).unwrap(), Lookup::default());
+    assert_eq!(cache.lookup_at(&hist, 0).unwrap(), Lookup::default());
+}

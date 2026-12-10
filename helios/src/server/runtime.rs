@@ -2881,11 +2881,11 @@ impl<'a> Worker<'a> {
                 .plan_admission_with_core_parameters(&spec, &incoming.prompt.core_parameters)
         };
         let local_proposal = match &plan_result {
-            Ok(plan) => Ok(plan.has_prefix_hit().then_some(plan.resident_tokens())),
+            Ok(plan) => self.scheduler.matching_prefix_lengths_for_plan(plan),
             Err(error) => Err(error.clone()),
         };
-        let use_prefix = match coordinator.agree_narrow_prefix(rank, local_proposal)? {
-            NarrowPrefixConsensus::Admit { use_prefix } => use_prefix,
+        let common_prefix = match coordinator.agree_narrow_prefix(rank, local_proposal)? {
+            NarrowPrefixConsensus::Admit { common_prefix } => common_prefix,
             NarrowPrefixConsensus::Rejected(error) => {
                 incoming.reject_admission(error);
                 return Ok(NarrowAdmitOutcome::Rejected);
@@ -2899,6 +2899,19 @@ impl<'a> Worker<'a> {
             }
         };
         let mut plan = plan_result.expect("Admit consensus guarantees local plan succeeded");
+        if let Some(target_prefix) = common_prefix {
+            if plan.resident_tokens() != target_prefix
+                && let Err(err) = self
+                    .scheduler
+                    .retarget_admission_plan_prefix(&mut plan, target_prefix)
+            {
+                coordinator.abort(err.clone());
+                return Err(err);
+            }
+        } else {
+            plan.clear_lookup();
+        }
+        let use_prefix = common_prefix.is_some() && plan.has_prefix_hit();
         let expected_prefix = plan.resident_tokens();
         let mut cold_retry = if use_prefix {
             let mut cold_plan = plan.clone();
@@ -3130,7 +3143,7 @@ impl<'a> Worker<'a> {
             Ok((selected_images, request_admission, parked))
         })();
         let local_setup = match &setup {
-            Ok(_) => Ok(None),
+            Ok(_) => Ok(Vec::new()),
             Err(error) => Err(error.clone()),
         };
         match coordinator.agree_narrow_prefix(rank, local_setup)? {

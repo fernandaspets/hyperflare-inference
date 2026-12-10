@@ -2335,6 +2335,28 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// Returns all ready GPU checkpoint consumed-token lengths matching `plan`'s history,
+    /// sorted ascending with no duplicates.
+    #[cfg(feature = "server")]
+    pub(crate) fn matching_prefix_lengths_for_plan(&self, plan: &AdmissionPlan) -> Result<Vec<u64>> {
+        if !plan.has_prefix_hit() {
+            return Ok(Vec::new());
+        }
+        self.cache.matching_prefix_lengths(&plan.history)
+    }
+
+    /// Retargets `plan`'s GPU lookup to an exact agreed resident checkpoint length, or clears
+    /// the lookup when `consumed_tokens == 0` or no ready checkpoint exists at that length.
+    #[cfg(feature = "server")]
+    pub(crate) fn retarget_admission_plan_prefix(
+        &self,
+        plan: &mut AdmissionPlan,
+        consumed_tokens: u64,
+    ) -> Result<()> {
+        plan.lookup = self.cache.lookup_at(&plan.history, consumed_tokens)?;
+        Ok(())
+    }
+
     fn free_slot(&self) -> Result<usize> {
         self.slots
             .iter()

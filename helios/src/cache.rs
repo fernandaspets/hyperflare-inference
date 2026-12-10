@@ -572,11 +572,15 @@ impl PrefixCheckpointCache {
 
     pub fn lookup(&self, history: &PrefixHistory) -> Result<Lookup> {
         self.history_matches(history)?;
+        let max_tokens = history.token_count();
         let selected = self
             .nodes
             .values()
             .filter(|node| {
-                node.ready && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
+                node.ready
+                    && node.prefix.consumed_tokens <= max_tokens
+                    && history.bucket_at(node.prefix.consumed_tokens) == Some(node.bucket)
+                    && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
             })
             .max_by_key(|node| node.prefix.consumed_tokens)
             .map(|node| node.id);
@@ -592,6 +596,55 @@ impl PrefixCheckpointCache {
                 })
             }
         }
+    }
+
+    /// Returns all ready resident checkpoint consumed-token lengths matching `history`,
+    /// sorted ascending with no duplicates.
+    pub fn matching_prefix_lengths(&self, history: &PrefixHistory) -> Result<Vec<u64>> {
+        self.history_matches(history)?;
+        let max_tokens = history.token_count();
+        let mut lengths: Vec<u64> = self
+            .nodes
+            .values()
+            .filter(|node| {
+                node.ready
+                    && node.prefix.consumed_tokens > 0
+                    && node.prefix.consumed_tokens <= max_tokens
+                    && history.bucket_at(node.prefix.consumed_tokens) == Some(node.bucket)
+                    && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
+            })
+            .map(|node| node.prefix.consumed_tokens)
+            .collect();
+        lengths.sort_unstable();
+        lengths.dedup();
+        Ok(lengths)
+    }
+
+    /// Resolves the ready resident checkpoint matching `history` at the exact
+    /// `consumed_tokens` length, or returns [`Lookup::default()`] if none is ready.
+    pub fn lookup_at(&self, history: &PrefixHistory, consumed_tokens: u64) -> Result<Lookup> {
+        self.history_matches(history)?;
+        if consumed_tokens == 0 {
+            return Ok(Lookup::default());
+        }
+        let Some(key) = history.key_at(consumed_tokens) else {
+            return Ok(Lookup::default());
+        };
+        let Some(&id) = self.prefixes.get(&key) else {
+            return Ok(Lookup::default());
+        };
+        let Some(node) = self.nodes.get(&id) else {
+            return Ok(Lookup::default());
+        };
+        if !node.ready {
+            return Ok(Lookup::default());
+        }
+        Ok(Lookup {
+            checkpoint: Some(id),
+            consumed_tokens: node.prefix.consumed_tokens,
+            pages: self.page_chain(id)?,
+            snapshot: Some(node.snapshot),
+        })
     }
 
     pub fn page_chain(&self, id: CheckpointId) -> Result<Vec<PageId>> {

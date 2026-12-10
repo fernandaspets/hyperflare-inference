@@ -1178,9 +1178,9 @@ pub(crate) enum NarrowCommitConsensus {
 /// [`DpEpCoordinator::agree_narrow_prefix`].
 #[derive(Clone, Debug)]
 pub(crate) enum NarrowPrefixConsensus {
-    /// Every rank succeeded; `use_prefix` is true only when every rank matched a resident
-    /// checkpoint at the exact same nonzero consumed token length.
-    Admit { use_prefix: bool },
+    /// Every rank succeeded; `common_prefix` is the greatest nonzero consumed token length
+    /// resident on every rank, or `None` when ranks share no common resident checkpoint.
+    Admit { common_prefix: Option<u64> },
     /// No rank hit a fatal error, and at least one rank returned `AdmissionError::Capacity`.
     CapacityDeferred,
     /// At least one rank returned a non-capacity admission/setup error (lowest rank wins).
@@ -1402,7 +1402,7 @@ struct CoordState {
     narrow_decision: Option<(u64, NarrowCycleDecision)>,
     prefix_generation: u64,
     prefix_arrived: usize,
-    prefix_entries: Vec<Option<std::result::Result<Option<u64>, crate::Error>>>,
+    prefix_entries: Vec<Option<std::result::Result<Vec<u64>, crate::Error>>>,
     prefix_consensus: Option<NarrowPrefixConsensus>,
     commit_generation: u64,
     commit_arrived: usize,
@@ -1860,12 +1860,14 @@ impl DpEpCoordinator {
     ///
     /// Rejects duplicate rank arrivals within one generation. Non-capacity errors take
     /// precedence over `AdmissionError::Capacity` (lowest rank wins) so the owning rank always
-    /// emits a deterministic rejection even when only a shadow rank fails. `use_prefix` is
-    /// `true` only when every rank succeeded with the exact same nonzero consumed length.
+    /// emits a deterministic rejection even when only a shadow rank fails. When every rank
+    /// succeeds, intersects their resident matching prefix lengths to select the greatest
+    /// common nonzero prefix length resident on every rank (`common_prefix`), or `None` when
+    /// no common resident prefix exists.
     pub fn agree_narrow_prefix(
         &self,
         rank: usize,
-        local: std::result::Result<Option<u64>, crate::Error>,
+        local: std::result::Result<Vec<u64>, crate::Error>,
     ) -> Result<NarrowPrefixConsensus> {
         if rank >= self.catalog.world_size {
             return Err("DP-EP rank index out of range".into());
@@ -1883,7 +1885,7 @@ impl DpEpCoordinator {
         state.prefix_entries[rank] = Some(local);
         state.prefix_arrived += 1;
         if state.prefix_arrived == self.catalog.world_size {
-            let entries: Vec<std::result::Result<Option<u64>, crate::Error>> = state
+            let entries: Vec<std::result::Result<Vec<u64>, crate::Error>> = state
                 .prefix_entries
                 .iter_mut()
                 .map(|slot| slot.take().unwrap())
@@ -1899,14 +1901,26 @@ impl DpEpCoordinator {
             } else if entries.iter().any(Result::is_err) {
                 NarrowPrefixConsensus::CapacityDeferred
             } else {
-                let first = entries.first().and_then(|e| e.as_ref().ok().copied().flatten());
-                let use_prefix = first.is_some_and(|len| {
-                    len > 0
-                        && entries
-                            .iter()
-                            .all(|e| matches!(e, Ok(Some(consumed)) if *consumed == len))
-                });
-                NarrowPrefixConsensus::Admit { use_prefix }
+                let mut lists: Vec<Vec<u64>> = entries
+                    .into_iter()
+                    .map(|e| {
+                        let mut v = e.expect("fatal and capacity errors already handled");
+                        v.retain(|&len| len > 0);
+                        v.sort_unstable();
+                        v.dedup();
+                        v
+                    })
+                    .collect();
+                let common_prefix = if lists.iter().any(Vec::is_empty) {
+                    None
+                } else {
+                    let first = lists.swap_remove(0);
+                    first
+                        .into_iter()
+                        .rev()
+                        .find(|len| lists.iter().all(|other| other.binary_search(len).is_ok()))
+                };
+                NarrowPrefixConsensus::Admit { common_prefix }
             };
             state.prefix_consensus = Some(consensus.clone());
             state.prefix_arrived = 0;
@@ -3604,10 +3618,10 @@ mod tests {
         assert_eq!(coord.mode(), ExecutionMode::Narrow);
         let stop = Arc::new(AtomicBool::new(false));
 
-        // 1. Prefix consensus succeeds only on unanimous identical nonzero consumed length,
-        //    prefers non-capacity errors over CapacityDeferred, and reports CapacityDeferred.
+        // 1. Prefix consensus selects the greatest common nonzero resident prefix length across
+        //    all ranks, prefers non-capacity errors over CapacityDeferred, and reports CapacityDeferred.
         let run_prefix =
-            |entries: [std::result::Result<Option<u64>, crate::Error>; 4]| -> NarrowPrefixConsensus {
+            |entries: [std::result::Result<Vec<u64>, crate::Error>; 4]| -> NarrowPrefixConsensus {
                 let mut handles = Vec::new();
                 for (rank, entry) in entries.into_iter().enumerate() {
                     let c = coord.clone();
@@ -3617,40 +3631,71 @@ mod tests {
                 }
                 let out: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
                 let tag = |x: &NarrowPrefixConsensus| match x {
-                    NarrowPrefixConsensus::Admit { use_prefix } => (0u8, *use_prefix, String::new()),
-                    NarrowPrefixConsensus::CapacityDeferred => (1, false, String::new()),
-                    NarrowPrefixConsensus::Rejected(e) => (2, false, e.to_string()),
+                    NarrowPrefixConsensus::Admit { common_prefix } => {
+                        (0u8, *common_prefix, String::new())
+                    }
+                    NarrowPrefixConsensus::CapacityDeferred => (1, None, String::new()),
+                    NarrowPrefixConsensus::Rejected(e) => (2, None, e.to_string()),
                 };
                 assert!(out.windows(2).all(|w| tag(&w[0]) == tag(&w[1])));
                 out.into_iter().next().unwrap()
             };
         assert!(matches!(
-            run_prefix([Ok(Some(512)), Ok(Some(512)), Ok(Some(512)), Ok(Some(512))]),
-            NarrowPrefixConsensus::Admit { use_prefix: true }
+            run_prefix([
+                Ok(vec![512]),
+                Ok(vec![512]),
+                Ok(vec![512]),
+                Ok(vec![512]),
+            ]),
+            NarrowPrefixConsensus::Admit {
+                common_prefix: Some(512)
+            }
+        ));
+        // Greatest common ancestor: 1 rank has a deeper Wide-warmed checkpoint (768) while all
+        // 4 ranks share the system-prompt checkpoint (512) -> agree on Some(512) instead of None.
+        assert!(matches!(
+            run_prefix([
+                Ok(vec![512, 768]),
+                Ok(vec![512]),
+                Ok(vec![256, 512]),
+                Ok(vec![512, 640]),
+            ]),
+            NarrowPrefixConsensus::Admit {
+                common_prefix: Some(512)
+            }
         ));
         assert!(matches!(
-            run_prefix([Ok(None), Ok(Some(512)), Ok(None), Ok(None)]),
-            NarrowPrefixConsensus::Admit { use_prefix: false }
-        ));
-        assert!(matches!(
-            run_prefix([Ok(Some(256)), Ok(Some(512)), Ok(Some(512)), Ok(Some(512))]),
-            NarrowPrefixConsensus::Admit { use_prefix: false }
+            run_prefix([Ok(vec![]), Ok(vec![512]), Ok(vec![]), Ok(vec![])]),
+            NarrowPrefixConsensus::Admit {
+                common_prefix: None
+            }
         ));
         assert!(matches!(
             run_prefix([
-                Ok(Some(512)),
+                Ok(vec![256]),
+                Ok(vec![512]),
+                Ok(vec![512]),
+                Ok(vec![512]),
+            ]),
+            NarrowPrefixConsensus::Admit {
+                common_prefix: None
+            }
+        ));
+        assert!(matches!(
+            run_prefix([
+                Ok(vec![512]),
                 Err(crate::Error::admission(crate::AdmissionError::Capacity, "full")),
-                Ok(Some(512)),
-                Ok(Some(512)),
+                Ok(vec![512]),
+                Ok(vec![512]),
             ]),
             NarrowPrefixConsensus::CapacityDeferred
         ));
         assert!(matches!(
             run_prefix([
-                Ok(Some(512)),
+                Ok(vec![512]),
                 Err(crate::Error::admission(crate::AdmissionError::Capacity, "full")),
                 Err(crate::Error::admission(crate::AdmissionError::Invalid, "bad")),
-                Ok(Some(512)),
+                Ok(vec![512]),
             ]),
             NarrowPrefixConsensus::Rejected(crate::Error::Admission(crate::AdmissionError::Invalid(_)))
         ));
@@ -3776,7 +3821,7 @@ mod tests {
         {
             let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
             let c0 = coord.clone();
-            let t0 = std::thread::spawn(move || c0.agree_narrow_prefix(0, Ok(Some(64))));
+            let t0 = std::thread::spawn(move || c0.agree_narrow_prefix(0, Ok(vec![64])));
             for _ in 0..200 {
                 if coord.state.lock().unwrap().prefix_arrived == 1 {
                     break;
@@ -3784,12 +3829,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(
-                coord.agree_narrow_prefix(0, Ok(Some(64))).is_err(),
+                coord.agree_narrow_prefix(0, Ok(vec![64])).is_err(),
                 "duplicate agree_narrow_prefix must fail"
             );
             assert!(matches!(
-                coord.agree_narrow_prefix(1, Ok(Some(64))).unwrap(),
-                NarrowPrefixConsensus::Admit { use_prefix: true }
+                coord.agree_narrow_prefix(1, Ok(vec![64])).unwrap(),
+                NarrowPrefixConsensus::Admit {
+                    common_prefix: Some(64)
+                }
             ));
             assert!(t0.join().unwrap().is_ok());
         }
@@ -3926,21 +3973,22 @@ mod tests {
         )
         .unwrap();
         let coord = Arc::new(DpEpCoordinator::new(catalog));
-        let outcomes = [0u8, 1, 2, 3, 4]; // None, Some(0), Some(64), Some(128), Capacity, plus Invalid below
-        let mk = |code: u8| -> std::result::Result<Option<u64>, crate::Error> {
+        let outcomes = [0u8, 1, 2, 3, 4, 6]; // [], [0], [64], [128], Capacity, [64, 128], plus Invalid (5)
+        let mk = |code: u8| -> std::result::Result<Vec<u64>, crate::Error> {
             match code {
-                0 => Ok(None),
-                1 => Ok(Some(0)),
-                2 => Ok(Some(64)),
-                3 => Ok(Some(128)),
+                0 => Ok(vec![]),
+                1 => Ok(vec![0]),
+                2 => Ok(vec![64]),
+                3 => Ok(vec![128]),
                 4 => Err(crate::Error::admission(crate::AdmissionError::Capacity, "cap")),
+                6 => Ok(vec![64, 128]),
                 _ => Err(crate::Error::admission(crate::AdmissionError::Invalid, "inv")),
             }
         };
         let mut checked_prefix = 0usize;
-        for &a in &[0u8, 1, 2, 3, 4, 5] {
+        for &a in &[0u8, 1, 2, 3, 4, 5, 6] {
             for &b in &outcomes {
-                for &c in &[0u8, 2, 4, 5] {
+                for &c in &[0u8, 2, 4, 5, 6] {
                     let triplet = [a, b, c];
                     let handles: Vec<_> = triplet
                         .into_iter()
@@ -3953,18 +4001,22 @@ mod tests {
                     let res: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
                     let expect_reject = triplet.contains(&5);
                     let expect_cap = !expect_reject && triplet.contains(&4);
-                    let expect_hit = !expect_reject
-                        && !expect_cap
-                        && triplet[0] == triplet[1]
-                        && triplet[1] == triplet[2]
-                        && matches!(triplet[0], 2 | 3);
+                    let expect_common = if expect_reject || expect_cap {
+                        None
+                    } else if triplet.iter().all(|&x| matches!(x, 3 | 6)) {
+                        Some(128)
+                    } else if triplet.iter().all(|&x| matches!(x, 2 | 6)) {
+                        Some(64)
+                    } else {
+                        None
+                    };
                     for item in &res {
                         match item {
                             NarrowPrefixConsensus::Rejected(_) => assert!(expect_reject),
                             NarrowPrefixConsensus::CapacityDeferred => assert!(expect_cap),
-                            NarrowPrefixConsensus::Admit { use_prefix } => {
+                            NarrowPrefixConsensus::Admit { common_prefix } => {
                                 assert!(!expect_reject && !expect_cap);
-                                assert_eq!(*use_prefix, expect_hit);
+                                assert_eq!(*common_prefix, expect_common);
                             }
                         }
                     }
@@ -3972,7 +4024,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked_prefix, 120);
+        assert_eq!(checked_prefix, 210);
 
         // Mode-transition round trips: Narrow -> Wide -> stay Wide (non-idle or !can_reenter) -> Narrow.
         let stop = Arc::new(AtomicBool::new(false));
