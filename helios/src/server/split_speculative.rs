@@ -13,6 +13,10 @@ use crate::{
     Result,
     execution::{
         ExecutionManifest, ExecutionTiming, PackedGrammarLayout, SpeculativeRole,
+        dp_ep::{
+            DpEpSplitMidpointBid, MAX_DP_EP_SPLIT_PAIRS, MAX_DP_EP_SPLIT_RUNGS,
+            SPLIT_COST_PROBE_SAMPLES, dp_ep_split_pair_index,
+        },
     },
     model::{Admission, PackedGrammarRow},
     scheduler::ScheduledStep,
@@ -21,6 +25,923 @@ use crate::{
 /// Minimum cumulative prefix survival probability considered useful when cold-selecting
 /// a phase-2 split verifier budget before all ladder timings have been measured.
 const COLD_USEFUL_SURVIVAL_THRESHOLD: f32 = 0.25;
+
+/// Inline lane stack capacity for zero-allocation causal frontier simulation.
+const INLINE_CAUSAL_LANES: usize = 64;
+/// Inline draft depth stack capacity covering common draft horizons without heap spill.
+const INLINE_CAUSAL_DEPTHS: usize = 7;
+/// Maximum draft depth tracked for online per-depth confidence calibration.
+const MAX_CALIBRATION_DRAFTS: usize = 16;
+const POP_CAL_DECAY: f64 = 255.0 / 256.0;
+const SLOT_CAL_DECAY: f64 = 31.0 / 32.0;
+const LOCAL_RATE_DECAY: f64 = 63.0 / 64.0;
+const TIME_WINDOW_CAP: f64 = 64.0;
+const CAL_FACTOR_MIN: f64 = 0.10;
+const CAL_FACTOR_MAX: f64 = 1.50;
+const SLOT_PRIOR_WEIGHT: f64 = 2.0;
+const CONF_PRIOR_INIT: f64 = 0.65;
+const CONF_PRIOR_MIN: f64 = 0.05;
+const CONF_PRIOR_MAX: f64 = 0.99;
+
+/// One active lane's midpoint input after Phase 1 (`SplitProposal`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitLaneInput<'a> {
+    pub slot: usize,
+    pub generation: i64,
+    pub ceiling: usize,
+    pub confidence: &'a [f32],
+}
+
+/// One committed lane's outcome after Phase 2 (`SplitVerify`), used to update online
+/// confidence calibration strictly on verified depths (`0..offered`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitLaneOutcome<'a> {
+    pub slot: usize,
+    pub generation: i64,
+    pub offered: usize,
+    pub accepted: usize,
+    pub confidence: &'a [f32],
+    pub survival: Option<&'a [f32]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DecayedRatio {
+    actual: f64,
+    predicted: f64,
+    weight: f64,
+}
+
+impl Default for DecayedRatio {
+    fn default() -> Self {
+        Self {
+            actual: 1.0,
+            predicted: 1.0,
+            weight: 0.0,
+        }
+    }
+}
+
+impl DecayedRatio {
+    fn observe(&mut self, actual: f64, predicted: f64, decay: f64) {
+        self.actual = self.actual * decay + actual;
+        self.predicted = self.predicted * decay + predicted;
+        self.weight = self.weight * decay + 1.0;
+    }
+
+    fn factor(self) -> f64 {
+        if self.predicted > 1e-6 {
+            (self.actual / self.predicted).clamp(CAL_FACTOR_MIN, CAL_FACTOR_MAX)
+        } else {
+            1.0
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SlotCalibration {
+    generation: i64,
+    depths: Vec<DecayedRatio>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RunningTime {
+    mean_us: f64,
+    weight: f64,
+    samples: usize,
+}
+
+impl RunningTime {
+    fn observe(&mut self, micros: u64) {
+        let sample = micros.max(1) as f64;
+        self.samples = self.samples.saturating_add(1);
+        self.weight = (self.weight + 1.0).min(TIME_WINDOW_CAP);
+        self.mean_us += (sample - self.mean_us) / self.weight;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LocalRateEstimate {
+    tokens: f64,
+    micros: f64,
+}
+
+impl LocalRateEstimate {
+    fn observe(&mut self, emitted: usize, total_us: u64) {
+        self.tokens = self.tokens * LOCAL_RATE_DECAY + emitted as f64;
+        self.micros = self.micros * LOCAL_RATE_DECAY + total_us.max(1) as f64;
+    }
+
+    fn rate(self) -> f64 {
+        if self.micros > 1.0 {
+            (self.tokens / self.micros).max(1e-6)
+        } else {
+            0.0005
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DecayedMean {
+    sum: f64,
+    weight: f64,
+}
+
+impl Default for DecayedMean {
+    fn default() -> Self {
+        Self {
+            sum: CONF_PRIOR_INIT,
+            weight: 1.0,
+        }
+    }
+}
+
+impl DecayedMean {
+    fn observe(&mut self, value: f64, decay: f64) {
+        self.sum = self.sum * decay + value;
+        self.weight = self.weight * decay + 1.0;
+    }
+
+    fn mean(self) -> f64 {
+        if self.weight > 1e-6 {
+            (self.sum / self.weight).clamp(CONF_PRIOR_MIN, CONF_PRIOR_MAX)
+        } else {
+            CONF_PRIOR_INIT
+        }
+    }
+}
+
+#[inline]
+fn sanitized_conf(raw: f32) -> f64 {
+    let v = f64::from(raw);
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn ordered_f64_bits(value: f64) -> i64 {
+    let value = if value == 0.0 { 0.0 } else { value };
+    let bits = value.to_bits() as i64;
+    if bits < 0 {
+        bits ^ 0x7fff_ffff_ffff_ffff
+    } else {
+        bits
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FrontierEntry {
+    bits: i64,
+    len: usize,
+    slot: usize,
+    lane: usize,
+    prob: f64,
+}
+
+impl FrontierEntry {
+    const ZERO: Self = Self {
+        bits: i64::MIN,
+        len: 0,
+        slot: usize::MAX,
+        lane: 0,
+        prob: 0.0,
+    };
+
+    #[inline]
+    fn beats(self, other: Self) -> bool {
+        self.bits > other.bits || (self.bits == other.bits && self.slot < other.slot)
+    }
+}
+
+#[inline]
+fn heap_sift_down(heap: &mut [FrontierEntry], len: usize, mut idx: usize) {
+    loop {
+        let left = idx * 2 + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let best = if right < len && heap[right].beats(heap[left]) {
+            right
+        } else {
+            left
+        };
+        if heap[best].beats(heap[idx]) {
+            heap.swap(idx, best);
+            idx = best;
+        } else {
+            break;
+        }
+    }
+}
+
+#[inline]
+fn heap_build(heap: &mut [FrontierEntry], len: usize) {
+    if len <= 1 {
+        return;
+    }
+    for i in (0..len / 2).rev() {
+        heap_sift_down(heap, len, i);
+    }
+}
+
+/// Online per-rank causal confidence calibration and filtration-measurable Dinkelbach
+/// verifier selector for two-phase split speculative execution.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SplitDepthController {
+    population: Vec<DecayedRatio>,
+    conf_prior: Vec<DecayedMean>,
+    slots: Vec<Option<SlotCalibration>>,
+    round_us: BTreeMap<(bool, usize, usize, usize, usize), RunningTime>,
+    rates: BTreeMap<(bool, usize, usize, usize), LocalRateEstimate>,
+}
+
+impl SplitDepthController {
+    fn ensure_population(&mut self, depth: usize) {
+        let len = depth.min(MAX_CALIBRATION_DRAFTS);
+        if self.population.len() < len {
+            self.population.resize(len, DecayedRatio::default());
+        }
+        if self.conf_prior.len() < len {
+            self.conf_prior.resize(len, DecayedMean::default());
+        }
+    }
+
+    fn mean_confidence(&self, depth: usize) -> f64 {
+        self.conf_prior
+            .get(depth)
+            .copied()
+            .unwrap_or_default()
+            .mean()
+    }
+
+    fn calibration_factor(&self, slot: usize, generation: i64, depth: usize) -> f64 {
+        let pop_factor = self
+            .population
+            .get(depth)
+            .copied()
+            .unwrap_or_default()
+            .factor();
+        let Some(slot_cal) = self
+            .slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return pop_factor;
+        };
+        let Some(&est) = slot_cal.depths.get(depth) else {
+            return pop_factor;
+        };
+        if est.weight <= 0.0 {
+            return pop_factor;
+        }
+        let blended_actual = est.actual + SLOT_PRIOR_WEIGHT * pop_factor;
+        let blended_predicted = est.predicted + SLOT_PRIOR_WEIGHT;
+        if blended_predicted > 1e-6 {
+            (blended_actual / blended_predicted).clamp(CAL_FACTOR_MIN, CAL_FACTOR_MAX)
+        } else {
+            pop_factor
+        }
+    }
+
+    fn estimated_round_us(
+        &self,
+        is_narrow: bool,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        packed: usize,
+    ) -> f64 {
+        if let Some(t) = self
+            .round_us
+            .get(&(is_narrow, batch, token_capacity, draft_tokens, packed))
+            .filter(|t| t.samples > 0)
+        {
+            return t.mean_us.max(1.0);
+        }
+        let mut count = 0usize;
+        let mut sum_x = 0.0f64;
+        let mut sum_y = 0.0f64;
+        let mut last = (0usize, 0.0f64);
+        for (&(narrow, b, w, d, p), t) in &self.round_us {
+            if narrow == is_narrow
+                && b == batch
+                && w == token_capacity
+                && d == draft_tokens
+                && t.samples > 0
+            {
+                count += 1;
+                sum_x += p as f64;
+                sum_y += t.mean_us;
+                last = (p, t.mean_us);
+            }
+        }
+        if count >= 2 {
+            let mx = sum_x / count as f64;
+            let my = sum_y / count as f64;
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (&(narrow, b, w, d, p), t) in &self.round_us {
+                if narrow == is_narrow
+                    && b == batch
+                    && w == token_capacity
+                    && d == draft_tokens
+                    && t.samples > 0
+                {
+                    let dx = p as f64 - mx;
+                    num += dx * (t.mean_us - my);
+                    den += dx * dx;
+                }
+            }
+            if den > 1e-9 {
+                let slope = (num / den).max(1.0);
+                let intercept = my - slope * mx;
+                return (intercept + slope * packed as f64).max(100.0);
+            }
+        }
+        if count == 1 && last.0 > 0 {
+            let scale = 0.5 + 0.5 * (packed as f64 / last.0 as f64);
+            return (last.1 * scale).max(100.0);
+        }
+        5_000.0 + 400.0 * packed as f64
+    }
+
+    fn lambda_for(
+        &self,
+        is_narrow: bool,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        lane_count: usize,
+    ) -> f64 {
+        if let Some(rate) = self
+            .rates
+            .get(&(is_narrow, batch, token_capacity, draft_tokens))
+        {
+            return rate.rate();
+        }
+        let approx_tok = (lane_count.max(1) as f64) * 3.5;
+        let approx_us = 4_500.0 + 1_200.0 * (lane_count.max(1) as f64);
+        approx_tok / approx_us
+    }
+
+    /// Computes this rank's strictly causal expected-token vector `expected_at[u]` and
+    /// upper-triangular marginal token-gain matrix `delta_e[pair_index(u, v)]` across
+    /// ascending verifier capacities `packeds`.
+    ///
+    /// At each rung `u`, inspects only already-admitted prefix state and each lane's immediate
+    /// causal frontier confidence `confidence[L_i - 1]`, forecasting deeper un-admitted steps
+    /// strictly from historical `conf_prior[d]`.
+    pub(crate) fn causal_rung_matrix(
+        &self,
+        lanes: &[SplitLaneInput<'_>],
+        packeds: &[usize],
+    ) -> ([f64; MAX_DP_EP_SPLIT_RUNGS], [f64; MAX_DP_EP_SPLIT_PAIRS]) {
+        if lanes.is_empty() || packeds.is_empty() {
+            return ([0.0; MAX_DP_EP_SPLIT_RUNGS], [0.0; MAX_DP_EP_SPLIT_PAIRS]);
+        }
+        if let [lane] = lanes {
+            self.causal_rung_matrix_inline::<1>(std::slice::from_ref(lane), packeds)
+        } else {
+            self.causal_rung_matrix_inline::<INLINE_CAUSAL_LANES>(lanes, packeds)
+        }
+    }
+
+    #[inline]
+    fn causal_rung_matrix_inline<const INLINE: usize>(
+        &self,
+        lanes: &[SplitLaneInput<'_>],
+        packeds: &[usize],
+    ) -> ([f64; MAX_DP_EP_SPLIT_RUNGS], [f64; MAX_DP_EP_SPLIT_PAIRS]) {
+        let mut expected_at = [0.0f64; MAX_DP_EP_SPLIT_RUNGS];
+        let mut delta_e_mat = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
+        let rung_count = packeds.len().min(MAX_DP_EP_SPLIT_RUNGS);
+        let lane_count = lanes.len();
+        let mut mean_conf = [CONF_PRIOR_INIT; MAX_CALIBRATION_DRAFTS];
+        for (d, slot) in mean_conf.iter_mut().enumerate() {
+            *slot = self.mean_confidence(d);
+        }
+
+        let mut ceilings_stack = [1usize; INLINE];
+        let mut ceilings_heap: Vec<usize> = Vec::new();
+        let ceilings: &mut [usize] = if lane_count <= INLINE {
+            &mut ceilings_stack[..lane_count]
+        } else {
+            ceilings_heap.resize(lane_count, 1);
+            &mut ceilings_heap
+        };
+        let mut prev_cal_stack = [1.0f64; INLINE];
+        let mut prev_cal_heap: Vec<f64> = Vec::new();
+        let prev_cal: &mut [f64] = if lane_count <= INLINE {
+            &mut prev_cal_stack[..lane_count]
+        } else {
+            prev_cal_heap.resize(lane_count, 1.0);
+            &mut prev_cal_heap
+        };
+        let mut v_cal_stack = [1.0f64; INLINE];
+        let mut v_cal_heap: Vec<f64> = Vec::new();
+        let v_cal: &mut [f64] = if lane_count <= INLINE {
+            &mut v_cal_stack[..lane_count]
+        } else {
+            v_cal_heap.resize(lane_count, 1.0);
+            &mut v_cal_heap
+        };
+        let mut real_heap_stack = [FrontierEntry::ZERO; INLINE];
+        let mut real_heap_vec: Vec<FrontierEntry> = Vec::new();
+        let real_heap: &mut [FrontierEntry] = if lane_count <= INLINE {
+            &mut real_heap_stack[..lane_count]
+        } else {
+            real_heap_vec.resize(lane_count, FrontierEntry::ZERO);
+            &mut real_heap_vec
+        };
+        let mut look_heap_stack = [FrontierEntry::ZERO; INLINE];
+        let mut look_heap_vec: Vec<FrontierEntry> = Vec::new();
+        let look_heap: &mut [FrontierEntry] = if lane_count <= INLINE {
+            &mut look_heap_stack[..lane_count]
+        } else {
+            look_heap_vec.resize(lane_count, FrontierEntry::ZERO);
+            &mut look_heap_vec
+        };
+
+        let mut real_len = 0usize;
+        let mut total_ceiling = 0usize;
+        for (i, lane) in lanes.iter().enumerate() {
+            let max_avail = lane.confidence.len().min(MAX_CALIBRATION_DRAFTS);
+            let ceiling = lane.ceiling.clamp(1, max_avail + 1);
+            ceilings[i] = ceiling;
+            total_ceiling = total_ceiling.saturating_add(ceiling);
+            if 1 < ceiling {
+                let prob = sanitized_conf(lane.confidence[0]);
+                real_heap[real_len] = FrontierEntry {
+                    bits: ordered_f64_bits(prob),
+                    len: 1,
+                    slot: lane.slot,
+                    lane: i,
+                    prob,
+                };
+                real_len += 1;
+            }
+        }
+        heap_build(real_heap, real_len);
+
+        let mut p_real = lane_count;
+        let mut expected_real = lane_count as f64;
+        let max_p_tail = packeds[rung_count - 1].min(total_ceiling);
+
+        for (u, &p_u) in packeds.iter().enumerate().take(rung_count) {
+            while p_real < p_u {
+                if real_len == 0 {
+                    break;
+                }
+                let winner = real_heap[0];
+                let i = winner.lane;
+                let d = winner.len - 1;
+                let factor = self.calibration_factor(lanes[i].slot, lanes[i].generation, d);
+                let cal = prev_cal[i].min((winner.prob * factor).clamp(0.0, 1.0));
+                prev_cal[i] = cal;
+                expected_real += cal;
+                p_real += 1;
+
+                let next_len = winner.len + 1;
+                if next_len < ceilings[i] {
+                    let next_prob = winner.prob * sanitized_conf(lanes[i].confidence[next_len - 1]);
+                    real_heap[0] = FrontierEntry {
+                        bits: ordered_f64_bits(next_prob),
+                        len: next_len,
+                        slot: winner.slot,
+                        lane: i,
+                        prob: next_prob,
+                    };
+                    heap_sift_down(real_heap, real_len, 0);
+                } else {
+                    real_len -= 1;
+                    if real_len > 0 {
+                        real_heap[0] = real_heap[real_len];
+                        heap_sift_down(real_heap, real_len, 0);
+                    }
+                }
+            }
+            expected_at[u] = expected_real;
+
+            if u + 1 >= rung_count || p_real >= max_p_tail || real_len == 0 {
+                continue;
+            }
+
+            v_cal.copy_from_slice(prev_cal);
+            let mut look_len = real_len;
+            look_heap[..look_len].copy_from_slice(&real_heap[..look_len]);
+
+            let mut p_cur = p_real;
+            let mut delta_e = 0.0f64;
+            let mut next_idx = u + 1;
+            while next_idx < rung_count && packeds[next_idx] <= p_cur {
+                delta_e_mat[dp_ep_split_pair_index(u, next_idx)] = 0.0;
+                next_idx += 1;
+            }
+
+            while p_cur < max_p_tail && next_idx < rung_count {
+                if look_len == 0 {
+                    break;
+                }
+                let winner = look_heap[0];
+                let i = winner.lane;
+                let d = winner.len - 1;
+                let factor = self.calibration_factor(lanes[i].slot, lanes[i].generation, d);
+                let cal = v_cal[i].min((winner.prob * factor).clamp(0.0, 1.0));
+                v_cal[i] = cal;
+                delta_e += cal;
+                p_cur += 1;
+
+                let next_len = winner.len + 1;
+                if next_len < ceilings[i] {
+                    let next_prob = winner.prob
+                        * mean_conf
+                            .get(next_len - 1)
+                            .copied()
+                            .unwrap_or_else(|| self.mean_confidence(next_len - 1));
+                    look_heap[0] = FrontierEntry {
+                        bits: ordered_f64_bits(next_prob),
+                        len: next_len,
+                        slot: winner.slot,
+                        lane: i,
+                        prob: next_prob,
+                    };
+                    heap_sift_down(look_heap, look_len, 0);
+                } else {
+                    look_len -= 1;
+                    if look_len > 0 {
+                        look_heap[0] = look_heap[look_len];
+                        heap_sift_down(look_heap, look_len, 0);
+                    }
+                }
+
+                while next_idx < rung_count && packeds[next_idx] <= p_cur {
+                    delta_e_mat[dp_ep_split_pair_index(u, next_idx)] = delta_e;
+                    next_idx += 1;
+                }
+            }
+            while next_idx < rung_count {
+                delta_e_mat[dp_ep_split_pair_index(u, next_idx)] = delta_e;
+                next_idx += 1;
+            }
+        }
+        (expected_at, delta_e_mat)
+    }
+
+    /// Builds a [`DpEpSplitMidpointBid`] for fleet-joint wide DP-EP midpoint election.
+    pub(crate) fn build_dp_ep_bid(
+        &self,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        max_packed: usize,
+        lanes: &[SplitLaneInput<'_>],
+        packeds_slice: &[usize],
+    ) -> DpEpSplitMidpointBid {
+        if lanes.is_empty() {
+            return DpEpSplitMidpointBid::idle(batch, token_capacity, draft_tokens, max_packed);
+        }
+        if packeds_slice.is_empty() || packeds_slice.len() > MAX_DP_EP_SPLIT_RUNGS {
+            return DpEpSplitMidpointBid::fallback(
+                batch,
+                token_capacity,
+                draft_tokens,
+                max_packed,
+                lanes.len(),
+            );
+        }
+        let (_, delta_e) = self.causal_rung_matrix(lanes, packeds_slice);
+        let submitted_lanes = lanes.len();
+        let mut total_ceiling = 0usize;
+        let mut first_draft_floor = submitted_lanes;
+        for lane in lanes {
+            total_ceiling = total_ceiling.saturating_add(lane.ceiling.max(1));
+            first_draft_floor += usize::from(lane.ceiling > 1);
+        }
+        let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        let rung_count = packeds_slice.len();
+        packeds[..rung_count].copy_from_slice(packeds_slice);
+        DpEpSplitMidpointBid {
+            eligible: true,
+            batch,
+            token_capacity,
+            draft_tokens,
+            max_packed,
+            submitted_lanes,
+            total_ceiling,
+            first_draft_floor,
+            rung_count,
+            packeds,
+            delta_e,
+        }
+    }
+
+    /// Single-rank / Narrow causal verifier election with demand-gated widest-to-narrowest
+    /// active 2-sample probing and exact causal Dinkelbach stopping.
+    pub(crate) fn choose_verify_entry_causal<'a>(
+        &self,
+        ladder: &'a SplitLadder,
+        lanes: &[SplitLaneInput<'_>],
+        max_budget: usize,
+    ) -> &'a SplitVerifyEntry {
+        debug_assert!(!ladder.verifiers.is_empty());
+        let eligible: Vec<&SplitVerifyEntry> = ladder
+            .verifiers
+            .iter()
+            .filter(|entry| entry.packed_token_capacity <= max_budget)
+            .collect();
+        let mut candidates = if eligible.is_empty() {
+            vec![&ladder.verifiers[0]]
+        } else {
+            eligible
+        };
+        candidates.truncate(MAX_DP_EP_SPLIT_RUNGS);
+        let live = lanes.len();
+        if live == 0 || candidates.len() == 1 {
+            return candidates[0];
+        }
+        let total_ceiling: usize = lanes
+            .iter()
+            .fold(0usize, |acc, l| acc.saturating_add(l.ceiling.max(1)));
+        if total_ceiling <= candidates[0].packed_token_capacity {
+            return candidates[0];
+        }
+
+        // Compute the cold useful demand upper bound so low-confidence Narrow rounds never
+        // waste probes on oversized verifiers, while high-confidence rounds probe widest-first
+        // without throttling short requests onto narrow rungs.
+        let mut cold_demand = 0usize;
+        for lane in lanes {
+            let max_drafts = lane.ceiling.saturating_sub(1).min(ladder.draft_tokens);
+            let mut useful = 0usize;
+            let mut surv = 1.0f32;
+            for &c in lane.confidence.iter().take(max_drafts) {
+                surv *= if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
+                if surv >= COLD_USEFUL_SURVIVAL_THRESHOLD {
+                    useful += 1;
+                } else {
+                    break;
+                }
+            }
+            cold_demand = cold_demand.saturating_add(1 + useful);
+        }
+        let cold_cap = cold_demand.min(total_ceiling);
+        let cold_idx = candidates
+            .iter()
+            .position(|c| c.packed_token_capacity >= cold_cap)
+            .unwrap_or(candidates.len() - 1);
+
+        for index in (0..=cold_idx).rev() {
+            let cand = candidates[index];
+            let p = cand.packed_token_capacity;
+            let samples = self
+                .round_us
+                .get(&(
+                    ladder.is_narrow,
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    ladder.draft_tokens,
+                    p,
+                ))
+                .map_or(0, |t| t.samples);
+            if samples >= SPLIT_COST_PROBE_SAMPLES {
+                continue;
+            }
+            let prev_covers_ceiling =
+                index > 0 && candidates[index - 1].packed_token_capacity >= total_ceiling;
+            if !prev_covers_ceiling {
+                return cand;
+            }
+        }
+
+        // Restrict Dinkelbach comparison to rungs that have been calibrated (or up to
+        // cold_idx, which is guaranteed calibrated after the probe loop above).
+        let mut eval_count = cold_idx + 1;
+        while eval_count < candidates.len() {
+            let p = candidates[eval_count].packed_token_capacity;
+            let measured = self
+                .round_us
+                .get(&(
+                    ladder.is_narrow,
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    ladder.draft_tokens,
+                    p,
+                ))
+                .is_some_and(|t| t.samples >= SPLIT_COST_PROBE_SAMPLES);
+            if !measured {
+                break;
+            }
+            eval_count += 1;
+        }
+        let rung_count = eval_count.min(MAX_DP_EP_SPLIT_RUNGS);
+        let packeds: Vec<usize> = candidates
+            .iter()
+            .take(rung_count)
+            .map(|c| c.packed_token_capacity)
+            .collect();
+        let (_, delta_e) = self.causal_rung_matrix(lanes, &packeds);
+        let lambda = self.lambda_for(
+            ladder.is_narrow,
+            ladder.batch_capacity,
+            ladder.token_capacity,
+            ladder.draft_tokens,
+            live,
+        );
+        let mut chosen_u = 0usize;
+        for u in 0..rung_count {
+            chosen_u = u;
+            if u + 1 >= rung_count || packeds[u] >= total_ceiling {
+                break;
+            }
+            let t_u = self.estimated_round_us(
+                ladder.is_narrow,
+                ladder.batch_capacity,
+                ladder.token_capacity,
+                ladder.draft_tokens,
+                packeds[u],
+            );
+            let mut upgrade = false;
+            for v in (u + 1)..rung_count {
+                let t_v = self.estimated_round_us(
+                    ladder.is_narrow,
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    ladder.draft_tokens,
+                    packeds[v],
+                );
+                let gain = delta_e[dp_ep_split_pair_index(u, v)];
+                if gain - lambda * (t_v - t_u) > 0.0 {
+                    upgrade = true;
+                    break;
+                }
+            }
+            if !upgrade {
+                break;
+            }
+        }
+        candidates[chosen_u]
+    }
+
+    /// Folds one completed split round's wall timing, emitted tokens, and verified per-lane
+    /// acceptance outcomes into online confidence calibration and local timing estimates.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_round(
+        &mut self,
+        is_narrow: bool,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        packed: usize,
+        total_us: u64,
+        steady: bool,
+        emitted: usize,
+        outcomes: &[SplitLaneOutcome<'_>],
+    ) {
+        let total_us = total_us.max(1);
+        if steady && batch > 0 && packed > 0 {
+            self.round_us
+                .entry((is_narrow, batch, token_capacity, draft_tokens, packed))
+                .or_default()
+                .observe(total_us);
+            self.rates
+                .entry((is_narrow, batch, token_capacity, draft_tokens))
+                .or_insert(LocalRateEstimate {
+                    tokens: emitted as f64 * 4.0,
+                    micros: total_us as f64 * 4.0,
+                })
+                .observe(emitted, total_us);
+        }
+        let max_conf_d = outcomes
+            .iter()
+            .map(|o| o.confidence.len())
+            .max()
+            .unwrap_or(0)
+            .min(MAX_CALIBRATION_DRAFTS);
+        let max_d = outcomes
+            .iter()
+            .map(|o| o.offered.min(o.confidence.len()))
+            .max()
+            .unwrap_or(0)
+            .min(MAX_CALIBRATION_DRAFTS);
+        let cap_d = max_conf_d.max(max_d);
+        if cap_d == 0 {
+            return;
+        }
+        self.ensure_population(cap_d);
+
+        let mut pop_actual = [0.0f64; INLINE_CAUSAL_DEPTHS];
+        let mut pop_pred = [0.0f64; INLINE_CAUSAL_DEPTHS];
+        let mut pop_count = [0usize; INLINE_CAUSAL_DEPTHS];
+        let mut pop_conf = [0.0f64; INLINE_CAUSAL_DEPTHS];
+        let mut pop_conf_count = [0usize; INLINE_CAUSAL_DEPTHS];
+        let mut pop_actual_heap: Vec<f64> = Vec::new();
+        let mut pop_pred_heap: Vec<f64> = Vec::new();
+        let mut pop_count_heap: Vec<usize> = Vec::new();
+        let mut pop_conf_heap: Vec<f64> = Vec::new();
+        let mut pop_conf_count_heap: Vec<usize> = Vec::new();
+        let use_heap = cap_d > INLINE_CAUSAL_DEPTHS;
+        if use_heap {
+            pop_actual_heap.resize(cap_d, 0.0);
+            pop_pred_heap.resize(cap_d, 0.0);
+            pop_count_heap.resize(cap_d, 0);
+            pop_conf_heap.resize(cap_d, 0.0);
+            pop_conf_count_heap.resize(cap_d, 0);
+        }
+
+        for outcome in outcomes {
+            let conf_len = outcome.confidence.len().min(MAX_CALIBRATION_DRAFTS);
+            for d in 0..conf_len {
+                let clamped = sanitized_conf(outcome.confidence[d]);
+                if use_heap {
+                    pop_conf_heap[d] += clamped;
+                    pop_conf_count_heap[d] += 1;
+                } else {
+                    pop_conf[d] += clamped;
+                    pop_conf_count[d] += 1;
+                }
+            }
+            let verified = outcome.offered.min(conf_len);
+            if verified == 0 {
+                continue;
+            }
+            if self.slots.len() <= outcome.slot {
+                self.slots.resize_with(outcome.slot + 1, || None);
+            }
+            let slot_entry = match &mut self.slots[outcome.slot] {
+                Some(entry) if entry.generation == outcome.generation => entry,
+                slot_opt => {
+                    *slot_opt = Some(SlotCalibration {
+                        generation: outcome.generation,
+                        depths: vec![DecayedRatio::default(); verified],
+                    });
+                    slot_opt.as_mut().unwrap()
+                }
+            };
+            if slot_entry.depths.len() < verified {
+                slot_entry.depths.resize(verified, DecayedRatio::default());
+            }
+            let mut raw = 1.0f64;
+            for d in 0..verified {
+                let clamped = sanitized_conf(outcome.confidence[d]);
+                raw *= clamped;
+                let actual = match outcome.survival.and_then(|s| s.get(d).copied()) {
+                    Some(s) if s.is_finite() && (0.0..=1.0).contains(&s) => f64::from(s),
+                    _ => {
+                        if outcome.accepted > d {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                };
+                slot_entry.depths[d].observe(actual, raw, SLOT_CAL_DECAY);
+                if use_heap {
+                    pop_actual_heap[d] += actual;
+                    pop_pred_heap[d] += raw;
+                    pop_count_heap[d] += 1;
+                } else {
+                    pop_actual[d] += actual;
+                    pop_pred[d] += raw;
+                    pop_count[d] += 1;
+                }
+            }
+        }
+
+        for d in 0..cap_d {
+            let (actual_sum, pred_sum, count, conf_sum, conf_count) = if use_heap {
+                (
+                    pop_actual_heap[d],
+                    pop_pred_heap[d],
+                    pop_count_heap[d],
+                    pop_conf_heap[d],
+                    pop_conf_count_heap[d],
+                )
+            } else {
+                (
+                    pop_actual[d],
+                    pop_pred[d],
+                    pop_count[d],
+                    pop_conf[d],
+                    pop_conf_count[d],
+                )
+            };
+            if count > 0 {
+                self.population[d].observe(
+                    actual_sum / count as f64,
+                    pred_sum / count as f64,
+                    POP_CAL_DECAY,
+                );
+            }
+            if conf_count > 0 {
+                self.conf_prior[d].observe(conf_sum / conf_count as f64, POP_CAL_DECAY);
+            }
+        }
+    }
+}
 
 /// One phase-2 verification graph within a split speculative ladder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -707,5 +1628,276 @@ mod tests {
         assert_eq!(verify.gpu_ns[0], Some(250));
         assert_eq!(verify.gpu_ns[1], Some(75));
         assert_eq!(verify.wall_ns, 400);
+    }
+
+    #[test]
+    fn causal_filtration_is_invariant_to_unadmitted_confidence() {
+        let ctrl = SplitDepthController::default();
+        let packeds = [3usize, 5, 8];
+        // At rung u=0 (P=3), 2 lanes consume 2 base tokens + 1 draft token (lane 0 depth 0 has
+        // higher confidence 0.90 vs lane 1 depth 0 = 0.60). Thus lane 0 has admitted len=2
+        // (immediate frontier at depth 1) and lane 1 has admitted len=1 (immediate frontier at
+        // depth 0). Any deeper un-admitted depth beyond each lane's immediate causal frontier
+        // (lane 0 depths >= 2, lane 1 depths >= 1) must NOT affect expected_at[0] or
+        // delta_e[0, v] for any v > 0.
+        let conf_a0 = [0.90f32, 0.70, 0.10, 0.10];
+        let conf_a1 = [0.60f32, 0.10, 0.10, 0.10];
+        let lanes_a = [
+            SplitLaneInput {
+                slot: 0,
+                generation: 1,
+                ceiling: 5,
+                confidence: &conf_a0,
+            },
+            SplitLaneInput {
+                slot: 1,
+                generation: 1,
+                ceiling: 5,
+                confidence: &conf_a1,
+            },
+        ];
+        let conf_b0 = [0.90f32, 0.70, 0.99, 0.99];
+        let conf_b1 = [0.60f32, 0.99, 0.99, 0.99];
+        let lanes_b = [
+            SplitLaneInput {
+                slot: 0,
+                generation: 1,
+                ceiling: 5,
+                confidence: &conf_b0,
+            },
+            SplitLaneInput {
+                slot: 1,
+                generation: 1,
+                ceiling: 5,
+                confidence: &conf_b1,
+            },
+        ];
+        let (exp_a, de_a) = ctrl.causal_rung_matrix(&lanes_a, &packeds);
+        let (exp_b, de_b) = ctrl.causal_rung_matrix(&lanes_b, &packeds);
+        assert!((exp_a[0] - exp_b[0]).abs() < 1e-12);
+        assert!((de_a[dp_ep_split_pair_index(0, 1)] - de_b[dp_ep_split_pair_index(0, 1)]).abs() < 1e-12);
+        assert!((de_a[dp_ep_split_pair_index(0, 2)] - de_b[dp_ep_split_pair_index(0, 2)]).abs() < 1e-12);
+        // Meanwhile, at rung u=2 (P=8), lane 0 depth 2 and lane 1 depth 1 ARE admitted so higher
+        // confidence there strictly increases expected_at[2].
+        assert!(exp_b[2] > exp_a[2]);
+    }
+
+    #[test]
+    fn split_depth_controller_active_probe_escapes_cold_trap_and_selects_optimal_rung() {
+        let ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: [65, 84, 109, 182, 305, 395, 512]
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| SplitVerifyEntry {
+                    graph_index: i + 1,
+                    packed_token_capacity: p,
+                    binds_packed_grammar_mask: false,
+                })
+                .collect(),
+        };
+        // 0.85^7 = 0.3206 > 0.25 cold threshold, so uncalibrated cold mode would stay trapped at
+        // P=512 forever. Active 2-sample probing must measure every rung and converge on the
+        // throughput-maximizing intermediate rung when wider rungs incur superlinear wall latency.
+        let conf = [0.85f32; 7];
+        let lanes: Vec<SplitLaneInput<'_>> = (0..64)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 1,
+                ceiling: 8,
+                confidence: &conf,
+            })
+            .collect();
+        let wall_us_for = |packed: usize| -> u64 {
+            match packed {
+                65 => 90_000,
+                84 => 92_000,
+                109 => 95_000,
+                182 => 102_000,
+                305 => 155_000,
+                395 => 205_000,
+                _ => 260_000,
+            }
+        };
+        let mut ctrl = SplitDepthController::default();
+        let mut visited = std::collections::BTreeSet::new();
+        for _ in 0..(ladder.verifiers.len() * SPLIT_COST_PROBE_SAMPLES) {
+            let entry = ctrl.choose_verify_entry_causal(&ladder, &lanes, usize::MAX);
+            visited.insert(entry.packed_token_capacity);
+            let offered_per_lane = (entry.packed_token_capacity.saturating_sub(64) / 64).min(7);
+            let accepted_per_lane = ((offered_per_lane as f64) * 0.65).round() as usize;
+            let outcomes: Vec<SplitLaneOutcome<'_>> = (0..64)
+                .map(|slot| SplitLaneOutcome {
+                    slot,
+                    generation: 1,
+                    offered: offered_per_lane,
+                    accepted: accepted_per_lane.min(offered_per_lane),
+                    confidence: &conf,
+                    survival: None,
+                })
+                .collect();
+            let emitted = 64 * (1 + accepted_per_lane.min(offered_per_lane));
+            ctrl.observe_round(
+                false,
+                64,
+                8,
+                7,
+                entry.packed_token_capacity,
+                wall_us_for(entry.packed_token_capacity),
+                true,
+                emitted,
+                &outcomes,
+            );
+        }
+        assert_eq!(visited.len(), ladder.verifiers.len());
+        // Steady-state causal Dinkelbach must avoid the slow 512 rung and pick an intermediate
+        // rung (182) where marginal tokens/sec is highest.
+        let steady = ctrl.choose_verify_entry_causal(&ladder, &lanes, usize::MAX);
+        assert!(
+            steady.packed_token_capacity < 395,
+            "expected controller to escape P=512/395 trap, got {}",
+            steady.packed_token_capacity
+        );
+        assert!(
+            steady.packed_token_capacity >= 109,
+            "expected controller to admit profitable drafts above P=65, got {}",
+            steady.packed_token_capacity
+        );
+
+        // Wide steady timings must stay isolated from a Narrow ladder with identical batch/shape,
+        // so Narrow begins fresh widest-first active probing instead of skipping warmup.
+        let mut narrow_ladder = ladder.clone();
+        narrow_ladder.is_narrow = true;
+        let first_narrow = ctrl.choose_verify_entry_causal(&narrow_ladder, &lanes, usize::MAX);
+        assert_eq!(
+            first_narrow.packed_token_capacity, 512,
+            "narrow ladder must start probing widest-first rather than reusing wide timings"
+        );
+    }
+
+    #[test]
+    fn split_depth_controller_calibration_tracks_slot_generation_and_resets_on_reuse() {
+        let mut ctrl = SplitDepthController::default();
+        let conf = [0.95f32, 0.95, 0.95];
+        let lane_gen1 = [SplitLaneInput {
+            slot: 0,
+            generation: 1,
+            ceiling: 4,
+            confidence: &conf,
+        }];
+        let (baseline_exp, _) = ctrl.causal_rung_matrix(&lane_gen1, &[4]);
+
+        // Repeatedly observe 0/3 acceptance on slot 0 generation 1 alongside healthy 3/3
+        // acceptance on peer slots 1..4 so population calibration stays high while slot 0 gen 1
+        // is specifically penalized.
+        let mixed_outcomes = [
+            SplitLaneOutcome {
+                slot: 0,
+                generation: 1,
+                offered: 3,
+                accepted: 0,
+                confidence: &conf,
+                survival: None,
+            },
+            SplitLaneOutcome {
+                slot: 1,
+                generation: 1,
+                offered: 3,
+                accepted: 3,
+                confidence: &conf,
+                survival: None,
+            },
+            SplitLaneOutcome {
+                slot: 2,
+                generation: 1,
+                offered: 3,
+                accepted: 3,
+                confidence: &conf,
+                survival: None,
+            },
+            SplitLaneOutcome {
+                slot: 3,
+                generation: 1,
+                offered: 3,
+                accepted: 3,
+                confidence: &conf,
+                survival: None,
+            },
+        ];
+        for _ in 0..20 {
+            ctrl.observe_round(false, 4, 4, 3, 16, 20_000, true, 13, &mixed_outcomes);
+        }
+        let (penalized_exp, _) = ctrl.causal_rung_matrix(&lane_gen1, &[4]);
+        assert!(
+            penalized_exp[0] < baseline_exp[0] * 0.5,
+            "miscalibrated slot expected tokens should shrink sharply ({} vs {})",
+            penalized_exp[0],
+            baseline_exp[0]
+        );
+
+        // Reusing slot 0 with generation 2 must drop stale slot-0 calibration and revert toward
+        // population calibration (which is much less decayed than per-slot decay).
+        let lane_gen2 = [SplitLaneInput {
+            slot: 0,
+            generation: 2,
+            ceiling: 4,
+            confidence: &conf,
+        }];
+        let (reused_exp, _) = ctrl.causal_rung_matrix(&lane_gen2, &[4]);
+        assert!(
+            reused_exp[0] > penalized_exp[0],
+            "reused slot generation must drop stale per-slot penalty ({} vs {})",
+            reused_exp[0],
+            penalized_exp[0]
+        );
+    }
+
+    #[test]
+    fn build_dp_ep_bid_overwide_fallback_preserves_submitted_lanes_and_caps_causal_probe() {
+        let ctrl = SplitDepthController::default();
+        let conf = [0.95f32; 7];
+        let lanes: Vec<SplitLaneInput<'_>> = (0..4)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 1,
+                ceiling: 8,
+                confidence: &conf,
+            })
+            .collect();
+        let overwide: Vec<usize> = (0..(MAX_DP_EP_SPLIT_RUNGS + 2))
+            .map(|i| 4 + i * 2)
+            .collect();
+        let bid = ctrl.build_dp_ep_bid(4, 8, 7, *overwide.last().unwrap(), &lanes, &overwide);
+        assert!(!bid.eligible);
+        assert_eq!(bid.submitted_lanes, 4);
+        assert_eq!(bid.token_capacity, 8);
+        assert_eq!(bid.draft_tokens, 7);
+
+        let ladder = SplitLadder {
+            is_narrow: true,
+            batch_capacity: 4,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: overwide
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| SplitVerifyEntry {
+                    graph_index: i + 1,
+                    packed_token_capacity: p,
+                    binds_packed_grammar_mask: false,
+                })
+                .collect(),
+        };
+        let first_probe = ctrl.choose_verify_entry_causal(&ladder, &lanes, usize::MAX);
+        assert_eq!(
+            first_probe.packed_token_capacity,
+            overwide[MAX_DP_EP_SPLIT_RUNGS - 1],
+            "probing must not visit indices >= MAX_DP_EP_SPLIT_RUNGS dropped in steady state"
+        );
     }
 }
