@@ -8,6 +8,8 @@
 
 #[cfg(feature = "server")]
 pub(crate) mod dp_ep;
+#[cfg(feature = "server")]
+pub(crate) mod split_chain;
 mod manifest;
 pub(crate) use manifest::valid_packed_prefill_geometry;
 mod parallel;
