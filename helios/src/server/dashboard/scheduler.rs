@@ -116,6 +116,9 @@ impl SchedulerView {
             .flatten()
             .map(|r| r.handle)
             .collect();
+        if rows.len() >= REQUEST_ROWS {
+            return rows;
+        }
         for sample in self.samples.iter().rev() {
             for (slot, generation) in sample.generations.iter().copied().enumerate() {
                 if generation == 0 {
@@ -128,7 +131,7 @@ impl SchedulerView {
                 if !rows.contains(&handle) {
                     rows.push(handle);
                 }
-                if rows.len() == REQUEST_ROWS {
+                if rows.len() >= REQUEST_ROWS {
                     return rows;
                 }
             }
@@ -383,7 +386,7 @@ impl SchedulerView {
             .title(format!(
                 " REQUEST COMPLETIONS · last 10s · {} rows{} ",
                 requests.len(),
-                if requests.len() == REQUEST_ROWS {
+                if requests.len() >= REQUEST_ROWS {
                     " (limit)"
                 } else {
                     ""
@@ -713,5 +716,67 @@ mod tests {
         assert!(view.samples.is_empty());
         assert!(view.totals(3).is_empty());
         assert!(view.requests().is_empty());
+    }
+
+    #[test]
+    fn requests_stop_scanning_history_at_or_above_request_rows_limit() {
+        let (_, metrics, history) = fixture();
+        let worker = super::worker::WorkerView::default();
+        for active in [REQUEST_ROWS, REQUEST_ROWS + 72, crate::execution::REQUEST_LANES] {
+            let mut view = SchedulerView {
+                now_ns: 10_000_000_000,
+                samples: VecDeque::from([
+                    sample(9_000_000_000, 0, 99, Some(1_000_000)),
+                    sample(9_500_000_000, 1, 100, Some(1_000_000)),
+                ]),
+                ..Default::default()
+            };
+            view.detail.at_ns = view.now_ns;
+            view.detail.requests = (0..active)
+                .map(|slot| {
+                    Some(RequestDetail {
+                        handle: RequestHandle {
+                            slot: slot as u32,
+                            generation: 1,
+                        },
+                        phase: RequestPhase::Decode,
+                        consumed: 64,
+                        prompt: 60,
+                        generated: 4,
+                        last_progress_ns: view.now_ns,
+                        last_output_ns: Some(view.now_ns),
+                        published_deliveries: 1,
+                    })
+                })
+                .collect();
+            let rows = view.requests();
+            assert_eq!(rows.len(), active, "history rows appended for active={active}");
+            assert!(rows.iter().all(|handle| handle.generation == 1));
+            let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_pane(
+                        frame,
+                        "Model",
+                        &history,
+                        &view,
+                        &worker,
+                        &metrics,
+                        Pane::Scheduler,
+                    )
+                })
+                .unwrap();
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                rendered.contains(&format!("{active} rows (limit)")),
+                "missing limit indicator for active={active}"
+            );
+        }
     }
 }

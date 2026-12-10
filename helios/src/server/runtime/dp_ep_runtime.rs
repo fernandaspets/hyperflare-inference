@@ -773,7 +773,12 @@ pub(super) unsafe fn start_dp_ep_runtime(
         .pages
         .checked_mul(world_size as u32)
         .ok_or("DP-EP fleet KV page capacity overflow")?;
-    let capacity = Arc::new(tokio::sync::Semaphore::new(queue_capacity + fleet_slots));
+    let ingress_capacity = super::super::http_ingress_capacity(
+        queue_capacity,
+        config.limits.max_active,
+        config.parallelism,
+    )?;
+    let capacity = Arc::new(tokio::sync::Semaphore::new(ingress_capacity));
     let mut metrics = super::super::metrics::Metrics::with_request_capacity(
         fleet_pages,
         config.contract.cache.page_tokens,
