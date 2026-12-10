@@ -470,13 +470,22 @@ impl DualModeIngress {
             .any(|inc| !inc.prompt.conditioned_inputs.is_empty())
     }
 
-    fn assign_group_owner(&self, group: &mut [Incoming]) -> usize {
+    fn assign_group_owner(&self, group: &mut [Incoming], replicated: bool) -> usize {
         if group.len() == 1 {
-            let (owner, guard) = self.router.route(&group[0].prompt.tokens);
+            let (owner, guard) = if replicated {
+                self.router.route_replicated(&group[0].prompt.tokens)
+            } else {
+                self.router.route(&group[0].prompt.tokens)
+            };
             group[0]._rank_load = Some(guard);
             owner
         } else {
-            let (owner, guards) = self.router.route_group(&group[0].prompt.tokens, group.len());
+            let (owner, guards) = if replicated {
+                self.router
+                    .route_group_replicated(&group[0].prompt.tokens, group.len())
+            } else {
+                self.router.route_group(&group[0].prompt.tokens, group.len())
+            };
             for (incoming, guard) in group.iter_mut().zip(guards) {
                 incoming._rank_load = Some(guard);
             }
@@ -487,7 +496,7 @@ impl DualModeIngress {
     fn route_queue_to_wide(&self, inner: &mut DualIngressInner) {
         Self::purge_cancelled(inner);
         while let Some(mut group) = inner.queue.pop_front() {
-            let owner = self.assign_group_owner(&mut group);
+            let owner = self.assign_group_owner(&mut group, false);
             inner.wide_queues[owner].extend(group);
         }
         inner.queued_items = 0;
@@ -535,7 +544,9 @@ impl DualModeIngress {
                     let remainder = group.split_off(budget);
                     inner.queue.push_front(remainder);
                 }
-                let owner = self.assign_group_owner(&mut group);
+                // Narrow admission replicates the prompt across all `W` ranks; record fleet-wide
+                // residency in the same routing pass so subsequent Wide routing recognizes shared prefixes.
+                let owner = self.assign_group_owner(&mut group, true);
                 let count = group.len();
                 for mut incoming in group {
                     let request_id = inner.next_narrow_request_id;
@@ -7164,6 +7175,133 @@ mod tests {
         fleet.clear_pending(0);
         fleet.clear_pending(99);
         assert_eq!(metrics.snapshot(true).pending, 0);
+    }
+
+    #[test]
+    fn dp4_ep4_prefix_aware_router_preserves_multi_turn_kv_cache_affinity() {
+        let (mut config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        config.limits.pages = 128;
+        config.limits.snapshots = 16;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut senders = Vec::new();
+        let mut threads = Vec::new();
+        for rank in 0..4 {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+            senders.push(tx);
+            let cfg = config.clone();
+            let fe = frontend.clone();
+            let st = stop.clone();
+            let m = metrics.clone();
+            let fm = fleet_metrics.clone();
+            let coord = coordinator.clone();
+            let fab = fabric.clone();
+            let man = manifest.clone();
+            threads.push(thread::spawn(move || {
+                let scheduler =
+                    configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
+                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 64);
+                worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
+                let mut backend = MockRankBackend::new(rank, man, &cfg, fab, Vec::new());
+                let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
+                if let Err(err) = &res {
+                    coord.abort(err.clone());
+                }
+                res
+            }));
+        }
+
+        // Shared 128-token system prompt + 4 distinct Turn-0 user suffixes (64 tokens each = 192 total).
+        let sys_prompt: Vec<u32> = (0u32..128).map(|i| 33 + (i % 60)).collect();
+        let (_, warm_guard) = router.route_replicated(&sys_prompt);
+        drop(warm_guard);
+
+        let mut turn0_prompts = Vec::new();
+        let mut turn0_ranks = Vec::new();
+        let mut turn0_streams = Vec::new();
+        for conv in 0u32..4 {
+            let mut prompt = sys_prompt.clone();
+            prompt.extend((0u32..64).map(|i| 100 + conv * 20 + (i % 19)));
+            let p = plain_prompt(prompt.clone(), 2, None);
+            let (rank, guard) = router.route(&p.tokens);
+            let (inc, stream) = make_incoming(p, metrics.clone(), guard);
+            senders[rank].send(vec![inc]).unwrap();
+            turn0_prompts.push(prompt);
+            turn0_ranks.push(rank);
+            turn0_streams.push(stream);
+        }
+        coordinator.wake_all();
+        // Zero-skew balance places one conversation on each rank.
+        let mut sorted_r0 = turn0_ranks.clone();
+        sorted_r0.sort_unstable();
+        assert_eq!(sorted_r0, vec![0, 1, 2, 3]);
+
+        for mut stream in turn0_streams {
+            let mut done = false;
+            while let Some(ev) = stream.events.blocking_recv() {
+                if matches!(ev, GenerationEvent::Finished { .. }) {
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done);
+        }
+
+        let reused_before = metrics.snapshot(true).reused_tokens;
+        let mut turn1_streams = Vec::new();
+        for (conv, (base_prompt, &expected_rank)) in
+            turn0_prompts.iter().zip(&turn0_ranks).enumerate()
+        {
+            let mut turn1 = base_prompt.clone();
+            turn1.extend((0u32..32).map(|i| 190 + (conv as u32) * 10 + (i % 9)));
+            let p = plain_prompt(turn1, 2, None);
+            let (rank, guard) = router.route(&p.tokens);
+            assert_eq!(
+                rank, expected_rank,
+                "Turn-1 of conversation {conv} must route back to Turn-0 rank {expected_rank}"
+            );
+            let (inc, stream) = make_incoming(p, metrics.clone(), guard);
+            senders[rank].send(vec![inc]).unwrap();
+            turn1_streams.push(stream);
+        }
+        coordinator.wake_all();
+
+        for mut stream in turn1_streams {
+            let mut done = false;
+            while let Some(ev) = stream.events.blocking_recv() {
+                if matches!(ev, GenerationEvent::Finished { .. }) {
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done);
+        }
+        let reused_delta = metrics.snapshot(true).reused_tokens - reused_before;
+        // Each Turn-1 request hits its Turn-0 checkpoint on its owning rank (>= 190 tokens x 4).
+        assert!(
+            reused_delta >= 4 * 190,
+            "expected multi-turn prefix cache reuse across all 4 conversations, got reused_delta={reused_delta}"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        drop(senders);
+        for handle in threads {
+            handle.join().unwrap().unwrap();
+        }
     }
 
     fn dual_catalog_fixture(narrow_lanes: usize) -> (ModelConfig, ExecutionManifest, Frontend) {
