@@ -58,13 +58,43 @@ extern "C" fn stop(_: libc::c_int) {
 compile_error!("the roce feature requires Linux");
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    let code = match run() {
         Ok(code) => code,
         Err(error) => {
             eprintln!("Error: {error}");
             std::process::ExitCode::FAILURE
         }
+    };
+    // Signal handlers only set STOP. Preserve the native drain and normal atexit flush path,
+    // arming an exit watchdog only when profiler-safe mode is enabled.
+    #[cfg(unix)]
+    if code == std::process::ExitCode::SUCCESS
+        && STOP.load(Ordering::Relaxed)
+        && let Some(bound) = flare_helios::profiler_safe_flush_bound()
+    {
+        arm_profiler_exit_watchdog(bound);
     }
+    code
+}
+
+#[cfg(unix)]
+fn arm_profiler_exit_watchdog(bound: Duration) {
+    let watchdog = std::thread::Builder::new()
+        .name("profiler-exit-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(bound);
+            // SAFETY: `_exit` terminates the process immediately without taking locks, flushing
+            // stdio, or re-entering a wedged CUPTI atexit handler after the configured flush bound.
+            unsafe { libc::_exit(124) }
+        });
+    if watchdog.is_err() {
+        // SAFETY: returning without a watchdog would leave profiler teardown unbounded.
+        unsafe { libc::_exit(1) }
+    }
+    eprintln!(
+        "[  STOP  ] Exit.  drained; profiler flush bound {} s",
+        bound.as_secs()
+    );
 }
 
 /// Target soft `RLIMIT_NOFILE` raised at CLI startup when the hard limit allows it.

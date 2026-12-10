@@ -95,7 +95,7 @@ pub use selection::LoadOptions;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 
 use crate::{
     BufferSpan, GraphBundle, Result,
@@ -109,6 +109,10 @@ use format::{
     Blob, CU_LAUNCH_ATTRIBUTE_COOPERATIVE, CooperativeGridPolicy, Core, Memory, Node, Reference,
     Relocation, RelocationKind, invalid,
 };
+
+/// Serializes one CUDA graph's creation and instantiation across local rank loader threads when
+/// `HYPERFLARE_PROFILER_SAFE` is enabled (avoids concurrent CUPTI graph-instantiation crashes).
+static PROFILER_SAFE_GRAPH_BUILD: Mutex<()> = Mutex::new(());
 
 /// `CU_LIMIT_PERSISTING_L2_CACHE_SIZE`.
 const PERSISTING_L2_CACHE_LIMIT: usize = 6;
@@ -1748,6 +1752,13 @@ impl NativeResources {
                     )));
                 }
                 driver.check("cuCtxSetCurrent", (driver.context_set)(graph_context))?;
+                // CUPTI node tracing: build and instantiate one graph at a time across local ranks.
+                // Never hold this lock across upload, replay, rank rendezvous, or HTTP.
+                let build_gate = crate::profiler_safe_flush_bound().map(|_| {
+                    PROFILER_SAFE_GRAPH_BUILD
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                });
                 let mut handle = null_mut();
                 driver.check("cuGraphCreate", (driver.graph_create)(&mut handle, 0))?;
                 self.templates.push(handle);
@@ -2104,6 +2115,7 @@ impl NativeResources {
                     "cuGraphInstantiateWithFlags",
                     (driver.graph_instantiate)(&mut executable, handle, graph.flags),
                 )?;
+                drop(build_gate);
                 self.executables.push(executable);
                 self.names.push(graph.name.clone());
                 self.peer_copy_graphs.push(has_peer_copies);
