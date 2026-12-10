@@ -2154,6 +2154,43 @@ fn all_waiting_prefills_underfilled(
     saw_prefill
 }
 
+/// Returns `true` when `decision` keeps every rank in the fleet busy with live prefill
+/// work (zero `ZeroLive` GPUs and zero degraded `SpecWidthOne` decoders).
+fn is_full_fleet_prefill(
+    catalog: &DpEpCatalog,
+    proposals: &[DpEpRankProposal],
+    decision: &DpEpWaveDecision,
+) -> bool {
+    if proposals.is_empty() {
+        return false;
+    }
+    match decision {
+        DpEpWaveDecision::Hetero { actions, .. } => {
+            actions.len() == proposals.len()
+                && actions
+                    .iter()
+                    .all(|a| matches!(a, DpEpRankAction::Prefill { .. }))
+        }
+        DpEpWaveDecision::Homogeneous { graph_index } => {
+            let info = catalog.graph(*graph_index);
+            info.kind.is_prefill()
+                && matches!(
+                    info.collective_class,
+                    CollectiveClass::FullMainOnly | CollectiveClass::EncoderOnly
+                )
+                && proposals.iter().all(|p| {
+                    p.prefills().any(|pf| {
+                        pf.graph_index == *graph_index
+                            || (info.packed_prefill
+                                && catalog.graph(pf.graph_index).collective_class
+                                    == info.collective_class)
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Pure, deterministic fleet wave election across all `W` rank proposals.
 pub(crate) fn decide_dp_ep_wave(
     catalog: &DpEpCatalog,
@@ -2196,13 +2233,15 @@ pub(crate) fn decide_dp_ep_wave(
             true
         } else {
             let underfilled_short = all_waiting_prefills_underfilled(catalog, proposals);
-            // Waves that overlap live full-speed decode (`HeteroSplit` with `SplitVerify`
-            // or `Hetero` with dense `Decode`) do not degrade sibling decoders to width-1,
-            // so they may launch after 1 wait wave (1:1 alternation) or immediately when
-            // an active prefill owner has no decode work of its own, while strictly
-            // honoring `MAX_DECODE_WAIT_WAVES`. Under-filled short suffix waves on busy
-            // decoding ranks coalesce up to `MAX_UNDERFILLED_PREFILL_WAIT_WAVES` unless a
-            // full packed batch or longer prompt arrives earlier. Prefill-only or
+            // Waves that keep every rank productive without degrading sibling decoders to
+            // width-1 — either overlapping live full-speed decode (`HeteroSplit` with
+            // `SplitVerify` or `Hetero` with dense `Decode`) or running live prefill on
+            // every rank (`is_full_fleet_prefill`) — may launch after 1 wait wave (1:1
+            // alternation) or immediately when an active prefill owner has no decode work
+            // of its own, while strictly honoring `MAX_DECODE_WAIT_WAVES`. Under-filled
+            // short suffix waves on busy decoding ranks coalesce up to
+            // `MAX_UNDERFILLED_PREFILL_WAIT_WAVES` unless a full packed batch or longer
+            // prompt arrives earlier. Partial-fleet prefill-only (`ZeroLive`) or
             // `SpecWidthOne`-only waves retain the 2:1 decode-prioritized fairness gate
             // (`should_choose_prefill`).
             let full_speed_overlap_actions = match &candidate_prefill_decision {
@@ -2216,13 +2255,21 @@ pub(crate) fn decide_dp_ep_wave(
                 }
                 _ => None,
             };
-            if let Some(actions) = full_speed_overlap_actions {
+            let full_fleet_prefill = full_speed_overlap_actions.is_none()
+                && is_full_fleet_prefill(catalog, proposals, &candidate_prefill_decision);
+            if full_speed_overlap_actions.is_some() || full_fleet_prefill {
                 let any_active_prefill_owner_lacks_decode =
-                    actions.iter().enumerate().any(|(r, action)| {
-                        matches!(action, DpEpRankAction::Prefill { .. })
-                            && proposals[r].split_decode.is_none()
-                            && proposals[r].decode.is_none()
-                    });
+                    if let Some(actions) = full_speed_overlap_actions {
+                        actions.iter().enumerate().any(|(r, action)| {
+                            matches!(action, DpEpRankAction::Prefill { .. })
+                                && proposals[r].split_decode.is_none()
+                                && proposals[r].decode.is_none()
+                        })
+                    } else {
+                        proposals
+                            .iter()
+                            .any(|p| p.split_decode.is_none() && p.decode.is_none())
+                    };
                 let required_wait = if underfilled_short {
                     MAX_UNDERFILLED_PREFILL_WAIT_WAVES
                 } else {
@@ -6351,6 +6398,355 @@ mod tests {
             decide_dp_ep_wave(&no_packed_catalog, &no_packed_props, false),
             DpEpWaveDecision::HeteroSplit { .. }
         ));
+    }
+
+    #[test]
+    fn full_fleet_prefill_uses_one_to_one_cadence_and_preserves_coalescing_and_fairness() {
+        let mut manifest = dp_ep_manifest();
+        manifest.graphs.retain(|g| {
+            !(g.kind == GraphKind::TerminalPrefill && g.packed_token_capacity == 256)
+        });
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill4x512",
+            GraphKind::TerminalPrefill,
+            4,
+            512,
+            512,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill8x1024",
+            GraphKind::TerminalPrefill,
+            8,
+            1024,
+            1024,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill16x2048",
+            GraphKind::TerminalPrefill,
+            16,
+            2048,
+            2048,
+            0,
+        ));
+        let make_split = |name: &str, b: usize, p: usize, conf: usize| {
+            let mut g = graph(name, GraphKind::Speculative, b, 8, p, 7);
+            g.confidence_width = conf;
+            g
+        };
+        manifest
+            .graphs
+            .push(make_split("packed-proposal16x8-drafts7", 16, 16, 7));
+        manifest
+            .graphs
+            .push(make_split("packed-verify16x8-drafts7-tokens128", 16, 128, 0));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 4096,
+            ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let catalog = DpEpCatalog::from_manifest(&manifest, parallelism).unwrap();
+        let pf256 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill && !g.packed_prefill && g.token_capacity == 256
+            })
+            .unwrap();
+        let pf4x512 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill
+                    && g.packed_prefill
+                    && g.batch_capacity == 4
+                    && g.packed_token_capacity == 512
+            })
+            .unwrap();
+        let pf8x1024 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill
+                    && g.packed_prefill
+                    && g.batch_capacity == 8
+                    && g.packed_token_capacity == 1024
+            })
+            .unwrap();
+        let pf16x2048 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill
+                    && g.packed_prefill
+                    && g.batch_capacity == 16
+                    && g.packed_token_capacity == 2048
+            })
+            .unwrap();
+        let enc4096 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::Prefill
+                    && !g.packed_prefill
+                    && g.collective_class == CollectiveClass::EncoderOnly
+                    && g.token_capacity == 4096
+            })
+            .unwrap();
+
+        // 1. Homogeneous full-fleet packed prefill sustains strict 1:1 alternation with
+        //    SplitSpeculative (never falling back to 1:2) and honors MAX_DECODE_WAIT_WAVES.
+        let mut pf_wait = 0usize;
+        let mut dec_wait = 0usize;
+        let mut prefill_waves = 0usize;
+        let mut decode_waves = 0usize;
+        for _ in 0..20 {
+            let props: Vec<DpEpRankProposal> = (0..4)
+                .map(|_| DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: pf8x1024,
+                        lanes: 8,
+                        work_tokens: 248,
+                        packed: true,
+                    }),
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 16,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    prefill_wait_waves: pf_wait,
+                    decode_wait_waves: dec_wait,
+                    ..Default::default()
+                })
+                .collect();
+            match decide_dp_ep_wave(&catalog, &props, false) {
+                DpEpWaveDecision::Homogeneous { graph_index } if graph_index == pf8x1024 => {
+                    prefill_waves += 1;
+                    pf_wait = 0;
+                    dec_wait += 1;
+                }
+                DpEpWaveDecision::SplitSpeculative { .. } => {
+                    decode_waves += 1;
+                    pf_wait += 1;
+                    dec_wait = 0;
+                }
+                other => panic!("unexpected full-fleet homogeneous decision: {other:?}"),
+            }
+        }
+        assert_eq!(prefill_waves, 10);
+        assert_eq!(decode_waves, 10);
+
+        // Decode starvation guard strictly preempts even full-fleet packed prefill.
+        let starved_decode: Vec<DpEpRankProposal> = (0..4)
+            .map(|_| DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: pf8x1024,
+                    lanes: 8,
+                    work_tokens: 248,
+                    packed: true,
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 16,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                decode_wait_waves: MAX_DECODE_WAIT_WAVES,
+                ..Default::default()
+            })
+            .collect();
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &starved_decode, false),
+            DpEpWaveDecision::SplitSpeculative { .. }
+        ));
+
+        // 2. Heterogeneous full-fleet packed prefill (all 4 ranks execute Prefill) also uses
+        //    1:1 cadence (launches at wait=1).
+        let hetero_full: Vec<DpEpRankProposal> = (0..4)
+            .map(|r| DpEpRankProposal {
+                prefill: Some(if r < 2 {
+                    PrefillProposal {
+                        graph_index: pf8x1024,
+                        lanes: 8,
+                        work_tokens: 248,
+                        packed: true,
+                    }
+                } else {
+                    PrefillProposal {
+                        graph_index: pf4x512,
+                        lanes: 4,
+                        work_tokens: 124,
+                        packed: true,
+                    }
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 16,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill_wait_waves: 1,
+                ..Default::default()
+            })
+            .collect();
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &hetero_full, false),
+            DpEpWaveDecision::Hetero { ref actions, .. }
+                if actions.iter().all(|a| matches!(a, DpEpRankAction::Prefill { .. }))
+        ));
+
+        // 3. Homogeneous rescue over ep_hetero_recv_tokens (3x 16x2048 @ 1600 tok + 1x 8x1024
+        //    @ 400 tok -> total 5200 > 4096) still keeps all 4 ranks live on FullMainOnly packed
+        //    prefill and launches at wait=1.
+        let rescue_full: Vec<DpEpRankProposal> = (0..4)
+            .map(|r| DpEpRankProposal {
+                prefill: Some(if r < 3 {
+                    PrefillProposal {
+                        graph_index: pf16x2048,
+                        lanes: 16,
+                        work_tokens: 1600,
+                        packed: true,
+                    }
+                } else {
+                    PrefillProposal {
+                        graph_index: pf8x1024,
+                        lanes: 8,
+                        work_tokens: 400,
+                        packed: true,
+                    }
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 16,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill_wait_waves: 1,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &rescue_full, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: pf16x2048,
+            }
+        );
+
+        // 4. Full-fleet prefill where one rank has no decode work launches at wait=0 while
+        //    still yielding to decode when decode_wait_waves == MAX_DECODE_WAIT_WAVES.
+        let mut lacking_decode: Vec<DpEpRankProposal> = (0..4)
+            .map(|r| DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: pf8x1024,
+                    lanes: 8,
+                    work_tokens: 248,
+                    packed: true,
+                }),
+                split_decode: (r > 0).then_some(SplitDecodeProposal {
+                    lanes: 16,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill_wait_waves: 0,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &lacking_decode, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: pf8x1024,
+            }
+        );
+        lacking_decode[1].decode_wait_waves = MAX_DECODE_WAIT_WAVES;
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &lacking_decode, false),
+            DpEpWaveDecision::SplitSpeculative { .. }
+        ));
+
+        // 5. All 4 ranks holding under-filled short suffixes (1 lane, 31 tok) on busy decoding
+        //    ranks still coalesce up to MAX_UNDERFILLED_PREFILL_WAIT_WAVES.
+        for wait in 0..MAX_UNDERFILLED_PREFILL_WAIT_WAVES {
+            let underfilled_all: Vec<DpEpRankProposal> = (0..4)
+                .map(|_| DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: pf256,
+                        lanes: 1,
+                        work_tokens: 31,
+                        packed: false,
+                    }),
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 16,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    prefill_wait_waves: wait,
+                    ..Default::default()
+                })
+                .collect();
+            assert!(
+                matches!(
+                    decide_dp_ep_wave(&catalog, &underfilled_all, false),
+                    DpEpWaveDecision::SplitSpeculative { .. }
+                ),
+                "wait={wait} underfilled short suffix across all ranks must still coalesce"
+            );
+        }
+        let underfilled_at_cap: Vec<DpEpRankProposal> = (0..4)
+            .map(|_| DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: pf256,
+                    lanes: 1,
+                    work_tokens: 31,
+                    packed: false,
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 16,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill_wait_waves: MAX_UNDERFILLED_PREFILL_WAIT_WAVES,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &underfilled_at_cap, false),
+            DpEpWaveDecision::Homogeneous { graph_index: pf256 }
+        );
+
+        // 6. Partial-fleet EncoderOnly prefill (rank 3 has no prefill -> ZeroLive) keeps the
+        //    2:1 decode-prioritized gate (waits until MAX_PREFILL_WAIT_WAVES).
+        let partial_encoder = |wait: usize| -> Vec<DpEpRankProposal> {
+            (0..4)
+                .map(|r| DpEpRankProposal {
+                    prefill: (r < 3).then_some(PrefillProposal {
+                        graph_index: enc4096,
+                        lanes: 1,
+                        work_tokens: 2048,
+                        packed: false,
+                    }),
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 16,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    prefill_wait_waves: wait,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &partial_encoder(1), false),
+            DpEpWaveDecision::SplitSpeculative { .. }
+        ));
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &partial_encoder(MAX_PREFILL_WAIT_WAVES), false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: enc4096,
+            }
+        );
     }
 
     #[test]
