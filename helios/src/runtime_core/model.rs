@@ -824,6 +824,7 @@ impl NativeModel {
         options: &LoadOptions,
         initial: &[super::memory::MemorySnapshot],
         embedding_host_bytes: u64,
+        pending_engram_weight_bytes: u64,
     ) -> Result<ControlFlow<usize, usize>> {
         use super::memory::{CacheSizing, CacheSizingMode};
         use super::selection::{BatchCatalog, batch_catalog_ranges, batch_resource_bytes};
@@ -845,6 +846,7 @@ impl NativeModel {
                     options,
                     initial,
                     embedding_host_bytes,
+                    pending_engram_weight_bytes,
                 )
             }?;
             match result {
@@ -1144,8 +1146,27 @@ impl NativeModel {
         validate_peer_memory(cores, peer_memory)?;
         let peer_readers = actual_peer_readers(cores, peer_memory);
         let mut va_guard = Some(super::va_guard::acquire(cores));
+        let engram_weight_files: std::collections::BTreeSet<usize> = engram
+            .iter()
+            .flat_map(|(index, _)| &index.tables)
+            .flat_map(|table| &table.planes.weights.segments)
+            .map(|segment| segment.file)
+            .collect();
+        let preserve_engram_page_cache = cfg!(target_os = "linux")
+            && !engram_weight_files.is_empty()
+            && options.embedding_table_storage.is_none()
+            && options.embedding_table_resident_scales.is_none()
+            && options.embedding_table_cache_bytes.is_none()
+            && options.embedding_table_workers.is_none()
+            && options.memory_limit.is_none();
         // Distribution and verification can fill shared DRAM before CUDA creates its context.
-        Files::release_page_cache(files);
+        // Preserve Engram weight page cache on Linux hosts eligible for auto-mapped weights so
+        // warm restarts avoid re-reading hundreds of GiB from storage.
+        if preserve_engram_page_cache {
+            Files::release_page_cache_except(files, &engram_weight_files);
+        } else {
+            Files::release_page_cache(files);
+        }
         phase.finish(format!(
             "{} rank{}",
             devices.len(),
@@ -1276,38 +1297,6 @@ impl NativeModel {
                 .map(NativeResources::pci_bus_id)
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
-            let (engram_weight_bytes, engram_scale_bytes) = unique_engram_plane_bytes(&engram)?;
-            let engram_prefetch_queue_bytes = engram.iter().try_fold(0u64, |total, (index, _)| {
-                total
-                    .checked_add(crate::engram::prefetch_queue_bytes(index)?)
-                    .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
-            })?;
-            let engram_plan = super::memory::plan_engram_host_memory_for_host(
-                !engram.is_empty(),
-                has_scale_planes,
-                engram_weight_bytes,
-                engram_scale_bytes,
-                staging_bytes,
-                engram_prefetch_queue_bytes,
-                model.ranks.iter().any(|rank| rank.integrated),
-                super::memory::available_host_ram_bytes(),
-                options,
-            )?;
-            let embedding_table_auto_mapped = engram_plan.auto_mapped_weights;
-            let embedding_table_resident_scales = engram_plan.resident_scales;
-            let embedding_table_cache_bytes = engram_plan.cache_bytes;
-            let embedding_table_prefetch = engram_plan.prefetch_enabled;
-            let embedding_host_bytes = engram_plan.total_bytes;
-            let resident_bytes = engram_plan.resident_bytes;
-            let initial = match before_contexts {
-                Some(initial) => initial,
-                None => model
-                    .ranks
-                    .iter()
-                    .map(|rank| rank.memory_snapshot())
-                    .collect::<Result<Vec<_>>>()?,
-            };
-            model.check_memory_limit(cores, options, &initial, embedding_host_bytes)?;
             let (
                 mut gpu_bytes,
                 mut host_bytes,
@@ -1337,6 +1326,40 @@ impl NativeModel {
                 host_payload_bytes = host_payload_bytes
                     .saturating_add(core.strided_read_bytes_for(Memory::MappedHost));
             }
+            let (engram_weight_bytes, engram_scale_bytes) = unique_engram_plane_bytes(&engram)?;
+            let engram_prefetch_queue_bytes = engram.iter().try_fold(0u64, |total, (index, _)| {
+                total
+                    .checked_add(crate::engram::prefetch_queue_bytes(index)?)
+                    .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
+            })?;
+            let engram_plan = super::memory::plan_engram_host_memory_for_host(
+                !engram.is_empty(),
+                has_scale_planes,
+                engram_weight_bytes,
+                engram_scale_bytes,
+                staging_bytes,
+                engram_prefetch_queue_bytes,
+                host_bytes,
+                model.ranks.iter().any(|rank| rank.integrated),
+                super::memory::available_host_ram_bytes(),
+                options,
+            )?;
+            let embedding_table_auto_mapped = engram_plan.auto_mapped_weights;
+            let embedding_table_resident_scales = engram_plan.resident_scales;
+            let embedding_table_cache_bytes = engram_plan.cache_bytes;
+            let embedding_table_prefetch = engram_plan.prefetch_enabled;
+            let embedding_host_bytes = engram_plan.total_bytes;
+            let pending_engram_weight_bytes = engram_plan.pending_mapped_weight_bytes;
+            let resident_bytes = engram_plan.resident_bytes;
+            let initial = match before_contexts {
+                Some(initial) => initial,
+                None => model
+                    .ranks
+                    .iter()
+                    .map(|rank| rank.memory_snapshot())
+                    .collect::<Result<Vec<_>>>()?,
+            };
+            model.check_memory_limit(cores, options, &initial, embedding_host_bytes)?;
             let overlap_host_alloc = host_bytes > 0
                 && device_payload_bytes > 0
                 && model.ranks.iter().any(|rank| !rank.host_vmm);
@@ -1476,10 +1499,10 @@ impl NativeModel {
                         .flat_map(|(index, _)| &index.tables)
                         .any(|table| table.prefetch.is_some());
                     #[cfg(target_os = "linux")]
-                    let embedding_thp = if resident_bytes == 0 && !embedding_table_auto_mapped {
+                    let embedding_thp = if resident_bytes == 0 {
                         ThpAdvice::Default
                     } else {
-                        crate::os::shmem_thp_advice(resident_bytes.max(engram_weight_bytes) as usize)
+                        crate::os::shmem_thp_advice(resident_bytes as usize)
                     };
                     #[cfg(not(target_os = "linux"))]
                     let embedding_thp = ThpAdvice::Default;
@@ -1615,6 +1638,7 @@ impl NativeModel {
                         options,
                         &initial,
                         embedding_host_bytes,
+                        pending_engram_weight_bytes,
                     )?);
                 } else {
                     model.prepare_batch_graphs(
@@ -1659,7 +1683,9 @@ impl NativeModel {
                                       cores: &mut [Core],
                                       stage_progress: &StartupProgress|
              -> Result<ControlFlow<PreparedRuntime, usize>> {
-                if !embedding_table_auto_mapped {
+                if embedding_table_auto_mapped {
+                    Files::release_page_cache_except(files, &engram_weight_files);
+                } else {
                     Files::release_page_cache(files);
                 }
                 use super::memory::{CacheSizing, CacheSizingMode};
@@ -1685,6 +1711,7 @@ impl NativeModel {
                             options,
                             &initial,
                             embedding_host_bytes,
+                            pending_engram_weight_bytes,
                         )?
                         else {
                             unreachable!()
@@ -1705,6 +1732,7 @@ impl NativeModel {
                             options,
                             &initial,
                             embedding_host_bytes,
+                            pending_engram_weight_bytes,
                         )?
                     {
                         break planned;
@@ -1936,7 +1964,9 @@ impl NativeModel {
                         model.parallel(cores, files, |rank, core, _| {
                             rank.apply_payload_relocations(core)
                         })?;
-                        if !embedding_table_auto_mapped {
+                        if embedding_table_auto_mapped {
+                            Files::release_page_cache_except(files, &engram_weight_files);
+                        } else {
                             Files::release_page_cache(files);
                         }
                         Ok(())
@@ -1965,7 +1995,11 @@ impl NativeModel {
                 model.parallel(cores, files, |rank, core, _| {
                     rank.apply_payload_relocations(core)
                 })?;
-                Files::release_page_cache(files);
+                if embedding_table_auto_mapped {
+                    Files::release_page_cache_except(files, &engram_weight_files);
+                } else {
+                    Files::release_page_cache(files);
+                }
                 load_phase.finish(format!(
                     "{:.1} GiB",
                     actual_payload_bytes as f64 / (1u64 << 30) as f64
