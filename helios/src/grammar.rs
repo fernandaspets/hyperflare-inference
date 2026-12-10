@@ -195,6 +195,10 @@ impl GrammarCompiler {
         &self.delimiters
     }
 
+    pub(crate) fn tok_env(&self) -> TokEnv {
+        self.factory.tok_env().clone()
+    }
+
     /// Compile supported JSON-schema assertions strictly; external references and
     /// compiler option extensions are rejected before compilation.
     pub fn compile_json_schema(&self, schema: &Value) -> Result<RequestGrammar> {

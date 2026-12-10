@@ -224,6 +224,9 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
     if prompt.grammar.is_some() && prompt.tml_guard.is_some() {
         return Err("request grammar cannot be combined with TMLv0 frame guarding".into());
     }
+    if prompt.grammar.is_some() && prompt.dsml_guard.is_some() {
+        return Err("request grammar cannot be combined with DSML parameter guarding".into());
+    }
     if !prompt.logprob_token_ids.is_empty() {
         if config.logprob_token_id_capacity == 0 {
             return Err("logprob_token_ids are not available in this model core; re-export to enable them".into());

@@ -522,6 +522,36 @@ pub(super) fn prepare_validated_inference_with_prefix(
     } else {
         None
     };
+    let dsml_guard = if grammar.is_none() && raw.is_none() {
+        output
+            .as_ref()
+            .filter(|out| {
+                out.syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::Dsml)
+                    && !request.tools.is_empty()
+                    && request.tool_choice != ToolChoice::None
+            })
+            .map(|_| {
+                let mut declared_params = std::collections::HashMap::with_capacity(request.tools.len());
+                for tool in &request.tools {
+                    if let Some(props) = tool.parameters.get("properties").and_then(Value::as_object) {
+                        declared_params.insert(
+                            tool.native_name(),
+                            props.keys().cloned().collect::<Vec<_>>(),
+                        );
+                    }
+                }
+                crate::output::dsml::DsmlParameterGuard::new(
+                    compiler.tok_env(),
+                    config.contract.vocabulary,
+                    declared_params,
+                )
+            })
+    } else {
+        None
+    };
     let preserve_message_anchor = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
@@ -541,6 +571,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
             grammar,
             grammar_reasoning,
             tml_guard,
+            dsml_guard,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts

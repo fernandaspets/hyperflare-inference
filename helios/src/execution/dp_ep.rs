@@ -11,10 +11,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     hash::Hasher,
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use twox_hash::XxHash3_64;
@@ -2489,6 +2489,9 @@ struct CoordState {
     midpoint_narrow_agreed: Option<NarrowSplitVerifyAgreement>,
 }
 
+/// Bounded spin duration before falling back to futex `Condvar::wait` on hot DP-EP barriers.
+const BARRIER_SPIN_LIMIT: Duration = Duration::from_micros(150);
+
 /// Lockstep cross-rank barrier and cooperative wake coordinator for in-process DP-EP ranks.
 pub(crate) struct DpEpCoordinator {
     catalog: DpEpCatalog,
@@ -2498,6 +2501,10 @@ pub(crate) struct DpEpCoordinator {
     condvar: Condvar,
     aborted: AtomicBool,
     wave_waiters: AtomicUsize,
+    wave_gen_atomic: AtomicU64,
+    narrow_gen_atomic: AtomicU64,
+    prepare_gen_atomic: AtomicU64,
+    midpoint_gen_atomic: AtomicU64,
 }
 
 impl DpEpCoordinator {
@@ -2550,7 +2557,38 @@ impl DpEpCoordinator {
             condvar: Condvar::new(),
             aborted: AtomicBool::new(false),
             wave_waiters: AtomicUsize::new(0),
+            wave_gen_atomic: AtomicU64::new(0),
+            narrow_gen_atomic: AtomicU64::new(0),
+            prepare_gen_atomic: AtomicU64::new(0),
+            midpoint_gen_atomic: AtomicU64::new(0),
         }
+    }
+
+    /// Adaptive barrier wait: spins briefly on the lock-free generation atomic to avoid
+    /// futex sleep/wake jitter across lockstep GPU ranks, then falls back to `Condvar::wait`.
+    fn wait_for_generation<'a>(
+        &'a self,
+        state: MutexGuard<'a, CoordState>,
+        gen_atomic: &AtomicU64,
+        generation: u64,
+        read_gen: impl Fn(&CoordState) -> u64,
+    ) -> MutexGuard<'a, CoordState> {
+        if read_gen(&state) != generation || state.aborted.is_some() {
+            return state;
+        }
+        drop(state);
+        let spin_start = Instant::now();
+        while gen_atomic.load(Ordering::Acquire) == generation
+            && !self.aborted.load(Ordering::Acquire)
+            && spin_start.elapsed() < BARRIER_SPIN_LIMIT
+        {
+            std::hint::spin_loop();
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while read_gen(&state) == generation && state.aborted.is_none() {
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state
     }
 
     pub fn catalog(&self) -> &DpEpCatalog {
@@ -2717,6 +2755,8 @@ impl DpEpCoordinator {
                         state.wave_arrived = 0;
                         state.wave_decision = None;
                         state.wave_generation = generation.wrapping_add(1);
+                        self.wave_gen_atomic
+                            .store(state.wave_generation, Ordering::Release);
                         self.condvar.notify_all();
                         drop(state);
                         std::panic::resume_unwind(payload);
@@ -2727,19 +2767,21 @@ impl DpEpCoordinator {
             state.wave_decision = Some((epoch, decision.clone()));
             state.wave_arrived = 0;
             state.wave_generation = generation.wrapping_add(1);
+            self.wave_gen_atomic
+                .store(state.wave_generation, Ordering::Release);
             self.condvar.notify_all();
             return Ok((epoch, decision));
         }
         self.wave_waiters.fetch_add(1, Ordering::Relaxed);
-        let result = loop {
-            if let Some(err) = &state.aborted {
-                break Err(err.clone());
-            }
-            if state.wave_generation != generation {
-                break Ok(state.wave_decision.clone().unwrap());
-            }
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        let state = self.wait_for_generation(state, &self.wave_gen_atomic, generation, |s| {
+            s.wave_generation
+        });
+        let result = if let Some(err) = &state.aborted {
+            Err(err.clone())
+        } else {
+            Ok(state.wave_decision.clone().unwrap())
         };
+        drop(state);
         self.wave_waiters.fetch_sub(1, Ordering::Relaxed);
         result
     }
@@ -2751,6 +2793,8 @@ impl DpEpCoordinator {
         state.narrow_arrived = 0;
         state.narrow_decision = None;
         state.narrow_generation = generation.wrapping_add(1);
+        self.narrow_gen_atomic
+            .store(state.narrow_generation, Ordering::Release);
         self.condvar.notify_all();
         err
     }
@@ -2897,6 +2941,8 @@ impl DpEpCoordinator {
                         state.narrow_arrived = 0;
                         state.narrow_decision = None;
                         state.narrow_generation = generation.wrapping_add(1);
+                        self.narrow_gen_atomic
+                            .store(state.narrow_generation, Ordering::Release);
                         self.condvar.notify_all();
                         drop(state);
                         std::panic::resume_unwind(payload);
@@ -2911,19 +2957,21 @@ impl DpEpCoordinator {
             state.narrow_decision = Some((epoch, decision.clone()));
             state.narrow_arrived = 0;
             state.narrow_generation = generation.wrapping_add(1);
+            self.narrow_gen_atomic
+                .store(state.narrow_generation, Ordering::Release);
             self.condvar.notify_all();
             return Ok((epoch, decision));
         }
         self.wave_waiters.fetch_add(1, Ordering::Relaxed);
-        let result = loop {
-            if let Some(err) = &state.aborted {
-                break Err(err.clone());
-            }
-            if state.narrow_generation != generation {
-                break Ok(state.narrow_decision.clone().unwrap());
-            }
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        let state = self.wait_for_generation(state, &self.narrow_gen_atomic, generation, |s| {
+            s.narrow_generation
+        });
+        let result = if let Some(err) = &state.aborted {
+            Err(err.clone())
+        } else {
+            Ok(state.narrow_decision.clone().unwrap())
         };
+        drop(state);
         self.wave_waiters.fetch_sub(1, Ordering::Relaxed);
         result
     }
@@ -3128,6 +3176,8 @@ impl DpEpCoordinator {
             state.prepare_arrived = 0;
             state.prepare_arrived_ranks.fill(false);
             state.prepare_generation = generation.wrapping_add(1);
+            self.prepare_gen_atomic
+                .store(state.prepare_generation, Ordering::Release);
             self.condvar.notify_all();
             return Err(err);
         }
@@ -3137,18 +3187,18 @@ impl DpEpCoordinator {
             state.prepare_arrived = 0;
             state.prepare_arrived_ranks.fill(false);
             state.prepare_generation = generation.wrapping_add(1);
+            self.prepare_gen_atomic
+                .store(state.prepare_generation, Ordering::Release);
             self.condvar.notify_all();
             return Ok(());
         }
-        loop {
-            if let Some(err) = &state.aborted {
-                return Err(err.clone());
-            }
-            if state.prepare_generation != generation {
-                return Ok(());
-            }
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        let state = self.wait_for_generation(state, &self.prepare_gen_atomic, generation, |s| {
+            s.prepare_generation
+        });
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
         }
+        Ok(())
     }
 
     /// Cooperatively waits after an `Idle` wave until either `wake_epoch` advances
@@ -3219,6 +3269,8 @@ impl DpEpCoordinator {
             state.midpoint_verify_choices.fill(None);
             state.midpoint_wide_actions = None;
             state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
             self.condvar.notify_all();
             return Err(err);
         }
@@ -3284,15 +3336,14 @@ impl DpEpCoordinator {
             state.midpoint_arrived = 0;
             state.midpoint_wide_actions = Some((generation, 0, actions));
             state.midpoint_generation = generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
             self.condvar.notify_all();
             return Ok(mine);
         }
-        while state.midpoint_generation == generation {
-            if let Some(err) = &state.aborted {
-                return Err(err.clone());
-            }
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
+            s.midpoint_generation
+        });
         if let Some(err) = &state.aborted {
             return Err(err.clone());
         }
@@ -3383,15 +3434,14 @@ impl DpEpCoordinator {
             state.midpoint_arrived = 0;
             state.midpoint_wide_actions = Some((generation, agreed_packed, actions));
             state.midpoint_generation = generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
             self.condvar.notify_all();
             return Ok((generation, agreed_packed, mine));
         }
-        while state.midpoint_generation == generation {
-            if let Some(err) = &state.aborted {
-                return Err(err.clone());
-            }
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
+            s.midpoint_generation
+        });
         if let Some(err) = &state.aborted {
             return Err(err.clone());
         }
@@ -3434,15 +3484,14 @@ impl DpEpCoordinator {
             state.midpoint_arrived_ranks.fill(false);
             state.midpoint_arrived = 0;
             state.midpoint_generation = generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
             self.condvar.notify_all();
             return Ok(());
         }
-        while state.midpoint_generation == generation {
-            if let Some(err) = &state.aborted {
-                return Err(err.clone());
-            }
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
+            s.midpoint_generation
+        });
         if let Some(err) = &state.aborted {
             return Err(err.clone());
         }
@@ -3494,6 +3543,8 @@ impl DpEpCoordinator {
             state.midpoint_narrow_choice = None;
             state.midpoint_narrow_agreed = None;
             state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
             self.condvar.notify_all();
             return Err(err);
         }
@@ -3545,6 +3596,8 @@ impl DpEpCoordinator {
                     state.midpoint_arrived = 0;
                     state.midpoint_narrow_agreed = None;
                     state.midpoint_generation = generation.wrapping_add(1);
+                    self.midpoint_gen_atomic
+                        .store(state.midpoint_generation, Ordering::Release);
                     self.condvar.notify_all();
                     return Err(err);
                 }
@@ -3553,15 +3606,14 @@ impl DpEpCoordinator {
             state.midpoint_arrived = 0;
             state.midpoint_narrow_agreed = Some(agreed.clone());
             state.midpoint_generation = generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
             self.condvar.notify_all();
             return Ok(agreed);
         }
-        while state.midpoint_generation == generation {
-            if let Some(err) = &state.aborted {
-                return Err(err.clone());
-            }
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
+        let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
+            s.midpoint_generation
+        });
         if let Some(err) = &state.aborted {
             return Err(err.clone());
         }

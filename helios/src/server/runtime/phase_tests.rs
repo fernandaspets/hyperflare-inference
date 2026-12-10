@@ -220,6 +220,7 @@ impl Fixture {
             grammar: None,
             grammar_reasoning: None,
             tml_guard: None,
+            dsml_guard: None,
         }
     }
 
@@ -4891,6 +4892,7 @@ fn http_state_for(
         response_model,
         started: std::time::Instant::now(),
         generated: Default::default(),
+        prefix_cache: Mutex::new(super::super::http::RenderedPrefixCache::default()),
         accepting: Mutex::new(true),
         shutdown_tx: tokio::sync::watch::channel(false).0,
     })

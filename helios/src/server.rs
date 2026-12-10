@@ -177,6 +177,7 @@ struct HttpState {
     response_model: String,
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
+    prefix_cache: Mutex<http::RenderedPrefixCache>,
     accepting: Mutex<bool>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -338,6 +339,7 @@ impl Server {
             response_model: models::response_name(model.config(), &config.served_names).to_owned(),
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
+            prefix_cache: Mutex::new(http::RenderedPrefixCache::default()),
             accepting: Mutex::new(true),
             shutdown_tx: shutdown_watch_tx,
         });
@@ -347,11 +349,13 @@ impl Server {
         let runtime_model = model.clone();
         let http_alive = Arc::new(AtomicBool::new(false));
         let worker_alive = http_alive.clone();
+        let http_workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().clamp(2, 8));
         let thread = match thread::Builder::new()
             .name("flare-http".into())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(http_workers)
                     .enable_all()
                     .build()
                     .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(format!("cannot create HTTP runtime: {error}"), error))))?;

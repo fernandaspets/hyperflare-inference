@@ -256,6 +256,183 @@ fn splice_responses_conversation(
     (canonical, with_instructions)
 }
 
+const MAX_HTTP_PREFIX_CACHE_ENTRIES: usize = 1_024;
+const MAX_HTTP_PREFIX_CACHE_BYTES: usize = 192 * 1024 * 1024;
+
+struct CachedPrefixEntry {
+    prefix: Arc<crate::frontend::RenderedPrefix>,
+    bytes: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of [`crate::frontend::RenderedPrefix`] handles keyed by incremental
+/// conversation-prefix fingerprints so stateless multi-turn HTTP requests skip re-tokenizing
+/// unchanged system prompts and prior conversation turns.
+#[derive(Default)]
+pub(super) struct RenderedPrefixCache {
+    entries: std::collections::HashMap<u64, CachedPrefixEntry>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl RenderedPrefixCache {
+    fn lookup_deepest(&mut self, keys: &[u64]) -> Option<Arc<crate::frontend::RenderedPrefix>> {
+        for &key in keys.iter().rev() {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                self.tick = self.tick.wrapping_add(1);
+                entry.last_used = self.tick;
+                return Some(entry.prefix.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: u64, prefix: Arc<crate::frontend::RenderedPrefix>) {
+        let bytes = prefix.estimated_bytes().max(1);
+        if bytes > MAX_HTTP_PREFIX_CACHE_BYTES / 2 {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let stamp = self.tick;
+        if let Some(existing) = self.entries.get_mut(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.bytes);
+            existing.prefix = prefix;
+            existing.bytes = bytes;
+            existing.last_used = stamp;
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+            return;
+        }
+        while (self.entries.len() >= MAX_HTTP_PREFIX_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(bytes) > MAX_HTTP_PREFIX_CACHE_BYTES)
+            && !self.entries.is_empty()
+        {
+            let Some(&victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedPrefixEntry {
+                prefix,
+                bytes,
+                last_used: stamp,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+}
+
+fn hash_part(hasher: &mut twox_hash::XxHash3_64, part: &inference::Part) {
+    use std::hash::Hasher;
+    match part {
+        inference::Part::Text(s) => {
+            hasher.write_u8(1);
+            hasher.write_usize(s.len());
+            hasher.write(s.as_bytes());
+        }
+        inference::Part::Image(url) => {
+            hasher.write_u8(2);
+            hasher.write_usize(url.len());
+            hasher.write(url.as_bytes());
+        }
+        inference::Part::Reasoning(s) => {
+            hasher.write_u8(3);
+            hasher.write_usize(s.len());
+            hasher.write(s.as_bytes());
+        }
+        inference::Part::ToolCall {
+            id,
+            name,
+            arguments,
+            arguments_source,
+        } => {
+            hasher.write_u8(4);
+            if let Some(id) = id {
+                hasher.write_usize(id.len());
+                hasher.write(id.as_bytes());
+            }
+            hasher.write_usize(name.len());
+            hasher.write(name.as_bytes());
+            if let Some(src) = arguments_source {
+                hasher.write_usize(src.len());
+                hasher.write(src.as_bytes());
+            } else {
+                let s = arguments.to_string();
+                hasher.write_usize(s.len());
+                hasher.write(s.as_bytes());
+            }
+        }
+        inference::Part::ToolResult {
+            id,
+            name,
+            content,
+            is_error,
+        } => {
+            hasher.write_u8(5);
+            hasher.write_u8(u8::from(*is_error));
+            if let Some(id) = id {
+                hasher.write_usize(id.len());
+                hasher.write(id.as_bytes());
+            }
+            if let Some(name) = name {
+                hasher.write_usize(name.len());
+                hasher.write(name.as_bytes());
+            }
+            hasher.write_usize(content.len());
+            for child in content {
+                hash_part(hasher, child);
+            }
+        }
+    }
+}
+
+fn conversation_prefix_keys(request: &inference::Request) -> Option<Vec<u64>> {
+    use std::hash::Hasher;
+    let inference::Input::Conversation(messages) = &request.input else {
+        return None;
+    };
+    if messages.is_empty() || !request.checkpoint_hints.is_empty() {
+        return None;
+    }
+    let mut hasher = twox_hash::XxHash3_64::with_seed(0x9e37_79b9_7f4a_7c15);
+    hasher.write_usize(request.tools.len());
+    for tool in &request.tools {
+        hasher.write_usize(tool.name.len());
+        hasher.write(tool.name.as_bytes());
+        hasher.write_usize(tool.description.len());
+        hasher.write(tool.description.as_bytes());
+        hasher.write_u8(u8::from(tool.strict));
+        hasher.write_u8(u8::from(tool.declared_parameters));
+    }
+    hasher.write_u8(u8::from(request.parallel_tool_calls));
+    let n = messages.len();
+    let tail_start = n.saturating_sub(4);
+    let mut keys = Vec::with_capacity(5);
+    for (idx, msg) in messages.iter().enumerate() {
+        hasher.write_u8(msg.role as u8);
+        if let Some(phase) = &msg.phase {
+            hasher.write_usize(phase.len());
+            hasher.write(phase.as_bytes());
+        }
+        hasher.write_usize(msg.parts.len());
+        for part in &msg.parts {
+            hash_part(&mut hasher, part);
+        }
+        if idx == 0 || idx >= tail_start {
+            keys.push(hasher.finish());
+        }
+    }
+    Some(keys)
+}
+
 fn finalize_cached_response(
     id: &str,
     capture_state: bool,
@@ -401,8 +578,23 @@ pub(super) async fn start_generation(
             &decoded.request,
         )
         .map_err(preparation_error)?;
-        let capture_prefix = protocol == Protocol::Responses && is_websocket;
+        let capture_state = protocol == Protocol::Responses && is_websocket;
         let warmup_only = protocol == Protocol::Responses && !decoded.generate;
+        let http_prefix_keys = if !count && !warmup_only {
+            conversation_prefix_keys(&decoded.request)
+        } else {
+            None
+        };
+        if previous_prefix.is_none()
+            && let Some(keys) = http_prefix_keys.as_deref()
+        {
+            previous_prefix = prepare_state
+                .prefix_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lookup_deepest(keys);
+        }
+        let capture_prefix = capture_state || http_prefix_keys.is_some();
         let mut prepared = Vec::with_capacity(size);
         for index in 0..size {
             prepared.push(
@@ -432,7 +624,8 @@ pub(super) async fn start_generation(
             tool_grammars,
             strict_validators,
             canonical_conversation,
-            capture_prefix,
+            capture_state,
+            http_prefix_keys,
         ))
     })
     .await;
@@ -444,6 +637,7 @@ pub(super) async fn start_generation(
         strict_validators,
         mut canonical_conversation,
         capture_state,
+        http_prefix_keys,
     ) = match preparation {
         Ok(Ok(v)) => v,
         Ok(Err(err)) => {
@@ -469,6 +663,18 @@ pub(super) async fn start_generation(
         .first_mut()
         .and_then(|p| p.prefix.take())
         .map(Arc::new);
+    if let (Some(keys), Some(prefix)) = (http_prefix_keys.as_deref(), captured_prefix.as_ref()) {
+        let mut cache = state.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&full_key) = keys.last() {
+            cache.insert(full_key, prefix.clone());
+        }
+        if keys.len() > 1 {
+            let sys_key = keys[0];
+            if !cache.entries.contains_key(&sys_key) {
+                cache.insert(sys_key, prefix.clone());
+            }
+        }
+    }
     let prompt_usage = prepared
         .iter()
         .step_by(decoded.request.choices)
@@ -1333,5 +1539,38 @@ mod tests {
                 panic!("unexpected previous_response_not_found: {id}");
             }
         }
+    }
+
+    #[test]
+    fn conversation_prefix_keys_match_shared_system_and_multiturn_continuations() {
+        let decode_chat = |body: &str| {
+            decode_request(Protocol::Chat, body.as_bytes(), "identity", 65_536, false)
+                .ok()
+                .expect("valid chat request")
+                .request
+        };
+        let s1_t1 = decode_chat(
+            r#"{"messages":[{"role":"system","content":"shared sys"},{"role":"user","content":"session1 turn1"}]}"#,
+        );
+        let s1_t2 = decode_chat(
+            r#"{"messages":[{"role":"system","content":"shared sys"},{"role":"user","content":"session1 turn1"},{"role":"assistant","content":"reply1"},{"role":"user","content":"session1 turn2"}]}"#,
+        );
+        let s2_t1 = decode_chat(
+            r#"{"messages":[{"role":"system","content":"shared sys"},{"role":"user","content":"session2 turn1"}]}"#,
+        );
+        let k_s1_t1 = conversation_prefix_keys(&s1_t1).unwrap();
+        let k_s1_t2 = conversation_prefix_keys(&s1_t2).unwrap();
+        let k_s2_t1 = conversation_prefix_keys(&s2_t1).unwrap();
+        // Shared system prompt produces identical key[0] across independent sessions.
+        assert_eq!(k_s1_t1[0], k_s2_t1[0]);
+        assert_eq!(k_s1_t1[0], k_s1_t2[0]);
+        // Turn 2's prefix keys contain Turn 1's exact full prompt key for delta tokenization.
+        let full_t1 = *k_s1_t1.last().unwrap();
+        assert!(
+            k_s1_t2.contains(&full_t1),
+            "turn 2 keys {k_s1_t2:?} must contain turn 1 full key {full_t1}"
+        );
+        // Distinct sessions do not share full prompt keys.
+        assert_ne!(k_s1_t1.last(), k_s2_t1.last());
     }
 }
