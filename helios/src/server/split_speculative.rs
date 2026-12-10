@@ -52,7 +52,7 @@ const COND_PRIOR_WEIGHT: f64 = 4.0;
 
 #[inline]
 fn conf_bin(conf: f64) -> usize {
-    if conf < 0.25 {
+    if !(conf >= 0.25) {
         0
     } else if conf < 0.50 {
         1
@@ -499,12 +499,14 @@ impl SplitDepthController {
                 packeds,
                 min_lookahead_packed,
             )
-        } else {
+        } else if lanes.len() <= INLINE_CAUSAL_LANES {
             self.causal_rung_matrix_inline::<INLINE_CAUSAL_LANES>(
                 lanes,
                 packeds,
                 min_lookahead_packed,
             )
+        } else {
+            self.causal_rung_matrix_inline::<0>(lanes, packeds, min_lookahead_packed)
         }
     }
 
@@ -2247,7 +2249,7 @@ mod tests {
                     survival: None,
                 })
                 .collect();
-            ctrl.observe_round(128, 512, 160_000, true, 420, &outcomes);
+            ctrl.observe_round(false, 128, 8, 7, 512, 160_000, true, 420, &outcomes);
         }
         let packeds = [129usize, 168, 218, 305, 395, 512];
         let lanes: Vec<SplitLaneInput<'_>> = (0..128)
@@ -2259,7 +2261,7 @@ mod tests {
             })
             .collect();
         let (_, full_delta) = ctrl.causal_rung_matrix(&lanes, &packeds);
-        let bid = ctrl.build_dp_ep_bid(128, 512, &lanes, &packeds);
+        let bid = ctrl.build_dp_ep_bid(128, 8, 7, 512, &lanes, &packeds);
         assert_eq!(bid.first_draft_floor, 256);
         for (u, &p_u) in packeds.iter().enumerate() {
             for v in (u + 1)..packeds.len() {

@@ -136,6 +136,9 @@ pub(crate) struct DpEpSplitMidpointBid {
     pub first_draft_floor: usize,
     pub rung_count: usize,
     pub packeds: [usize; MAX_DP_EP_SPLIT_RUNGS],
+    /// Upper-triangular marginal token-gain matrix `delta_e[dp_ep_split_pair_index(u, v)]`.
+    /// Entries with `packeds[u] < first_draft_floor` are intentionally left at `0.0` because
+    /// fleet election skips non-final rungs below `max_r(first_draft_floor)`.
     pub delta_e: [f64; MAX_DP_EP_SPLIT_PAIRS],
 }
 
