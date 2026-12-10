@@ -2,7 +2,7 @@
 
 Flare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs (named Hyperflare in `README.md`; Flare in code, CLI, and docs). Repository layout:
 
-- `ignition/`: recipe-free Python preparation library and CLI (`ignition-core` / `ignition.cli.main`) using PyTorch, Transformers, and FlashInfer/b12x. Official model recipes, reusable b12x model components, tuning fixtures, numerical references, qualification drivers, and `uv.lock` live in [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
+- `ignition/`: recipe-free Python preparation library and CLI (`ignition-core` / `ignition.cli.main`) using PyTorch, Transformers, and FlashInfer/b12x, with its preparation/test environment locked in `uv.lock`. Official model recipes, reusable b12x model components, tuning fixtures, numerical references, and qualification drivers live in [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
 - `heliopause/`: Rust PyO3 extension (`flare_heliopause`) built for Ignition; depends on `helios/`.
 - `helios/`: native Rust serving runtime replaying prepared CUDA graphs with no Python or preparation dependency.
 - `flare/` & `flare-cli/`: application library and `flare` CLI (including Orbit controller/agent in `flare-cli/src/orbit/`).
@@ -39,7 +39,7 @@ Single-host execution and cross-node tensor parallelism are in scope (Orbit supe
 - **Non-negotiable boundaries:** Follow all seven principles in [docs/core-principles.md](docs/core-principles.md) (minimal domain-agnostic Helios primitives, Python prepares / Rust serves captured graphs, declarative `PreparedContract` with shared runtime policy and no `supports_*`/`can_*` or hidden model allowlists, explicit state/lifetimes/unified DRAM budgets, direct SM103/SM120/SM121 + FlashInfer/b12x coupling, permanent backward model core compatibility, and explicit configuration). Reject unapproved scope expansion (CPU/non-NVIDIA backends, interchangeable backends, training/fine-tuning, multi-model hosting/routing, unrelated APIs, general cluster orchestration), weakened guarantees, unsupported abstractions/churn, and mock/source-text-only tests. Neither feature requests, passing tests, flags, temporary paths, nor design acknowledgments waive architectural invariants; recommend rejection rather than rescuing violations.
 - **Repository-specific boundaries:**
   - New captured-graph operation families or changed operation contracts require prior explicit approval from project owner Luke Alonso (`lalonso@gmail.com`).
-  - Keep `ignition/components/` limited to the 12 Helios-ABI runtime interface modules (`capacity`, `completion`, `engram`, `flashinfer_sampling`, `logprobs`, `ngram_delivery`, `readiness`, `sampling`, `state`, `state_transfer`, `vision_delivery`, `vision_state`), enforced by `tests/preparation/test_core_boundary.py`. Put reusable b12x/Triton model blocks and collective wrappers in `hyperflare_recipes/components/` in `hyperflare-recipes`. Core `ignition` must never import `hyperflare_recipes` or add plugin discovery.
+  - Keep `ignition/components/` limited to the 14 Helios-ABI runtime interface modules (`async_transfer`, `capacity`, `completion`, `engram`, `flashinfer_sampling`, `logprobs`, `ngram_delivery`, `readiness`, `roce`, `sampling`, `state`, `state_transfer`, `vision_delivery`, `vision_state`), enforced by `tests/preparation/test_core_boundary.py`. Put reusable b12x/Triton model blocks and non-RoCE collective wrappers in `hyperflare_recipes/components/` in `hyperflare-recipes`. Core `ignition` must never import `hyperflare_recipes` or add plugin discovery.
   - DeepSeek DSML markup parsing belongs to the pinned `deepseek-recipe` crate; fix the dependency and bump its pin rather than adding a second parser in Helios.
   - Never read environment variables as feature toggles, tuning overrides, or debug switches; only the documented CUDA device/toolkit, credential, terminal, temporary-directory, and test-opt-in variables ([docs/cli-design.md](docs/cli-design.md)) are permitted, and test variables must not alter code under test.
 
@@ -78,8 +78,7 @@ Run from the repository root:
 ```sh
 cargo build --release --manifest-path flare-cli/Cargo.toml
 # Local core Ignition/Heliopause development (official recipe exports run from hyperflare-recipes):
-uv pip install --python .venv/bin/python --no-deps ./heliopause
-uv pip install --python .venv/bin/python --no-deps -e .
+python3 scripts/setup_preparation.py
 ```
 
 For serving-only Rust changes, rebuild Flare and load a compatible core (`flare-cli/target/release/flare run CORE`; stop with Ctrl-C or SIGTERM so native replay drains cleanly). Changing prepared kernels, capacities, or core format requires re-exporting a core (see [re-exporting with cached weights](docs/model-preparation.md#re-exporting-with-cached-weights)).

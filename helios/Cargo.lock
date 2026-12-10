@@ -846,7 +846,6 @@ dependencies = [
  "base64 0.22.1",
  "blake2",
  "brotli",
- "cc",
  "crossterm",
  "deepseek-recipe",
  "deepseek-recipe-core",

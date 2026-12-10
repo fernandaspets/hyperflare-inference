@@ -62,7 +62,7 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
     `varlen_bytes` sizes each rank's contribution to variable-length gathers; zero prepares none.
     """
     import flare_heliopause
-    from b12x.comm import roce
+    from ignition.components import roce
 
     if any(type(value) is not int or value <= 0 for value in (max_tokens, pipe_tokens, hidden_size, gather_bytes)):
         raise ValueError("RoCE capacities must be positive integers")
@@ -84,6 +84,7 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
     from ignition.cli import environment
 
     selected = environment.roce_devices()
+    traffic_class = environment.roce_traffic_class()
     roce_devices = getattr(flare_heliopause, "roce_devices", None)
     gid_kwargs: dict[str, object]
     if roce_devices is None:
@@ -103,7 +104,7 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
             if len(distinct) > 1:
                 raise RuntimeError(
                     f"host RoCE devices use distinct GID indices {distinct} ({devices}); "
-                    "update the pinned FlashInfer dependency to a revision supporting per-HCA gid_indices"
+                    "RoCE AllReduce must support per-HCA gid_indices"
                 )
             gid_kwargs = {"gid_index": distinct[0] if distinct else flare_heliopause.roce_gid_index()}
             if selected:
@@ -111,12 +112,12 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
                 # the ones `[roce] devices` excludes.
                 if "hca_names" not in parameters:
                     raise RuntimeError(
-                        "[roce] devices requires a b12x AllReduce that accepts hca_names; "
-                        "update the pinned FlashInfer dependency"
+                        "[roce] devices requires a RoCE AllReduce that accepts hca_names"
                     )
                 gid_kwargs["hca_names"] = [name for name, _ in devices]
     runtime = roce.AllReduce(exchange_group=group, device=device, max_size=nbytes, max_gather_bytes=gather_bytes,
                              pipe_bytes=pipe_bytes, region_allocator=region,
+                             traffic_class=traffic_class,
                              **gid_kwargs,
                              ring=ring, **({"ring_open": True} if ring_open else {}),
                              **({"max_varlen_bytes": varlen_bytes} if varlen_bytes else {}))

@@ -11,22 +11,22 @@ THIRD_PARTY_NOTICES.md and third_party/rust/README.md.
 Third-party code and attributions
 ================================
 
-FlashInfer/b12x RoCE proxy
--------------------------
-helios/native/roce_proxy.c was contributed by its original author from:
-https://github.com/local-inference-lab/flashinfer/blob/31f0caf37e088a6dd9d99342b4923188ed1c949a/flashinfer/experimental/b12x/comm/roce/_roce_proxy.c
-The proxy is compiled into Linux aarch64 builds. Its implementation is unchanged
-from that revision; Flare adds a license and provenance preamble.
+FlashInfer/b12x RoCE components
+-------------------------------
+ignition/components/roce/ adapts the RoCE GPU doorbell kernels and collective
+preparation modules originally developed in:
+https://github.com/local-inference-lab/flashinfer/tree/52fc207a4342840f2422349f9f7cbba14054195e/flashinfer/experimental/b12x/comm/roce
 The upstream Apache-2.0 license is reproduced in helios/licenses/FlashInfer.txt
 in the source tree and licenses/FlashInfer.txt in binary distributions.
 
 libibverbs
 ----------
-The RoCE proxy uses libibverbs and its inline header interfaces under the
-OpenIB.org BSD license alternative. The verbs.h copyright and license notice
-is retained in helios/licenses/libibverbs.txt in the source tree and
-licenses/libibverbs.txt in binary distributions. The shared library itself
-is supplied by the user's operating system.
+helios/src/execution/roce_proxy/ dynamically loads libibverbs.so.1 at runtime
+using ABI declarations derived from verbs.h under the OpenIB.org BSD license
+alternative. The verbs.h copyright and license notice is retained in
+helios/licenses/libibverbs.txt in the source tree and licenses/libibverbs.txt
+in binary distributions. The shared library itself is supplied by the user's
+operating system.
 
 vLLM
 ----

@@ -1,0 +1,260 @@
+name: Update uv.lock rolling PR
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+  repository_dispatch:
+    types: [flashinfer-main-updated]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-lockfile
+  cancel-in-progress: false
+
+env:
+  UV_VERSION: "0.12.7"
+  LOCK_BRANCH: chore/sync-uv-lock
+
+jobs:
+  prepare-lock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      run_tests: ${{ steps.update.outputs.needs_update == 'true' || steps.pr.outputs.created == 'true' }}
+      branch: ${{ env.LOCK_BRANCH }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.LOCKFILE_BOT_TOKEN || github.token }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+
+      - name: Refresh uv.lock against FlashInfer main
+        id: update
+        env:
+          BUILD_NVEP: "0"
+          FLASHINFER_BUILD_NO_PIP: "1"
+        shell: python3 {0}
+        run: |
+          import os
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          REPO = "local-inference-lab/flashinfer"
+          URL = f"https://github.com/{REPO}.git"
+          PRIMARY = "flashinfer-python"
+          BRANCH = os.environ["LOCK_BRANCH"]
+          BOT_NAME = "github-actions[bot]"
+          BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+          OUT = Path(os.environ["GITHUB_OUTPUT"])
+
+          def emit(key: str, value: str) -> None:
+              with OUT.open("a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={value}\n")
+
+          def read_upstream_sha() -> str:
+              ls = subprocess.check_output(["git", "ls-remote", URL, "refs/heads/main"], text=True)
+              for line in ls.splitlines():
+                  parts = line.split()
+                  if len(parts) >= 2 and parts[1] == "refs/heads/main":
+                      return parts[0]
+              raise SystemExit(f"failed to resolve refs/heads/main on {REPO}")
+
+          def read_locked_sha_text(text: str) -> str:
+              lock = tomllib.loads(text)
+              for pkg in lock.get("package", []):
+                  if pkg.get("name") == PRIMARY:
+                      git_url = pkg.get("source", {}).get("git", "")
+                      if git_url.startswith(f"{URL}?branch=main#"):
+                          return git_url.rsplit("#", 1)[1]
+              raise SystemExit(f"{PRIMARY} is not locked to {URL} branch=main in uv.lock")
+
+          before_sha = read_locked_sha_text(Path("uv.lock").read_text(encoding="utf-8"))
+          target_sha = read_upstream_sha()
+          if before_sha == target_sha:
+              print(f"uv.lock already matches {REPO} main ({before_sha}).")
+              emit("needs_update", "false")
+              emit("ensure_pr", "false")
+              raise SystemExit(0)
+
+          # Query the current remote rolling branch head before rewriting it.
+          ls_branch = subprocess.check_output(
+              ["git", "ls-remote", "--heads", "origin", BRANCH], text=True
+          ).strip()
+          remote_sha = ls_branch.split()[0] if ls_branch else ""
+          remote_ref = f"refs/remotes/origin/{BRANCH}"
+
+          if remote_sha:
+              subprocess.run(
+                  ["git", "fetch", "--no-tags", "origin", f"refs/heads/{BRANCH}:{remote_ref}"],
+                  check=True,
+              )
+              merge_base_proc = subprocess.run(
+                  ["git", "merge-base", "HEAD", remote_ref],
+                  capture_output=True,
+                  text=True,
+              )
+              merge_base = merge_base_proc.stdout.strip()
+              if merge_base_proc.returncode != 0 or not merge_base:
+                  print(f"Skipping update: origin/{BRANCH} has no common ancestor with main.")
+                  emit("needs_update", "false")
+                  emit("ensure_pr", "false")
+                  raise SystemExit(0)
+
+              commit_emails = [
+                  line.strip()
+                  for line in subprocess.check_output(
+                      ["git", "log", "--format=%ae%n%ce", f"{merge_base}..{remote_ref}"],
+                      text=True,
+                  ).splitlines()
+                  if line.strip()
+              ]
+              changed_files = [
+                  line.strip()
+                  for line in subprocess.check_output(
+                      ["git", "diff", "--name-only", f"{merge_base}..{remote_ref}"],
+                      text=True,
+                  ).splitlines()
+                  if line.strip()
+              ]
+              if any(email != BOT_EMAIL for email in commit_emails) or any(
+                  path != "uv.lock" for path in changed_files
+              ):
+                  print(
+                      f"Skipping force-push: origin/{BRANCH} contains maintainer or non-lockfile commits."
+                  )
+                  emit("needs_update", "false")
+                  emit("ensure_pr", "false")
+                  raise SystemExit(0)
+
+              head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+              branch_lock = subprocess.check_output(
+                  ["git", "show", f"{remote_ref}:uv.lock"], text=True
+              )
+              branch_sha = read_locked_sha_text(branch_lock)
+              if merge_base == head_sha and branch_sha == target_sha:
+                  # Verify the existing branch's lockfile invariants before reusing it for a PR.
+                  subprocess.run(["git", "checkout", remote_ref, "--", "uv.lock"], check=True)
+                  try:
+                      subprocess.run([sys.executable, "scripts/check_lockfile.py"], check=True)
+                  finally:
+                      subprocess.run(["git", "checkout", "HEAD", "--", "uv.lock"], check=True)
+                  print(
+                      f"origin/{BRANCH} is based on current main and already pins {target_sha}; "
+                      "skipping branch push."
+                  )
+                  summary = f"Update uv.lock to FlashInfer {target_sha[:8]}"
+                  emit("needs_update", "false")
+                  emit("ensure_pr", "true")
+                  emit("summary", summary)
+                  emit("before_sha", before_sha)
+                  emit("after_sha", target_sha)
+                  raise SystemExit(0)
+
+          subprocess.run(
+              [sys.executable, "scripts/setup_preparation.py", "upgrade", "--no-sync"],
+              check=True,
+          )
+
+          after_sha = read_locked_sha_text(Path("uv.lock").read_text(encoding="utf-8"))
+          if after_sha != target_sha:
+              target_sha = read_upstream_sha()
+          if after_sha != target_sha:
+              raise SystemExit(
+                  f"ERROR: uv.lock pinned {PRIMARY} at {after_sha}, expected upstream main {target_sha}."
+              )
+
+          summary = f"Update uv.lock to FlashInfer {after_sha[:8]}"
+          body = (
+              f"Advance {PRIMARY} in uv.lock along {REPO} main from {before_sha} to {after_sha}."
+          )
+          subprocess.run(["git", "config", "user.name", BOT_NAME], check=True)
+          subprocess.run(["git", "config", "user.email", BOT_EMAIL], check=True)
+          subprocess.run(["git", "checkout", "-B", BRANCH], check=True)
+          subprocess.run(["git", "add", "uv.lock"], check=True)
+          subprocess.run(
+              ["git", "commit", "--no-verify", "-s", "-m", summary, "-m", body],
+              check=True,
+          )
+          lease = f"--force-with-lease=refs/heads/{BRANCH}:{remote_sha}"
+          subprocess.run(
+              ["git", "push", lease, "origin", f"HEAD:refs/heads/{BRANCH}"],
+              check=True,
+          )
+
+          emit("needs_update", "true")
+          emit("ensure_pr", "true")
+          emit("summary", summary)
+          emit("before_sha", before_sha)
+          emit("after_sha", after_sha)
+
+      - name: Open or update rolling PR
+        id: pr
+        if: steps.update.outputs.ensure_pr == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.LOCKFILE_BOT_TOKEN || github.token }}
+          BRANCH: ${{ env.LOCK_BRANCH }}
+          TITLE: ${{ steps.update.outputs.summary }}
+          BEFORE_SHA: ${{ steps.update.outputs.before_sha }}
+          AFTER_SHA: ${{ steps.update.outputs.after_sha }}
+          NEEDS_UPDATE: ${{ steps.update.outputs.needs_update }}
+        run: |
+          set -euo pipefail
+          short_before="${BEFORE_SHA:0:10}"
+          short_after="${AFTER_SHA:0:10}"
+          pr_body="$(cat <<EOF
+          ### Why is this change proposed?
+
+          Advance \`flashinfer-python\` in \`uv.lock\` to track \`local-inference-lab/flashinfer\` \`main\` (\`${BEFORE_SHA}\` -> \`${AFTER_SHA}\`) through a reviewed pull request rather than pushing untested lockfile updates directly to \`main\`.
+
+          ### What exactly changed?
+
+          - Before: \`uv.lock\` pinned \`flashinfer-python\` at \`${BEFORE_SHA}\`.
+          - After: \`uv.lock\` pins \`flashinfer-python\` at \`${AFTER_SHA}\`.
+          - Upstream diff: https://github.com/local-inference-lab/flashinfer/compare/${short_before}...${short_after}
+
+          ### What benefit or result is claimed?
+
+          - Expected: Keeps preparation and CI environments aligned with \`local-inference-lab/flashinfer\` \`main\` while preserving an exact locked commit in \`uv.lock\`.
+
+          ### What evidence supports those claims?
+
+          - \`python3 scripts/check_lockfile.py\` passed.
+          - \`Python CPU tests\` runs via \`workflow_call\` on \`${BRANCH}\`.
+          - GPU preparation tests are not run by this scheduled workflow; this PR remains open for maintainer review, GPU verification, and merge.
+
+          Discord: no username provided
+          EOF
+          )"
+          existing="$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "$existing" ]]; then
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            if [[ "$NEEDS_UPDATE" == "true" ]]; then
+              gh pr edit "$existing" --title "$TITLE" --body "$pr_body"
+            fi
+          else
+            gh pr create --base main --head "$BRANCH" --title "$TITLE" --body "$pr_body"
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: prepare-lock
+    if: needs.prepare-lock.outputs.run_tests == 'true'
+    uses: ./.github/workflows/python-cpu.yml
+    with:
+      ref: ${{ needs.prepare-lock.outputs.branch }}

@@ -15,3 +15,4 @@ mod lifetime;
 #[cfg_attr(target_os = "windows", path = "processes_windows.rs")]
 mod processes;
 mod python;
+mod roce;

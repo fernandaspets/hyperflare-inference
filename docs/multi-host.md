@@ -118,9 +118,9 @@ traffic_class = 106
 - **Distribution and preparation:** the same devices carry core distribution and Orbit
   prestaging (an agent reads the section at start; restart it after a change). Ignition
   preparation opens only the listed devices for RoCEnante collectives and checkpoint and export
-  transfers; when the section sets `traffic_class`, preparation sets b12x's
-  `B12X_ROCE_TRAFFIC_CLASS` from it, replacing the recipe's value and an inherited
-  `B12X_ROCE_TRAFFIC_CLASS` or `NCCL_IB_TC`. A core does not record the fabric it was prepared
+  transfers; when the section sets `traffic_class`, preparation passes it explicitly to
+  `ignition.components.roce.AllReduce` (and sets `B12X_ROCE_TRAFFIC_CLASS` in the process
+  environment for legacy b12x consumers). A core does not record the fabric it was prepared
   on, so changing the section needs no re-export. [`flare doctor`](cli-design.md#54-flare-doctor)
   reports the selected devices, the active devices the section excludes, and the class.
 
@@ -254,7 +254,7 @@ graphs use mesh-compatible collectives (`KIND_ONESHOT`, `KIND_PIPE_*`, `KIND_VAR
 mesh, hardware hairpin, or `--roce-proxy` without re-export. Cores prepared with
 `ignition export --roce-ring` whose captured graphs emit closed-ring 1-hop ops
 (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) require `--roce-proxy` (`Shape::Ring`, where
-`helios/native/roce_proxy.c` sets `c->ring != NULL && !c->ring_open`); Helios rejects them
+`helios/src/execution/roce_proxy/` runs in closed-ring mode); Helios rejects them
 under non-`Shape::Ring` shapes before replay. Preparation on physical ring/chain cables still
 needs `--roce-ring` or `--roce-chain` during warmup and capture.
 
@@ -311,20 +311,22 @@ needs `--roce-ring` or `--roce-chain` during warmup and capture.
   own sends to complete before publishing `pipe_done`; the GPU kernel awaits `pipe_done`
   before advancing the epoch that allows overwriting `pipe_send`. Receiving all peer outputs
   alone does not release `pipe_send`.
-- **Proxy ABI and source parity:** Helios compiles proxy ABI 14
-  ([`helios/src/execution/roce.rs`](../helios/src/execution/roce.rs)), connects 4 queue-pair
-  lanes per rail (`PROXY_LANES = 4`), disables FlashInfer's all-gather relay in serving, and
-  loads cores recording ABI 9, 10, 11, or 14 (rejecting all others before replay).
-  [`helios/native/roce_proxy.c`](../helios/native/roce_proxy.c) is vendored from the
-  FlashInfer commit pinned in `pyproject.toml` `[tool.uv.sources]` and must remain
-  byte-for-byte identical after its provenance header
-  (`tests/preparation/test_roce_proxy_parity.py`).
+- **Proxy ABI and single Rust implementation:** Helios implements proxy ABI 14
+  directly in Rust ([`helios/src/execution/roce_proxy/`](../helios/src/execution/roce_proxy/)),
+  dynamically loading `libibverbs.so.1` via `dlopen`/`dlvsym` (`IBVERBS_1.1`)
+  without a C build step, connects 4 queue-pair lanes per rail (`PROXY_LANES = 4`),
+  disables all-gather relay in serving, and loads cores recording ABI 9, 10, 11,
+  or 14 (rejecting all others before replay). `flare_heliopause` exposes the
+  same Rust `RoceProxy` and layout constants directly to `ignition.components.roce`
+  for preparation, so preparation and serving execute the same proxy binary and
+  ABI layout (`tests/preparation/test_roce_proxy_parity.py`).
 
 ### Protocol model and runtime checks
 
-FlashInfer owns the formal RoCEnante protocol models under `tests/experimental/b12x/comm/formal`
-in [`local-inference-lab/flashinfer`](https://github.com/local-inference-lab/flashinfer) at
-the revision pinned in `pyproject.toml` `[tool.uv.sources]`. They check GPU staging, proxy
+FlashInfer retains the historical formal RoCEnante protocol models under
+`tests/experimental/b12x/comm/formal` in
+[`local-inference-lab/flashinfer`](https://github.com/local-inference-lab/flashinfer)
+(at the revision locked in `uv.lock`). They check GPU staging, proxy
 posting, NIC reads, completions, and relay acknowledgments under finite configurations and
 explicit progress assumptions; they do not establish CPU/GPU/NIC coherence, unbounded
 sequences, fault recovery, or full-model serving correctness.
@@ -343,11 +345,12 @@ Helios enforces three runtime safety boundaries around the proxy:
 Collective generations span `1..=2,147,483,647` across mesh, ring, and chain modes (zero is
 reserved for uninitialized ready words and the healthy error sentinel). Sequence wrap is
 unsupported: exhaustion fails before posting with `RoCE sequence space exhausted` and
-requires restarting every rank. Run native ABI, preflight, and control-error tests without an
-RDMA device or CUDA context (requires a C compiler and `libibverbs` headers):
+requires restarting every rank. Run native ABI, relay, hairpin-pacing,
+preflight, and control-error tests without an RDMA device, CUDA context, or C
+compiler:
 
 ```sh
-cargo test --manifest-path helios/Cargo.toml --features roce --lib execution::roce::tests
+cargo test --locked --release --manifest-path helios/Cargo.toml --features roce,runtime-core --lib execution::roce
 ```
 
 ### Validation and limits
@@ -362,9 +365,9 @@ a switch or use `--ranks 2`):
   --streams 8 --mib 1024 --token-file ~/.config/flare/agent.token
 ```
 
-Exercise the native RDMA proxy without a CUDA context from a FlashInfer checkout at the
-revision pinned in `pyproject.toml` `[tool.uv.sources]` (run ranks `0..3` with matching
-`--hca-names` and `--gid-index`; add `--mesh` for direct or `--ring-open` for chain):
+Exercise the native RDMA proxy without a CUDA context using FlashInfer's
+standalone validator (run ranks `0..3` with matching `--hca-names` and
+`--gid-index`; add `--mesh` for direct or `--ring-open` for chain):
 
 ```sh
 python3 tests/experimental/b12x/comm/validate_roce_ring_native.py \
@@ -373,18 +376,28 @@ python3 tests/experimental/b12x/comm/validate_roce_ring_native.py \
 ```
 
 **Qualification:** Qualified on four DGX Sparks cabled as a physical ring:
-GLM-5.3 Flash TP4 (`--roce-ring --roce-proxy`, covering preparation, export,
-native serving, fabric TCP checkpoint/export transfer, signed-core verification,
-and coordinated shutdown) and Qwen3.8-27B-NVFP4 / DeepSeek-V4.1-Flash TP4
-(default `--roce-ring` ConnectX-7 hardware hairpin with `128 KiB` multi-hop
-pacing in `mode legacy` using an out-of-band multi-hop TX Ethertype tagger and
-Global Pause, zero intermediate `rx_out_of_buffer` or RDMA errors). Not
-qualified: other recipes, other rank counts, live physical `--roce-chain`
-(`Shape::HairpinChain` is covered by route-planning unit tests), 3+/4-node hardware
-runs of per-egress-HCA multi-peer pacing and over-budget `KIND_ONESHOT` hairpin
-pacing (covered by FlashInfer's `test_roce_proxy.py` unit suite; 2-host TP2 runs
-have zero hairpin transit hops), and x86_64 RDMA hardware. Neighbor-failure
-recovery is unsupported; stop and restart all ranks together.
+Qwen3.8-Flash TP4 (`--roce-ring --roce-proxy` on the pure-Rust `roce_proxy`,
+covering preparation via `ignition.components.roce` and
+`flare_heliopause.RoceProxy`, export, fabric TCP checkpoint/export transfer,
+signed-core verification, native `flare run` serving including concurrent
+completions, and coordinated shutdown; plus direct 4-host ConnectX-7 RDMA
+collective verification across `KIND_ONESHOT`, fused addends, `KIND_RING2`,
+`KIND_PIPE_RS`/`AG`, `KIND_RING_RS`/`AG`, `KIND_VARLEN`, and CUDA graph
+replay), GLM-5.3 Flash TP4 (`--roce-ring --roce-proxy`, covering preparation,
+export, native serving, fabric TCP checkpoint/export transfer, signed-core
+verification, and coordinated shutdown), and Qwen3.8-27B-NVFP4 /
+DeepSeek-V4.1-Flash TP4 (default `--roce-ring` ConnectX-7 hardware hairpin
+with `128 KiB` multi-hop pacing in `mode legacy` using an out-of-band
+multi-hop TX Ethertype tagger and Global Pause, zero intermediate
+`rx_out_of_buffer` or RDMA errors). Not qualified: other recipes, other rank
+counts, live physical `--roce-chain` (`Shape::HairpinChain` is covered by
+route-planning unit tests), 3+/4-node hardware runs of per-egress-HCA
+multi-peer pacing and over-budget `KIND_ONESHOT` hairpin pacing (covered by
+the Rust mock-fabric unit suite in `helios/src/execution/roce_proxy/tests.rs`;
+2-host TP2 runs have zero hairpin transit hops), ConnectX-7 `mode legacy`
+hardware-hairpin runs and GLM-5.3 Flash TP4 runs on the pure-Rust
+`roce_proxy`, and x86_64 RDMA hardware. Neighbor-failure recovery is
+unsupported; stop and restart all ranks together.
 
 | Symptom | Check |
 | --- | --- |

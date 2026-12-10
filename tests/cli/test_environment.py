@@ -53,6 +53,7 @@ def _load_config(tmp_path: Path, cuda: Path | None = None, extra: str = "") -> C
 def clean_environment(monkeypatch, tmp_path):
     monkeypatch.setattr(environment.runtime_patches, "apply", lambda: None)
     monkeypatch.setattr(environment, "_roce_devices", ())
+    monkeypatch.setattr(environment, "_roce_traffic_class", 0)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     # Register an undo entry for every managed variable, including keys absent
@@ -190,12 +191,14 @@ def test_roce_configuration_sets_b12x_traffic_class_and_records_devices(clean_en
     assert os.environ["B12X_ROCE_TRAFFIC_CLASS"] == "26"
     assert os.environ["NCCL_IB_TC"] == "106"
     assert environment.roce_devices() == ()
+    assert environment.roce_traffic_class() == 0
 
     # Without either, the inherited value stays.
     monkeypatch.setenv("B12X_ROCE_TRAFFIC_CLASS", "106")
     environment.apply(_load_config(clean_environment), ())
 
     assert os.environ["B12X_ROCE_TRAFFIC_CLASS"] == "106"
+    assert environment.roce_traffic_class() == 0
 
     # The host's class replaces both, so preparation sends what serving on this host sends.
     selected = _load_config(clean_environment, extra='[roce]\ndevices = ["rocep1s0f1", "roceP2p1s0f1"]\n'
@@ -204,6 +207,7 @@ def test_roce_configuration_sets_b12x_traffic_class_and_records_devices(clean_en
 
     assert os.environ["B12X_ROCE_TRAFFIC_CLASS"] == "106"
     assert environment.roce_devices() == ("rocep1s0f1", "roceP2p1s0f1")
+    assert environment.roce_traffic_class() == 106
 
     # An explicit class 0 is a setting too: it replaces the recipe's and the inherited value.
     explicit_zero = _load_config(clean_environment, extra="[roce]\ntraffic_class = 0\n")
@@ -211,3 +215,4 @@ def test_roce_configuration_sets_b12x_traffic_class_and_records_devices(clean_en
 
     assert os.environ["B12X_ROCE_TRAFFIC_CLASS"] == "0"
     assert environment.roce_devices() == ()
+    assert environment.roce_traffic_class() == 0

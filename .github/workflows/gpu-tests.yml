@@ -22,6 +22,7 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.94.1
+  UV_VERSION: "0.12.7"
 
 jobs:
   changes:
@@ -47,7 +48,7 @@ jobs:
             exit 0
           fi
           changed="$(git diff --name-only "$before" "${{ github.sha }}")"
-          if printf '%s\n' "$changed" | grep -Eq '^(ignition|heliopause|helios|selene|eos|tests|pyproject\.toml|\.github/workflows/gpu-tests\.yml)(/|$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(ignition|heliopause|helios|selene|eos|tests|pyproject\.toml|uv\.lock|\.github/workflows/gpu-tests\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -75,7 +76,9 @@ jobs:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v6
         with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-dependency-glob: "uv.lock"
       - name: Install Rust toolchain
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
@@ -107,13 +110,13 @@ jobs:
           echo "CUDA_HOME=/usr/local/cuda-13.2" >> "$GITHUB_ENV"
           echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
           /usr/local/cuda-13.2/bin/nvcc --version
-      - name: Sync preparation and test environment
+      - name: Sync locked preparation and test environment
         env:
           BUILD_NVEP: "0"
           FLASHINFER_BUILD_NO_PIP: "1"
         run: |
-          uv sync --extra prepare --extra test
-          uv pip install --python .venv/bin/python "nvidia-cutlass-dsl==4.8.1"
+          uv lock --check --offline
+          uv sync --locked --extra prepare --extra test
           uv pip install --python .venv/bin/python --no-deps --reinstall --config-settings 'build-args=--features=qualification' ./heliopause
       - name: Run Helios 1-GPU CUDA tests
         env:
@@ -190,7 +193,9 @@ jobs:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v6
         with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-dependency-glob: "uv.lock"
       - name: Install Rust toolchain
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
@@ -222,13 +227,13 @@ jobs:
           echo "CUDA_HOME=/usr/local/cuda-13.2" >> "$GITHUB_ENV"
           echo "/usr/local/cuda-13.2/bin" >> "$GITHUB_PATH"
           /usr/local/cuda-13.2/bin/nvcc --version
-      - name: Sync preparation and test environment
+      - name: Sync locked preparation and test environment
         env:
           BUILD_NVEP: "0"
           FLASHINFER_BUILD_NO_PIP: "1"
         run: |
-          uv sync --extra prepare --extra test
-          uv pip install --python .venv/bin/python "nvidia-cutlass-dsl==4.8.1"
+          uv lock --check --offline
+          uv sync --locked --extra prepare --extra test
           uv pip install --python .venv/bin/python --no-deps --reinstall --config-settings 'build-args=--features=qualification' ./heliopause
       - name: Run Helios 2-GPU CUDA test
         env:

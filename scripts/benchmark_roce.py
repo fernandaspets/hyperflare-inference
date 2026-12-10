@@ -76,8 +76,8 @@ def main():
 
     import torch
     import torch.distributed as dist
-    from b12x.comm import roce
-    from b12x.comm.roce import _preparation
+    from ignition.components import roce
+    from ignition.components.roce import _preparation
     from b12x.preparation import PreparationSession, PreparedCall
 
     torch.set_num_threads(1)

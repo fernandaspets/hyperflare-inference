@@ -5,3 +5,6 @@ packaging/license-supplements/** -text
 # Preserve the bytes used by chat-template digests and embedded template parsing.
 ignition/recipes/*/assets/*.jinja text eol=lf
 helios/tests/fixtures/templates/**/*.jinja text eol=lf
+
+# Collapse generated Python lockfile diffs in GitHub PR views.
+uv.lock linguist-generated=true

@@ -6,36 +6,53 @@ on:
       - main
       - 'pull-request/[0-9]+'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Optional Git ref to check out (defaults to caller SHA)
+        required: false
+        type: string
+        default: ""
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ${{ github.workflow }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'workflow_call' }}
 
 permissions:
   contents: read
+  pull-requests: read
 
 env:
   RUST_TOOLCHAIN: 1.94.1
+  UV_VERSION: "0.12.7"
 
 jobs:
   changes:
     runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.filter.outputs.run }}
+      pr_number: ${{ steps.filter.outputs.pr_number }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || '' }}
           fetch-depth: 0
           persist-credentials: false
       - name: Detect Python and extension changes
         id: filter
         shell: bash
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          pr_number=""
+          if [[ "${{ github.ref }}" == refs/heads/pull-request/* ]]; then
+            pr_number="${{ github.ref }}"
+            pr_number="${pr_number#refs/heads/pull-request/}"
+          fi
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" || "${{ github.event_name }}" == "workflow_call" ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ "${{ github.ref }}" == refs/heads/pull-request/* ]]; then
+          if [[ -n "$pr_number" ]]; then
             git fetch --no-tags origin main
             changed="$(git diff --name-only origin/main...HEAD)"
           else
@@ -46,20 +63,55 @@ jobs:
             fi
             changed="$(git diff --name-only "$before" "${{ github.sha }}")"
           fi
-          if printf '%s\n' "$changed" | grep -Eq '^(ignition|heliopause|helios|selene|eos|tests|pyproject\.toml|\.github/workflows/python-cpu\.yml)(/|$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(ignition|heliopause|helios|selene|eos|tests|scripts/(check_lockfile|depends_on|setup_preparation)\.py|pyproject\.toml|uv\.lock|\.github/workflows/python-cpu\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
 
-  pytest:
+  lockfile-and-depends-on:
     needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || '' }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Verify pyproject.toml and uv.lock invariants
+        run: python3 scripts/check_lockfile.py
+      - name: Resolve Depends-On PR references
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/depends_on.py resolve \
+            --repo "${{ github.repository }}" \
+            --pr-number "${{ needs.changes.outputs.pr_number || 0 }}" \
+            --lock-file uv.lock \
+            --output "${RUNNER_TEMP}/depends-on-plan.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: depends-on-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depends-on-plan.json
+          retention-days: 1
+
+  pytest:
+    needs: [changes, lockfile-and-depends-on]
     if: needs.changes.outputs.run == 'true'
     timeout-minutes: 45
     runs-on: linux-amd64-cpu16
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || '' }}
           persist-credentials: false
       - name: Set up NVIDIA proxy cache
         uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
@@ -69,7 +121,9 @@ jobs:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v6
         with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-dependency-glob: "uv.lock"
       - name: Install Rust toolchain
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
@@ -94,11 +148,21 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y build-essential cmake ninja-build nasm pkg-config protobuf-compiler libssl-dev liburing-dev
-      - name: Sync preparation and test environment
+      - name: Sync locked preparation and test environment
         env:
           BUILD_NVEP: "0"
           FLASHINFER_BUILD_NO_PIP: "1"
-        run: uv sync --extra prepare --extra test
+        run: uv sync --locked --extra prepare --extra test
+      - uses: actions/download-artifact@v4
+        with:
+          name: depends-on-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depends-on
+      - name: Apply Depends-On overrides (if any)
+        run: |
+          python3 scripts/depends_on.py apply \
+            --plan "${RUNNER_TEMP}/depends-on/depends-on-plan.json" \
+            --python .venv/bin/python \
+            --workdir "${RUNNER_TEMP}/depends-on-src"
       - name: Run CPU pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -111,3 +175,20 @@ jobs:
           LIBDIR="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
           LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
             cargo test --locked --release --manifest-path heliopause/Cargo.toml --lib
+
+  depends-on-gate:
+    needs: [changes, lockfile-and-depends-on]
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || '' }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: depends-on-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depends-on
+      - name: Enforce Depends-On merge gate
+        run: python3 scripts/depends_on.py gate --plan "${RUNNER_TEMP}/depends-on/depends-on-plan.json"

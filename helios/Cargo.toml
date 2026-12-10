@@ -23,8 +23,8 @@ frontend = ["dep:serde", "dep:tokenizers", "dep:serde_json", "dep:sha2", "dep:ry
 images = ["frontend", "dep:png", "dep:turbojpeg", "dep:image-webp", "dep:gif"]
 grammar = ["frontend", "dep:llguidance"]
 server = ["dep:serde", "images", "grammar", "dep:axum", "dep:tokio", "dep:async-stream", "dep:base64", "dep:ratatui", "dep:crossterm", "dep:futures-util", "dep:flate2", "dep:zstd", "dep:brotli", "dep:httpdate", "dep:deepseek-recipe"]
-# RoCEnante's RDMA proxy for ranks on separate hosts; loads libibverbs.so.1 lazily at run time.
-roce = ["runtime-core", "dep:cc"]
+# RoCEnante's native Rust RDMA proxy for ranks on separate hosts; loads libibverbs.so.1 lazily at run time.
+roce = ["runtime-core"]
 # Lets the prefix cache pool's data channel use RDMA when its manager offers it (experimental);
 # links libibverbs.
 rdma = ["flare-selene/rdma"]
@@ -76,7 +76,6 @@ flare-selene-manager = { path = "../selene-manager", features = ["test-support"]
 
 [build-dependencies]
 prost-build = { version = "0.14", optional = true }
-cc = { version = "1.6", optional = true }
 
 [[bench]]
 name = "template"

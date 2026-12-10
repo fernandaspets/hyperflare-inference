@@ -18,6 +18,7 @@ pub use readiness::{MAX_READINESS_INTERVALS, ReadinessIntervals};
 pub mod rendezvous;
 #[cfg(feature = "roce")]
 pub mod roce;
+pub mod roce_proxy;
 pub mod roce_fabric;
 mod threaded;
 mod watchdog;

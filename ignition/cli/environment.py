@@ -20,8 +20,9 @@ from ignition import runtime_patches
 
 _DLL_DIRECTORIES = []
 _DEFAULT_LINUX_CUDA = Path("/usr/local/cuda")
-# The host's `[roce] devices`, recorded by `apply` for the preparation transports in this process.
+# The host's `[roce]` selection, recorded by `apply` for the preparation transports in this process.
 _roce_devices: tuple[str, ...] = ()
+_roce_traffic_class: int = 0
 
 
 def roce_devices() -> tuple[str, ...]:
@@ -31,6 +32,11 @@ def roce_devices() -> tuple[str, ...]:
     open these devices, the same ones native serving on this host opens.
     """
     return _roce_devices
+
+
+def roce_traffic_class() -> int:
+    """The IP traffic class this host's `[roce]` configuration sets for RoCE preparation (0..255)."""
+    return _roce_traffic_class
 
 
 def flashinfer_workspace(kernel_cache: Path) -> Path:
@@ -49,13 +55,13 @@ def apply(configuration, gpus, b12x=()) -> None:
     """Select the plan's GPUs as process-local devices 0 through N-1, place every cache and set the recipe's
     b12x settings, which b12x reads only from its environment.
 
-    A `[roce] traffic_class` on this host replaces any inherited `B12X_ROCE_TRAFFIC_CLASS` or
-    `NCCL_IB_TC` and the recipe's `B12X_ROCE_TRAFFIC_CLASS` for b12x, so prepared collectives send
-    the traffic class that native serving on this host uses. Without it the class is left to the
-    recipe and the inherited environment, as before `[roce]` existed. `[roce] devices` is recorded
-    for `roce_devices`.
+    A `[roce] traffic_class` on this host is recorded for `roce_traffic_class` (passed explicitly
+    to `ignition.components.roce.AllReduce`) and replaces any inherited `B12X_ROCE_TRAFFIC_CLASS`
+    or `NCCL_IB_TC` and the recipe's `B12X_ROCE_TRAFFIC_CLASS` for legacy b12x consumers, so
+    prepared collectives send the traffic class that native serving on this host uses. `[roce]
+    devices` is recorded for `roce_devices`.
     """
-    global _roce_devices
+    global _roce_devices, _roce_traffic_class
     kernel_cache = configuration.directory("kernel_cache")
     traffic_class = configuration.get("roce.traffic_class")
     os.environ.update({
@@ -75,6 +81,7 @@ def apply(configuration, gpus, b12x=()) -> None:
         # A fabric setting of this host, not of the recipe: it follows the recipe's settings.
         os.environ["B12X_ROCE_TRAFFIC_CLASS"] = str(traffic_class.value)
     _roce_devices = tuple(configuration.get("roce.devices").value)
+    _roce_traffic_class = int(traffic_class.value)
     # cuTile discovers its compiler bundle independently of the native toolkit.
     # Non-Windows CUDA toolkit precedence is specified in docs/cli-design.md.
     cuda = configuration.directory("cuda")

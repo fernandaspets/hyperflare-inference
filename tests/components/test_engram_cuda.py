@@ -12,7 +12,7 @@ import torch
 from b12x.preparation import PreparationSession
 from b12x.preparation.types import require_prepared
 from b12x.sequence import engram
-from b12x.sequence._shared.disk_table import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 from cuda.bindings import driver
 
 from ignition.components.engram import EngramInputs, PreparedEngramLookup

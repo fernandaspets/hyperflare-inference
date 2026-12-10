@@ -45,11 +45,14 @@ PyTorch-derived image resizing code is compiled into the native runtime; its
 full license and copyrights are included in `licenses/PyTorch.txt` in binary
 archives and in `helios/licenses/PyTorch.txt` in the source tree.
 
-The Linux aarch64 runtime also compiles the RoCE proxy in
-`helios/native/roce_proxy.c`, contributed by its original author from the pinned
-FlashInfer/b12x source. Its upstream Apache-2.0 license
-is retained in `helios/licenses/FlashInfer.txt` and included in binary archives.
-This native C source is distinct from the separately installed Python package.
+Linux builds with the `roce` feature (including Linux aarch64) compile the
+native Rust RoCE proxy in `helios/src/execution/roce_proxy/`, which uses ABI
+declarations derived from `verbs.h` under the OpenIB.org BSD license
+alternative (`helios/licenses/libibverbs.txt`, packaged as
+`licenses/libibverbs.txt`). The preparation modules in
+`ignition/components/roce/` adapt RoCE GPU doorbell kernels and collective
+preparation code from FlashInfer/b12x; its upstream Apache-2.0 license is
+retained in `helios/licenses/FlashInfer.txt` and included in binary archives.
 
 The vLLM-derived sampler belongs to the source and preparation tools in this
 repository, while DeepSeek recipe assets live in
@@ -59,15 +62,15 @@ are not part of the native executable's dependency graph.
 
 ## Preparation and build dependencies
 
-`pyproject.toml` (and `uv.lock` in `local-inference-lab/hyperflare-recipes` for
-official recipe exports) describes the separately installed preparation and test
-environment, including PyTorch, Transformers, FlashInfer/b12x, CUDA Python
+`pyproject.toml` and `uv.lock` (alongside `local-inference-lab/hyperflare-recipes`
+for official recipe exports) describe the separately installed preparation and
+test environment, including PyTorch, Transformers, FlashInfer/b12x, CUDA Python
 bindings, and NVIDIA CUDA wheels. Heliopause is a native extension used by that
 Python preparation environment, not a shipped runtime library. These packages
 are installed from their own distributions and retain their own license terms.
 They must be included in a source-repository review, but are not bundled into
-Flare's native binary release. The copied native RoCE proxy described above is
-compiled into the executable on Linux aarch64.
+Flare's native binary release. The native Rust RoCE proxy described above is
+compiled into Linux executables built with the `roce` feature.
 
 Upstream chat templates are fetched from the model repositories during model
 preparation and annotated using the bundled insertion patches. They are not
@@ -76,10 +79,11 @@ part of Flare's source.
 
 ## External runtime libraries
 
-The NVIDIA CUDA driver is loaded from the user's system. Linux aarch64 builds
-also link the system libibverbs and pthread interfaces for RoCE. Platform C/C++
-runtime libraries remain system dependencies for the CLI. The CLI release
-archive packager copies no shared libraries or CUDA SDK components.
+The NVIDIA CUDA driver is loaded from the user's system. Linux builds with the
+`roce` feature dynamically load `libibverbs.so.1` at runtime via `dlopen` (no
+build-time link dependency on `libibverbs`). Platform C/C++ runtime libraries
+remain system dependencies for the CLI. The CLI release archive packager copies
+no shared libraries or CUDA SDK components.
 
 The Windows desktop instead bundles app-local Windows App SDK and Visual C++
 runtime files. Its dependency versions are pinned in

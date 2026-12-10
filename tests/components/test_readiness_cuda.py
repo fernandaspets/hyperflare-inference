@@ -9,7 +9,7 @@ import time
 
 import pytest
 import torch
-from b12x.sequence._shared.disk_table import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 from cuda.bindings import driver
 
 from ignition.components.readiness import ReadinessTimings, record_timestamp, wait_for_readiness

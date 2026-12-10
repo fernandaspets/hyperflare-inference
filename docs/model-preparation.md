@@ -18,23 +18,44 @@ Python. See [core format](core-format-design.md),
 
 ## Environment setup
 
-`pyproject.toml` pins `flashinfer-python` at an exact Git commit in
-`[tool.uv.sources]` and provides the recipe-free `ignition-core` CLI. Official
-model recipes with a locked `uv.lock` and the `ignition` CLI live in
+`pyproject.toml` tracks `branch = "main"` of `local-inference-lab/flashinfer`
+in `[tool.uv.sources]`, pins exact preparation and test revisions in `uv.lock`
+(including `nvidia-cutlass-dsl[cu13]==4.8.1` and the Linux `nvidia-cublas>=13.6.1.10`
+override), and provides the recipe-free `ignition-core` CLI. Official model
+recipes and the `ignition` CLI live in
 [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
-Build the native CLI and install core `ignition` and `heliopause` into `.venv`
-from the repository root (re-run the `./heliopause` command after Rust changes
-in `heliopause/` or Helios code it links):
+`.github/workflows/update-lockfile.yml` refreshes `uv.lock` every 6 hours via a
+rolling `chore/sync-uv-lock` pull request validated by `scripts/check_lockfile.py`
+and `python-cpu.yml`; the rolling PR remains open for maintainer review and
+merge (no automated merge to `main`).
+
+Build the native CLI and synchronize the locked preparation environment from
+the repository root (re-run after Rust changes in `heliopause/` or Helios code
+it links):
 
 ```sh
 cargo build --release --manifest-path flare-cli/Cargo.toml
-uv pip install --python .venv/bin/python --no-deps ./heliopause
-uv pip install --python .venv/bin/python --no-deps -e .
+python3 scripts/setup_preparation.py
 ```
 
-Run `python scripts/setup_preparation.py` to upgrade FlashInfer, sync `prepare`
-and `test` extras, and rebuild FlashInfer and Heliopause; for a sibling
-FlashInfer checkout, use `uv pip install --python .venv/bin/python --no-deps -e ../flashinfer`.
+`scripts/setup_preparation.py` defaults to `sync`
+(`uv sync --locked --extra prepare --extra test`). Available subcommands:
+
+- `sync [--qualification]`: restore the exact locked environment (add
+  `--qualification` to rebuild `flare-heliopause` with `--features=qualification`).
+- `link --flashinfer ../flashinfer [--qualification] [--no-sync]`: overlay a
+  sibling FlashInfer checkout in editable mode on top of the locked environment
+  without editing `pyproject.toml` or `uv.lock`.
+- `upgrade [--no-sync]`: advance `flashinfer-python` in `uv.lock`, run
+  `scripts/check_lockfile.py`, and re-sync.
+- `status`: inspect installed `ignition`, `flare-heliopause`, and
+  `flashinfer-python` origins against `uv.lock`.
+
+Pull requests that depend on an unmerged `local-inference-lab/flashinfer` pull
+request may add `Depends-On: local-inference-lab/flashinfer#NNN` on its own
+line in the PR body; `python-cpu.yml` overlays that PR head for CI execution
+and blocks `depends-on-gate` until it is merged and locked into `uv.lock`.
+
 Process-local PyTorch and Triton fixes live in `ignition.runtime_patches`
 ([runtime patches](preparation-development.md#runtime-patches)).
 

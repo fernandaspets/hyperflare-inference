@@ -37,6 +37,8 @@ openssl = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7.11"
+# Linux preparation compiles Helios's native RoceProxy via helios-core/roce.
+helios-core = { package = "flare-helios", path = "../helios", features = ["roce"] }
 
 # sha2 0.10 gates ARM SHA-256 instructions behind its asm feature.
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]

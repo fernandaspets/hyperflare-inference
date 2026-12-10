@@ -682,6 +682,7 @@ fn flare_heliopause(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(memory_inventory, module)?)?;
     module.add_function(wrap_pyfunction!(roce_devices, module)?)?;
     module.add_function(wrap_pyfunction!(roce_gid_index, module)?)?;
+    crate::roce::register(module)?;
     module.add_function(wrap_pyfunction!(serve_tensor_parallel_rank, module)?)?;
     #[cfg(target_os = "linux")]
     module.add_function(wrap_pyfunction!(bind_parent_lifetime, module)?)?;

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Symmetric VMM mappings for b12x collectives during rank preparation."""
+"""Symmetric VMM mappings for collective storage during rank preparation."""
 
 import ctypes as C
 from copy import copy
@@ -14,7 +14,75 @@ except ImportError:
     # The forward pickler imports this module on Windows; descriptor passing is POSIX-only.
     DupFd = None
 
-from b12x.comm.pcie import CudaRTLibrary
+
+def _find_loaded_cudart() -> str | None:
+    try:
+        with open("/proc/self/maps", encoding="utf-8") as handle:
+            for line in handle:
+                if "libcudart" in line and "/" in line:
+                    return line[line.index("/") :].strip()
+    except OSError:
+        return None
+    return None
+
+
+class _CudaRuntimeBridge:
+    """Minimal libcudart runtime bridge needed alongside VMM peer allocations."""
+
+    _LIB_CACHE: dict[str, C.CDLL] = {}
+
+    def __init__(self, so_file: str | None = None):
+        if so_file is None:
+            so_file = _find_loaded_cudart()
+            if so_file is None:
+                raise RuntimeError("libcudart is not loaded in the current process")
+        lib = self._LIB_CACHE.get(so_file)
+        if lib is None:
+            lib = C.CDLL(so_file)
+            lib.cudaGetErrorString.restype = C.c_char_p
+            lib.cudaGetErrorString.argtypes = [C.c_int]
+            lib.cudaSetDevice.restype = C.c_int
+            lib.cudaSetDevice.argtypes = [C.c_int]
+            lib.cudaMemset.restype = C.c_int
+            lib.cudaMemset.argtypes = [C.c_void_p, C.c_int, C.c_size_t]
+            lib.cudaMemcpyAsync.restype = C.c_int
+            lib.cudaMemcpyAsync.argtypes = [
+                C.c_void_p,
+                C.c_void_p,
+                C.c_size_t,
+                C.c_int,
+                C.c_void_p,
+            ]
+            self._LIB_CACHE[so_file] = lib
+        self.lib = lib
+
+    def _check(self, result: int, operation: str) -> None:
+        if result != 0:
+            detail = self.lib.cudaGetErrorString(result).decode("utf-8", errors="replace")
+            raise RuntimeError(f"CUDART {operation} error {result}: {detail}")
+
+    @staticmethod
+    def _void_p(ptr) -> C.c_void_p:
+        return ptr if isinstance(ptr, C.c_void_p) else C.c_void_p(int(ptr))
+
+    def cudaSetDevice(self, device: int) -> None:
+        self._check(self.lib.cudaSetDevice(int(device)), "cudaSetDevice")
+
+    def cudaMemset(self, ptr, value: int, count: int) -> None:
+        self._check(self.lib.cudaMemset(self._void_p(ptr), int(value), int(count)), "cudaMemset")
+
+    def cudaMemcpyAsync(self, dst: int, src: int, count: int, stream: int) -> None:
+        cuda_memcpy_default = 4
+        self._check(
+            self.lib.cudaMemcpyAsync(
+                self._void_p(dst),
+                self._void_p(src),
+                int(count),
+                cuda_memcpy_default,
+                self._void_p(stream),
+            ),
+            "cudaMemcpyAsync",
+        )
 
 
 class _Location(C.Structure):
@@ -25,8 +93,8 @@ class _Access(C.Structure):
     _fields_ = [("location", _Location), ("flags", C.c_uint32)]
 
 
-class PeerStorage(CudaRTLibrary):
-    """Use rank arenas and descriptor passing for the b12x shared-buffer API."""
+class PeerStorage(_CudaRuntimeBridge):
+    """Use rank arenas and descriptor passing for the collective shared-buffer API."""
 
     def __init__(self, storage):
         super().__init__()

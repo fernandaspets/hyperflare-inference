@@ -373,7 +373,7 @@ impl Shape {
 
     /// Validate that a core's captured RoCE collectives can replay under this shape.
     /// Closed-ring 1-hop kernels (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) require
-    /// `Shape::Ring` (`c->ring != NULL && !c->ring_open` in `roce_proxy.c`).
+    /// `Shape::Ring` (`ring.is_some() && !ring_open` in `helios::execution::roce_proxy`).
     pub fn validate_serving_collectives(self, requires_closed_ring_proxy: bool) -> Result<()> {
         if requires_closed_ring_proxy && self != Shape::Ring {
             return Err(failure(format!(

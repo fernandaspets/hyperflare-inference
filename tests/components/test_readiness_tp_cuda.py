@@ -55,7 +55,7 @@ class _DirectAllReduceBarrier:
 
 def _rank(rank, world, rendezvous):
     from b12x.comm.pcie import AllReduce
-    from b12x.sequence._shared.disk_table import MappedHostAllocation
+    from ignition.preparation.storage_views import MappedHostAllocation
     from cuda.bindings import driver
     from ignition.components.readiness import PreparedReadinessWait, ReadinessTimings, record_timestamp, wait_for_readiness
     from ignition.preparation.collectives import CollectivePreparation
