@@ -8,7 +8,7 @@
 
 mod cost;
 mod checkpoints;
-pub use checkpoints::CheckpointAccounting;
+pub use checkpoints::{CheckpointAccounting, PlanningScope};
 mod learning;
 mod policy;
 mod refresh;
@@ -764,6 +764,7 @@ pub struct RequestScheduler {
     free_image_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
+    snapshot_alias_index: cache_memory::SnapshotAliasIndex,
     page_snapshot_refs: Vec<u32>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
@@ -900,6 +901,7 @@ impl RequestScheduler {
             free_pages: (0..limits.pages).map(PageId).collect(),
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
+            snapshot_alias_index: cache_memory::SnapshotAliasIndex::default(),
             page_snapshot_refs: vec![0; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(

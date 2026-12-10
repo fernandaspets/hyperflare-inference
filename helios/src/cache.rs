@@ -6,7 +6,10 @@
 
 //! Immutable terminal prefix metadata with explicit GPU readiness and retirement.
 
+mod eviction_sim;
 mod hash;
+
+pub(crate) use eviction_sim::{EvictableCatalog, EvictionOverlay};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -469,6 +472,10 @@ impl PrefixCheckpointCache {
 
     pub(crate) fn has_pins(&self) -> bool {
         self.direct_pinned_checkpoints != 0
+    }
+
+    pub(crate) fn reused_count(&self) -> usize {
+        self.reused_by_node_epoch.len()
     }
 
     pub(crate) fn single_child(&self, id: CheckpointId) -> Option<CheckpointId> {
