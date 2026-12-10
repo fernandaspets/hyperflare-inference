@@ -1305,6 +1305,9 @@ fn send_incoming_group(
     })
 }
 
+/// Upper bound matching `ignition/cli/serve.py` (`_server_options`: `4 * plan.concurrency`).
+const MAX_REQUEST_QUEUE_CAPACITY: usize = 4 * crate::execution::REQUEST_LANES;
+
 impl ModelRuntime {
     /// # Safety
     /// The caller retains every prepared graph/context/allocation until close
@@ -1339,7 +1342,9 @@ impl ModelRuntime {
     ) -> std::result::Result<Self, super::StartFailure> {
         crate::model::catalog::validate(&config, &manifest)?;
         super::observation::initialize_clock();
-        if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
+        if !(1..=MAX_REQUEST_QUEUE_CAPACITY).contains(&queue_capacity)
+            || !(2..=4096).contains(&event_capacity)
+        {
             return Err("invalid native request/event queue capacity".into());
         }
         config.parallelism.validate()?;
@@ -1356,9 +1361,12 @@ impl ModelRuntime {
                 )
             };
         }
-        let capacity = Arc::new(tokio::sync::Semaphore::new(
-            queue_capacity + config.limits.max_active,
-        ));
+        let ingress_capacity = super::http_ingress_capacity(
+            queue_capacity,
+            config.limits.max_active,
+            config.parallelism,
+        )?;
+        let capacity = Arc::new(tokio::sync::Semaphore::new(ingress_capacity));
         let input_store = manifest
             .offload
             .as_ref()

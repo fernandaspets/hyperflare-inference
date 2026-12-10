@@ -1056,6 +1056,167 @@ mod admission_tests {
             );
         }
     }
+
+    #[test]
+    fn server_start_accepts_queue_capacity_up_to_four_times_request_lanes_and_rejects_out_of_range() {
+        use crate::{
+            model::{ParallelismContract, contract::GraphOperation},
+            scheduler::SchedulerLimits,
+        };
+        use sha2::{Digest, Sha256};
+
+        let directory = std::env::temp_dir().join(format!(
+            "flare-queue-capacity-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        std::fs::create_dir(&directory).unwrap();
+        let _cleanup = RemoveOnDrop(directory.clone());
+
+        let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .map(|ch| ch.to_string())
+            .collect();
+        alphabet.sort_unstable();
+        let eos_id = alphabet.len() as u32;
+        let vocab: tokenizers::models::bpe::Vocab = alphabet
+            .into_iter()
+            .enumerate()
+            .map(|(id, text)| (text, id as u32))
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer.with_pre_tokenizer(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+        ));
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tokenizer
+            .add_special_tokens([tokenizers::AddedToken::from("<eos>", true)])
+            .unwrap();
+        let vocab_size = tokenizer.get_vocab_size(true);
+        let write_asset = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            json!({"path": path, "sha256": format!("{:x}", Sha256::digest(bytes))})
+        };
+        let tokenizer_asset = write_asset(
+            "tokenizer.json",
+            tokenizer.to_string(false).unwrap().as_bytes(),
+        );
+        let template_asset =
+            write_asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}");
+
+        let max_queue = 4 * crate::execution::REQUEST_LANES;
+        assert_eq!(max_queue, 2048);
+        let cases: [(usize, usize, usize, usize, bool); 8] = [
+            (256, 256, 256, 0, false),
+            (256, 256, 256, 1024, true),
+            (257, 257, 257, 1025, true),
+            (257, 257, 257, 4 * 257, true),
+            (384, 384, 384, 4 * 384, true),
+            (512, 512, 512, max_queue, true),
+            (512, 64, 512, max_queue, true),
+            (512, 512, 512, max_queue + 1, false),
+        ];
+        for (manifest_max_active, max_active, frontend_workers, queue_capacity, expect_accepted) in
+            cases
+        {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.contract.vocabulary = vocab_size;
+            model.contract.input_vocabulary = vocab_size;
+            model.prepared_sequence_tokens = 2048;
+            model.limits = SchedulerLimits {
+                request_slots: manifest_max_active.next_power_of_two(),
+                max_active: manifest_max_active,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: (manifest_max_active as u32) * 32,
+                snapshots: 40,
+            };
+            model.eos_token_ids = vec![eos_id];
+            model.parallelism = ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            };
+            model.contract.graphs.retain(|graph| {
+                graph.kind != GraphOperation::Speculative
+                    && graph.graph.split('-').nth(1) == Some("1")
+            });
+            let mut manifest = crate::model::testing::manifest(&model);
+            manifest.max_active = manifest_max_active;
+            for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+                graph.handle = index + 1;
+            }
+            let config = json!({
+                "identity": "22".repeat(32),
+                "model_id": "queue-capacity-bound",
+                "max_active": max_active,
+                "max_sequence_tokens": model.prepared_sequence_tokens,
+                "prefill_chunk_size": model.limits.prefill_chunk_size,
+                "pages": model.limits.pages,
+                "snapshots": model.limits.snapshots,
+                "queue_capacity": queue_capacity,
+                "frontend_workers": frontend_workers,
+                "parallelism": model.parallelism,
+                "model_contract": model.contract,
+                "sampling_defaults": model.sampling_defaults,
+                "frontend": {"tokenizer": {}, "eos_token_ids": [eos_id]},
+                "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset},
+            });
+            let bootstrap = Bootstrap::load(&config.to_string(), &manifest).unwrap_or_else(|err| {
+                panic!(
+                    "bootstrap failed for max_active={max_active}, queue_capacity={queue_capacity}: {err}"
+                )
+            });
+            assert_eq!(bootstrap.server.queue_capacity, queue_capacity);
+            // SAFETY: The ByteLevel tokenizer clears `GrammarCompiler::new`, and passing
+            // `peers = None` for a 4-rank DP-EP contract forces `ModelRuntime::start_retaining_drain`
+            // to return synchronously inside `start_dp_ep_runtime` immediately after request/event
+            // queue validation, without spawning worker threads or dereferencing manifest handles.
+            let failure = match unsafe {
+                Server::start(
+                    manifest,
+                    bootstrap.model,
+                    bootstrap.frontend,
+                    bootstrap.images,
+                    bootstrap.server,
+                    None,
+                )
+            } {
+                Ok(_) => panic!(
+                    "expected synchronous rejection for max_active={max_active}, queue_capacity={queue_capacity}"
+                ),
+                Err(failure) => failure,
+            };
+            assert!(failure.drained);
+            let expected = if expect_accepted {
+                "DP-EP core declares 4 ranks but received mismatched rank manifests"
+            } else {
+                "invalid native request/event queue capacity"
+            };
+            assert_eq!(
+                failure.message.to_string(),
+                expected,
+                "unexpected result for max_active={max_active}, queue_capacity={queue_capacity}"
+            );
+        }
+    }
 }
 
 fn chunk(
@@ -1273,6 +1434,25 @@ mod observation_tests {
             .unwrap(),
             2064
         );
+        assert_eq!(
+            http_ingress_capacity(2048, 512, ParallelismContract::Tp).unwrap(),
+            2560
+        );
+        assert_eq!(
+            http_ingress_capacity(
+                2048,
+                512,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 0,
+                    ep_max_local_tokens: 0,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
+                },
+            )
+            .unwrap(),
+            4096
+        );
+        assert!(http_ingress_capacity(usize::MAX, 1, ParallelismContract::Tp).is_err());
         assert!(http_ingress_capacity(
             16,
             usize::MAX,
