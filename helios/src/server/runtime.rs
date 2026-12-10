@@ -3370,6 +3370,67 @@ impl<'a> Worker<'a> {
         Ok(hash)
     }
 
+    /// Collects surviving owned (`!shadow_replica`) active Narrow requests that still carry
+    /// uncached prompt tokens needing prefill.
+    ///
+    /// Uses the already-captured `cancels` mask so cancelled requests are excluded atomically
+    /// with `NarrowSurvivingCounts`, and inspects only admitted active slots whose
+    /// `consumed_tokens` already reflects exact cross-rank prefix-cache consensus.
+    fn narrow_owned_prefill_work(
+        &self,
+        cancels: &crate::execution::dp_ep::NarrowCancelMasks,
+    ) -> Result<Vec<crate::execution::dp_ep::NarrowOwnedPrefillWork>> {
+        use crate::execution::dp_ep::{NarrowCancelMasks, NarrowOwnedPrefillWork};
+        let chunk_tokens = self.config.limits.prefill_chunk_size.max(1);
+        let mut work = Vec::new();
+        for (slot, entry) in self.active.iter().enumerate() {
+            let Some(active) = entry.as_ref() else {
+                continue;
+            };
+            if active.incoming.shadow_replica
+                || NarrowCancelMasks::has_word_bit(&cancels.active, slot)
+            {
+                continue;
+            }
+            let live = self.scheduler.request(active.request)?;
+            if live.preempted()
+                || live.paused_for_park()
+                || !matches!(
+                    live.phase,
+                    RequestPhase::Initialize
+                        | RequestPhase::Restore
+                        | RequestPhase::Inbound
+                        | RequestPhase::Prefill
+                )
+            {
+                continue;
+            }
+            let prompt = &active.incoming.prompt.tokens;
+            let consumed = (live.consumed_tokens as usize).min(prompt.len());
+            let uncached_tokens = live.prompt_tokens.saturating_sub(consumed);
+            if uncached_tokens == 0 {
+                continue;
+            }
+            let end = prompt.len().min(consumed.saturating_add(chunk_tokens));
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for byte in (consumed as u64).to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for &token in &prompt[consumed..end] {
+                for byte in token.to_le_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            work.push(NarrowOwnedPrefillWork {
+                prefix_hash: hash,
+                uncached_tokens,
+            });
+        }
+        Ok(work)
+    }
+
     fn cancel_narrow_queues(
         &mut self,
         cancels: crate::execution::dp_ep::NarrowCancelMasks,
