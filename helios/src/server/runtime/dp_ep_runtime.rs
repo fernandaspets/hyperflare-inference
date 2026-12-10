@@ -76,6 +76,9 @@ pub(super) trait RankBackend {
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn park(&self) -> bool;
+    fn prefers_spin(&self) -> bool {
+        false
+    }
 }
 
 impl RankBackend for GraphExecutor {
@@ -131,6 +134,10 @@ impl RankBackend for GraphExecutor {
 
     fn park(&self) -> bool {
         GraphExecutor::park(self)
+    }
+
+    fn prefers_spin(&self) -> bool {
+        GraphExecutor::prefers_spin(self)
     }
 }
 
@@ -3339,25 +3346,29 @@ fn build_packed_grammar_for_verify(
         .ok_or("split verifier binds packed_grammar_mask without a validated layout")?;
     let drafts = drafts.ok_or("DP-EP split proposal completion lacks packed_grammar_drafts")?;
     let active_slots = &mut worker.active;
+    let admissions = &worker.admissions;
     build_packed_grammar_buffers(
         layout,
         verify_plan,
         drafts,
-        &worker.admissions,
+        admissions,
         |slot, draft_row, prefix_limit, out| {
             let grammar = active_slots
                 .get_mut(slot)
                 .and_then(Option::as_mut)
-                .and_then(|entry| entry.incoming.prompt.grammar.as_mut())
-                .ok_or("grammar-constrained active lane lacks a grammar matcher")?;
-            grammar.fill_packed_masks(
+                .and_then(|entry| entry.incoming.prompt.grammar.as_mut());
+            let admission_mask = admissions
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(|admission| admission.grammar.mask());
+            super::super::split_speculative::fill_packed_grammar_for_lane(
+                layout,
+                grammar,
+                admission_mask,
                 draft_row,
                 prefix_limit,
-                layout.width,
-                layout.mask_words,
                 out,
-            )?;
-            Ok(())
+            )
         },
     )
 }
@@ -4164,6 +4175,12 @@ fn execute_zero_live<B: RankBackend>(
     Ok(())
 }
 
+static ZERO_LOGPROB_GATE: [u8; crate::execution::REQUEST_LANES * size_of::<i32>()] =
+    [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
+
+const POLL_SPIN_LIMIT: Duration = Duration::from_micros(150);
+const POLL_SLEEP_INTERVAL: Duration = Duration::from_micros(50);
+
 #[allow(clippy::too_many_arguments)]
 fn submit_staged_backend<B: RankBackend>(
     worker: &mut Worker<'_>,
@@ -4204,19 +4221,38 @@ fn submit_staged_backend_with_grammar_readback<B: RankBackend>(
     allow_grammar_readback: bool,
 ) -> Result<()> {
     let gate_bytes = worker.config.limits.request_capacity() * size_of::<i32>();
-    let mut flags = if worker.config.max_top_logprobs != 0 {
+    let mut any_flag = false;
+    let mut any_count = false;
+    if include_logprobs
+        && (worker.config.max_top_logprobs != 0 || worker.config.logprob_token_id_capacity != 0)
+        && let Some(step) = step
+    {
+        for lane in &step.lanes {
+            let slot = lane.request.slot as usize;
+            if let Some(active) = &worker.active[slot] {
+                if worker.config.max_top_logprobs != 0 && active.incoming.prompt.logprobs {
+                    any_flag = true;
+                }
+                if worker.config.logprob_token_id_capacity != 0
+                    && !active.incoming.prompt.logprob_token_ids.is_empty()
+                {
+                    any_count = true;
+                }
+            }
+        }
+    }
+    let mut flags_owned = if any_flag || (worker.config.max_top_logprobs != 0 && gate_bytes > ZERO_LOGPROB_GATE.len()) {
         vec![0u8; gate_bytes]
     } else {
         Vec::new()
     };
-    let mut counts = if worker.config.logprob_token_id_capacity != 0 {
+    let mut counts_owned = if any_count || (worker.config.logprob_token_id_capacity != 0 && gate_bytes > ZERO_LOGPROB_GATE.len()) {
         vec![0u8; gate_bytes]
     } else {
         Vec::new()
     };
     let mut selections = Vec::new();
-    if include_logprobs
-        && (!flags.is_empty() || !counts.is_empty())
+    if (any_flag || any_count)
         && let Some(step) = step
     {
         for lane in &step.lanes {
@@ -4224,12 +4260,12 @@ fn submit_staged_backend_with_grammar_readback<B: RankBackend>(
             if let Some(active) = &worker.active[slot] {
                 let start = slot * size_of::<i32>();
                 let end = start + size_of::<i32>();
-                if !flags.is_empty() && active.incoming.prompt.logprobs {
-                    flags[start..end].copy_from_slice(&1i32.to_ne_bytes());
+                if any_flag && active.incoming.prompt.logprobs {
+                    flags_owned[start..end].copy_from_slice(&1i32.to_ne_bytes());
                 }
-                if !counts.is_empty() {
+                if any_count {
                     let ids = &active.incoming.prompt.logprob_token_ids;
-                    counts[start..end].copy_from_slice(&(ids.len() as i32).to_ne_bytes());
+                    counts_owned[start..end].copy_from_slice(&(ids.len() as i32).to_ne_bytes());
                     if !ids.is_empty() {
                         selections.push((
                             slot,
@@ -4269,17 +4305,27 @@ fn submit_staged_backend_with_grammar_readback<B: RankBackend>(
                 .any(|binding| binding.buffer_name == name)
         };
         if worker.config.max_top_logprobs != 0 && binds("logprob_requested") {
+            let bytes = if !flags_owned.is_empty() {
+                &flags_owned[..gate_bytes]
+            } else {
+                &ZERO_LOGPROB_GATE[..gate_bytes]
+            };
             uploads.push(Upload {
                 buffer: "logprob_requested",
                 offset: 0,
-                bytes: &flags[..worker.config.limits.request_capacity() * size_of::<i32>()],
+                bytes,
             });
         }
         if worker.config.logprob_token_id_capacity != 0 && binds("logprob_token_id_counts") {
+            let bytes = if !counts_owned.is_empty() {
+                &counts_owned[..gate_bytes]
+            } else {
+                &ZERO_LOGPROB_GATE[..gate_bytes]
+            };
             uploads.push(Upload {
                 buffer: "logprob_token_id_counts",
                 offset: 0,
-                bytes: &counts[..worker.config.limits.request_capacity() * size_of::<i32>()],
+                bytes,
             });
             if binds("logprob_token_ids") {
                 for (slot, bytes) in &selections {
@@ -4332,6 +4378,7 @@ fn poll_until_fence<B: RankBackend>(
     coordinator: &DpEpCoordinator,
     metrics: &super::super::metrics::Metrics,
 ) -> Result<FrameCompletion> {
+    let started = Instant::now();
     loop {
         if let Some(completion) = backend.poll()? {
             if completion.fence != expected {
@@ -4343,10 +4390,15 @@ fn poll_until_fence<B: RankBackend>(
             return Err(aborted);
         }
         check_async_transfers_health(metrics)?;
-        if !backend.park() {
+        if started.elapsed() < POLL_SPIN_LIMIT {
             std::hint::spin_loop();
+        } else if !backend.park() {
+            if backend.prefers_spin() {
+                thread::yield_now();
+            } else {
+                thread::sleep(POLL_SLEEP_INTERVAL);
+            }
         }
-        thread::yield_now();
     }
 }
 
@@ -5705,6 +5757,7 @@ mod tests {
             grammar,
             grammar_reasoning: None,
             tml_guard: None,
+            dsml_guard: None,
             ignore_eos: false,
             logprobs: false,
             logprob_token_ids: vec![],

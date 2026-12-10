@@ -44,6 +44,8 @@ pub struct Prompt {
     pub grammar_reasoning: Option<crate::output::OutputConfig>,
     /// Lazy O(1) TMLv0 frame-protocol guard for unconstrained TMLv0 requests.
     pub(crate) tml_guard: Option<crate::output::tml::TmlFrameGuard>,
+    /// Lazy zero-DMA-outside-invoke DSML duplicate-parameter guard for unconstrained DSML requests.
+    pub(crate) dsml_guard: Option<crate::output::dsml::DsmlParameterGuard>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
     pub ignore_eos: bool,
     pub logprobs: bool,
@@ -85,6 +87,7 @@ impl Prompt {
                 .map(crate::grammar::RequestGrammar::deep_clone),
             grammar_reasoning: self.grammar_reasoning.clone(),
             tml_guard: self.tml_guard.clone(),
+            dsml_guard: self.dsml_guard.clone(),
             ignore_eos: self.ignore_eos,
             logprobs: self.logprobs,
             logprob_token_ids: self.logprob_token_ids.clone(),
@@ -1002,6 +1005,9 @@ impl Active<'_> {
             })?;
         }
         if let Some(guard) = &mut self.incoming.prompt.tml_guard {
+            guard.advance_injected(close);
+        }
+        if let Some(guard) = &mut self.incoming.prompt.dsml_guard {
             guard.advance_injected(close);
         }
         self.incoming.observe_token(close, reused_prompt_tokens);
@@ -3596,13 +3602,21 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 let was_one_shot_mask = request.incoming.one_shot_mask.take().is_some();
-                if let Some(decision) = request
+                let guard_decision = request
                     .incoming
                     .prompt
                     .tml_guard
                     .as_mut()
                     .map(|guard| guard.check(token.token))
-                {
+                    .or_else(|| {
+                        request
+                            .incoming
+                            .prompt
+                            .dsml_guard
+                            .as_mut()
+                            .map(|guard| guard.check(token.token))
+                    });
+                if let Some(decision) = guard_decision {
                     match decision {
                         crate::output::tml::TmlGuardDecision::Allow => {}
                         crate::output::tml::TmlGuardDecision::InjectToken(injected) => {
@@ -4886,25 +4900,29 @@ impl<'a> Worker<'a> {
                     .as_deref()
                     .ok_or("split proposal completion lacks packed_grammar_drafts")?;
                 let active = &mut self.active;
+                let admissions = &self.admissions;
                 super::split_speculative::build_packed_grammar_buffers(
                     layout,
                     &verify_plan,
                     drafts,
-                    &self.admissions,
+                    admissions,
                     |slot, draft_row, prefix_limit, out| {
                         let grammar = active
                             .get_mut(slot)
                             .and_then(Option::as_mut)
-                            .and_then(|entry| entry.incoming.prompt.grammar.as_mut())
-                            .ok_or("grammar-constrained active lane lacks a grammar matcher")?;
-                        grammar.fill_packed_masks(
+                            .and_then(|entry| entry.incoming.prompt.grammar.as_mut());
+                        let admission_mask = admissions
+                            .get(slot)
+                            .and_then(Option::as_ref)
+                            .and_then(|admission| admission.grammar.mask());
+                        super::split_speculative::fill_packed_grammar_for_lane(
+                            layout,
+                            grammar,
+                            admission_mask,
                             draft_row,
                             prefix_limit,
-                            layout.width,
-                            layout.mask_words,
                             out,
-                        )?;
-                        Ok(())
+                        )
                     },
                 )?
             } else {
@@ -6306,6 +6324,7 @@ mod tests {
                 grammar: None,
                 grammar_reasoning: None,
                 tml_guard: None,
+                dsml_guard: None,
                 preserve_message_anchor: false,
             },
             events,
