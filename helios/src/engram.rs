@@ -7,6 +7,8 @@
 //! Host- or graph-produced n-gram requests and asynchronous compact-row delivery.
 
 mod cache;
+#[cfg(target_os = "linux")]
+pub(crate) mod numa;
 #[cfg(unix)]
 mod prepared;
 mod reader;
@@ -29,6 +31,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -357,9 +360,13 @@ impl Requests {
             }
         }
     }
-    fn read(self, cancelled: &AtomicBool) -> Result<Vec<i64>> {
+    fn read_into(self, out: &mut Vec<i64>, cancelled: &AtomicBool) -> Result<()> {
         match self {
-            Self::Host(ids) => Ok(ids),
+            Self::Host(ids) => {
+                out.clear();
+                out.extend_from_slice(&ids);
+                Ok(())
+            }
             Self::Device {
                 address,
                 flag,
@@ -368,20 +375,49 @@ impl Requests {
                 ..
             } => {
                 let ready = unsafe { &*(flag as *const AtomicU64) };
+                let mut wait_since: Option<Instant> = None;
                 while ready.load(Ordering::Acquire) != sequence {
                     if cancelled.load(Ordering::Acquire) {
                         return Err("n-gram request cancelled".into());
                     }
-                    std::hint::spin_loop();
+                    wait_ready_backoff(&mut wait_since);
                 }
-                Ok(unsafe { std::slice::from_raw_parts(address as *const i64, rows) }.to_vec())
+                let src = unsafe { std::slice::from_raw_parts(address as *const i64, rows) };
+                out.clear();
+                out.extend_from_slice(src);
+                Ok(())
             }
         }
+    }
+    #[cfg(test)]
+    fn read(self, cancelled: &AtomicBool) -> Result<Vec<i64>> {
+        let mut out = Vec::new();
+        self.read_into(&mut out, cancelled)?;
+        Ok(out)
     }
 }
 const STAGING_FRAMES: usize = 2;
 /// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
 const WARM_BATCH_ROWS: usize = 1024;
+/// Tight-spin window before yielding while waiting for a GPU-produced Engram request.
+const WAIT_READY_SPIN_MICROS: u64 = 200;
+/// Yield window before micro-sleeping so idle reader threads do not starve sibling workers.
+const WAIT_READY_YIELD_MICROS: u64 = 700;
+/// Sleep granularity once a GPU wave is in flight beyond `WAIT_READY_YIELD_MICROS`.
+const WAIT_READY_SLEEP_MICROS: u64 = 25;
+
+#[inline]
+fn wait_ready_backoff(wait_since: &mut Option<Instant>) {
+    let start = *wait_since.get_or_insert_with(Instant::now);
+    let elapsed = start.elapsed();
+    if elapsed < Duration::from_micros(WAIT_READY_SPIN_MICROS) {
+        std::hint::spin_loop();
+    } else if elapsed < Duration::from_micros(WAIT_READY_YIELD_MICROS) {
+        thread::yield_now();
+    } else {
+        thread::sleep(Duration::from_micros(WAIT_READY_SLEEP_MICROS));
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReaderAction {
@@ -468,6 +504,8 @@ fn run_reader_worker(
     let mut held: Option<Job> = None;
     let mut pending_warm: Vec<i64> = Vec::with_capacity(prefetch_cap);
     let mut warm_cursor = 0usize;
+    let mut ids_buf: Vec<i64> = Vec::new();
+    let mut wait_since: Option<Instant> = None;
     loop {
         match next_reader_action(
             &mut held,
@@ -476,6 +514,7 @@ fn run_reader_worker(
             stop,
         ) {
             ReaderAction::Gather => {
+                wait_since = None;
                 let job = held.take().unwrap();
                 // Any unconsumed advisory tail from the previous step is superseded.
                 pending_warm.clear();
@@ -500,8 +539,8 @@ fn run_reader_worker(
                     if stop.load(Ordering::Acquire) {
                         return Err("n-gram request cancelled".into());
                     }
-                    let ids = job.requests.read(stop)?;
-                    reader.gather_into_output(&planes, &ids, output)
+                    job.requests.read_into(&mut ids_buf, stop)?;
+                    reader.gather_into_output(&planes, &ids_buf, output)
                 }))
                 .unwrap_or_else(|_| Err("Engram reader panicked".into()));
                 let has_pending_misses = match result {
@@ -536,6 +575,7 @@ fn run_reader_worker(
                 }
             }
             ReaderAction::Warm => {
+                wait_since = None;
                 let end = (warm_cursor + warm_batch).min(pending_warm.len());
                 // Advisory warming is best-effort and never poisons a staging frame.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -548,12 +588,15 @@ fn run_reader_worker(
                 }
             }
             ReaderAction::WaitReady => {
-                std::hint::spin_loop();
+                wait_ready_backoff(&mut wait_since);
             }
-            ReaderAction::BlockRecv => match receiver.recv() {
-                Ok(job) => held = Some(job),
-                Err(_) => break,
-            },
+            ReaderAction::BlockRecv => {
+                wait_since = None;
+                match receiver.recv() {
+                    Ok(job) => held = Some(job),
+                    Err(_) => break,
+                }
+            }
             ReaderAction::Exit => break,
         }
     }
@@ -761,6 +804,9 @@ impl Shared {
             return Err("invalid embedding delivery geometry".into());
         }
         let stream = Stream::open(context, device)?;
+        #[cfg(target_os = "linux")]
+        let pin_cpus = numa::resolve_device_target(crate::cuda::device_host_numa_id(device))
+            .map(|target| target.cpus);
         let mut layers = Vec::new();
         for (table, mut reader) in index.tables.iter().zip(readers) {
             let staging_bytes = table.staging_payload_bytes(max_tokens)?;
@@ -790,9 +836,15 @@ impl Shared {
             let warm_batch = WARM_BATCH_ROWS
                 .min(max_tokens.saturating_mul(table.heads))
                 .max(1);
+            #[cfg(target_os = "linux")]
+            let worker_cpus = pin_cpus.clone();
             let worker = thread::Builder::new()
                 .name(format!("flare-{}", table.event))
                 .spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    if let Some(cpus) = &worker_cpus {
+                        numa::pin_current_thread(cpus);
+                    }
                     let frames = std::array::from_fn(|i| buffers[i].worker_frame(staging_bytes));
                     run_reader_worker(
                         &mut reader,
@@ -1067,13 +1119,27 @@ impl Transfers {
                 if upload.offset != 0 || upload.bytes.len() % (heads * 8) != 0 {
                     return Err("invalid n-gram hash upload".into());
                 }
-                Requests::Host(
-                    upload
-                        .bytes
-                        .chunks_exact(8)
-                        .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-                        .collect(),
-                )
+                #[cfg(target_endian = "little")]
+                let host_ids = {
+                    let count = upload.bytes.len() / 8;
+                    let mut ids = vec![0i64; count];
+                    // SAFETY: `upload.bytes.len() == count * 8` and target is little-endian.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            upload.bytes.as_ptr(),
+                            ids.as_mut_ptr().cast::<u8>(),
+                            upload.bytes.len(),
+                        );
+                    }
+                    ids
+                };
+                #[cfg(not(target_endian = "little"))]
+                let host_ids = upload
+                    .bytes
+                    .chunks_exact(8)
+                    .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+                    .collect();
+                Requests::Host(host_ids)
             };
             let (rows, generation) =
                 self.binding

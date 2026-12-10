@@ -147,6 +147,15 @@ const HOST_REGISTER_PORTABLE: c_uint = 0x1;
 /// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: 1 when the GPU shares host memory and SoC power.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const ATTRIBUTE_INTEGRATED: c_int = 18;
+/// `CU_DEVICE_ATTRIBUTE_PCI_BUS_ID`: PCI bus ID of the device.
+#[cfg(target_os = "linux")]
+const ATTRIBUTE_PCI_BUS_ID: c_int = 33;
+/// `CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID`: PCI device ID of the device.
+#[cfg(target_os = "linux")]
+const ATTRIBUTE_PCI_DEVICE_ID: c_int = 34;
+/// `CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID`: PCI domain ID of the device.
+#[cfg(target_os = "linux")]
+const ATTRIBUTE_PCI_DOMAIN_ID: c_int = 50;
 /// `CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`: the host NUMA node closest to the device, or -1.
 const ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
 /// `CU_MEM_ALLOCATION_TYPE_PINNED`.
@@ -398,6 +407,38 @@ pub(crate) fn device_uuid(device: i32) -> Result<[u8; 16]> {
         (driver.device_uuid)(&mut uuid, device)
     })?;
     Ok(uuid)
+}
+
+/// Best-effort host NUMA node closest to `device`, returning `None` when the
+/// driver or kernel does not report NUMA locality.
+#[cfg(target_os = "linux")]
+pub(crate) fn device_host_numa_id(device: i32) -> Option<u32> {
+    let driver = Driver::load().ok()?;
+    let mut node: c_int = -1;
+    // SAFETY: `node` is a valid output integer for `cuDeviceGetAttribute`.
+    if unsafe { (driver.device_attribute)(&mut node, ATTRIBUTE_HOST_NUMA_ID, device) } == 0
+        && node >= 0
+    {
+        return Some(node as u32);
+    }
+    let (mut domain, mut bus, mut dev): (c_int, c_int, c_int) = (0, 0, 0);
+    // SAFETY: Each integer is a valid output pointer for `cuDeviceGetAttribute`.
+    let pci_ok = unsafe {
+        (driver.device_attribute)(&mut domain, ATTRIBUTE_PCI_DOMAIN_ID, device) == 0
+            && (driver.device_attribute)(&mut bus, ATTRIBUTE_PCI_BUS_ID, device) == 0
+            && (driver.device_attribute)(&mut dev, ATTRIBUTE_PCI_DEVICE_ID, device) == 0
+    };
+    if !pci_ok || domain < 0 || bus < 0 || dev < 0 {
+        return None;
+    }
+    let path = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{dev:02x}.0/numa_node");
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|&n| n >= 0)
+        .map(|n| n as u32)
 }
 
 /// Page-locked registration of process memory, released on drop.
