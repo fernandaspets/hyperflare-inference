@@ -590,7 +590,10 @@ impl DualModeIngress {
         Self::purge_cancelled(&mut inner);
         let queued = inner.queued_items;
         let has_wide_only = Self::has_image_conditioned(&inner);
-        if has_wide_only || surviving.total().saturating_add(queued) > narrow_lanes {
+        if has_wide_only
+            || surviving.heavy_prefill_burst
+            || surviving.total().saturating_add(queued) > narrow_lanes
+        {
             self.route_queue_to_wide(&mut inner);
             return NarrowCycleDecision::TransitionToWide { cancels };
         }
@@ -1474,6 +1477,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             let newest_decode_slot = worker.scheduler.newest_preemptable_decode_slot();
             let queue_fingerprint = worker.narrow_queue_fingerprint()?;
             let cancels = worker.narrow_cancel_masks();
+            let owned_prefill_work = worker.narrow_owned_prefill_work(&cancels)?;
             let active_count = worker.active_count();
             let parked_count = worker.parked.len();
             let pending_count = worker.pending.len();
@@ -1506,6 +1510,8 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     pressure,
                     cancels,
                     retry_deferred,
+                    prefill_chunk_size: worker.config.limits.prefill_chunk_size,
+                    owned_prefill_work,
                     proposed_step,
                 },
                 worker.stop,
@@ -9777,6 +9783,163 @@ mod tests {
                 .filter(|&n| n > 0)
                 .collect();
             assert_eq!(non_empty, vec![2], "multi-item group must route to one rank");
+        }
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_narrow_escalates_heavy_distinct_cold_prefill_but_keeps_shared_and_warm_narrow() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(4);
+        // Ensure 4 concurrent 800-token prompts fit comfortably in both Narrow and Wide KV pools
+        // (page_tokens = 64 -> 4 * 14 = 56 pages; keep headroom for snapshots and warm prefixes).
+        config.limits.pages = 256;
+        config.limits.snapshots = 32;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, _router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(
+                config.clone(),
+                manifest,
+                frontend,
+                fabric.clone(),
+                vec![256],
+            );
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        let is_wide_compute =
+            |(_, _, kind, is_narrow, _): &(usize, String, GraphKind, bool, usize)| {
+                !*is_narrow
+                    && !matches!(
+                        kind,
+                        GraphKind::Init
+                            | GraphKind::Restore
+                            | GraphKind::Snapshot
+                            | GraphKind::Vision
+                    )
+            };
+        let is_narrow_prefill =
+            |(_, _, kind, is_narrow, _): &(usize, String, GraphKind, bool, usize)| {
+                *is_narrow && kind.is_prefill()
+            };
+
+        // Wait until cluster drains back to idle in Narrow mode.
+        let wait_narrow = |coord: &DpEpCoordinator| {
+            for _ in 0..200 {
+                if coord.mode() == ExecutionMode::Narrow {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Narrow);
+        };
+
+        // 1. Identical-prefix cold stampede (4 x 800 tokens sharing the same first 256 tokens,
+        //    <= narrow_lanes = 4): deduplicates to 1 unique leading prefix -> stays Narrow.
+        let shared_head: Vec<u32> = (0..300).map(|i| 1_000 + (i % 199)).collect();
+        let mut stampede_streams = Vec::new();
+        for i in 0..4u32 {
+            let mut prompt = shared_head.clone();
+            prompt.extend((0..500).map(|j| 2_000 + i * 500 + j));
+            let (inc, stream) = make_dual_incoming(plain_prompt(prompt, 4, None), metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            stampede_streams.push(stream);
+        }
+        coordinator.wake_all();
+        for stream in stampede_streams {
+            let (toks, _, _, _) = drain_generation(stream);
+            assert!(!toks.is_empty());
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+        let launches_after_stampede = fabric.launches();
+        assert!(
+            !launches_after_stampede.iter().any(is_wide_compute),
+            "identical-prefix cold stampede must stay Narrow, saw wide compute: {:?}",
+            launches_after_stampede
+                .iter()
+                .filter(|row| is_wide_compute(row))
+                .collect::<Vec<_>>()
+        );
+
+        // 2. Warm cached multi-owner burst (4 distinct 768-token prompts warmed one-by-one in
+        //    Narrow, followed by 4 concurrent follow-ups adding only 16 uncached tokens each):
+        //    parallelizable uncached work = 3 * 16 = 48 << 2048 -> stays Narrow.
+        let warm_bases: Vec<Vec<u32>> = (0..4u32)
+            .map(|i| (0..768).map(|j| 10_000 + i * 1_000 + j).collect())
+            .collect();
+        for base in &warm_bases {
+            let (inc, stream) =
+                make_dual_incoming(plain_prompt(base.clone(), 2, None), metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            coordinator.wake_all();
+            let (toks, _, _, _) = drain_generation(stream);
+            assert!(!toks.is_empty());
+        }
+        wait_narrow(&coordinator);
+        let warm_start = fabric.launches().len();
+        let mut warm_streams = Vec::new();
+        for (i, base) in warm_bases.iter().enumerate() {
+            let mut follow = base.clone();
+            follow.extend((0..16u32).map(|j| 50_000 + (i as u32) * 100 + j));
+            let (inc, stream) = make_dual_incoming(plain_prompt(follow, 4, None), metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            warm_streams.push(stream);
+        }
+        coordinator.wake_all();
+        for stream in warm_streams {
+            let (toks, _, _, _) = drain_generation(stream);
+            assert!(!toks.is_empty());
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+        let warm_launches = &fabric.launches()[warm_start..];
+        assert!(
+            !warm_launches.iter().any(is_wide_compute),
+            "warm cached multi-owner burst must stay Narrow, saw wide compute: {:?}",
+            warm_launches
+                .iter()
+                .filter(|row| is_wide_compute(row))
+                .collect::<Vec<_>>()
+        );
+
+        // 3. Heavy distinct cold burst (4 brand-new distinct 800-token prompts, <= narrow_lanes = 4,
+        //    spread across 4 owners -> parallelizable = 3 * 800 = 2400 >= 2 * 4 * 256 = 2048):
+        //    must escalate zero-copy to Wide BEFORE launching any Narrow prefill graph, complete
+        //    using Wide prefill, and re-enter Narrow once drained.
+        //    Give the idle loop a moment to sleep at the Narrow barrier so all 4 enqueue together.
+        std::thread::sleep(Duration::from_millis(10));
+        let burst_start = fabric.launches().len();
+        let mut burst_streams = Vec::new();
+        for i in 0..4u32 {
+            let prompt: Vec<u32> = (0..800).map(|j| 80_000 + i * 2_000 + j).collect();
+            let (inc, stream) = make_dual_incoming(plain_prompt(prompt, 4, None), metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            burst_streams.push(stream);
+        }
+        coordinator.wake_all();
+        for stream in burst_streams {
+            let (toks, _, _, _) = drain_generation(stream);
+            assert!(!toks.is_empty());
+        }
+        wait_narrow(&coordinator);
+        let burst_launches = &fabric.launches()[burst_start..];
+        assert!(
+            !burst_launches.iter().any(is_narrow_prefill),
+            "heavy distinct cold burst must escalate to Wide before running Narrow prefill: {:?}",
+            burst_launches
+                .iter()
+                .filter(|row| is_narrow_prefill(row))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            burst_launches
+                .iter()
+                .any(|(_, _, kind, is_narrow, _)| !*is_narrow && kind.is_prefill()),
+            "expected Wide prefill launches after zero-copy escalation: {burst_launches:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
         }
     }
 

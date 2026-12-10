@@ -1498,6 +1498,16 @@ pub(crate) enum NarrowPressureAction {
     PreemptSlot(u32),
 }
 
+/// One surviving owned Narrow request with uncached prompt tokens still needing prefill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NarrowOwnedPrefillWork {
+    /// Deterministic hash of the leading uncached prompt chunk (`consumed..min(len, consumed + chunk)`),
+    /// used to deduplicate identical-prefix cold stampedes so they warm once in Narrow lockstep.
+    pub prefix_hash: u64,
+    /// Remaining uncached prompt tokens still needing prefill on this request.
+    pub uncached_tokens: usize,
+}
+
 /// Per-rank status reported into the dual-catalog narrow-cycle barrier.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NarrowRankStatus {
@@ -1514,6 +1524,10 @@ pub(crate) struct NarrowRankStatus {
     /// True when this rank holds deferred Narrow work (`parked` or `pending`) and observed local
     /// progress (or zero active slots) warranting a unanimous FIFO deferred-retry pass.
     pub retry_deferred: bool,
+    /// Model prefill chunk size in tokens (`0` disables prefill-volume burst escalation).
+    pub prefill_chunk_size: usize,
+    /// Surviving owned (`!shadow_replica`) active requests on this rank with uncached prefill work.
+    pub owned_prefill_work: Vec<NarrowOwnedPrefillWork>,
     pub proposed_step: Option<NarrowStep>,
 }
 
@@ -1523,6 +1537,9 @@ pub(crate) struct NarrowSurvivingCounts {
     pub active: usize,
     pub parked: usize,
     pub pending: usize,
+    /// True when surviving owned uncached Narrow prefill spans multiple distinct owning ranks
+    /// with enough distinct-prefix parallelizable volume to justify zero-copy escalation to Wide.
+    pub heavy_prefill_burst: bool,
 }
 
 impl NarrowSurvivingCounts {
@@ -1629,6 +1646,73 @@ pub(crate) fn should_escalate_narrow_prefix(
     let page_floor = page_tokens.max(1);
     let chunk_floor = prefill_chunk_size.max(page_floor);
     (common < page_floor && missed >= page_floor) || missed >= chunk_floor
+}
+
+/// Minimum multiple of `world_size * prefill_chunk_size` in serialized prefill tokens saved by
+/// parallel Wide DP-EP execution before escalating a multi-owner Narrow prefill burst zero-copy.
+///
+/// For `world_size = 4` and `prefill_chunk_size = 4096`, this threshold is `32,768` serialized
+/// tokens (`8` full Narrow prefill chunks saved across `>= 2` distinct owning ranks).
+pub(crate) const NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK: usize = 2;
+
+/// Returns true when surviving owned uncached Narrow prefill work spans at least two distinct
+/// owning ranks and carries enough distinct-prefix volume that parallel Wide DP-EP prefill saves
+/// at least `NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK * world_size * prefill_chunk_size`
+/// serialized tokens relative to lockstep Narrow TP prefill.
+///
+/// Deduplicates requests sharing an identical leading uncached chunk (`prefix_hash`) across the
+/// fleet—keeping only the largest remaining uncached token count per distinct leading prefix
+/// (lowest rank breaks ties deterministically)—so identical-prefix cold stampedes stay in Narrow
+/// to warm the shared prefix once across all ranks, while distinct multi-owner cold bursts
+/// escalate zero-copy to Wide before running lockstep Narrow TP prefill waves.
+pub(crate) fn should_escalate_narrow_prefill_burst(
+    per_rank_work: &[&[NarrowOwnedPrefillWork]],
+    prefill_chunk_size: usize,
+) -> bool {
+    let world_size = per_rank_work.len();
+    if world_size < 2 || prefill_chunk_size == 0 {
+        return false;
+    }
+    let threshold = world_size
+        .saturating_mul(prefill_chunk_size)
+        .saturating_mul(NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK);
+    let mut unique_prefixes: Vec<(u64, usize, usize)> = Vec::new();
+    for (rank, items) in per_rank_work.iter().enumerate() {
+        for item in *items {
+            if item.uncached_tokens == 0 {
+                continue;
+            }
+            if let Some(existing) = unique_prefixes
+                .iter_mut()
+                .find(|(hash, _, _)| *hash == item.prefix_hash)
+            {
+                if item.uncached_tokens > existing.2 {
+                    existing.1 = rank;
+                    existing.2 = item.uncached_tokens;
+                }
+            } else {
+                unique_prefixes.push((item.prefix_hash, rank, item.uncached_tokens));
+            }
+        }
+    }
+    if unique_prefixes.len() < 2 {
+        return false;
+    }
+    let mut per_owner_tokens = vec![0usize; world_size];
+    for (_, owner_rank, tokens) in unique_prefixes {
+        per_owner_tokens[owner_rank] = per_owner_tokens[owner_rank].saturating_add(tokens);
+    }
+    let active_owners = per_owner_tokens.iter().filter(|&&t| t > 0).count();
+    if active_owners < 2 {
+        return false;
+    }
+    let total_tokens: usize = per_owner_tokens
+        .iter()
+        .copied()
+        .fold(0usize, usize::saturating_add);
+    let max_owner_tokens = per_owner_tokens.iter().copied().max().unwrap_or(0);
+    let parallelizable_tokens = total_tokens.saturating_sub(max_owner_tokens);
+    parallelizable_tokens >= threshold
 }
 
 /// World-agreed collective wave decision broadcast identically to all `W` ranks.
@@ -2638,6 +2722,20 @@ impl DpEpCoordinator {
                 None
             };
             let retry_deferred = statuses.iter().any(|s| s.retry_deferred);
+            let prefill_chunk_size = statuses
+                .iter()
+                .map(|s| s.prefill_chunk_size)
+                .min()
+                .unwrap_or(0);
+            let heavy_prefill_burst = prefill_chunk_size > 0
+                && statuses.iter().any(|s| !s.owned_prefill_work.is_empty())
+                && {
+                    let per_rank_work: Vec<&[NarrowOwnedPrefillWork]> = statuses
+                        .iter()
+                        .map(|s| s.owned_prefill_work.as_slice())
+                        .collect();
+                    should_escalate_narrow_prefill_burst(&per_rank_work, prefill_chunk_size)
+                };
             let surviving = NarrowSurvivingCounts {
                 active: expected_counts
                     .0
@@ -2648,6 +2746,7 @@ impl DpEpCoordinator {
                 pending: expected_counts
                     .2
                     .saturating_sub(NarrowCancelMasks::count_words(&cancels.pending)),
+                heavy_prefill_burst,
             };
             let rank0_step = statuses[0].proposed_step.take().unwrap_or(NarrowStep::Idle);
             let decision = if stop.load(Ordering::Acquire) {
@@ -5137,6 +5236,161 @@ mod tests {
         // Zero-page / inverted-floor guards clamp safely without panicking.
         assert!(should_escalate_narrow_prefix(None, 1, 0, 0));
         assert!(!should_escalate_narrow_prefix(Some(1), 1, 0, 0));
+    }
+
+    #[test]
+    fn should_escalate_narrow_prefill_burst_policy_matrix() {
+        let w = |prefix_hash: u64, uncached_tokens: usize| NarrowOwnedPrefillWork {
+            prefix_hash,
+            uncached_tokens,
+        };
+
+        // World size < 2 or disabled chunk size (0) never escalates.
+        assert!(!should_escalate_narrow_prefill_burst(&[&[w(1, 50_000)]], 4096));
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&[w(1, 50_000)], &[w(2, 50_000)]],
+            0,
+        ));
+
+        // Single owning rank (C1 long prompt of any length) stays Narrow.
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&[w(1, 100_000)], &[], &[], &[]],
+            4096,
+        ));
+
+        // Warm/short suffix prefills across all 4 ranks stay Narrow (32 * 30 = 960 tokens).
+        let warm_rank: Vec<_> = (0..8).map(|i| w(100 + i, 30)).collect();
+        let warm_r1: Vec<_> = (0..8).map(|i| w(200 + i, 30)).collect();
+        let warm_r2: Vec<_> = (0..8).map(|i| w(300 + i, 30)).collect();
+        let warm_r3: Vec<_> = (0..8).map(|i| w(400 + i, 30)).collect();
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&warm_rank, &warm_r1, &warm_r2, &warm_r3],
+            4096,
+        ));
+
+        // Small C4 cold burst (4 * 4096 = 16,384; parallelizable = 12,288 < 32,768) stays Narrow.
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&[w(1, 4096)], &[w(2, 4096)], &[w(3, 4096)], &[w(4, 4096)]],
+            4096,
+        ));
+
+        // Exact threshold boundary for W=4, chunk=4096: threshold = 2 * 4 * 4096 = 32,768.
+        // Sum = 43,690 (max = 10,923, parallelizable = 32,767) -> stays Narrow.
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[
+                &[w(1, 10_923)],
+                &[w(2, 10_923)],
+                &[w(3, 10_922)],
+                &[w(4, 10_922)],
+            ],
+            4096,
+        ));
+        // Sum = 43,691 (max = 10,923, parallelizable = 32,768) -> escalates.
+        assert!(should_escalate_narrow_prefill_burst(
+            &[
+                &[w(1, 10_923)],
+                &[w(2, 10_923)],
+                &[w(3, 10_923)],
+                &[w(4, 10_922)],
+            ],
+            4096,
+        ));
+
+        // 8 distinct 7k cold prompts across 4 ranks (parallelizable = 42,000 >= 32,768) -> escalates.
+        assert!(should_escalate_narrow_prefill_burst(
+            &[
+                &[w(1, 7000), w(2, 7000)],
+                &[w(3, 7000), w(4, 7000)],
+                &[w(5, 7000), w(6, 7000)],
+                &[w(7, 7000), w(8, 7000)],
+            ],
+            4096,
+        ));
+
+        // Identical-prefix cold stampede (all 4 ranks share prefix_hash 42) deduplicates to 1 owner
+        // and stays Narrow so the shared prefix warms once in lockstep across all ranks.
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[
+                &[w(42, 20_000), w(42, 20_000)],
+                &[w(42, 20_000), w(42, 20_000)],
+                &[w(42, 20_000), w(42, 20_000)],
+                &[w(42, 20_000), w(42, 20_000)],
+            ],
+            4096,
+        ));
+
+        // Mixed shared + distinct prefixes: shared hash 42 assigns max (20,000) to rank 1,
+        // while rank 0 holds distinct hash 99 (17,000) -> parallelizable = 17,000 >= 16,384 (W=2).
+        assert!(should_escalate_narrow_prefill_burst(
+            &[&[w(42, 10_000), w(99, 17_000)], &[w(42, 20_000)]],
+            4096,
+        ));
+        // If rank 0 had held the max of hash 42 (20,000) alongside hash 99 (17,000), all
+        // unique prefixes collapse onto rank 0 alone -> active_owners == 1 -> stays Narrow.
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&[w(42, 20_000), w(99, 17_000)], &[w(42, 10_000)]],
+            4096,
+        ));
+    }
+
+    #[test]
+    fn agree_narrow_cycle_aggregates_heavy_prefill_burst_across_ranks() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 2,
+                ep_hetero_recv_tokens: 1024,
+                ep_max_local_tokens: 1024,
+                dp_ep_narrow_max_fleet_concurrency: 4,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1. Distinct heavy cold prefills across both ranks (W=2, chunk=256 => threshold 1024):
+        //    each rank owns 1200 distinct uncached tokens -> parallelizable = 1200 >= 1024.
+        let mut handles = Vec::new();
+        for rank in 0..2 {
+            let c = coord.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                let status = NarrowRankStatus {
+                    active_count: 2,
+                    prefill_chunk_size: 256,
+                    owned_prefill_work: vec![NarrowOwnedPrefillWork {
+                        prefix_hash: 100 + rank as u64,
+                        uncached_tokens: 1200,
+                    }],
+                    ..Default::default()
+                };
+                c.agree_narrow_cycle(rank, status, &s, |surviving, cancels, _, _, step| {
+                    if surviving.heavy_prefill_burst {
+                        NarrowCycleDecision::TransitionToWide { cancels }
+                    } else {
+                        NarrowCycleDecision::Step { cancels, step }
+                    }
+                })
+                .unwrap()
+                .1
+            }));
+        }
+        for h in handles {
+            assert_eq!(
+                h.join().unwrap(),
+                NarrowCycleDecision::TransitionToWide {
+                    cancels: NarrowCancelMasks::default()
+                }
+            );
+        }
+        assert_eq!(coord.mode(), ExecutionMode::Wide);
     }
 
     #[test]
