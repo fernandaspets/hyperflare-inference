@@ -12,6 +12,7 @@ use super::*;
 pub(super) struct SelectionCache {
     pub(super) selections: HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>,
     pub(super) readonly_snapshots: Option<cache_memory::ReadonlySnapshotIndex>,
+    pub(super) evictable_catalog: Option<std::sync::Arc<crate::cache::EvictableCatalog>>,
 }
 
 /// Scoped immutable planning cache bound to `&RequestScheduler`.
@@ -945,15 +946,13 @@ impl RequestScheduler {
             let protected_budget = (role == RetentionRole::Endpoint)
                 .then_some(endpoint.saturating_sub(left) as u64);
             if quote_storage
-                && self
-                    .quote_snapshots_preserving_with_budget(
-                        1,
-                        rows,
-                        0,
-                        rank,
-                        protected_budget,
-                    )
-                    .is_none()
+                && !self.can_quote_snapshots_preserving_with_budget(
+                    1,
+                    rows,
+                    0,
+                    rank,
+                    protected_budget,
+                )
             {
                 continue;
             }
