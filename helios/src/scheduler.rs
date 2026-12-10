@@ -635,6 +635,9 @@ impl ScheduledPlan {
     pub fn estimated_duration_ns(&self) -> u64 {
         self.estimated_duration_ns
     }
+    pub fn cost_freshness(&self) -> CostFreshness {
+        self.selected_cost.freshness
+    }
     pub fn selection_value_rate(&self) -> f64 {
         self.selection_value_rate
     }
@@ -1055,6 +1058,80 @@ impl RequestScheduler {
             .map(|&(_, limit)| limit)
             .min()
             .map_or(width, |limit| limit.min(width))
+    }
+
+    /// O(1) read-only probe for a declared packed prefill shape returning `(duration_ns,
+    /// lane_limit, non_terminal, packed_non_terminal)` without scanning waiting requests or
+    /// prefix checkpoints. Returns `None` when submissions are in flight or the shape is not
+    /// registered in `ActionCosts`.
+    pub fn packed_prefill_shape_probe(
+        &self,
+        kind: GraphKind,
+        batch_capacity: usize,
+        token_capacity: usize,
+        packed_token_capacity: usize,
+    ) -> Option<(u64, usize, bool, bool)> {
+        if !self.submissions.is_empty()
+            || !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            || !crate::execution::valid_packed_prefill_geometry(
+                batch_capacity,
+                token_capacity,
+                packed_token_capacity,
+                self.limits.request_slots,
+                Some(self.limits.prefill_chunk_size),
+            )
+        {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: 0,
+            kind,
+            batch: batch_capacity,
+            tokens: token_capacity,
+            prefill: 0,
+            packed: packed_token_capacity,
+        };
+        let duration_ns = self.costs.duration_key(key)?;
+        let lane_limit = self.packed_prefill_query_limit(
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        let non_terminal = self.is_non_terminal_prefill_step(
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        let packed_non_terminal = self.is_non_terminal_prefill_step(
+            GraphKind::Prefill,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        Some((duration_ns, lane_limit, non_terminal, packed_non_terminal))
+    }
+
+    /// Returns true if any active request slot declares atomic `prefill_spans`.
+    pub fn has_any_prefill_spans(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|entry| entry.request.as_ref().is_some_and(|r| !r.prefill_spans.is_empty()))
+    }
+
+    /// O(1) lookup of a single-lane prefill graph's current measured duration in nanoseconds
+    /// (`None` if not registered or still unmeasured).
+    pub fn single_prefill_duration_ns(&self, kind: GraphKind, token_capacity: usize) -> Option<u64> {
+        let key = cost::Key {
+            drafts: 0,
+            kind,
+            batch: 1,
+            tokens: token_capacity,
+            prefill: 0,
+            packed: 0,
+        };
+        self.costs.duration_key(key).filter(|&ns| ns > 0)
     }
 
     fn recompute_terminal_prefill_window(&mut self) {
