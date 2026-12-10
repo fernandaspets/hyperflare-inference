@@ -558,11 +558,14 @@ while synchronizing every cross-rank collective graph through
   same-`CollectiveClass` single-strip `Hetero` waves (gated strictly on
   `ep_max_local_tokens > 0` and fleet effective tokens `<= ep_hetero_recv_tokens`,
   failing closed to `Homogeneous` when `ep_max_local_tokens == 0`), or
-  `Homogeneous` waves. Bounded starvation guards yield to decode once
-  `max_decode_wait >= MAX_DECODE_WAIT_WAVES` (`2`) unless a waiting prefill has
-  strictly greater excess wait beyond `MAX_PREFILL_WAIT_WAVES` (`3`), sorting
-  contending ranks by wait age so neither incompatible prefills nor decode can
-  starve.
+  `Homogeneous` waves. Bounded starvation guards (`should_choose_prefill`, shared
+  with Narrow mode) prefer decode while `max_prefill_wait < MAX_PREFILL_WAIT_WAVES`
+  (`2`) and yield to prefill once prefill reaches that bound while
+  `max_decode_wait < MAX_DECODE_WAIT_WAVES` (`1`), keeping `decode_wait_waves`
+  incrementing when `SpecWidthOne` runs as a fallback for a proposed multi-token
+  decode graph and ranking `FullMainOnly` prefills ahead of `work_tokens` among
+  non-starved proposals while wait-age ordering prevents starvation across
+  incompatible prefill classes.
 
 ## Verification
 
