@@ -1480,3 +1480,137 @@ fn late_prefix_rebind_triggers_on_finish_inbound() {
     assert_eq!(sched.stats().reused_tokens, 64);
 }
 
+#[test]
+fn prefill_proposal_plans_defer_checkpoint_quoting_and_match_eager_plans() {
+    let mut sched = scheduler(4, 128, 8);
+    let ranges: Vec<std::ops::Range<u32>> = (0..8).map(|i| (i * 4)..((i + 1) * 4)).collect();
+    sched.share_snapshot_pages(&ranges).unwrap();
+    sched
+        .packed_prefill_graphs(&[
+            (GraphKind::Prefill, 2, 64, 128),
+            (GraphKind::TerminalPrefill, 2, 64, 128),
+            (GraphKind::Prefill, 4, 128, 512),
+            (GraphKind::TerminalPrefill, 4, 128, 512),
+        ])
+        .unwrap();
+    super::tests::permissive_checkpoint_costs(&mut sched, 4, None);
+
+    for i in 0..4u32 {
+        let mut s = spec(128, 4);
+        s.prompt = (0..128u32).map(|t| 1000 * (i + 1) + t).collect();
+        s.message_boundaries = vec![64];
+        sched.admit(s).unwrap();
+    }
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+
+    // Exact parity between eager plan_packed_prefill / plan_single_prefill and
+    // proposal + into_scheduled_plan.
+    for (kind, batch, tok, packed) in [
+        (GraphKind::Prefill, 2, 64, 128),
+        (GraphKind::TerminalPrefill, 2, 64, 128),
+        (GraphKind::Prefill, 4, 128, 512),
+    ] {
+        let eager = sched.plan_packed_prefill(kind, batch, tok, packed);
+        let lazy = sched
+            .plan_packed_prefill_for_proposal(kind, batch, tok, packed)
+            .map(|p| p.into_scheduled_plan(&sched));
+        match (eager, lazy) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.step, b.step);
+                assert_eq!(a.epochs, b.epochs);
+                assert_eq!(a.estimated_duration_ns(), b.estimated_duration_ns());
+                assert_eq!(a.checkpoint_plans.len(), b.checkpoint_plans.len());
+                for (ca, cb) in a.checkpoint_plans.iter().zip(&b.checkpoint_plans) {
+                    assert_eq!(ca.quote(), cb.quote());
+                    assert_eq!(ca.wait_snapshots(), cb.wait_snapshots());
+                    assert_eq!(ca.requires_feedback(), cb.requires_feedback());
+                }
+            }
+            (None, None) => {}
+            (a, b) => panic!("eager ({}) vs lazy ({}) mismatch", a.is_some(), b.is_some()),
+        }
+    }
+    for (kind, cap) in [(GraphKind::Prefill, 64), (GraphKind::TerminalPrefill, 256)] {
+        let eager = sched.plan_single_prefill(kind, cap);
+        let lazy = sched
+            .plan_single_prefill_for_proposal(kind, cap)
+            .map(|p| p.into_scheduled_plan(&sched));
+        match (eager, lazy) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.step, b.step);
+                assert_eq!(a.checkpoint_plans.len(), b.checkpoint_plans.len());
+                for (ca, cb) in a.checkpoint_plans.iter().zip(&b.checkpoint_plans) {
+                    assert_eq!(ca.quote(), cb.quote());
+                }
+            }
+            (None, None) => {}
+            (a, b) => panic!("single eager ({}) vs lazy ({}) mismatch", a.is_some(), b.is_some()),
+        }
+    }
+}
+
+#[test]
+fn wave_checkpoint_planning_scope_shares_selections_and_avoids_proposal_pool_clones() {
+    let mut sched = scheduler(4, 256, 8);
+    let ranges: Vec<std::ops::Range<u32>> = (0..8).map(|i| (i * 8)..((i + 1) * 8)).collect();
+    sched.share_snapshot_pages(&ranges).unwrap();
+    sched
+        .packed_prefill_graphs(&[
+            (GraphKind::Prefill, 2, 64, 128),
+            (GraphKind::TerminalPrefill, 2, 64, 128),
+            (GraphKind::Prefill, 4, 64, 256),
+            (GraphKind::TerminalPrefill, 4, 64, 256),
+            (GraphKind::Prefill, 4, 128, 512),
+            (GraphKind::TerminalPrefill, 4, 128, 512),
+        ])
+        .unwrap();
+    super::tests::permissive_checkpoint_costs(&mut sched, 4, None);
+
+    for i in 0..4u32 {
+        let mut s = spec(128, 4);
+        s.prompt = (0..128u32).map(|t| 2000 * (i + 1) + t).collect();
+        s.message_boundaries = vec![64];
+        sched.admit(s).unwrap();
+    }
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+
+    // Inside one wave-level scope, the selection cache stays active across summary + all
+    // candidate shapes (never cleared by nested scopes) and proposal-only planning triggers
+    // zero SnapshotQuotePool clones and zero redundant storage simulations.
+    super::cache_memory::SNAPSHOT_POOL_CLONES.set(0);
+    super::cache_memory::STORAGE_SIMULATIONS.set(0);
+    sched.with_checkpoint_planning_scope(|| {
+        assert!(sched.checkpoint_selections.borrow().is_some());
+        let _ = sched.dp_ep_ready_summary();
+        super::cache_memory::STORAGE_SIMULATIONS.set(0);
+        sched.with_checkpoint_planning_scope(|| {
+            let _ = sched.plan_packed_prefill_for_proposal(GraphKind::Prefill, 2, 64, 128);
+        });
+        assert!(
+            sched.checkpoint_selections.borrow().is_some(),
+            "nested with_checkpoint_planning_scope must not clear the outer wave scope"
+        );
+        let _ = sched.plan_packed_prefill_for_proposal(GraphKind::Prefill, 4, 64, 256);
+        let _ = sched.plan_packed_prefill_for_proposal(GraphKind::Prefill, 4, 128, 512);
+        assert_eq!(
+            super::cache_memory::STORAGE_SIMULATIONS.get(),
+            0,
+            "nested plan_packed_prefill_for_proposal calls must reuse the outer wave scope"
+        );
+    });
+    assert!(
+        sched.checkpoint_selections.borrow().is_none(),
+        "outer wave planning scope must clear cache on drop"
+    );
+    assert_eq!(
+        super::cache_memory::SNAPSHOT_POOL_CLONES.get(),
+        0,
+        "proposal-only packed prefill must not run multi-lane SnapshotQuotePool"
+    );
+}

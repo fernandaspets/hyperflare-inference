@@ -1919,21 +1919,29 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             }
         }
 
-        let summary = worker.scheduler.dp_ep_ready_summary();
+        let (summary, proposal, mut cached_prefill_plans) =
+            worker.scheduler.with_checkpoint_planning_scope(|| {
+                let summary = worker.scheduler.dp_ep_ready_summary();
+                let (proposal, cached_prefill_plans) = if summary.ready_scored_prefill_lanes > 0 {
+                    (DpEpRankProposal::default(), CachedPrefillPlans::default())
+                } else {
+                    build_rank_proposal(
+                        worker,
+                        coordinator.catalog(),
+                        summary,
+                        prefill_wait_waves,
+                        prefill_bypass_waves,
+                        decode_wait_waves,
+                    )
+                };
+                (summary, proposal, cached_prefill_plans)
+            });
         if summary.ready_scored_prefill_lanes > 0 {
             return Err(Error::admission(
                 crate::AdmissionError::Feature,
                 "prompt logprobs are not supported with data-parallel expert-parallel serving",
             ));
         }
-        let (proposal, mut cached_prefill_plans) = build_rank_proposal(
-            worker,
-            coordinator.catalog(),
-            summary,
-            prefill_wait_waves,
-            prefill_bypass_waves,
-            decode_wait_waves,
-        );
         let offered_prefill = proposal.has_prefill();
         let offered_decode = proposal.split_decode.is_some() || proposal.decode.is_some();
         let offered_multi_token_decode = proposal.split_decode.is_some_and(|s| s.width > 1)
@@ -2147,105 +2155,109 @@ fn plan_narrow_step<B: RankBackend>(
         });
     }
 
-    let summary = worker.scheduler.dp_ep_ready_summary();
-    if summary.ready_scored_prefill_lanes > 0 {
-        return Err(Error::admission(
-            crate::AdmissionError::Feature,
-            "prompt logprobs are not supported with data-parallel expert-parallel serving",
-        ));
-    }
-    // 2. Exact-prompt cache hit resume runs lockstep `narrow-resume*` across all `W` ranks
-    //    (never wide `resume*` on rank 0 alone).
-    if summary.ready_resume_lanes > 0 {
-        let graph_index = catalog
-            .narrow_resume_for(summary.ready_resume_lanes)
-            .ok_or("dual-catalog DP-EP deployment lacks covering narrow-resume graph")?;
-        let info = catalog.graph(graph_index);
-        debug_assert!(info.is_narrow);
-        let plan = worker
-            .scheduler
-            .plan_resume_shape(info.batch_capacity)
-            .ok_or("dual-catalog narrow resume shape missing from scheduler catalog")?;
-        return Ok(NarrowStep::Resume {
-            graph_index,
-            plan: worker.scheduler.export_locked_plan(&plan),
-        });
-    }
+    worker.scheduler.with_checkpoint_planning_scope(|| {
+        let summary = worker.scheduler.dp_ep_ready_summary();
+        if summary.ready_scored_prefill_lanes > 0 {
+            return Err(Error::admission(
+                crate::AdmissionError::Feature,
+                "prompt logprobs are not supported with data-parallel expert-parallel serving",
+            ));
+        }
+        // 2. Exact-prompt cache hit resume runs lockstep `narrow-resume*` across all `W` ranks
+        //    (never wide `resume*` on rank 0 alone).
+        if summary.ready_resume_lanes > 0 {
+            let graph_index = catalog
+                .narrow_resume_for(summary.ready_resume_lanes)
+                .ok_or("dual-catalog DP-EP deployment lacks covering narrow-resume graph")?;
+            let info = catalog.graph(graph_index);
+            debug_assert!(info.is_narrow);
+            let plan = worker
+                .scheduler
+                .plan_resume_shape(info.batch_capacity)
+                .ok_or("dual-catalog narrow resume shape missing from scheduler catalog")?;
+            return Ok(NarrowStep::Resume {
+                graph_index,
+                plan: worker.scheduler.export_locked_plan(&plan),
+            });
+        }
 
-    // 3. Narrow compute: strictly `narrow-*` prefill vs. `narrow-*` speculative/decode.
-    let prefill = if summary.ready_prefill_lanes > 0 {
-        select_best_prefill_proposal_family(worker, catalog, summary, true)
-    } else {
-        None
-    };
-    let decode = if summary.ready_decode_lanes > 0 {
-        best_decode_choice_family(worker, catalog, summary, true)
-    } else {
-        None
-    };
-    let choose_prefill = match (&prefill, &decode) {
-        (Some(_), None) => true,
-        (None, Some(_)) => false,
-        (None, None) => return Ok(NarrowStep::Idle),
-        (Some(_), Some(_)) => {
-            crate::execution::dp_ep::should_choose_prefill(prefill_wait_waves, decode_wait_waves)
-        }
-    };
-    if choose_prefill {
-        let (pf, plan) = prefill.unwrap();
-        let info = catalog.graph(pf.graph_index);
-        debug_assert!(info.is_narrow);
-        Ok(NarrowStep::Compute {
-            graph_index: pf.graph_index,
-            packed_prefill: pf.packed,
-            plan: worker.scheduler.export_locked_plan(&plan),
-        })
-    } else {
-        match decode.unwrap() {
-            DecodeChoice::Split(ladder) => {
-                debug_assert!(ladder.is_narrow);
-                let max_packed = ladder.max_packed_token_capacity();
-                let plan = worker
-                    .scheduler
-                    .plan_speculative_shape(
-                        ladder.batch_capacity,
-                        ladder.token_capacity,
-                        ladder.draft_tokens,
-                        max_packed,
-                    )
-                    .ok_or("dual-catalog narrow split speculative shape failed to plan on rank 0")?;
-                Ok(NarrowStep::SplitSpeculative {
-                    batch_capacity: ladder.batch_capacity,
-                    token_capacity: ladder.token_capacity,
-                    draft_tokens: ladder.draft_tokens,
-                    proposal_graph: ladder.proposal_graph,
-                    plan: worker.scheduler.export_locked_plan(&plan),
-                })
-            }
-            DecodeChoice::Single(graph_index) => {
-                let info = catalog.graph(graph_index);
-                debug_assert!(info.is_narrow);
-                let plan = if info.kind == GraphKind::Speculative {
-                    worker.scheduler.plan_speculative_shape(
-                        info.batch_capacity,
-                        info.token_capacity,
-                        info.draft_tokens,
-                        info.packed_token_capacity,
-                    )
-                } else if info.kind == GraphKind::Decode {
-                    worker.scheduler.plan_decode_shape(info.batch_capacity)
-                } else {
-                    None
+        // 3. Narrow compute: strictly `narrow-*` prefill vs. `narrow-*` speculative/decode.
+        let prefill = if summary.ready_prefill_lanes > 0 {
+            select_best_prefill_proposal_family(worker, catalog, summary, true)
+        } else {
+            None
+        };
+        let decode = if summary.ready_decode_lanes > 0 {
+            best_decode_choice_family(worker, catalog, summary, true)
+        } else {
+            None
+        };
+        let choose_prefill = match (&prefill, &decode) {
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => return Ok(NarrowStep::Idle),
+            (Some(_), Some(_)) => crate::execution::dp_ep::should_choose_prefill(
+                prefill_wait_waves,
+                decode_wait_waves,
+            ),
+        };
+        if choose_prefill {
+            let (pf, plan) = prefill.unwrap();
+            let plan = plan.into_scheduled_plan(&worker.scheduler);
+            let info = catalog.graph(pf.graph_index);
+            debug_assert!(info.is_narrow);
+            Ok(NarrowStep::Compute {
+                graph_index: pf.graph_index,
+                packed_prefill: pf.packed,
+                plan: worker.scheduler.export_locked_plan(&plan),
+            })
+        } else {
+            match decode.unwrap() {
+                DecodeChoice::Split(ladder) => {
+                    debug_assert!(ladder.is_narrow);
+                    let max_packed = ladder.max_packed_token_capacity();
+                    let plan = worker
+                        .scheduler
+                        .plan_speculative_shape(
+                            ladder.batch_capacity,
+                            ladder.token_capacity,
+                            ladder.draft_tokens,
+                            max_packed,
+                        )
+                        .ok_or("dual-catalog narrow split speculative shape failed to plan on rank 0")?;
+                    Ok(NarrowStep::SplitSpeculative {
+                        batch_capacity: ladder.batch_capacity,
+                        token_capacity: ladder.token_capacity,
+                        draft_tokens: ladder.draft_tokens,
+                        proposal_graph: ladder.proposal_graph,
+                        plan: worker.scheduler.export_locked_plan(&plan),
+                    })
                 }
-                .ok_or("dual-catalog narrow decode shape failed to plan on rank 0")?;
-                Ok(NarrowStep::Compute {
-                    graph_index,
-                    packed_prefill: false,
-                    plan: worker.scheduler.export_locked_plan(&plan),
-                })
+                DecodeChoice::Single(graph_index) => {
+                    let info = catalog.graph(graph_index);
+                    debug_assert!(info.is_narrow);
+                    let plan = if info.kind == GraphKind::Speculative {
+                        worker.scheduler.plan_speculative_shape(
+                            info.batch_capacity,
+                            info.token_capacity,
+                            info.draft_tokens,
+                            info.packed_token_capacity,
+                        )
+                    } else if info.kind == GraphKind::Decode {
+                        worker.scheduler.plan_decode_shape(info.batch_capacity)
+                    } else {
+                        None
+                    }
+                    .ok_or("dual-catalog narrow decode shape failed to plan on rank 0")?;
+                    Ok(NarrowStep::Compute {
+                        graph_index,
+                        packed_prefill: false,
+                        plan: worker.scheduler.export_locked_plan(&plan),
+                    })
+                }
             }
         }
-    }
+    })
 }
 
 fn execute_narrow_step<B: RankBackend>(
@@ -2408,21 +2420,31 @@ fn best_decode_choice_family<'a>(
 
 #[derive(Default)]
 struct CachedPrefillPlans {
-    primary: Option<(usize, ScheduledPlan)>,
-    alt: Option<(usize, ScheduledPlan)>,
+    primary: Option<(usize, crate::scheduler::PrefillProposalPlan)>,
+    alt: Option<(usize, crate::scheduler::PrefillProposalPlan)>,
 }
 
 impl CachedPrefillPlans {
-    fn take_for_graph(&mut self, graph_index: usize) -> Option<ScheduledPlan> {
+    fn take_for_graph(
+        &mut self,
+        graph_index: usize,
+        scheduler: &crate::scheduler::RequestScheduler,
+    ) -> Option<ScheduledPlan> {
         if self
             .primary
             .as_ref()
             .is_some_and(|(idx, _)| *idx == graph_index)
         {
-            return self.primary.take().map(|(_, plan)| plan);
+            return self
+                .primary
+                .take()
+                .map(|(_, plan)| plan.into_scheduled_plan(scheduler));
         }
         if self.alt.as_ref().is_some_and(|(idx, _)| *idx == graph_index) {
-            return self.alt.take().map(|(_, plan)| plan);
+            return self
+                .alt
+                .take()
+                .map(|(_, plan)| plan.into_scheduled_plan(scheduler));
         }
         None
     }
@@ -2945,7 +2967,10 @@ fn select_wide_packed_prefill_pass(
     max_all_prefill_lanes: usize,
     max_all_prefill_tokens: usize,
     has_any_prefill_spans: bool,
-) -> (Option<(PrefillProposal, ScheduledPlan)>, usize) {
+) -> (
+    Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)>,
+    usize,
+) {
     let mut candidates: Vec<&DpEpGraphInfo> = packed_indices
         .iter()
         .map(|&idx| &catalog.graphs[idx])
@@ -2958,76 +2983,79 @@ fn select_wide_packed_prefill_pass(
             g.index,
         )
     });
-    let mut planned_entries: Vec<(&DpEpGraphInfo, ScheduledPlan)> = Vec::with_capacity(candidates.len());
+    let mut planned_entries: Vec<(&DpEpGraphInfo, crate::scheduler::PrefillProposalPlan)> =
+        Vec::with_capacity(candidates.len());
     let mut planned_meta: Vec<PlannedPackedMeta> = Vec::with_capacity(candidates.len());
     let mut plan_calls = 0usize;
-    for info in candidates {
-        let Some((probe_duration_ns, lane_limit, non_terminal, packed_non_terminal)) =
-            worker.scheduler.packed_prefill_shape_probe(
+    worker.scheduler.with_checkpoint_planning_scope(|| {
+        for info in candidates {
+            let Some((probe_duration_ns, lane_limit, non_terminal, packed_non_terminal)) =
+                worker.scheduler.packed_prefill_shape_probe(
+                    info.kind,
+                    info.batch_capacity,
+                    info.token_capacity,
+                    info.packed_token_capacity,
+                )
+            else {
+                continue;
+            };
+            let probe = PackedCandidateProbe {
+                kind: info.kind,
+                batch_capacity: info.batch_capacity,
+                packed_token_capacity: info.packed_token_capacity,
+                duration_ns: probe_duration_ns,
+                non_terminal,
+                packed_non_terminal,
+            };
+            if is_packed_prefill_candidate_prunable(
+                &planned_meta,
+                probe,
+                ready_lanes,
+                ready_tokens,
+                prefill_chunk_size,
+                joiner_cap,
+                max_all_prefill_lanes,
+                max_all_prefill_tokens,
+                has_any_prefill_spans,
+            ) {
+                continue;
+            }
+            plan_calls += 1;
+            if let Some(plan) = worker.scheduler.plan_packed_prefill_for_proposal(
                 info.kind,
                 info.batch_capacity,
                 info.token_capacity,
                 info.packed_token_capacity,
-            )
-        else {
-            continue;
-        };
-        let probe = PackedCandidateProbe {
-            kind: info.kind,
-            batch_capacity: info.batch_capacity,
-            packed_token_capacity: info.packed_token_capacity,
-            duration_ns: probe_duration_ns,
-            non_terminal,
-            packed_non_terminal,
-        };
-        if is_packed_prefill_candidate_prunable(
-            &planned_meta,
-            probe,
-            ready_lanes,
-            ready_tokens,
-            prefill_chunk_size,
-            joiner_cap,
-            max_all_prefill_lanes,
-            max_all_prefill_tokens,
-            has_any_prefill_spans,
-        ) {
-            continue;
-        }
-        plan_calls += 1;
-        if let Some(plan) = worker.scheduler.plan_packed_prefill(
-            info.kind,
-            info.batch_capacity,
-            info.token_capacity,
-            info.packed_token_capacity,
-        ) && plan.lanes.len() >= 2
-        {
-            let work_tokens: usize = plan.lanes.iter().map(|l| l.tokens).sum();
-            if work_tokens > 0 {
-                let max_lane_tokens = plan.lanes.iter().map(|l| l.tokens).max().unwrap_or(0);
-                let lanes = plan.lanes.len();
-                let score = PackedPrefillCandidateScore {
-                    graph_index: info.index,
-                    batch_capacity: info.batch_capacity,
-                    packed_token_capacity: info.packed_token_capacity,
-                    lanes,
-                    work_tokens,
-                    duration_ns: plan.estimated_duration_ns(),
-                    freshness: plan.cost_freshness(),
-                };
-                let meta = PlannedPackedMeta {
-                    kind: info.kind,
-                    score,
-                    lanes,
-                    max_lane_tokens,
-                    lane_limit,
-                    non_terminal,
-                    packed_non_terminal,
-                };
-                planned_entries.push((info, plan));
-                planned_meta.push(meta);
+            ) && plan.lanes().len() >= 2
+            {
+                let work_tokens: usize = plan.lanes().iter().map(|l| l.tokens).sum();
+                if work_tokens > 0 {
+                    let max_lane_tokens = plan.lanes().iter().map(|l| l.tokens).max().unwrap_or(0);
+                    let lanes = plan.lanes().len();
+                    let score = PackedPrefillCandidateScore {
+                        graph_index: info.index,
+                        batch_capacity: info.batch_capacity,
+                        packed_token_capacity: info.packed_token_capacity,
+                        lanes,
+                        work_tokens,
+                        duration_ns: plan.estimated_duration_ns(),
+                        freshness: plan.cost_freshness(),
+                    };
+                    let meta = PlannedPackedMeta {
+                        kind: info.kind,
+                        score,
+                        lanes,
+                        max_lane_tokens,
+                        lane_limit,
+                        non_terminal,
+                        packed_non_terminal,
+                    };
+                    planned_entries.push((info, plan));
+                    planned_meta.push(meta);
+                }
             }
         }
-    }
+    });
     if planned_meta.is_empty() {
         return (None, plan_calls);
     }
@@ -3094,7 +3122,7 @@ fn select_wide_packed_prefill_pass(
         (
             PrefillProposal {
                 graph_index: info.index,
-                lanes: plan.lanes.len(),
+                lanes: plan.lanes().len(),
                 work_tokens: meta.score.work_tokens,
                 packed: true,
             },
@@ -3109,7 +3137,7 @@ fn select_wide_prefill_for_class(
     catalog: &DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
     class: crate::execution::CollectiveClass,
-) -> Option<(PrefillProposal, ScheduledPlan)> {
+) -> Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> {
     let joiner_active = summary.ready_decode_lanes > 0;
     let joiner_cap = if joiner_active {
         worker
@@ -3204,12 +3232,12 @@ fn select_wide_prefill_for_class(
             pass_indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < max_cap)
         };
         let probe_info = &catalog.graphs[pass_indices[probe_pos]];
-        let mut best: Option<(usize, usize, usize, ScheduledPlan)> = None;
+        let mut best: Option<(usize, usize, usize, crate::scheduler::PrefillProposalPlan)> = None;
         if let Some(plan) = worker
             .scheduler
-            .plan_single_prefill(probe_info.kind, probe_info.token_capacity)
+            .plan_single_prefill_for_proposal(probe_info.kind, probe_info.token_capacity)
         {
-            let work = plan.lanes[0].tokens;
+            let work = plan.lanes()[0].tokens;
             if work >= target_tokens.min(probe_info.token_capacity) {
                 return Some((
                     PrefillProposal {
@@ -3230,9 +3258,9 @@ fn select_wide_prefill_for_class(
             let info = &catalog.graphs[idx];
             if let Some(plan) = worker
                 .scheduler
-                .plan_single_prefill(info.kind, info.token_capacity)
+                .plan_single_prefill_for_proposal(info.kind, info.token_capacity)
             {
-                let work = plan.lanes[0].tokens;
+                let work = plan.lanes()[0].tokens;
                 if best.as_ref().is_none_or(|&(best_pos, _, best_work, _)| {
                     work > best_work || (work == best_work && pos < best_pos)
                 }) {
@@ -3328,11 +3356,11 @@ fn select_best_prefill_proposal_family(
     catalog: &DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
     narrow: bool,
-) -> Option<(PrefillProposal, ScheduledPlan)> {
+) -> Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> {
     // 1. Prefer multi-lane packed prefill when >= 2 non-scored prefill lanes fit a
     //    declared packed prefill graph.
     if summary.ready_prefill_lanes >= 2 {
-        let mut best_packed: Option<(PrefillProposal, ScheduledPlan)> = None;
+        let mut best_packed: Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> = None;
         for kind in [GraphKind::TerminalPrefill, GraphKind::Prefill] {
             let narrow_packed: Vec<usize> = if narrow {
                 catalog
@@ -3405,18 +3433,18 @@ fn select_best_prefill_proposal_family(
                     candidates().max_by_key(|g| (g.packed_token_capacity, g.batch_capacity))
                 });
             if let Some(info) = chosen
-                && let Some(plan) = worker.scheduler.plan_packed_prefill(
+                && let Some(plan) = worker.scheduler.plan_packed_prefill_for_proposal(
                     info.kind,
                     info.batch_capacity,
                     info.token_capacity,
                     info.packed_token_capacity,
                 )
-                && plan.lanes.len() >= 2
+                && plan.lanes().len() >= 2
             {
-                let work_tokens: usize = plan.lanes.iter().map(|l| l.tokens).sum();
+                let work_tokens: usize = plan.lanes().iter().map(|l| l.tokens).sum();
                 let cand = PrefillProposal {
                     graph_index: info.index,
-                    lanes: plan.lanes.len(),
+                    lanes: plan.lanes().len(),
                     work_tokens,
                     packed: true,
                 };
@@ -3508,12 +3536,12 @@ fn select_best_prefill_proposal_family(
             indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < max_cap)
         };
         let probe_info = &catalog.graphs[indices[probe_pos]];
-        let mut best: Option<(usize, usize, usize, ScheduledPlan)> = None;
+        let mut best: Option<(usize, usize, usize, crate::scheduler::PrefillProposalPlan)> = None;
         if let Some(plan) = worker
             .scheduler
-            .plan_single_prefill(probe_info.kind, probe_info.token_capacity)
+            .plan_single_prefill_for_proposal(probe_info.kind, probe_info.token_capacity)
         {
-            let work = plan.lanes[0].tokens;
+            let work = plan.lanes()[0].tokens;
             if work >= target_tokens.min(probe_info.token_capacity) {
                 return Some((
                     PrefillProposal {
@@ -3534,9 +3562,9 @@ fn select_best_prefill_proposal_family(
             let info = &catalog.graphs[idx];
             if let Some(plan) = worker
                 .scheduler
-                .plan_single_prefill(info.kind, info.token_capacity)
+                .plan_single_prefill_for_proposal(info.kind, info.token_capacity)
             {
-                let work = plan.lanes[0].tokens;
+                let work = plan.lanes()[0].tokens;
                 if best.as_ref().is_none_or(|&(best_pos, _, best_work, _)| {
                     work > best_work || (work == best_work && pos < best_pos)
                 }) {
@@ -3658,7 +3686,7 @@ fn execute_hetero_action_with_cost_observation<B: RankBackend>(
             packed,
         } => {
             let plan = cached_prefill_plans
-                .take_for_graph(graph_index)
+                .take_for_graph(graph_index, &worker.scheduler)
                 .or_else(|| {
                     let info = catalog.graph(graph_index);
                     if packed {
@@ -3777,7 +3805,7 @@ fn prestage_hetero_phase2<B: RankBackend>(
             packed,
         } => {
             let plan = cached_prefill_plans
-                .take_for_graph(graph_index)
+                .take_for_graph(graph_index, &worker.scheduler)
                 .or_else(|| {
                     let info = catalog.graph(graph_index);
                     if packed {
@@ -4259,7 +4287,9 @@ fn execute_homogeneous_wave<B: RankBackend>(
     cached_prefill_plans: &mut CachedPrefillPlans,
 ) -> Result<(bool, bool)> {
     let info = coordinator.catalog().graph(graph_index);
-    let plan = cached_prefill_plans.take_for_graph(graph_index).or_else(|| {
+    let plan = cached_prefill_plans
+        .take_for_graph(graph_index, &worker.scheduler)
+        .or_else(|| {
         if info.packed_prefill {
             worker.scheduler.plan_packed_prefill(
                 info.kind,
@@ -9140,7 +9170,7 @@ mod tests {
         let (proposal, mut cached) = build_rank_proposal(&worker, &catalog, summary, 0, 0, 0);
         let prefill = proposal.prefill.expect("expected prefill proposal");
         let cached_plan = cached
-            .take_for_graph(prefill.graph_index)
+            .take_for_graph(prefill.graph_index, &worker.scheduler)
             .expect("expected cached prefill plan matching proposal");
         assert_eq!(cached_plan.lanes.len(), prefill.lanes);
 
@@ -10777,6 +10807,7 @@ mod tests {
             worker.scheduler.has_any_prefill_spans(),
         );
         let (short_prop, short_plan) = short_sel.unwrap();
+        let short_plan = short_plan.into_scheduled_plan(&worker.scheduler);
         assert_eq!(short_prop.graph_index, idx_8x256);
         assert_eq!(short_prop.lanes, 8);
         assert_eq!(short_prop.work_tokens, 96);

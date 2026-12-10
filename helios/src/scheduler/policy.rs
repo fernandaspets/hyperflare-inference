@@ -29,6 +29,40 @@ pub struct DpEpReadySummary {
     pub max_terminal_single_prefill_tokens: usize,
 }
 
+/// Candidate DP-EP prefill plan whose checkpoint capture quotes have not yet been
+/// materialized.
+///
+/// Proposal scoring inspects only lane work and measured durations, while the collective
+/// wave barrier may select decode or a different prefill graph. Keeping checkpoint
+/// quoting deferred until [`PrefillProposalPlan::into_scheduled_plan`] avoids quoting
+/// and cloning snapshot pools for discarded candidate shapes and decode-winning waves.
+#[derive(Clone, Debug)]
+pub struct PrefillProposalPlan(ScheduledPlan);
+
+impl PrefillProposalPlan {
+    pub fn lanes(&self) -> &[ScheduledLane] {
+        &self.0.step.lanes
+    }
+
+    pub fn estimated_duration_ns(&self) -> u64 {
+        self.0.estimated_duration_ns()
+    }
+
+    pub fn cost_freshness(&self) -> CostFreshness {
+        self.0.cost_freshness()
+    }
+
+    /// Populates checkpoint capture plans and feedback requirements against `scheduler`,
+    /// yielding the exact [`ScheduledPlan`] produced by eager `plan_*_prefill`.
+    pub fn into_scheduled_plan(mut self, scheduler: &RequestScheduler) -> ScheduledPlan {
+        scheduler.with_checkpoint_planning_scope(|| {
+            self.0.checkpoint_plans = scheduler.plan_checkpoints(&self.0.step);
+            self.0.step.requires_feedback = scheduler.plan_requires_feedback(&self.0);
+        });
+        self.0
+    }
+}
+
 pub(super) struct PackedCohort {
     pub(super) mask: LaneMask,
     pub(super) promoted_mask: LaneMask,
@@ -2741,8 +2775,19 @@ impl RequestScheduler {
         }
     }
 
+    /// Runs `f` inside a single shared immutable checkpoint-selection planning scope.
+    /// Nested planning helpers (`dp_ep_ready_summary`, `plan_packed_prefill*`,
+    /// `plan_single_prefill*`, `select_plan`) reuse an already-active scope instead of
+    /// clearing and recomputing per-slot checkpoint cuts between candidate shapes.
+    pub fn with_checkpoint_planning_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        let need_scope = self.checkpoint_selections.borrow().is_none();
+        let _checkpoint_selections = need_scope.then(|| self.checkpoint_planning_scope());
+        f()
+    }
+
     pub(super) fn select_plan(&self) -> Option<ScheduledPlan> {
-        let _checkpoint_selections = self.checkpoint_planning_scope();
+        let need_scope = self.checkpoint_selections.borrow().is_none();
+        let _checkpoint_selections = need_scope.then(|| self.checkpoint_planning_scope());
         if self.submissions.len() >= 2 || self.submissions.values().any(|s| s.requires_feedback) {
             return None;
         }
@@ -3211,7 +3256,8 @@ impl RequestScheduler {
         if !self.submissions.is_empty() {
             return summary;
         }
-        let _checkpoint_selections = self.checkpoint_planning_scope();
+        let need_scope = self.checkpoint_selections.borrow().is_none();
+        let _checkpoint_selections = need_scope.then(|| self.checkpoint_planning_scope());
         let max_chunk = self.limits.prefill_chunk_size;
         let max_spec_width = self
             .speculative_fixed_width
@@ -3588,6 +3634,19 @@ impl RequestScheduler {
     /// Plans a single-request prefill (`Prefill`, `TerminalPrefill`, or `ScoredPrefill`)
     /// matching an explicit prepared capacity.
     pub fn plan_single_prefill(&self, kind: GraphKind, capacity: usize) -> Option<ScheduledPlan> {
+        self.with_checkpoint_planning_scope(|| {
+            self.plan_single_prefill_for_proposal(kind, capacity)
+                .map(|plan| plan.into_scheduled_plan(self))
+        })
+    }
+
+    /// Plans a single-request prefill candidate without materializing checkpoint quotes,
+    /// allowing DP-EP wave proposal scoring to defer `plan_checkpoints` until execution.
+    pub fn plan_single_prefill_for_proposal(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+    ) -> Option<PrefillProposalPlan> {
         if !self.submissions.is_empty() || !kind.is_prefill() {
             return None;
         }
@@ -3600,7 +3659,8 @@ impl RequestScheduler {
             packed: 0,
         };
         let duration_ns = self.costs.duration_key(key)?;
-        let _checkpoint_selections = self.checkpoint_planning_scope();
+        let need_scope = self.checkpoint_selections.borrow().is_none();
+        let _checkpoint_selections = need_scope.then(|| self.checkpoint_planning_scope());
         let expected_request_kind = if kind == GraphKind::ScoredPrefill {
             GraphKind::ScoredPrefill
         } else {
@@ -3679,7 +3739,7 @@ impl RequestScheduler {
             }],
             requires_feedback: true,
         };
-        let mut plan = ScheduledPlan {
+        let plan = ScheduledPlan {
             owner: self.plan_owner.clone(),
             step,
             epochs: vec![r.epoch],
@@ -3691,9 +3751,7 @@ impl RequestScheduler {
             selected_cost: self.selected_cost(key),
             checkpoint_plans: Vec::new(),
         };
-        plan.checkpoint_plans = self.plan_checkpoints(&plan.step);
-        plan.step.requires_feedback = self.plan_requires_feedback(&plan);
-        Some(plan)
+        Some(PrefillProposalPlan(plan))
     }
 
     /// Plans a multi-lane packed prefill (`Prefill` or `TerminalPrefill` with shared token
@@ -3705,6 +3763,26 @@ impl RequestScheduler {
         token_capacity: usize,
         packed_token_capacity: usize,
     ) -> Option<ScheduledPlan> {
+        self.with_checkpoint_planning_scope(|| {
+            self.plan_packed_prefill_for_proposal(
+                kind,
+                batch_capacity,
+                token_capacity,
+                packed_token_capacity,
+            )
+            .map(|plan| plan.into_scheduled_plan(self))
+        })
+    }
+
+    /// Plans a multi-lane packed prefill candidate without materializing checkpoint quotes,
+    /// allowing DP-EP wave proposal scoring to defer `plan_checkpoints` until execution.
+    pub fn plan_packed_prefill_for_proposal(
+        &self,
+        kind: GraphKind,
+        batch_capacity: usize,
+        token_capacity: usize,
+        packed_token_capacity: usize,
+    ) -> Option<PrefillProposalPlan> {
         if !self.submissions.is_empty()
             || !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
             || !crate::execution::valid_packed_prefill_geometry(
@@ -3744,7 +3822,8 @@ impl RequestScheduler {
             token_capacity,
             packed_token_capacity,
         );
-        let _checkpoint_selections = self.checkpoint_planning_scope();
+        let need_scope = self.checkpoint_selections.borrow().is_none();
+        let _checkpoint_selections = need_scope.then(|| self.checkpoint_planning_scope());
         let mut candidates: Vec<(bool, bool, usize, usize)> = Vec::new();
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry.request.as_ref().filter(|r| {
@@ -3877,7 +3956,7 @@ impl RequestScheduler {
             requires_feedback: true,
         };
         step.validate_mixed().ok()?;
-        let mut plan = ScheduledPlan {
+        let plan = ScheduledPlan {
             owner: self.plan_owner.clone(),
             step,
             epochs,
@@ -3889,9 +3968,7 @@ impl RequestScheduler {
             selected_cost: self.selected_cost(key),
             checkpoint_plans: Vec::new(),
         };
-        plan.checkpoint_plans = self.plan_checkpoints(&plan.step);
-        plan.step.requires_feedback = self.plan_requires_feedback(&plan);
-        Some(plan)
+        Some(PrefillProposalPlan(plan))
     }
 
     /// Plans a fused speculative decode step matching an explicit

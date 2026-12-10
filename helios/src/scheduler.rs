@@ -17,7 +17,7 @@ mod sharing;
 mod utility;
 #[cfg(feature = "server")]
 pub(crate) use cost::observed_duration_ns;
-pub use policy::{DpEpReadySummary, PolicyConfig, RequestAccounting};
+pub use policy::{DpEpReadySummary, PolicyConfig, PrefillProposalPlan, RequestAccounting};
 use refresh::PlanOrigin;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
 pub mod speculation;
