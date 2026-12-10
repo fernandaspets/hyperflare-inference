@@ -39,6 +39,8 @@ type HostUnregister = unsafe extern "C" fn(Handle) -> c_int;
 #[cfg(feature = "runtime-core")]
 type DeviceUuid = unsafe extern "C" fn(*mut [u8; 16], c_int) -> c_int;
 type DeviceAttribute = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
+#[cfg(target_os = "linux")]
+type DevicePciBusId = unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int;
 type AddressReserve = unsafe extern "C" fn(*mut u64, usize, usize, u64, u64) -> c_int;
 type AddressFree = unsafe extern "C" fn(u64, usize) -> c_int;
 type MemoryCreate =
@@ -211,6 +213,8 @@ struct Driver {
     host_register: HostRegister,
     host_unregister: HostUnregister,
     device_attribute: DeviceAttribute,
+    #[cfg(target_os = "linux")]
+    device_pci_bus_id: Option<DevicePciBusId>,
     #[cfg(feature = "runtime-core")]
     device_uuid: DeviceUuid,
     event_synchronize: StreamOperation,
@@ -295,6 +299,11 @@ impl Driver {
                 host_register: symbol!("cuMemHostRegister_v2"),
                 host_unregister: symbol!("cuMemHostUnregister"),
                 device_attribute: symbol!("cuDeviceGetAttribute"),
+                #[cfg(target_os = "linux")]
+                device_pci_bus_id: library
+                    .get::<DevicePciBusId>(b"cuDeviceGetPCIBusId\0")
+                    .ok()
+                    .map(|f| *f),
                 #[cfg(feature = "runtime-core")]
                 device_uuid: symbol!("cuDeviceGetUuid"),
                 event_synchronize: symbol!("cuEventSynchronize"),
@@ -420,6 +429,24 @@ pub(crate) fn device_host_numa_id(device: i32) -> Option<u32> {
         && node >= 0
     {
         return Some(node as u32);
+    }
+    if let Some(get_bus_id) = driver.device_pci_bus_id {
+        let mut buf = [0 as c_char; 64];
+        // SAFETY: `buf` is a writable 64-byte buffer for `cuDeviceGetPCIBusId`.
+        if unsafe { get_bus_id(buf.as_mut_ptr(), buf.len() as c_int, device) } == 0 {
+            let bus_id = unsafe { CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .trim()
+                .to_ascii_lowercase();
+            if !bus_id.is_empty()
+                && let Ok(text) =
+                    std::fs::read_to_string(format!("/sys/bus/pci/devices/{bus_id}/numa_node"))
+                && let Ok(parsed) = text.trim().parse::<i32>()
+                && parsed >= 0
+            {
+                return Some(parsed as u32);
+            }
+        }
     }
     let (mut domain, mut bus, mut dev): (c_int, c_int, c_int) = (0, 0, 0);
     // SAFETY: Each integer is a valid output pointer for `cuDeviceGetAttribute`.

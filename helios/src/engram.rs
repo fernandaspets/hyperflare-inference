@@ -363,8 +363,7 @@ impl Requests {
     fn read_into(self, out: &mut Vec<i64>, cancelled: &AtomicBool) -> Result<()> {
         match self {
             Self::Host(ids) => {
-                out.clear();
-                out.extend_from_slice(&ids);
+                *out = ids;
                 Ok(())
             }
             Self::Device {

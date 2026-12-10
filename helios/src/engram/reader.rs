@@ -197,6 +197,7 @@ impl MappedPlane {
         files: &[Arc<File>],
         plane: &Plane,
         numa: Option<&super::numa::NumaTarget>,
+        warm_cpus: Option<&[usize]>,
     ) -> Result<Self> {
         if plane.row_bytes == 0 || !plane.nbytes.is_multiple_of(plane.row_bytes) {
             return Err("invalid mapped embedding plane geometry".into());
@@ -296,6 +297,7 @@ impl MappedPlane {
             rehome_files,
             rehome_extents,
             numa.cloned(),
+            warm_cpus.map(|cpus| cpus.to_vec()),
         );
         Ok(Self {
             segments,
@@ -351,14 +353,20 @@ impl MappedPlane {
         rehome_files: Vec<Arc<File>>,
         rehome_extents: Vec<(usize, u64, u64)>,
         numa: Option<super::numa::NumaTarget>,
+        warm_cpus: Option<Vec<usize>>,
     ) -> Vec<std::thread::JoinHandle<()>> {
         if total_map_bytes == 0 {
             return Vec::new();
         }
-        let stripe_count = total_map_bytes.div_ceil(MAPPED_WARM_STRIPE_BYTES);
-        let available_cpus = numa
+        let effective_cpus = numa
             .as_ref()
-            .map(|target| target.cpus.len())
+            .map(|target| target.cpus.clone())
+            .filter(|cpus| !cpus.is_empty())
+            .or_else(|| warm_cpus.filter(|cpus| !cpus.is_empty()));
+        let stripe_count = total_map_bytes.div_ceil(MAPPED_WARM_STRIPE_BYTES);
+        let available_cpus = effective_cpus
+            .as_ref()
+            .map(Vec::len)
             .filter(|&n| n > 0)
             .unwrap_or_else(|| {
                 std::thread::available_parallelism()
@@ -381,9 +389,13 @@ impl MappedPlane {
             .name("flare-engram-warm".to_owned())
             .spawn(move || {
                 // Pin coordinator before spawning scoped warm workers so every worker
-                // inherits the GPUs' local NUMA CPU mask and first-touches pages locally.
+                // runs on the shared GPU NUMA node when uniform, or restores the
+                // process-baseline allowed CPU mask on multi-NUMA topologies rather
+                // than inheriting whichever single rank thread won the spawn race.
+                if let Some(cpus) = &effective_cpus {
+                    super::numa::pin_current_thread(cpus);
+                }
                 if let Some(target) = &numa {
-                    super::numa::pin_current_thread(&target.cpus);
                     // Drop any clean remote-NUMA page-cache windows before MADV_POPULATE_READ
                     // installs page-table entries so the pinned walk brings them onto the
                     // GPUs' local node.
@@ -516,6 +528,7 @@ impl Drop for MappedPlane {
     }
 }
 
+#[repr(align(64))]
 struct GatherPoolSlot {
     /// Bit 0 = active job callable; bits 1.. = count of helper workers inside the slot.
     state: AtomicUsize,
@@ -565,6 +578,18 @@ pub(crate) struct GatherPool {
 }
 
 impl GatherPool {
+    #[cfg(unix)]
+    pub(super) fn for_current_process() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::new(super::numa::allowed_cpus().filter(|cpus| !cpus.is_empty()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::new()
+        }
+    }
+
     fn new(#[cfg(target_os = "linux")] pin_cpus: Option<Vec<usize>>) -> Self {
         #[cfg(target_os = "linux")]
         let avail = pin_cpus
@@ -642,8 +667,17 @@ impl GatherPool {
             for offset in 0..GATHER_POOL_SLOTS {
                 let slot = &state.slots[(worker_id + offset) % GATHER_POOL_SLOTS];
                 let mut cur = slot.state.load(Ordering::Relaxed);
+                if cur & 1 == 0
+                    || slot.next_chunk.load(Ordering::Relaxed)
+                        >= slot.total_chunks.load(Ordering::Relaxed)
+                {
+                    continue;
+                }
                 let entered = loop {
-                    if cur & 1 == 0 {
+                    if cur & 1 == 0
+                        || slot.next_chunk.load(Ordering::Relaxed)
+                            >= slot.total_chunks.load(Ordering::Relaxed)
+                    {
                         break false;
                     }
                     match slot.state.compare_exchange_weak(
@@ -672,12 +706,13 @@ impl GatherPool {
                         break;
                     }
                     did_work = true;
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        work(ctx, idx);
-                    }))
-                    .is_err()
-                    {
+                    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || {
+                            work(ctx, idx);
+                        },
+                    )) {
                         slot.panicked.store(true, Ordering::Release);
+                        drop(payload);
                     }
                 }
             }
@@ -758,7 +793,9 @@ impl GatherPool {
             let dispatch = unsafe { &*(ctx as *const Dispatch<'_, F>) };
             let start = chunk_idx * dispatch.chunk_size;
             if start < dispatch.total_items {
-                let end = (start + dispatch.chunk_size).min(dispatch.total_items);
+                let end = start
+                    .saturating_add(dispatch.chunk_size)
+                    .min(dispatch.total_items);
                 (dispatch.f)(start, end);
             }
         }
@@ -857,6 +894,8 @@ pub(crate) struct ResidentPlanes {
     mapped_ready: std::sync::Condvar,
     #[cfg(target_os = "linux")]
     numa_target: Option<super::numa::NumaTarget>,
+    #[cfg(target_os = "linux")]
+    baseline_cpus: Option<Vec<usize>>,
     gather_pool: Arc<GatherPool>,
 }
 
@@ -884,13 +923,19 @@ impl ResidentPlanes {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn with_numa_target(numa_target: Option<super::numa::NumaTarget>) -> Self {
-        let pin_cpus = numa_target.as_ref().map(|target| target.cpus.clone());
+        let baseline_cpus = super::numa::allowed_cpus().filter(|cpus| !cpus.is_empty());
+        let pin_cpus = numa_target
+            .as_ref()
+            .map(|target| target.cpus.clone())
+            .filter(|cpus| !cpus.is_empty())
+            .or_else(|| baseline_cpus.clone());
         Self {
             entries: std::sync::Mutex::new(std::collections::HashMap::new()),
             ready: std::sync::Condvar::new(),
             mapped: std::sync::Mutex::new(std::collections::HashMap::new()),
             mapped_ready: std::sync::Condvar::new(),
             numa_target,
+            baseline_cpus,
             gather_pool: Arc::new(GatherPool::new(pin_cpus)),
         }
     }
@@ -898,6 +943,15 @@ impl ResidentPlanes {
     #[cfg(target_os = "linux")]
     pub(crate) fn numa_target(&self) -> Option<&super::numa::NumaTarget> {
         self.numa_target.as_ref()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn warm_cpus(&self) -> Option<&[usize]> {
+        self.numa_target
+            .as_ref()
+            .map(|target| target.cpus.as_slice())
+            .filter(|cpus| !cpus.is_empty())
+            .or(self.baseline_cpus.as_deref())
     }
 
     pub(crate) fn gather_pool(&self) -> Arc<GatherPool> {
@@ -3012,8 +3066,9 @@ impl Reader {
                     return Err("mapped embedding weight planes require resident scale planes".into());
                 }
                 let numa = shared_planes.numa_target();
+                let warm_cpus = shared_planes.warm_cpus();
                 let (weights, _) = shared_planes.map_or_share(&planes.weights, || {
-                    MappedPlane::map_plane(files, &planes.weights, numa)
+                    MappedPlane::map_plane(files, &planes.weights, numa, warm_cpus)
                 })?;
                 let scales = if let Some(scale_plane) = &planes.scales {
                     Some(load_resident_scale_plane(
@@ -3065,19 +3120,31 @@ impl Reader {
         })
     }
     #[cfg(unix)]
+    pub(super) fn resident_with_pool(
+        weights: Arc<Resident>,
+        scales: Option<Arc<Resident>>,
+        stats: Arc<Stats>,
+        gather_pool: Arc<GatherPool>,
+    ) -> Self {
+        Self {
+            data: Data::Ram(weights, scales),
+            stats,
+            gather_pool,
+        }
+    }
+
+    #[cfg(all(unix, test))]
     pub(super) fn resident(
         weights: Arc<Resident>,
         scales: Option<Arc<Resident>>,
         stats: Arc<Stats>,
     ) -> Self {
-        Self {
-            data: Data::Ram(weights, scales),
+        Self::resident_with_pool(
+            weights,
+            scales,
             stats,
-            gather_pool: Arc::new(GatherPool::new(
-                #[cfg(target_os = "linux")]
-                None,
-            )),
-        }
+            Arc::new(GatherPool::for_current_process()),
+        )
     }
     #[cfg(test)]
     pub fn gather(&mut self, planes: &Planes, ids: &[i64], output: &mut [u8]) -> Result<()> {
@@ -4809,7 +4876,7 @@ mod tests {
             Plane::single(0, 0, rows * w_bytes, w_bytes),
             Plane::single(1, 0, rows * s_bytes, s_bytes),
         );
-        let err = MappedPlane::map_plane(&files, &planes.weights, None)
+        let err = MappedPlane::map_plane(&files, &planes.weights, None, None)
             .err()
             .expect("truncated file must be rejected");
         assert!(
@@ -5099,8 +5166,8 @@ CapEff:\t0000000000004000
             None,
         );
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pool.parallel_for(2048, 256, |start, _end| {
-                if start == 512 {
+            pool.parallel_for(2048, 256, |start, end| {
+                if (start..end).contains(&512) {
                     panic!("synthetic gather panic");
                 }
             });
@@ -5114,5 +5181,55 @@ CapEff:\t0000000000004000
             sum.fetch_add(local, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), 2047 * 2048 / 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_planes_none_numa_target_does_not_inherit_caller_single_cpu_pin() {
+        let Some(baseline) = crate::engram::numa::allowed_cpus() else {
+            return;
+        };
+        if baseline.len() < 2 {
+            return;
+        }
+        // Construct `ResidentPlanes` on the unpinned process thread (multi-NUMA `None`).
+        let shared = ResidentPlanes::with_numa_target(None);
+        assert_eq!(shared.warm_cpus(), Some(baseline.as_slice()));
+        let pool = shared.gather_pool();
+        let single_cpu = vec![baseline[0]];
+        // Simulate a rank worker thread pinned to a single CPU lazily starting the shared pool.
+        let helper_masks = Mutex::new(Vec::<Vec<usize>>::new());
+        std::thread::scope(|scope| {
+            let pool_ref = &pool;
+            let masks_ref = &helper_masks;
+            let single_ref = &single_cpu;
+            scope.spawn(move || {
+                assert!(crate::engram::numa::pin_current_thread(single_ref));
+                let caller_tid = std::thread::current().id();
+                for _ in 0..8 {
+                    pool_ref.parallel_for(4096, 256, |_start, _end| {
+                        if std::thread::current().id() == caller_tid {
+                            std::thread::sleep(Duration::from_millis(2));
+                        } else if let Some(cpus) = crate::engram::numa::allowed_cpus() {
+                            masks_ref.lock().unwrap().push(cpus);
+                        }
+                    });
+                    if !masks_ref.lock().unwrap().is_empty() {
+                        break;
+                    }
+                }
+            });
+        });
+        let observed = helper_masks.into_inner().unwrap();
+        assert!(
+            !observed.is_empty(),
+            "expected at least one helper worker to participate in parallel gather"
+        );
+        for cpus in observed {
+            assert_eq!(
+                cpus, baseline,
+                "shared gather worker must restore process-baseline CPUs instead of inheriting caller pin"
+            );
+        }
     }
 }

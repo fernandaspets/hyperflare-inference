@@ -180,8 +180,10 @@ fn windows_of(file: usize, offset: u64, bytes: u64, page: u64) -> Vec<WindowEsti
     let Some(end) = offset.checked_add(bytes) else {
         return windows;
     };
+    let Some(hi) = end.checked_next_multiple_of(page) else {
+        return windows;
+    };
     let mut at = (offset / page) * page;
-    let hi = end.div_ceil(page) * page;
     while at < hi {
         let next = ((at / WINDOW_BYTES + 1) * WINDOW_BYTES).min(hi);
         windows.push(WindowEstimate {
@@ -254,12 +256,13 @@ fn scan_numa_maps<R: BufRead>(
         return Ok(());
     }
     let end_addr = first_addr.saturating_add(split.len().saturating_mul(stride));
-    let mut line = String::new();
+    let mut raw = Vec::new();
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw)? == 0 {
             break;
         }
+        let line = String::from_utf8_lossy(&raw);
         let Some((addr, rest)) = parse_numa_maps_addr(&line) else {
             continue;
         };
@@ -416,52 +419,46 @@ fn classify_batch(
     let failed = AtomicBool::new(false);
     let next_index = AtomicUsize::new(0);
     let workers = windows.len().min(CLASSIFY_MAX_WORKERS).max(1);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let windows_ref: &[WindowEstimate] = windows;
-            let cached_ref = &cached_pages;
-            let next_ref = &next_index;
-            let failed_ref = &failed;
-            scope.spawn(move || {
-                let mut vec_buf = Vec::<u8>::new();
-                let mut samples = Vec::<usize>::new();
-                loop {
-                    if stop.load(Ordering::Acquire) || failed_ref.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let index = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if index >= windows_ref.len() {
-                        return;
-                    }
-                    let len = windows_ref[index].len as usize;
-                    let pages = len.div_ceil(page_usize);
-                    if vec_buf.len() < pages {
-                        vec_buf.resize(pages, 0);
-                    }
-                    let addr = first_addr + index * stride_usize;
-                    // SAFETY: `addr..addr+len` is a valid mapped VMA owned by `reservation`.
-                    if unsafe {
-                        libc::mincore(addr as *mut libc::c_void, len, vec_buf.as_mut_ptr())
-                    } != 0
-                    {
-                        failed_ref.store(true, Ordering::Release);
-                        return;
-                    }
-                    let resident = collect_sampled_resident_pages(
-                        &vec_buf[..pages],
-                        SAMPLE_STRIDE_PAGES,
-                        &mut samples,
-                    );
-                    cached_ref[index].store(resident, Ordering::Relaxed);
-                    for &page_idx in &samples {
-                        let byte_ptr = (addr + page_idx * page_usize) as *const u8;
-                        // SAFETY: `page_idx` is inside the mapped PROT_READ window and
-                        // was reported resident by `mincore`.
-                        let _ = unsafe { std::ptr::read_volatile(byte_ptr) };
-                    }
-                }
-            });
+    let run_worker = || {
+        let mut vec_buf = Vec::<u8>::new();
+        let mut samples = Vec::<usize>::new();
+        loop {
+            if stop.load(Ordering::Acquire) || failed.load(Ordering::Acquire) {
+                return;
+            }
+            let index = next_index.fetch_add(1, Ordering::Relaxed);
+            if index >= windows.len() {
+                return;
+            }
+            let len = windows[index].len as usize;
+            let pages = len.div_ceil(page_usize);
+            if vec_buf.len() < pages {
+                vec_buf.resize(pages, 0);
+            }
+            let addr = first_addr + index * stride_usize;
+            // SAFETY: `addr..addr+len` is a valid mapped VMA owned by `reservation`.
+            if unsafe { libc::mincore(addr as *mut libc::c_void, len, vec_buf.as_mut_ptr()) } != 0 {
+                failed.store(true, Ordering::Release);
+                return;
+            }
+            let resident =
+                collect_sampled_resident_pages(&vec_buf[..pages], SAMPLE_STRIDE_PAGES, &mut samples);
+            cached_pages[index].store(resident, Ordering::Relaxed);
+            for &page_idx in &samples {
+                let byte_ptr = (addr + page_idx * page_usize) as *const u8;
+                // SAFETY: `page_idx` is inside the mapped PROT_READ window and
+                // was reported resident by `mincore`.
+                let _ = unsafe { std::ptr::read_volatile(byte_ptr) };
+            }
         }
+    };
+    std::thread::scope(|scope| {
+        for worker_id in 1..workers {
+            let _ = std::thread::Builder::new()
+                .name(format!("flare-numa-scan-{worker_id}"))
+                .spawn_scoped(scope, run_worker);
+        }
+        run_worker();
     });
     if failed.load(Ordering::Acquire) {
         return Err(BatchError::Other);
@@ -516,13 +513,27 @@ fn rehome_file_extents_unconditional(
     stop: &AtomicBool,
 ) -> RehomeStats {
     let page = crate::os::page_size().max(4096) as u64;
-    let mut unique: Vec<(usize, u64, u64)> =
+    let mut sorted: Vec<(usize, u64, u64)> =
         extents.iter().copied().filter(|&(_, _, n)| n > 0).collect();
-    unique.sort_unstable();
-    unique.dedup();
+    sorted.sort_unstable();
+    let mut merged: Vec<(usize, u64, u64)> = Vec::with_capacity(sorted.len());
+    for (file_idx, offset, len) in sorted {
+        let Some(end) = offset.checked_add(len) else {
+            continue;
+        };
+        if let Some((last_file, last_off, last_len)) = merged.last_mut()
+            && *last_file == file_idx
+            && let Some(last_end) = last_off.checked_add(*last_len)
+            && offset <= last_end
+        {
+            *last_len = last_end.max(end) - *last_off;
+            continue;
+        }
+        merged.push((file_idx, offset, len));
+    }
 
     let mut windows = Vec::new();
-    for (file_idx, offset, len) in unique {
+    for (file_idx, offset, len) in merged {
         windows.extend(windows_of(file_idx, offset, len, page));
     }
     let mut batch_size = BATCH_WINDOWS;
