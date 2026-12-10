@@ -3096,8 +3096,69 @@ pub(crate) fn decide_dp_ep_wave(
     }
 }
 
+/// Per-graph fleet duration tracker separating unskewed homogeneous / split-speculative
+/// observations (smoothed via 3/4 EMA) from heterogeneous observations (running minimum,
+/// since sibling waits can only inflate execution time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GraphDurationSample {
+    homog_ns: u64,
+    hetero_min_ns: u64,
+}
+
+impl GraphDurationSample {
+    fn record(&mut self, duration_ns: u64, homogeneous: bool) {
+        if duration_ns == 0 {
+            return;
+        }
+        if homogeneous {
+            self.homog_ns = if self.homog_ns == 0 {
+                duration_ns
+            } else {
+                (self.homog_ns.saturating_mul(3).saturating_add(duration_ns) / 4).max(1)
+            };
+        } else if self.hetero_min_ns == 0 || duration_ns < self.hetero_min_ns {
+            self.hetero_min_ns = duration_ns;
+        }
+    }
+
+    fn estimated_ns(self) -> Option<u64> {
+        if self.homog_ns > 0 {
+            Some(self.homog_ns)
+        } else if self.hetero_min_ns > 0 {
+            Some(self.hetero_min_ns)
+        } else {
+            None
+        }
+    }
+}
+
+fn compute_hetero_split_prefill_floor_ns(
+    graph_durations: &[GraphDurationSample],
+    actions: &[DpEpRankAction],
+) -> u64 {
+    let mut saw_prefill = false;
+    let mut max_prefill_ns = 0u64;
+    for action in actions {
+        if let DpEpRankAction::Prefill { graph_index, .. } = *action {
+            saw_prefill = true;
+            let Some(ns) = graph_durations
+                .get(graph_index)
+                .and_then(|sample| sample.estimated_ns())
+            else {
+                // Any unmeasured sibling prefill keeps the wave on cold useful-survival fallback.
+                return 0;
+            };
+            max_prefill_ns = max_prefill_ns.max(ns);
+        }
+    }
+    if saw_prefill { max_prefill_ns } else { 0 }
+}
+
 struct CoordState {
     aborted: Option<Error>,
+    graph_durations: Vec<GraphDurationSample>,
+    last_wave_homogeneous: bool,
+    hetero_split_prefill_floor_ns: u64,
     wake_epoch: u64,
     startup_generation: u64,
     startup_arrived: usize,
@@ -3154,6 +3215,7 @@ pub(crate) struct DpEpCoordinator {
 impl DpEpCoordinator {
     pub fn new(catalog: DpEpCatalog) -> Self {
         let w = catalog.world_size;
+        let graph_count = catalog.graphs.len();
         let initial_mode = if catalog.is_dual_catalog() {
             ExecutionMode::Narrow
         } else {
@@ -3164,6 +3226,9 @@ impl DpEpCoordinator {
             mode: AtomicU8::new(initial_mode as u8),
             state: Mutex::new(CoordState {
                 aborted: None,
+                graph_durations: vec![GraphDurationSample::default(); graph_count],
+                last_wave_homogeneous: false,
+                hetero_split_prefill_floor_ns: 0,
                 wake_epoch: 0,
                 startup_generation: 0,
                 startup_arrived: 0,
@@ -3274,6 +3339,64 @@ impl DpEpCoordinator {
             .clone()
     }
 
+    /// Records a completed Wide collective wave graph duration into the fleet-shared
+    /// duration table using the just-completed wave's homogeneity classification.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn record_wave_graph_duration_ns(&self, graph_index: usize, duration_ns: u64) {
+        if duration_ns == 0 {
+            return;
+        }
+        if self
+            .catalog
+            .graphs
+            .get(graph_index)
+            .is_none_or(|g| g.is_narrow)
+        {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let homogeneous = state.last_wave_homogeneous;
+        if let Some(cell) = state.graph_durations.get_mut(graph_index) {
+            cell.record(duration_ns, homogeneous);
+        }
+    }
+
+    /// Returns the fleet-shared estimated duration for Wide `graph_index` (preferring
+    /// unskewed homogeneous / split-speculative EMA over heterogeneous running minimum).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn graph_duration_ns(&self, graph_index: usize) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .graph_durations
+            .get(graph_index)
+            .and_then(|cell| cell.estimated_ns())
+    }
+
+    /// Returns the active `HeteroSplit` wave's sibling prefill duration floor (`None` when
+    /// any active sibling prefill graph in the wave has not been measured yet).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn hetero_split_prefill_floor_ns(&self) -> Option<u64> {
+        let ns = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hetero_split_prefill_floor_ns;
+        (ns > 0).then_some(ns)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_graph_duration_for_test(
+        &self,
+        graph_index: usize,
+        duration_ns: u64,
+        homogeneous: bool,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cell) = state.graph_durations.get_mut(graph_index) {
+            cell.record(duration_ns, homogeneous);
+        }
+    }
+
     pub fn startup_generation(&self) -> u64 {
         self.state
             .lock()
@@ -3375,6 +3498,16 @@ impl DpEpCoordinator {
             state.wave_rank_idle.fill(false);
             let stopped = stop.load(Ordering::Acquire);
             let mut decision = decide_dp_ep_wave(&self.catalog, &proposals, stopped);
+            state.last_wave_homogeneous = matches!(
+                decision,
+                DpEpWaveDecision::Homogeneous { .. } | DpEpWaveDecision::SplitSpeculative { .. }
+            );
+            state.hetero_split_prefill_floor_ns = match &decision {
+                DpEpWaveDecision::HeteroSplit { actions, .. } => {
+                    compute_hetero_split_prefill_floor_ns(&state.graph_durations, actions)
+                }
+                _ => 0,
+            };
             if !stopped
                 && decision == DpEpWaveDecision::Idle
                 && self.catalog.is_dual_catalog()
@@ -7104,6 +7237,106 @@ mod tests {
             manifest.graphs[zero_idx].name, "speculative2x1",
             "zero_live_full_main must never pick a SplitVerify graph"
         );
+    }
+
+    #[test]
+    fn coordinator_graph_durations_separate_homog_ema_from_hetero_min_and_compute_prefill_floor() {
+        let mut manifest = dp_ep_manifest();
+        let make_split = |name: &str, b: usize, p: usize, conf: usize| {
+            let mut g = graph(name, GraphKind::Speculative, b, 8, p, 7);
+            g.confidence_width = conf;
+            g
+        };
+        manifest
+            .graphs
+            .push(make_split("packed-proposal1x8-drafts7", 1, 1, 7));
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens4", 1, 4, 0));
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens8", 1, 8, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        let narrow_idx = manifest.graphs.len() - 1;
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 2,
+                ep_hetero_recv_tokens: 1024,
+                ep_max_local_tokens: 1024,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let prefill_g = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                !g.is_narrow
+                    && g.kind == GraphKind::TerminalPrefill
+                    && g.collective_class == CollectiveClass::FullMainOnly
+            })
+            .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+
+        // 1. Narrow graphs are ignored by the Wide duration tracker.
+        coord.record_graph_duration_for_test(narrow_idx, 50_000, true);
+        coord.record_wave_graph_duration_ns(narrow_idx, 50_000);
+        assert_eq!(coord.graph_duration_ns(prefill_g), None);
+
+        // 2. Hetero-only observations track the running minimum (immune to upward sibling skew).
+        coord.record_graph_duration_for_test(prefill_g, 90_000_000, false);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(90_000_000));
+        coord.record_graph_duration_for_test(prefill_g, 160_000_000, false);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(90_000_000));
+        coord.record_graph_duration_for_test(prefill_g, 49_000_000, false);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(49_000_000));
+
+        // 3. Homogeneous observations supersede hetero_min and use 3/4 EMA; subsequent hetero
+        //    skew cannot pollute the homogeneous estimate.
+        coord.record_graph_duration_for_test(prefill_g, 60_000_000, true);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(60_000_000));
+        coord.record_graph_duration_for_test(prefill_g, 64_000_000, true);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(61_000_000));
+        coord.record_graph_duration_for_test(prefill_g, 180_000_000, false);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(61_000_000));
+
+        // 4. `agree_wave_with_reentry` publishes `hetero_split_prefill_floor_ns` for HeteroSplit
+        //    waves using the measured sibling prefill floor.
+        let stop = Arc::new(AtomicBool::new(false));
+        let p0 = DpEpRankProposal {
+            prefill: Some(PrefillProposal {
+                graph_index: prefill_g,
+                lanes: 1,
+                work_tokens: 64,
+                packed: false,
+            }),
+            prefill_wait_waves: 1,
+            ..Default::default()
+        };
+        let p1 = DpEpRankProposal {
+            split_decode: Some(SplitDecodeProposal {
+                lanes: 1,
+                width: 8,
+                drafts: 7,
+            }),
+            ..Default::default()
+        };
+        let c0 = coord.clone();
+        let s0 = stop.clone();
+        let t0 = std::thread::spawn(move || c0.agree_wave(0, p0, &s0).unwrap().1);
+        let d1 = coord.agree_wave(1, p1, &stop).unwrap().1;
+        let d0 = t0.join().unwrap();
+        assert_eq!(d0, d1);
+        assert!(matches!(d0, DpEpWaveDecision::HeteroSplit { .. }));
+        assert_eq!(coord.hetero_split_prefill_floor_ns(), Some(61_000_000));
+
+        // 5. After a HeteroSplit wave, `record_wave_graph_duration_ns` classifies the completion
+        //    as heterogeneous (updating hetero_min only, never polluting homog_ns = 61ms).
+        coord.record_wave_graph_duration_ns(prefill_g, 175_000_000);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(61_000_000));
     }
 
     #[test]

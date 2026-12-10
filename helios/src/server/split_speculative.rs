@@ -1423,6 +1423,108 @@ pub(crate) fn select_verify_entry<'a>(
         .unwrap_or_else(|| *candidates.last().unwrap())
 }
 
+/// Selects a Phase-2 verifier entry inside a `HeteroSplit` wave by maximizing expected emitted
+/// tokens per total wave makespan `max(verify_wave_ns(v), prefill_wave_ns)` over measured
+/// eligible verifiers (`live <= packed_token_capacity <= max_budget`).
+///
+/// - When `prefill_wave_ns` is `None` or `0` (sibling prefill duration unmeasured), falls back
+///   directly to the cold useful-survival selector (`select_verify_entry(..., |_| None)`).
+/// - If the cold useful-survival baseline (`cold_entry`) has not yet been measured, returns
+///   `cold_entry` once so the fleet calibrates its duration.
+/// - Otherwise evaluates every measured eligible verifier (`verify_wave_ns > 0`), choosing the
+///   highest `expected_tokens / max(verify_wave_ns, prefill_wave_ns)` (ties favor smaller
+///   `packed_token_capacity`).
+/// - If the best measured verifier finishes strictly faster than `prefill_wave_ns`, probes the
+///   smallest unmeasured eligible verifier above it that strictly increases `expected_tokens`
+///   so free drafts hidden behind long sibling prefills are harvested once calibrated.
+pub(crate) fn select_hetero_verify_entry<'a>(
+    ladder: &'a SplitLadder,
+    confidence: &[Vec<f32>],
+    lane_ceilings: &[usize],
+    max_budget: usize,
+    prefill_wave_ns: Option<u64>,
+    verify_wave_duration_for: impl Fn(&SplitVerifyEntry) -> Option<u64>,
+) -> &'a SplitVerifyEntry {
+    let cold_entry = select_verify_entry(ladder, confidence, lane_ceilings, max_budget, |_| None);
+    let Some(prefill_ns) = prefill_wave_ns.filter(|&ns| ns > 0) else {
+        return cold_entry;
+    };
+    let live = lane_ceilings.len();
+    if live == 0 {
+        return cold_entry;
+    }
+    let eligible: Vec<&SplitVerifyEntry> = ladder
+        .verifiers
+        .iter()
+        .filter(|entry| {
+            entry.packed_token_capacity >= live && entry.packed_token_capacity <= max_budget
+        })
+        .collect();
+    if eligible.len() <= 1 {
+        return eligible.first().copied().unwrap_or(cold_entry);
+    }
+    if cold_entry.packed_token_capacity >= live
+        && verify_wave_duration_for(cold_entry)
+            .filter(|&ns| ns > 0)
+            .is_none()
+    {
+        return cold_entry;
+    }
+
+    let survivals = sorted_prefix_survivals(confidence, lane_ceilings, ladder.draft_tokens);
+    let max_possible = live.saturating_add(survivals.len());
+    let mut prefix_sums = Vec::with_capacity(survivals.len() + 1);
+    prefix_sums.push(0.0_f64);
+    for &p in &survivals {
+        let last = *prefix_sums.last().unwrap();
+        prefix_sums.push(last + f64::from(p));
+    }
+    let expected_for = |entry: &SplitVerifyEntry| -> f64 {
+        let extra = entry
+            .packed_token_capacity
+            .min(max_possible)
+            .saturating_sub(live);
+        live as f64 + prefix_sums[extra]
+    };
+
+    let mut best: Option<(&SplitVerifyEntry, u64, f64, f64)> = None;
+    for &entry in &eligible {
+        let Some(verify_ns) = verify_wave_duration_for(entry).filter(|&ns| ns > 0) else {
+            continue;
+        };
+        let expected = expected_for(entry);
+        let makespan_ns = verify_ns.max(prefill_ns);
+        let rate = expected / (makespan_ns as f64);
+        let replace = match best {
+            None => true,
+            Some((best_entry, _, _, best_rate)) => {
+                rate > best_rate
+                    || ((rate - best_rate).abs() <= f64::EPSILON
+                        && entry.packed_token_capacity < best_entry.packed_token_capacity)
+            }
+        };
+        if replace {
+            best = Some((entry, verify_ns, expected, rate));
+        }
+    }
+
+    let Some((best_entry, best_verify_ns, best_expected, _)) = best else {
+        return cold_entry;
+    };
+    if best_verify_ns < prefill_ns
+        && let Some(&probe) = eligible.iter().find(|&&entry| {
+            entry.packed_token_capacity > best_entry.packed_token_capacity
+                && verify_wave_duration_for(entry)
+                    .filter(|&ns| ns > 0)
+                    .is_none()
+                && expected_for(entry) > best_expected + f64::EPSILON
+        })
+    {
+        return probe;
+    }
+    best_entry
+}
+
 /// Adds phase-1 split proposal execution time onto phase-2 verification timing so scheduler
 /// cost models learn the combined round cost.
 pub(crate) fn merge_phase_timing(verify: &mut ExecutionTiming, proposal: ExecutionTiming) {
@@ -1609,6 +1711,162 @@ mod tests {
             _ => None,
         });
         assert_eq!(chosen.packed_token_capacity, 4);
+    }
+
+    #[test]
+    fn select_hetero_verify_entry_prefers_short_makespan_and_harvests_free_long_prefill_drafts() {
+        let ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                verify_entry(1, 64, true),
+                verify_entry(2, 109, true),
+                verify_entry(3, 182, true),
+                verify_entry(4, 395, true),
+                verify_entry(5, 512, true),
+            ],
+        };
+        // 64 lanes with 5 drafts surviving above 0.25 (cold useful count = 64 + 320 = 384 -> P=395),
+        // plus 2 deeper low-probability drafts (depths 5..7) so P=512 adds positive expected tokens.
+        // Marginal gain from P=182 -> P=395 is small compared to jumping from 90 ms to 145 ms.
+        let confidence = vec![vec![0.92, 0.85, 0.55, 0.35, 0.28, 0.10, 0.05]; 64];
+        let ceilings = vec![8; 64];
+
+        // 1. Unmeasured sibling prefill (`None` or `Some(0)`) falls back to cold useful-survival (P=395).
+        assert_eq!(
+            select_hetero_verify_entry(&ladder, &confidence, &ceilings, 512, None, |_| Some(100))
+                .packed_token_capacity,
+            395
+        );
+        assert_eq!(
+            select_hetero_verify_entry(&ladder, &confidence, &ceilings, 512, Some(0), |_| Some(100))
+                .packed_token_capacity,
+            395
+        );
+
+        // 2. Partial-measured ladder (P=64 and P=512 unmeasured, P=109/182/395 measured):
+        //    Behind a SHORT sibling suffix prefill (62 ms wave), P=182 (90 ms) beats P=395 (145 ms)
+        //    on expected_tokens / max(verify_ns, prefill_ns) and does NOT probe P=512.
+        let partial_times = |entry: &SplitVerifyEntry| match entry.packed_token_capacity {
+            109 => Some(70_000_000),
+            182 => Some(90_000_000),
+            395 => Some(145_000_000),
+            _ => None,
+        };
+        assert_eq!(
+            select_hetero_verify_entry(
+                &ladder,
+                &confidence,
+                &ceilings,
+                512,
+                Some(62_000_000),
+                partial_times,
+            )
+            .packed_token_capacity,
+            182
+        );
+
+        // 3. Behind a LONG sibling prefill (185 ms wave), P=395 (145 ms < 185 ms) beats P=182,
+        //    and because P=395 finishes strictly before 185 ms while P=512 is unmeasured and adds
+        //    positive expected drafts, it probes P=512 once.
+        assert_eq!(
+            select_hetero_verify_entry(
+                &ladder,
+                &confidence,
+                &ceilings,
+                512,
+                Some(185_000_000),
+                partial_times,
+            )
+            .packed_token_capacity,
+            512
+        );
+
+        // 4. Once P=512 is measured at 170 ms (<= 185 ms), P=512 wins permanently behind the 185 ms
+        //    long prefill, while P=182 still wins behind the 62 ms short prefill.
+        let full_times = |entry: &SplitVerifyEntry| match entry.packed_token_capacity {
+            109 => Some(70_000_000),
+            182 => Some(90_000_000),
+            395 => Some(145_000_000),
+            512 => Some(170_000_000),
+            _ => None,
+        };
+        assert_eq!(
+            select_hetero_verify_entry(
+                &ladder,
+                &confidence,
+                &ceilings,
+                512,
+                Some(185_000_000),
+                full_times,
+            )
+            .packed_token_capacity,
+            512
+        );
+        assert_eq!(
+            select_hetero_verify_entry(
+                &ladder,
+                &confidence,
+                &ceilings,
+                512,
+                Some(62_000_000),
+                full_times,
+            )
+            .packed_token_capacity,
+            182
+        );
+
+        // 5. If cold_entry (P=395) itself is unmeasured, select_hetero_verify_entry returns
+        //    cold_entry once to calibrate it instead of ignoring it.
+        let missing_cold = |entry: &SplitVerifyEntry| match entry.packed_token_capacity {
+            109 => Some(70_000_000),
+            182 => Some(90_000_000),
+            _ => None,
+        };
+        assert_eq!(
+            select_hetero_verify_entry(
+                &ladder,
+                &confidence,
+                &ceilings,
+                512,
+                Some(62_000_000),
+                missing_cold,
+            )
+            .packed_token_capacity,
+            395
+        );
+
+        // 6. If higher unmeasured rung adds zero marginal drafts (max_possible <= 395), do not probe it.
+        let capped_ceilings = vec![6; 64]; // max_possible = 64 + 64*5 = 384 <= 395
+        assert_eq!(
+            select_hetero_verify_entry(
+                &ladder,
+                &confidence,
+                &capped_ceilings,
+                512,
+                Some(185_000_000),
+                partial_times,
+            )
+            .packed_token_capacity,
+            395
+        );
+
+        // 7. Budget cap is strictly respected.
+        assert_eq!(
+            select_hetero_verify_entry(
+                &ladder,
+                &confidence,
+                &ceilings,
+                182,
+                Some(185_000_000),
+                full_times,
+            )
+            .packed_token_capacity,
+            182
+        );
     }
 
     #[test]
