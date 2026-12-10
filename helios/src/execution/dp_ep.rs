@@ -828,7 +828,7 @@ impl DpRouter {
 
     /// Routes one request while recording fleet-wide residency across all `W` ranks
     /// (for Narrow-mode replicated admission) in a single pass.
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn route_replicated(self: &Arc<Self>, prompt_tokens: &[u32]) -> (usize, RankLoadGuard) {
         let chosen = self.reserve_rank(prompt_tokens, 1, true);
         (
@@ -842,7 +842,7 @@ impl DpRouter {
 
     /// Routes a multi-item group while recording fleet-wide residency across all `W` ranks
     /// (for Narrow-mode replicated admission) in a single pass.
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn route_group_replicated(
         self: &Arc<Self>,
         prompt_tokens: &[u32],
@@ -856,6 +856,167 @@ impl DpRouter {
             })
             .collect();
         (chosen, guards)
+    }
+
+    /// Selects a Narrow-mode owner rank and reserves its load count without mutating the
+    /// prefix directory. Replicated residency is recorded only after Narrow checkpoints
+    /// actually publish, preventing aborted/escalated Narrow admissions or dropped shadow
+    /// replicas from poisoning Wide prefix affinity.
+    fn reserve_narrow_owner_only(&self, prompt_tokens: &[u32], count: usize) -> usize {
+        let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
+        let tie_rank = (full_hash as usize) % self.world_size;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let min_load = *state.loads.iter().min().unwrap();
+        let max_affinity_load = min_load.saturating_add(ROUTER_MAX_SKEW);
+
+        let mut chosen = None;
+        for &key in fingerprints.iter().rev() {
+            let Some(entry) = state.directory.get(&key) else {
+                continue;
+            };
+            if entry.ranks.len() >= self.world_size {
+                break;
+            }
+            let mut best: Option<(usize, usize)> = None;
+            for offset in 0..self.world_size {
+                let candidate = (tie_rank + offset) % self.world_size;
+                if !entry.ranks.contains(candidate) {
+                    continue;
+                }
+                let load = state.loads[candidate];
+                if load <= max_affinity_load
+                    && load.saturating_add(count) <= self.max_active_per_rank
+                    && best.is_none_or(|(_, best_load)| load < best_load)
+                {
+                    best = Some((candidate, load));
+                }
+            }
+            if let Some((rank, _)) = best {
+                chosen = Some(rank);
+                break;
+            }
+        }
+
+        let chosen = chosen.unwrap_or_else(|| {
+            let mut best_with_headroom: Option<(usize, usize)> = None;
+            let mut best_any: Option<(usize, usize)> = None;
+            for offset in 0..self.world_size {
+                let candidate = (tie_rank + offset) % self.world_size;
+                let load = state.loads[candidate];
+                if load.saturating_add(count) <= self.max_active_per_rank
+                    && best_with_headroom.is_none_or(|(_, best_load)| load < best_load)
+                {
+                    best_with_headroom = Some((candidate, load));
+                }
+                if best_any.is_none_or(|(_, best_load)| load < best_load) {
+                    best_any = Some((candidate, load));
+                }
+            }
+            best_with_headroom.or(best_any).unwrap().0
+        });
+
+        state.loads[chosen] = state.loads[chosen].saturating_add(count);
+        chosen
+    }
+
+    /// Routes one request for tentative Narrow admission without recording phantom
+    /// fleet-wide residency before Narrow execution publishes checkpoints.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn route_narrow(self: &Arc<Self>, prompt_tokens: &[u32]) -> (usize, RankLoadGuard) {
+        let chosen = self.reserve_narrow_owner_only(prompt_tokens, 1);
+        (
+            chosen,
+            RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            },
+        )
+    }
+
+    /// Routes a multi-item group for tentative Narrow admission without recording phantom
+    /// fleet-wide residency before Narrow execution publishes checkpoints.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn route_group_narrow(
+        self: &Arc<Self>,
+        prompt_tokens: &[u32],
+        count: usize,
+    ) -> (usize, Vec<RankLoadGuard>) {
+        let chosen = self.reserve_narrow_owner_only(prompt_tokens, count);
+        let guards = (0..count)
+            .map(|_| RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            })
+            .collect();
+        (chosen, guards)
+    }
+
+    /// Reserves one slot on the least-loaded rank among `candidate_ranks` (typically the
+    /// exact rank(s) holding a verified Wide-warmed checkpoint) and records residency on
+    /// that chosen rank. Falls back to [`Self::route`] if `candidate_ranks` has no valid rank.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn reserve_among(
+        self: &Arc<Self>,
+        candidate_ranks: &[usize],
+        prompt_tokens: &[u32],
+    ) -> (usize, RankLoadGuard) {
+        let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
+        let tie_rank = (full_hash as usize) % self.world_size;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best_with_headroom: Option<(usize, usize, usize)> = None;
+        let mut best_any: Option<(usize, usize, usize)> = None;
+        for &candidate in candidate_ranks {
+            if candidate >= self.world_size {
+                continue;
+            }
+            let load = state.loads[candidate];
+            let tie_dist = (candidate + self.world_size - tie_rank) % self.world_size;
+            let key = (load, tie_dist);
+            if load.saturating_add(1) <= self.max_active_per_rank
+                && best_with_headroom.is_none_or(|(_, bl, bt)| key < (bl, bt))
+            {
+                best_with_headroom = Some((candidate, load, tie_dist));
+            }
+            if best_any.is_none_or(|(_, bl, bt)| key < (bl, bt)) {
+                best_any = Some((candidate, load, tie_dist));
+            }
+        }
+        let Some((chosen, _, _)) = best_with_headroom.or(best_any) else {
+            drop(state);
+            return self.route(prompt_tokens);
+        };
+        state.loads[chosen] = state.loads[chosen].saturating_add(1);
+        state.record_rank(self.world_size, &fingerprints, chosen);
+        (
+            chosen,
+            RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            },
+        )
+    }
+
+    /// Records verified single-rank prefix residency in the advisory directory.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn record_rank_prefix(&self, rank: usize, prompt_tokens: &[u32]) {
+        if rank >= self.world_size || prompt_tokens.is_empty() {
+            return;
+        }
+        let (fingerprints, _) = prefix_fingerprints(prompt_tokens);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.record_rank(self.world_size, &fingerprints, rank);
+    }
+
+    /// Records verified fleet-wide prefix residency across all `W` ranks in the advisory
+    /// directory (after Narrow checkpoint publication completes across the fleet).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn record_replicated_prefix(&self, prompt_tokens: &[u32]) {
+        if prompt_tokens.is_empty() {
+            return;
+        }
+        let (fingerprints, _) = prefix_fingerprints(prompt_tokens);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.record_all_ranks(self.world_size, &fingerprints);
     }
 
     fn release(&self, rank: usize) {
@@ -1189,11 +1350,41 @@ pub(crate) enum NarrowCommitConsensus {
 pub(crate) enum NarrowPrefixConsensus {
     /// Every rank succeeded; `common_prefix` is the greatest nonzero consumed token length
     /// resident on every rank, or `None` when ranks share no common resident checkpoint.
-    Admit { common_prefix: Option<u64> },
+    /// `deepest_prefix` is the greatest nonzero consumed token length resident on any rank
+    /// (`0` when no rank matches), paired with the sorted rank indices holding `deepest_prefix`.
+    Admit {
+        common_prefix: Option<u64>,
+        deepest_prefix: u64,
+        deepest_ranks: Vec<usize>,
+    },
     /// No rank hit a fatal error, and at least one rank returned `AdmissionError::Capacity`.
     CapacityDeferred,
     /// At least one rank returned a non-capacity admission/setup error (lowest rank wins).
     Rejected(crate::Error),
+}
+
+/// Returns true when admitting a fresh request in Narrow mode would discard enough
+/// Wide-warmed per-rank KV cache to justify zero-copy escalation to Wide mode:
+/// - Either Narrow shares less than one full KV page (`common < page_tokens`) while at
+///   least one Wide rank holds at least one full KV page beyond `common` (preventing a
+///   Narrow cold miss), or
+/// - At least one Wide rank holds at least one full `prefill_chunk_size` beyond `common`
+///   (preventing multi-chunk re-prefill of Wide-warmed history).
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) fn should_escalate_narrow_prefix(
+    common_prefix: Option<u64>,
+    deepest_prefix: u64,
+    page_tokens: u64,
+    prefill_chunk_size: u64,
+) -> bool {
+    let common = common_prefix.unwrap_or(0);
+    let missed = deepest_prefix.saturating_sub(common);
+    if missed == 0 {
+        return false;
+    }
+    let page_floor = page_tokens.max(1);
+    let chunk_floor = prefill_chunk_size.max(page_floor);
+    (common < page_floor && missed >= page_floor) || missed >= chunk_floor
 }
 
 /// World-agreed collective wave decision broadcast identically to all `W` ranks.
@@ -1920,6 +2111,19 @@ impl DpEpCoordinator {
                         v
                     })
                     .collect();
+                let mut deepest_prefix = 0u64;
+                let mut deepest_ranks = Vec::new();
+                for (r, list) in lists.iter().enumerate() {
+                    if let Some(&max_len) = list.last() {
+                        if max_len > deepest_prefix {
+                            deepest_prefix = max_len;
+                            deepest_ranks.clear();
+                            deepest_ranks.push(r);
+                        } else if max_len == deepest_prefix && max_len > 0 {
+                            deepest_ranks.push(r);
+                        }
+                    }
+                }
                 let common_prefix = if lists.iter().any(Vec::is_empty) {
                     None
                 } else {
@@ -1929,7 +2133,11 @@ impl DpEpCoordinator {
                         .rev()
                         .find(|len| lists.iter().all(|other| other.binary_search(len).is_ok()))
                 };
-                NarrowPrefixConsensus::Admit { common_prefix }
+                NarrowPrefixConsensus::Admit {
+                    common_prefix,
+                    deepest_prefix,
+                    deepest_ranks,
+                }
             };
             state.prefix_consensus = Some(consensus.clone());
             state.prefix_arrived = 0;
@@ -2046,6 +2254,26 @@ impl DpEpCoordinator {
     /// blocking collective alone.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub fn agree_narrow_prepare(&self, rank: usize, local: Result<()>) -> Result<()> {
+        self.agree_narrow_prepare_inner(rank, local, false)
+    }
+
+    /// Synchronizes all `W` ranks at a Narrow-to-Wide escalation boundary after every rank has
+    /// placed escalated and remaining non-shadow requests into Wide ingress queues and swapped
+    /// local scheduler state. Atomically switches [`Self::mode`] to [`ExecutionMode::Wide`] once
+    /// all `W` ranks report `Ok(())`, guaranteeing happens-before visibility before any rank
+    /// drains its Wide queue.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn agree_narrow_to_wide(&self, rank: usize, local: Result<()>) -> Result<()> {
+        self.agree_narrow_prepare_inner(rank, local, true)
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn agree_narrow_prepare_inner(
+        &self,
+        rank: usize,
+        local: Result<()>,
+        transition_to_wide: bool,
+    ) -> Result<()> {
         if rank >= self.catalog.world_size {
             return Err("DP-EP rank index out of range".into());
         }
@@ -2071,6 +2299,10 @@ impl DpEpCoordinator {
         state.prepare_arrived_ranks[rank] = true;
         state.prepare_arrived += 1;
         if state.prepare_arrived == self.catalog.world_size {
+            if transition_to_wide {
+                self.mode
+                    .store(ExecutionMode::Wide as u8, Ordering::Release);
+            }
             state.prepare_arrived = 0;
             state.prepare_arrived_ranks.fill(false);
             state.prepare_generation = generation.wrapping_add(1);
@@ -3640,56 +3872,89 @@ mod tests {
                 }
                 let out: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
                 let tag = |x: &NarrowPrefixConsensus| match x {
-                    NarrowPrefixConsensus::Admit { common_prefix } => {
-                        (0u8, *common_prefix, String::new())
-                    }
-                    NarrowPrefixConsensus::CapacityDeferred => (1, None, String::new()),
-                    NarrowPrefixConsensus::Rejected(e) => (2, None, e.to_string()),
+                    NarrowPrefixConsensus::Admit {
+                        common_prefix,
+                        deepest_prefix,
+                        deepest_ranks,
+                    } => (
+                        0u8,
+                        *common_prefix,
+                        *deepest_prefix,
+                        deepest_ranks.clone(),
+                        String::new(),
+                    ),
+                    NarrowPrefixConsensus::CapacityDeferred => (1, None, 0, Vec::new(), String::new()),
+                    NarrowPrefixConsensus::Rejected(e) => (2, None, 0, Vec::new(), e.to_string()),
                 };
                 assert!(out.windows(2).all(|w| tag(&w[0]) == tag(&w[1])));
                 out.into_iter().next().unwrap()
             };
-        assert!(matches!(
-            run_prefix([
-                Ok(vec![512]),
-                Ok(vec![512]),
-                Ok(vec![512]),
-                Ok(vec![512]),
-            ]),
+        match run_prefix([
+            Ok(vec![512]),
+            Ok(vec![512]),
+            Ok(vec![512]),
+            Ok(vec![512]),
+        ]) {
             NarrowPrefixConsensus::Admit {
-                common_prefix: Some(512)
+                common_prefix,
+                deepest_prefix,
+                deepest_ranks,
+            } => {
+                assert_eq!(common_prefix, Some(512));
+                assert_eq!(deepest_prefix, 512);
+                assert_eq!(deepest_ranks, vec![0, 1, 2, 3]);
             }
-        ));
+            other => panic!("expected Admit, got {other:?}"),
+        }
         // Greatest common ancestor: 1 rank has a deeper Wide-warmed checkpoint (768) while all
-        // 4 ranks share the system-prompt checkpoint (512) -> agree on Some(512) instead of None.
-        assert!(matches!(
-            run_prefix([
-                Ok(vec![512, 768]),
-                Ok(vec![512]),
-                Ok(vec![256, 512]),
-                Ok(vec![512, 640]),
-            ]),
+        // 4 ranks share the system-prompt checkpoint (512) -> agree on Some(512) and report rank 0
+        // holding deepest_prefix 768.
+        match run_prefix([
+            Ok(vec![512, 768]),
+            Ok(vec![512]),
+            Ok(vec![256, 512]),
+            Ok(vec![512, 640]),
+        ]) {
             NarrowPrefixConsensus::Admit {
-                common_prefix: Some(512)
+                common_prefix,
+                deepest_prefix,
+                deepest_ranks,
+            } => {
+                assert_eq!(common_prefix, Some(512));
+                assert_eq!(deepest_prefix, 768);
+                assert_eq!(deepest_ranks, vec![0]);
             }
-        ));
-        assert!(matches!(
-            run_prefix([Ok(vec![]), Ok(vec![512]), Ok(vec![]), Ok(vec![])]),
+            other => panic!("expected Admit, got {other:?}"),
+        }
+        match run_prefix([Ok(vec![]), Ok(vec![512]), Ok(vec![]), Ok(vec![])]) {
             NarrowPrefixConsensus::Admit {
-                common_prefix: None
+                common_prefix,
+                deepest_prefix,
+                deepest_ranks,
+            } => {
+                assert_eq!(common_prefix, None);
+                assert_eq!(deepest_prefix, 512);
+                assert_eq!(deepest_ranks, vec![1]);
             }
-        ));
-        assert!(matches!(
-            run_prefix([
-                Ok(vec![256]),
-                Ok(vec![512]),
-                Ok(vec![512]),
-                Ok(vec![512]),
-            ]),
+            other => panic!("expected Admit, got {other:?}"),
+        }
+        match run_prefix([
+            Ok(vec![256]),
+            Ok(vec![512]),
+            Ok(vec![512]),
+            Ok(vec![512]),
+        ]) {
             NarrowPrefixConsensus::Admit {
-                common_prefix: None
+                common_prefix,
+                deepest_prefix,
+                deepest_ranks,
+            } => {
+                assert_eq!(common_prefix, None);
+                assert_eq!(deepest_prefix, 512);
+                assert_eq!(deepest_ranks, vec![1, 2, 3]);
             }
-        ));
+            other => panic!("expected Admit, got {other:?}"),
+        }
         assert!(matches!(
             run_prefix([
                 Ok(vec![512]),
@@ -3844,7 +4109,9 @@ mod tests {
             assert!(matches!(
                 coord.agree_narrow_prefix(1, Ok(vec![64])).unwrap(),
                 NarrowPrefixConsensus::Admit {
-                    common_prefix: Some(64)
+                    common_prefix: Some(64),
+                    deepest_prefix: 64,
+                    ..
                 }
             ));
             assert!(t0.join().unwrap().is_ok());
@@ -3958,6 +4225,175 @@ mod tests {
     }
 
     #[test]
+    fn should_escalate_narrow_prefix_policy_matrix() {
+        // Cold miss (0 common) vs >= 1 full KV page resident on a Wide rank -> escalate.
+        assert!(should_escalate_narrow_prefix(None, 64, 64, 256));
+        assert!(should_escalate_narrow_prefix(None, 128, 128, 4096));
+        assert!(should_escalate_narrow_prefix(None, 17_917, 128, 4096));
+        // BOS-only or sub-page common prefix with >= 1 full page missed -> escalate.
+        assert!(should_escalate_narrow_prefix(Some(1), 17_917, 128, 4096));
+        assert!(should_escalate_narrow_prefix(Some(64), 192, 128, 4096));
+        // BOS-only or sub-page deepest prefix without a full page saved -> stay Narrow.
+        assert!(!should_escalate_narrow_prefix(None, 1, 128, 4096));
+        assert!(!should_escalate_narrow_prefix(None, 45, 64, 256));
+        assert!(!should_escalate_narrow_prefix(Some(64), 191, 128, 4096));
+        // Brand-new cold prompt or identical across all ranks -> stay Narrow.
+        assert!(!should_escalate_narrow_prefix(None, 0, 128, 4096));
+        assert!(!should_escalate_narrow_prefix(Some(17_797), 17_797, 128, 4096));
+        // Small Wide-only delta above a shared ancestor (< prefill_chunk_size) -> stay Narrow.
+        assert!(!should_escalate_narrow_prefix(Some(45), 80, 64, 256));
+        assert!(!should_escalate_narrow_prefix(Some(17_797), 17_917, 128, 4096));
+        assert!(!should_escalate_narrow_prefix(Some(17_797), 21_892, 128, 4096));
+        // Deep Wide-only multi-turn history (>= prefill_chunk_size beyond common) -> escalate.
+        assert!(should_escalate_narrow_prefix(Some(17_797), 21_893, 128, 4096));
+        assert!(should_escalate_narrow_prefix(Some(45), 301, 64, 256));
+        // Zero-page / inverted-floor guards clamp safely without panicking.
+        assert!(should_escalate_narrow_prefix(None, 1, 0, 0));
+        assert!(!should_escalate_narrow_prefix(Some(1), 1, 0, 0));
+    }
+
+    #[test]
+    fn router_narrow_no_phantom_recording_and_reserve_among_warm_ranks() {
+        let router = Arc::new(DpRouter::new(4, 16));
+        let prompt_a: Vec<u32> = (0..128).map(|i| 1_000 + i).collect();
+        let prompt_b: Vec<u32> = (0..128).map(|i| 2_000 + i).collect();
+
+        // 1. Warm `prompt_a` on one Wide rank.
+        let (wide_owner, g_wide) = router.route(&prompt_a);
+        drop(g_wide);
+
+        // 2. Tentative Narrow routing (`route_narrow`) must balance load without marking all 4
+        //    ranks in the prefix directory.
+        let (narrow_owner, g_narrow) = router.route_narrow(&prompt_a);
+        assert_eq!(narrow_owner, wide_owner);
+        assert_eq!(router.loads()[wide_owner], 1);
+        drop(g_narrow);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // Add load on `wide_owner` by 1 (within ROUTER_MAX_SKEW = 2); because `route_narrow` did
+        // not poison all 4 ranks, a Wide continuation of `prompt_a` still sticks to `wide_owner`.
+        let mut ext_a = prompt_a.clone();
+        ext_a.extend(500..532);
+        let (_, g_busy) = router.reserve_among(&[wide_owner], &prompt_b);
+        let (routed_ext, g_ext) = router.route(&ext_a);
+        assert_eq!(
+            routed_ext, wide_owner,
+            "route_narrow must not poison all ranks and break Wide multi-turn affinity"
+        );
+        drop(g_ext);
+        drop(g_busy);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // 3. `reserve_among` selects the least-loaded rank strictly within `candidate_ranks`,
+        //    ignoring idle non-candidate ranks, and records that chosen rank.
+        let (_, g_r1_load) = router.reserve_among(&[1], &prompt_b);
+        let (chosen, g_chosen) = router.reserve_among(&[1, 3], &prompt_a);
+        assert_eq!(chosen, 3, "must pick least-loaded warm candidate (rank 3) over busier rank 1");
+        assert_eq!(router.loads(), vec![0, 1, 0, 1]);
+        drop(g_chosen);
+        drop(g_r1_load);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // 4. Empty `candidate_ranks` falls back cleanly to standard `route`.
+        let (fallback_rank, g_fb) = router.reserve_among(&[], &prompt_b);
+        assert!(fallback_rank < 4);
+        drop(g_fb);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // 5. `record_replicated_prefix` marks all 4 ranks so fresh prompts sharing that system
+        //    prompt spread evenly [1, 1, 1, 1].
+        let sys: Vec<u32> = (0..128).map(|i| 9_000 + i).collect();
+        router.record_replicated_prefix(&sys);
+        let mut guards = Vec::new();
+        for c in 0u32..4 {
+            let mut p = sys.clone();
+            p.extend((0..32).map(|i| 20_000 + c * 64 + i));
+            guards.push(router.route(&p).1);
+        }
+        assert_eq!(router.loads(), vec![1, 1, 1, 1]);
+        drop(guards);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn coordinator_agree_narrow_to_wide_synchronizes_flips_mode_and_aborts_on_error() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 4,
+            },
+        )
+        .unwrap();
+
+        // 1. All 4 ranks synchronize happens-before and flip mode Narrow -> Wide atomically.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            assert_eq!(coord.mode(), ExecutionMode::Narrow);
+            let published = Arc::new(AtomicUsize::new(0));
+            let handles: Vec<_> = (0..4)
+                .map(|r| {
+                    let c = coord.clone();
+                    let p = published.clone();
+                    std::thread::spawn(move || {
+                        p.fetch_add(1, Ordering::Release);
+                        c.agree_narrow_to_wide(r, Ok(())).unwrap();
+                        assert_eq!(c.mode(), ExecutionMode::Wide);
+                        assert_eq!(p.load(Ordering::Acquire), 4);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Wide);
+        }
+
+        // 2. Local error on one rank aborts coordinator and wakes peers without flipping mode.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c0 = coord.clone();
+            let t0 = std::thread::spawn(move || c0.agree_narrow_to_wide(0, Ok(())));
+            while coord.state.lock().unwrap().prepare_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(
+                coord
+                    .agree_narrow_to_wide(1, Err("injected handoff error".into()))
+                    .is_err()
+            );
+            assert!(t0.join().unwrap().is_err());
+            assert!(coord.is_aborted().is_some());
+            assert_eq!(coord.mode(), ExecutionMode::Narrow);
+        }
+
+        // 3. Duplicate rank arrival rejected cleanly.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog));
+            let c0 = coord.clone();
+            let t0 = std::thread::spawn(move || c0.agree_narrow_to_wide(0, Ok(())));
+            while coord.state.lock().unwrap().prepare_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(coord.agree_narrow_to_wide(0, Ok(())).is_err());
+            coord.abort("cleanup".into());
+            assert!(t0.join().unwrap().is_err());
+        }
+    }
+
+    #[test]
     fn dp_ep_dual_mode_coordinator_bounded_invariants() {
         // Bounded exhaustive state sweep over 3-rank prefix consensus outcomes and
         // Narrow <-> Wide mode transitions across 24 cycles.
@@ -4019,13 +4455,44 @@ mod tests {
                     } else {
                         None
                     };
+                    let expect_deepest = if expect_reject || expect_cap {
+                        0u64
+                    } else if triplet.iter().any(|&x| matches!(x, 3 | 6)) {
+                        128
+                    } else if triplet.iter().any(|&x| x == 2) {
+                        64
+                    } else {
+                        0
+                    };
+                    let expect_deepest_ranks: Vec<usize> = if expect_deepest == 0 {
+                        Vec::new()
+                    } else {
+                        triplet
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(r, &x)| {
+                                let max_x = match x {
+                                    3 | 6 => 128,
+                                    2 => 64,
+                                    _ => 0,
+                                };
+                                (max_x == expect_deepest).then_some(r)
+                            })
+                            .collect()
+                    };
                     for item in &res {
                         match item {
                             NarrowPrefixConsensus::Rejected(_) => assert!(expect_reject),
                             NarrowPrefixConsensus::CapacityDeferred => assert!(expect_cap),
-                            NarrowPrefixConsensus::Admit { common_prefix } => {
+                            NarrowPrefixConsensus::Admit {
+                                common_prefix,
+                                deepest_prefix,
+                                deepest_ranks,
+                            } => {
                                 assert!(!expect_reject && !expect_cap);
                                 assert_eq!(*common_prefix, expect_common);
+                                assert_eq!(*deepest_prefix, expect_deepest);
+                                assert_eq!(*deepest_ranks, expect_deepest_ranks);
                             }
                         }
                     }

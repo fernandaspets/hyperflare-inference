@@ -1931,11 +1931,18 @@ fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut S
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum NarrowAdmitOutcome {
     Admitted { owned_cache_delta: (u64, u64, u64) },
     CapacityDeferred,
     Rejected,
+    EscalateToWide { deepest_ranks: Vec<usize> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NarrowRetryOutcome {
+    Completed { hit_capacity: bool },
+    EscalateToWide { deepest_ranks: Vec<usize> },
 }
 
 impl<'a> Worker<'a> {
@@ -2762,7 +2769,10 @@ impl<'a> Worker<'a> {
     }
 
     /// Zero-copy Narrow -> Wide handoff helper: drops non-owned shadow-replica slots
-    /// silently without touching HTTP channels or published shared prefix snapshots.
+    /// silently without touching HTTP channels or published shared prefix snapshots, and
+    /// re-queues any surviving owned active Narrow request that has emitted zero tokens when
+    /// this rank's local prefix cache holds a strictly deeper ready checkpoint than its
+    /// current Narrow-agreed `consumed_tokens`.
     fn drop_shadow_replica_slots(&mut self) -> Result<()> {
         for slot in 0..self.active.len() {
             if self.active[slot]
@@ -2775,19 +2785,85 @@ impl<'a> Worker<'a> {
         }
         self.parked.retain(|(incoming, _)| !incoming.shadow_replica);
         self.pending.retain(|incoming| !incoming.shadow_replica);
+
+        let speculative = !self.config.speculative_widths.is_empty();
+        let mut recovered = Vec::new();
+        for slot in 0..self.active.len() {
+            let (handle, consumed_tokens, checkpoint_accounting, spec, core_parameters) = {
+                let Some(active) = self.active[slot].as_ref() else {
+                    continue;
+                };
+                let live = self.scheduler.request(active.request)?;
+                let recoverable = !active.incoming.shadow_replica
+                    && active.carried.generated_tokens == 0
+                    && active.carried.prompt_tokens.is_none()
+                    && active.carried.reused_prompt_tokens.is_none()
+                    && active.last_token.is_none()
+                    && active.pending_grammar_park.is_none()
+                    && active.incoming.prompt_scored == 0
+                    && active.incoming.prompt.conditioned_inputs.is_empty()
+                    && live.generated_tokens == 0
+                    && live.last_use() <= self.scheduler.completed()
+                    && matches!(
+                        live.phase,
+                        RequestPhase::Initialize | RequestPhase::Restore | RequestPhase::Prefill
+                    )
+                    && live.consumed_tokens < active.incoming.prompt.tokens.len() as u64;
+                if !recoverable {
+                    continue;
+                }
+                (
+                    active.request,
+                    live.consumed_tokens,
+                    live.checkpoint_accounting(),
+                    active.incoming.spec(speculative),
+                    active.incoming.prompt.core_parameters.clone(),
+                )
+            };
+            let deeper_local_hit = self
+                .scheduler
+                .plan_admission_with_core_parameters(&spec, &core_parameters)
+                .ok()
+                .is_some_and(|plan| plan.resident_tokens() > consumed_tokens);
+            if !deeper_local_hit {
+                continue;
+            }
+            let mut active = self.clear_active_slot(slot).unwrap();
+            self.scheduler.cancel(handle)?;
+            active.incoming.readmitted = true;
+            active.incoming.blocked = None;
+            active.incoming.clear_pool_lookup();
+            active.incoming.restore_wait = RestoreWait::default();
+            let parked = Parked {
+                last_token: active.last_token,
+                stops: active.stops,
+                text_stops: active.text_stops,
+                carried: active.carried,
+                checkpoint_accounting,
+                held_logprobs: active.held_logprobs,
+                reasoning: active.reasoning,
+            };
+            recovered.push((active.incoming, parked));
+        }
+        for item in recovered.into_iter().rev() {
+            self.parked.push_front(item);
+        }
         Ok(())
     }
 
     /// Runs one bounded FIFO retry pass over `self.parked` and, once `self.parked` drains,
     /// over `self.pending`. Stops at the first `CapacityDeferred` entry without spinning so
-    /// active requests can step and free KV pages. If a single request hits capacity while zero
-    /// requests are active on the fleet, rejects it explicitly instead of stalling forever.
+    /// active requests can step and free KV pages, or immediately returns
+    /// [`NarrowRetryOutcome::EscalateToWide`] when a fresh pending request matches a
+    /// Wide-warmed per-rank checkpoint (leaving that request at the front of `self.pending`).
+    /// If a single request hits capacity while zero requests are active on the fleet, rejects
+    /// it explicitly instead of stalling forever.
     fn retry_narrow_deferred_once(
         &mut self,
         rank: usize,
         coordinator: &crate::execution::dp_ep::DpEpCoordinator,
         fleet_metrics: &dp_ep_runtime::DpEpFleetMetrics,
-    ) -> Result<bool> {
+    ) -> Result<NarrowRetryOutcome> {
         let mut hit_capacity = false;
         let parked_len = self.parked.len();
         for _ in 0..parked_len {
@@ -2799,6 +2875,9 @@ impl<'a> Worker<'a> {
                     fleet_metrics.record_owned_cache(owned_cache_delta);
                 }
                 NarrowAdmitOutcome::Rejected => {}
+                NarrowAdmitOutcome::EscalateToWide { deepest_ranks } => {
+                    return Ok(NarrowRetryOutcome::EscalateToWide { deepest_ranks });
+                }
                 NarrowAdmitOutcome::CapacityDeferred => {
                     if self.active_count() == 0
                         && let Some((inc, _)) = self.parked.pop_front()
@@ -2825,6 +2904,9 @@ impl<'a> Worker<'a> {
                         fleet_metrics.record_owned_cache(owned_cache_delta);
                     }
                     NarrowAdmitOutcome::Rejected => {}
+                    NarrowAdmitOutcome::EscalateToWide { deepest_ranks } => {
+                        return Ok(NarrowRetryOutcome::EscalateToWide { deepest_ranks });
+                    }
                     NarrowAdmitOutcome::CapacityDeferred => {
                         if self.active_count() == 0
                             && let Some(inc) = self.pending.pop_front()
@@ -2841,7 +2923,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        Ok(hit_capacity)
+        Ok(NarrowRetryOutcome::Completed { hit_capacity })
     }
 
     /// Lockstep Narrow-mode admission with unanimous cross-rank prefix-cache consensus.
@@ -2892,20 +2974,37 @@ impl<'a> Worker<'a> {
             Ok(plan) => self.scheduler.matching_prefix_lengths_for_plan(plan),
             Err(error) => Err(error.clone()),
         };
-        let common_prefix = match coordinator.agree_narrow_prefix(rank, local_proposal)? {
-            NarrowPrefixConsensus::Admit { common_prefix } => common_prefix,
-            NarrowPrefixConsensus::Rejected(error) => {
-                incoming.reject_admission(error);
-                return Ok(NarrowAdmitOutcome::Rejected);
-            }
-            NarrowPrefixConsensus::CapacityDeferred => {
-                match parked {
-                    Some(parked) => self.parked.push_front((incoming, parked)),
-                    None => self.pending.push_front(incoming),
+        let (common_prefix, deepest_prefix, deepest_ranks) =
+            match coordinator.agree_narrow_prefix(rank, local_proposal)? {
+                NarrowPrefixConsensus::Admit {
+                    common_prefix,
+                    deepest_prefix,
+                    deepest_ranks,
+                } => (common_prefix, deepest_prefix, deepest_ranks),
+                NarrowPrefixConsensus::Rejected(error) => {
+                    incoming.reject_admission(error);
+                    return Ok(NarrowAdmitOutcome::Rejected);
                 }
-                return Ok(NarrowAdmitOutcome::CapacityDeferred);
-            }
-        };
+                NarrowPrefixConsensus::CapacityDeferred => {
+                    match parked {
+                        Some(parked) => self.parked.push_front((incoming, parked)),
+                        None => self.pending.push_front(incoming),
+                    }
+                    return Ok(NarrowAdmitOutcome::CapacityDeferred);
+                }
+            };
+        if parked.is_none()
+            && !deepest_ranks.is_empty()
+            && crate::execution::dp_ep::should_escalate_narrow_prefix(
+                common_prefix,
+                deepest_prefix,
+                self.config.contract.cache.page_tokens as u64,
+                self.config.limits.prefill_chunk_size as u64,
+            )
+        {
+            self.pending.push_front(incoming);
+            return Ok(NarrowAdmitOutcome::EscalateToWide { deepest_ranks });
+        }
         let mut plan = plan_result.expect("Admit consensus guarantees local plan succeeded");
         if let Some(target_prefix) = common_prefix {
             if plan.resident_tokens() != target_prefix
