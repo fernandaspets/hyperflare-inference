@@ -2621,15 +2621,16 @@ fn fill_freeable_page_prefix(
 /// Under page pressure, prefer victims that can release at least one usable KV page
 /// (leaf tail pages, or snapshot-backing pages not held by any non-evictable owner)
 /// over rows whose entire backing span is blocked by non-evictable owners. Among
-/// candidates with equal page-release potential, preserve reuse protection and demand
-/// recency (`use_epoch`), and within the same protection tier and epoch prefer
-/// role-preserving single-child compactions that retain all KV pages.
+/// candidates with equal page-release potential, preserve tiered reuse protection
+/// (probationary < linear/speculative < shared branch) and demand recency (`use_epoch`),
+/// and within the same tier and epoch prefer role-preserving single-child compactions
+/// that retain all KV pages.
 fn page_pressure_victim_priority(
     snapshot_pages: &[std::ops::Range<u32>],
     freeable_prefix: Option<&[i32]>,
     node: &crate::cache::Checkpoint,
     role_preserving_compaction: bool,
-) -> (bool, bool, u64, bool) {
+) -> (bool, u8, u64, bool) {
     let can_free_page = (node.child_count() == 0 && !node.tail_pages().is_empty())
         || snapshot_pages
             .get(node.snapshot().0 as usize)
@@ -2641,7 +2642,7 @@ fn page_pressure_victim_priority(
             });
     (
         !can_free_page,
-        node.is_protected(),
+        node.protection_tier(),
         node.retention_rank().use_epoch,
         !role_preserving_compaction,
     )
@@ -4326,7 +4327,7 @@ mod tests {
                                     });
                             (
                                 !can_free_page,
-                                node.is_protected(),
+                                node.protection_tier(),
                                 node.retention_rank().use_epoch,
                                 !role_preserving,
                             )
@@ -7378,5 +7379,150 @@ mod tests {
                 "{layout_name}: 32 evicting commit lanes must scan 101k pages exactly once"
             );
         }
+    }
+
+    #[test]
+    fn page_pressure_and_overlay_preserve_shared_branch_tier_parity() {
+        use crate::cache::RetentionRole;
+        let mut s = super::super::tests::scheduler(2, 32, 6);
+        // Six disjoint aliased snapshots (2 backing pages each) so page pressure
+        // triggers `page_pressure_victim_priority` and the zero-clone overlay path.
+        s.share_snapshot_pages(&[18..20, 20..22, 22..24, 24..26, 26..28, 28..30])
+            .unwrap();
+        for snap in 0..6u32 {
+            s.reserve_snapshot_id(SnapshotId(snap));
+        }
+
+        // 1. Shared root preamble (s0, 4 pages = 256 tok), hit via touch_hit.
+        let root_hist = history_fill(1, 256);
+        let root = publish_at(
+            &mut s,
+            &root_hist,
+            None,
+            256,
+            vec![PageId(0), PageId(1), PageId(2), PageId(3)],
+            SnapshotId(0),
+            RetentionRole::Anchor,
+            1,
+        );
+        s.cache.touch_hit(root, 2).unwrap();
+        s.cache.pin(root).unwrap();
+
+        // 2. Branched anchor (s1, epoch 3) with two children: ephemeral branch (s2, epoch 4)
+        //    and pinned next-turn anchor (s3, epoch 6).
+        let mut anc_hist = root_hist.clone();
+        anc_hist.append(&[10; 64], &[]).unwrap();
+        let anchor = publish_at(
+            &mut s,
+            &anc_hist,
+            Some(root),
+            320,
+            vec![PageId(4)],
+            SnapshotId(1),
+            RetentionRole::Anchor,
+            3,
+        );
+        let mut ep0_hist = anc_hist.clone();
+        ep0_hist.append(&[11; 64], &[]).unwrap();
+        let ep0 = publish_at(
+            &mut s,
+            &ep0_hist,
+            Some(anchor),
+            384,
+            vec![PageId(5)],
+            SnapshotId(2),
+            RetentionRole::Endpoint,
+            4,
+        );
+        s.cache.touch_hit(anchor, 5).unwrap();
+        let mut next_anc_hist = anc_hist.clone();
+        next_anc_hist.append(&[12; 64], &[]).unwrap();
+        let next_anchor = publish_at(
+            &mut s,
+            &next_anc_hist,
+            Some(anchor),
+            384,
+            vec![PageId(6)],
+            SnapshotId(3),
+            RetentionRole::Anchor,
+            6,
+        );
+        s.cache.pin(next_anchor).unwrap();
+
+        // Evict ep0 so `anchor` is now a single-child compaction candidate (Tier 2, epoch 5).
+        let ev = s.cache.evict_checkpoint(ep0).unwrap();
+        let upd = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(upd);
+        assert_eq!(ev.checkpoint, ep0);
+        assert_eq!(s.cache.checkpoint(anchor).unwrap().protection_tier(), 2);
+
+        // 3. Newer speculative leaf (s4, epoch 20, Tier 1: inherits from root, 0 children).
+        let mut spec_hist = root_hist.clone();
+        spec_hist.append(&[20; 64], &[]).unwrap();
+        let spec_leaf = publish_at(
+            &mut s,
+            &spec_hist,
+            Some(root),
+            320,
+            vec![PageId(7)],
+            SnapshotId(4),
+            RetentionRole::Endpoint,
+            20,
+        );
+        assert_eq!(s.cache.checkpoint(spec_leaf).unwrap().protection_tier(), 1);
+
+        // 4. Even newer probationary scan (s5, epoch 30, Tier 0: 256 * 2 < 576).
+        let mut scan_hist = root_hist.clone();
+        scan_hist.append(&[30; 576], &[]).unwrap();
+        let scan_leaf = publish_at(
+            &mut s,
+            &scan_hist,
+            Some(root),
+            832,
+            vec![
+                PageId(8),
+                PageId(9),
+                PageId(10),
+                PageId(11),
+                PageId(12),
+                PageId(13),
+                PageId(14),
+                PageId(15),
+                PageId(16),
+            ],
+            SnapshotId(5),
+            RetentionRole::Endpoint,
+            30,
+        );
+        assert_eq!(s.cache.checkpoint(scan_leaf).unwrap().protection_tier(), 0);
+
+        // Drain free pages so page pressure forces multi-victim eviction.
+        // Release s2 back to free pool first (evicted above) then re-occupy it or keep 1 free
+        // snapshot while demanding keep_pages > available_pages so 2 victims are required.
+        let held = std::mem::take(&mut s.free_pages);
+        let rank = crate::cache::RetentionRank {
+            use_epoch: 100,
+            role: RetentionRole::Anchor,
+            consumed_tokens: 1024,
+        };
+        let keep_pages = 12; // scan_leaf frees 9+2=11 < 12, so a 2nd victim (spec_leaf, NOT anchor!) is required.
+        let reference = reference_simulate(&s, 1, keep_pages, rank, None).unwrap();
+        assert_eq!(
+            reference.victims,
+            vec![scan_leaf, spec_leaf],
+            "reference oracle must evict Tier 0 scan then Tier 1 speculative leaf, preserving Tier 2 shared-branch anchor"
+        );
+        let fast = {
+            let _scope = s.checkpoint_planning_scope();
+            let pool = s.snapshot_quote_pool();
+            pool.quote_snapshots(1, keep_pages, rank).unwrap()
+        };
+        assert_eq!(
+            fast, reference,
+            "zero-clone overlay/catalog quote must match reference oracle bit-for-bit across all 3 protection tiers"
+        );
+        s.cache.unpin(next_anchor).unwrap();
+        s.cache.unpin(root).unwrap();
+        s.free_pages.extend(held);
     }
 }
