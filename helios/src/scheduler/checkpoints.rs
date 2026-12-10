@@ -643,8 +643,42 @@ impl RequestScheduler {
         Some((whole, split_ns))
     }
 
+    fn anchor_baseline_start(request: &LiveRequest) -> usize {
+        request
+            .checkpoints
+            .baseline_interval
+            .filter(|&(_, end)| end == request.prompt_tokens)
+            .map_or(request.admission_reused_tokens as usize, |(start, _)| start)
+            .max(request.prefix_tokens as usize)
+    }
+
+    /// Whether `raw_anchor` advances the request's cached prefix by less than one KV page
+    /// (`page_tokens`). Splitting prefill at an interior anchor inside a single sub-page
+    /// suffix cannot add a full KV page of reusable prefix and would force an entire extra
+    /// prefill step just for the short trailing generation prefix (for example `<think>`).
+    fn sub_page_interior_anchor(&self, request: &LiveRequest, raw_anchor: usize) -> bool {
+        let baseline_start = Self::anchor_baseline_start(request);
+        raw_anchor < request.prompt_tokens
+            && raw_anchor.saturating_sub(baseline_start) < self.capabilities.page_tokens
+    }
+
     fn budget_interior_anchor(&self, request: &LiveRequest) -> bool {
-        self.policy.checkpoint_extra_work_fraction == 0.0 || !request.preserve_message_anchor
+        self.policy.checkpoint_extra_work_fraction == 0.0
+            || !request.preserve_message_anchor
+            || self.sub_page_interior_anchor(request, request.checkpoint_anchor())
+    }
+
+    fn keep_unmeasured_interior_anchor(&self, request: &LiveRequest, raw_anchor: usize) -> bool {
+        let fraction = self.policy.checkpoint_extra_work_fraction;
+        if fraction >= 1.0 {
+            return true;
+        }
+        if fraction == 0.0 {
+            return false;
+        }
+        let baseline_start = Self::anchor_baseline_start(request);
+        !((baseline_start > 0 || request.preserve_message_anchor)
+            && self.sub_page_interior_anchor(request, raw_anchor))
     }
 
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
@@ -721,7 +755,7 @@ impl RequestScheduler {
                 request.checkpoints.extra_spent_ns,
                 fraction,
             ),
-            None => fraction > 0.0,
+            None => self.keep_unmeasured_interior_anchor(request, raw_anchor),
         };
         if keep_raw {
             Some(raw_anchor)
@@ -787,13 +821,16 @@ impl RequestScheduler {
         // Under a nonzero fraction, requests whose generation prompt opens a
         // reasoning block (`preserve_message_anchor`, set when
         // `output.content.start == OutputStart::Reasoning`) retain `raw_anchor`
-        // without charging its split so stripped reasoning tags do not break
-        // multi-turn reuse.
+        // without charging its split once `raw_anchor` advances the cached prefix
+        // by at least one KV page (`page_tokens`), so stripped reasoning tags do
+        // not break multi-turn reuse while short sub-page suffixes do not pay a
+        // full second prefill step.
         // Otherwise an interior message boundary is kept only when its predicted
         // split overhead fits the request's extra-work allowance (reducing to
         // exact zero split cost when `fraction == 0.0`). Unknown prefill costs
-        // retain best-effort interior anchors under nonzero fractions and fall
-        // back to the zero-split prompt end under zero fraction.
+        // retain best-effort interior anchors under nonzero fractions when they
+        // advance the cached prefix by at least one KV page (or `fraction >= 1.0`)
+        // and otherwise fall back to the zero-split prompt end.
         let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens {
             if !self.budget_interior_anchor(request) {
                 accounting.budgeted_anchor = None;
@@ -820,7 +857,9 @@ impl RequestScheduler {
                             (request.prompt_tokens, 0)
                         }
                     }
-                    None if fraction > 0.0 => (raw_anchor, 0),
+                    None if self.keep_unmeasured_interior_anchor(request, raw_anchor) => {
+                        (raw_anchor, 0)
+                    }
                     None => (request.prompt_tokens, 0),
                 };
                 accounting.budgeted_anchor = Some((raw_anchor, request.prompt_tokens, chosen));
@@ -5350,6 +5389,259 @@ mod tests {
         assert_eq!(sel_pres.cuts[0].split_ns, 0);
         assert_eq!(scheduler.request_anchor_endpoint(req_pres), Some(896));
         scheduler.cancel(h_pres).unwrap();
+    }
+
+    #[test]
+    fn sub_page_preserved_reasoning_anchor_is_budgeted_and_preserves_multi_turn_reuse() {
+        // `tests::scheduler` uses page_tokens = 64.
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Warm a 512-token shared prefix checkpoint (reused across subsequent turns).
+        let base_prefix: Vec<u32> = (0..512).map(|i| (i % 97) as u32 + 1).collect();
+        let mut warm = super::super::tests::spec(512, 3);
+        warm.prompt = base_prefix.clone();
+        let h_warm = scheduler.admit(warm).unwrap();
+        let mut fence = 1u64;
+        while scheduler.request(h_warm).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        scheduler.cancel(h_warm).unwrap();
+
+        // Turn 1: sub-page continuation (+28 tokens before raw_anchor=540 < page_tokens=64,
+        // +2 trailing `<think>` tokens to prompt=542). Splitting 512..542 into 512..540 + 540..542
+        // costs +100% extra work (> 5% allowance), so it must fall back to a single prefill to 542.
+        let mut turn1_prompt = base_prefix.clone();
+        turn1_prompt.extend((512..540).map(|i| (i % 89) as u32 + 200));
+        turn1_prompt.extend([9901, 9902]);
+        let mut turn1_spec = super::super::tests::spec(542, 3);
+        turn1_spec.prompt = turn1_prompt.clone();
+        turn1_spec.message_boundaries = vec![512, 540];
+        turn1_spec.preserve_message_anchor = true;
+        let h1 = scheduler.admit(turn1_spec).unwrap();
+        let r1 = scheduler.request(h1).unwrap();
+        assert_eq!(r1.admission_reused_tokens, 512);
+        let (sel1, _, _) = scheduler.checkpoint_selection(r1);
+        assert_eq!(sel1.cuts.len(), 1);
+        assert_eq!(sel1.cuts[0].endpoint, 542);
+        assert_eq!(sel1.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(scheduler.request_anchor_endpoint(r1), Some(542));
+
+        let mut prefill_steps = 0usize;
+        while scheduler.request(h1).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            if step.kind.is_prefill() {
+                prefill_steps += 1;
+            }
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        assert_eq!(
+            prefill_steps, 1,
+            "sub-page open-reasoning continuation must complete in one prefill wave"
+        );
+        scheduler.cancel(h1).unwrap();
+
+        // Exact-prompt follow-up on Turn 1 must hit 542 and refresh the 542 fallback Anchor.
+        let mut exact_spec = super::super::tests::spec(542, 3);
+        exact_spec.prompt = turn1_prompt;
+        exact_spec.message_boundaries = vec![512, 540];
+        exact_spec.preserve_message_anchor = true;
+        let h_exact = scheduler.admit(exact_spec).unwrap();
+        let r_exact = scheduler.request(h_exact).unwrap();
+        assert_eq!(r_exact.admission_reused_tokens, 542);
+        assert_eq!(scheduler.request_anchor_endpoint(r_exact), Some(542));
+        scheduler.promote_request_anchor(h_exact).unwrap();
+        scheduler.cancel(h_exact).unwrap();
+
+        // Turn 2 (stripped `<think>`): grows +48 tokens past 512 (raw_anchor=560 < 512+64),
+        // still sub-page -> single-shot prefill to 562 without splitting.
+        let mut turn2_prompt = base_prefix.clone();
+        turn2_prompt.extend((512..560).map(|i| (i % 89) as u32 + 200));
+        turn2_prompt.extend([9901, 9902]);
+        let mut turn2_spec = super::super::tests::spec(562, 3);
+        turn2_spec.prompt = turn2_prompt;
+        turn2_spec.message_boundaries = vec![512, 540, 560];
+        turn2_spec.preserve_message_anchor = true;
+        let h2 = scheduler.admit(turn2_spec).unwrap();
+        let r2 = scheduler.request(h2).unwrap();
+        assert_eq!(r2.admission_reused_tokens, 512);
+        assert_eq!(scheduler.request_anchor_endpoint(r2), Some(562));
+        scheduler.cancel(h2).unwrap();
+
+        // Turn 3 (stripped `<think>`): grows +70 tokens past 512 (raw_anchor=582 >= 512+64),
+        // crossing one KV page -> must preserve raw_anchor=582 unconditionally so Turn 4 reuses it.
+        let mut turn3_prompt = base_prefix.clone();
+        turn3_prompt.extend((512..582).map(|i| (i % 89) as u32 + 200));
+        turn3_prompt.extend([9901, 9902]);
+        let mut turn3_spec = super::super::tests::spec(584, 3);
+        turn3_spec.prompt = turn3_prompt;
+        turn3_spec.message_boundaries = vec![512, 540, 560, 582];
+        turn3_spec.preserve_message_anchor = true;
+        let h3 = scheduler.admit(turn3_spec).unwrap();
+        let r3 = scheduler.request(h3).unwrap();
+        assert_eq!(r3.admission_reused_tokens, 512);
+        let (sel3, _, _) = scheduler.checkpoint_selection(r3);
+        assert_eq!(sel3.cuts[0].endpoint, 582);
+        assert_eq!(sel3.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(scheduler.request_anchor_endpoint(r3), Some(582));
+        while scheduler.request(h3).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        scheduler.cancel(h3).unwrap();
+
+        // Turn 4 (stripped `<think>`): reuses the published 582-token anchor directly.
+        let mut turn4_prompt = base_prefix;
+        turn4_prompt.extend((512..582).map(|i| (i % 89) as u32 + 200));
+        turn4_prompt.extend((582..600).map(|i| (i % 83) as u32 + 400));
+        turn4_prompt.extend([9901, 9902]);
+        let mut turn4_spec = super::super::tests::spec(602, 3);
+        turn4_spec.prompt = turn4_prompt;
+        turn4_spec.message_boundaries = vec![512, 582, 600];
+        turn4_spec.preserve_message_anchor = true;
+        let h4 = scheduler.admit(turn4_spec).unwrap();
+        let r4 = scheduler.request(h4).unwrap();
+        assert_eq!(
+            r4.admission_reused_tokens, 582,
+            "Turn 4 must reuse Turn 3's preserved anchor once cumulative growth crossed page_tokens"
+        );
+        // 600 - 582 = 18 < 64 -> Turn 4 itself stays single-shot to 602.
+        assert_eq!(scheduler.request_anchor_endpoint(r4), Some(602));
+        scheduler.cancel(h4).unwrap();
+    }
+
+    #[test]
+    fn sub_page_anchor_handles_unmeasured_cold_costs_and_multi_chunk_monotonicity() {
+        // 1. Cold unmeasured prefill costs (`anchor_split_ns == None`): a sub-page continuation
+        //    must still avoid a blind cold split at fraction=0.05, while fraction>=1.0 opts in.
+        let mut cold = super::super::tests::scheduler(2, 128, 16);
+        cold.prefill_graphs(&[128, 512]).unwrap();
+        // Warm 512-token prefix using 512-capacity prefill, leaving 128-capacity unmeasured.
+        measure(&mut cold, GraphKind::Prefill, 512, 200);
+        measure(&mut cold, GraphKind::Snapshot, 1, 5);
+        cold.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.05,
+            ..Default::default()
+        })
+        .unwrap();
+        let prefix: Vec<u32> = (0..512).map(|i| (i % 97) as u32 + 1).collect();
+        let mut warm = super::super::tests::spec(512, 3);
+        warm.prompt = prefix.clone();
+        let h_warm = cold.admit(warm).unwrap();
+        let mut fence = 1u64;
+        while cold.request(h_warm).unwrap().phase != RequestPhase::Decode {
+            let step = cold.plan().unwrap();
+            cold.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut cold, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        cold.cancel(h_warm).unwrap();
+
+        let mut short_prompt = prefix.clone();
+        short_prompt.extend((512..540).map(|i| (i % 89) as u32 + 300));
+        short_prompt.extend([9901, 9902]);
+        let mut spec = super::super::tests::spec(542, 3);
+        spec.prompt = short_prompt;
+        spec.message_boundaries = vec![512, 540];
+        spec.preserve_message_anchor = true;
+        let h = cold.admit(spec.clone()).unwrap();
+        let r = cold.request(h).unwrap();
+        assert_eq!(r.admission_reused_tokens, 512);
+        let (sel, _, _) = cold.checkpoint_selection(r);
+        assert_eq!(
+            sel.cuts[0].endpoint, 542,
+            "unmeasured cold sub-page continuation must not blindly split at fraction=0.05"
+        );
+        assert_eq!(cold.request_anchor_endpoint(r), Some(542));
+        cold.cancel(h).unwrap();
+
+        let mut cold_hi = super::super::tests::scheduler(2, 128, 16);
+        cold_hi.prefill_graphs(&[128, 512]).unwrap();
+        measure(&mut cold_hi, GraphKind::Prefill, 512, 200);
+        measure(&mut cold_hi, GraphKind::Snapshot, 1, 5);
+        cold_hi
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 1.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut warm_hi = super::super::tests::spec(512, 3);
+        warm_hi.prompt = prefix;
+        let h_warm_hi = cold_hi.admit(warm_hi).unwrap();
+        let mut fence_hi = 1u64;
+        while cold_hi.request(h_warm_hi).unwrap().phase != RequestPhase::Decode {
+            let step = cold_hi.plan().unwrap();
+            cold_hi.commit(&step, Fence(fence_hi)).unwrap();
+            complete_test_step(&mut cold_hi, &step, Fence(fence_hi), 50);
+            fence_hi += 1;
+        }
+        cold_hi.cancel(h_warm_hi).unwrap();
+        let h_hi = cold_hi.admit(spec).unwrap();
+        let r_hi = cold_hi.request(h_hi).unwrap();
+        let (sel_hi, _, _) = cold_hi.checkpoint_selection(r_hi);
+        assert_eq!(
+            sel_hi.cuts[0].endpoint, 540,
+            "explicit fraction >= 1.0 must retain sub-page anchor even before cost measurement"
+        );
+        cold_hi.cancel(h_hi).unwrap();
+
+        // 2. Multi-chunk cold prefill monotonicity: a 552-token cold prompt with raw_anchor=550
+        //    has baseline_start=0 (550 - 0 >= 64). After chunk 1 advances consumed_tokens to 512,
+        //    remaining distance 550 - 512 = 38 < 64 must NOT drop the preserved anchor mid-prefill.
+        let mut multi = super::super::tests::scheduler(2, 128, 16);
+        multi.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut multi, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut multi, GraphKind::Snapshot, 1, 5);
+        multi
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut long_spec = super::super::tests::spec(552, 3);
+        long_spec.message_boundaries = vec![550];
+        long_spec.preserve_message_anchor = true;
+        let h_long = multi.admit(long_spec).unwrap();
+        let mut f = 1u64;
+        // Run Init + first 512-token prefill chunk.
+        let init = multi.plan().unwrap();
+        assert_eq!(init.kind, GraphKind::Init);
+        multi.commit(&init, Fence(f)).unwrap();
+        complete_test_step(&mut multi, &init, Fence(f), 50);
+        f += 1;
+        let chunk1 = multi.plan().unwrap();
+        assert_eq!(chunk1.kind, GraphKind::Prefill);
+        assert_eq!(chunk1.lanes[0].tokens, 512);
+        multi.commit(&chunk1, Fence(f)).unwrap();
+        complete_test_step(&mut multi, &chunk1, Fence(f), 200);
+        let r_mid = multi.request(h_long).unwrap();
+        assert_eq!(r_mid.consumed_tokens, 512);
+        let (sel_mid, _, _) = multi.checkpoint_selection(r_mid);
+        assert_eq!(
+            sel_mid.cuts[0].endpoint, 550,
+            "multi-chunk prefill must keep raw_anchor=550 even after consumed_tokens reaches 512"
+        );
+        assert_eq!(multi.request_anchor_endpoint(r_mid), Some(550));
+        multi.cancel(h_long).unwrap();
     }
 
     #[test]
