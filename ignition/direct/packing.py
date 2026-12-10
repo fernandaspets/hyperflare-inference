@@ -8,6 +8,19 @@ import numpy as np
 from ignition.preparation import runtime_core_pb2 as p
 
 
+def _prompt_histogram(prompt, width, dtype, offset):
+    counts = np.bincount(np.asarray(prompt), minlength=width)[:width]
+    # Array narrowing wraps integers. Keep Python's scalar conversion if a
+    # count plus the offset could overflow either the addition or the upload.
+    limits = np.iinfo(dtype) if dtype.kind in "iu" else None
+    if (limits is None or not isinstance(offset, int)
+            or not max(limits.min, -(1 << 63)) <= offset <= min(limits.max, (1 << 63) - 1) - len(prompt)):
+        counts = counts.astype(object)
+    if offset:
+        counts += offset
+    return counts
+
+
 def pack(layout, step):
     uploads = []
     lookahead_lengths = [0] * len(step.lanes)
@@ -43,7 +56,17 @@ def pack(layout, step):
                 raise ValueError(f"direct text execution cannot produce scalar source {source}")
             put(0, [value + binding["value_offset"]])
             continue
-        padded = [binding["padding"]] * (layout.capacity * width) if indexing == p.SUBMISSION_ROW else None
+        dense = source in (p.PROMPT_HISTOGRAM, p.GRAMMAR_MASK)
+        if dense:
+            dtype = np.dtype(dtype)
+        padded = None
+        if indexing == p.SUBMISSION_ROW:
+            padding = binding["padding"]
+            if dense:
+                padded = np.empty(max(layout.capacity, len(step.lanes)) * width, dtype=dtype)
+            else:
+                padded = [padding] * (layout.capacity * width)
+        mask_bytes = None
         offset = 0
         la_offset = 0
         for row, lane in enumerate(step.lanes):
@@ -86,14 +109,30 @@ def pack(layout, step):
             elif source == p.MAX_NEW_TOKENS: values = [request.max_new_tokens]
             elif source == p.EOS_TOKEN_IDS: values = list(layout.eos) + [-1] * (width - len(layout.eos))
             elif source == p.EOS_COUNT: values = [0 if request.ignore_eos else len(layout.eos)]
-            elif source == p.PROMPT_HISTOGRAM: values = np.bincount(np.asarray(request.prompt), minlength=width)[:width].tolist()
-            elif source == p.GRAMMAR_MASK: values = [-1] * width
+            elif source == p.PROMPT_HISTOGRAM:
+                values = _prompt_histogram(request.prompt, width, dtype, binding["value_offset"])
+            elif source == p.GRAMMAR_MASK: values = -1 + binding["value_offset"]
             elif source == p.GRAMMAR_ENABLED: values = [0]
             else: raise ValueError(f"direct text execution cannot produce source {source}")
-            values = [v + binding["value_offset"] for v in values]
-            if destination + len(values) > np.prod(shape):
+            if dense:
+                size = width
+            else:
+                values = [v + binding["value_offset"] for v in values]
+                size = len(values)
+            if destination + size > np.prod(shape):
                 raise ValueError(f"semantic values exceed prepared buffer {name}")
-            if padded is None: put(destination, values)
-            else: padded[destination:destination + len(values)] = values
-        if padded is not None: put(0, padded)
+            if padded is not None:
+                if size:
+                    padded[destination:destination + size] = values
+            elif source == p.GRAMMAR_MASK:
+                if width:
+                    if mask_bytes is None:
+                        mask_bytes = np.asarray(values, dtype=dtype).tobytes() * width
+                    uploads.append((name, destination * dtype.itemsize, mask_bytes))
+            else:
+                put(destination, values)
+        if padded is not None:
+            if dense and len(step.lanes) * width < padded.size:
+                padded[len(step.lanes) * width:] = padding
+            put(0, padded)
     return uploads
