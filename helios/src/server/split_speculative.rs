@@ -182,6 +182,7 @@ fn sanitized_conf(raw: f32) -> f64 {
 
 #[inline]
 fn ordered_f64_bits(value: f64) -> i64 {
+    let value = if value == 0.0 { 0.0 } else { value };
     let bits = value.to_bits() as i64;
     if bits < 0 {
         bits ^ 0x7fff_ffff_ffff_ffff
@@ -253,8 +254,8 @@ pub(crate) struct SplitDepthController {
     population: Vec<DecayedRatio>,
     conf_prior: Vec<DecayedMean>,
     slots: Vec<Option<SlotCalibration>>,
-    round_us: BTreeMap<(usize, usize), RunningTime>,
-    rates: BTreeMap<usize, LocalRateEstimate>,
+    round_us: BTreeMap<(bool, usize, usize, usize, usize), RunningTime>,
+    rates: BTreeMap<(bool, usize, usize, usize), LocalRateEstimate>,
 }
 
 impl SplitDepthController {
@@ -306,10 +307,17 @@ impl SplitDepthController {
         }
     }
 
-    fn estimated_round_us(&self, batch: usize, packed: usize) -> f64 {
+    fn estimated_round_us(
+        &self,
+        is_narrow: bool,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        packed: usize,
+    ) -> f64 {
         if let Some(t) = self
             .round_us
-            .get(&(batch, packed))
+            .get(&(is_narrow, batch, token_capacity, draft_tokens, packed))
             .filter(|t| t.samples > 0)
         {
             return t.mean_us.max(1.0);
@@ -318,8 +326,13 @@ impl SplitDepthController {
         let mut sum_x = 0.0f64;
         let mut sum_y = 0.0f64;
         let mut last = (0usize, 0.0f64);
-        for (&(b, p), t) in &self.round_us {
-            if b == batch && t.samples > 0 {
+        for (&(narrow, b, w, d, p), t) in &self.round_us {
+            if narrow == is_narrow
+                && b == batch
+                && w == token_capacity
+                && d == draft_tokens
+                && t.samples > 0
+            {
                 count += 1;
                 sum_x += p as f64;
                 sum_y += t.mean_us;
@@ -331,8 +344,13 @@ impl SplitDepthController {
             let my = sum_y / count as f64;
             let mut num = 0.0f64;
             let mut den = 0.0f64;
-            for (&(b, p), t) in &self.round_us {
-                if b == batch && t.samples > 0 {
+            for (&(narrow, b, w, d, p), t) in &self.round_us {
+                if narrow == is_narrow
+                    && b == batch
+                    && w == token_capacity
+                    && d == draft_tokens
+                    && t.samples > 0
+                {
                     let dx = p as f64 - mx;
                     num += dx * (t.mean_us - my);
                     den += dx * dx;
@@ -351,8 +369,18 @@ impl SplitDepthController {
         5_000.0 + 400.0 * packed as f64
     }
 
-    fn lambda_for(&self, batch: usize, lane_count: usize) -> f64 {
-        if let Some(rate) = self.rates.get(&batch) {
+    fn lambda_for(
+        &self,
+        is_narrow: bool,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        lane_count: usize,
+    ) -> f64 {
+        if let Some(rate) = self
+            .rates
+            .get(&(is_narrow, batch, token_capacity, draft_tokens))
+        {
             return rate.rate();
         }
         let approx_tok = (lane_count.max(1) as f64) * 3.5;
@@ -567,15 +595,23 @@ impl SplitDepthController {
     pub(crate) fn build_dp_ep_bid(
         &self,
         batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
         max_packed: usize,
         lanes: &[SplitLaneInput<'_>],
         packeds_slice: &[usize],
     ) -> DpEpSplitMidpointBid {
         if lanes.is_empty() {
-            return DpEpSplitMidpointBid::idle(batch, max_packed);
+            return DpEpSplitMidpointBid::idle(batch, token_capacity, draft_tokens, max_packed);
         }
         if packeds_slice.is_empty() || packeds_slice.len() > MAX_DP_EP_SPLIT_RUNGS {
-            return DpEpSplitMidpointBid::fallback(batch, max_packed);
+            return DpEpSplitMidpointBid::fallback(
+                batch,
+                token_capacity,
+                draft_tokens,
+                max_packed,
+                lanes.len(),
+            );
         }
         let (_, delta_e) = self.causal_rung_matrix(lanes, packeds_slice);
         let submitted_lanes = lanes.len();
@@ -591,6 +627,8 @@ impl SplitDepthController {
         DpEpSplitMidpointBid {
             eligible: true,
             batch,
+            token_capacity,
+            draft_tokens,
             max_packed,
             submitted_lanes,
             total_ceiling,
@@ -615,16 +653,19 @@ impl SplitDepthController {
             .iter()
             .filter(|entry| entry.packed_token_capacity <= max_budget)
             .collect();
-        let candidates = if eligible.is_empty() {
+        let mut candidates = if eligible.is_empty() {
             vec![&ladder.verifiers[0]]
         } else {
             eligible
         };
+        candidates.truncate(MAX_DP_EP_SPLIT_RUNGS);
         let live = lanes.len();
         if live == 0 || candidates.len() == 1 {
             return candidates[0];
         }
-        let total_ceiling: usize = lanes.iter().map(|l| l.ceiling.max(1)).sum();
+        let total_ceiling: usize = lanes
+            .iter()
+            .fold(0usize, |acc, l| acc.saturating_add(l.ceiling.max(1)));
         if total_ceiling <= candidates[0].packed_token_capacity {
             return candidates[0];
         }
@@ -658,7 +699,13 @@ impl SplitDepthController {
             let p = cand.packed_token_capacity;
             let samples = self
                 .round_us
-                .get(&(ladder.batch_capacity, p))
+                .get(&(
+                    ladder.is_narrow,
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    ladder.draft_tokens,
+                    p,
+                ))
                 .map_or(0, |t| t.samples);
             if samples >= SPLIT_COST_PROBE_SAMPLES {
                 continue;
@@ -677,7 +724,13 @@ impl SplitDepthController {
             let p = candidates[eval_count].packed_token_capacity;
             let measured = self
                 .round_us
-                .get(&(ladder.batch_capacity, p))
+                .get(&(
+                    ladder.is_narrow,
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    ladder.draft_tokens,
+                    p,
+                ))
                 .is_some_and(|t| t.samples >= SPLIT_COST_PROBE_SAMPLES);
             if !measured {
                 break;
@@ -691,17 +744,35 @@ impl SplitDepthController {
             .map(|c| c.packed_token_capacity)
             .collect();
         let (_, delta_e) = self.causal_rung_matrix(lanes, &packeds);
-        let lambda = self.lambda_for(ladder.batch_capacity, live);
+        let lambda = self.lambda_for(
+            ladder.is_narrow,
+            ladder.batch_capacity,
+            ladder.token_capacity,
+            ladder.draft_tokens,
+            live,
+        );
         let mut chosen_u = 0usize;
         for u in 0..rung_count {
             chosen_u = u;
             if u + 1 >= rung_count || packeds[u] >= total_ceiling {
                 break;
             }
-            let t_u = self.estimated_round_us(ladder.batch_capacity, packeds[u]);
+            let t_u = self.estimated_round_us(
+                ladder.is_narrow,
+                ladder.batch_capacity,
+                ladder.token_capacity,
+                ladder.draft_tokens,
+                packeds[u],
+            );
             let mut upgrade = false;
             for v in (u + 1)..rung_count {
-                let t_v = self.estimated_round_us(ladder.batch_capacity, packeds[v]);
+                let t_v = self.estimated_round_us(
+                    ladder.is_narrow,
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    ladder.draft_tokens,
+                    packeds[v],
+                );
                 let gain = delta_e[dp_ep_split_pair_index(u, v)];
                 if gain - lambda * (t_v - t_u) > 0.0 {
                     upgrade = true;
@@ -717,9 +788,13 @@ impl SplitDepthController {
 
     /// Folds one completed split round's wall timing, emitted tokens, and verified per-lane
     /// acceptance outcomes into online confidence calibration and local timing estimates.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_round(
         &mut self,
+        is_narrow: bool,
         batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
         packed: usize,
         total_us: u64,
         steady: bool,
@@ -729,11 +804,11 @@ impl SplitDepthController {
         let total_us = total_us.max(1);
         if steady && batch > 0 && packed > 0 {
             self.round_us
-                .entry((batch, packed))
+                .entry((is_narrow, batch, token_capacity, draft_tokens, packed))
                 .or_default()
                 .observe(total_us);
             self.rates
-                .entry(batch)
+                .entry((is_narrow, batch, token_capacity, draft_tokens))
                 .or_insert(LocalRateEstimate {
                     tokens: emitted as f64 * 4.0,
                     micros: total_us as f64 * 4.0,
@@ -1667,7 +1742,10 @@ mod tests {
                 .collect();
             let emitted = 64 * (1 + accepted_per_lane.min(offered_per_lane));
             ctrl.observe_round(
+                false,
                 64,
+                8,
+                7,
                 entry.packed_token_capacity,
                 wall_us_for(entry.packed_token_capacity),
                 true,
@@ -1688,6 +1766,16 @@ mod tests {
             steady.packed_token_capacity >= 109,
             "expected controller to admit profitable drafts above P=65, got {}",
             steady.packed_token_capacity
+        );
+
+        // Wide steady timings must stay isolated from a Narrow ladder with identical batch/shape,
+        // so Narrow begins fresh widest-first active probing instead of skipping warmup.
+        let mut narrow_ladder = ladder.clone();
+        narrow_ladder.is_narrow = true;
+        let first_narrow = ctrl.choose_verify_entry_causal(&narrow_ladder, &lanes, usize::MAX);
+        assert_eq!(
+            first_narrow.packed_token_capacity, 512,
+            "narrow ladder must start probing widest-first rather than reusing wide timings"
         );
     }
 
@@ -1741,7 +1829,7 @@ mod tests {
             },
         ];
         for _ in 0..20 {
-            ctrl.observe_round(4, 16, 20_000, true, 13, &mixed_outcomes);
+            ctrl.observe_round(false, 4, 4, 3, 16, 20_000, true, 13, &mixed_outcomes);
         }
         let (penalized_exp, _) = ctrl.causal_rung_matrix(&lane_gen1, &[4]);
         assert!(
@@ -1765,6 +1853,51 @@ mod tests {
             "reused slot generation must drop stale per-slot penalty ({} vs {})",
             reused_exp[0],
             penalized_exp[0]
+        );
+    }
+
+    #[test]
+    fn build_dp_ep_bid_overwide_fallback_preserves_submitted_lanes_and_caps_causal_probe() {
+        let ctrl = SplitDepthController::default();
+        let conf = [0.95f32; 7];
+        let lanes: Vec<SplitLaneInput<'_>> = (0..4)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 1,
+                ceiling: 8,
+                confidence: &conf,
+            })
+            .collect();
+        let overwide: Vec<usize> = (0..(MAX_DP_EP_SPLIT_RUNGS + 2))
+            .map(|i| 4 + i * 2)
+            .collect();
+        let bid = ctrl.build_dp_ep_bid(4, 8, 7, *overwide.last().unwrap(), &lanes, &overwide);
+        assert!(!bid.eligible);
+        assert_eq!(bid.submitted_lanes, 4);
+        assert_eq!(bid.token_capacity, 8);
+        assert_eq!(bid.draft_tokens, 7);
+
+        let ladder = SplitLadder {
+            is_narrow: true,
+            batch_capacity: 4,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: overwide
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| SplitVerifyEntry {
+                    graph_index: i + 1,
+                    packed_token_capacity: p,
+                    binds_packed_grammar_mask: false,
+                })
+                .collect(),
+        };
+        let first_probe = ctrl.choose_verify_entry_causal(&ladder, &lanes, usize::MAX);
+        assert_eq!(
+            first_probe.packed_token_capacity,
+            overwide[MAX_DP_EP_SPLIT_RUNGS - 1],
+            "probing must not visit indices >= MAX_DP_EP_SPLIT_RUNGS dropped in steady state"
         );
     }
 }

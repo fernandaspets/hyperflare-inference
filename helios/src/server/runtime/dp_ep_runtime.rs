@@ -2240,12 +2240,29 @@ fn best_speculative_graph_family(
         .map(|g| g.index)
 }
 
+/// Cap continuous joiner prefill chunks to 2048 tokens when active decode lanes exist on
+/// the rank (when the manifest declares a covering graph <= 2048 tokens) so prefill waves
+/// halve decode pause latency and fit multiple prefill ranks alongside sibling decoders
+/// inside `ep_hetero_recv_tokens`.
+const WIDE_JOINER_PREFILL_CHUNK_CAP: usize = 2048;
+
 fn select_wide_prefill_for_class(
     worker: &Worker<'_>,
     catalog: &DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
     class: crate::execution::CollectiveClass,
 ) -> Option<(PrefillProposal, ScheduledPlan)> {
+    let joiner_active = summary.ready_decode_lanes > 0;
+    let joiner_cap = if joiner_active {
+        worker
+            .config
+            .limits
+            .prefill_chunk_size
+            .min(WIDE_JOINER_PREFILL_CHUNK_CAP)
+    } else {
+        worker.config.limits.prefill_chunk_size
+    };
+
     // 1. Prefer multi-lane packed prefill of this collective class when >= 2 compatible
     //    lanes fit a declared packed prefill graph.
     let packed_indices = catalog.packed_prefill_indices_for_class(class);
@@ -2262,47 +2279,68 @@ fn select_wide_prefill_for_class(
             _ => (0, 0),
         };
         if ready_lanes >= 2 {
-            let candidates = || packed_indices.iter().map(|&idx| &catalog.graphs[idx]);
-            let chosen = candidates()
-                .filter(|g| {
-                    g.batch_capacity >= ready_lanes && g.packed_token_capacity >= ready_tokens
-                })
-                .min_by_key(|g| (g.packed_token_capacity, g.batch_capacity, g.index))
-                .or_else(|| {
-                    candidates()
-                        .filter(|g| {
-                            g.packed_token_capacity
-                                >= ready_tokens.min(worker.config.limits.prefill_chunk_size)
-                        })
-                        .max_by_key(|g| (g.batch_capacity, g.packed_token_capacity))
-                })
-                .or_else(|| {
-                    candidates().max_by_key(|g| (g.packed_token_capacity, g.batch_capacity))
-                });
-            if let Some(info) = chosen
-                && let Some(plan) = worker.scheduler.plan_packed_prefill(
-                    info.kind,
-                    info.batch_capacity,
-                    info.token_capacity,
-                    info.packed_token_capacity,
-                )
-                && plan.lanes.len() >= 2
-            {
-                let work_tokens: usize = plan.lanes.iter().map(|l| l.tokens).sum();
-                return Some((
-                    PrefillProposal {
-                        graph_index: info.index,
-                        lanes: plan.lanes.len(),
-                        work_tokens,
-                        packed: true,
-                    },
-                    plan,
-                ));
+            let has_capped_packed = joiner_active
+                && packed_indices
+                    .iter()
+                    .any(|&idx| catalog.graphs[idx].packed_token_capacity <= joiner_cap);
+            let passes: &[bool] = if has_capped_packed {
+                &[true, false]
+            } else {
+                &[false]
+            };
+            for &capped in passes {
+                let effective_limit = if capped {
+                    joiner_cap
+                } else {
+                    worker.config.limits.prefill_chunk_size
+                };
+                let target_packed = ready_tokens.min(effective_limit);
+                let candidates = || {
+                    packed_indices
+                        .iter()
+                        .map(|&idx| &catalog.graphs[idx])
+                        .filter(|g| !capped || g.packed_token_capacity <= effective_limit)
+                };
+                let chosen = candidates()
+                    .filter(|g| {
+                        g.batch_capacity >= ready_lanes && g.packed_token_capacity >= target_packed
+                    })
+                    .min_by_key(|g| (g.packed_token_capacity, g.batch_capacity, g.index))
+                    .or_else(|| {
+                        candidates()
+                            .filter(|g| g.packed_token_capacity >= target_packed)
+                            .max_by_key(|g| (g.batch_capacity, g.packed_token_capacity))
+                    })
+                    .or_else(|| {
+                        candidates().max_by_key(|g| (g.packed_token_capacity, g.batch_capacity))
+                    });
+                if let Some(info) = chosen
+                    && let Some(plan) = worker.scheduler.plan_packed_prefill(
+                        info.kind,
+                        info.batch_capacity,
+                        info.token_capacity,
+                        info.packed_token_capacity,
+                    )
+                    && plan.lanes.len() >= 2
+                {
+                    let work_tokens: usize = plan.lanes.iter().map(|l| l.tokens).sum();
+                    return Some((
+                        PrefillProposal {
+                            graph_index: info.index,
+                            lanes: plan.lanes.len(),
+                            work_tokens,
+                            packed: true,
+                        },
+                        plan,
+                    ));
+                }
             }
         }
     }
 
-    // 2. Single-lane prefill within this collective class.
+    // 2. Single-lane prefill within this collective class. When active decode lanes exist
+    //    and a graph <= joiner_cap is declared, restrict single-lane selection to capped
+    //    graphs first and fall back to uncapped indices only if no capped graph can plan.
     let indices = catalog.single_prefill_indices_for_class(class);
     if indices.is_empty() {
         return None;
@@ -2314,70 +2352,88 @@ fn select_wide_prefill_for_class(
         crate::execution::CollectiveClass::EncoderOnly => summary.max_encoder_single_prefill_tokens,
         _ => 0,
     };
-    let target_tokens = if class_target_tokens > 0 {
+    let raw_target_tokens = if class_target_tokens > 0 {
         class_target_tokens
     } else {
         summary.max_single_prefill_tokens
     };
-    let raw_pos =
-        indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < target_tokens);
-    let probe_pos = if raw_pos < indices.len() {
-        raw_pos
+    let capped_end = if joiner_active {
+        indices.partition_point(|&idx| catalog.graphs[idx].token_capacity <= joiner_cap)
     } else {
-        let max_cap = catalog.graphs[*indices.last().unwrap()].token_capacity;
-        indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < max_cap)
+        0
     };
-    let probe_info = &catalog.graphs[indices[probe_pos]];
-    let mut best: Option<(usize, usize, usize, ScheduledPlan)> = None;
-    if let Some(plan) = worker
-        .scheduler
-        .plan_single_prefill(probe_info.kind, probe_info.token_capacity)
-    {
-        let work = plan.lanes[0].tokens;
-        if work >= target_tokens.min(probe_info.token_capacity) {
+    let single_passes: &[(&[usize], usize)] = if capped_end > 0 && capped_end < indices.len() {
+        &[
+            (&indices[..capped_end], raw_target_tokens.min(joiner_cap)),
+            (indices, raw_target_tokens),
+        ]
+    } else if capped_end == indices.len() && joiner_active {
+        &[(indices, raw_target_tokens.min(joiner_cap))]
+    } else {
+        &[(indices, raw_target_tokens)]
+    };
+    for &(pass_indices, target_tokens) in single_passes {
+        let raw_pos =
+            pass_indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < target_tokens);
+        let probe_pos = if raw_pos < pass_indices.len() {
+            raw_pos
+        } else {
+            let max_cap = catalog.graphs[*pass_indices.last().unwrap()].token_capacity;
+            pass_indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < max_cap)
+        };
+        let probe_info = &catalog.graphs[pass_indices[probe_pos]];
+        let mut best: Option<(usize, usize, usize, ScheduledPlan)> = None;
+        if let Some(plan) = worker
+            .scheduler
+            .plan_single_prefill(probe_info.kind, probe_info.token_capacity)
+        {
+            let work = plan.lanes[0].tokens;
+            if work >= target_tokens.min(probe_info.token_capacity) {
+                return Some((
+                    PrefillProposal {
+                        graph_index: probe_info.index,
+                        lanes: 1,
+                        work_tokens: work,
+                        packed: false,
+                    },
+                    plan,
+                ));
+            }
+            best = Some((probe_pos, probe_info.index, work, plan));
+        }
+        for (pos, &idx) in pass_indices.iter().enumerate() {
+            if pos == probe_pos {
+                continue;
+            }
+            let info = &catalog.graphs[idx];
+            if let Some(plan) = worker
+                .scheduler
+                .plan_single_prefill(info.kind, info.token_capacity)
+            {
+                let work = plan.lanes[0].tokens;
+                if best.as_ref().is_none_or(|&(best_pos, _, best_work, _)| {
+                    work > best_work || (work == best_work && pos < best_pos)
+                }) {
+                    best = Some((pos, info.index, work, plan));
+                }
+                if work >= target_tokens {
+                    break;
+                }
+            }
+        }
+        if let Some((_, graph_index, work_tokens, plan)) = best {
             return Some((
                 PrefillProposal {
-                    graph_index: probe_info.index,
+                    graph_index,
                     lanes: 1,
-                    work_tokens: work,
+                    work_tokens,
                     packed: false,
                 },
                 plan,
             ));
         }
-        best = Some((probe_pos, probe_info.index, work, plan));
     }
-    for (pos, &idx) in indices.iter().enumerate() {
-        if pos == probe_pos {
-            continue;
-        }
-        let info = &catalog.graphs[idx];
-        if let Some(plan) = worker
-            .scheduler
-            .plan_single_prefill(info.kind, info.token_capacity)
-        {
-            let work = plan.lanes[0].tokens;
-            if best.as_ref().is_none_or(|&(best_pos, _, best_work, _)| {
-                work > best_work || (work == best_work && pos < best_pos)
-            }) {
-                best = Some((pos, info.index, work, plan));
-            }
-            if work >= target_tokens {
-                break;
-            }
-        }
-    }
-    best.map(|(_, graph_index, work_tokens, plan)| {
-        (
-            PrefillProposal {
-                graph_index,
-                lanes: 1,
-                work_tokens,
-                packed: false,
-            },
-            plan,
-        )
-    })
+    None
 }
 
 fn select_wide_prefill_proposals(
@@ -2445,27 +2501,12 @@ fn select_wide_prefill_proposals(
     }
 }
 
-/// Cap continuous joiner prefill chunks to 2048 tokens when active decode lanes exist on
-/// the rank (when the manifest declares a covering graph <= 2048 tokens) so prefill waves
-/// halve decode pause latency and fit multiple prefill ranks alongside sibling decoders
-/// inside `ep_hetero_recv_tokens`.
-const WIDE_JOINER_PREFILL_CHUNK_CAP: usize = 2048;
-
 fn select_best_prefill_proposal_family(
     worker: &Worker<'_>,
     catalog: &DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
     narrow: bool,
 ) -> Option<(PrefillProposal, ScheduledPlan)> {
-    let joiner_cap = if !narrow && summary.ready_decode_lanes > 0 {
-        worker
-            .config
-            .limits
-            .prefill_chunk_size
-            .min(WIDE_JOINER_PREFILL_CHUNK_CAP)
-    } else {
-        worker.config.limits.prefill_chunk_size
-    };
     // 1. Prefer multi-lane packed prefill when >= 2 non-scored prefill lanes fit a
     //    declared packed prefill graph.
     if summary.ready_prefill_lanes >= 2 {
@@ -2524,30 +2565,18 @@ fn select_best_prefill_proposal_family(
             if ready_lanes < 2 {
                 continue;
             }
-            let has_capped_packed = !narrow
-                && summary.ready_decode_lanes > 0
-                && indices
-                    .iter()
-                    .any(|&idx| catalog.graphs[idx].packed_token_capacity <= joiner_cap);
-            let effective_tokens_limit = if has_capped_packed {
-                joiner_cap
-            } else {
-                worker.config.limits.prefill_chunk_size
-            };
-            let target_packed = ready_tokens.min(effective_tokens_limit);
-            let candidates = || {
-                indices.iter().map(|&idx| &catalog.graphs[idx]).filter(|g| {
-                    !has_capped_packed || g.packed_token_capacity <= effective_tokens_limit
-                })
-            };
+            let candidates = || indices.iter().map(|&idx| &catalog.graphs[idx]);
             let chosen = candidates()
                 .filter(|g| {
-                    g.batch_capacity >= ready_lanes && g.packed_token_capacity >= target_packed
+                    g.batch_capacity >= ready_lanes && g.packed_token_capacity >= ready_tokens
                 })
                 .min_by_key(|g| (g.packed_token_capacity, g.batch_capacity, g.index))
                 .or_else(|| {
                     candidates()
-                        .filter(|g| g.packed_token_capacity >= target_packed)
+                        .filter(|g| {
+                            g.packed_token_capacity
+                                >= ready_tokens.min(worker.config.limits.prefill_chunk_size)
+                        })
                         .max_by_key(|g| (g.batch_capacity, g.packed_token_capacity))
                 })
                 .or_else(|| {
@@ -2645,16 +2674,6 @@ fn select_best_prefill_proposal_family(
         if indices.is_empty() {
             continue;
         }
-        let has_capped_single = !narrow
-            && summary.ready_decode_lanes > 0
-            && indices
-                .iter()
-                .any(|&idx| catalog.graphs[idx].token_capacity <= joiner_cap);
-        let target_tokens = if has_capped_single {
-            target_tokens.min(joiner_cap)
-        } else {
-            target_tokens
-        };
         // Probe the first sorted bucket covering `target_tokens` (or the first largest bucket
         // when `target_tokens` exceeds the catalog max) so the common case plans once instead
         // of allocating a `ScheduledPlan` and checkpoints for every smaller/larger bucket.
@@ -3007,7 +3026,10 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     &verify_plan,
                     &confidence,
                     &verify_completion,
+                    false,
                     batch_capacity,
+                    token_capacity,
+                    draft_tokens,
                     agreed.packed_token_capacity,
                     round_us,
                     false,
@@ -3132,11 +3154,15 @@ fn build_split_lane_inputs<'a>(
     plan.lanes
         .iter()
         .enumerate()
-        .map(|(row, lane)| SplitLaneInput {
-            slot: lane.request.slot as usize,
-            generation: lane.request.generation as i64,
-            ceiling: lane.tokens,
-            confidence: confidence.get(row).map(Vec::as_slice).unwrap_or(&[]),
+        .map(|(row, lane)| {
+            let raw_conf = confidence.get(row).map(Vec::as_slice).unwrap_or(&[]);
+            let conf = &raw_conf[..raw_conf.len().min(plan.draft_tokens)];
+            SplitLaneInput {
+                slot: lane.request.slot as usize,
+                generation: lane.request.generation as i64,
+                ceiling: lane.tokens,
+                confidence: conf,
+            }
         })
         .collect()
 }
@@ -3155,7 +3181,10 @@ fn observe_split_round(
     verify_plan: &ScheduledPlan,
     confidence: &[Vec<f32>],
     verify_completion: &FrameCompletion,
+    is_narrow: bool,
     batch_capacity: usize,
+    token_capacity: usize,
+    draft_tokens: usize,
     packed_token_capacity: usize,
     round_us: u64,
     steady: bool,
@@ -3176,16 +3205,28 @@ fn observe_split_round(
             0
         };
         emitted_total = emitted_total.saturating_add(emitted);
-        let (offered, accepted) = match record.vector.as_ref() {
-            Some(vector) => {
-                let offered =
-                    (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
-                let accepted = (vector.accepted_drafts as usize).min(offered);
-                (offered, accepted)
+        let (offered, accepted) = if matches!(record.status, 1 | 2) {
+            match record.vector.as_ref() {
+                Some(vector) => {
+                    let raw_offered =
+                        (vector.offered_drafts.max(0) as usize).min(lane.tokens.saturating_sub(1));
+                    let accepted = (vector.accepted_drafts.max(0) as usize).min(raw_offered);
+                    // Censor `offered` to `accepted` on mid-chain EOS (`emitted_count <= accepted_drafts`)
+                    // so EOS sentinel survival (`-1.0`) is never folded as a `0.0` draft rejection.
+                    let offered = if vector.emitted_count > vector.accepted_drafts {
+                        raw_offered
+                    } else {
+                        accepted
+                    };
+                    (offered, accepted)
+                }
+                None => (0, 0),
             }
-            None => (0, 0),
+        } else {
+            (0, 0)
         };
-        let conf = confidence.get(row).map(Vec::as_slice).unwrap_or(&[]);
+        let raw_conf = confidence.get(row).map(Vec::as_slice).unwrap_or(&[]);
+        let conf = &raw_conf[..raw_conf.len().min(verify_plan.draft_tokens)];
         let survival = verify_completion
             .speculative_survival
             .as_ref()
@@ -3201,7 +3242,10 @@ fn observe_split_round(
         });
     }
     worker.split_depth.observe_round(
+        is_narrow,
         batch_capacity,
+        token_capacity,
+        draft_tokens,
         packed_token_capacity,
         round_us,
         steady && !verify_plan.lanes.is_empty(),
@@ -3295,6 +3339,8 @@ fn execute_split_speculative_wave<B: RankBackend>(
                 let lane_inputs = build_split_lane_inputs(&plan, &confidence);
                 let bid = worker.split_depth.build_dp_ep_bid(
                     batch_capacity,
+                    token_capacity,
+                    draft_tokens,
                     max_packed,
                     &lane_inputs,
                     &ladder_packeds,
@@ -3319,7 +3365,9 @@ fn execute_split_speculative_wave<B: RankBackend>(
     let bid = active_phase1
         .as_ref()
         .map(|(_, _, _, bid)| bid.clone())
-        .unwrap_or_else(|| DpEpSplitMidpointBid::idle(batch_capacity, max_packed));
+        .unwrap_or_else(|| {
+            DpEpSplitMidpointBid::idle(batch_capacity, token_capacity, draft_tokens, max_packed)
+        });
     let (wave_step, agreed_packed, action) =
         coordinator.agree_split_verify_causal(rank, ladder, bid)?;
 
@@ -3394,21 +3442,29 @@ fn execute_split_speculative_wave<B: RankBackend>(
                 }
                 merge_phase_timing(&mut verify_completion.timing, prop_completion.timing);
                 let round_us = split_round_us(round_start, &verify_completion.timing);
+                // Wide election uses `DpEpSplitWorldController` exclusively; pass `steady = false`
+                // so Wide wall timings never pollute `worker.split_depth`'s Narrow timing maps
+                // while online confidence calibration still learns from every Wide wave.
                 let emitted_total = observe_split_round(
                     worker,
                     &verify_plan,
                     &confidence,
                     &verify_completion,
+                    false,
                     batch_capacity,
+                    token_capacity,
+                    draft_tokens,
                     agreed.packed_token_capacity,
                     round_us,
-                    true,
+                    false,
                 );
                 coordinator.record_split_outcome(
                     rank,
                     DpEpSplitRankOutcome {
                         wave_step,
                         batch: batch_capacity,
+                        token_capacity,
+                        draft_tokens,
                         packed: agreed.packed_token_capacity,
                         submitted_lanes: verify_plan.lanes.len(),
                         emitted_tokens: emitted_total,
@@ -3429,6 +3485,8 @@ fn execute_split_speculative_wave<B: RankBackend>(
                     DpEpSplitRankOutcome {
                         wave_step,
                         batch: batch_capacity,
+                        token_capacity,
+                        draft_tokens,
                         packed: agreed_packed,
                         submitted_lanes: 0,
                         emitted_tokens: 0,
@@ -3512,7 +3570,7 @@ fn execute_narrow_split_speculative<B: RankBackend>(
         crate::execution::ExecutionTiming,
         Option<NarrowSplitVerifyAgreement>,
     )> {
-        submit_staged_backend(
+        submit_staged_backend_with_grammar_readback(
             worker,
             backend,
             coordinator,
@@ -3522,6 +3580,7 @@ fn execute_narrow_split_speculative<B: RankBackend>(
             true,
             true,
             false,
+            rank == 0,
         )?;
         let prop_completion =
             poll_until_fence(backend, prop_fence, coordinator, worker.metrics)?;
@@ -3690,7 +3749,10 @@ fn execute_narrow_split_speculative<B: RankBackend>(
                 &verify_plan,
                 &agreed.confidence,
                 &verify_completion,
+                true,
                 batch_capacity,
+                token_capacity,
+                draft_tokens,
                 agreed.entry.packed_token_capacity,
                 round_us,
                 true,
@@ -3899,6 +3961,33 @@ fn submit_staged_backend<B: RankBackend>(
     blocks_following: bool,
     include_logprobs: bool,
 ) -> Result<()> {
+    submit_staged_backend_with_grammar_readback(
+        worker,
+        backend,
+        coordinator,
+        graph_index,
+        step,
+        fence,
+        requires_empty_queue,
+        blocks_following,
+        include_logprobs,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_staged_backend_with_grammar_readback<B: RankBackend>(
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    graph_index: usize,
+    step: Option<&ScheduledStep>,
+    fence: Fence,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+    include_logprobs: bool,
+    allow_grammar_readback: bool,
+) -> Result<()> {
     let gate_bytes = worker.config.limits.request_capacity() * size_of::<i32>();
     let mut flags = if worker.config.max_top_logprobs != 0 {
         vec![0u8; gate_bytes]
@@ -3987,15 +4076,16 @@ fn submit_staged_backend<B: RankBackend>(
                 }
             }
         }
-        let read_grammar_drafts = step.is_some_and(|step| {
-            step.lanes.iter().any(|lane| {
-                worker
-                    .admissions
-                    .get(lane.request.slot as usize)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|admission| admission.grammar.mask().is_some())
-            })
-        });
+        let read_grammar_drafts = allow_grammar_readback
+            && step.is_some_and(|step| {
+                step.lanes.iter().any(|lane| {
+                    worker
+                        .admissions
+                        .get(lane.request.slot as usize)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|admission| admission.grammar.mask().is_some())
+                })
+            });
         backend.submit_step_with_options(
             graph_index,
             &uploads,

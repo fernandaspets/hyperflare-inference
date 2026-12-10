@@ -109,7 +109,7 @@ pub(crate) fn spec_load_bucket(fleet_lanes: usize, batch: usize, world_size: usi
     if fleet_lanes == 0 || cap == 0 {
         return 0;
     }
-    let ratio = (fleet_lanes.min(cap) * 4).div_ceil(cap);
+    let ratio = ((fleet_lanes.min(cap) as u128) * 4).div_ceil(cap as u128) as usize;
     ratio.clamp(1, 4)
 }
 
@@ -119,6 +119,8 @@ pub(crate) fn spec_load_bucket(fleet_lanes: usize, batch: usize, world_size: usi
 pub(crate) struct DpEpSplitMidpointBid {
     pub eligible: bool,
     pub batch: usize,
+    pub token_capacity: usize,
+    pub draft_tokens: usize,
     pub max_packed: usize,
     pub submitted_lanes: usize,
     pub total_ceiling: usize,
@@ -131,10 +133,17 @@ pub(crate) struct DpEpSplitMidpointBid {
 
 #[cfg_attr(not(feature = "server"), allow(dead_code))]
 impl DpEpSplitMidpointBid {
-    pub fn idle(batch: usize, max_packed: usize) -> Self {
+    pub fn idle(
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        max_packed: usize,
+    ) -> Self {
         Self {
             eligible: true,
             batch,
+            token_capacity,
+            draft_tokens,
             max_packed,
             submitted_lanes: 0,
             total_ceiling: 0,
@@ -145,9 +154,16 @@ impl DpEpSplitMidpointBid {
         }
     }
 
-    pub fn fallback(batch: usize, max_packed: usize) -> Self {
-        let mut bid = Self::idle(batch, max_packed);
+    pub fn fallback(
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        max_packed: usize,
+        submitted_lanes: usize,
+    ) -> Self {
+        let mut bid = Self::idle(batch, token_capacity, draft_tokens, max_packed);
         bid.eligible = false;
+        bid.submitted_lanes = submitted_lanes;
         bid
     }
 }
@@ -158,6 +174,8 @@ impl DpEpSplitMidpointBid {
 pub(crate) struct DpEpSplitRankOutcome {
     pub wave_step: u64,
     pub batch: usize,
+    pub token_capacity: usize,
+    pub draft_tokens: usize,
     pub packed: usize,
     pub submitted_lanes: usize,
     pub emitted_tokens: usize,
@@ -223,8 +241,10 @@ impl SplitWorldRate {
 #[derive(Clone, Debug)]
 struct PendingSplitOutcome {
     batch: usize,
+    token_capacity: usize,
+    draft_tokens: usize,
     packed: usize,
-    reported_mask: u64,
+    reported_ranks: Vec<bool>,
     count: usize,
     fleet_lanes: usize,
     fleet_emitted: usize,
@@ -237,9 +257,9 @@ struct PendingSplitOutcome {
 #[derive(Debug)]
 pub(crate) struct DpEpSplitWorldController {
     world_size: usize,
-    rungs: BTreeMap<(usize, usize, usize), SplitRungTiming>,
-    rates: BTreeMap<(usize, usize), SplitWorldRate>,
-    steps_since_refresh: BTreeMap<(usize, usize), u64>,
+    rungs: BTreeMap<(usize, usize, usize, usize, usize), SplitRungTiming>,
+    rates: BTreeMap<(usize, usize, usize, usize), SplitWorldRate>,
+    steps_since_refresh: BTreeMap<(usize, usize, usize, usize), u64>,
     pending_outcomes: BTreeMap<u64, PendingSplitOutcome>,
 }
 
@@ -262,27 +282,33 @@ impl DpEpSplitWorldController {
         let floor = outcome.wave_step.saturating_sub(4);
         self.pending_outcomes.retain(|&step, _| step >= floor);
 
-        let bit = if rank < 64 { 1u64 << rank } else { 0 };
+        let world_size = self.world_size;
         let entry = self
             .pending_outcomes
             .entry(outcome.wave_step)
             .or_insert_with(|| PendingSplitOutcome {
                 batch: outcome.batch,
+                token_capacity: outcome.token_capacity,
+                draft_tokens: outcome.draft_tokens,
                 packed: outcome.packed,
-                reported_mask: 0,
+                reported_ranks: vec![false; world_size],
                 count: 0,
                 fleet_lanes: 0,
                 fleet_emitted: 0,
                 max_wall_us: 0,
                 all_steady: true,
             });
-        if entry.batch != outcome.batch || entry.packed != outcome.packed {
+        if entry.batch != outcome.batch
+            || entry.token_capacity != outcome.token_capacity
+            || entry.draft_tokens != outcome.draft_tokens
+            || entry.packed != outcome.packed
+        {
             return;
         }
-        if bit != 0 && (entry.reported_mask & bit) != 0 {
+        if entry.reported_ranks[rank] {
             return;
         }
-        entry.reported_mask |= bit;
+        entry.reported_ranks[rank] = true;
         entry.count += 1;
         entry.fleet_lanes = entry.fleet_lanes.saturating_add(outcome.submitted_lanes);
         entry.fleet_emitted = entry.fleet_emitted.saturating_add(outcome.emitted_tokens);
@@ -300,12 +326,21 @@ impl DpEpSplitWorldController {
         if lb == 0 || done.batch == 0 || done.packed == 0 {
             return;
         }
-        let stats = self.rungs.entry((done.batch, done.packed, lb)).or_default();
+        let stats = self
+            .rungs
+            .entry((
+                done.batch,
+                done.token_capacity,
+                done.draft_tokens,
+                done.packed,
+                lb,
+            ))
+            .or_default();
         stats.total_attempts = stats.total_attempts.saturating_add(1);
         if done.all_steady && done.max_wall_us > 0 {
             stats.push_wall(done.max_wall_us);
             self.rates
-                .entry((done.batch, lb))
+                .entry((done.batch, done.token_capacity, done.draft_tokens, lb))
                 .or_insert(SplitWorldRate {
                     tokens: done.fleet_emitted as f64 * 4.0,
                     micros: done.max_wall_us as f64 * 4.0,
@@ -314,10 +349,17 @@ impl DpEpSplitWorldController {
         }
     }
 
-    fn estimated_total_us(&self, batch: usize, packed: usize, load_bucket: usize) -> f64 {
+    fn estimated_total_us(
+        &self,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        packed: usize,
+        load_bucket: usize,
+    ) -> f64 {
         if let Some(med) = self
             .rungs
-            .get(&(batch, packed, load_bucket))
+            .get(&(batch, token_capacity, draft_tokens, packed, load_bucket))
             .and_then(SplitRungTiming::median_wall_us)
         {
             return med.max(1) as f64;
@@ -326,8 +368,11 @@ impl DpEpSplitWorldController {
         let mut sum_x = 0.0f64;
         let mut sum_y = 0.0f64;
         let mut last = (0usize, 0.0f64);
-        for (&(b, p, lb), stats) in &self.rungs {
-            if b == batch && lb == load_bucket
+        for (&(b, w, d, p, lb), stats) in &self.rungs {
+            if b == batch
+                && w == token_capacity
+                && d == draft_tokens
+                && lb == load_bucket
                 && let Some(med) = stats.median_wall_us()
             {
                 count += 1;
@@ -341,8 +386,11 @@ impl DpEpSplitWorldController {
             let my = sum_y / count as f64;
             let mut num = 0.0f64;
             let mut den = 0.0f64;
-            for (&(b, p, lb), stats) in &self.rungs {
-                if b == batch && lb == load_bucket
+            for (&(b, w, d, p, lb), stats) in &self.rungs {
+                if b == batch
+                    && w == token_capacity
+                    && d == draft_tokens
+                    && lb == load_bucket
                     && let Some(med) = stats.median_wall_us()
                 {
                     let dx = p as f64 - mx;
@@ -363,8 +411,18 @@ impl DpEpSplitWorldController {
         12_000.0 + 300.0 * packed as f64
     }
 
-    fn lambda_for(&self, batch: usize, load_bucket: usize, fleet_lanes: usize) -> f64 {
-        if let Some(rate) = self.rates.get(&(batch, load_bucket)) {
+    fn lambda_for(
+        &self,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        load_bucket: usize,
+        fleet_lanes: usize,
+    ) -> f64 {
+        if let Some(rate) = self
+            .rates
+            .get(&(batch, token_capacity, draft_tokens, load_bucket))
+        {
             return rate.rate();
         }
         let approx_tok = (fleet_lanes.max(1) as f64) * 3.5;
@@ -380,12 +438,18 @@ impl DpEpSplitWorldController {
             return 1;
         };
         let batch = first.batch;
+        let token_capacity = first.token_capacity;
+        let draft_tokens = first.draft_tokens;
         let max_packed = first.max_packed;
         if batch == 0
             || max_packed == 0
-            || bids
-                .iter()
-                .any(|b| !b.eligible || b.batch != batch || b.max_packed != max_packed)
+            || bids.iter().any(|b| {
+                !b.eligible
+                    || b.batch != batch
+                    || b.token_capacity != token_capacity
+                    || b.draft_tokens != draft_tokens
+                    || b.max_packed != max_packed
+            })
         {
             return max_packed.max(1);
         }
@@ -444,7 +508,10 @@ impl DpEpSplitWorldController {
 
         let finish = |this: &mut Self, u: usize| -> usize {
             let p = packeds[u];
-            let entry = this.rungs.entry((batch, p, load_bucket)).or_default();
+            let entry = this
+                .rungs
+                .entry((batch, token_capacity, draft_tokens, p, load_bucket))
+                .or_default();
             entry.last_used_step = entry.last_used_step.max(step_key);
             p
         };
@@ -456,7 +523,7 @@ impl DpEpSplitWorldController {
         // 1. Causal active probing widest -> narrowest so lambda anchors on the widest rung
         //    immediately and every eligible rung collects 2 steady samples without trapping.
         for &u in kept[..kept_len].iter().rev() {
-            let key = (batch, packeds[u], load_bucket);
+            let key = (batch, token_capacity, draft_tokens, packeds[u], load_bucket);
             if self.rungs.get(&key).is_none_or(SplitRungTiming::needs_probe) {
                 return finish(self, u);
             }
@@ -465,7 +532,7 @@ impl DpEpSplitWorldController {
         // 2. Strictly causal periodic refresh of the stalest rung every 64 steady steps.
         let counter = self
             .steps_since_refresh
-            .entry((batch, load_bucket))
+            .entry((batch, token_capacity, draft_tokens, load_bucket))
             .or_insert(0);
         *counter = counter.saturating_add(1);
         if *counter >= SPLIT_REFRESH_INTERVAL_STEPS {
@@ -473,7 +540,7 @@ impl DpEpSplitWorldController {
             if let Some(&stalest_u) = kept[..kept_len].iter().min_by_key(|&&u| {
                 let last = self
                     .rungs
-                    .get(&(batch, packeds[u], load_bucket))
+                    .get(&(batch, token_capacity, draft_tokens, packeds[u], load_bucket))
                     .map_or(0, |s| s.last_used_step);
                 (last, std::cmp::Reverse(packeds[u]))
             }) {
@@ -482,7 +549,7 @@ impl DpEpSplitWorldController {
         }
 
         // 3. Exact joint-filtration causal Dinkelbach stopping rule across all ranks.
-        let lambda = self.lambda_for(batch, load_bucket, fleet_lanes);
+        let lambda = self.lambda_for(batch, token_capacity, draft_tokens, load_bucket, fleet_lanes);
         let mut chosen_k = 0usize;
         for k in 0..kept_len {
             chosen_k = k;
@@ -494,11 +561,12 @@ impl DpEpSplitWorldController {
             if p_u >= max_rank_ceiling {
                 break;
             }
-            let t_u = self.estimated_total_us(batch, p_u, load_bucket);
+            let t_u = self.estimated_total_us(batch, token_capacity, draft_tokens, p_u, load_bucket);
             let mut upgrade = false;
             for &v in &kept[k + 1..kept_len] {
                 let p_v = packeds[v];
-                let t_v = self.estimated_total_us(batch, p_v, load_bucket);
+                let t_v =
+                    self.estimated_total_us(batch, token_capacity, draft_tokens, p_v, load_bucket);
                 let idx = dp_ep_split_pair_index(u, v);
                 let delta_e: f64 = bids
                     .iter()
@@ -7119,6 +7187,8 @@ mod tests {
         let rank_bid = DpEpSplitMidpointBid {
             eligible: true,
             batch: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
             max_packed: 512,
             submitted_lanes: 64,
             total_ceiling: 512,
@@ -7159,6 +7229,8 @@ mod tests {
                     DpEpSplitRankOutcome {
                         wave_step: step,
                         batch: 64,
+                        token_capacity: 8,
+                        draft_tokens: 7,
                         packed: elected,
                         submitted_lanes: 64,
                         emitted_tokens: emitted_for(elected),
@@ -7181,6 +7253,8 @@ mod tests {
                 DpEpSplitRankOutcome {
                     wave_step: step,
                     batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
                     packed: elected_steady,
                     submitted_lanes: 64,
                     emitted_tokens: emitted_for(elected_steady),
@@ -7205,6 +7279,8 @@ mod tests {
                     DpEpSplitRankOutcome {
                         wave_step: step,
                         batch: 64,
+                        token_capacity: 8,
+                        draft_tokens: 7,
                         packed: elected,
                         submitted_lanes: 64,
                         emitted_tokens: emitted_for(elected),
@@ -7216,6 +7292,15 @@ mod tests {
         }
         assert!(saw_refresh, "controller must periodically refresh stale rung timings");
         assert_eq!(ctrl.elect(&bids, step + 1), 182);
+
+        // A different (token_capacity, draft_tokens) ladder with the same batch must stay
+        // isolated and start probing widest-first instead of reusing the (8, 7) calibration.
+        let mut alt_bids = bids.clone();
+        for b in &mut alt_bids {
+            b.token_capacity = 4;
+            b.draft_tokens = 3;
+        }
+        assert_eq!(ctrl.elect(&alt_bids, step + 2), 512);
     }
 
     #[test]
@@ -7265,6 +7350,8 @@ mod tests {
         let active_bid = DpEpSplitMidpointBid {
             eligible: true,
             batch: 4,
+            token_capacity: 8,
+            draft_tokens: 7,
             max_packed: 32,
             submitted_lanes: 4,
             total_ceiling: 32,
@@ -7281,7 +7368,7 @@ mod tests {
             let bid = if rank < 3 {
                 active_bid.clone()
             } else {
-                DpEpSplitMidpointBid::idle(4, 32)
+                DpEpSplitMidpointBid::idle(4, 8, 7, 32)
             };
             handles.push(std::thread::spawn(move || {
                 c.agree_split_verify_causal(rank, &l, bid)
@@ -7297,6 +7384,34 @@ mod tests {
         for (rank, &(step, packed, action)) in results.iter().enumerate() {
             assert_eq!(step, wave_step);
             assert_eq!(packed, agreed_packed);
+            if rank < 3 {
+                assert!(matches!(action, DpEpSplitVerifyAction::Verify(e) if e.packed_token_capacity == 32));
+            } else {
+                assert!(matches!(action, DpEpSplitVerifyAction::ZeroLive { .. }));
+            }
+        }
+
+        // Fallback bids (e.g. > MAX_DP_EP_SPLIT_RUNGS verifiers) must preserve submitted_lanes > 0
+        // so active ranks receive Verify(max_packed) rather than ZeroLive abort mismatch.
+        let mut fb_handles = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let l = ladder.clone();
+            let bid = if rank < 3 {
+                DpEpSplitMidpointBid::fallback(4, 8, 7, 32, 4)
+            } else {
+                DpEpSplitMidpointBid::idle(4, 8, 7, 32)
+            };
+            fb_handles.push(std::thread::spawn(move || {
+                c.agree_split_verify_causal(rank, &l, bid)
+            }));
+        }
+        let fb_results: Vec<_> = fb_handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        for (rank, &(_, packed, action)) in fb_results.iter().enumerate() {
+            assert_eq!(packed, 32);
             if rank < 3 {
                 assert!(matches!(action, DpEpSplitVerifyAction::Verify(e) if e.packed_token_capacity == 32));
             } else {
