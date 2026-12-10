@@ -1532,6 +1532,33 @@ fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
     shutdown
 }
 
+/// Maximum lightweight rank-local state-maintenance steps (`Snapshot`, `Init`, `Restore`,
+/// `Resume`) drained before yielding when a sibling rank is already waiting at the collective
+/// wave barrier. Allowing a small bounded burst lets a completed request's `Snapshot` admit,
+/// `Restore`, and `Resume` its exact-hit replacement (~1 ms total) into the very next
+/// collective decode wave instead of stalling across 3+ full collective waves.
+const MAX_LIGHTWEIGHT_LOCAL_STEPS_WHEN_PEER_WAITING: usize = 8;
+
+/// Maximum wall-clock duration (4 ms) spent draining lightweight rank-local steps while a
+/// sibling rank is waiting at the collective wave barrier. Heavy `Vision` steps always yield
+/// after a single step.
+const MAX_LIGHTWEIGHT_LOCAL_WALL_NS_WHEN_PEER_WAITING: u64 = 4_000_000;
+
+#[inline]
+fn should_yield_before_next_rank_local(
+    peer_waiting: bool,
+    next_kind: GraphKind,
+    local_steps: usize,
+    elapsed_ns: u64,
+) -> bool {
+    if !peer_waiting || local_steps == 0 {
+        return false;
+    }
+    next_kind == GraphKind::Vision
+        || local_steps >= MAX_LIGHTWEIGHT_LOCAL_STEPS_WHEN_PEER_WAITING
+        || elapsed_ns >= MAX_LIGHTWEIGHT_LOCAL_WALL_NS_WHEN_PEER_WAITING
+}
+
 /// Executes one DP-EP rank's serving loop over any [`RankBackend`] (pure Wide mode).
 #[allow(dead_code)]
 pub(super) fn run_dp_ep_rank<B: RankBackend>(
@@ -1884,10 +1911,28 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             }
         }
         // Drain rank-local work (`Snapshot`, `Init`, `Restore`, `Vision`, `Resume`) without
-        // blocking peer ranks. Yield after one local step whenever a peer is already waiting
-        // at the collective wave barrier so local bursts cannot starve collective waves.
+        // blocking peer ranks. Yield after one heavy `Vision` step whenever a peer is waiting at
+        // the collective wave barrier, while allowing a small bounded burst of lightweight state
+        // maintenance (`Snapshot` -> `admit` -> `Restore` -> `Resume`, <= 8 steps and <= 4 ms)
+        // so finished turns immediately admit and re-hydrate replacements into the next decode
+        // wave instead of stalling across multiple collective waves.
         let mut local_steps = 0usize;
+        let mut local_drain_start: Option<Instant> = None;
         while let Some(local_plan) = worker.scheduler.plan_rank_local() {
+            if local_steps > 0 {
+                let elapsed_ns = local_drain_start
+                    .map_or(0, |t0| t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+                if should_yield_before_next_rank_local(
+                    coordinator.any_waiting_at_wave(),
+                    local_plan.kind,
+                    local_steps,
+                    elapsed_ns,
+                ) {
+                    break;
+                }
+            } else {
+                local_drain_start = Some(Instant::now());
+            }
             let graph = crate::model::catalog::select_shape_with_drafts(
                 worker.config,
                 backend.manifest(),
@@ -1900,22 +1945,45 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                 crate::execution::SamplingMode::General,
             )?;
             execute_active_single_phase(worker, backend, coordinator, graph, &local_plan)?;
-            let _ = worker.publish()?;
+            let published = worker.publish()?;
             fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
             local_steps += 1;
-            if coordinator.any_waiting_at_wave() && local_steps >= 1 {
-                break;
-            }
             if worker.stop.load(Ordering::Acquire) {
                 break;
             }
+            if published || local_plan.kind == GraphKind::Snapshot {
+                if let Some(dual) = dual_ingress {
+                    let wide_items = dual.drain_wide_for_rank(rank, coordinator);
+                    if !wide_items.is_empty() {
+                        worker.enqueue(wide_items);
+                    }
+                }
+            }
             match worker.admit()? {
-                std::ops::ControlFlow::Continue(admitted) => progress |= admitted,
+                std::ops::ControlFlow::Continue(admitted) => {
+                    progress |= admitted;
+                    if admitted && worker.publish()? {
+                        if let Some(dual) = dual_ingress {
+                            let wide_items = dual.drain_wide_for_rank(rank, coordinator);
+                            if !wide_items.is_empty() {
+                                worker.enqueue(wide_items);
+                            }
+                        }
+                        if matches!(worker.admit()?, std::ops::ControlFlow::Break(())) {
+                            worker.stop.store(true, Ordering::Release);
+                            coordinator.wake_all();
+                            break;
+                        }
+                    }
+                }
                 std::ops::ControlFlow::Break(()) => {
                     worker.stop.store(true, Ordering::Release);
                     coordinator.wake_all();
                     break;
                 }
+            }
+            if coordinator.any_waiting_at_wave() && local_plan.kind == GraphKind::Vision {
+                break;
             }
         }
 
@@ -7712,6 +7780,221 @@ mod tests {
         drop(senders);
         let _ = gen_stream.events.try_recv();
         assert_eq!(saw_err, 4, "all 4 ranks must unwind cleanly on peer error abort");
+    }
+
+    #[test]
+    fn bounded_local_drain_yield_policy_bounds_lightweight_work_and_guards_vision() {
+        // Without a waiting peer, rank-local draining never yields regardless of kind,
+        // step count, or elapsed time.
+        for kind in [
+            GraphKind::Snapshot,
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Resume,
+            GraphKind::Vision,
+        ] {
+            assert!(!should_yield_before_next_rank_local(false, kind, 0, 0));
+            assert!(!should_yield_before_next_rank_local(
+                false,
+                kind,
+                MAX_LIGHTWEIGHT_LOCAL_STEPS_WHEN_PEER_WAITING * 2,
+                MAX_LIGHTWEIGHT_LOCAL_WALL_NS_WHEN_PEER_WAITING * 10,
+            ));
+            // Always allow the very first local step even when a peer is already waiting.
+            assert!(!should_yield_before_next_rank_local(
+                true,
+                kind,
+                0,
+                MAX_LIGHTWEIGHT_LOCAL_WALL_NS_WHEN_PEER_WAITING * 10,
+            ));
+        }
+
+        // Heavy Vision yields immediately once at least 1 local step has already run.
+        assert!(should_yield_before_next_rank_local(
+            true,
+            GraphKind::Vision,
+            1,
+            0,
+        ));
+
+        // Lightweight maintenance drains up to both the step and wall-time caps.
+        for kind in [
+            GraphKind::Snapshot,
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Resume,
+        ] {
+            assert!(!should_yield_before_next_rank_local(
+                true,
+                kind,
+                1,
+                100_000,
+            ));
+            assert!(!should_yield_before_next_rank_local(
+                true,
+                kind,
+                MAX_LIGHTWEIGHT_LOCAL_STEPS_WHEN_PEER_WAITING - 1,
+                MAX_LIGHTWEIGHT_LOCAL_WALL_NS_WHEN_PEER_WAITING - 1,
+            ));
+            assert!(should_yield_before_next_rank_local(
+                true,
+                kind,
+                MAX_LIGHTWEIGHT_LOCAL_STEPS_WHEN_PEER_WAITING,
+                100_000,
+            ));
+            assert!(should_yield_before_next_rank_local(
+                true,
+                kind,
+                1,
+                MAX_LIGHTWEIGHT_LOCAL_WALL_NS_WHEN_PEER_WAITING,
+            ));
+        }
+    }
+
+    #[test]
+    fn dp4_ep4_bounded_local_drain_completes_restore_resume_while_peer_waits_at_wave() {
+        // Warm an exact-prompt prefix on one rank, then force a peer to hold the collective
+        // wave barrier (`any_waiting_at_wave() == true`) while a replacement exact-hit arrives.
+        // Bounded lightweight local draining must execute both Restore and Resume in one
+        // pre-barrier pass rather than stalling Resume behind an extra collective wave.
+        let (config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let target: Vec<u32> = (0..16).map(|i| 70 + i).chain(std::iter::once(256)).collect();
+
+        let mut senders = Vec::new();
+        let mut threads = Vec::new();
+        for rank in 0..4 {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+            senders.push(tx);
+            let cfg = config.clone();
+            let fe = frontend.clone();
+            let st = stop.clone();
+            let m = metrics.clone();
+            let fm = fleet_metrics.clone();
+            let coord = coordinator.clone();
+            let fab = fabric.clone();
+            let man = manifest.clone();
+            let tgt = target.clone();
+            threads.push(thread::spawn(move || {
+                let scheduler =
+                    configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
+                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 16);
+                worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
+                let mut backend = MockRankBackend::new(rank, man, &cfg, fab, tgt);
+                let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
+                if let Err(err) = &res {
+                    coord.abort(err.clone());
+                }
+                res
+            }));
+        }
+
+        let prompt_tokens: Vec<u32> = (0..43).map(|i| 65 + (i % 26)).collect();
+        // Round 0: populate the exact-prompt checkpoint on its routed rank.
+        let (owner_rank, guard0) = router.route(&prompt_tokens);
+        let (inc0, mut stream0) = make_incoming(
+            plain_prompt(prompt_tokens.clone(), 4, None),
+            metrics.clone(),
+            guard0,
+        );
+        senders[owner_rank].send(vec![inc0]).unwrap();
+        coordinator.wake_all();
+        while let Some(ev) = stream0.events.blocking_recv() {
+            if matches!(ev, GenerationEvent::Finished { .. }) {
+                break;
+            }
+            assert!(!matches!(
+                ev,
+                GenerationEvent::Error(_) | GenerationEvent::AdmissionRejected(_)
+            ));
+        }
+
+        // Round 1: launch an exact-prompt hit on `owner_rank` simultaneously with an active
+        // peer request on a sibling rank so peers contend at the wave barrier.
+        let peer_rank = (owner_rank + 1) % 4;
+        let peer_prompt: Vec<u32> = (0..20).map(|i| 97 + (i % 20)).collect();
+        let (hit_rank, guard1) = router.route(&prompt_tokens);
+        assert_eq!(hit_rank, owner_rank);
+        let (inc1, mut stream1) = make_incoming(
+            plain_prompt(prompt_tokens.clone(), 4, None),
+            metrics.clone(),
+            guard1,
+        );
+        let (_pr, guard_peer) = router.route(&peer_prompt);
+        let (inc_peer, mut stream_peer) = make_incoming(
+            plain_prompt(peer_prompt, 4, None),
+            metrics.clone(),
+            guard_peer,
+        );
+        let launches_before = fabric.launches();
+        senders[peer_rank].send(vec![inc_peer]).unwrap();
+        senders[owner_rank].send(vec![inc1]).unwrap();
+        coordinator.wake_all();
+
+        let mut hit_reused = 0u64;
+        let mut hit_finished = false;
+        while let Some(ev) = stream1.events.blocking_recv() {
+            match ev {
+                GenerationEvent::Finished {
+                    generated_tokens,
+                    reused_prompt_tokens,
+                    ..
+                } => {
+                    assert_eq!(generated_tokens, 4);
+                    hit_reused = reused_prompt_tokens;
+                    hit_finished = true;
+                    break;
+                }
+                GenerationEvent::Error(e) | GenerationEvent::AdmissionRejected(e) => {
+                    panic!("exact-hit request failed: {e}");
+                }
+                _ => {}
+            }
+        }
+        while let Some(ev) = stream_peer.events.blocking_recv() {
+            if matches!(ev, GenerationEvent::Finished { .. }) {
+                break;
+            }
+        }
+        assert!(hit_finished);
+        assert_eq!(hit_reused, prompt_tokens.len() as u64);
+
+        // Verify Restore and Resume ran back-to-back on `owner_rank` without an interleaved
+        // collective ZeroLive/Decode wave between them.
+        let new_owner_launches: Vec<GraphKind> = fabric.launches()[launches_before.len()..]
+            .iter()
+            .filter(|l| l.0 == owner_rank)
+            .map(|l| l.2)
+            .collect();
+        let restore_pos = new_owner_launches
+            .iter()
+            .position(|&k| k == GraphKind::Restore)
+            .expect("exact-hit must execute Restore");
+        assert_eq!(
+            new_owner_launches.get(restore_pos + 1),
+            Some(&GraphKind::Resume),
+            "bounded local drain must run Resume immediately after Restore (got {new_owner_launches:?})"
+        );
+
+        stop.store(true, Ordering::Release);
+        drop(senders);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
     }
 
     #[test]
