@@ -307,6 +307,151 @@ fn plan_decode_shape_rotates_slots_by_last_use_without_starving_high_slots() {
 }
 
 #[test]
+fn plan_single_prefill_guards_standalone_full_main_and_prioritizes_prompt_completion() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_single = |kind: GraphKind, width: usize| GraphDescriptor {
+        name: format!("{kind:?}-1x{width}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    // Catalog with standalone FullMainOnly Prefill(256) + paired Prefill/TerminalPrefill(512),
+    // matching `scheduler()`'s `prefill_chunk_size = 512`.
+    let mut s = scheduler(4, 256, 8);
+    s.prefill_graphs(&[256, 512]).unwrap();
+    s.terminal_prefill_graphs(&[512]).unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    for (kind, width) in [
+        (GraphKind::Prefill, 256),
+        (GraphKind::Prefill, 512),
+        (GraphKind::TerminalPrefill, 512),
+    ] {
+        if !graphs.iter().any(|g| {
+            g.kind == kind
+                && g.batch_capacity == 1
+                && g.token_capacity == width
+                && g.packed_token_capacity == 0
+        }) {
+            graphs.push(make_single(kind, width));
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+
+    // 1. Slot 0 has a 900-token prompt (needs EncoderOnly Prefill(512) since 900 - 512 = 388 > 256);
+    //    Slot 1 has a 180-token prompt fitting standalone FullMainOnly Prefill(256).
+    //    `plan_single_prefill(Prefill, 256)` must select Slot 1 (180 tokens) rather than slicing
+    //    a 256-token sliver off Slot 0.
+    let h_long = s.admit(spec(900, 4)).unwrap();
+    let h_short = s.admit(spec(180, 4)).unwrap();
+    init(&mut s, 1);
+    let summary = s.dp_ep_ready_summary();
+    assert_eq!(summary.ready_encoder_prefill_lanes, 1);
+    assert_eq!(summary.max_encoder_single_prefill_tokens, 512);
+    assert_eq!(summary.ready_terminal_prefill_lanes, 1);
+    assert_eq!(summary.max_terminal_single_prefill_tokens, 180);
+
+    let p256 = s
+        .plan_single_prefill(GraphKind::Prefill, 256)
+        .expect("standalone Prefill(256) must select fitting 180-token prompt");
+    assert_eq!(p256.lanes[0].request, h_short);
+    assert_eq!(p256.lanes[0].tokens, 180);
+
+    // 2. When Slot 1 completes and only Slot 0 (900 tokens) remains, standalone Prefill(256)
+    //    must refuse to slice Slot 0 because larger Prefill(512) covers more work.
+    s.commit(&p256, Fence(2)).unwrap();
+    s.complete(
+        Fence(2),
+        &records(h_short, 2, 180, 1, 7, 1),
+        Default::default(),
+    )
+    .unwrap();
+    assert!(
+        s.plan_single_prefill(GraphKind::Prefill, 256).is_none(),
+        "standalone FullMainOnly Prefill(256) must not chop partial chunks off a 900-token prompt"
+    );
+    let p512 = s
+        .plan_single_prefill(GraphKind::Prefill, 512)
+        .expect("EncoderOnly Prefill(512) must cover the 900-token prompt");
+    assert_eq!(p512.lanes[0].request, h_long);
+    assert_eq!(p512.lanes[0].tokens, 512);
+    // Advance h_long by 512 tokens so `deferred_prefill = true` with 388 tokens remaining, then
+    // verify `deferred_prefill` tail is still rejected by Prefill(256) and uses TerminalPrefill(512).
+    s.commit(&p512, Fence(3)).unwrap();
+    s.complete(
+        Fence(3),
+        &records(h_long, 3, 512, 0, -1, 1),
+        Default::default(),
+    )
+    .unwrap();
+    assert!(s.request(h_long).unwrap().deferred_prefill);
+    assert!(s.plan_single_prefill(GraphKind::Prefill, 256).is_none());
+    let term_tail = s
+        .plan_single_prefill(GraphKind::TerminalPrefill, 512)
+        .expect("deferred_prefill tail must still use TerminalPrefill");
+    assert_eq!(term_tail.lanes[0].request, h_long);
+    assert_eq!(term_tail.lanes[0].tokens, 388);
+    s.cancel(h_long).unwrap();
+    s.cancel(h_short).unwrap();
+
+    // 3. Prompt completion priority: when Slot 0 has a larger non-prompt-completing chunk
+    //    (`prompt = 700`, `work = 512`, `prefers = true` for TerminalPrefill since 700 - 512 <= 256,
+    //    `completes_prompt = false`) and Slot 1 has only a 2-token prompt-completing tail
+    //    (`prompt = 514`, `consumed = 512`, `work = 2`, `completes_prompt = true`),
+    //    `plan_single_prefill` must finish Slot 1 first so it enters Decode immediately.
+    let h_mid = s.admit(spec(700, 4)).unwrap();
+    let h_tail = s.admit(spec(514, 4)).unwrap();
+    init(&mut s, 4);
+    // Advance h_tail by 512 tokens first so only 2 tokens remain before prompt completion.
+    let tail_chunk0 = ScheduledPlan {
+        step: ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 1,
+            token_capacity: 512,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: h_tail,
+                start_position: 0,
+                tokens: 512,
+            }],
+            requires_feedback: true,
+        },
+        ..s.plan_single_prefill(GraphKind::TerminalPrefill, 512).unwrap()
+    };
+    let mut tail_chunk0 = tail_chunk0;
+    tail_chunk0.epochs = vec![s.request(h_tail).unwrap().epoch];
+    s.commit(&tail_chunk0, Fence(5)).unwrap();
+    s.complete(
+        Fence(5),
+        &records(h_tail, 5, 512, 0, -1, 1),
+        Default::default(),
+    )
+    .unwrap();
+
+    let next = s
+        .plan_single_prefill(GraphKind::TerminalPrefill, 512)
+        .expect("expected TerminalPrefill plan");
+    assert_eq!(
+        next.lanes[0].request, h_tail,
+        "2-token prompt-completing tail must beat larger non-prompt-completing chunk on {h_mid:?}"
+    );
+    assert_eq!(next.lanes[0].tokens, 2);
+}
+
+
+#[test]
 fn multi_chunk_deferred_prefill_stays_encoder_only_until_terminal_chunk() {
     use crate::execution::{GraphDescriptor, SamplingMode};
 

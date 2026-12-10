@@ -133,10 +133,12 @@ pub(crate) struct DpEpCatalog {
     /// True when the wide catalog contains at least one packed `Prefill` graph with no
     /// matching wide packed `TerminalPrefill` twin of the same `(B, W, P)` geometry.
     pub has_standalone_packed_prefill: bool,
-    /// Pre-sorted wide single-lane `Prefill` graph indices ascending by `(token_capacity, index)`.
-    pub single_prefill_indices: Vec<usize>,
-    /// Pre-sorted wide single-lane `TerminalPrefill` graph indices ascending by `(token_capacity, index)`.
-    pub single_terminal_prefill_indices: Vec<usize>,
+    /// Pre-sorted wide single-lane `FullMainOnly` prefill graph indices (`TerminalPrefill`
+    /// and standalone `Prefill` with no terminal twin) ascending by `(token_capacity, index)`.
+    pub single_full_main_prefill_indices: Vec<usize>,
+    /// Pre-sorted wide single-lane `EncoderOnly` prefill graph indices (`Prefill` with a
+    /// matching `TerminalPrefill` twin) ascending by `(token_capacity, index)`.
+    pub single_encoder_prefill_indices: Vec<usize>,
     /// Wide packed `Prefill` graph indices (`batch_capacity >= 2`).
     pub packed_prefill_indices: Vec<usize>,
     /// Wide packed `TerminalPrefill` graph indices (`batch_capacity >= 2`).
@@ -293,8 +295,8 @@ impl DpEpCatalog {
             .min_by_key(|g| (g.effective_tokens, g.batch_capacity, g.index))
             .map(|g| g.index);
 
-        let mut single_prefill_indices = Vec::new();
-        let mut single_terminal_prefill_indices = Vec::new();
+        let mut single_full_main_prefill_indices = Vec::new();
+        let mut single_encoder_prefill_indices = Vec::new();
         let mut packed_prefill_indices = Vec::new();
         let mut packed_terminal_prefill_indices = Vec::new();
         let mut decode_indices = Vec::new();
@@ -306,12 +308,19 @@ impl DpEpCatalog {
             }
             match g.kind {
                 GraphKind::Prefill if g.packed_prefill => packed_prefill_indices.push(g.index),
-                GraphKind::Prefill if g.batch_capacity == 1 => single_prefill_indices.push(g.index),
                 GraphKind::TerminalPrefill if g.packed_prefill => {
                     packed_terminal_prefill_indices.push(g.index);
                 }
-                GraphKind::TerminalPrefill if g.batch_capacity == 1 => {
-                    single_terminal_prefill_indices.push(g.index);
+                GraphKind::Prefill | GraphKind::TerminalPrefill if g.batch_capacity == 1 => {
+                    match g.collective_class {
+                        CollectiveClass::FullMainOnly => {
+                            single_full_main_prefill_indices.push(g.index);
+                        }
+                        CollectiveClass::EncoderOnly => {
+                            single_encoder_prefill_indices.push(g.index);
+                        }
+                        _ => {}
+                    }
                 }
                 GraphKind::Decode => decode_indices.push(g.index),
                 GraphKind::Speculative => {
@@ -323,8 +332,8 @@ impl DpEpCatalog {
                 _ => {}
             }
         }
-        single_prefill_indices.sort_by_key(|&idx| (graphs[idx].token_capacity, idx));
-        single_terminal_prefill_indices.sort_by_key(|&idx| (graphs[idx].token_capacity, idx));
+        single_full_main_prefill_indices.sort_by_key(|&idx| (graphs[idx].token_capacity, idx));
+        single_encoder_prefill_indices.sort_by_key(|&idx| (graphs[idx].token_capacity, idx));
         width_one_speculative_indices.sort_by_key(|&idx| (graphs[idx].batch_capacity, idx));
 
         let has_standalone_packed_prefill = packed_prefill_indices.iter().any(|&idx| {
@@ -349,8 +358,8 @@ impl DpEpCatalog {
             zero_live_full_main,
             zero_live_encoder,
             has_standalone_packed_prefill,
-            single_prefill_indices,
-            single_terminal_prefill_indices,
+            single_full_main_prefill_indices,
+            single_encoder_prefill_indices,
             packed_prefill_indices,
             packed_terminal_prefill_indices,
             decode_indices,
@@ -367,10 +376,10 @@ impl DpEpCatalog {
         &self.graphs[index]
     }
 
-    pub fn single_prefill_indices_for(&self, kind: GraphKind) -> &[usize] {
-        match kind {
-            GraphKind::Prefill => &self.single_prefill_indices,
-            GraphKind::TerminalPrefill => &self.single_terminal_prefill_indices,
+    pub fn single_prefill_indices_for_class(&self, class: CollectiveClass) -> &[usize] {
+        match class {
+            CollectiveClass::FullMainOnly => &self.single_full_main_prefill_indices,
+            CollectiveClass::EncoderOnly => &self.single_encoder_prefill_indices,
             _ => &[],
         }
     }
@@ -3553,8 +3562,8 @@ mod tests {
         assert!(!catalog.graph(catalog.zero_live_encoder.unwrap()).is_narrow);
         assert_eq!(catalog.smallest_width_one_for(1), Some(7));
         for slice in [
-            &catalog.single_prefill_indices,
-            &catalog.single_terminal_prefill_indices,
+            &catalog.single_full_main_prefill_indices,
+            &catalog.single_encoder_prefill_indices,
             &catalog.packed_prefill_indices,
             &catalog.packed_terminal_prefill_indices,
             &catalog.decode_indices,

@@ -2255,22 +2255,41 @@ fn select_best_prefill_proposal_family(
         }
     }
 
-    // 2. Single-lane prefill: check TerminalPrefill and Prefill using pre-sorted
-    //    catalog indices. ScoredPrefill is rejected at DP-EP admission because
-    //    zero-live idle peers do not stage prompt_target_tokens.
-    let kinds: &[GraphKind] =
-        if summary.ready_terminal_prefill_lanes > 0 && summary.ready_encoder_prefill_lanes == 0 {
-            &[GraphKind::TerminalPrefill, GraphKind::Prefill]
-        } else if summary.ready_encoder_prefill_lanes > 0
-            && summary.ready_terminal_prefill_lanes == 0
-        {
-            &[GraphKind::Prefill, GraphKind::TerminalPrefill]
+    // 2. Single-lane prefill: partition candidates by collective class (`FullMainOnly`,
+    //    which includes both `TerminalPrefill` and standalone `Prefill` shapes with no
+    //    terminal twin, versus `EncoderOnly` `Prefill` shapes). ScoredPrefill is rejected
+    //    at DP-EP admission because zero-live idle peers do not stage prompt_target_tokens.
+    let classes: &[(crate::execution::CollectiveClass, usize)] =
+        if summary.ready_encoder_prefill_lanes > 0 && summary.ready_terminal_prefill_lanes == 0 {
+            &[
+                (
+                    crate::execution::CollectiveClass::EncoderOnly,
+                    summary.max_encoder_single_prefill_tokens,
+                ),
+                (
+                    crate::execution::CollectiveClass::FullMainOnly,
+                    summary.max_terminal_single_prefill_tokens,
+                ),
+            ]
         } else {
-            &[GraphKind::TerminalPrefill, GraphKind::Prefill]
+            &[
+                (
+                    crate::execution::CollectiveClass::FullMainOnly,
+                    summary.max_terminal_single_prefill_tokens,
+                ),
+                (
+                    crate::execution::CollectiveClass::EncoderOnly,
+                    summary.max_encoder_single_prefill_tokens,
+                ),
+            ]
         };
 
-    let target_tokens = summary.max_single_prefill_tokens;
-    for &kind in kinds {
+    for &(class, class_target_tokens) in classes {
+        let target_tokens = if class_target_tokens > 0 {
+            class_target_tokens
+        } else {
+            summary.max_single_prefill_tokens
+        };
         let mut narrow_single: Vec<usize> = if narrow {
             catalog
                 .narrow_indices
@@ -2278,7 +2297,11 @@ fn select_best_prefill_proposal_family(
                 .copied()
                 .filter(|&idx| {
                     let g = &catalog.graphs[idx];
-                    g.kind == kind && g.batch_capacity == 1 && !g.packed_prefill
+                    g.kind.is_prefill()
+                        && g.kind != GraphKind::ScoredPrefill
+                        && g.batch_capacity == 1
+                        && !g.packed_prefill
+                        && g.collective_class == class
                 })
                 .collect()
         } else {
@@ -2290,7 +2313,7 @@ fn select_best_prefill_proposal_family(
         let indices = if narrow {
             narrow_single.as_slice()
         } else {
-            catalog.single_prefill_indices_for(kind)
+            catalog.single_prefill_indices_for_class(class)
         };
         if indices.is_empty() {
             continue;
@@ -2310,7 +2333,7 @@ fn select_best_prefill_proposal_family(
         let mut best: Option<(usize, usize, usize, ScheduledPlan)> = None;
         if let Some(plan) = worker
             .scheduler
-            .plan_single_prefill(kind, probe_info.token_capacity)
+            .plan_single_prefill(probe_info.kind, probe_info.token_capacity)
         {
             let work = plan.lanes[0].tokens;
             if work >= target_tokens.min(probe_info.token_capacity) {
@@ -2331,7 +2354,10 @@ fn select_best_prefill_proposal_family(
                 continue;
             }
             let info = &catalog.graphs[idx];
-            if let Some(plan) = worker.scheduler.plan_single_prefill(kind, info.token_capacity) {
+            if let Some(plan) = worker
+                .scheduler
+                .plan_single_prefill(info.kind, info.token_capacity)
+            {
                 let work = plan.lanes[0].tokens;
                 if best.as_ref().is_none_or(|&(best_pos, _, best_work, _)| {
                     work > best_work || (work == best_work && pos < best_pos)
@@ -6228,7 +6254,7 @@ mod tests {
         let (config, manifest, frontend) = dp_ep_test_config_and_manifest();
         let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
         assert!(
-            !catalog.single_prefill_indices.is_empty(),
+            !catalog.single_full_main_prefill_indices.is_empty(),
             "precomputed single prefill indices must be populated"
         );
         assert!(
@@ -6778,8 +6804,8 @@ mod tests {
             zero_live_full_main: Some(0),
             zero_live_encoder: None,
             has_standalone_packed_prefill: false,
-            single_prefill_indices: vec![],
-            single_terminal_prefill_indices: vec![],
+            single_full_main_prefill_indices: vec![],
+            single_encoder_prefill_indices: vec![],
             packed_prefill_indices: vec![],
             packed_terminal_prefill_indices: vec![],
             decode_indices: vec![],
@@ -8610,8 +8636,8 @@ mod tests {
             zero_live_full_main: None,
             zero_live_encoder: None,
             has_standalone_packed_prefill: false,
-            single_prefill_indices: vec![],
-            single_terminal_prefill_indices: vec![],
+            single_full_main_prefill_indices: vec![],
+            single_encoder_prefill_indices: vec![],
             packed_prefill_indices: vec![],
             packed_terminal_prefill_indices: vec![],
             decode_indices: vec![],
@@ -8633,6 +8659,127 @@ mod tests {
             Some(1),
             "when want_tokens exceeds all packed caps, must fall back to largest p=16"
         );
+    }
+
+    #[test]
+    fn dp4_ep4_standalone_prefill_selects_smaller_bucket_and_captures_endpoints() {
+        let (mut config, mut manifest, frontend) = dual_catalog_fixture(2);
+        // Remove packed prefill graphs to mirror a single-lane catalog with standalone
+        // `prefill128` / `narrow-prefill128` (FullMainOnly) + paired `prefill256`/`terminal_prefill256`.
+        manifest
+            .graphs
+            .retain(|g| !(g.kind.is_prefill() && g.batch_capacity > 1));
+        config
+            .contract
+            .graphs
+            .retain(|g| manifest.graphs.iter().any(|mg| mg.name == g.graph));
+        config.limits.pages = 128;
+        config.limits.snapshots = 16;
+
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(config, manifest, frontend, fabric.clone(), Vec::new());
+
+        // 1. Narrow mode: a 90-token prompt (<= 128) must select standalone `narrow-prefill128`
+        //    rather than overshooting to `narrow-terminal_prefill256`.
+        let narrow_prompt: Vec<u32> = (0..90).map(|i| 65 + (i % 40)).collect();
+        fabric.clear_launches();
+        let (inc1, s1) =
+            make_dual_incoming(plain_prompt(narrow_prompt.clone(), 2, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc1]).unwrap();
+        coordinator.wake_all();
+        let (toks1, _, _, _) = drain_generation(s1);
+        assert_eq!(toks1.len(), 2);
+        let narrow_prefill_names: Vec<String> = fabric
+            .launches()
+            .into_iter()
+            .filter(|(rank, _, kind, _, live)| *rank == 0 && kind.is_prefill() && *live > 0)
+            .map(|(_, name, _, _, _)| name)
+            .collect();
+        assert!(
+            narrow_prefill_names
+                .iter()
+                .all(|name| name == "narrow-prefill128"),
+            "expected standalone narrow-prefill128 for 90-token prompt, got {narrow_prefill_names:?}"
+        );
+
+        // Once narrow-prefill128 has executed and measured its predictor, a second <=128-token
+        // prompt captures its endpoint without skipping for unknown cost, and its replay hits
+        // exact full-prompt reuse via narrow-resume with zero prefill waves.
+        let unknown_cost_skips = || -> u64 {
+            metrics
+                .render()
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("flare_checkpoint_skips_total{reason=\"unknown_cost\"} ")
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        };
+        let narrow_prompt2: Vec<u32> = (0..96).map(|i| 110 + (i % 40)).collect();
+        let unknown_before = unknown_cost_skips();
+        let (inc2, s2) =
+            make_dual_incoming(plain_prompt(narrow_prompt2.clone(), 2, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc2]).unwrap();
+        coordinator.wake_all();
+        let _ = drain_generation(s2);
+        assert_eq!(
+            unknown_cost_skips(),
+            unknown_before,
+            "narrow-prefill128 predictor must be populated after first run"
+        );
+        fabric.clear_launches();
+        let (inc2_rep, s2_rep) =
+            make_dual_incoming(plain_prompt(narrow_prompt2, 2, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc2_rep]).unwrap();
+        coordinator.wake_all();
+        let (_, reused2, _, _) = drain_generation(s2_rep);
+        assert_eq!(reused2, 96);
+        assert!(
+            fabric
+                .launches()
+                .iter()
+                .all(|(_, _, kind, _, live)| !(kind.is_prefill() && *live > 0)),
+            "exact endpoint replay must use narrow-resume without re-running prefill"
+        );
+
+        // 2. Wide mode: burst 4 distinct 90-token prompts (> narrow_lanes = 2); every rank must
+        //    execute standalone `prefill128` rather than `terminal_prefill256`.
+        fabric.clear_launches();
+        let mut wide_batch = Vec::new();
+        let mut wide_streams = Vec::new();
+        for idx in 0..4u32 {
+            let prompt: Vec<u32> = (0..90).map(|i| 40 + idx * 30 + (i % 25)).collect();
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt, 2, None), metrics.clone());
+            wide_batch.push(inc);
+            wide_streams.push(s);
+        }
+        dual_ingress.try_enqueue(wide_batch).unwrap();
+        coordinator.wake_all();
+        for s in wide_streams {
+            let (toks, _, _, _) = drain_generation(s);
+            assert_eq!(toks.len(), 2);
+        }
+        let wide_prefill_names: Vec<String> = fabric
+            .launches()
+            .into_iter()
+            .filter(|(_, _, kind, is_narrow, live)| !*is_narrow && kind.is_prefill() && *live > 0)
+            .map(|(_, name, _, _, _)| name)
+            .collect();
+        assert!(
+            !wide_prefill_names.is_empty()
+                && wide_prefill_names.iter().all(|name| name == "prefill128"),
+            "expected standalone wide prefill128 for 90-token prompts, got {wide_prefill_names:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
     }
 
     #[test]

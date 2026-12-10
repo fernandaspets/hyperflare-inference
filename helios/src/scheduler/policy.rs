@@ -25,6 +25,8 @@ pub struct DpEpReadySummary {
     pub ready_terminal_prefill_tokens: usize,
     pub ready_scored_prefill_lanes: usize,
     pub max_single_prefill_tokens: usize,
+    pub max_encoder_single_prefill_tokens: usize,
+    pub max_terminal_single_prefill_tokens: usize,
 }
 
 pub(super) struct PackedCohort {
@@ -3290,10 +3292,14 @@ impl RequestScheduler {
                         summary.ready_encoder_prefill_lanes += 1;
                         summary.ready_encoder_prefill_tokens =
                             summary.ready_encoder_prefill_tokens.saturating_add(work);
+                        summary.max_encoder_single_prefill_tokens =
+                            summary.max_encoder_single_prefill_tokens.max(work);
                     } else {
                         summary.ready_terminal_prefill_lanes += 1;
                         summary.ready_terminal_prefill_tokens =
                             summary.ready_terminal_prefill_tokens.saturating_add(work);
+                        summary.max_terminal_single_prefill_tokens =
+                            summary.max_terminal_single_prefill_tokens.max(work);
                     }
                 }
                 _ => {}
@@ -3600,7 +3606,11 @@ impl RequestScheduler {
         } else {
             GraphKind::Prefill
         };
-        let mut best: Option<(bool, usize, usize)> = None;
+        let mut best: Option<(bool, bool, usize, usize)> = None;
+        let is_standalone_full_main = kind == GraphKind::Prefill
+            && !self.terminal_prefill_catalog.is_empty()
+            && !self.is_non_terminal_prefill(kind, capacity);
+        let max_prefill_cap = self.prefill_catalog.last().copied().unwrap_or(0);
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry.request.as_ref().filter(|r| {
                 self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
@@ -3620,20 +3630,36 @@ impl RequestScheduler {
             {
                 continue;
             }
+            let next_stop = cut
+                .unwrap_or(r.prompt_tokens)
+                .min(r.prefill_limit())
+                .min(r.prompt_tokens) as u64;
+            let completes_stop = through >= next_stop;
+            let completes_prompt = through >= r.prompt_tokens as u64;
             let terminal_only = self.prefill_requires_terminal_completion(r, cut);
             let resolved = self.resolve_prefill_kind(r, capacity, work, cut);
             if kind == GraphKind::Prefill && (terminal_only || resolved != GraphKind::Prefill) {
                 continue;
             }
+            // Standalone FullMainOnly `Prefill` shapes (for example, `prefill256` with no
+            // `terminal_prefill256` twin) serve stops that fit their capacity instead of
+            // slicing partial slivers off longer prompts covered by larger `EncoderOnly` graphs.
+            if is_standalone_full_main
+                && !completes_stop
+                && max_prefill_cap > capacity
+                && self.prefill_work_through(r, max_prefill_cap, cut) > work
+            {
+                continue;
+            }
             let prefers = resolved == kind || (kind == GraphKind::TerminalPrefill && terminal_only);
-            if best.is_none_or(|(b_pref, b_work, b_slot)| {
-                (prefers, work, std::cmp::Reverse(slot))
-                    > (b_pref, b_work, std::cmp::Reverse(b_slot))
+            if best.is_none_or(|(b_pref, b_complete, b_work, b_slot)| {
+                (prefers, completes_prompt, work, std::cmp::Reverse(slot))
+                    > (b_pref, b_complete, b_work, std::cmp::Reverse(b_slot))
             }) {
-                best = Some((prefers, work, slot));
+                best = Some((prefers, completes_prompt, work, slot));
             }
         }
-        let (_, work, slot) = best?;
+        let (_, _, work, slot) = best?;
         let r = self.slots[slot].request.as_ref().unwrap();
         let step = ScheduledStep {
             draft_tokens: 0,
