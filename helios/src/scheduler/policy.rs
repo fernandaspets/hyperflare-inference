@@ -11,6 +11,11 @@ use super::{
     *,
 };
 
+/// Wait duration without forward progress after which a queued prefill request is
+/// promoted ahead of fresh unaged arrivals in FIFO admission order so shorter
+/// incoming turns cannot starve longer prompts indefinitely.
+const PACKED_PREFILL_STARVATION_AGE_NS: u64 = 2_000_000_000;
+
 /// Snapshot of ready collective work on one rank for DP-EP wave proposals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DpEpReadySummary {
@@ -3666,7 +3671,15 @@ impl RequestScheduler {
         } else {
             GraphKind::Prefill
         };
-        let mut best: Option<(bool, bool, bool, usize, usize)> = None;
+        let mut best: Option<(
+            bool,
+            bool,
+            bool,
+            std::cmp::Reverse<u64>,
+            bool,
+            usize,
+            usize,
+        )> = None;
         let is_standalone_full_main = kind == GraphKind::Prefill
             && !self.terminal_prefill_catalog.is_empty()
             && !self.is_non_terminal_prefill(kind, capacity);
@@ -3716,14 +3729,44 @@ impl RequestScheduler {
             // unstarted request so a shared-prefix leader reaches its checkpoint cut and
             // unlocks late-prefix rebinding for waiting peers without redundant prefill.
             let in_progress = r.scheduled_consumed > r.prefix_tokens;
-            if best.is_none_or(|(b_pref, b_complete, b_prog, b_work, b_slot)| {
-                (prefers, completes_prompt, in_progress, work, std::cmp::Reverse(slot))
-                    > (b_pref, b_complete, b_prog, b_work, std::cmp::Reverse(b_slot))
-            }) {
-                best = Some((prefers, completes_prompt, in_progress, work, slot));
+            let aged = self
+                .now_ns
+                .saturating_sub(r.accounting.last_progress_ns)
+                >= PACKED_PREFILL_STARVATION_AGE_NS;
+            let age_order = std::cmp::Reverse(if aged { r.admission_order } else { 0 });
+            if best.is_none_or(
+                |(b_pref, b_prog, b_aged, b_order, b_complete, b_work, b_slot)| {
+                    (
+                        prefers,
+                        in_progress,
+                        aged,
+                        age_order,
+                        completes_prompt,
+                        work,
+                        std::cmp::Reverse(slot),
+                    ) > (
+                        b_pref,
+                        b_prog,
+                        b_aged,
+                        b_order,
+                        b_complete,
+                        b_work,
+                        std::cmp::Reverse(b_slot),
+                    )
+                },
+            ) {
+                best = Some((
+                    prefers,
+                    in_progress,
+                    aged,
+                    age_order,
+                    completes_prompt,
+                    work,
+                    slot,
+                ));
             }
         }
-        let (_, _, _, work, slot) = best?;
+        let (_, _, _, _, _, work, slot) = best?;
         let r = self.slots[slot].request.as_ref().unwrap();
         let step = ScheduledStep {
             draft_tokens: 0,
@@ -3824,7 +3867,7 @@ impl RequestScheduler {
         );
         let need_scope = self.checkpoint_selections.borrow().is_none();
         let _checkpoint_selections = need_scope.then(|| self.checkpoint_planning_scope());
-        let mut candidates: Vec<(bool, bool, usize, usize)> = Vec::new();
+        let mut candidates: Vec<(bool, bool, bool, u64, usize, usize)> = Vec::new();
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry.request.as_ref().filter(|r| {
                 self.eligible(r)
@@ -3862,20 +3905,35 @@ impl RequestScheduler {
                 _ => false,
             };
             let in_progress = r.scheduled_consumed > r.prefix_tokens;
-            candidates.push((prefers, in_progress, max_work, slot));
+            let aged = self
+                .now_ns
+                .saturating_sub(r.accounting.last_progress_ns)
+                >= PACKED_PREFILL_STARVATION_AGE_NS;
+            candidates.push((prefers, in_progress, aged, r.admission_order, max_work, slot));
         }
         if candidates.is_empty() {
             return None;
         }
-        candidates.sort_by_key(|&(prefers, in_progress, max_work, slot)| {
-            (!prefers, !in_progress, max_work, slot)
+        candidates.sort_by_key(|&(prefers, in_progress, aged, admission_order, max_work, slot)| {
+            (
+                !prefers,
+                !in_progress,
+                !aged,
+                if aged {
+                    admission_order
+                } else {
+                    max_work as u64
+                },
+                max_work,
+                slot,
+            )
         });
         let mut remaining = packed_token_capacity;
         let mut lanes = Vec::with_capacity(batch_capacity.min(candidates.len()));
         let mut epochs = Vec::with_capacity(batch_capacity.min(candidates.len()));
         let page_tokens = self.capabilities.page_tokens as u64;
         let mut pending_cut_keys: Vec<(u64, crate::cache::PrefixKey)> = Vec::new();
-        for (_, _, _, slot) in candidates {
+        for (_, _, _, _, _, slot) in candidates {
             if lanes.len() >= batch_capacity || remaining == 0 {
                 break;
             }

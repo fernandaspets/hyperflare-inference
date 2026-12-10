@@ -1614,3 +1614,88 @@ fn wave_checkpoint_planning_scope_shares_selections_and_avoids_proposal_pool_clo
         "proposal-only packed prefill must not run multi-lane SnapshotQuotePool"
     );
 }
+
+#[test]
+fn packed_and_single_prefill_promote_starved_longer_prompts_in_fifo_order() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    let mut sched = scheduler(4, 256, 8);
+    sched.prefill_graphs(&[256, 512]).unwrap();
+    sched.terminal_prefill_graphs(&[256, 512]).unwrap();
+    sched
+        .packed_prefill_graphs(&[
+            (GraphKind::Prefill, 4, 256, 256),
+            (GraphKind::TerminalPrefill, 4, 256, 256),
+        ])
+        .unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 1, 256, 0));
+    graphs.push(make_graph(GraphKind::Prefill, 4, 256, 256));
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 4, 256, 256));
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    // Admit two longer prompts at t = 0 and a fresh short prompt at t = 1.0 s.
+    let mut long_a_spec = spec(220, 4);
+    long_a_spec.prompt = (0..220u32).map(|t| 10_000 + t).collect();
+    let long_a = sched.admit(long_a_spec).unwrap();
+
+    let mut long_b_spec = spec(200, 4);
+    long_b_spec.prompt = (0..200u32).map(|t| 20_000 + t).collect();
+    let _long_b = sched.admit(long_b_spec).unwrap();
+
+    sched.advance_to(1_000_000_000).unwrap();
+    let mut short_spec = spec(64, 4);
+    short_spec.prompt = (0..64u32).map(|t| 30_000 + t).collect();
+    let short_fresh = sched.admit(short_spec).unwrap();
+
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+
+    // Before the 2.0 s starvation age threshold (at t = 1.5 s), SJF still packs the
+    // shortest prompt (`short_fresh`, 64 tok) first.
+    sched.advance_to(1_500_000_000).unwrap();
+    let sjf = sched
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 256, 256)
+        .unwrap();
+    assert_eq!(
+        sjf.lanes[0].request, short_fresh,
+        "below starvation threshold, packed prefill must preserve SJF order"
+    );
+
+    // Once `long_a` and `_long_b` reach 2.0 s wait without progress (t = 2.1 s), while
+    // `short_fresh` has waited only 1.1 s, the oldest starved prompt (`long_a`, admitted
+    // before `_long_b`) must jump ahead of both `short_fresh` and `_long_b` in FIFO order.
+    sched.advance_to(2_100_000_000).unwrap();
+    let aged_packed = sched
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 256, 256)
+        .unwrap();
+    assert_eq!(
+        aged_packed.lanes[0].request, long_a,
+        "aged prompt must preempt fresh short arrival in FIFO admission order"
+    );
+    let aged_single = sched
+        .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+        .unwrap();
+    assert_eq!(
+        aged_single.lanes[0].request, long_a,
+        "single-lane prefill must also promote the oldest aged prompt first"
+    );
+}
