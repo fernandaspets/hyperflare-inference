@@ -670,6 +670,7 @@ impl Shared {
             context,
             device,
             storage,
+            false,
             cache_bytes,
             workers,
             resident_scales,
@@ -689,6 +690,7 @@ impl Shared {
         context: usize,
         device: i32,
         storage: Storage,
+        map_weights: bool,
         cache_bytes: u64,
         workers: usize,
         resident_scales: bool,
@@ -697,7 +699,7 @@ impl Shared {
         progress: Option<&Phase>,
         shared_planes: &ResidentPlanes,
     ) -> Result<Arc<Self>> {
-        if storage == Storage::Ram && cache_bytes != 0 {
+        if (storage == Storage::Ram || map_weights) && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
         let index = Arc::new(index);
@@ -717,10 +719,11 @@ impl Shared {
                 let rows = max_tokens
                     .checked_mul(table.heads)
                     .ok_or("embedding row capacity exceeds host range")?;
-                reader::Reader::from_files_sharing(
+                reader::Reader::from_files_sharing_mapped(
                     files,
                     &table.planes,
                     storage == Storage::Ram,
+                    map_weights,
                     budget,
                     rows,
                     stats.clone(),

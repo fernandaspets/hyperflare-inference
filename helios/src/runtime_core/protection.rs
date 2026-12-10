@@ -571,6 +571,16 @@ impl super::payload::Files for FilesRef {
             FilesRef::Payload(source) => super::payload::Files::release_page_cache(source),
         }
     }
+    fn release_page_cache_except(&self, skip: &std::collections::BTreeSet<usize>) {
+        match self {
+            FilesRef::Legacy(archive) => {
+                super::payload::Files::release_page_cache_except(archive, skip)
+            }
+            FilesRef::Payload(source) => {
+                super::payload::Files::release_page_cache_except(source, skip)
+            }
+        }
+    }
     fn direct_files(&self) -> Box<dyn Iterator<Item = Result<Arc<File>>> + '_> {
         match self {
             FilesRef::Legacy(archive) => super::payload::Files::direct_files(archive),
@@ -2269,6 +2279,26 @@ impl super::payload::Files for PayloadSource {
     fn release_page_cache(&self) {
         for file in self.unique_files() {
             crate::os::release_page_cache(file);
+        }
+    }
+    fn release_page_cache_except(&self, skip: &std::collections::BTreeSet<usize>) {
+        if skip.is_empty() {
+            self.release_page_cache();
+            return;
+        }
+        let skipped: std::collections::HashSet<*const File> = self
+            .files
+            .values()
+            .enumerate()
+            .filter_map(|(idx, payload)| {
+                skip.contains(&idx)
+                    .then_some(Arc::as_ptr(&payload.file))
+            })
+            .collect();
+        for file in self.unique_files() {
+            if !skipped.contains(&(file as *const File)) {
+                crate::os::release_page_cache(file);
+            }
         }
     }
     fn direct_files(&self) -> Box<dyn Iterator<Item = Result<Arc<File>>> + '_> {
