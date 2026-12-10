@@ -3339,7 +3339,8 @@ impl<'a> Worker<'a> {
             .progress(prefill, owned_generated, accepted, draft_rounds,
                 verification_drafts, verification_rounds);
         if record_step_metrics {
-            self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
+            self.metrics
+                .replay_completed_for_kind(kind, completed_at_ns, completion.timing, prefill);
         }
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
