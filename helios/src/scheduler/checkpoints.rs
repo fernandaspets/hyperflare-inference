@@ -8,13 +8,28 @@
 
 use super::*;
 
-pub(super) type SelectionCache = HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>;
+#[derive(Default)]
+pub(super) struct SelectionCache {
+    pub(super) selections: HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>,
+    pub(super) readonly_snapshots: Option<cache_memory::ReadonlySnapshotIndex>,
+}
 
-pub(super) struct PlanningScope<'a>(&'a std::cell::RefCell<Option<SelectionCache>>);
+/// Scoped immutable planning cache bound to `&RequestScheduler`.
+///
+/// Re-entrant: nested calls to [`RequestScheduler::checkpoint_planning_scope`] reuse the
+/// active outer cache (sharing both checkpoint selections and the read-only snapshot prefix
+/// index across multi-candidate packed-prefill evaluation) and clear it when the outermost
+/// guard drops.
+pub struct PlanningScope<'a> {
+    cache: &'a std::cell::RefCell<Option<SelectionCache>>,
+    owns_scope: bool,
+}
 
 impl Drop for PlanningScope<'_> {
     fn drop(&mut self) {
-        *self.0.borrow_mut() = None;
+        if self.owns_scope {
+            *self.cache.borrow_mut() = None;
+        }
     }
 }
 
@@ -175,9 +190,16 @@ impl LiveRequest {
 }
 
 impl RequestScheduler {
-    pub(super) fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
-        *self.checkpoint_selections.borrow_mut() = Some(HashMap::new());
-        PlanningScope(&self.checkpoint_selections)
+    pub fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
+        let mut slot = self.checkpoint_selections.borrow_mut();
+        let owns_scope = slot.is_none();
+        if owns_scope {
+            *slot = Some(SelectionCache::default());
+        }
+        PlanningScope {
+            cache: &self.checkpoint_selections,
+            owns_scope,
+        }
     }
     pub(super) fn revoke_unused_anchor_guards(&mut self) -> bool {
         let handle = self
@@ -572,13 +594,15 @@ impl RequestScheduler {
             .checkpoint_selections
             .borrow()
             .as_ref()
-            .and_then(|cache| cache.get(&(request.handle, quote_storage)))
+            .and_then(|cache| cache.selections.get(&(request.handle, quote_storage)))
         {
             return value.clone();
         }
         let selection = self.checkpoint_selection_uncached(request, quote_storage);
         if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
-            cache.insert((request.handle, quote_storage), selection.clone());
+            cache
+                .selections
+                .insert((request.handle, quote_storage), selection.clone());
         }
         selection
     }
@@ -1255,6 +1279,7 @@ impl RequestScheduler {
         plans: &[CapturePlan],
         fence: Fence,
     ) -> Result<()> {
+        let mut commit_index: Option<cache_memory::ReadonlySnapshotIndex> = None;
         for plan in plans {
             let handle = plan.handle;
             let mut accounting = plan.accounting.clone();
@@ -1288,10 +1313,12 @@ impl RequestScheduler {
                         role: cut.role,
                         consumed_tokens: cut.endpoint as u64,
                     };
-                    quote = self.quote_snapshots(1, 0, rank);
+                    quote = self.quote_snapshots_with_index(&mut commit_index, 1, 1, 0, rank, None);
                 }
                 if let Some(quote) = quote {
-                    if let Some(mut rows) = self.apply_snapshot_quote(&quote)? {
+                    if let Some(mut rows) =
+                        self.apply_snapshot_quote_with_index(&mut commit_index, &quote)?
+                    {
                         if plan.reserve_guard {
                             let guard = rows.remove(0);
                             self.request_mut(handle)?.anchor_guard = Some(guard);
@@ -1309,8 +1336,12 @@ impl RequestScheduler {
                     role: RetentionRole::Anchor,
                     consumed_tokens: plan.anchor as u64,
                 };
-                if let Some(quote) = self.quote_snapshots(1, 0, rank) {
-                    if let Some(rows) = self.apply_snapshot_quote(&quote)? {
+                if let Some(quote) =
+                    self.quote_snapshots_with_index(&mut commit_index, 1, 1, 0, rank, None)
+                {
+                    if let Some(rows) =
+                        self.apply_snapshot_quote_with_index(&mut commit_index, &quote)?
+                    {
                         self.request_mut(handle)?.anchor_guard = rows.first().copied();
                     }
                 }
@@ -1439,9 +1470,17 @@ impl RequestScheduler {
             consumed_tokens: request.consumed_tokens,
         };
         let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
-        let quote = self.quote_snapshots_with_budget(1, 0, rank, Some(gain_tokens));
+        let mut quote_index = None;
+        let quote = self.quote_snapshots_with_index(
+            &mut quote_index,
+            1,
+            1,
+            0,
+            rank,
+            Some(gain_tokens),
+        );
         let rows = match quote {
-            Some(quote) => self.apply_snapshot_quote(&quote)?,
+            Some(quote) => self.apply_snapshot_quote_with_index(&mut quote_index, &quote)?,
             None => None,
         };
         let snapshot = rows.and_then(|rows| rows.first().copied());

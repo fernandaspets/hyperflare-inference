@@ -8,7 +8,7 @@
 
 mod cost;
 mod checkpoints;
-pub use checkpoints::CheckpointAccounting;
+pub use checkpoints::{CheckpointAccounting, PlanningScope};
 mod learning;
 mod policy;
 mod refresh;

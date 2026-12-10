@@ -136,6 +136,7 @@ fn try_quote_readonly(
     scheduler: &RequestScheduler,
     cache: &PrefixCheckpointCache,
     backing: Option<&[bool]>,
+    index: Option<&ReadonlySnapshotIndex>,
     available_pages: usize,
     free_snapshots: &BTreeSet<SnapshotId>,
     refs: Option<&[u32]>,
@@ -200,32 +201,47 @@ fn try_quote_readonly(
         return ReadonlyQuote::NeedsSimulation;
     }
 
-    // Aliased snapshot pool: materialize backing slice only when not supplied by `SnapshotQuotePool`.
+    // Aliased snapshot pool: reuse a cached prefix index when supplied, avoiding
+    // repeated O(pages) `free_backing()` + prefix-sum rebuilds across planning passes.
     let owned_backing;
-    let backing_slice: &[bool] = match backing {
-        Some(slice) => slice,
-        None => {
+    let backing_slice: &[bool] = match (backing, index) {
+        (Some(slice), _) => slice,
+        (None, Some(idx)) => &idx.backing,
+        (None, None) => {
             owned_backing = scheduler.free_backing();
             &owned_backing
         }
     };
     let refs_slice = refs.unwrap_or(&scheduler.page_snapshot_refs);
-    {
-        let candidates =
-            allowed.map(|allowed| free_snapshots.intersection(allowed).copied().collect());
-        let active_candidates = candidates.as_ref().unwrap_or(free_snapshots);
-        if available_pages >= keep_pages
-            && active_candidates.len() >= rows
-            && let Some(snapshots) = select_snapshots_with_available(
-                backing_slice,
-                available_pages,
-                refs_slice,
+    if available_pages >= keep_pages {
+        let immediate = if let Some(idx) = index {
+            idx.select(
                 &scheduler.snapshot_pages,
-                active_candidates,
+                free_snapshots,
+                allowed,
+                available_pages,
                 keep_pages,
                 rows,
             )
-        {
+        } else {
+            let candidates =
+                allowed.map(|allowed| free_snapshots.intersection(allowed).copied().collect());
+            let active_candidates = candidates.as_ref().unwrap_or(free_snapshots);
+            if active_candidates.len() >= rows {
+                select_snapshots_with_available(
+                    backing_slice,
+                    available_pages,
+                    refs_slice,
+                    &scheduler.snapshot_pages,
+                    active_candidates,
+                    keep_pages,
+                    rows,
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(snapshots) = immediate {
             return ReadonlyQuote::Resolved(Some(SnapshotQuote {
                 witness: snapshots.clone(),
                 snapshots,
@@ -366,6 +382,7 @@ pub(super) struct SnapshotQuotePool<'a> {
     scheduler: &'a RequestScheduler,
     cache: Option<PrefixCheckpointCache>,
     backing: Option<Vec<bool>>,
+    index: Option<ReadonlySnapshotIndex>,
     available_pages: usize,
     free_snapshots: BTreeSet<SnapshotId>,
     refs: Option<Vec<u32>>,
@@ -484,6 +501,7 @@ impl<'a> SnapshotQuotePool<'a> {
             self.scheduler,
             self.cache(),
             self.backing.as_deref(),
+            self.index.as_ref(),
             self.available_pages,
             &self.free_snapshots,
             self.refs.as_deref(),
@@ -524,8 +542,17 @@ impl<'a> SnapshotQuotePool<'a> {
                     .ok()
                     .map(|update| update.reusable)
             };
-            if let Some(reusable) = reusable {
-                self.release_reusable(reusable);
+            match reusable {
+                Some(reusable) => {
+                    if !quote.victims.is_empty()
+                        || !reusable.pages.is_empty()
+                        || !reusable.snapshots.is_empty()
+                    {
+                        self.index = None;
+                    }
+                    self.release_reusable(reusable);
+                }
+                None => self.index = None,
             }
         }
         for &id in &quote.snapshots {
@@ -542,6 +569,17 @@ impl<'a> SnapshotQuotePool<'a> {
                     }
                     refs[page as usize] += 1;
                 }
+            }
+        }
+        if let Some(index) = self.index.as_mut() {
+            if index.ranges_disjoint {
+                index.record_disjoint_reserved(
+                    &self.scheduler.snapshot_pages,
+                    &self.free_snapshots,
+                    &quote.snapshots,
+                );
+            } else {
+                self.index = None;
             }
         }
     }
@@ -730,6 +768,387 @@ fn select_snapshots(
     )
 }
 
+fn ranges_are_disjoint(ranges: &[std::ops::Range<u32>]) -> bool {
+    let mut prev_end = 0u32;
+    let mut sorted = true;
+    for r in ranges {
+        if r.start >= r.end {
+            continue;
+        }
+        if r.start < prev_end {
+            sorted = false;
+            break;
+        }
+        prev_end = r.end;
+    }
+    if sorted {
+        return true;
+    }
+    let mut spans: Vec<(u32, u32)> = ranges
+        .iter()
+        .filter(|r| r.start < r.end)
+        .map(|r| (r.start, r.end))
+        .collect();
+    spans.sort_unstable();
+    spans.windows(2).all(|pair| pair[0].1 <= pair[1].0)
+}
+
+fn select_best_one(
+    candidates: &[(SnapshotId, std::ops::Range<u32>, usize)],
+    budget: usize,
+) -> Option<(usize, SnapshotId)> {
+    let mut best: Option<(usize, SnapshotId)> = None;
+    for &(id, _, cost) in candidates {
+        if best.is_some_and(|(best_cost, _)| cost >= best_cost) || cost > budget {
+            continue;
+        }
+        best = Some((cost, id));
+        if cost == 0 {
+            break;
+        }
+    }
+    best
+}
+
+fn select_best_two(
+    free: &[u32],
+    candidates: &[(SnapshotId, std::ops::Range<u32>, usize)],
+    budget: usize,
+) -> Option<(usize, SnapshotId, SnapshotId)> {
+    if candidates.len() < 2 {
+        return None;
+    }
+    // The union costs |A| + |B| - |A ∩ B|; the intersection is another range.
+    // Any pair with empty intersection costs |A| + |B| and cannot beat the two
+    // lowest-(cost, id) candidates, so only that baseline and overlapping
+    // intervals need evaluation.
+    let pair_cost = |a: usize, b: usize| {
+        let (_, range_a, cost_a) = &candidates[a];
+        let (_, range_b, cost_b) = &candidates[b];
+        let (lo, hi) = (
+            range_a.start.max(range_b.start),
+            range_a.end.min(range_b.end),
+        );
+        let shared = if lo < hi {
+            (free[hi as usize] - free[lo as usize]) as usize
+        } else {
+            0
+        };
+        cost_a + cost_b - shared
+    };
+    let mut best: Option<(usize, usize, usize)> = None;
+    let consider = |u: usize, v: usize, best: &mut Option<(usize, usize, usize)>| {
+        let (a, b) = (u.min(v), u.max(v));
+        let union = pair_cost(a, b);
+        if union <= budget && best.is_none_or(|(cost, ba, bb)| (union, a, b) < (cost, ba, bb)) {
+            *best = Some((union, a, b));
+        }
+    };
+    let (mut first, mut second) = (0usize, 1usize);
+    if (candidates[1].2, 1usize) < (candidates[0].2, 0usize) {
+        std::mem::swap(&mut first, &mut second);
+    }
+    for idx in 2..candidates.len() {
+        let key = (candidates[idx].2, idx);
+        if key < (candidates[first].2, first) {
+            second = first;
+            first = idx;
+        } else if key < (candidates[second].2, second) {
+            second = idx;
+        }
+    }
+    consider(first, second, &mut best);
+    if best.is_some_and(|(cost, _, _)| cost == 0) {
+        return best.map(|(cost, a, b)| (cost, candidates[a].0, candidates[b].0));
+    }
+    let mut by_start: Vec<usize> = (0..candidates.len())
+        .filter(|&idx| candidates[idx].1.start < candidates[idx].1.end)
+        .collect();
+    by_start.sort_by_key(|&idx| (candidates[idx].1.start, idx));
+    for (pos, &u) in by_start.iter().enumerate() {
+        let (_, range_u, cost_u) = &candidates[u];
+        if *cost_u > budget
+            || best.is_some_and(|(cost, ba, bb)| {
+                *cost_u > cost || (*cost_u == cost && (ba, bb) == (0, 1))
+            })
+        {
+            continue;
+        }
+        for &v in &by_start[pos + 1..] {
+            let (_, range_v, cost_v) = &candidates[v];
+            if range_v.start >= range_u.end {
+                break;
+            }
+            let (a, b) = (u.min(v), u.max(v));
+            let lower = (*cost_u).max(*cost_v);
+            if lower > budget
+                || best.is_some_and(|(cost, ba, bb)| (lower, a, b) >= (cost, ba, bb))
+            {
+                continue;
+            }
+            consider(a, b, &mut best);
+        }
+        if best.is_some_and(|(cost, _, _)| cost == 0) {
+            break;
+        }
+    }
+    best.map(|(cost, a, b)| (cost, candidates[a].0, candidates[b].0))
+}
+
+fn select_from_candidates_with_prefix(
+    backing: &[bool],
+    free: &[u32],
+    candidates: &[(SnapshotId, std::ops::Range<u32>, usize)],
+    budget: usize,
+    count: usize,
+) -> Option<Vec<SnapshotId>> {
+    if candidates.len() < count {
+        return None;
+    }
+    if count == 1 {
+        return select_best_one(candidates, budget).map(|(_, id)| vec![id]);
+    }
+    if count == 2 {
+        return select_best_two(free, candidates, budget).map(|(_, a, b)| vec![a, b]);
+    }
+    let span = |sum: &[u32], r: &std::ops::Range<u32>| {
+        (sum[r.end as usize] - sum[r.start as usize]) as usize
+    };
+    let mut selected = BTreeSet::<SnapshotId>::new();
+    let mut excluded = vec![false; backing.len()];
+    let mut excluded_pages = 0usize;
+    let mut open = free.to_vec();
+    for _ in 0..count {
+        let (id, range, _) = candidates
+            .iter()
+            .filter(|(id, _, _)| !selected.contains(id))
+            .min_by_key(|(id, range, _)| (span(&open, range), *id))?;
+        for page in range.clone() {
+            #[cfg(test)]
+            SNAPSHOT_PAGE_VISITS.set(SNAPSHOT_PAGE_VISITS.get() + 1);
+            if backing[page as usize] && !excluded[page as usize] {
+                excluded[page as usize] = true;
+                excluded_pages += 1;
+            }
+        }
+        if excluded_pages > budget {
+            return None;
+        }
+        selected.insert(*id);
+        for page in 0..backing.len() {
+            #[cfg(test)]
+            SNAPSHOT_PAGE_VISITS.set(SNAPSHOT_PAGE_VISITS.get() + 1);
+            open[page + 1] = open[page] + u32::from(backing[page] && !excluded[page]);
+        }
+    }
+    Some(selected.into_iter().collect())
+}
+
+/// Reusable read-only prefix-sum and candidate index for aliased snapshot pools
+/// (`!scheduler.snapshot_pages.is_empty()`).
+///
+/// Built lazily at most once per immutable [`crate::scheduler::PlanningScope`] (or per
+/// multi-lane `SnapshotQuotePool` / `commit_checkpoint_plans` batch), avoiding repeated
+/// O(pages) `free_backing()` + prefix-sum allocations when quoting across many slots or
+/// packed-prefill candidates.
+#[derive(Clone)]
+pub(super) struct ReadonlySnapshotIndex {
+    backing: Vec<bool>,
+    free: std::sync::Arc<[u32]>,
+    blocked: std::sync::Arc<[u32]>,
+    unblocked: Vec<(SnapshotId, std::ops::Range<u32>, usize)>,
+    ranges_disjoint: bool,
+    by_cost: Vec<(usize, SnapshotId)>,
+    by_cost_cursor: usize,
+    best_one: Option<(usize, SnapshotId)>,
+    best_two: Option<(usize, SnapshotId, SnapshotId)>,
+}
+
+impl ReadonlySnapshotIndex {
+    fn build(
+        backing: Vec<bool>,
+        protected_refs: &[u32],
+        ranges: &[std::ops::Range<u32>],
+        free_snapshots: &BTreeSet<SnapshotId>,
+    ) -> Self {
+        let mut free = vec![0u32; backing.len() + 1];
+        let mut blocked = vec![0u32; backing.len() + 1];
+        for page in 0..backing.len() {
+            #[cfg(test)]
+            SNAPSHOT_PAGE_VISITS.set(SNAPSHOT_PAGE_VISITS.get() + 1);
+            free[page + 1] = free[page] + u32::from(backing[page]);
+            blocked[page + 1] = blocked[page] + u32::from(!backing[page] && protected_refs[page] == 0);
+        }
+        let span = |sum: &[u32], r: &std::ops::Range<u32>| {
+            (sum[r.end as usize] - sum[r.start as usize]) as usize
+        };
+        let unblocked: Vec<(SnapshotId, std::ops::Range<u32>, usize)> = free_snapshots
+            .iter()
+            .filter_map(|&id| {
+                let range = ranges.get(id.0 as usize).cloned().unwrap_or(0..0);
+                (span(&blocked, &range) == 0).then(|| {
+                    let cost = span(&free, &range);
+                    (id, range, cost)
+                })
+            })
+            .collect();
+        let ranges_disjoint = ranges_are_disjoint(ranges);
+        if ranges_disjoint {
+            let mut by_cost: Vec<(usize, SnapshotId)> = unblocked
+                .iter()
+                .map(|&(id, _, cost)| (cost, id))
+                .collect();
+            by_cost.sort_unstable();
+            Self {
+                backing,
+                free: std::sync::Arc::from(free),
+                blocked: std::sync::Arc::from(blocked),
+                unblocked: Vec::new(),
+                ranges_disjoint: true,
+                by_cost,
+                by_cost_cursor: 0,
+                best_one: None,
+                best_two: None,
+            }
+        } else {
+            let best_one = select_best_one(&unblocked, usize::MAX);
+            let best_two = select_best_two(&free, &unblocked, usize::MAX);
+            Self {
+                backing,
+                free: std::sync::Arc::from(free),
+                blocked: std::sync::Arc::from(blocked),
+                unblocked,
+                ranges_disjoint: false,
+                by_cost: Vec::new(),
+                by_cost_cursor: 0,
+                best_one,
+                best_two,
+            }
+        }
+    }
+
+    fn select(
+        &self,
+        ranges: &[std::ops::Range<u32>],
+        free_snapshots: &BTreeSet<SnapshotId>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+        available: usize,
+        keep_pages: usize,
+        count: usize,
+    ) -> Option<Vec<SnapshotId>> {
+        if available < keep_pages {
+            return None;
+        }
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let budget = available - keep_pages;
+        let span = |sum: &[u32], r: &std::ops::Range<u32>| {
+            (sum[r.end as usize] - sum[r.start as usize]) as usize
+        };
+        if let Some(allowed) = allowed {
+            if allowed.len() < count {
+                return None;
+            }
+            let filtered: Vec<(SnapshotId, std::ops::Range<u32>, usize)> = allowed
+                .iter()
+                .filter(|id| free_snapshots.contains(id))
+                .filter_map(|&id| {
+                    let range = ranges.get(id.0 as usize).cloned().unwrap_or(0..0);
+                    (span(&self.blocked, &range) == 0).then(|| {
+                        let cost = span(&self.free, &range);
+                        (id, range, cost)
+                    })
+                })
+                .collect();
+            if filtered.len() < count {
+                return None;
+            }
+            if self.ranges_disjoint {
+                let mut by_cost: Vec<(usize, SnapshotId)> = filtered
+                    .iter()
+                    .map(|&(id, _, cost)| (cost, id))
+                    .collect();
+                by_cost.sort_unstable();
+                let mut total = 0usize;
+                let mut selected = Vec::with_capacity(count);
+                for &(cost, id) in by_cost.iter().take(count) {
+                    total = total.saturating_add(cost);
+                    if total > budget {
+                        return None;
+                    }
+                    selected.push(id);
+                }
+                selected.sort_unstable();
+                return Some(selected);
+            }
+            return select_from_candidates_with_prefix(
+                &self.backing,
+                &self.free,
+                &filtered,
+                budget,
+                count,
+            );
+        }
+        if self.ranges_disjoint {
+            let mut total = 0usize;
+            let mut selected = Vec::with_capacity(count);
+            for &(cost, id) in &self.by_cost[self.by_cost_cursor..] {
+                if !free_snapshots.contains(&id) {
+                    continue;
+                }
+                total = total.saturating_add(cost);
+                if total > budget {
+                    return None;
+                }
+                selected.push(id);
+                if selected.len() == count {
+                    selected.sort_unstable();
+                    return Some(selected);
+                }
+            }
+            return None;
+        }
+        match count {
+            1 => self.best_one.filter(|&(c, _)| c <= budget).map(|(_, id)| vec![id]),
+            2 => self
+                .best_two
+                .filter(|&(c, _, _)| c <= budget)
+                .map(|(_, a, b)| vec![a, b]),
+            _ => select_from_candidates_with_prefix(
+                &self.backing,
+                &self.free,
+                &self.unblocked,
+                budget,
+                count,
+            ),
+        }
+    }
+
+    fn record_disjoint_reserved(
+        &mut self,
+        ranges: &[std::ops::Range<u32>],
+        free_snapshots: &BTreeSet<SnapshotId>,
+        reserved: &[SnapshotId],
+    ) {
+        debug_assert!(self.ranges_disjoint);
+        for &id in reserved {
+            if let Some(range) = ranges.get(id.0 as usize) {
+                for page in range.clone() {
+                    if let Some(slot) = self.backing.get_mut(page as usize) {
+                        *slot = false;
+                    }
+                }
+            }
+        }
+        while self.by_cost_cursor < self.by_cost.len()
+            && !free_snapshots.contains(&self.by_cost[self.by_cost_cursor].1)
+        {
+            self.by_cost_cursor += 1;
+        }
+    }
+}
+
 fn select_snapshots_with_available(
     backing: &[bool],
     available: usize,
@@ -775,127 +1194,7 @@ fn select_snapshots_with_available(
             })
         })
         .collect();
-    if candidates.len() < count {
-        return None;
-    }
-    if count == 1 {
-        let mut best: Option<(usize, SnapshotId)> = None;
-        for &(id, _, cost) in &candidates {
-            if best.is_some_and(|(best_cost, _)| cost >= best_cost) || cost > budget {
-                continue;
-            }
-            best = Some((cost, id));
-            if cost == 0 {
-                break;
-            }
-        }
-        return best.map(|(_, id)| vec![id]);
-    }
-    if count > 2 {
-        let mut selected = BTreeSet::<SnapshotId>::new();
-        let mut excluded = vec![false; backing.len()];
-        let mut excluded_pages = 0usize;
-        let mut open = free.clone();
-        for _ in 0..count {
-            let (id, range, _) = candidates
-                .iter()
-                .filter(|(id, _, _)| !selected.contains(id))
-                .min_by_key(|(id, range, _)| (span(&open, range), *id))?;
-            for page in range.clone() {
-                #[cfg(test)]
-                SNAPSHOT_PAGE_VISITS.set(SNAPSHOT_PAGE_VISITS.get() + 1);
-                if backing[page as usize] && !excluded[page as usize] {
-                    excluded[page as usize] = true;
-                    excluded_pages += 1;
-                }
-            }
-            if excluded_pages > budget {
-                return None;
-            }
-            selected.insert(*id);
-            for page in 0..backing.len() {
-                #[cfg(test)]
-                SNAPSHOT_PAGE_VISITS.set(SNAPSHOT_PAGE_VISITS.get() + 1);
-                open[page + 1] = open[page] + u32::from(backing[page] && !excluded[page]);
-            }
-        }
-        return Some(selected.into_iter().collect());
-    }
-    // The union costs |A| + |B| - |A ∩ B|; the intersection is another range.
-    // Any pair with empty intersection costs |A| + |B| and cannot beat the two
-    // lowest-(cost, id) candidates, so only that baseline and overlapping
-    // intervals need evaluation.
-    let pair_cost = |a: usize, b: usize| {
-        let (_, range_a, cost_a) = &candidates[a];
-        let (_, range_b, cost_b) = &candidates[b];
-        let (lo, hi) = (
-            range_a.start.max(range_b.start),
-            range_a.end.min(range_b.end),
-        );
-        let shared = if lo < hi {
-            (free[hi as usize] - free[lo as usize]) as usize
-        } else {
-            0
-        };
-        cost_a + cost_b - shared
-    };
-    let mut best: Option<(usize, usize, usize)> = None;
-    let consider = |u: usize, v: usize, best: &mut Option<(usize, usize, usize)>| {
-        let (a, b) = (u.min(v), u.max(v));
-        let union = pair_cost(a, b);
-        if union <= budget && best.is_none_or(|(cost, ba, bb)| (union, a, b) < (cost, ba, bb)) {
-            *best = Some((union, a, b));
-        }
-    };
-    let (mut first, mut second) = (0usize, 1usize);
-    if (candidates[1].2, 1usize) < (candidates[0].2, 0usize) {
-        std::mem::swap(&mut first, &mut second);
-    }
-    for idx in 2..candidates.len() {
-        let key = (candidates[idx].2, idx);
-        if key < (candidates[first].2, first) {
-            second = first;
-            first = idx;
-        } else if key < (candidates[second].2, second) {
-            second = idx;
-        }
-    }
-    consider(first, second, &mut best);
-    if best.is_some_and(|(cost, _, _)| cost == 0) {
-        return best.map(|(_, a, b)| vec![candidates[a].0, candidates[b].0]);
-    }
-    let mut by_start: Vec<usize> = (0..candidates.len())
-        .filter(|&idx| candidates[idx].1.start < candidates[idx].1.end)
-        .collect();
-    by_start.sort_by_key(|&idx| (candidates[idx].1.start, idx));
-    for (pos, &u) in by_start.iter().enumerate() {
-        let (_, range_u, cost_u) = &candidates[u];
-        if *cost_u > budget
-            || best.is_some_and(|(cost, ba, bb)| {
-                *cost_u > cost || (*cost_u == cost && (ba, bb) == (0, 1))
-            })
-        {
-            continue;
-        }
-        for &v in &by_start[pos + 1..] {
-            let (_, range_v, cost_v) = &candidates[v];
-            if range_v.start >= range_u.end {
-                break;
-            }
-            let (a, b) = (u.min(v), u.max(v));
-            let lower = (*cost_u).max(*cost_v);
-            if lower > budget
-                || best.is_some_and(|(cost, ba, bb)| (lower, a, b) >= (cost, ba, bb))
-            {
-                continue;
-            }
-            consider(a, b, &mut best);
-        }
-        if best.is_some_and(|(cost, _, _)| cost == 0) {
-            break;
-        }
-    }
-    best.map(|(_, a, b)| vec![candidates[a].0, candidates[b].0])
+    select_from_candidates_with_prefix(backing, &free, &candidates, budget, count)
 }
 
 /// Populates `scratch` with a prefix sum of pages having zero non-evictable (blocked)
@@ -993,6 +1292,25 @@ impl RequestScheduler {
                 .then(|| self.free_snapshots.iter().next().copied())
                 .flatten();
         }
+        if let Some(id) = self
+            .checkpoint_selections
+            .borrow()
+            .as_ref()
+            .and_then(|cache| cache.readonly_snapshots.as_ref())
+            .map(|idx| {
+                idx.select(
+                    &self.snapshot_pages,
+                    &self.free_snapshots,
+                    None,
+                    self.free_pages.len(),
+                    keep_pages,
+                    1,
+                )
+                .and_then(|ids| ids.first().copied())
+            })
+        {
+            return id;
+        }
         let backing = self.free_backing();
         select_snapshots_with_available(
             &backing,
@@ -1025,6 +1343,7 @@ impl RequestScheduler {
         Some(id)
     }
 
+    #[cfg(test)]
     pub(super) fn quote_snapshots(
         &self,
         rows: usize,
@@ -1034,6 +1353,7 @@ impl RequestScheduler {
         self.quote_snapshots_with_budget(rows, keep_pages, rank, None)
     }
 
+    #[cfg(test)]
     pub(super) fn quote_snapshots_with_budget(
         &self,
         rows: usize,
@@ -1063,10 +1383,52 @@ impl RequestScheduler {
 
     pub(super) fn snapshot_quote_pool(&self) -> SnapshotQuotePool<'_> {
         let aliased = !self.snapshot_pages.is_empty();
+        let (backing, index) = if aliased {
+            let mut scope = self.checkpoint_selections.borrow_mut();
+            if let Some(cache) = scope.as_mut() {
+                let idx = cache.readonly_snapshots.get_or_insert_with(|| {
+                    ReadonlySnapshotIndex::build(
+                        self.free_backing(),
+                        &self.page_snapshot_refs,
+                        &self.snapshot_pages,
+                        &self.free_snapshots,
+                    )
+                });
+                (Some(idx.backing.clone()), Some(idx.clone()))
+            } else {
+                drop(scope);
+                let idx = ReadonlySnapshotIndex::build(
+                    self.free_backing(),
+                    &self.page_snapshot_refs,
+                    &self.snapshot_pages,
+                    &self.free_snapshots,
+                );
+                (Some(idx.backing.clone()), Some(idx))
+            }
+        } else {
+            (None, None)
+        };
         SnapshotQuotePool {
             scheduler: self,
             cache: None,
-            backing: aliased.then(|| self.free_backing()),
+            backing,
+            index,
+            available_pages: self.free_pages.len(),
+            free_snapshots: self.free_snapshots.clone(),
+            refs: aliased.then(|| self.page_snapshot_refs.clone()),
+        }
+    }
+
+    fn snapshot_quote_pool_for_simulation(
+        &self,
+        backing: Option<Vec<bool>>,
+    ) -> SnapshotQuotePool<'_> {
+        let aliased = !self.snapshot_pages.is_empty();
+        SnapshotQuotePool {
+            scheduler: self,
+            cache: None,
+            backing: aliased.then(|| backing.unwrap_or_else(|| self.free_backing())),
+            index: None,
             available_pages: self.free_pages.len(),
             free_snapshots: self.free_snapshots.clone(),
             refs: aliased.then(|| self.page_snapshot_refs.clone()),
@@ -1113,8 +1475,121 @@ impl RequestScheduler {
         Some(current)
     }
 
+    pub(super) fn quote_snapshots_with_index(
+        &self,
+        index: &mut Option<ReadonlySnapshotIndex>,
+        rows: usize,
+        planned_rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> Option<SnapshotQuote> {
+        if rows > planned_rows {
+            return None;
+        }
+        if !self.snapshot_pages.is_empty() && index.is_none() {
+            *index = Some(ReadonlySnapshotIndex::build(
+                self.free_backing(),
+                &self.page_snapshot_refs,
+                &self.snapshot_pages,
+                &self.free_snapshots,
+            ));
+        }
+        if rows == planned_rows {
+            return self.simulate_snapshot_quote_with_index(
+                index.as_ref(),
+                rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+                None,
+            );
+        }
+        let future = self.simulate_snapshot_quote_with_index(
+            index.as_ref(),
+            planned_rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            None,
+        )?;
+        let candidates = future.snapshots.iter().copied().collect();
+        let mut current = self.simulate_snapshot_quote_with_index(
+            index.as_ref(),
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            Some(&candidates),
+        )?;
+        current.planned_rows = planned_rows;
+        current.witness = future.snapshots;
+        Some(current)
+    }
+
     fn simulate_snapshot_quote(
         &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        if !self.snapshot_pages.is_empty() {
+            let mut scope = self.checkpoint_selections.borrow_mut();
+            if let Some(cache) = scope.as_mut()
+                && cache.readonly_snapshots.is_none()
+            {
+                cache.readonly_snapshots = Some(ReadonlySnapshotIndex::build(
+                    self.free_backing(),
+                    &self.page_snapshot_refs,
+                    &self.snapshot_pages,
+                    &self.free_snapshots,
+                ));
+            }
+        }
+        let (result, cached_backing) = {
+            let scope = self.checkpoint_selections.borrow();
+            let index = scope
+                .as_ref()
+                .and_then(|cache| cache.readonly_snapshots.as_ref());
+            let result = try_quote_readonly(
+                self,
+                &self.cache,
+                None,
+                index,
+                self.free_pages.len(),
+                &self.free_snapshots,
+                None,
+                rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+                allowed,
+            );
+            let cached_backing = matches!(result, ReadonlyQuote::NeedsSimulation)
+                .then(|| index.map(|idx| idx.backing.clone()))
+                .flatten();
+            (result, cached_backing)
+        };
+        match result {
+            ReadonlyQuote::Resolved(quote) => return quote,
+            ReadonlyQuote::NeedsSimulation => {}
+        }
+        self.snapshot_quote_pool_for_simulation(cached_backing)
+            .simulate_quote_after_check(
+                rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+                allowed,
+                true,
+            )
+    }
+
+    fn simulate_snapshot_quote_with_index(
+        &self,
+        index: Option<&ReadonlySnapshotIndex>,
         rows: usize,
         keep_pages: usize,
         rank: crate::cache::RetentionRank,
@@ -1125,6 +1600,7 @@ impl RequestScheduler {
             self,
             &self.cache,
             None,
+            index,
             self.free_pages.len(),
             &self.free_snapshots,
             None,
@@ -1137,14 +1613,15 @@ impl RequestScheduler {
             ReadonlyQuote::Resolved(quote) => return quote,
             ReadonlyQuote::NeedsSimulation => {}
         }
-        self.snapshot_quote_pool().simulate_quote_after_check(
-            rows,
-            keep_pages,
-            rank,
-            protected_token_budget,
-            allowed,
-            true,
-        )
+        self.snapshot_quote_pool_for_simulation(index.map(|idx| idx.backing.clone()))
+            .simulate_quote_after_check(
+                rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+                allowed,
+                true,
+            )
     }
 
     /// `backing[page]` is true exactly where the free set holds that id. Filling from the
@@ -1160,12 +1637,23 @@ impl RequestScheduler {
         backing
     }
 
+    #[cfg(test)]
     pub(super) fn apply_snapshot_quote(
         &mut self,
         quote: &SnapshotQuote,
     ) -> Result<Option<Vec<SnapshotId>>> {
+        let mut index = None;
+        self.apply_snapshot_quote_with_index(&mut index, quote)
+    }
+
+    pub(super) fn apply_snapshot_quote_with_index(
+        &mut self,
+        index: &mut Option<ReadonlySnapshotIndex>,
+        quote: &SnapshotQuote,
+    ) -> Result<Option<Vec<SnapshotId>>> {
         if self
-            .quote_snapshots_preserving_with_budget(
+            .quote_snapshots_with_index(
+                index,
                 quote.snapshots.len(),
                 quote.planned_rows,
                 quote.keep_pages,
@@ -1187,9 +1675,21 @@ impl RequestScheduler {
         self.record_evictions(&report);
         self.stats.snapshot_evictions += report.retired.len() as u64;
         let update = self.cache.advance_completed(self.completed)?;
+        let reclaimed = !update.reusable.pages.is_empty() || !update.reusable.snapshots.is_empty();
         self.apply_completion(update);
         for id in &quote.snapshots {
             self.reserve_snapshot_id(*id);
+        }
+        if let Some(idx) = index.as_mut() {
+            if quote.victims.is_empty() && !reclaimed && idx.ranges_disjoint {
+                idx.record_disjoint_reserved(
+                    &self.snapshot_pages,
+                    &self.free_snapshots,
+                    &quote.snapshots,
+                );
+            } else {
+                *index = None;
+            }
         }
         Ok(Some(quote.snapshots.clone()))
     }
@@ -1208,12 +1708,14 @@ impl RequestScheduler {
                 return Ok(Some(id));
             }
         }
-        let Some(quote) = self.quote_snapshots_with_budget(1, 0, rank, protected_token_budget)
+        let mut quote_index = None;
+        let Some(quote) =
+            self.quote_snapshots_with_index(&mut quote_index, 1, 1, 0, rank, protected_token_budget)
         else {
             return Ok(None);
         };
         Ok(self
-            .apply_snapshot_quote(&quote)?
+            .apply_snapshot_quote_with_index(&mut quote_index, &quote)?
             .and_then(|rows| rows.first().copied()))
     }
 
@@ -4594,6 +5096,7 @@ mod tests {
                 scheduler: &s,
                 cache: Some(s.cache.clone()),
                 backing: Some(s.free_backing()),
+                index: None,
                 available_pages: s.free_pages.len(),
                 free_snapshots: s.free_snapshots.clone(),
                 refs: Some(s.page_snapshot_refs.clone()),
@@ -4618,6 +5121,263 @@ mod tests {
         eprintln!(
             "BENCH_SNAPSHOT_QUOTE_9500: old_clone={old_us:.1}us new_zero_clone={new_us:.1}us speedup={:.2}x",
             old_us / new_us.max(0.01)
+        );
+    }
+
+    #[test]
+    fn readonly_snapshot_index_matches_unindexed_across_disjoint_and_overlapping_layouts() {
+        let layouts: &[(&str, u32, Vec<std::ops::Range<u32>>)] = &[
+            (
+                "disjoint_sorted",
+                36,
+                (0..12).map(|i| (i * 3)..((i + 1) * 3)).collect(),
+            ),
+            (
+                "disjoint_unsorted_with_empty",
+                30,
+                vec![
+                    18..21,
+                    0..0,
+                    6..9,
+                    24..27,
+                    0..3,
+                    12..15,
+                    9..12,
+                    21..24,
+                    3..6,
+                    15..18,
+                    27..30,
+                    0..0,
+                ],
+            ),
+            (
+                "overlapping",
+                24,
+                vec![
+                    0..4,
+                    2..6,
+                    1..5,
+                    4..8,
+                    6..10,
+                    7..11,
+                    9..13,
+                    10..14,
+                    12..16,
+                    14..18,
+                    16..20,
+                    18..22,
+                ],
+            ),
+        ];
+
+        for (label, num_pages, ranges) in layouts {
+            let num_snaps = ranges.len() as u32;
+            let build_scheduler = || {
+                let mut s = super::super::tests::scheduler(1, *num_pages, num_snaps);
+                s.share_snapshot_pages(ranges).unwrap();
+                let pt = s.capabilities.page_tokens;
+
+                // Publish 3 checkpoints so some backing pages are refcounted and evictable,
+                // and occupy a couple of pages as live KV so some snapshots are blocked.
+                for i in 0..3u32 {
+                    let snap = s.reserve_snapshot(0).unwrap();
+                    let tail = s.free_pages.pop_last().unwrap();
+                    let mut h = PrefixHistory::new([9; 32]);
+                    let mut tokens = vec![10u32; pt];
+                    tokens[0] = 50 + i;
+                    h.append(&tokens, &[]).unwrap();
+                    publish_at(
+                        &mut s,
+                        &h,
+                        None,
+                        pt as u64,
+                        vec![tail],
+                        snap,
+                        crate::cache::RetentionRole::Message,
+                        u64::from(i) + 1,
+                    );
+                }
+                // Occupy 2 arbitrary free pages with live KV (not snapshot-protected) to block aliases.
+                let _ = s.free_pages.pop_first();
+                let _ = s.free_pages.pop_last();
+                s
+            };
+            let s = build_scheduler();
+            let pt = s.capabilities.page_tokens;
+
+            let rank = crate::cache::RetentionRank {
+                use_epoch: 99,
+                role: crate::cache::RetentionRole::Message,
+                consumed_tokens: pt as u64,
+            };
+            let free_now = s.free_pages.len();
+            let keeps = [0, 1, free_now.saturating_sub(6), free_now.saturating_sub(2), free_now, free_now + 1];
+            let shapes = [(1, 1), (1, 2), (2, 2), (1, 3), (2, 3), (3, 3)];
+            let budgets = [None, Some(0), Some(1024)];
+
+            // 1. Parity inside PlanningScope (including nested re-entrant scope + available_snapshot).
+            let mut baseline = Vec::new();
+            for &keep in &keeps {
+                baseline.push((keep, s.available_snapshot(keep)));
+            }
+            let mut quote_baseline = Vec::new();
+            for &(rows, planned) in &shapes {
+                for &keep in &keeps {
+                    for &budget in &budgets {
+                        quote_baseline.push((
+                            rows,
+                            planned,
+                            keep,
+                            budget,
+                            s.quote_snapshots_preserving_with_budget(
+                                rows, planned, keep, rank, budget,
+                            ),
+                        ));
+                    }
+                }
+            }
+            {
+                let _outer = s.checkpoint_planning_scope();
+                let _inner = s.checkpoint_planning_scope();
+                for &(rows, planned, keep, budget, ref expected) in &quote_baseline {
+                    let actual = s.quote_snapshots_preserving_with_budget(
+                        rows, planned, keep, rank, budget,
+                    );
+                    assert_eq!(
+                        actual, *expected,
+                        "PlanningScope quote mismatch ({label}) rows={rows} planned={planned} keep={keep} budget={budget:?}"
+                    );
+                }
+                for &(keep, expected) in &baseline {
+                    assert_eq!(
+                        s.available_snapshot(keep),
+                        expected,
+                        "PlanningScope available_snapshot mismatch ({label}) keep={keep}"
+                    );
+                }
+            }
+
+            // 2. Multi-lane parity: SnapshotQuotePool (indexed) vs unindexed scheduler mutation,
+            //    AND quote_snapshots_with_index / apply_snapshot_quote_with_index parity!
+            let mut unindexed = build_scheduler();
+            let mut indexed = build_scheduler();
+            let mut pool = s.snapshot_quote_pool();
+            let mut commit_index: Option<ReadonlySnapshotIndex> = None;
+            for lane in 0..8 {
+                let (rows, planned) = if lane % 2 == 0 { (1, 2) } else { (1, 1) };
+                let q_unindexed = unindexed.quote_snapshots_preserving_with_budget(
+                    rows, planned, 0, rank, None,
+                );
+                let q_pool = pool.quote_snapshots_preserving_with_budget(
+                    rows, planned, 0, rank, None,
+                );
+                let q_indexed = indexed.quote_snapshots_with_index(
+                    &mut commit_index,
+                    rows,
+                    planned,
+                    0,
+                    rank,
+                    None,
+                );
+                assert_eq!(q_pool, q_unindexed, "pool mismatch ({label}) lane={lane}");
+                assert_eq!(q_indexed, q_unindexed, "commit_index mismatch ({label}) lane={lane}");
+                if let Some(ref q) = q_unindexed {
+                    pool.apply_quote(q);
+                    let r_u = unindexed.apply_snapshot_quote(q).unwrap();
+                    let r_i = indexed
+                        .apply_snapshot_quote_with_index(&mut commit_index, q)
+                        .unwrap();
+                    assert_eq!(r_i, r_u, "apply mismatch ({label}) lane={lane}");
+                    assert_eq!(indexed.free_pages, unindexed.free_pages);
+                    assert_eq!(indexed.free_snapshots, unindexed.free_snapshots);
+                    assert_eq!(indexed.page_snapshot_refs, unindexed.page_snapshot_refs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reentrant_planning_scope_and_commit_index_bound_page_visits_at_c512_scale() {
+        // Exact dual-catalog C512 aliased pool geometry: 101,091 KV pages,
+        // 3,062 shared snapshots of 33 pages each.
+        let num_pages = 101_091u32;
+        let num_snaps = 3_062u32;
+        let mut s = super::super::tests::scheduler(1, num_pages, num_snaps);
+        let ranges: Vec<std::ops::Range<u32>> = (0..num_snaps)
+            .map(|i| (i * 33)..((i + 1) * 33))
+            .collect();
+        s.share_snapshot_pages(&ranges).unwrap();
+        // Simulate ~30,000 pages occupied by active KV (blocking the first 900 aliases)
+        // and ~70,000 free pages remaining across the rest of the pool.
+        for page in 0..30_000u32 {
+            s.free_pages.remove(&PageId(page));
+        }
+
+        let rank = crate::cache::RetentionRank {
+            use_epoch: 1,
+            role: crate::cache::RetentionRole::Endpoint,
+            consumed_tokens: 8_192,
+        };
+        let expected_quote = s
+            .quote_snapshots_preserving_with_budget(1, 2, 0, rank, Some(8_192))
+            .unwrap();
+
+        // 1. Re-entrant PlanningScope: 6 packed-prefill candidates × 128 waiting slots
+        //    (1,536 quotes) + a 32-lane SnapshotQuotePool must build the index ONCE.
+        SNAPSHOT_PAGE_VISITS.set(0);
+        let t0 = std::time::Instant::now();
+        {
+            let _outer = s.checkpoint_planning_scope();
+            for _candidate in 0..6 {
+                let _inner = s.checkpoint_planning_scope();
+                for _slot in 0..128 {
+                    let q = s
+                        .quote_snapshots_preserving_with_budget(1, 2, 0, rank, Some(8_192))
+                        .unwrap();
+                    assert_eq!(q, expected_quote);
+                }
+            }
+            let mut pool = s.snapshot_quote_pool();
+            for lane in 0..32u32 {
+                let q = pool
+                    .quote_snapshots_preserving_with_budget(1, 2, 0, rank, Some(8_192))
+                    .unwrap();
+                assert_eq!(q.snapshots.len(), 1);
+                assert_eq!(q.snapshots[0], SnapshotId(expected_quote.snapshots[0].0 + lane));
+                pool.apply_quote(&q);
+            }
+        }
+        let planning_us = t0.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(
+            SNAPSHOT_PAGE_VISITS.get(),
+            num_pages as usize,
+            "re-entrant PlanningScope + 32-lane SnapshotQuotePool must scan pages exactly once"
+        );
+
+        // 2. Commit phase: 32 lanes of quote + apply through a shared commit_index
+        //    must also scan pages exactly once.
+        SNAPSHOT_PAGE_VISITS.set(0);
+        let t1 = std::time::Instant::now();
+        let mut commit_index: Option<ReadonlySnapshotIndex> = None;
+        for lane in 0..32u32 {
+            let q = s
+                .quote_snapshots_with_index(&mut commit_index, 1, 2, 0, rank, Some(8_192))
+                .unwrap();
+            assert_eq!(q.snapshots, vec![SnapshotId(expected_quote.snapshots[0].0 + lane)]);
+            let reserved = s
+                .apply_snapshot_quote_with_index(&mut commit_index, &q)
+                .unwrap()
+                .unwrap();
+            assert_eq!(reserved, q.snapshots);
+        }
+        let commit_us = t1.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(
+            SNAPSHOT_PAGE_VISITS.get(),
+            num_pages as usize,
+            "32-lane commit_checkpoint_plans must scan pages exactly once"
+        );
+        eprintln!(
+            "BENCH_C512_SNAPSHOT_INDEX: planning_6x128_plus_32lanes={planning_us:.1}us commit_32lanes={commit_us:.1}us"
         );
     }
 }
