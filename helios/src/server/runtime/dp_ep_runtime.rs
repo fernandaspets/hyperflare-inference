@@ -2919,6 +2919,201 @@ fn execute_hetero_action<B: RankBackend>(
     }
 }
 
+enum PreStagedHeteroPhase2 {
+    Active {
+        graph_index: usize,
+        plan: ScheduledPlan,
+        fence: Fence,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        outcome: (bool, bool),
+    },
+    ZeroLive {
+        graph_index: usize,
+    },
+}
+
+/// Resolves, commits, and packs a non-`SplitVerify` rank's Phase-2 `HeteroSplit` graph
+/// while Phase-1 `ZeroLive(proposal_graph)` executes on the GPU.
+///
+/// Safety / ordering invariants:
+/// - Phase-1 `ZeroLive` does not mutate `worker.scheduler`, so `worker.scheduler.submissions`
+///   is empty here.
+/// - `submit_staged_backend` already copied Phase-1 zero-live uploads into the backend's
+///   frame staging buffer and advanced `backend.next_fence()`, leaving `worker.inputs` free
+///   and `backend.next_fence()` equal to the exact fence Phase 2 will submit.
+/// - Phase-1 polling runs `poll_until_fence` only, so neither `worker.inputs` nor
+///   `worker.scheduler` is touched between pre-staging and Phase-2 submission.
+fn prestage_hetero_phase2<B: RankBackend>(
+    worker: &mut Worker<'_>,
+    backend: &B,
+    coordinator: &DpEpCoordinator,
+    action: DpEpRankAction,
+    cached_prefill_plans: &mut CachedPrefillPlans,
+) -> Result<PreStagedHeteroPhase2> {
+    let catalog = coordinator.catalog();
+    let (graph_index, plan, outcome) = match action {
+        DpEpRankAction::Prefill {
+            graph_index,
+            packed,
+        } => {
+            let plan = cached_prefill_plans
+                .take_for_graph(graph_index)
+                .or_else(|| {
+                    let info = catalog.graph(graph_index);
+                    if packed {
+                        worker.scheduler.plan_packed_prefill(
+                            info.kind,
+                            info.batch_capacity,
+                            info.token_capacity,
+                            info.packed_token_capacity,
+                        )
+                    } else {
+                        worker
+                            .scheduler
+                            .plan_single_prefill(info.kind, info.token_capacity)
+                    }
+                });
+            (graph_index, plan, (true, false))
+        }
+        DpEpRankAction::Decode { graph_index } => {
+            let info = catalog.graph(graph_index);
+            let plan = worker.scheduler.plan_decode_shape(info.batch_capacity);
+            (graph_index, plan, (false, true))
+        }
+        DpEpRankAction::SpecWidthOne { graph_index } => {
+            let info = catalog.graph(graph_index);
+            let plan = worker.scheduler.plan_speculative_shape(
+                info.batch_capacity,
+                1,
+                info.draft_tokens,
+                info.packed_token_capacity,
+            );
+            (graph_index, plan, (false, true))
+        }
+        DpEpRankAction::ZeroLive { graph_index } => (graph_index, None, (false, false)),
+        DpEpRankAction::SplitVerify { .. } => {
+            return Err("SplitVerify action cannot use non-SplitVerify Phase-2 pre-staging".into());
+        }
+    };
+
+    if let Some(plan) = plan {
+        worker
+            .scheduler
+            .advance_to(super::super::observation::monotonic_ns())?;
+        validate_sampling_admissions(&plan, &worker.admissions)?;
+        let fence = backend.next_fence()?;
+        worker.scheduler.commit(&plan, fence)?;
+        {
+            let inputs = worker
+                .inputs
+                .as_mut()
+                .expect("worker inputs initialized before submission");
+            crate::model::pack_inputs_for_graph(
+                inputs,
+                worker.config,
+                &worker.scheduler,
+                &plan,
+                &worker.admissions,
+                graph_index,
+            )?;
+        }
+        let requires_empty_queue = worker.scheduler.plan_requires_empty_queue(&plan);
+        let blocks_following = worker.scheduler.submitted_step(fence)?.requires_feedback;
+        Ok(PreStagedHeteroPhase2::Active {
+            graph_index,
+            plan,
+            fence,
+            requires_empty_queue,
+            blocks_following,
+            outcome,
+        })
+    } else {
+        let inputs = worker
+            .inputs
+            .as_mut()
+            .expect("worker inputs initialized before zero-live submission");
+        inputs.pack_zero_live(graph_index, worker.config)?;
+        Ok(PreStagedHeteroPhase2::ZeroLive { graph_index })
+    }
+}
+
+fn execute_prestaged_hetero_phase2<B: RankBackend>(
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    prestaged: PreStagedHeteroPhase2,
+) -> Result<(bool, bool)> {
+    match prestaged {
+        PreStagedHeteroPhase2::Active {
+            graph_index,
+            plan,
+            fence,
+            requires_empty_queue,
+            blocks_following,
+            outcome,
+        } => {
+            let current_fence = backend.next_fence()?;
+            if current_fence != fence {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!(
+                        "pre-staged HeteroSplit Phase-2 fence {:?} diverged from backend fence {:?}",
+                        fence, current_fence
+                    ),
+                ));
+            }
+            submit_staged_backend(
+                worker,
+                backend,
+                coordinator,
+                graph_index,
+                Some(&plan),
+                fence,
+                requires_empty_queue,
+                blocks_following,
+                true,
+            )?;
+            observe_submission(worker.metrics, &worker.scheduler, &plan, backend.outstanding())?;
+            worker.metrics.scheduler_trace.submitted(
+                super::super::observation::monotonic_ns(),
+                graph_index,
+                &plan,
+                blocks_following,
+            );
+            let completion = poll_until_fence(backend, fence, coordinator, worker.metrics)?;
+            let kind = backend.manifest().graphs[completion.graph_index].kind;
+            worker.complete_with_metrics(kind, completion, true)?;
+            Ok(outcome)
+        }
+        PreStagedHeteroPhase2::ZeroLive { graph_index } => {
+            let fence = backend.next_fence()?;
+            submit_staged_backend(
+                worker,
+                backend,
+                coordinator,
+                graph_index,
+                None,
+                fence,
+                true,
+                true,
+                false,
+            )?;
+            let completion = poll_until_fence(backend, fence, coordinator, worker.metrics)?;
+            worker.check_async_transfers()?;
+            for record in completion.records.iter() {
+                if record.status == 3 {
+                    return Err(ExecutionError::Device {
+                        code: record.error_code,
+                    }
+                    .into());
+                }
+            }
+            Ok((false, false))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_hetero_split_wave<B: RankBackend>(
     rank: usize,
@@ -2939,7 +3134,9 @@ fn execute_hetero_split_wave<B: RankBackend>(
     let max_packed = ladder.max_packed_token_capacity();
 
     // Phase 1: Lockstep homogeneous `proposal_graph` (`DraftOnly` collective):
-    // `SplitVerify` riders draft live while prefill/decode/idle peers run zero-live.
+    // `SplitVerify` riders draft live while prefill/decode/idle peers run zero-live and
+    // overlap Phase-2 staging (`commit` + `pack_inputs_for_graph`) behind Phase-1 GPU execution.
+    let mut prestaged_phase2: Option<PreStagedHeteroPhase2> = None;
     let phase1 = (|| -> Result<Option<(ScheduledPlan, FrameCompletion, Vec<Vec<f32>>, DpEpVerifyEntry)>> {
         if let DpEpRankAction::SplitVerify { verify_budget } = action {
             worker
@@ -3037,6 +3234,50 @@ fn execute_hetero_split_wave<B: RankBackend>(
                 };
                 return Ok(Some((plan, prop_completion, confidence, chosen)));
             }
+        }
+        if !matches!(action, DpEpRankAction::SplitVerify { .. }) {
+            let zero_fence = backend.next_fence()?;
+            {
+                let inputs = worker
+                    .inputs
+                    .as_mut()
+                    .expect("worker inputs initialized before zero-live submission");
+                inputs.pack_zero_live(proposal_graph, worker.config)?;
+            }
+            submit_staged_backend(
+                worker,
+                backend,
+                coordinator,
+                proposal_graph,
+                None,
+                zero_fence,
+                true,
+                true,
+                false,
+            )?;
+            // Overlap Phase-2 planning, commit, and host input packing while Phase-1
+            // `ZeroLive(proposal_graph)` executes on the GPU; always drain `zero_fence`
+            // before propagating any staging error.
+            let prestaged_res = prestage_hetero_phase2(
+                worker,
+                backend,
+                coordinator,
+                action,
+                cached_prefill_plans,
+            );
+            let zero_completion =
+                poll_until_fence(backend, zero_fence, coordinator, worker.metrics)?;
+            worker.check_async_transfers()?;
+            for record in zero_completion.records.iter() {
+                if record.status == 3 {
+                    return Err(ExecutionError::Device {
+                        code: record.error_code,
+                    }
+                    .into());
+                }
+            }
+            prestaged_phase2 = Some(prestaged_res?);
+            return Ok(None);
         }
         execute_zero_live(worker, backend, coordinator, proposal_graph)?;
         Ok(None)
@@ -3151,7 +3392,11 @@ fn execute_hetero_split_wave<B: RankBackend>(
             execute_zero_live(worker, backend, coordinator, zero_graph)?;
             return Ok((false, false));
         }
-        execute_hetero_action(worker, backend, coordinator, action, cached_prefill_plans)
+        if let Some(prestaged) = prestaged_phase2 {
+            execute_prestaged_hetero_phase2(worker, backend, coordinator, prestaged)
+        } else {
+            execute_hetero_action(worker, backend, coordinator, action, cached_prefill_plans)
+        }
     })();
     match phase2 {
         Ok(outcome) => Ok(outcome),
@@ -13378,6 +13623,246 @@ mod tests {
         }
         assert!(err_ranks >= 1);
         assert!(coordinator.is_aborted().is_some());
+    }
+
+    #[test]
+    fn dp4_ep4_hetero_split_overlaps_phase2_prefill_staging_during_phase1_zero_live() {
+        struct OverlappedStagingProbeBackend {
+            inner: MockRankBackend,
+            in_flight_phase1_proposal: bool,
+            prestage_during_phase1: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl RankBackend for OverlappedStagingProbeBackend {
+            fn manifest(&self) -> &ExecutionManifest {
+                self.inner.manifest()
+            }
+
+            fn next_fence(&self) -> Result<Fence> {
+                if self.in_flight_phase1_proposal && self.inner.outstanding() > 0 {
+                    self.prestage_during_phase1.fetch_add(1, Ordering::Relaxed);
+                }
+                self.inner.next_fence()
+            }
+
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+
+            fn submit_step(
+                &mut self,
+                graph_index: usize,
+                uploads: &[Upload<'_>],
+                requires_empty_queue: bool,
+                blocks_following: bool,
+            ) -> Result<Option<Fence>> {
+                let res = self.inner.submit_step(
+                    graph_index,
+                    uploads,
+                    requires_empty_queue,
+                    blocks_following,
+                )?;
+                if res.is_some() && self.inner.manifest().graphs[graph_index].confidence_width > 0 {
+                    self.in_flight_phase1_proposal = true;
+                }
+                Ok(res)
+            }
+
+            fn submit_step_with_options(
+                &mut self,
+                graph_index: usize,
+                uploads: &[Upload<'_>],
+                requires_empty_queue: bool,
+                blocks_following: bool,
+                read_grammar_drafts: bool,
+            ) -> Result<Option<Fence>> {
+                let res = self.inner.submit_step_with_options(
+                    graph_index,
+                    uploads,
+                    requires_empty_queue,
+                    blocks_following,
+                    read_grammar_drafts,
+                )?;
+                if res.is_some() && self.inner.manifest().graphs[graph_index].confidence_width > 0 {
+                    self.in_flight_phase1_proposal = true;
+                }
+                Ok(res)
+            }
+
+            fn submit_chained_split_proposal(
+                &mut self,
+                graph_index: usize,
+                uploads: &[Upload<'_>],
+            ) -> Result<Option<Fence>> {
+                self.inner.submit_chained_split_proposal(graph_index, uploads)
+            }
+
+            fn submit_chained_split_verify(
+                &mut self,
+                graph_index: usize,
+                uploads: &[Upload<'_>],
+            ) -> Result<Option<Fence>> {
+                self.inner.submit_chained_split_verify(graph_index, uploads)
+            }
+
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                let comp = self.inner.poll()?;
+                if let Some(ref c) = comp
+                    && self.inner.manifest().graphs[c.graph_index].confidence_width > 0
+                {
+                    self.in_flight_phase1_proposal = false;
+                }
+                Ok(comp)
+            }
+
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+
+            fn prefers_spin(&self) -> bool {
+                self.inner.prefers_spin()
+            }
+        }
+
+        let (mut config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+        manifest.graphs.retain(|g| !g.is_narrow());
+        config
+            .contract
+            .graphs
+            .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let fabric = Arc::new(MockEpFabric::new(4, 8192));
+        let rank0_prestage_during_phase1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut senders = Vec::new();
+        let mut threads = Vec::new();
+        for rank in 0..4usize {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+            senders.push(tx);
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            let r_probe = rank0_prestage_during_phase1.clone();
+            threads.push(thread::spawn(move || {
+                let scheduler =
+                    configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
+                let mut worker =
+                    Worker::new(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 64);
+                worker.inputs = Some(inputs);
+                let mock = MockRankBackend::new(
+                    rank,
+                    r_manifest,
+                    &r_cfg,
+                    r_fabric,
+                    vec![65, 66, 67, 68, 69, 70, 71, 256],
+                );
+                let result = if rank == 0 {
+                    let mut backend = OverlappedStagingProbeBackend {
+                        inner: mock,
+                        in_flight_phase1_proposal: false,
+                        prestage_during_phase1: r_probe,
+                    };
+                    run_dp_ep_rank(rank, &mut worker, &mut backend, &r_coord, &r_fleet)
+                } else {
+                    let mut backend = mock;
+                    run_dp_ep_rank(rank, &mut worker, &mut backend, &r_coord, &r_fleet)
+                };
+                if let Err(err) = &result {
+                    r_coord.abort(err.clone());
+                }
+                result
+            }));
+        }
+
+        // Ranks 1..3 decode long streams while rank 0 receives staggered FullMainOnly prefills
+        // so `HeteroSplit` overlaps rank 0 prefill with ranks 1..3 split verify.
+        let mut decode_streams = Vec::new();
+        for r in 1..4usize {
+            let (inc, stream) = make_dual_incoming(
+                plain_prompt(vec![10 + r as u32; 12], 120, None),
+                metrics.clone(),
+            );
+            senders[r].send(vec![inc]).unwrap();
+            decode_streams.push(stream);
+        }
+        coordinator.wake_all();
+        let mut prefill_streams = Vec::new();
+        for i in 0..6u32 {
+            thread::sleep(Duration::from_millis(1));
+            let (pf_inc, pf_stream) = make_dual_incoming(
+                plain_prompt((0..100u32).map(|k| 1000 + i * 200 + k).collect(), 4, None),
+                metrics.clone(),
+            );
+            senders[0].send(vec![pf_inc]).unwrap();
+            coordinator.wake_all();
+            prefill_streams.push(pf_stream);
+        }
+        for stream in decode_streams {
+            let (toks, _, reason, _) = drain_generation(stream);
+            assert!(reason == "length" || reason == "stop");
+            assert!(!toks.is_empty());
+        }
+        for stream in prefill_streams {
+            let (toks, _, reason, _) = drain_generation(stream);
+            assert!(reason == "length" || reason == "stop");
+            assert!(!toks.is_empty());
+        }
+
+        let waves = fabric.observed_waves.lock().unwrap().clone();
+        let hetero_split_prefill_waves = waves
+            .iter()
+            .filter(|wave| {
+                let has_r0_pf = wave
+                    .iter()
+                    .any(|&(r, _, g, live)| r == 0 && live && manifest.graphs[g].kind.is_prefill());
+                let has_ver = wave.iter().any(|&(_, _, g, live)| {
+                    live && manifest.graphs[g].name.starts_with("packed-verify")
+                });
+                has_r0_pf && has_ver
+            })
+            .count();
+        let overlapped_count = rank0_prestage_during_phase1.load(Ordering::Relaxed);
+        assert!(
+            hetero_split_prefill_waves > 0,
+            "expected at least one HeteroSplit wave pairing rank 0 prefill with sibling verify"
+        );
+        assert!(
+            overlapped_count >= hetero_split_prefill_waves,
+            "expected rank 0 to pre-stage Phase-2 prefill while Phase-1 ZeroLive was in flight \
+             (overlapped={overlapped_count}, hetero_split_prefill_waves={hetero_split_prefill_waves})"
+        );
+
+        stop.store(true, Ordering::Release);
+        drop(senders);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
     }
 
     #[test]
