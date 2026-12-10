@@ -1897,6 +1897,9 @@ struct Worker<'a> {
     prefill_rate: f64,
     /// Separate latency tracker for row-only host restores (`pages == 0`).
     row_restore_latency: RowRestoreLatency,
+    /// Last completed compute graph (`Prefill`/`TerminalPrefill`/`Speculative`/`Decode`)
+    /// `(graph_index, duration_ns)` recorded by `complete_with_metrics` for fleet sharing.
+    last_completed_graph_duration: Option<(usize, u64)>,
     image_preparation: Option<ImagePreparation>,
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
@@ -1978,6 +1981,7 @@ impl<'a> Worker<'a> {
             pending_split: None,
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
+            last_completed_graph_duration: None,
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
@@ -3321,6 +3325,10 @@ impl<'a> Worker<'a> {
         self.complete_with_metrics(kind, completion, true)
     }
 
+    fn take_last_completed_graph_duration(&mut self) -> Option<(usize, u64)> {
+        self.last_completed_graph_duration.take()
+    }
+
     fn complete_with_metrics(
         &mut self,
         kind: GraphKind,
@@ -3363,6 +3371,20 @@ impl<'a> Worker<'a> {
                     measured_step.lane_kind(row),
                     record,
                 )?;
+            }
+        }
+        if kind.is_prefill() || matches!(kind, GraphKind::Speculative | GraphKind::Decode) {
+            let duration_ns = completion
+                .timing
+                .gpu_ns
+                .iter()
+                .flatten()
+                .copied()
+                .max()
+                .filter(|&ns| ns > 0)
+                .unwrap_or(completion.timing.wall_ns);
+            if duration_ns > 0 {
+                self.last_completed_graph_duration = Some((completion.graph_index, duration_ns));
             }
         }
         let mut prefill = 0;

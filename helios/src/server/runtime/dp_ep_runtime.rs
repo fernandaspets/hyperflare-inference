@@ -1929,6 +1929,11 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
         } else {
             decode_wait_waves = 0;
         }
+        if let Some((graph_index, duration_ns)) = worker.take_last_completed_graph_duration()
+            && (did_prefill || did_decode)
+        {
+            coordinator.record_wave_graph_duration_ns(graph_index, duration_ns);
+        }
 
         let published = worker.publish()?;
         if progress || did_prefill || did_decode || published {
@@ -3026,15 +3031,40 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     token_capacity,
                     draft_tokens,
                 ) {
-                    // Wave wall time is governed by sibling prefill compute, so select the
-                    // tightest useful-survival verifier within `verify_budget` instead of
-                    // truncating drafts against standalone decode timing.
-                    let entry = select_verify_entry(
+                    // Maximize expected emitted tokens per total `HeteroSplit` wave makespan
+                    // `max(T_prop + T_verify(v), T_prop + T_sibling_prefill)`: rungs hidden behind
+                    // long sibling prefills upgrade freely, while rungs stretching past a short
+                    // sibling suffix prefill must beat the smaller rung's throughput rate.
+                    let prop_ns = prop_completion
+                        .timing
+                        .gpu_ns
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .max()
+                        .filter(|&ns| ns > 0)
+                        .unwrap_or(prop_completion.timing.wall_ns);
+                    let prefill_wave_ns = coordinator
+                        .hetero_split_prefill_floor_ns()
+                        .map(|prefill_ns| prop_ns.saturating_add(prefill_ns));
+                    let entry = super::super::split_speculative::select_hetero_verify_entry(
                         split_ladder,
                         &confidence,
                         &ceilings,
                         verify_budget,
-                        |_| None,
+                        prefill_wave_ns,
+                        |candidate| {
+                            coordinator
+                                .graph_duration_ns(candidate.graph_index)
+                                .or_else(|| {
+                                    worker.scheduler.speculative_duration_ns(
+                                        batch_capacity,
+                                        token_capacity,
+                                        draft_tokens,
+                                        candidate.packed_token_capacity,
+                                    )
+                                })
+                        },
                     );
                     if entry.packed_token_capacity >= plan.lanes.len()
                         && entry.packed_token_capacity <= verify_budget
@@ -9963,6 +9993,179 @@ mod tests {
             best_speculative_graph_family(&spec_catalog, 2, 8, 24, true, None),
             Some(1),
             "when want_tokens exceeds all packed caps, must fall back to largest p=16"
+        );
+    }
+
+    #[test]
+    fn dp4_ep4_hetero_split_makespan_caps_verify_behind_short_prefill_and_upgrades_behind_long_prefill() {
+        let run_case = |prefill_duration_ns: u64| -> Vec<String> {
+            let (mut config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+            manifest.graphs.retain(|g| !g.is_narrow());
+            config
+                .contract
+                .graphs
+                .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+            for (i, g) in manifest.graphs.iter_mut().enumerate() {
+                g.handle = i + 1;
+            }
+            config.parallelism = ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            };
+            let config = Arc::new(config);
+            let frontend = Arc::new(frontend);
+            let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+            let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+
+            // Seed unskewed fleet durations for every wide prefill graph and every 1x8 verifier:
+            // tokens2 = 40ms, tokens4 = 80ms, tokens8 = 600ms (drastically slower than tokens4 so
+            // tokens4 dominates behind a 50ms short prefill, while tokens8 is hidden behind a
+            // 900ms long prefill and wins for free).
+            for (idx, g) in manifest.graphs.iter().enumerate() {
+                if g.kind.is_prefill() {
+                    coordinator.record_graph_duration_for_test(idx, prefill_duration_ns, true);
+                } else if g.name == "packed-verify1x8-drafts7-tokens2" {
+                    coordinator.record_graph_duration_for_test(idx, 40_000_000, true);
+                } else if g.name == "packed-verify1x8-drafts7-tokens4" {
+                    coordinator.record_graph_duration_for_test(idx, 80_000_000, true);
+                } else if g.name == "packed-verify1x8-drafts7-tokens8" {
+                    coordinator.record_graph_duration_for_test(idx, 600_000_000, true);
+                }
+            }
+
+            let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+                config.limits.pages * 4,
+                config.contract.cache.page_tokens,
+                config.decode_weight_bytes,
+                config.completion_token_capacity,
+            ));
+            let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+            let stop = Arc::new(AtomicBool::new(false));
+            let fabric = Arc::new(MockEpFabric::new(4, 8192));
+            let mut senders = Vec::new();
+            let mut threads = Vec::new();
+            for rank in 0..4usize {
+                let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+                senders.push(tx);
+                let r_cfg = config.clone();
+                let r_fe = frontend.clone();
+                let r_stop = stop.clone();
+                let r_metrics = metrics.clone();
+                let r_fleet = fleet_metrics.clone();
+                let r_coord = coordinator.clone();
+                let r_manifest = manifest.clone();
+                let r_fabric = fabric.clone();
+                threads.push(thread::spawn(move || {
+                    let scheduler =
+                        configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                    let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
+                    let mut worker = Worker::new(
+                        &r_cfg,
+                        &r_fe,
+                        &r_stop,
+                        &r_metrics,
+                        scheduler,
+                        rx,
+                        64,
+                    );
+                    worker.inputs = Some(inputs);
+                    let mut backend = MockRankBackend::new(
+                        rank,
+                        r_manifest,
+                        &r_cfg,
+                        r_fabric,
+                        vec![65, 66, 67, 68, 69, 70, 71, 256],
+                    );
+                    let result =
+                        run_dp_ep_rank(rank, &mut worker, &mut backend, &r_coord, &r_fleet);
+                    if let Err(err) = &result {
+                        r_coord.abort(err.clone());
+                    }
+                    result
+                }));
+            }
+
+            // Start long decoding requests on ranks 1..3 (`max_new = 120`) and immediately feed
+            // staggered `FullMainOnly` terminal prefills (100 tokens <= prefill_chunk_size = 256)
+            // on rank 0 so `HeteroSplit` overlaps rank 0 prefill with ranks 1..3 1x8 verify.
+            let mut streams = Vec::new();
+            for r in 1..4usize {
+                let (inc, stream) = make_dual_incoming(
+                    plain_prompt(vec![10 + r as u32; 12], 120, None),
+                    metrics.clone(),
+                );
+                senders[r].send(vec![inc]).unwrap();
+                streams.push(stream);
+            }
+            coordinator.wake_all();
+            let prefill_start = fabric.observed_waves.lock().unwrap().len();
+            for i in 0..6u32 {
+                thread::sleep(Duration::from_millis(1));
+                let (pf_inc, pf_stream) = make_dual_incoming(
+                    plain_prompt((0..100u32).map(|k| 1000 + i * 200 + k).collect(), 4, None),
+                    metrics.clone(),
+                );
+                senders[0].send(vec![pf_inc]).unwrap();
+                coordinator.wake_all();
+                streams.push(pf_stream);
+            }
+            for stream in streams {
+                let _ = drain_generation(stream);
+            }
+
+            let waves = fabric.observed_waves.lock().unwrap().clone();
+            let hetero_verify_names: Vec<String> = waves[prefill_start..]
+                .iter()
+                .filter(|wave| {
+                    let has_pf = wave
+                        .iter()
+                        .any(|&(_, _, g, live)| live && manifest.graphs[g].kind.is_prefill());
+                    let has_ver = wave.iter().any(|&(_, _, g, live)| {
+                        live && manifest.graphs[g].name.starts_with("packed-verify1x8-")
+                    });
+                    has_pf && has_ver
+                })
+                .flat_map(|wave| {
+                    wave.iter().filter_map(|&(_, _, g, live)| {
+                        (live && manifest.graphs[g].name.starts_with("packed-verify1x8-"))
+                            .then(|| manifest.graphs[g].name.clone())
+                    })
+                })
+                .collect();
+
+            stop.store(true, Ordering::Release);
+            drop(senders);
+            coordinator.wake_all();
+            for h in threads {
+                h.join().unwrap().unwrap();
+            }
+            hetero_verify_names
+        };
+
+        let short_verifiers = run_case(50_000_000);
+        assert!(
+            !short_verifiers.is_empty(),
+            "expected HeteroSplit verify launches alongside short prefill"
+        );
+        assert!(
+            short_verifiers
+                .iter()
+                .all(|name| name != "packed-verify1x8-drafts7-tokens8"),
+            "short 50ms sibling prefill must cap HeteroSplit verify below 600ms tokens8: {short_verifiers:?}"
+        );
+
+        let long_verifiers = run_case(900_000_000);
+        assert!(
+            !long_verifiers.is_empty(),
+            "expected HeteroSplit verify launches alongside long prefill"
+        );
+        assert!(
+            long_verifiers
+                .iter()
+                .any(|name| name == "packed-verify1x8-drafts7-tokens8"),
+            "long 900ms sibling prefill must allow free upgrade to 600ms tokens8: {long_verifiers:?}"
         );
     }
 
