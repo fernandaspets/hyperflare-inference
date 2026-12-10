@@ -1282,7 +1282,7 @@ impl NativeModel {
                     .checked_add(crate::engram::prefetch_queue_bytes(index)?)
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             })?;
-            let engram_plan = super::memory::plan_engram_host_memory(
+            let engram_plan = super::memory::plan_engram_host_memory_for_host(
                 !engram.is_empty(),
                 has_scale_planes,
                 engram_weight_bytes,
@@ -1290,8 +1290,10 @@ impl NativeModel {
                 staging_bytes,
                 engram_prefetch_queue_bytes,
                 model.ranks.iter().any(|rank| rank.integrated),
+                super::memory::available_host_ram_bytes(),
                 options,
             )?;
+            let embedding_table_auto_mapped = engram_plan.auto_mapped_weights;
             let embedding_table_resident_scales = engram_plan.resident_scales;
             let embedding_table_cache_bytes = engram_plan.cache_bytes;
             let embedding_table_prefetch = engram_plan.prefetch_enabled;
@@ -1474,10 +1476,10 @@ impl NativeModel {
                         .flat_map(|(index, _)| &index.tables)
                         .any(|table| table.prefetch.is_some());
                     #[cfg(target_os = "linux")]
-                    let embedding_thp = if resident_bytes == 0 {
+                    let embedding_thp = if resident_bytes == 0 && !embedding_table_auto_mapped {
                         ThpAdvice::Default
                     } else {
-                        crate::os::shmem_thp_advice(resident_bytes as usize)
+                        crate::os::shmem_thp_advice(resident_bytes.max(engram_weight_bytes) as usize)
                     };
                     #[cfg(not(target_os = "linux"))]
                     let embedding_thp = ThpAdvice::Default;
@@ -1511,6 +1513,7 @@ impl NativeModel {
                                             context,
                                             device,
                                             storage,
+                                            embedding_table_auto_mapped,
                                             group_budget,
                                             embedding_workers,
                                             embedding_table_resident_scales,
@@ -1549,12 +1552,20 @@ impl NativeModel {
                         .into_iter()
                         .map(|(_, shared, rank)| (shared, rank))
                         .collect();
-                    let label = match storage {
-                        crate::engram::Storage::Disk if embedding_table_resident_scales => {
-                            "disk weights, RAM scales"
+                    let label = if embedding_table_auto_mapped {
+                        if embedding_table_resident_scales {
+                            "mapped RAM weights, RAM scales"
+                        } else {
+                            "mapped RAM weights"
                         }
-                        crate::engram::Storage::Disk => "disk",
-                        crate::engram::Storage::Ram => "RAM",
+                    } else {
+                        match storage {
+                            crate::engram::Storage::Disk if embedding_table_resident_scales => {
+                                "disk weights, RAM scales"
+                            }
+                            crate::engram::Storage::Disk => "disk",
+                            crate::engram::Storage::Ram => "RAM",
+                        }
                     };
                     let cache_bytes: u64 = model
                         .engram
@@ -1567,10 +1578,18 @@ impl NativeModel {
                     } else {
                         ""
                     };
-                    let resident_detail = if resident_bytes == 0 {
+                    let display_resident_bytes = if embedding_table_auto_mapped {
+                        resident_bytes.saturating_add(engram_weight_bytes)
+                    } else {
+                        resident_bytes
+                    };
+                    let resident_detail = if display_resident_bytes == 0 {
                         String::new()
                     } else {
-                        format!("{:.1} GiB · ", resident_bytes as f64 / (1u64 << 30) as f64)
+                        format!(
+                            "{:.1} GiB · ",
+                            display_resident_bytes as f64 / (1u64 << 30) as f64
+                        )
                     };
                     phase.finish(if cache_bytes == 0 {
                         format!("{resident_detail}{label}")
@@ -1640,7 +1659,9 @@ impl NativeModel {
                                       cores: &mut [Core],
                                       stage_progress: &StartupProgress|
              -> Result<ControlFlow<PreparedRuntime, usize>> {
-                Files::release_page_cache(files);
+                if !embedding_table_auto_mapped {
+                    Files::release_page_cache(files);
+                }
                 use super::memory::{CacheSizing, CacheSizingMode};
                 let mut slots = match selected.get() {
                     ControlFlow::Continue(upper) => return Ok(ControlFlow::Continue(upper)),
@@ -1915,7 +1936,9 @@ impl NativeModel {
                         model.parallel(cores, files, |rank, core, _| {
                             rank.apply_payload_relocations(core)
                         })?;
-                        Files::release_page_cache(files);
+                        if !embedding_table_auto_mapped {
+                            Files::release_page_cache(files);
+                        }
                         Ok(())
                     },
                     |(model, _), prepared| {

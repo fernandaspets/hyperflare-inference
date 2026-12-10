@@ -12,7 +12,10 @@ use crate::{Result, os::ThpAdvice, startup::Phase};
 use io_uring::{EnterFlags, IoUring, opcode, types};
 use std::{
     fs::File,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -32,7 +35,13 @@ const LOAD_CHUNK: usize = 4 << 20;
 const LOAD_READERS: usize = 4;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 const MAX_GATHER_THREADS: usize = 16;
-const PREFETCH_DISTANCE: usize = 8;
+const PREFETCH_DISTANCE: usize = 16;
+#[cfg(target_os = "linux")]
+const MAPPED_WARM_CHUNK_BYTES: usize = 4 << 20;
+#[cfg(target_os = "linux")]
+const MAPPED_WARM_STRIPE_BYTES: usize = 64 << 20;
+#[cfg(target_os = "linux")]
+const MAPPED_WARM_MAX_WORKERS: usize = 8;
 
 /// Returns `(active_lanes, reads_per_lane)` when a read batch exceeds one lane's queue depth.
 /// Each worker owns `DEPTH / lanes` slots, so fanning out once `reads > lane_depth` preserves
@@ -69,10 +78,268 @@ enum PlaneEntry {
     Failed(String),
 }
 
+#[cfg(target_os = "linux")]
+enum MappedPlaneEntry {
+    Loading,
+    Loaded(Arc<MappedPlane>),
+    Failed(String),
+}
+
+/// Read-only `MAP_PRIVATE` file-backed embedding weight plane with asynchronous
+/// background page-table population (`MADV_POPULATE_READ`) and best-effort `mlock`.
+///
+/// Shared once across all DP-EP ranks through [`ResidentPlanes`] so multi-rank
+/// deployments hold a single physical copy in host RAM without blocking startup.
+#[cfg(target_os = "linux")]
+struct MappedSegment {
+    address: usize,
+    map_len: usize,
+    skip: usize,
+    nbytes: usize,
+    start_row: usize,
+    rows: usize,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct MappedPlane {
+    segments: Vec<MappedSegment>,
+    row_bytes: usize,
+    warm_stop: Arc<AtomicBool>,
+    warm_threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for MappedPlane {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for MappedPlane {}
+
+#[cfg(target_os = "linux")]
+impl MappedPlane {
+    fn map_plane(files: &[Arc<File>], plane: &Plane, thp: ThpAdvice) -> Result<Self> {
+        let page = crate::os::page_size().max(BLOCK);
+        let mut segments: Vec<MappedSegment> = Vec::with_capacity(plane.segments.len());
+        let mut start_row = 0usize;
+        let mut total_map_bytes = 0usize;
+        for seg in &plane.segments {
+            let file = files
+                .get(seg.file)
+                .ok_or("embedding plane references an unknown file")?;
+            let skip = (seg.offset % page as u64) as usize;
+            let aligned_offset = seg.offset - skip as u64;
+            let raw_len = skip
+                .checked_add(seg.nbytes)
+                .ok_or("mapped embedding segment exceeds host range")?;
+            let map_len = raw_len
+                .checked_add(page - 1)
+                .map(|n| (n / page) * page)
+                .filter(|&n| n > 0)
+                .ok_or("mapped embedding segment alignment overflow")?;
+            let off = libc::off_t::try_from(aligned_offset)
+                .map_err(|_| "mapped embedding offset exceeds off_t")?;
+            // SAFETY: Mapping read-only private view of an immutable weight segment.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    off,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                let err = std::io::Error::last_os_error();
+                for mapped in segments {
+                    unsafe { libc::munmap(mapped.address as *mut libc::c_void, mapped.map_len) };
+                }
+                return Err(format!("mmap resident embedding plane: {err}").into());
+            }
+            let address = ptr as usize;
+            let advice = match thp {
+                ThpAdvice::Default => None,
+                ThpAdvice::Huge => Some(libc::MADV_HUGEPAGE),
+                ThpAdvice::NoHuge => Some(libc::MADV_NOHUGEPAGE),
+            };
+            if let Some(advice) = advice {
+                unsafe {
+                    libc::madvise(address as *mut libc::c_void, map_len, advice);
+                }
+            }
+            let rows = seg.nbytes / plane.row_bytes;
+            segments.push(MappedSegment {
+                address,
+                map_len,
+                skip,
+                nbytes: seg.nbytes,
+                start_row,
+                rows,
+            });
+            start_row = start_row.saturating_add(rows);
+            total_map_bytes = total_map_bytes.saturating_add(map_len);
+        }
+        let warm_stop = Arc::new(AtomicBool::new(false));
+        let warm_threads = Self::spawn_background_warm(&segments, total_map_bytes, &warm_stop);
+        Ok(Self {
+            segments,
+            row_bytes: plane.row_bytes,
+            warm_stop,
+            warm_threads: std::sync::Mutex::new(warm_threads),
+        })
+    }
+
+    fn can_mlock_bytes(bytes: usize) -> bool {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
+            return false;
+        }
+        limit.rlim_cur == libc::RLIM_INFINITY || (limit.rlim_cur as u64) >= bytes as u64
+    }
+
+    fn spawn_background_warm(
+        segments: &[MappedSegment],
+        total_map_bytes: usize,
+        stop: &Arc<AtomicBool>,
+    ) -> Vec<std::thread::JoinHandle<()>> {
+        if total_map_bytes == 0 {
+            return Vec::new();
+        }
+        let try_mlock = Self::can_mlock_bytes(total_map_bytes);
+        let stripe_count = total_map_bytes.div_ceil(MAPPED_WARM_STRIPE_BYTES);
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(1, MAPPED_WARM_MAX_WORKERS)
+            .min(stripe_count.max(1));
+        let ranges: Arc<Vec<(usize, usize)>> = Arc::new(
+            segments
+                .iter()
+                .map(|seg| (seg.address, seg.map_len))
+                .collect(),
+        );
+        let mut handles = Vec::with_capacity(1);
+        let stop_coord = Arc::clone(stop);
+        let ranges_coord = Arc::clone(&ranges);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("flare-engram-warm".to_owned())
+            .spawn(move || {
+                // Phase 1: 8-way interleaved 64 MiB stripes with 4 MiB MADV_POPULATE_READ chunks
+                // (read-only mmap_lock) to saturate NVMe read-ahead and parallel PTE installation.
+                std::thread::scope(|scope| {
+                    for worker_id in 0..workers {
+                        let stop = &stop_coord;
+                        let ranges = &ranges_coord;
+                        let _ = std::thread::Builder::new()
+                            .name(format!("flare-engram-warm-{worker_id}"))
+                            .spawn_scoped(scope, move || {
+                                for &(base, map_len) in ranges.iter() {
+                                    let mut stripe_offset = worker_id * MAPPED_WARM_STRIPE_BYTES;
+                                    while stripe_offset < map_len {
+                                        let stripe_end =
+                                            (stripe_offset + MAPPED_WARM_STRIPE_BYTES).min(map_len);
+                                        let mut off = stripe_offset;
+                                        while off < stripe_end {
+                                            if stop.load(Ordering::Acquire) {
+                                                return;
+                                            }
+                                            let chunk =
+                                                (stripe_end - off).min(MAPPED_WARM_CHUNK_BYTES);
+                                            let ptr = (base + off) as *mut libc::c_void;
+                                            // SAFETY: `[base .. base + map_len]` stays mapped
+                                            // until `Drop` joins the coordinator thread.
+                                            unsafe {
+                                                libc::madvise(
+                                                    ptr,
+                                                    chunk,
+                                                    libc::MADV_POPULATE_READ,
+                                                );
+                                            }
+                                            off += chunk;
+                                        }
+                                        stripe_offset = stripe_offset
+                                            .saturating_add(workers * MAPPED_WARM_STRIPE_BYTES);
+                                    }
+                                }
+                            });
+                    }
+                });
+                // Phase 2: Best-effort single-threaded sequential mlock in 256 MiB batches so
+                // resident pages stay pinned without cross-thread mmap_lock write contention
+                // or VMA fragmentation.
+                if try_mlock && !stop_coord.load(Ordering::Acquire) {
+                    const MLOCK_BATCH_BYTES: usize = 256 * 1024 * 1024;
+                    'mlock: for &(base, map_len) in ranges_coord.iter() {
+                        let mut off = 0usize;
+                        while off < map_len {
+                            if stop_coord.load(Ordering::Acquire) {
+                                break 'mlock;
+                            }
+                            let chunk = (map_len - off).min(MLOCK_BATCH_BYTES);
+                            let ptr = (base + off) as *const libc::c_void;
+                            if unsafe { libc::mlock(ptr, chunk) } != 0 {
+                                break 'mlock;
+                            }
+                            off += chunk;
+                        }
+                    }
+                }
+            })
+        {
+            handles.push(handle);
+        }
+        handles
+    }
+
+    #[inline]
+    fn contiguous_bytes(&self) -> Option<&[u8]> {
+        let [seg] = self.segments.as_slice() else {
+            return None;
+        };
+        // SAFETY: `seg.address + seg.skip .. + seg.nbytes` is mapped read-only for `self`'s lifetime.
+        Some(unsafe {
+            std::slice::from_raw_parts((seg.address + seg.skip) as *const u8, seg.nbytes)
+        })
+    }
+
+    #[inline]
+    fn row_ptr(&self, id: usize) -> *const u8 {
+        for seg in &self.segments {
+            if id < seg.start_row + seg.rows {
+                let local = id - seg.start_row;
+                return (seg.address + seg.skip + local * self.row_bytes) as *const u8;
+            }
+        }
+        unreachable!("validated Engram row ID exceeded mapped segments")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for MappedPlane {
+    fn drop(&mut self) {
+        self.warm_stop.store(true, Ordering::Release);
+        let handles: Vec<_> = self
+            .warm_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+        for seg in &self.segments {
+            unsafe { libc::munmap(seg.address as *mut libc::c_void, seg.map_len) };
+        }
+    }
+}
+
 /// Thread-safe single-flight cache deduplicating identical read-only resident
 /// embedding planes while allowing distinct shard planes to load concurrently.
 pub(crate) struct ResidentPlanes {
     entries: std::sync::Mutex<std::collections::HashMap<Plane, PlaneEntry>>,
+    #[cfg(target_os = "linux")]
+    mapped: std::sync::Mutex<std::collections::HashMap<Plane, MappedPlaneEntry>>,
     ready: std::sync::Condvar,
 }
 
@@ -86,6 +353,8 @@ impl ResidentPlanes {
     pub(crate) fn new() -> Self {
         Self {
             entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(target_os = "linux")]
+            mapped: std::sync::Mutex::new(std::collections::HashMap::new()),
             ready: std::sync::Condvar::new(),
         }
     }
@@ -98,6 +367,90 @@ impl ResidentPlanes {
             .values()
             .filter(|entry| matches!(entry, PlaneEntry::Loaded(_)))
             .count()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.mapped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| matches!(entry, MappedPlaneEntry::Loaded(_)))
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn map_or_share(
+        &self,
+        plane: &Plane,
+        map: impl FnOnce() -> Result<MappedPlane>,
+    ) -> Result<(Arc<MappedPlane>, bool)> {
+        {
+            let mut entries = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match entries.get(plane) {
+                    Some(MappedPlaneEntry::Loaded(existing)) => {
+                        return Ok((Arc::clone(existing), false));
+                    }
+                    Some(MappedPlaneEntry::Failed(message)) => {
+                        return Err(message.clone().into());
+                    }
+                    Some(MappedPlaneEntry::Loading) => {
+                        entries = self.ready.wait(entries).unwrap_or_else(|e| e.into_inner());
+                    }
+                    None => {
+                        entries.insert(plane.clone(), MappedPlaneEntry::Loading);
+                        break;
+                    }
+                }
+            }
+        }
+        struct PanicGuard<'a> {
+            planes: &'a ResidentPlanes,
+            plane: Plane,
+            armed: bool,
+        }
+        impl Drop for PanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut entries = self
+                        .planes
+                        .mapped
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    entries.insert(
+                        self.plane.clone(),
+                        MappedPlaneEntry::Failed("mapped embedding plane loader panicked".into()),
+                    );
+                    drop(entries);
+                    self.planes.ready.notify_all();
+                }
+            }
+        }
+        let mut guard = PanicGuard {
+            planes: self,
+            plane: plane.clone(),
+            armed: true,
+        };
+        let result = map();
+        let mut entries = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(mapped) => {
+                let loaded = Arc::new(mapped);
+                entries.insert(plane.clone(), MappedPlaneEntry::Loaded(Arc::clone(&loaded)));
+                guard.armed = false;
+                drop(entries);
+                self.ready.notify_all();
+                Ok((loaded, true))
+            }
+            Err(error) => {
+                entries.insert(plane.clone(), MappedPlaneEntry::Failed(error.to_string()));
+                guard.armed = false;
+                drop(entries);
+                self.ready.notify_all();
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn load_or_share(
@@ -1643,16 +1996,86 @@ impl CachedReader {
 enum Data {
     Disk(DiskReader),
     Ram(Arc<Resident>, Option<Arc<Resident>>),
+    #[cfg(target_os = "linux")]
+    Mapped(Arc<MappedPlane>, Option<Arc<Resident>>),
     Cached(Box<CachedReader>),
 }
 
+#[inline]
+fn prefetch_row_lines(ptr: *const u8, row_bytes: usize) {
+    let limit = row_bytes.min(256);
+    let mut off = 0usize;
+    while off < limit {
+        // SAFETY: Caller verified `ptr..ptr + row_bytes` lies within the mapped plane.
+        prefetch_read(unsafe { ptr.add(off) });
+        off += 64;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_copy_row_avx2(src: *const u8, dst: *mut u8, row_bytes: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+    let mut off = 0usize;
+    while off < row_bytes {
+        let v = unsafe { _mm256_loadu_si256(src.add(off).cast::<__m256i>()) };
+        unsafe { _mm256_stream_si256(dst.add(off).cast::<__m256i>(), v) };
+        off += 32;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_zero_row_avx2(dst: *mut u8, row_bytes: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_setzero_si256, _mm256_stream_si256};
+    let zero = _mm256_setzero_si256();
+    let mut off = 0usize;
+    while off < row_bytes {
+        unsafe { _mm256_stream_si256(dst.add(off).cast::<__m256i>(), zero) };
+        off += 32;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gather_bytes_slice_avx2(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+    let base = data.as_ptr();
+    let out_base = output.as_mut_ptr();
+    for (row, &id) in ids.iter().enumerate() {
+        if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE)
+            && next_id >= 0
+        {
+            prefetch_row_lines(unsafe { base.add(next_id as usize * row_bytes) }, row_bytes);
+        }
+        let dst = unsafe { out_base.add(row * row_bytes) };
+        if id < 0 {
+            unsafe { stream_zero_row_avx2(dst, row_bytes) };
+        } else {
+            let src = unsafe { base.add(id as usize * row_bytes) };
+            unsafe { stream_copy_row_avx2(src, dst, row_bytes) };
+        }
+    }
+    std::arch::x86_64::_mm_sfence();
+}
+
 fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if row_bytes >= 32
+        && row_bytes.is_multiple_of(32)
+        && (output.as_ptr() as usize).is_multiple_of(32)
+        && std::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: `avx2` feature checked, `output` and `row_bytes` are 32-byte aligned,
+        // and all `ids` were validated in-bounds before entering gather.
+        unsafe { gather_bytes_slice_avx2(data, row_bytes, ids, output) };
+        return;
+    }
     let base = data.as_ptr();
     for (row, &id) in ids.iter().enumerate() {
         if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE) {
             if next_id >= 0 {
                 // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
-                prefetch_read(unsafe { base.add(next_id as usize * row_bytes) });
+                prefetch_row_lines(unsafe { base.add(next_id as usize * row_bytes) }, row_bytes);
             }
         }
         let target = &mut output[row * row_bytes..(row + 1) * row_bytes];
@@ -1665,8 +2088,7 @@ fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mu
     }
 }
 
-fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut [u8]) {
-    let data = data.bytes();
+fn gather_bytes(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
     let threads = gather_thread_count(ids.len());
     if threads <= 1 {
         gather_resident_slice(data, row_bytes, ids, output);
@@ -1682,6 +2104,78 @@ fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut 
             scope.spawn(move || gather_resident_slice(data, row_bytes, id_chunk, out_chunk));
         }
         gather_resident_slice(data, row_bytes, first_ids, first_out);
+    });
+}
+
+fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+    gather_bytes(data.bytes(), row_bytes, ids, output);
+}
+
+#[cfg(target_os = "linux")]
+fn gather_mapped_segments_slice(plane: &MappedPlane, ids: &[i64], output: &mut [u8]) {
+    let row_bytes = plane.row_bytes;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = row_bytes >= 32
+        && row_bytes.is_multiple_of(32)
+        && (output.as_ptr() as usize).is_multiple_of(32)
+        && std::is_x86_feature_detected!("avx2");
+    #[cfg(target_arch = "x86_64")]
+    let out_base = output.as_mut_ptr();
+    for (row, &id) in ids.iter().enumerate() {
+        if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE)
+            && next_id >= 0
+        {
+            prefetch_row_lines(plane.row_ptr(next_id as usize), row_bytes);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            let dst = unsafe { out_base.add(row * row_bytes) };
+            if id < 0 {
+                unsafe { stream_zero_row_avx2(dst, row_bytes) };
+            } else {
+                let src = plane.row_ptr(id as usize);
+                unsafe { stream_copy_row_avx2(src, dst, row_bytes) };
+            }
+            continue;
+        }
+        let target = &mut output[row * row_bytes..(row + 1) * row_bytes];
+        if id < 0 {
+            target.fill(0);
+        } else {
+            let src = plane.row_ptr(id as usize);
+            // SAFETY: `src..src + row_bytes` lies within a mapped read-only segment.
+            let slice = unsafe { std::slice::from_raw_parts(src, row_bytes) };
+            target.copy_from_slice(slice);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        unsafe { std::arch::x86_64::_mm_sfence() };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gather_mapped(plane: &MappedPlane, ids: &[i64], output: &mut [u8]) {
+    if let Some(bytes) = plane.contiguous_bytes() {
+        gather_bytes(bytes, plane.row_bytes, ids, output);
+        return;
+    }
+    let row_bytes = plane.row_bytes;
+    let threads = gather_thread_count(ids.len());
+    if threads <= 1 {
+        gather_mapped_segments_slice(plane, ids, output);
+        return;
+    }
+    let chunk_rows = ids.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let mut id_chunks = ids.chunks(chunk_rows);
+        let mut out_chunks = output.chunks_mut(chunk_rows * row_bytes);
+        let first_ids = id_chunks.next().unwrap_or(&[]);
+        let first_out = out_chunks.next().unwrap_or(&mut []);
+        for (id_chunk, out_chunk) in id_chunks.zip(out_chunks) {
+            scope.spawn(move || gather_mapped_segments_slice(plane, id_chunk, out_chunk));
+        }
+        gather_mapped_segments_slice(plane, first_ids, first_out);
     });
 }
 pub(crate) struct Reader {
@@ -1725,6 +2219,7 @@ impl Reader {
             files,
             planes,
             resident,
+            false,
             cache_bytes,
             max_rows,
             stats,
@@ -1738,6 +2233,7 @@ impl Reader {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn from_files_sharing(
         files: &[Arc<File>],
         planes: &Planes,
@@ -1751,10 +2247,42 @@ impl Reader {
         progress: Option<&Phase>,
         shared_planes: &ResidentPlanes,
     ) -> Result<Self> {
+        Self::from_files_sharing_mapped(
+            files,
+            planes,
+            resident,
+            false,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            thp,
+            progress,
+            shared_planes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_files_sharing_mapped(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        map_weights: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
+        shared_planes: &ResidentPlanes,
+    ) -> Result<Self> {
         Self::from_files_impl(
             files,
             planes,
             resident,
+            map_weights,
             cache_bytes,
             max_rows,
             stats,
@@ -1785,6 +2313,7 @@ impl Reader {
             files,
             planes,
             resident,
+            false,
             cache_bytes,
             max_rows,
             stats,
@@ -1802,6 +2331,7 @@ impl Reader {
         files: &[Arc<File>],
         planes: &Planes,
         resident: bool,
+        map_weights: bool,
         cache_bytes: usize,
         max_rows: usize,
         stats: Arc<Stats>,
@@ -1812,7 +2342,9 @@ impl Reader {
         progress: Option<&Phase>,
         shared_planes: &ResidentPlanes,
     ) -> Result<Self> {
-        if resident && cache_bytes != 0 {
+        #[cfg(not(target_os = "linux"))]
+        let _ = map_weights;
+        if (resident || map_weights) && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
         if planes
@@ -1834,6 +2366,27 @@ impl Reader {
                 .transpose()?;
             Data::Ram(weights, scales)
         } else {
+            #[cfg(target_os = "linux")]
+            if map_weights {
+                let (weights, _) = shared_planes
+                    .map_or_share(&planes.weights, || MappedPlane::map_plane(files, &planes.weights, thp))?;
+                let scales = if let Some(scale_plane) = &planes.scales {
+                    Some(load_resident_scale_plane(
+                        files,
+                        scale_plane,
+                        thp,
+                        progress,
+                        shared_planes,
+                        &stats,
+                    )?)
+                } else {
+                    None
+                };
+                return Ok(Self {
+                    data: Data::Mapped(weights, scales),
+                    stats,
+                });
+            }
             let mut disk =
                 DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
             if resident_scales {
@@ -1911,6 +2464,18 @@ impl Reader {
                 }
                 let base = ids.len() * planes.weights.row_bytes;
                 gather_resident(weights, planes.weights.row_bytes, ids, &mut output[..base]);
+                if let (Some(plane), Some(data)) = (&planes.scales, scales) {
+                    gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
+                }
+                Ok(false)
+            }
+            #[cfg(target_os = "linux")]
+            Data::Mapped(weights, scales) => {
+                if planes.scales.is_some() != scales.is_some() {
+                    return Err("Engram scale plane differs from resident storage".into());
+                }
+                let base = ids.len() * planes.weights.row_bytes;
+                gather_mapped(weights, ids, &mut output[..base]);
                 if let (Some(plane), Some(data)) = (&planes.scales, scales) {
                     gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
                 }
@@ -3375,5 +3940,159 @@ mod tests {
         assert_eq!(stats1.resident_scale_bytes.load(Ordering::Relaxed), 0);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn from_files_sharing_mapped_deduplicates_and_gathers_single_and_multi_segment() {
+        let dir = std::env::temp_dir().join(format!(
+            "helios-engram-mapped-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w_bytes = 256usize;
+        let s_bytes = 8usize;
+        let rows_a = 1200usize;
+        let rows_b = 1100usize;
+        let total_rows = rows_a + rows_b; // 2300 >= PARALLEL_GATHER_MIN_ROWS (2048)
+        let pad_off = 4096 + 128; // intentionally non-page-aligned offset
+
+        let mut file0_data = vec![0u8; pad_off + total_rows * w_bytes + 4096];
+        for row in 0..total_rows {
+            let start = pad_off + row * w_bytes;
+            for b in 0..w_bytes {
+                file0_data[start + b] = ((row * 31 + b * 7) % 251) as u8;
+            }
+        }
+        let mut file1_data = vec![0u8; 4096 + total_rows * s_bytes + 4096];
+        for row in 0..total_rows {
+            let start = 4096 + row * s_bytes;
+            for b in 0..s_bytes {
+                file1_data[start + b] = ((row * 17 + b * 13 + 5) % 241) as u8;
+            }
+        }
+        let p0 = dir.join("weights.bin");
+        let p1 = dir.join("scales.bin");
+        std::fs::write(&p0, &file0_data).unwrap();
+        std::fs::write(&p1, &file1_data).unwrap();
+
+        // Open with O_DIRECT (matching production Model::load handles) to confirm Linux mmap
+        // serves page-cached reads cleanly over O_DIRECT descriptors.
+        let files = [
+            Arc::new(open_file(&p0).unwrap()),
+            Arc::new(open_file(&p1).unwrap()),
+        ];
+
+        // 1. Single-segment mapped weights + resident scales deduplicated across 4 ranks.
+        let single_planes = Planes::two(
+            Plane::single(0, pad_off as u64, total_rows * w_bytes, w_bytes),
+            Plane::single(1, 4096, total_rows * s_bytes, s_bytes),
+        );
+        let shared = ResidentPlanes::new();
+        let mut readers = Vec::new();
+        let mut stats_list = Vec::new();
+        for _ in 0..4 {
+            let stats = Arc::new(Stats::default());
+            let r = Reader::from_files_sharing_mapped(
+                &files,
+                &single_planes,
+                false,
+                true,
+                0,
+                total_rows,
+                stats.clone(),
+                1,
+                true,
+                ThpAdvice::Default,
+                None,
+                &shared,
+            )
+            .unwrap();
+            readers.push(r);
+            stats_list.push(stats);
+        }
+        assert_eq!(shared.mapped_len(), 1);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(
+            stats_list[0].resident_scale_bytes.load(Ordering::Relaxed),
+            single_planes.scales.as_ref().unwrap().resident_bytes().unwrap() as u64
+        );
+        for s in &stats_list[1..] {
+            assert_eq!(s.resident_scale_bytes.load(Ordering::Relaxed), 0);
+        }
+
+        // Gather 2300 rows (triggers parallel + AVX2 streaming on 32B-aligned buffer) with -1 sentinels.
+        let ids: Vec<i64> = (0..total_rows)
+            .map(|i| if i % 19 == 0 { -1 } else { ((i * 997) % total_rows) as i64 })
+            .collect();
+        let out_bytes = ids.len() * (w_bytes + s_bytes);
+        let aligned_raw = Aligned::new(out_bytes + 64).unwrap();
+        let aligned_out = unsafe { std::slice::from_raw_parts_mut(aligned_raw.0 as *mut u8, out_bytes) };
+        let pending = readers[0]
+            .gather_into_output(&single_planes, &ids, aligned_out)
+            .unwrap();
+        assert!(!pending);
+        assert_eq!(stats_list[0].disk_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(stats_list[0].cache_bytes.load(Ordering::Relaxed), 0);
+
+        let scale_base = ids.len() * w_bytes;
+        for (pos, &id) in ids.iter().enumerate() {
+            let w_got = &aligned_out[pos * w_bytes..(pos + 1) * w_bytes];
+            let s_got = &aligned_out[scale_base + pos * s_bytes..scale_base + (pos + 1) * s_bytes];
+            if id < 0 {
+                assert!(w_got.iter().all(|&v| v == 0));
+                assert!(s_got.iter().all(|&v| v == 0));
+            } else {
+                let row = id as usize;
+                assert_eq!(w_got, &file0_data[pad_off + row * w_bytes..pad_off + (row + 1) * w_bytes]);
+                assert_eq!(s_got, &file1_data[4096 + row * s_bytes..4096 + (row + 1) * s_bytes]);
+            }
+        }
+
+        // 2. Multi-segment mapped weights parity check (including unaligned output slice).
+        let multi_planes = Planes::two(
+            Plane::from_segments(
+                vec![
+                    PlaneSegment {
+                        file: 0,
+                        offset: pad_off as u64,
+                        nbytes: rows_a * w_bytes,
+                    },
+                    PlaneSegment {
+                        file: 0,
+                        offset: (pad_off + rows_a * w_bytes) as u64,
+                        nbytes: rows_b * w_bytes,
+                    },
+                ],
+                w_bytes,
+            )
+            .unwrap(),
+            Plane::single(1, 4096, total_rows * s_bytes, s_bytes),
+        );
+        let mut multi_reader = Reader::from_files_sharing_mapped(
+            &files,
+            &multi_planes,
+            false,
+            true,
+            0,
+            total_rows,
+            Arc::new(Stats::default()),
+            1,
+            true,
+            ThpAdvice::Default,
+            None,
+            &shared,
+        )
+        .unwrap();
+        let mut unaligned_buf = vec![0u8; out_bytes + 7];
+        multi_reader
+            .gather_into_output(&multi_planes, &ids, &mut unaligned_buf[3..3 + out_bytes])
+            .unwrap();
+        assert_eq!(&unaligned_buf[3..3 + out_bytes], aligned_out);
+
+        drop(readers);
+        drop(multi_reader);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
