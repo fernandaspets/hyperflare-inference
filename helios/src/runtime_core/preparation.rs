@@ -353,6 +353,12 @@ fn dp_ep_flag(manifest: &wire::PreparationManifest) -> Result<bool> {
     }
 }
 
+/// Default single-strip local token cap for DP-EP deployments that enable
+/// `ep_ping_pong = true` without declaring an explicit `ep_max_local_tokens`
+/// limit (ping-pong kernels split at 2048 local tokens, so graphs strictly
+/// below 2048 execute a single EP collective strip per MoE layer).
+const DEFAULT_EP_PING_PONG_MAX_LOCAL_TOKENS: usize = 2047;
+
 /// Extract the serving parallelism contract from signed preparation parameters.
 ///
 /// Deployments without `dp_ep = true` default to tensor parallelism (`Tp`).
@@ -369,6 +375,13 @@ pub fn parallelism_from_preparation(
     };
     let find = |key: &str| find_deployment_parameter(manifest, key);
     let dp_ep = dp_ep_flag(manifest)?;
+    let ep_ping_pong = match find("ep_ping_pong")? {
+        None => false,
+        Some(param) => match param.value.as_ref().and_then(|v| v.value.as_ref()) {
+            Some(Kind::BoolValue(v)) => *v,
+            _ => return Err(invalid("preparation parameter ep_ping_pong must be a boolean")),
+        },
+    };
     let parse_optional_nonnegative = |key: &str| -> Result<Option<usize>> {
         match find(key)? {
             None => Ok(None),
@@ -398,15 +411,25 @@ pub fn parallelism_from_preparation(
         (None, None) => ("dp_ep_narrow_max_fleet_concurrency", 0),
     };
     let ep_hetero_recv_tokens = parse_optional_nonnegative("ep_hetero_recv_tokens")?.unwrap_or(0);
-    let ep_max_local_tokens = parse_optional_nonnegative("ep_max_local_tokens")?.unwrap_or(0);
+    let ep_max_local_tokens_param = parse_optional_nonnegative("ep_max_local_tokens")?;
     if !dp_ep {
         if dp_ep_narrow_max_fleet_concurrency > 0 {
             return Err(invalid(format!(
                 "preparation parameter {narrow_key} requires dp_ep = true"
             )));
         }
+        if ep_ping_pong {
+            return Err(invalid(
+                "preparation parameter ep_ping_pong requires dp_ep = true",
+            ));
+        }
         return Ok(crate::model::ParallelismContract::Tp);
     }
+    let ep_max_local_tokens = match ep_max_local_tokens_param {
+        Some(v) if v > 0 => v,
+        _ if ep_ping_pong => DEFAULT_EP_PING_PONG_MAX_LOCAL_TOKENS,
+        _ => 0,
+    };
     let contract = crate::model::ParallelismContract::DpEp {
         world_size,
         ep_hetero_recv_tokens,
@@ -978,6 +1001,117 @@ mod tests {
         let mut bad_strip_type = manifest.clone();
         bad_strip_type.parameters[2].value = Some(param_string("2048"));
         assert!(parallelism_from_preparation(Some(&bad_strip_type), 4).is_err());
+
+        // `ep_ping_pong = true` without explicit `ep_max_local_tokens` caps single-strip
+        // eligibility to 2047 (< 2048 ping-pong strip split), while explicit
+        // `ep_max_local_tokens > 0` takes precedence.
+        let mut ping_pong = base_manifest();
+        ping_pong.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(true),
+        ));
+        ping_pong.parameters.push(param(
+            "ep_hetero_recv_tokens",
+            wire::PreparationParameterScope::Deployment,
+            wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(8192)),
+            },
+        ));
+        ping_pong.parameters.push(param(
+            "ep_ping_pong",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(true),
+        ));
+        assert_eq!(
+            parallelism_from_preparation(Some(&ping_pong), 4).unwrap(),
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: DEFAULT_EP_PING_PONG_MAX_LOCAL_TOKENS,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            }
+        );
+
+        let mut ping_pong_explicit = ping_pong.clone();
+        ping_pong_explicit.parameters.push(param(
+            "ep_max_local_tokens",
+            wire::PreparationParameterScope::Deployment,
+            wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(1024)),
+            },
+        ));
+        assert_eq!(
+            parallelism_from_preparation(Some(&ping_pong_explicit), 4).unwrap(),
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 1024,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            }
+        );
+
+        let mut ping_pong_false = base_manifest();
+        ping_pong_false.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(true),
+        ));
+        ping_pong_false.parameters.push(param(
+            "ep_hetero_recv_tokens",
+            wire::PreparationParameterScope::Deployment,
+            wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::UintValue(8192)),
+            },
+        ));
+        ping_pong_false.parameters.push(param(
+            "ep_ping_pong",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(false),
+        ));
+        assert_eq!(
+            parallelism_from_preparation(Some(&ping_pong_false), 4).unwrap(),
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            }
+        );
+
+        let mut ping_pong_no_dp_ep = base_manifest();
+        ping_pong_no_dp_ep.parameters.push(param(
+            "ep_ping_pong",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(true),
+        ));
+        assert!(parallelism_from_preparation(Some(&ping_pong_no_dp_ep), 4).is_err());
+
+        let mut ping_pong_bad_type = base_manifest();
+        ping_pong_bad_type.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(true),
+        ));
+        ping_pong_bad_type.parameters.push(param(
+            "ep_ping_pong",
+            wire::PreparationParameterScope::Deployment,
+            param_string("true"),
+        ));
+        assert!(parallelism_from_preparation(Some(&ping_pong_bad_type), 4).is_err());
+
+        let mut ping_pong_bad_scope = base_manifest();
+        ping_pong_bad_scope.parameters.push(param(
+            "dp_ep",
+            wire::PreparationParameterScope::Deployment,
+            param_bool(true),
+        ));
+        ping_pong_bad_scope.parameters.push(param(
+            "ep_ping_pong",
+            wire::PreparationParameterScope::Combine,
+            param_bool(true),
+        ));
+        assert!(parallelism_from_preparation(Some(&ping_pong_bad_scope), 4).is_err());
     }
 
     #[test]
