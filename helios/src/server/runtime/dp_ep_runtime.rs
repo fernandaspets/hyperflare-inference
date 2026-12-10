@@ -76,6 +76,9 @@ pub(super) trait RankBackend {
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn park(&self) -> bool;
+    fn prefers_spin(&self) -> bool {
+        false
+    }
 }
 
 impl RankBackend for GraphExecutor {
@@ -131,6 +134,10 @@ impl RankBackend for GraphExecutor {
 
     fn park(&self) -> bool {
         GraphExecutor::park(self)
+    }
+
+    fn prefers_spin(&self) -> bool {
+        GraphExecutor::prefers_spin(self)
     }
 }
 
@@ -3131,33 +3138,22 @@ fn build_packed_grammar_for_verify(
         drafts,
         admissions,
         |slot, draft_row, prefix_limit, out| {
-            if let Some(grammar) = active_slots
+            let grammar = active_slots
                 .get_mut(slot)
                 .and_then(Option::as_mut)
-                .and_then(|entry| entry.incoming.prompt.grammar.as_mut())
-            {
-                grammar.fill_packed_masks(
-                    draft_row,
-                    prefix_limit,
-                    layout.width,
-                    layout.mask_words,
-                    out,
-                )?;
-                return Ok(());
-            }
-            if let Some(mask) = admissions
+                .and_then(|entry| entry.incoming.prompt.grammar.as_mut());
+            let admission_mask = admissions
                 .get(slot)
                 .and_then(Option::as_ref)
-                .and_then(|admission| admission.grammar.mask())
-            {
-                if mask.len() != layout.mask_words {
-                    return Err("one-shot grammar mask width differs from packed grammar layout".into());
-                }
-                out[..layout.mask_words].copy_from_slice(mask);
-                out[layout.mask_words..].fill(-1);
-                return Ok(());
-            }
-            Err("grammar-constrained active lane lacks a grammar matcher".into())
+                .and_then(|admission| admission.grammar.mask());
+            super::super::split_speculative::fill_packed_grammar_for_lane(
+                layout,
+                grammar,
+                admission_mask,
+                draft_row,
+                prefix_limit,
+                out,
+            )
         },
     )
 }
@@ -4182,7 +4178,11 @@ fn poll_until_fence<B: RankBackend>(
         if started.elapsed() < POLL_SPIN_LIMIT {
             std::hint::spin_loop();
         } else if !backend.park() {
-            thread::sleep(POLL_SLEEP_INTERVAL);
+            if backend.prefers_spin() {
+                thread::yield_now();
+            } else {
+                thread::sleep(POLL_SLEEP_INTERVAL);
+            }
         }
     }
 }

@@ -1007,6 +1007,9 @@ impl Active<'_> {
         if let Some(guard) = &mut self.incoming.prompt.tml_guard {
             guard.advance_injected(close);
         }
+        if let Some(guard) = &mut self.incoming.prompt.dsml_guard {
+            guard.advance_injected(close);
+        }
         self.incoming.observe_token(close, reused_prompt_tokens);
         self.last_token = Some(close);
         self.carried.generated_tokens += 1;
@@ -4797,25 +4800,29 @@ impl<'a> Worker<'a> {
                     .as_deref()
                     .ok_or("split proposal completion lacks packed_grammar_drafts")?;
                 let active = &mut self.active;
+                let admissions = &self.admissions;
                 super::split_speculative::build_packed_grammar_buffers(
                     layout,
                     &verify_plan,
                     drafts,
-                    &self.admissions,
+                    admissions,
                     |slot, draft_row, prefix_limit, out| {
                         let grammar = active
                             .get_mut(slot)
                             .and_then(Option::as_mut)
-                            .and_then(|entry| entry.incoming.prompt.grammar.as_mut())
-                            .ok_or("grammar-constrained active lane lacks a grammar matcher")?;
-                        grammar.fill_packed_masks(
+                            .and_then(|entry| entry.incoming.prompt.grammar.as_mut());
+                        let admission_mask = admissions
+                            .get(slot)
+                            .and_then(Option::as_ref)
+                            .and_then(|admission| admission.grammar.mask());
+                        super::split_speculative::fill_packed_grammar_for_lane(
+                            layout,
+                            grammar,
+                            admission_mask,
                             draft_row,
                             prefix_limit,
-                            layout.width,
-                            layout.mask_words,
                             out,
-                        )?;
-                        Ok(())
+                        )
                     },
                 )?
             } else {

@@ -3574,6 +3574,8 @@ impl DpEpCoordinator {
                 state.midpoint_narrow_choice = None;
                 state.midpoint_narrow_agreed = None;
                 state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
+                self.midpoint_gen_atomic
+                    .store(state.midpoint_generation, Ordering::Release);
                 self.condvar.notify_all();
                 return Err(err);
             }

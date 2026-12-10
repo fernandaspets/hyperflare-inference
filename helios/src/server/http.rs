@@ -271,6 +271,9 @@ struct CachedPrefixEntry {
 #[derive(Default)]
 pub(super) struct RenderedPrefixCache {
     entries: std::collections::HashMap<u64, CachedPrefixEntry>,
+    /// Tracks `(ref_count_in_cache, bytes)` per unique `Arc<RenderedPrefix>` allocation so
+    /// storing the same prefix under both `full_key` and `sys_key` counts its bytes once.
+    arc_counts: std::collections::HashMap<usize, (usize, usize)>,
     total_bytes: usize,
     tick: u64,
 }
@@ -287,6 +290,32 @@ impl RenderedPrefixCache {
         None
     }
 
+    fn release_arc_bytes(&mut self, prefix: &Arc<crate::frontend::RenderedPrefix>) {
+        let ptr = Arc::as_ptr(prefix) as usize;
+        if let std::collections::hash_map::Entry::Occupied(mut occ) = self.arc_counts.entry(ptr) {
+            let (count, bytes) = occ.get_mut();
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                let b = *bytes;
+                occ.remove();
+                self.total_bytes = self.total_bytes.saturating_sub(b);
+            }
+        }
+    }
+
+    fn track_arc_bytes(&mut self, prefix: &Arc<crate::frontend::RenderedPrefix>, bytes: usize) {
+        let ptr = Arc::as_ptr(prefix) as usize;
+        match self.arc_counts.entry(ptr) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                occ.get_mut().0 = occ.get().0.saturating_add(1);
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert((1, bytes));
+                self.total_bytes = self.total_bytes.saturating_add(bytes);
+            }
+        }
+    }
+
     fn insert(&mut self, key: u64, prefix: Arc<crate::frontend::RenderedPrefix>) {
         let bytes = prefix.estimated_bytes().max(1);
         if bytes > MAX_HTTP_PREFIX_CACHE_BYTES / 2 {
@@ -294,16 +323,25 @@ impl RenderedPrefixCache {
         }
         self.tick = self.tick.wrapping_add(1);
         let stamp = self.tick;
+        let ptr = Arc::as_ptr(&prefix) as usize;
         if let Some(existing) = self.entries.get_mut(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(existing.bytes);
-            existing.prefix = prefix;
+            let old = std::mem::replace(&mut existing.prefix, prefix);
             existing.bytes = bytes;
             existing.last_used = stamp;
-            self.total_bytes = self.total_bytes.saturating_add(bytes);
+            if Arc::as_ptr(&old) as usize != ptr {
+                let new_arc = existing.prefix.clone();
+                self.release_arc_bytes(&old);
+                self.track_arc_bytes(&new_arc, bytes);
+            }
             return;
         }
+        let added_bytes = if self.arc_counts.contains_key(&ptr) {
+            0
+        } else {
+            bytes
+        };
         while (self.entries.len() >= MAX_HTTP_PREFIX_CACHE_ENTRIES
-            || self.total_bytes.saturating_add(bytes) > MAX_HTTP_PREFIX_CACHE_BYTES)
+            || self.total_bytes.saturating_add(added_bytes) > MAX_HTTP_PREFIX_CACHE_BYTES)
             && !self.entries.is_empty()
         {
             let Some(&victim) = self
@@ -315,9 +353,10 @@ impl RenderedPrefixCache {
                 break;
             };
             if let Some(removed) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                self.release_arc_bytes(&removed.prefix);
             }
         }
+        self.track_arc_bytes(&prefix, bytes);
         self.entries.insert(
             key,
             CachedPrefixEntry {
@@ -326,7 +365,18 @@ impl RenderedPrefixCache {
                 last_used: stamp,
             },
         );
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+}
+
+fn hash_opt_str(hasher: &mut twox_hash::XxHash3_64, value: Option<&str>) {
+    use std::hash::Hasher;
+    match value {
+        Some(s) => {
+            hasher.write_u8(1);
+            hasher.write_usize(s.len());
+            hasher.write(s.as_bytes());
+        }
+        None => hasher.write_u8(0),
     }
 }
 
@@ -355,16 +405,15 @@ fn hash_part(hasher: &mut twox_hash::XxHash3_64, part: &inference::Part) {
             arguments_source,
         } => {
             hasher.write_u8(4);
-            if let Some(id) = id {
-                hasher.write_usize(id.len());
-                hasher.write(id.as_bytes());
-            }
+            hash_opt_str(hasher, id.as_deref());
             hasher.write_usize(name.len());
             hasher.write(name.as_bytes());
             if let Some(src) = arguments_source {
+                hasher.write_u8(1);
                 hasher.write_usize(src.len());
                 hasher.write(src.as_bytes());
             } else {
+                hasher.write_u8(0);
                 let s = arguments.to_string();
                 hasher.write_usize(s.len());
                 hasher.write(s.as_bytes());
@@ -378,14 +427,8 @@ fn hash_part(hasher: &mut twox_hash::XxHash3_64, part: &inference::Part) {
         } => {
             hasher.write_u8(5);
             hasher.write_u8(u8::from(*is_error));
-            if let Some(id) = id {
-                hasher.write_usize(id.len());
-                hasher.write(id.as_bytes());
-            }
-            if let Some(name) = name {
-                hasher.write_usize(name.len());
-                hasher.write(name.as_bytes());
-            }
+            hash_opt_str(hasher, id.as_deref());
+            hash_opt_str(hasher, name.as_deref());
             hasher.write_usize(content.len());
             for child in content {
                 hash_part(hasher, child);
@@ -407,21 +450,92 @@ fn conversation_prefix_keys(request: &inference::Request) -> Option<Vec<u64>> {
     for tool in &request.tools {
         hasher.write_usize(tool.name.len());
         hasher.write(tool.name.as_bytes());
+        hash_opt_str(&mut hasher, tool.namespace.as_deref());
+        hash_opt_str(&mut hasher, tool.namespace_description.as_deref());
         hasher.write_usize(tool.description.len());
         hasher.write(tool.description.as_bytes());
         hasher.write_u8(u8::from(tool.strict));
         hasher.write_u8(u8::from(tool.declared_parameters));
+        hasher.write_u8(u8::from(tool.custom));
+        if let Some(raw) = &tool.raw_parameters {
+            hasher.write_u8(1);
+            hasher.write_usize(raw.len());
+            hasher.write(raw.as_bytes());
+        } else {
+            hasher.write_u8(0);
+            let params = tool.parameters.to_string();
+            hasher.write_usize(params.len());
+            hasher.write(params.as_bytes());
+        }
+        if let Some(grammar) = &tool.grammar {
+            hasher.write_u8(1);
+            hasher.write_usize(grammar.syntax.len());
+            hasher.write(grammar.syntax.as_bytes());
+            hasher.write_usize(grammar.source.len());
+            hasher.write(grammar.source.as_bytes());
+        } else {
+            hasher.write_u8(0);
+        }
+    }
+    match &request.tool_choice {
+        inference::ToolChoice::Auto => hasher.write_u8(0),
+        inference::ToolChoice::None => hasher.write_u8(1),
+        inference::ToolChoice::Required => hasher.write_u8(2),
+        inference::ToolChoice::Named(name) => {
+            hasher.write_u8(3);
+            hasher.write_usize(name.len());
+            hasher.write(name.as_bytes());
+        }
     }
     hasher.write_u8(u8::from(request.parallel_tool_calls));
+    match request.options.effort {
+        None => hasher.write_u8(0),
+        Some(inference::Effort::Minimal) => hasher.write_u8(1),
+        Some(inference::Effort::Low) => hasher.write_u8(2),
+        Some(inference::Effort::Medium) => hasher.write_u8(3),
+        Some(inference::Effort::High) => hasher.write_u8(4),
+        Some(inference::Effort::Max) => hasher.write_u8(5),
+    }
+    match request.options.thinking_budget {
+        None => hasher.write_u8(0),
+        Some(inference::ThinkingBudget::Required(t)) => {
+            hasher.write_u8(1);
+            hasher.write_u64(t);
+        }
+        Some(inference::ThinkingBudget::Advisory(t)) => {
+            hasher.write_u8(2);
+            hasher.write_u64(t);
+        }
+    }
+    match &request.options.constraint {
+        None => hasher.write_u8(0),
+        Some(inference::Constraint::JsonObject) => hasher.write_u8(1),
+        Some(inference::Constraint::Json(v)) => {
+            hasher.write_u8(2);
+            let s = v.to_string();
+            hasher.write_usize(s.len());
+            hasher.write(s.as_bytes());
+        }
+        Some(inference::Constraint::Lark(s)) => {
+            hasher.write_u8(3);
+            hasher.write_usize(s.len());
+            hasher.write(s.as_bytes());
+        }
+    }
+    hasher.write_usize(request.options.template.len());
+    for (k, v) in &request.options.template {
+        hasher.write_usize(k.len());
+        hasher.write(k.as_bytes());
+        let vs = v.to_string();
+        hasher.write_usize(vs.len());
+        hasher.write(vs.as_bytes());
+    }
     let n = messages.len();
     let tail_start = n.saturating_sub(4);
     let mut keys = Vec::with_capacity(5);
     for (idx, msg) in messages.iter().enumerate() {
         hasher.write_u8(msg.role as u8);
-        if let Some(phase) = &msg.phase {
-            hasher.write_usize(phase.len());
-            hasher.write(phase.as_bytes());
-        }
+        hash_opt_str(&mut hasher, msg.phase.as_deref());
         hasher.write_usize(msg.parts.len());
         for part in &msg.parts {
             hash_part(&mut hasher, part);
@@ -1572,5 +1686,18 @@ mod tests {
         );
         // Distinct sessions do not share full prompt keys.
         assert_ne!(k_s1_t1.last(), k_s2_t1.last());
+
+        // Varying tool_choice, tool parameters, effort, or thinking_budget must separate keys.
+        let mut alt_choice = s1_t1.clone();
+        alt_choice.tool_choice = inference::ToolChoice::None;
+        assert_ne!(conversation_prefix_keys(&alt_choice).unwrap()[0], k_s1_t1[0]);
+
+        let mut alt_effort = s1_t1.clone();
+        alt_effort.options.effort = Some(inference::Effort::High);
+        assert_ne!(conversation_prefix_keys(&alt_effort).unwrap()[0], k_s1_t1[0]);
+
+        let mut alt_budget = s1_t1.clone();
+        alt_budget.options.thinking_budget = Some(inference::ThinkingBudget::Required(256));
+        assert_ne!(conversation_prefix_keys(&alt_budget).unwrap()[0], k_s1_t1[0]);
     }
 }

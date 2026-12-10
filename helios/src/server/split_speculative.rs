@@ -1262,6 +1262,43 @@ pub(crate) fn merge_phase_timing(verify: &mut ExecutionTiming, proposal: Executi
     verify.wall_ns = verify.wall_ns.saturating_add(proposal.wall_ns);
 }
 
+/// Fills one active lane's `packed_grammar_mask` row (`layout.width * layout.mask_words` i32s)
+/// from either a stateful `RequestGrammar` matcher or a single-step `one_shot_mask` admission
+/// (zero-padding contract-valid padded layouts where `layout.mask_words > mask.len()` and
+/// allowing all tokens `-1` on subsequent speculative draft positions).
+pub(crate) fn fill_packed_grammar_for_lane(
+    layout: PackedGrammarLayout,
+    grammar: Option<&mut crate::grammar::RequestGrammar>,
+    admission_mask: Option<&[i32]>,
+    draft_row: &[i32],
+    prefix_limit: usize,
+    out: &mut [i32],
+) -> Result<()> {
+    if let Some(grammar) = grammar {
+        grammar.fill_packed_masks(
+            draft_row,
+            prefix_limit,
+            layout.width,
+            layout.mask_words,
+            out,
+        )?;
+        return Ok(());
+    }
+    if let Some(mask) = admission_mask {
+        if layout.width == 0
+            || mask.len() > layout.mask_words
+            || out.len() != layout.width * layout.mask_words
+        {
+            return Err("one-shot grammar mask exceeds packed grammar layout".into());
+        }
+        out[..mask.len()].copy_from_slice(mask);
+        out[mask.len()..layout.mask_words].fill(0);
+        out[layout.mask_words..].fill(-1);
+        return Ok(());
+    }
+    Err("grammar-constrained active lane lacks a grammar matcher".into())
+}
+
 /// Computes per-position `packed_grammar_mask` buffers for every active lane in `step` that
 /// enforces a grammar mask on device.
 pub(crate) fn build_packed_grammar_buffers<F>(
@@ -1899,5 +1936,30 @@ mod tests {
             overwide[MAX_DP_EP_SPLIT_RUNGS - 1],
             "probing must not visit indices >= MAX_DP_EP_SPLIT_RUNGS dropped in steady state"
         );
+    }
+
+    #[test]
+    fn fill_packed_grammar_for_lane_supports_padded_one_shot_mask_and_rejects_oversized() {
+        let layout = PackedGrammarLayout {
+            batch_capacity: 1,
+            draft_depth: 2,
+            width: 3,
+            mask_words: 4,
+        };
+        let mask = [0x00ff_00ff_u32 as i32, 0x0f0f_0f0f_u32 as i32];
+        let mut out = vec![7i32; layout.width * layout.mask_words];
+        fill_packed_grammar_for_lane(layout, None, Some(&mask), &[], 1, &mut out).unwrap();
+        // Position 0 copies `mask` and zero-pads `mask.len()..layout.mask_words`.
+        assert_eq!(&out[0..2], &mask);
+        assert_eq!(&out[2..4], &[0, 0]);
+        // Subsequent draft positions `1..width` stay unconstrained (`-1`).
+        assert!(out[4..12].iter().all(|&w| w == -1));
+
+        // Mask exceeding layout.mask_words or missing both grammar and mask must error.
+        let too_wide = [0i32; 5];
+        assert!(
+            fill_packed_grammar_for_lane(layout, None, Some(&too_wide), &[], 1, &mut out).is_err()
+        );
+        assert!(fill_packed_grammar_for_lane(layout, None, None, &[], 1, &mut out).is_err());
     }
 }

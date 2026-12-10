@@ -533,20 +533,42 @@ pub(super) fn prepare_validated_inference_with_prefix(
                     && !request.tools.is_empty()
                     && request.tool_choice != ToolChoice::None
             })
-            .map(|_| {
-                let mut declared_params = std::collections::HashMap::with_capacity(request.tools.len());
+            .map(|out| {
+                let mut declared_params =
+                    std::collections::HashMap::with_capacity(request.tools.len());
+                let mut closed_schema_tools = std::collections::HashSet::new();
                 for tool in &request.tools {
-                    if let Some(props) = tool.parameters.get("properties").and_then(Value::as_object) {
+                    let native_name = tool.native_name();
+                    if let Some(props) =
+                        tool.parameters.get("properties").and_then(Value::as_object)
+                    {
                         declared_params.insert(
-                            tool.native_name(),
+                            native_name.clone(),
                             props.keys().cloned().collect::<Vec<_>>(),
                         );
                     }
+                    if tool
+                        .parameters
+                        .get("additionalProperties")
+                        .and_then(Value::as_bool)
+                        == Some(false)
+                    {
+                        closed_schema_tools.insert(native_name);
+                    }
                 }
+                let spaced = out
+                    .syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.tag_separator == " ");
                 crate::output::dsml::DsmlParameterGuard::new(
                     compiler.tok_env(),
                     config.contract.vocabulary,
                     declared_params,
+                    closed_schema_tools,
+                    out.content.start,
+                    &out.control_tokens,
+                    spaced,
                 )
             })
     } else {

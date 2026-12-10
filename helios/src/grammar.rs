@@ -195,6 +195,7 @@ impl GrammarCompiler {
         &self.delimiters
     }
 
+    #[cfg(feature = "server")]
     pub(crate) fn tok_env(&self) -> TokEnv {
         self.factory.tok_env().clone()
     }
