@@ -26,8 +26,9 @@ use crate::{
 /// a phase-2 split verifier budget before all ladder timings have been measured.
 const COLD_USEFUL_SURVIVAL_THRESHOLD: f32 = 0.25;
 
-/// Inline lane stack capacity for zero-allocation causal frontier simulation.
-const INLINE_CAUSAL_LANES: usize = 64;
+/// Inline lane stack capacity for zero-allocation causal frontier simulation (covers up to
+/// 128 lanes/rank = C512 fleet without heap allocation).
+const INLINE_CAUSAL_LANES: usize = 128;
 /// Inline draft depth stack capacity covering common draft horizons without heap spill.
 const INLINE_CAUSAL_DEPTHS: usize = 7;
 /// Maximum draft depth tracked for online per-depth confidence calibration.
@@ -480,13 +481,30 @@ impl SplitDepthController {
         lanes: &[SplitLaneInput<'_>],
         packeds: &[usize],
     ) -> ([f64; MAX_DP_EP_SPLIT_RUNGS], [f64; MAX_DP_EP_SPLIT_PAIRS]) {
+        self.causal_rung_matrix_with_floor(lanes, packeds, 0)
+    }
+
+    fn causal_rung_matrix_with_floor(
+        &self,
+        lanes: &[SplitLaneInput<'_>],
+        packeds: &[usize],
+        min_lookahead_packed: usize,
+    ) -> ([f64; MAX_DP_EP_SPLIT_RUNGS], [f64; MAX_DP_EP_SPLIT_PAIRS]) {
         if lanes.is_empty() || packeds.is_empty() {
             return ([0.0; MAX_DP_EP_SPLIT_RUNGS], [0.0; MAX_DP_EP_SPLIT_PAIRS]);
         }
         if let [lane] = lanes {
-            self.causal_rung_matrix_inline::<1>(std::slice::from_ref(lane), packeds)
+            self.causal_rung_matrix_inline::<1>(
+                std::slice::from_ref(lane),
+                packeds,
+                min_lookahead_packed,
+            )
         } else {
-            self.causal_rung_matrix_inline::<INLINE_CAUSAL_LANES>(lanes, packeds)
+            self.causal_rung_matrix_inline::<INLINE_CAUSAL_LANES>(
+                lanes,
+                packeds,
+                min_lookahead_packed,
+            )
         }
     }
 
@@ -495,11 +513,13 @@ impl SplitDepthController {
         &self,
         lanes: &[SplitLaneInput<'_>],
         packeds: &[usize],
+        min_lookahead_packed: usize,
     ) -> ([f64; MAX_DP_EP_SPLIT_RUNGS], [f64; MAX_DP_EP_SPLIT_PAIRS]) {
         let mut expected_at = [0.0f64; MAX_DP_EP_SPLIT_RUNGS];
         let mut delta_e_mat = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
         let rung_count = packeds.len().min(MAX_DP_EP_SPLIT_RUNGS);
         let lane_count = lanes.len();
+        let use_inline_cal = lane_count <= INLINE;
 
         let mut ceilings_stack = [1usize; INLINE];
         let mut ceilings_heap: Vec<usize> = Vec::new();
@@ -541,6 +561,10 @@ impl SplitDepthController {
             look_heap_vec.resize(lane_count, FrontierEntry::ZERO);
             &mut look_heap_vec
         };
+        // Precompute per-lane blended calibration factors once for depths `0..INLINE_CAUSAL_DEPTHS`
+        // so both the real frontier and every rung's lookahead heap avoid repeated slot lookups
+        // and `f64` divisions inside the inner pop loops.
+        let mut cal_stack = [[1.0f64; INLINE_CAUSAL_DEPTHS]; INLINE];
 
         let mut real_len = 0usize;
         let mut total_ceiling = 0usize;
@@ -549,6 +573,30 @@ impl SplitDepthController {
             let ceiling = lane.ceiling.clamp(1, max_avail + 1);
             ceilings[i] = ceiling;
             total_ceiling = total_ceiling.saturating_add(ceiling);
+            if use_inline_cal && ceiling > 1 {
+                let inline_depths = (ceiling - 1).min(INLINE_CAUSAL_DEPTHS);
+                let slot_cal = self
+                    .slots
+                    .get(lane.slot)
+                    .and_then(Option::as_ref)
+                    .filter(|entry| entry.generation == lane.generation);
+                let row = &mut cal_stack[i];
+                for (d, dst) in row.iter_mut().enumerate().take(inline_depths) {
+                    let pop_factor = self.cached_pop_factors[d];
+                    *dst = match slot_cal.and_then(|s| s.depths.get(d)).copied() {
+                        Some(est) if est.weight > 0.0 => {
+                            let blended_predicted = est.predicted + SLOT_PRIOR_WEIGHT;
+                            if blended_predicted > 1e-6 {
+                                ((est.actual + SLOT_PRIOR_WEIGHT * pop_factor) / blended_predicted)
+                                    .clamp(CAL_FACTOR_MIN, CAL_FACTOR_MAX)
+                            } else {
+                                pop_factor
+                            }
+                        }
+                        _ => pop_factor,
+                    };
+                }
+            }
             if 1 < ceiling {
                 let c0 = sanitized_conf(lane.confidence[0]);
                 real_heap[real_len] = FrontierEntry {
@@ -576,7 +624,11 @@ impl SplitDepthController {
                 let winner = real_heap[0];
                 let i = winner.lane;
                 let d = winner.len - 1;
-                let factor = self.calibration_factor(lanes[i].slot, lanes[i].generation, d);
+                let factor = if use_inline_cal && d < INLINE_CAUSAL_DEPTHS {
+                    cal_stack[i][d]
+                } else {
+                    self.calibration_factor(lanes[i].slot, lanes[i].generation, d)
+                };
                 let cal = prev_cal[i].min((winner.prob * factor).clamp(0.0, 1.0));
                 prev_cal[i] = cal;
                 expected_real += cal;
@@ -605,7 +657,11 @@ impl SplitDepthController {
             }
             expected_at[u] = expected_real;
 
-            if u + 1 >= rung_count || p_real >= max_p_tail || real_len == 0 {
+            if u + 1 >= rung_count
+                || p_u < min_lookahead_packed
+                || p_real >= max_p_tail
+                || real_len == 0
+            {
                 continue;
             }
 
@@ -628,7 +684,11 @@ impl SplitDepthController {
                 let winner = look_heap[0];
                 let i = winner.lane;
                 let d = winner.len - 1;
-                let factor = self.calibration_factor(lanes[i].slot, lanes[i].generation, d);
+                let factor = if use_inline_cal && d < INLINE_CAUSAL_DEPTHS {
+                    cal_stack[i][d]
+                } else {
+                    self.calibration_factor(lanes[i].slot, lanes[i].generation, d)
+                };
                 let cal = v_cal[i].min((winner.prob * factor).clamp(0.0, 1.0));
                 v_cal[i] = cal;
                 delta_e += cal;
@@ -692,7 +752,6 @@ impl SplitDepthController {
                 lanes.len(),
             );
         }
-        let (_, delta_e) = self.causal_rung_matrix(lanes, packeds_slice);
         let submitted_lanes = lanes.len();
         let mut total_ceiling = 0usize;
         let mut first_draft_floor = submitted_lanes;
@@ -700,6 +759,10 @@ impl SplitDepthController {
             total_ceiling = total_ceiling.saturating_add(lane.ceiling.max(1));
             first_draft_floor += usize::from(lane.ceiling > 1);
         }
+        // World election skips non-final rungs below `max_r(first_draft_floor)`, so skipping
+        // lookahead below this rank's `first_draft_floor` preserves bit-exact fleet decisions.
+        let (_, delta_e) =
+            self.causal_rung_matrix_with_floor(lanes, packeds_slice, first_draft_floor);
         let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
         let rung_count = packeds_slice.len();
         packeds[..rung_count].copy_from_slice(packeds_slice);
@@ -2165,5 +2228,56 @@ mod tests {
             de_high > 3.5 && de_low < 1.0,
             "conditional causal forecast must separate high ({de_high:.3}) vs low ({de_low:.3}) streaks"
         );
+    }
+
+    #[test]
+    fn build_dp_ep_bid_matches_full_matrix_bit_for_bit_at_c512_width() {
+        let mut ctrl = SplitDepthController::default();
+        let conf_hi = [0.93f32, 0.89, 0.84, 0.78, 0.72, 0.66, 0.61];
+        let conf_lo = [0.55f32, 0.42, 0.35, 0.28, 0.22, 0.18, 0.15];
+        // Populate both population and per-slot calibrations across 128 lanes.
+        for round in 0..8 {
+            let outcomes: Vec<SplitLaneOutcome<'_>> = (0..128)
+                .map(|slot| SplitLaneOutcome {
+                    slot,
+                    generation: 1,
+                    offered: 7,
+                    accepted: if slot % 3 == 0 { 6 } else { (round + slot) % 5 },
+                    confidence: if slot % 2 == 0 { &conf_hi } else { &conf_lo },
+                    survival: None,
+                })
+                .collect();
+            ctrl.observe_round(128, 512, 160_000, true, 420, &outcomes);
+        }
+        let packeds = [129usize, 168, 218, 305, 395, 512];
+        let lanes: Vec<SplitLaneInput<'_>> = (0..128)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: if slot % 5 == 0 { 2 } else { 1 },
+                ceiling: 8,
+                confidence: if slot % 2 == 0 { &conf_hi } else { &conf_lo },
+            })
+            .collect();
+        let (_, full_delta) = ctrl.causal_rung_matrix(&lanes, &packeds);
+        let bid = ctrl.build_dp_ep_bid(128, 512, &lanes, &packeds);
+        assert_eq!(bid.first_draft_floor, 256);
+        for (u, &p_u) in packeds.iter().enumerate() {
+            for v in (u + 1)..packeds.len() {
+                let idx = dp_ep_split_pair_index(u, v);
+                if p_u >= bid.first_draft_floor {
+                    assert_eq!(
+                        bid.delta_e[idx].to_bits(),
+                        full_delta[idx].to_bits(),
+                        "eligible pair ({p_u} -> {}) must match bit-for-bit",
+                        packeds[v]
+                    );
+                } else {
+                    assert_eq!(
+                        bid.delta_e[idx], 0.0,
+                        "sub-floor rung {p_u} lookahead should be skipped"
+                    );
+                }
+            }
+        }
     }
 }
