@@ -531,10 +531,25 @@ impl RequestScheduler {
             (b, d, w, p) == (batch, drafts, width, packed) && allocation == crate::execution::PrefixAllocation::Gpu)
     }
 
-    fn round_ceilings(&self, mask: LaneMask, drafts: usize, width: usize) -> Vec<usize> {
+    fn round_ceilings(
+        &self,
+        mask: LaneMask,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> Vec<usize> {
         (0..self.slots.len()).map(|slot| {
-            if !mask.contains(slot) { 0 } else {
-                self.speculative_tokens(self.slots[slot].request.as_ref().unwrap(), width.min(drafts + 1))
+            if !mask.contains(slot) {
+                0
+            } else {
+                self.speculative_tokens_for_shape(
+                    self.slots[slot].request.as_ref().unwrap(),
+                    batch,
+                    drafts,
+                    width,
+                    packed,
+                )
             }
         }).collect()
     }
@@ -544,7 +559,7 @@ impl RequestScheduler {
     }
 
     pub(super) fn round_lengths_optimistic(&self, mask: LaneMask, batch: usize, drafts: usize, width: usize, packed: usize, optimistic: bool) -> Vec<usize> {
-        let ceilings = self.round_ceilings(mask, drafts, width);
+        let ceilings = self.round_ceilings(mask, batch, drafts, width, packed);
         if self.gpu_prefix_allocation(batch, drafts, width, packed)
             || self.speculative_fixed_width.is_some() || ceilings.iter().sum::<usize>() <= packed {
             return ceilings;
@@ -562,7 +577,7 @@ impl RequestScheduler {
         preserve_gpu_ceilings: bool, values: &[LaneValue], optimistic: bool) -> Vec<usize> {
         let lanes = self.slots.len();
         let mut lengths = vec![0; lanes];
-        let ceiling = self.round_ceilings(mask, drafts, width);
+        let ceiling = self.round_ceilings(mask, batch, drafts, width, packed);
         let gpu = self.gpu_prefix_allocation(batch, drafts, width, packed);
         if (gpu && preserve_gpu_ceilings) || (!gpu && self.speculative_fixed_width.is_some())
             || ceiling.iter().sum::<usize>() <= packed { return ceiling; }
@@ -595,14 +610,20 @@ impl RequestScheduler {
         lengths
     }
 
+    #[cfg(test)]
     pub(super) fn host_prefix_ranking(&self, available: &[usize], drafts: usize, width: usize,
         values: &[LaneValue], optimistic: bool) -> HostPrefixRanking {
+        self.host_prefix_ranking_with_grammar(available, drafts, width, 0, values, optimistic)
+    }
+
+    pub(super) fn host_prefix_ranking_with_grammar(&self, available: &[usize], drafts: usize, width: usize,
+        grammar_width: usize, values: &[LaneValue], optimistic: bool) -> HostPrefixRanking {
         let lanes = self.slots.len();
         let mut probabilities = vec![vec![0.0; self.capabilities.completion_token_capacity - 1]; lanes];
         let mut scores = Vec::new();
         for &slot in available {
             let request = self.slots[slot].request.as_ref().unwrap();
-            let limit = self.speculative_tokens(request, width.min(drafts + 1));
+            let limit = self.speculative_tokens_with_grammar(request, width.min(drafts + 1), grammar_width);
             let alpha = self.policy.adaptive_verification_alpha;
             let curve = request.acceptance.curve(request.generated_tokens, optimistic);
             probabilities[slot] = if alpha == 1.0 {
@@ -667,9 +688,21 @@ impl RequestScheduler {
             // The full B x W graph is among the rounds this table minimizes over.
             return self.costs.packed_round_duration(batch, width);
         }
-        let length = self.speculative_tokens(request, width);
-        self.costs.packed_round_shapes().filter(|shape| shape.batch == batch && shape.width == width
-            && shape.drafts + 1 >= length && shape.tokens >= length)
+        self.costs
+            .packed_round_shapes()
+            .filter(|shape| {
+                if shape.batch != batch || shape.width != width {
+                    return false;
+                }
+                let length = self.speculative_tokens_for_shape(
+                    request,
+                    shape.batch,
+                    shape.drafts,
+                    shape.width,
+                    shape.tokens,
+                );
+                shape.drafts + 1 >= length && shape.tokens >= length
+            })
             .fold(None, |best, shape| cost::min_measured_duration(best, shape.nanos))
     }
 
@@ -879,12 +912,18 @@ impl RequestScheduler {
         for shape in self.costs.packed_round_shapes() {
             if shape.batch > self.limits.request_slots
                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
+            let grammar_width = self.packed_grammar_width_for_shape(
+                shape.batch,
+                shape.drafts,
+                shape.width,
+                shape.tokens,
+            );
             if self.speculative_fixed_width.is_some()
                 && !self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens) {
-                let prefixes = fixed_prefixes.entry((shape.drafts, shape.width)).or_insert_with(|| {
+                let prefixes = fixed_prefixes.entry((shape.drafts, shape.width, grammar_width)).or_insert_with(|| {
                     available.iter().map(|&slot| {
                         let request = self.slots[slot].request.as_ref().unwrap();
-                        let length = self.speculative_tokens(request, shape.width.min(shape.drafts + 1));
+                        let length = self.speculative_tokens_with_grammar(request, shape.width.min(shape.drafts + 1), grammar_width);
                         let expected = f64::from(length != 0) + request.acceptance.curve(
                             request.generated_tokens, false)[..length.saturating_sub(1)]
                             .iter().map(|&probability| {
@@ -900,14 +939,14 @@ impl RequestScheduler {
                 continue;
             }
             // Speculative positions ranked by marginal forecast tokens; shapes with equal
-            // draft and width bounds share the ranking.
+            // draft, width, and packed-grammar bounds share the ranking.
             let gpu_alloc = self.gpu_prefix_allocation(shape.batch, shape.drafts, shape.width, shape.tokens);
             let depth_cap = shape.drafts.min(shape.width.saturating_sub(1));
-            let forecast = forecasts.entry((shape.drafts, shape.width)).or_insert_with(|| {
+            let forecast = forecasts.entry((shape.drafts, shape.width, grammar_width)).or_insert_with(|| {
                 let mut scores = Vec::new();
                 for &slot in &available {
                     let request = self.slots[slot].request.as_ref().unwrap();
-                    let limit = self.speculative_tokens(request, (shape.drafts + 1).min(shape.width));
+                    let limit = self.speculative_tokens_with_grammar(request, (shape.drafts + 1).min(shape.width), grammar_width);
                     if limit <= 1 {
                         continue;
                     }
@@ -938,8 +977,8 @@ impl RequestScheduler {
             let host_ranking = if gpu_alloc {
                 None
             } else {
-                Some(host_rankings.entry((shape.drafts, shape.width)).or_insert_with(||
-                    self.host_prefix_ranking(&available, shape.drafts, shape.width, values, optimistic)))
+                Some(host_rankings.entry((shape.drafts, shape.width, grammar_width)).or_insert_with(||
+                    self.host_prefix_ranking_with_grammar(&available, shape.drafts, shape.width, grammar_width, values, optimistic)))
             };
             let nanos = shape.nanos;
             let lane_slots = self.slots.len();
@@ -951,7 +990,7 @@ impl RequestScheduler {
                 base[slot] = values[slot].decode(1.0, nanos as f64 / 1e6);
                 full[slot] = base[slot] + ranks[slot].iter().take(shape.tokens - 1)
                     .map(|&rank| gains[rank]).sum::<f64>();
-                limits[slot] = self.speculative_tokens(request, (shape.drafts + 1).min(shape.width));
+                limits[slot] = self.speculative_tokens_with_grammar(request, (shape.drafts + 1).min(shape.width), grammar_width);
             }
             let mut best: Option<(LaneMask, f64, Option<Vec<usize>>)> = None;
             // Alternate bounded orderings expose long useful prefixes, delivery

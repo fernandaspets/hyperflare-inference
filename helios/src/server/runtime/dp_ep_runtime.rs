@@ -22,12 +22,15 @@ use crate::{
     Error, ExecutionError, Result, Shutdown,
     cache::Fence,
     execution::{
-        ExecutionManifest, FrameCompletion, GraphExecutor, GraphKind, RankPeers, Upload,
+        ExecutionManifest, FrameCompletion, GraphExecutor, GraphKind, RankPeers, SpeculativeRole,
+        Upload,
         dp_ep::{
             DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpGraphInfo, DpEpRankAction,
-            DpEpRankProposal, DpEpWaveDecision, DpRouter, ExecutionMode, NarrowCancelMasks,
-            NarrowCycleDecision, NarrowPressureAction, NarrowRankStatus, NarrowReservationPressure,
-            NarrowStep, NarrowSurvivingCounts, PrefillProposal,
+            DpEpRankProposal, DpEpSplitLadder, DpEpSplitVerifyAction, DpEpVerifyEntry,
+            DpEpWaveDecision, DpRouter, ExecutionMode, NarrowCancelMasks, NarrowCycleDecision,
+            NarrowPressureAction, NarrowRankStatus, NarrowReservationPressure,
+            NarrowSplitVerifyAgreement, NarrowStep, NarrowSurvivingCounts, PrefillProposal,
+            SplitDecodeProposal,
         },
     },
     model::ModelConfig,
@@ -42,6 +45,10 @@ use super::{
     check_async_transfers_health, collect_async_transfer_health, collect_engram_stats,
     configure_scheduler, configure_scheduler_for_graphs, observe_submission,
     validate_sampling_admissions,
+};
+use super::super::split_speculative::{
+    SplitCatalog, borrow_packed_grammar_rows, build_packed_grammar_buffers,
+    demanded_verify_tokens, merge_phase_timing, select_verify_entry,
 };
 
 /// Minimal rank execution seam allowing production [`GraphExecutor`] execution and
@@ -337,6 +344,7 @@ fn validate_dp_ep_rank_manifests(
         let peer_catalog = DpEpCatalog::from_manifest(manifest, config.parallelism)
             .map_err(|err| Error::from(format!("DP-EP rank {rank} catalog build failed: {err}")))?;
         if peer_catalog.graphs != catalog.graphs
+            || peer_catalog.split_ladders != catalog.split_ladders
             || !manifests[0]
                 .graphs
                 .iter()
@@ -604,9 +612,10 @@ fn build_scheduler_for_graphs(
     config: &ModelConfig,
     manifest: &ExecutionManifest,
     scheduler_graphs: &[crate::execution::GraphDescriptor],
+    narrow: bool,
     policy: PolicyConfig,
 ) -> Result<RequestScheduler> {
-    configure_scheduler_for_graphs(config, manifest, scheduler_graphs, policy)
+    configure_scheduler_for_graphs(config, manifest, scheduler_graphs, narrow, policy)
 }
 
 /// Configures a per-rank [`RequestScheduler`] containing strictly wide (`!is_narrow()`)
@@ -647,7 +656,8 @@ pub(super) fn configure_dual_rank_scheduler(
         })
         .cloned()
         .collect();
-    let narrow_scheduler = build_scheduler_for_graphs(config, manifest, &narrow_graphs, policy)?;
+    let narrow_scheduler =
+        build_scheduler_for_graphs(config, manifest, &narrow_graphs, true, policy)?;
     Ok((
         narrow_scheduler,
         Some((ExecutionMode::Narrow, wide_scheduler.into_catalog())),
@@ -1157,6 +1167,7 @@ fn run_dp_ep_rank_thread(
                 queue_capacity,
             );
             worker.inputs = Some(inputs);
+            worker.split_catalog = SplitCatalog::from_manifest(executor.manifest());
             worker.dual_catalog = dual_catalog_state;
             if worker.config.contract.vision.enabled() {
                 worker.image_preparation = Some(ImagePreparation::new(None));
@@ -1260,6 +1271,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
     fleet_metrics: &DpEpFleetMetrics,
     dual_ingress: Option<&DualModeIngress>,
 ) -> Result<()> {
+    worker.split_catalog = SplitCatalog::from_manifest(backend.manifest());
     let mut prefill_wait_waves = 0usize;
     let mut decode_wait_waves = 0usize;
     // Advisory local hint OR'd across all ranks inside `agree_narrow_cycle`; never branch on it
@@ -1560,7 +1572,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             decode_wait_waves,
         );
         let offered_prefill = proposal.prefill.is_some();
-        let offered_decode = proposal.decode.is_some();
+        let offered_decode = proposal.split_decode.is_some() || proposal.decode.is_some();
         if local_steps > 0 && (offered_prefill || offered_decode) {
             coordinator.wake_all();
         }
@@ -1596,6 +1608,26 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             DpEpWaveDecision::Hetero { actions, .. } => {
                 let action = actions[rank];
                 execute_hetero_action(worker, backend, coordinator, action, cached_prefill_plan)?
+            }
+            DpEpWaveDecision::SplitSpeculative {
+                batch_capacity,
+                token_capacity,
+                draft_tokens,
+                proposal_graph,
+                active_ranks,
+            } => {
+                let did = execute_split_speculative_wave(
+                    rank,
+                    worker,
+                    backend,
+                    coordinator,
+                    batch_capacity,
+                    token_capacity,
+                    draft_tokens,
+                    proposal_graph,
+                    active_ranks[rank],
+                )?;
+                (false, did)
             }
             DpEpWaveDecision::Homogeneous { graph_index } => execute_homogeneous_wave(
                 worker,
@@ -1682,11 +1714,11 @@ fn plan_narrow_step<B: RankBackend>(
         None
     };
     let decode = if summary.ready_decode_lanes > 0 {
-        best_decode_graph_family(worker, catalog, summary, true)
+        best_decode_choice_family(worker, catalog, summary, true)
     } else {
         None
     };
-    let choose_prefill = match (&prefill, decode) {
+    let choose_prefill = match (&prefill, &decode) {
         (Some(_), None) => true,
         (None, Some(_)) => false,
         (None, None) => return Ok(NarrowStep::Idle),
@@ -1705,27 +1737,50 @@ fn plan_narrow_step<B: RankBackend>(
             plan: worker.scheduler.export_locked_plan(&plan),
         })
     } else {
-        let graph_index = decode.unwrap();
-        let info = catalog.graph(graph_index);
-        debug_assert!(info.is_narrow);
-        let plan = if info.kind == GraphKind::Speculative {
-            worker.scheduler.plan_speculative_shape(
-                info.batch_capacity,
-                info.token_capacity,
-                info.draft_tokens,
-                info.packed_token_capacity,
-            )
-        } else if info.kind == GraphKind::Decode {
-            worker.scheduler.plan_decode_shape(info.batch_capacity)
-        } else {
-            None
+        match decode.unwrap() {
+            DecodeChoice::Split(ladder) => {
+                debug_assert!(ladder.is_narrow);
+                let max_packed = ladder.max_packed_token_capacity();
+                let plan = worker
+                    .scheduler
+                    .plan_speculative_shape(
+                        ladder.batch_capacity,
+                        ladder.token_capacity,
+                        ladder.draft_tokens,
+                        max_packed,
+                    )
+                    .ok_or("dual-catalog narrow split speculative shape failed to plan on rank 0")?;
+                Ok(NarrowStep::SplitSpeculative {
+                    batch_capacity: ladder.batch_capacity,
+                    token_capacity: ladder.token_capacity,
+                    draft_tokens: ladder.draft_tokens,
+                    proposal_graph: ladder.proposal_graph,
+                    plan: worker.scheduler.export_locked_plan(&plan),
+                })
+            }
+            DecodeChoice::Single(graph_index) => {
+                let info = catalog.graph(graph_index);
+                debug_assert!(info.is_narrow);
+                let plan = if info.kind == GraphKind::Speculative {
+                    worker.scheduler.plan_speculative_shape(
+                        info.batch_capacity,
+                        info.token_capacity,
+                        info.draft_tokens,
+                        info.packed_token_capacity,
+                    )
+                } else if info.kind == GraphKind::Decode {
+                    worker.scheduler.plan_decode_shape(info.batch_capacity)
+                } else {
+                    None
+                }
+                .ok_or("dual-catalog narrow decode shape failed to plan on rank 0")?;
+                Ok(NarrowStep::Compute {
+                    graph_index,
+                    packed_prefill: false,
+                    plan: worker.scheduler.export_locked_plan(&plan),
+                })
+            }
         }
-        .ok_or("dual-catalog narrow decode shape failed to plan on rank 0")?;
-        Ok(NarrowStep::Compute {
-            graph_index,
-            packed_prefill: false,
-            plan: worker.scheduler.export_locked_plan(&plan),
-        })
     }
 }
 
@@ -1755,6 +1810,26 @@ fn execute_narrow_step<B: RankBackend>(
             let is_prefill = info.kind.is_prefill();
             (graph_index, plan, (is_prefill, !is_prefill))
         }
+        NarrowStep::SplitSpeculative {
+            batch_capacity,
+            token_capacity,
+            draft_tokens,
+            proposal_graph,
+            plan,
+        } => {
+            execute_narrow_split_speculative(
+                rank,
+                worker,
+                backend,
+                coordinator,
+                batch_capacity,
+                token_capacity,
+                draft_tokens,
+                proposal_graph,
+                &plan,
+            )?;
+            return Ok((false, true));
+        }
     };
     let materialized = match worker.scheduler.materialize_locked_plan(&plan) {
         Ok(materialized) => materialized,
@@ -1777,43 +1852,86 @@ fn execute_narrow_step<B: RankBackend>(
     Ok(outcome)
 }
 
-fn best_decode_graph_family(
+enum DecodeChoice<'a> {
+    Split(&'a DpEpSplitLadder),
+    Single(usize),
+}
+
+fn best_decode_choice_family<'a>(
     worker: &Worker<'_>,
-    catalog: &DpEpCatalog,
+    catalog: &'a DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
     narrow: bool,
-) -> Option<usize> {
+) -> Option<DecodeChoice<'a>> {
     if !worker.config.speculative_widths.is_empty() {
         let want_width = summary.max_decode_width.max(1);
+        let fixed_width = worker.config.speculative_fixed_width;
         let want_tokens = summary
             .ready_decode_tokens
             .max(summary.ready_decode_lanes);
-        best_speculative_graph_family(
+        if fixed_width.is_none() && want_width <= 1 {
+            let w1 = if narrow {
+                catalog.narrow_speculative_width_one_for(summary.ready_decode_lanes)
+            } else {
+                catalog.smallest_width_one_for(summary.ready_decode_lanes)
+            };
+            if let Some(graph_index) = w1 {
+                return Some(DecodeChoice::Single(graph_index));
+            }
+            if let Some(graph_index) = best_speculative_graph_family(
+                catalog,
+                summary.ready_decode_lanes,
+                want_width,
+                want_tokens,
+                narrow,
+                fixed_width,
+            ) {
+                return Some(DecodeChoice::Single(graph_index));
+            }
+            return catalog
+                .split_ladder_covering(narrow, summary.ready_decode_lanes, 1)
+                .map(DecodeChoice::Split);
+        }
+        let split_target = fixed_width.unwrap_or(want_width);
+        let split = catalog.split_ladder_covering(narrow, summary.ready_decode_lanes, split_target);
+        let non_split = best_speculative_graph_family(
             catalog,
             summary.ready_decode_lanes,
             want_width,
             want_tokens,
             narrow,
-            worker.config.speculative_fixed_width,
-        )
+            fixed_width,
+        );
+        if let Some(ladder) = split
+            && (fixed_width.is_some_and(|fixed| ladder.token_capacity == fixed)
+                || (fixed_width.is_none()
+                    && (ladder.token_capacity >= want_width
+                        || non_split.is_none_or(|idx| {
+                            catalog.graph(idx).token_capacity <= ladder.token_capacity
+                        }))))
+        {
+            return Some(DecodeChoice::Split(ladder));
+        }
+        non_split.map(DecodeChoice::Single)
     } else {
-        catalog
-            .graphs
+        let indices = if narrow {
+            catalog.narrow_indices.as_slice()
+        } else {
+            catalog.decode_indices.as_slice()
+        };
+        indices
             .iter()
-            .filter(|g| {
-                g.is_narrow == narrow
-                    && g.kind == GraphKind::Decode
-                    && g.batch_capacity >= summary.ready_decode_lanes
-            })
+            .map(|&idx| &catalog.graphs[idx])
+            .filter(|g| g.kind == GraphKind::Decode && g.batch_capacity >= summary.ready_decode_lanes)
             .min_by_key(|g| (g.batch_capacity, g.index))
             .or_else(|| {
-                catalog
-                    .graphs
+                indices
                     .iter()
-                    .filter(|g| g.is_narrow == narrow && g.kind == GraphKind::Decode)
+                    .map(|&idx| &catalog.graphs[idx])
+                    .filter(|g| g.kind == GraphKind::Decode)
                     .max_by_key(|g| g.batch_capacity)
             })
-            .map(|g| g.index)
+            .map(|g| DecodeChoice::Single(g.index))
     }
 }
 
@@ -1831,49 +1949,34 @@ fn build_rank_proposal(
     };
 
     if summary.ready_decode_lanes > 0 {
-        if !worker.config.speculative_widths.is_empty() {
-            let want_width = summary.max_decode_width.max(1);
-            let fixed_width = worker.config.speculative_fixed_width;
-            let want_tokens = summary
-                .ready_decode_tokens
-                .max(summary.ready_decode_lanes);
-            if let Some(graph_index) = best_speculative_graph(
-                catalog,
-                summary.ready_decode_lanes,
-                want_width,
-                want_tokens,
-                fixed_width,
-            ) {
+        let fixed_width = worker.config.speculative_fixed_width;
+        match best_decode_choice_family(worker, catalog, summary, false) {
+            Some(DecodeChoice::Split(ladder)) => {
+                proposal.split_decode = Some(SplitDecodeProposal {
+                    lanes: summary.ready_decode_lanes,
+                    width: ladder.token_capacity,
+                    drafts: ladder.draft_tokens,
+                });
+            }
+            Some(DecodeChoice::Single(graph_index)) => {
                 proposal.decode = Some(DecodeProposal {
                     graph_index,
                     lanes: summary.ready_decode_lanes,
                 });
             }
-            if let Some(w1) = catalog.smallest_width_one_for(summary.ready_decode_lanes)
-                && speculative_graph_allowed_for_fixed(catalog, catalog.speculative_indices.as_slice(), catalog.graph(w1), fixed_width)
-            {
-                proposal.width_one_decode = Some(DecodeProposal {
-                    graph_index: w1,
-                    lanes: summary.ready_decode_lanes,
-                });
-            }
-        } else if let Some(graph_index) = catalog
-            .decode_indices
-            .iter()
-            .map(|&idx| &catalog.graphs[idx])
-            .filter(|g| g.batch_capacity >= summary.ready_decode_lanes)
-            .min_by_key(|g| (g.batch_capacity, g.index))
-            .or_else(|| {
-                catalog
-                    .decode_indices
-                    .iter()
-                    .map(|&idx| &catalog.graphs[idx])
-                    .max_by_key(|g| g.batch_capacity)
-            })
-            .map(|g| g.index)
+            None => {}
+        }
+        if !worker.config.speculative_widths.is_empty()
+            && let Some(w1) = catalog.smallest_width_one_for(summary.ready_decode_lanes)
+            && speculative_graph_allowed_for_fixed(
+                catalog,
+                catalog.speculative_indices.as_slice(),
+                catalog.graph(w1),
+                fixed_width,
+            )
         {
-            proposal.decode = Some(DecodeProposal {
-                graph_index,
+            proposal.width_one_decode = Some(DecodeProposal {
+                graph_index: w1,
                 lanes: summary.ready_decode_lanes,
             });
         }
@@ -1905,6 +2008,7 @@ fn speculative_graph_allowed_for_fixed(
                 || !family_indices.iter().any(|&idx| {
                     let other = &catalog.graphs[idx];
                     other.kind == GraphKind::Speculative
+                        && !matches!(other.role, Some(SpeculativeRole::SplitProposal))
                         && other.batch_capacity == graph.batch_capacity
                         && other.token_capacity == fixed
                 })
@@ -1913,6 +2017,7 @@ fn speculative_graph_allowed_for_fixed(
     }
 }
 
+#[cfg(test)]
 fn best_speculative_graph(
     catalog: &DpEpCatalog,
     lanes: usize,
@@ -1960,6 +2065,10 @@ fn best_speculative_graph_family(
             .map(|&idx| &catalog.graphs[idx])
             .filter(|g| {
                 g.kind == GraphKind::Speculative
+                    && !matches!(
+                        g.role,
+                        Some(SpeculativeRole::SplitProposal | SpeculativeRole::SplitVerify)
+                    )
                     && speculative_graph_allowed_for_fixed(catalog, family_indices, g, fixed_width)
             })
     };
@@ -2327,6 +2436,520 @@ fn execute_homogeneous_wave<B: RankBackend>(
     }
 }
 
+fn build_packed_grammar_for_verify(
+    worker: &mut Worker<'_>,
+    binds_packed_grammar_mask: bool,
+    verify_plan: &ScheduledStep,
+    drafts: Option<&[Vec<i32>]>,
+) -> Result<Vec<(usize, Vec<i32>)>> {
+    if !binds_packed_grammar_mask {
+        return Ok(Vec::new());
+    }
+    let any_constrained = verify_plan.lanes.iter().any(|lane| {
+        worker
+            .admissions
+            .get(lane.request.slot as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|admission| admission.grammar.mask().is_some())
+    });
+    if !any_constrained {
+        return Ok(Vec::new());
+    }
+    let layout = worker
+        .split_catalog
+        .packed_grammar_layout()
+        .ok_or("split verifier binds packed_grammar_mask without a validated layout")?;
+    let drafts = drafts.ok_or("DP-EP split proposal completion lacks packed_grammar_drafts")?;
+    let active_slots = &mut worker.active;
+    build_packed_grammar_buffers(
+        layout,
+        verify_plan,
+        drafts,
+        &worker.admissions,
+        |slot, draft_row, prefix_limit, out| {
+            let grammar = active_slots
+                .get_mut(slot)
+                .and_then(Option::as_mut)
+                .and_then(|entry| entry.incoming.prompt.grammar.as_mut())
+                .ok_or("grammar-constrained active lane lacks a grammar matcher")?;
+            grammar.fill_packed_masks(
+                draft_row,
+                prefix_limit,
+                layout.width,
+                layout.mask_words,
+                out,
+            )?;
+            Ok(())
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_split_speculative_wave<B: RankBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    batch_capacity: usize,
+    token_capacity: usize,
+    draft_tokens: usize,
+    proposal_graph: usize,
+    active: bool,
+) -> Result<bool> {
+    let ladder = coordinator
+        .catalog()
+        .split_ladder(false, batch_capacity, token_capacity, draft_tokens)
+        .ok_or("elected wide split speculative ladder is absent from catalog")?;
+    let max_packed = ladder.max_packed_token_capacity();
+
+    // Phase 1: Wide SplitProposal across all W ranks in lockstep.
+    let phase1 =
+        (|| -> Result<Option<(ScheduledPlan, FrameCompletion, Vec<Vec<f32>>, DpEpVerifyEntry)>> {
+            if active {
+                worker
+                    .scheduler
+                    .advance_to(super::super::observation::monotonic_ns())?;
+                if let Some(mut plan) = worker.scheduler.plan_speculative_shape(
+                    batch_capacity,
+                    token_capacity,
+                    draft_tokens,
+                    max_packed,
+                ) {
+                    validate_sampling_admissions(&plan, &worker.admissions)?;
+                    worker.scheduler.prepare_step_pages(&mut plan)?;
+                    let fence = backend.next_fence()?;
+                    {
+                        let inputs = worker
+                            .inputs
+                            .as_mut()
+                            .expect("worker inputs initialized before submission");
+                        crate::model::pack_inputs_for_graph_with_packed_grammar(
+                            inputs,
+                            worker.config,
+                            &worker.scheduler,
+                            &plan,
+                            &worker.admissions,
+                            proposal_graph,
+                            &[],
+                        )?;
+                    }
+                    submit_staged_backend(
+                        worker,
+                        backend,
+                        coordinator,
+                        proposal_graph,
+                        Some(&plan),
+                        fence,
+                        true,
+                        true,
+                        false,
+                    )?;
+                    let prop_completion =
+                        poll_until_fence(backend, fence, coordinator, worker.metrics)?;
+                    worker.check_async_transfers()?;
+                    for lane in &plan.lanes {
+                        let record = &prop_completion.records[lane.request.slot as usize];
+                        if record.status == 3 {
+                            return Err(ExecutionError::Device {
+                                code: record.error_code,
+                            }
+                            .into());
+                        }
+                    }
+                    let confidence = prop_completion
+                        .proposal_confidence
+                        .clone()
+                        .ok_or("DP-EP split proposal completion lacks proposal_confidence")?;
+                    let ceilings: Vec<usize> = plan.lanes.iter().map(|lane| lane.tokens).collect();
+                    let chosen = if let Some(split_ladder) = worker.split_catalog.ladder(
+                        false,
+                        batch_capacity,
+                        token_capacity,
+                        draft_tokens,
+                    ) {
+                        let entry = select_verify_entry(
+                            split_ladder,
+                            &confidence,
+                            &ceilings,
+                            usize::MAX,
+                            |packed| {
+                                worker.scheduler.speculative_duration_ns(
+                                    batch_capacity,
+                                    token_capacity,
+                                    draft_tokens,
+                                    packed,
+                                )
+                            },
+                        );
+                        DpEpVerifyEntry {
+                            graph_index: entry.graph_index,
+                            packed_token_capacity: entry.packed_token_capacity,
+                            binds_packed_grammar_mask: entry.binds_packed_grammar_mask,
+                        }
+                    } else {
+                        let demand = demanded_verify_tokens(&confidence, &ceilings, draft_tokens);
+                        ladder.verifier_for_demand(demand)
+                    };
+                    return Ok(Some((plan, prop_completion, confidence, chosen)));
+                }
+            }
+            execute_zero_live(worker, backend, coordinator, proposal_graph)?;
+            Ok(None)
+        })();
+    let active_phase1 = match phase1 {
+        Ok(state) => state,
+        Err(err) => {
+            coordinator.abort(err.clone());
+            return Err(err);
+        }
+    };
+
+    // Midpoint agreement across all W ranks on per-rank Phase 2 verification actions
+    // (heterogeneous when single-strip FullMainOnly within budget; homogeneous fail-closed otherwise).
+    let my_choice = active_phase1.as_ref().map(|(_, _, _, chosen)| *chosen);
+    let action = coordinator.agree_split_verify(rank, ladder, my_choice)?;
+
+    // Phase 2: Wide SplitVerify (or zero-live FullMainOnly anchor) across all W ranks in lockstep.
+    let phase2 = (|| -> Result<bool> {
+        match (active_phase1, action) {
+            (
+                Some((plan, prop_completion, confidence, _)),
+                DpEpSplitVerifyAction::Verify(agreed),
+            ) => {
+                let verify_plan = worker.scheduler.retarget_split_verify(
+                    &plan,
+                    batch_capacity,
+                    draft_tokens,
+                    agreed.packed_token_capacity,
+                )?;
+                let packed_buffers = build_packed_grammar_for_verify(
+                    worker,
+                    agreed.binds_packed_grammar_mask,
+                    &verify_plan,
+                    prop_completion.packed_grammar_drafts.as_deref(),
+                )?;
+                let verify_fence = backend.next_fence()?;
+                worker.scheduler.commit(&verify_plan, verify_fence)?;
+                {
+                    let inputs = worker
+                        .inputs
+                        .as_mut()
+                        .expect("worker inputs initialized before submission");
+                    let packed_rows = borrow_packed_grammar_rows(&packed_buffers);
+                    crate::model::pack_inputs_for_graph_with_packed_grammar(
+                        inputs,
+                        worker.config,
+                        &worker.scheduler,
+                        &verify_plan,
+                        &worker.admissions,
+                        agreed.graph_index,
+                        &packed_rows,
+                    )?;
+                }
+                let requires_empty_queue =
+                    worker.scheduler.plan_requires_empty_queue(&verify_plan);
+                let blocks_following =
+                    worker.scheduler.submitted_step(verify_fence)?.requires_feedback;
+                submit_staged_backend(
+                    worker,
+                    backend,
+                    coordinator,
+                    agreed.graph_index,
+                    Some(&verify_plan),
+                    verify_fence,
+                    requires_empty_queue,
+                    blocks_following,
+                    true,
+                )?;
+                observe_submission(
+                    worker.metrics,
+                    &worker.scheduler,
+                    &verify_plan,
+                    backend.outstanding(),
+                )?;
+                worker.metrics.scheduler_trace.submitted(
+                    super::super::observation::monotonic_ns(),
+                    agreed.graph_index,
+                    &verify_plan,
+                    blocks_following,
+                );
+                let mut verify_completion =
+                    poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
+                if verify_completion.proposal_confidence.is_none() {
+                    verify_completion.proposal_confidence = Some(confidence);
+                }
+                merge_phase_timing(&mut verify_completion.timing, prop_completion.timing);
+                let kind = backend.manifest().graphs[verify_completion.graph_index].kind;
+                worker.complete_with_metrics(kind, verify_completion, true)?;
+                Ok(true)
+            }
+            (None, DpEpSplitVerifyAction::ZeroLive { graph_index }) => {
+                execute_zero_live(worker, backend, coordinator, graph_index)?;
+                Ok(false)
+            }
+            _ => Err("DP-EP split verify midpoint action mismatched rank active state".into()),
+        }
+    })();
+    match phase2 {
+        Ok(did) => Ok(did),
+        Err(err) => {
+            coordinator.abort(err.clone());
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_narrow_split_speculative<B: RankBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    batch_capacity: usize,
+    token_capacity: usize,
+    draft_tokens: usize,
+    proposal_graph: usize,
+    locked_plan: &crate::scheduler::LockedStepPlan,
+) -> Result<()> {
+    let ladder = coordinator
+        .catalog()
+        .split_ladder(true, batch_capacity, token_capacity, draft_tokens)
+        .ok_or("elected narrow split speculative ladder is absent from catalog")?;
+    debug_assert!(coordinator.catalog().graph(proposal_graph).is_narrow);
+
+    // Phase 1: Lockstep narrow-packed-proposal* across all W ranks, gated by a pre-submit
+    // staging barrier so local staging failure never strands a peer inside the collective.
+    let phase1_staged = (|| -> Result<(ScheduledPlan, Fence)> {
+        worker
+            .scheduler
+            .advance_to(super::super::observation::monotonic_ns())?;
+        let mut plan = worker.scheduler.materialize_locked_plan(locked_plan)?;
+        validate_sampling_admissions(&plan, &worker.admissions)?;
+        worker.scheduler.prepare_step_pages(&mut plan)?;
+        let prop_fence = backend.next_fence()?;
+        {
+            let inputs = worker
+                .inputs
+                .as_mut()
+                .expect("worker inputs initialized before submission");
+            crate::model::pack_inputs_for_graph_with_packed_grammar(
+                inputs,
+                worker.config,
+                &worker.scheduler,
+                &plan,
+                &worker.admissions,
+                proposal_graph,
+                &[],
+            )?;
+        }
+        Ok((plan, prop_fence))
+    })();
+    let (plan, prop_fence) = match phase1_staged {
+        Ok(pair) => {
+            coordinator.agree_narrow_prepare(rank, Ok(()))?;
+            pair
+        }
+        Err(err) => {
+            return Err(coordinator
+                .agree_narrow_prepare(rank, Err(err.clone()))
+                .err()
+                .unwrap_or(err));
+        }
+    };
+    let phase1 = (|| -> Result<(
+        crate::execution::ExecutionTiming,
+        Option<NarrowSplitVerifyAgreement>,
+    )> {
+        submit_staged_backend(
+            worker,
+            backend,
+            coordinator,
+            proposal_graph,
+            Some(&plan),
+            prop_fence,
+            true,
+            true,
+            false,
+        )?;
+        let prop_completion =
+            poll_until_fence(backend, prop_fence, coordinator, worker.metrics)?;
+        worker.check_async_transfers()?;
+        for lane in &plan.lanes {
+            let record = &prop_completion.records[lane.request.slot as usize];
+            if record.status == 3 {
+                return Err(ExecutionError::Device {
+                    code: record.error_code,
+                }
+                .into());
+            }
+        }
+        let confidence = prop_completion
+            .proposal_confidence
+            .ok_or("DP-EP narrow split proposal completion lacks proposal_confidence")?;
+        let rank0_agreement = if rank == 0 {
+            let ceilings: Vec<usize> = plan.lanes.iter().map(|lane| lane.tokens).collect();
+            let chosen = if let Some(split_ladder) = worker.split_catalog.ladder(
+                true,
+                batch_capacity,
+                token_capacity,
+                draft_tokens,
+            ) {
+                let entry = select_verify_entry(
+                    split_ladder,
+                    &confidence,
+                    &ceilings,
+                    usize::MAX,
+                    |packed| {
+                        worker.scheduler.speculative_duration_ns(
+                            batch_capacity,
+                            token_capacity,
+                            draft_tokens,
+                            packed,
+                        )
+                    },
+                );
+                DpEpVerifyEntry {
+                    graph_index: entry.graph_index,
+                    packed_token_capacity: entry.packed_token_capacity,
+                    binds_packed_grammar_mask: entry.binds_packed_grammar_mask,
+                }
+            } else {
+                let demand = demanded_verify_tokens(&confidence, &ceilings, draft_tokens);
+                ladder.verifier_for_demand(demand)
+            };
+            let rank0_verify_plan = worker.scheduler.retarget_split_verify(
+                &plan,
+                batch_capacity,
+                draft_tokens,
+                chosen.packed_token_capacity,
+            )?;
+            let lane_tokens = rank0_verify_plan
+                .lanes
+                .iter()
+                .map(|lane| lane.tokens)
+                .collect();
+            Some(NarrowSplitVerifyAgreement {
+                entry: chosen,
+                lane_tokens,
+                confidence,
+                packed_grammar_drafts: prop_completion.packed_grammar_drafts,
+            })
+        } else {
+            None
+        };
+        Ok((prop_completion.timing, rank0_agreement))
+    })();
+    let (prop_timing, rank0_agreement) = match phase1 {
+        Ok(state) => state,
+        Err(err) => {
+            coordinator.abort(err.clone());
+            return Err(err);
+        }
+    };
+
+    // Midpoint broadcast: rank 0's verifier choice, per-lane token lengths, proposal confidence,
+    // and optional packed_grammar_drafts are shared identically across all W ranks.
+    let agreed = coordinator.agree_narrow_split_verify(rank, ladder, rank0_agreement)?;
+    debug_assert!(coordinator.catalog().graph(agreed.entry.graph_index).is_narrow);
+
+    // Phase 2: Lockstep narrow-packed-verify* across all W ranks, gated by a pre-submit
+    // staging barrier.
+    let phase2_staged = (|| -> Result<(ScheduledPlan, Fence, bool, bool)> {
+        let verify_plan = worker.scheduler.retarget_split_verify_locked(
+            &plan,
+            batch_capacity,
+            draft_tokens,
+            agreed.entry.packed_token_capacity,
+            &agreed.lane_tokens,
+        )?;
+        let packed_buffers = build_packed_grammar_for_verify(
+            worker,
+            agreed.entry.binds_packed_grammar_mask,
+            &verify_plan,
+            agreed.packed_grammar_drafts.as_deref(),
+        )?;
+        let verify_fence = backend.next_fence()?;
+        worker.scheduler.commit(&verify_plan, verify_fence)?;
+        {
+            let inputs = worker
+                .inputs
+                .as_mut()
+                .expect("worker inputs initialized before submission");
+            let packed_rows = borrow_packed_grammar_rows(&packed_buffers);
+            crate::model::pack_inputs_for_graph_with_packed_grammar(
+                inputs,
+                worker.config,
+                &worker.scheduler,
+                &verify_plan,
+                &worker.admissions,
+                agreed.entry.graph_index,
+                &packed_rows,
+            )?;
+        }
+        let requires_empty_queue = worker.scheduler.plan_requires_empty_queue(&verify_plan);
+        let blocks_following = worker.scheduler.submitted_step(verify_fence)?.requires_feedback;
+        Ok((
+            verify_plan,
+            verify_fence,
+            requires_empty_queue,
+            blocks_following,
+        ))
+    })();
+    let (verify_plan, verify_fence, requires_empty_queue, blocks_following) = match phase2_staged {
+        Ok(quad) => {
+            coordinator.agree_narrow_prepare(rank, Ok(()))?;
+            quad
+        }
+        Err(err) => {
+            return Err(coordinator
+                .agree_narrow_prepare(rank, Err(err.clone()))
+                .err()
+                .unwrap_or(err));
+        }
+    };
+    let phase2 = (|| -> Result<()> {
+        submit_staged_backend(
+            worker,
+            backend,
+            coordinator,
+            agreed.entry.graph_index,
+            Some(&verify_plan),
+            verify_fence,
+            requires_empty_queue,
+            blocks_following,
+            true,
+        )?;
+        if rank == 0 {
+            observe_submission(
+                worker.metrics,
+                &worker.scheduler,
+                &verify_plan,
+                backend.outstanding(),
+            )?;
+            worker.metrics.scheduler_trace.submitted(
+                super::super::observation::monotonic_ns(),
+                agreed.entry.graph_index,
+                &verify_plan,
+                blocks_following,
+            );
+        }
+        let mut verify_completion =
+            poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
+        if verify_completion.proposal_confidence.is_none() {
+            verify_completion.proposal_confidence = Some(agreed.confidence);
+        }
+        merge_phase_timing(&mut verify_completion.timing, prop_timing);
+        let kind = backend.manifest().graphs[verify_completion.graph_index].kind;
+        worker.complete_with_metrics(kind, verify_completion, rank == 0)?;
+        Ok(())
+    })();
+    if let Err(err) = phase2 {
+        coordinator.abort(err.clone());
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn execute_active_single_phase<B: RankBackend>(
     worker: &mut Worker<'_>,
     backend: &mut B,
@@ -2509,7 +3132,7 @@ fn execute_zero_live<B: RankBackend>(
 
 #[allow(clippy::too_many_arguments)]
 fn submit_staged_backend<B: RankBackend>(
-    worker: &Worker<'_>,
+    worker: &mut Worker<'_>,
     backend: &mut B,
     coordinator: &DpEpCoordinator,
     graph_index: usize,
@@ -2558,52 +3181,72 @@ fn submit_staged_backend<B: RankBackend>(
             }
         }
     }
-    let mut uploads = crate::model::Inputs::uploads(
-        worker
-            .inputs
-            .as_ref()
-            .expect("worker inputs initialized before submission"),
-    );
-    let graph_desc = &backend.manifest().graphs[graph_index];
-    let binds = |name: &str| {
-        graph_desc
-            .input_bindings
-            .iter()
-            .any(|binding| binding.buffer_name == name)
-    };
-    if worker.config.max_top_logprobs != 0 && binds("logprob_requested") {
-        uploads.push(Upload {
-            buffer: "logprob_requested",
-            offset: 0,
-            bytes: &flags[..worker.config.limits.request_capacity() * size_of::<i32>()],
-        });
-    }
-    if worker.config.logprob_token_id_capacity != 0 && binds("logprob_token_id_counts") {
-        uploads.push(Upload {
-            buffer: "logprob_token_id_counts",
-            offset: 0,
-            bytes: &counts[..worker.config.limits.request_capacity() * size_of::<i32>()],
-        });
-        if binds("logprob_token_ids") {
-            for (slot, bytes) in &selections {
-                uploads.push(Upload {
-                    buffer: "logprob_token_ids",
-                    offset: slot * crate::execution::MAX_LOGPROB_TOKEN_IDS * size_of::<i32>(),
-                    bytes,
-                });
-            }
-        }
-    }
     if let Some(aborted) = coordinator.is_aborted() {
+        if let Some(inputs) = worker.inputs.as_mut() {
+            inputs.invalidate_mask_caches();
+        }
         return Err(aborted);
     }
-    worker.check_async_transfers()?;
-    if backend.submit_step(graph_index, &uploads, requires_empty_queue, blocks_following)?
-        != Some(fence)
-    {
-        return Err("DP-EP executor refused a reserved submission".into());
+    if let Err(err) = worker.check_async_transfers() {
+        if let Some(inputs) = worker.inputs.as_mut() {
+            inputs.invalidate_mask_caches();
+        }
+        return Err(err);
     }
-    Ok(())
+    let result = {
+        let mut uploads = crate::model::Inputs::uploads(
+            worker
+                .inputs
+                .as_ref()
+                .expect("worker inputs initialized before submission"),
+        );
+        let graph_desc = &backend.manifest().graphs[graph_index];
+        let binds = |name: &str| {
+            graph_desc
+                .input_bindings
+                .iter()
+                .any(|binding| binding.buffer_name == name)
+        };
+        if worker.config.max_top_logprobs != 0 && binds("logprob_requested") {
+            uploads.push(Upload {
+                buffer: "logprob_requested",
+                offset: 0,
+                bytes: &flags[..worker.config.limits.request_capacity() * size_of::<i32>()],
+            });
+        }
+        if worker.config.logprob_token_id_capacity != 0 && binds("logprob_token_id_counts") {
+            uploads.push(Upload {
+                buffer: "logprob_token_id_counts",
+                offset: 0,
+                bytes: &counts[..worker.config.limits.request_capacity() * size_of::<i32>()],
+            });
+            if binds("logprob_token_ids") {
+                for (slot, bytes) in &selections {
+                    uploads.push(Upload {
+                        buffer: "logprob_token_ids",
+                        offset: slot * crate::execution::MAX_LOGPROB_TOKEN_IDS * size_of::<i32>(),
+                        bytes,
+                    });
+                }
+            }
+        }
+        backend.submit_step(graph_index, &uploads, requires_empty_queue, blocks_following)
+    };
+    match result {
+        Ok(Some(submitted)) if submitted == fence => Ok(()),
+        Ok(_) => {
+            if let Some(inputs) = worker.inputs.as_mut() {
+                inputs.invalidate_mask_caches();
+            }
+            Err("DP-EP executor refused a reserved submission".into())
+        }
+        Err(err) => {
+            if let Some(inputs) = worker.inputs.as_mut() {
+                inputs.invalidate_mask_caches();
+            }
+            Err(err)
+        }
+    }
 }
 
 fn poll_until_fence<B: RankBackend>(
@@ -2657,7 +3300,13 @@ mod tests {
         observed_waves: Mutex<Vec<Vec<(usize, CollectiveClass, usize, bool)>>>,
         observed_submit_flags: Mutex<Vec<(usize, GraphKind, bool, bool, bool)>>,
         observed_launches: Mutex<Vec<(usize, String, GraphKind, bool, usize)>>,
+        observed_split_verify_lengths: Mutex<Vec<(usize, String, Vec<i32>)>>,
         fail_rank_at_wave: Option<(usize, usize)>,
+        fail_proposal_rank: Option<(usize, bool)>,
+        prefill_gpu_ns_by_rank: Option<Vec<u64>>,
+        emit_forbidden_token_when_unmasked: Option<u32>,
+        multi_token_grammar_verifies: AtomicUsize,
+        zero_live_packed_verifies: AtomicUsize,
     }
 
     impl MockEpFabric {
@@ -2670,8 +3319,33 @@ mod tests {
                 observed_waves: Mutex::new(Vec::new()),
                 observed_submit_flags: Mutex::new(Vec::new()),
                 observed_launches: Mutex::new(Vec::new()),
+                observed_split_verify_lengths: Mutex::new(Vec::new()),
                 fail_rank_at_wave: None,
+                fail_proposal_rank: None,
+                prefill_gpu_ns_by_rank: None,
+                emit_forbidden_token_when_unmasked: None,
+                multi_token_grammar_verifies: AtomicUsize::new(0),
+                zero_live_packed_verifies: AtomicUsize::new(0),
             }
+        }
+
+        fn with_proposal_failure(mut self, rank: usize, is_narrow: bool) -> Self {
+            self.fail_proposal_rank = Some((rank, is_narrow));
+            self
+        }
+
+        fn with_prefill_gpu_ns_by_rank(mut self, ns: Vec<u64>) -> Self {
+            self.prefill_gpu_ns_by_rank = Some(ns);
+            self
+        }
+
+        fn with_forbidden_probe(mut self, token: u32) -> Self {
+            self.emit_forbidden_token_when_unmasked = Some(token);
+            self
+        }
+
+        fn split_verify_lengths(&self) -> Vec<(usize, String, Vec<i32>)> {
+            self.observed_split_verify_lengths.lock().unwrap().clone()
         }
 
         fn record_launch(
@@ -2769,6 +3443,15 @@ mod tests {
         grammar_target: Vec<u32>,
         /// Resident `sampling_grammar_mask` words (`[slots * words]`).
         slot_mask: Vec<i32>,
+        /// Resident zero-initialized device `packed_grammar_mask` (`[max_batch * width * words]`).
+        packed_grammar_mask: Vec<i32>,
+        packed_grammar_layout: Option<crate::execution::PackedGrammarLayout>,
+        /// Family-isolated SplitProposalStorage hand-off: `(is_narrow, batch, width, drafts, draft_rows)`.
+        last_proposal: Option<(bool, usize, usize, usize, Vec<Vec<i32>>)>,
+        /// Round counter driving deterministic low/high proposal confidence for verifier selection.
+        split_round_counter: usize,
+        /// Two-frame completion ring retained across SplitProposal to mirror device ring behavior.
+        completion_frames: [Vec<CompletionRecord>; 2],
         words: usize,
         vocab: usize,
     }
@@ -2784,6 +3467,12 @@ mod tests {
             let slots_cap = config.limits.request_capacity();
             let words = config.contract.vocabulary.div_ceil(32);
             let eos = config.eos_token_ids[0];
+            let packed_grammar_layout = manifest.packed_grammar_layout();
+            let packed_grammar_mask = packed_grammar_layout.map_or_else(Vec::new, |layout| {
+                // Zero-initialized on device (= deny all before upload), matching real CUDA bootstrap.
+                vec![0i32; layout.batch_capacity * layout.width * layout.mask_words]
+            });
+            let cap = manifest.request_capacity();
             Self {
                 rank,
                 manifest,
@@ -2793,6 +3482,14 @@ mod tests {
                 slots: vec![(0, 0, 0, 0, eos, false); slots_cap],
                 grammar_target,
                 slot_mask: vec![-1; slots_cap * words],
+                packed_grammar_mask,
+                packed_grammar_layout,
+                last_proposal: None,
+                split_round_counter: 0,
+                completion_frames: [
+                    vec![CompletionRecord::default(); cap],
+                    vec![CompletionRecord::default(); cap],
+                ],
                 words,
                 vocab: config.contract.vocabulary,
             }
@@ -2854,6 +3551,16 @@ mod tests {
                             self.slot_mask[start_word + i] =
                                 i32::from_le_bytes(chunk.try_into().unwrap());
                         }
+                    }
+                } else if u.buffer == "packed_grammar_mask" {
+                    let start_word = u.offset / 4;
+                    for (i, chunk) in u.bytes.chunks_exact(4).enumerate() {
+                        assert!(
+                            start_word + i < self.packed_grammar_mask.len(),
+                            "packed_grammar_mask upload out of bounds"
+                        );
+                        self.packed_grammar_mask[start_word + i] =
+                            i32::from_le_bytes(chunk.try_into().unwrap());
                     }
                 } else {
                     active_uploads
@@ -2939,10 +3646,14 @@ mod tests {
             let slots = read_i32s("row_slot_ids");
             let gens = read_i64s("row_generations");
             let qlens = read_i32s("query_lengths");
+            let prefix_limits = read_i32s("speculative_prefix_limits");
             let samples = read_i32s("sample_enabled");
             let cap = self.manifest.request_capacity();
             let mut records = vec![CompletionRecord::default(); cap];
             let mut speculative_survival = None;
+            let mut proposal_confidence = None;
+            let mut packed_grammar_drafts = None;
+            let mut is_split_proposal = false;
 
             match graph.kind {
                 GraphKind::Init | GraphKind::Restore => {
@@ -3080,86 +3791,375 @@ mod tests {
                 }
                 GraphKind::Speculative => {
                     let width = graph.token_capacity;
-                    let mut surv = vec![
-                        vec![-1.0f32; self.manifest.completion_token_capacity - 1];
-                        cap
-                    ];
-                    for row in 0..live_rows {
-                        let slot = slots[row] as usize;
-                        let requested = qlens
-                            .get(row)
-                            .copied()
-                            .unwrap_or(1)
-                            .max(1)
-                            .min(width as i32) as usize;
-                        let (generation_id, mut consumed, mut generated, max_new, eos, is_gram) =
-                            self.slots[slot];
-                        let smask =
-                            &self.slot_mask[slot * self.words..(slot + 1) * self.words];
-                        let remaining_budget = (max_new - generated).max(1) as usize;
-                        let emit_count = if is_gram {
-                            1
-                        } else {
-                            requested.min(remaining_budget)
-                        };
-                        let offered = emit_count.saturating_sub(1);
-                        let mut emitted = Vec::with_capacity(emit_count);
-                        let mut finished = false;
-                        for pos in 0..emit_count {
-                            let tok = if is_gram {
-                                let want = self
-                                    .grammar_target
-                                    .get(generated as usize + pos)
-                                    .copied()
-                                    .unwrap_or(eos);
-                                if Self::mask_allows(smask, want) {
-                                    want
+                    let role = self.manifest.speculative_role(&graph);
+                    if role == Some(SpeculativeRole::SplitProposal) {
+                        is_split_proposal = true;
+                        let drafts = graph.draft_tokens;
+                        let round_idx = self.split_round_counter;
+                        self.split_round_counter += 1;
+                        let high_conf = round_idx % 2 == 1;
+                        let mut conf = vec![
+                            vec![0.0f32; self.manifest.completion_token_capacity - 1];
+                            cap
+                        ];
+                        let mut draft_rows = vec![vec![0i32; drafts]; graph.batch_capacity];
+                        let proposal_binds_packed_mask = self.manifest.graphs.iter().any(|cand| {
+                            self.manifest.speculative_role(cand)
+                                == Some(SpeculativeRole::SplitVerify)
+                                && cand.is_narrow() == graph.is_narrow()
+                                && cand.sampling_mode == graph.sampling_mode
+                                && cand.batch_capacity == graph.batch_capacity
+                                && cand.token_capacity == graph.token_capacity
+                                && cand.draft_tokens == graph.draft_tokens
+                                && cand.binds_packed_grammar_mask()
+                        });
+                        for row in 0..live_rows {
+                            let slot = slots[row] as usize;
+                            let (_gen_id, _consumed, generated, _max_new, eos, is_gram) =
+                                self.slots[slot];
+                            if is_gram && proposal_binds_packed_mask {
+                                let smask =
+                                    &self.slot_mask[slot * self.words..(slot + 1) * self.words];
+                                assert!(
+                                    smask.iter().all(|&w| w == -1),
+                                    "SplitProposal with packed_grammar must neutralize 2D sampling_grammar_mask"
+                                );
+                            }
+                            for j in 0..drafts {
+                                conf[row][j] = if high_conf || is_gram {
+                                    0.95
+                                } else if j == 0 {
+                                    0.9
                                 } else {
-                                    Self::first_allowed(smask, self.vocab).unwrap_or(eos)
-                                }
-                            } else {
-                                b'A' as u32 + ((generated as u32 + pos as u32) % 26)
-                            };
-                            emitted.push(tok);
-                            if pos < offered {
-                                surv[slot][pos] = 0.9;
-                            }
-                            if tok == eos || (generated + emitted.len() as i64) >= max_new {
-                                finished = true;
-                                break;
+                                    0.1
+                                };
+                                let tok = if is_gram {
+                                    self.grammar_target
+                                        .get(generated as usize + j)
+                                        .copied()
+                                        .unwrap_or(eos)
+                                } else {
+                                    b'A' as u32 + ((generated as u32 + j as u32) % 26)
+                                };
+                                draft_rows[row][j] = tok as i32;
                             }
                         }
-                        let accepted = emitted.len().saturating_sub(1).min(offered);
-                        consumed += emitted.len() as i64;
-                        generated += emitted.len() as i64;
-                        let mut tokens = vec![-1i64; self.manifest.completion_token_capacity];
-                        for (i, &t) in emitted.iter().enumerate() {
-                            tokens[i] = t as i64;
+                        self.last_proposal = Some((
+                            graph.is_narrow(),
+                            graph.batch_capacity,
+                            graph.token_capacity,
+                            drafts,
+                            draft_rows.clone(),
+                        ));
+                        proposal_confidence = Some(conf);
+                        if self.packed_grammar_layout.is_some() {
+                            packed_grammar_drafts = Some(draft_rows);
                         }
-                        let last_tok = emitted.last().map_or(-1, |&t| t as i64);
-                        self.slots[slot] = (generation_id, consumed, generated, max_new, eos, is_gram);
-                        records[slot] = CompletionRecord {
-                            generation: generation_id,
-                            submission_sequence: fence.0 as i64,
-                            consumed_tokens: consumed,
-                            generated_tokens: generated,
-                            token_id: last_tok,
-                            status: if finished { 2 } else { 1 },
-                            vector: Some(TokenVector {
-                                emitted_count: emitted.len() as i64,
-                                offered_drafts: offered as i64,
-                                accepted_drafts: accepted as i64,
-                                copy_offered_mask: 0,
-                                model_reserved: -1,
-                                draft_cache_consumed: consumed - 1,
-                                verification_width: width as i64,
-                                tokens,
-                            }),
-                            ..Default::default()
+                        if let Some((fail_rank, fail_narrow)) = self.fabric.fail_proposal_rank
+                            && self.rank == fail_rank
+                            && graph.is_narrow() == fail_narrow
+                            && live_rows > 0
+                        {
+                            records[slots[0] as usize].status = 3;
+                            records[slots[0] as usize].error_code = 42;
+                        }
+                    } else if role == Some(SpeculativeRole::SplitVerify) {
+                        let (prop_narrow, prop_b, prop_w, prop_d, prop_drafts) = self
+                            .last_proposal
+                            .take()
+                            .expect("SplitVerify requires matching preceding SplitProposal");
+                        assert_eq!(
+                            (prop_narrow, prop_b, prop_w, prop_d),
+                            (
+                                graph.is_narrow(),
+                                graph.batch_capacity,
+                                graph.token_capacity,
+                                graph.draft_tokens,
+                            ),
+                            "SplitVerify must match same-family SplitProposalStorage"
+                        );
+                        let binds_packed_mask = graph
+                            .input_bindings
+                            .iter()
+                            .any(|b| b.buffer_name == "packed_grammar_mask");
+                        if binds_packed_mask {
+                            let layout = self
+                                .packed_grammar_layout
+                                .expect("SplitVerify binding packed_grammar_mask requires layout");
+                            let row_words = layout.width * layout.mask_words;
+                            for row in 0..graph.batch_capacity {
+                                let slice = &self.packed_grammar_mask
+                                    [row * row_words..(row + 1) * row_words];
+                                assert!(
+                                    slice.iter().any(|&w| w != 0),
+                                    "zero-initialized packed_grammar_mask row {row} was never uploaded/neutralized on rank {} (live_rows={live_rows})",
+                                    self.rank
+                                );
+                            }
+                            if live_rows == 0 {
+                                self.fabric
+                                    .zero_live_packed_verifies
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        let mut surv = vec![
+                            vec![-1.0f32; self.manifest.completion_token_capacity - 1];
+                            cap
+                        ];
+                        let per_row_budget = if live_rows > 0 {
+                            (graph.packed_token_capacity / live_rows).max(1)
+                        } else {
+                            1
                         };
-                    }
-                    if width > 1 {
-                        speculative_survival = Some(surv);
+                        let host_query_lengths = prefix_limits.is_empty() && !qlens.is_empty();
+                        if live_rows > 0 {
+                            let staged: Vec<i32> = (0..live_rows)
+                                .map(|row| {
+                                    prefix_limits
+                                        .get(row)
+                                        .or_else(|| qlens.get(row))
+                                        .copied()
+                                        .unwrap_or(1)
+                                })
+                                .collect();
+                            if host_query_lengths {
+                                let sum: usize = staged.iter().map(|&v| v.max(0) as usize).sum();
+                                assert!(
+                                    sum <= graph.packed_token_capacity,
+                                    "host QueryLength split verify sum {sum} exceeds packed capacity {}",
+                                    graph.packed_token_capacity
+                                );
+                            }
+                            self.fabric
+                                .observed_split_verify_lengths
+                                .lock()
+                                .unwrap()
+                                .push((self.rank, graph.name.clone(), staged));
+                        }
+                        for row in 0..live_rows {
+                            let slot = slots[row] as usize;
+                            let requested = prefix_limits
+                                .get(row)
+                                .or_else(|| qlens.get(row))
+                                .copied()
+                                .unwrap_or(1)
+                                .max(1)
+                                .min(width as i32) as usize;
+                            let (generation_id, mut consumed, mut generated, max_new, eos, is_gram) =
+                                self.slots[slot];
+                            let remaining_budget = (max_new - generated).max(1) as usize;
+                            let row_cap = if host_query_lengths {
+                                requested.min(remaining_budget)
+                            } else {
+                                requested.min(remaining_budget).min(per_row_budget)
+                            };
+                            let smask =
+                                &self.slot_mask[slot * self.words..(slot + 1) * self.words];
+                            if is_gram {
+                                if binds_packed_mask {
+                                    assert!(
+                                        smask.iter().all(|&w| w == -1),
+                                        "SplitVerify with packed_grammar must neutralize 2D sampling_grammar_mask"
+                                    );
+                                } else {
+                                    assert!(
+                                        smask.iter().any(|&w| w != -1),
+                                        "SplitVerify without packed_grammar_mask must preserve constrained 2D sampling_grammar_mask"
+                                    );
+                                }
+                            }
+                            let layout = self.packed_grammar_layout;
+                            let mut emitted = Vec::with_capacity(row_cap);
+                            let mut finished = false;
+                            for pos in 0..row_cap {
+                                let tok = if is_gram {
+                                    let want = if pos == 0 {
+                                        self.grammar_target
+                                            .get(generated as usize)
+                                            .copied()
+                                            .unwrap_or(eos)
+                                    } else {
+                                        prop_drafts[row]
+                                            .get(pos)
+                                            .copied()
+                                            .map(|t| t as u32)
+                                            .or_else(|| {
+                                                self.grammar_target
+                                                    .get(generated as usize + pos)
+                                                    .copied()
+                                            })
+                                            .unwrap_or(eos)
+                                    };
+                                    let pos_mask = if binds_packed_mask {
+                                        let l = layout.unwrap();
+                                        let off = (row * l.width + pos) * l.mask_words;
+                                        let slice = &self.packed_grammar_mask[off..off + l.mask_words];
+                                        if pos == 0 {
+                                            assert!(
+                                                slice.iter().any(|&w| w != -1),
+                                                "active constrained SplitVerify lane must receive real llguidance packed_grammar_mask"
+                                            );
+                                        }
+                                        slice
+                                    } else {
+                                        smask
+                                    };
+                                    assert!(
+                                        Self::mask_allows(pos_mask, want),
+                                        "packed_grammar_mask rejected expected grammar token {want} at pos={pos} generated={generated}"
+                                    );
+                                    if let Some(forbidden) =
+                                        self.fabric.emit_forbidden_token_when_unmasked
+                                        && forbidden != want
+                                        && Self::mask_allows(pos_mask, forbidden)
+                                    {
+                                        forbidden
+                                    } else {
+                                        want
+                                    }
+                                } else {
+                                    b'A' as u32 + ((generated as u32 + pos as u32) % 26)
+                                };
+                                emitted.push(tok);
+                                if tok == eos || (generated + emitted.len() as i64) >= max_new {
+                                    finished = true;
+                                    break;
+                                }
+                            }
+                            let offered = emitted.len().saturating_sub(1);
+                            for d in 0..offered {
+                                surv[slot][d] = 0.9;
+                            }
+                            if is_gram && binds_packed_mask && emitted.len() > 1 {
+                                self.fabric
+                                    .multi_token_grammar_verifies
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            let accepted = emitted.len().saturating_sub(1).min(offered);
+                            consumed += emitted.len() as i64;
+                            generated += emitted.len() as i64;
+                            let mut tokens = vec![-1i64; self.manifest.completion_token_capacity];
+                            for (i, &t) in emitted.iter().enumerate() {
+                                tokens[i] = t as i64;
+                            }
+                            let last_tok = emitted.last().map_or(-1, |&t| t as i64);
+                            self.slots[slot] =
+                                (generation_id, consumed, generated, max_new, eos, is_gram);
+                            records[slot] = CompletionRecord {
+                                generation: generation_id,
+                                submission_sequence: fence.0 as i64,
+                                consumed_tokens: consumed,
+                                generated_tokens: generated,
+                                token_id: last_tok,
+                                status: if finished { 2 } else { 1 },
+                                vector: Some(TokenVector {
+                                    emitted_count: emitted.len() as i64,
+                                    offered_drafts: offered as i64,
+                                    accepted_drafts: accepted as i64,
+                                    copy_offered_mask: 0,
+                                    model_reserved: -1,
+                                    draft_cache_consumed: consumed - 1,
+                                    verification_width: width as i64,
+                                    tokens,
+                                }),
+                                ..Default::default()
+                            };
+                        }
+                        if width > 1 {
+                            speculative_survival = Some(surv);
+                        }
+                    } else {
+                        let mut surv = vec![
+                            vec![-1.0f32; self.manifest.completion_token_capacity - 1];
+                            cap
+                        ];
+                        for row in 0..live_rows {
+                            let slot = slots[row] as usize;
+                            let requested = qlens
+                                .get(row)
+                                .copied()
+                                .unwrap_or(1)
+                                .max(1)
+                                .min(width as i32) as usize;
+                            let (generation_id, mut consumed, mut generated, max_new, eos, is_gram) =
+                                self.slots[slot];
+                            let smask =
+                                &self.slot_mask[slot * self.words..(slot + 1) * self.words];
+                            if role == Some(SpeculativeRole::WidthOne)
+                                && is_gram
+                                && self.packed_grammar_layout.is_some()
+                            {
+                                assert!(
+                                    smask.iter().any(|&w| w != -1),
+                                    "WidthOne after split rounds must restore constrained 2D sampling_grammar_mask"
+                                );
+                            }
+                            let remaining_budget = (max_new - generated).max(1) as usize;
+                            let emit_count = if is_gram {
+                                1
+                            } else {
+                                requested.min(remaining_budget)
+                            };
+                            let offered = emit_count.saturating_sub(1);
+                            let mut emitted = Vec::with_capacity(emit_count);
+                            let mut finished = false;
+                            for pos in 0..emit_count {
+                                let tok = if is_gram {
+                                    let want = self
+                                        .grammar_target
+                                        .get(generated as usize + pos)
+                                        .copied()
+                                        .unwrap_or(eos);
+                                    if Self::mask_allows(smask, want) {
+                                        want
+                                    } else {
+                                        Self::first_allowed(smask, self.vocab).unwrap_or(eos)
+                                    }
+                                } else {
+                                    b'A' as u32 + ((generated as u32 + pos as u32) % 26)
+                                };
+                                emitted.push(tok);
+                                if pos < offered {
+                                    surv[slot][pos] = 0.9;
+                                }
+                                if tok == eos || (generated + emitted.len() as i64) >= max_new {
+                                    finished = true;
+                                    break;
+                                }
+                            }
+                            let accepted = emitted.len().saturating_sub(1).min(offered);
+                            consumed += emitted.len() as i64;
+                            generated += emitted.len() as i64;
+                            let mut tokens = vec![-1i64; self.manifest.completion_token_capacity];
+                            for (i, &t) in emitted.iter().enumerate() {
+                                tokens[i] = t as i64;
+                            }
+                            let last_tok = emitted.last().map_or(-1, |&t| t as i64);
+                            self.slots[slot] =
+                                (generation_id, consumed, generated, max_new, eos, is_gram);
+                            records[slot] = CompletionRecord {
+                                generation: generation_id,
+                                submission_sequence: fence.0 as i64,
+                                consumed_tokens: consumed,
+                                generated_tokens: generated,
+                                token_id: last_tok,
+                                status: if finished { 2 } else { 1 },
+                                vector: Some(TokenVector {
+                                    emitted_count: emitted.len() as i64,
+                                    offered_drafts: offered as i64,
+                                    accepted_drafts: accepted as i64,
+                                    copy_offered_mask: 0,
+                                    model_reserved: -1,
+                                    draft_cache_consumed: consumed - 1,
+                                    verification_width: width as i64,
+                                    tokens,
+                                }),
+                                ..Default::default()
+                            };
+                        }
+                        if width > 1 {
+                            speculative_survival = Some(surv);
+                        }
                     }
                 }
                 _ => {}
@@ -3190,12 +4190,31 @@ mod tests {
                 }
             }
 
+            if !is_split_proposal {
+                let frame = (fence.0 as usize) & 1;
+                self.completion_frames[frame] = records.clone();
+            }
+
+            let gpu_ns = if graph.kind.is_prefill()
+                && let Some(by_rank) = &self.fabric.prefill_gpu_ns_by_rank
+            {
+                by_rank[self.rank]
+            } else {
+                100_000
+            };
+            let wall_ns = if graph.kind.is_prefill()
+                && let Some(by_rank) = &self.fabric.prefill_gpu_ns_by_rank
+            {
+                by_rank[self.rank]
+            } else {
+                120_000
+            };
             self.pending = Some(FrameCompletion {
                 fence,
                 graph_index,
                 timing: ExecutionTiming {
                     gpu_ns: [
-                        Some(100_000),
+                        Some(gpu_ns),
                         None,
                         None,
                         None,
@@ -3213,15 +4232,15 @@ mod tests {
                         None,
                     ],
                     readiness: None,
-                    wall_ns: 120_000,
+                    wall_ns,
                     queued: false,
                 },
                 records: records.into(),
                 logprobs: None,
                 prompt_logprobs: None,
-                proposal_confidence: None,
+                proposal_confidence,
                 speculative_survival,
-                packed_grammar_drafts: None,
+                packed_grammar_drafts,
             });
             Ok(Some(fence))
         }
@@ -4815,7 +5834,7 @@ mod tests {
             submits: 0,
         };
         let sub_err = submit_staged_backend(
-            &worker,
+            &mut worker,
             &mut backend,
             &coord,
             decode_idx,
@@ -5702,6 +6721,12 @@ mod tests {
             } else {
                 crate::execution::CollectiveClass::FullMainOnly
             },
+            role: Some(if width == 1 {
+                SpeculativeRole::WidthOne
+            } else {
+                SpeculativeRole::Fused
+            }),
+            binds_packed_grammar_mask: false,
             batch_capacity: batch,
             token_capacity: width,
             packed_token_capacity: batch * width,
@@ -5726,6 +6751,7 @@ mod tests {
             ],
             wide_indices: vec![0, 1, 2, 3],
             narrow_indices: vec![],
+            split_ladders: vec![],
             zero_live_full_main: Some(0),
             zero_live_encoder: None,
             has_standalone_packed_prefill: false,
@@ -7157,6 +8183,8 @@ mod tests {
                     index: 0,
                     kind: GraphKind::Speculative,
                     collective_class: CollectiveClass::FullMainOnly,
+                    role: Some(SpeculativeRole::Fused),
+                    binds_packed_grammar_mask: false,
                     batch_capacity: 2,
                     token_capacity: 8,
                     packed_token_capacity: 4,
@@ -7172,6 +8200,8 @@ mod tests {
                     index: 1,
                     kind: GraphKind::Speculative,
                     collective_class: CollectiveClass::FullMainOnly,
+                    role: Some(SpeculativeRole::Fused),
+                    binds_packed_grammar_mask: false,
                     batch_capacity: 2,
                     token_capacity: 8,
                     packed_token_capacity: 16,
@@ -7186,6 +8216,7 @@ mod tests {
             ],
             wide_indices: vec![],
             narrow_indices: vec![0, 1],
+            split_ladders: vec![],
             zero_live_full_main: None,
             zero_live_encoder: None,
             has_standalone_packed_prefill: false,
@@ -7808,6 +8839,9 @@ mod tests {
                                 | NarrowStep::Compute {
                                     graph_index, plan, ..
                                 } => (graph_index, plan),
+                                NarrowStep::SplitSpeculative { .. } => {
+                                    unreachable!("fixture has no split speculative ladders")
+                                }
                                 NarrowStep::Idle => break,
                             };
                             let mat = worker.scheduler.materialize_locked_plan(&locked).unwrap();
@@ -7971,6 +9005,9 @@ mod tests {
                                 | NarrowStep::Compute {
                                     graph_index, plan, ..
                                 } => (graph_index, plan),
+                                NarrowStep::SplitSpeculative { .. } => {
+                                    unreachable!("fixture has no split speculative ladders")
+                                }
                                 NarrowStep::Idle => break,
                             };
                             let mat = worker.scheduler.materialize_locked_plan(&locked)?;
@@ -8508,6 +9545,9 @@ mod tests {
                     | NarrowStep::Compute {
                         graph_index, plan, ..
                     } => (graph_index, plan),
+                    NarrowStep::SplitSpeculative { .. } => {
+                        unreachable!("fixture has no split speculative ladders")
+                    }
                     NarrowStep::Idle => panic!("unexpected Idle while warming/stepping"),
                 };
                 let mat = worker.scheduler.materialize_locked_plan(&locked).unwrap();
@@ -8689,5 +9729,1148 @@ mod tests {
                 t.join().unwrap().unwrap();
             }
         }
+    }
+
+    /// Dual-catalog DP4-EP4 fixture with split-only multi-token speculation and packed
+    /// grammar masks across both Wide (`B in {1, 2, 4}`) and Narrow (`B in {1, 2}`) families
+    /// and zero fused multi-token speculative graphs.
+    fn dual_catalog_split_only_fixture(
+        narrow_lanes: usize,
+    ) -> (ModelConfig, ExecutionManifest, Frontend) {
+        use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+        use crate::model::contract::{InputIndexing, ValueBinding, ValueSource};
+
+        let (mut config, mut manifest, frontend) = dual_catalog_fixture(narrow_lanes);
+        // Strip all fused multi-token speculative graphs from both families.
+        manifest
+            .graphs
+            .retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+        config
+            .contract
+            .graphs
+            .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+
+        let slots = manifest.request_capacity();
+        let words = config.contract.vocabulary.div_ceil(32);
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap()
+            .next_multiple_of(4096);
+        let mut next_host = manifest.input_frame_bytes.next_multiple_of(8);
+        let mut add_buf =
+            |name: &str, dtype: Dtype, shape: Vec<usize>, host: bool| -> Option<InputBinding> {
+                let mut strides = vec![1usize; shape.len()];
+                for i in (0..shape.len().saturating_sub(1)).rev() {
+                    strides[i] = strides[i + 1] * shape[i + 1];
+                }
+                let nbytes = shape.iter().product::<usize>() * dtype.size();
+                manifest.buffers.push(BufferDescriptor {
+                    name: name.into(),
+                    address: next_addr,
+                    nbytes,
+                    dtype,
+                    shape,
+                    strides,
+                });
+                next_addr = (next_addr + nbytes).next_multiple_of(4096);
+                if host {
+                    let offset = next_host.next_multiple_of(dtype.size());
+                    next_host = (offset + nbytes).next_multiple_of(8);
+                    manifest.input_frame_bytes = next_host;
+                    Some(InputBinding {
+                        buffer_name: name.into(),
+                        host_offset: offset,
+                        nbytes,
+                    })
+                } else {
+                    None
+                }
+            };
+        let prefix_binding =
+            add_buf("speculative_prefix_limits", Dtype::Int32, vec![slots], true).unwrap();
+        let _ = add_buf("proposal_confidence", Dtype::Float32, vec![2, slots, 7], false);
+        let _ = add_buf("packed_grammar_drafts", Dtype::Int32, vec![slots, 7], false);
+        let mask_binding =
+            add_buf("packed_grammar_mask", Dtype::Int32, vec![slots, 8, words], true).unwrap();
+
+        let template_for = |batch: usize| {
+            let g = manifest
+                .graphs
+                .iter()
+                .find(|g| {
+                    !g.is_narrow()
+                        && g.kind == GraphKind::Speculative
+                        && g.batch_capacity == batch
+                        && g.token_capacity == 1
+                })
+                .unwrap()
+                .clone();
+            let sem = config.contract.graph(&g.name).unwrap().clone();
+            (g, sem)
+        };
+        let add_split_family = |manifest: &mut ExecutionManifest,
+                                config: &mut ModelConfig,
+                                prefix: &str,
+                                batch: usize,
+                                verify_budgets: &[usize],
+                                tpl: &crate::execution::GraphDescriptor,
+                                tpl_sem: &crate::model::contract::GraphContract| {
+            let make_bindings = |with_mask: bool| {
+                let mut b: Vec<_> = tpl
+                    .input_bindings
+                    .iter()
+                    .filter(|b| b.buffer_name != "query_lengths")
+                    .cloned()
+                    .collect();
+                b.push(prefix_binding.clone());
+                if with_mask {
+                    b.push(mask_binding.clone());
+                }
+                b
+            };
+            let make_sem = |name: String| {
+                let mut s = tpl_sem.clone();
+                s.graph = name;
+                s.inputs.retain(|i| i.source != ValueSource::QueryLength);
+                s.inputs.push(ValueBinding {
+                    buffer: "speculative_prefix_limits".into(),
+                    source: ValueSource::SpeculativePrefixLimit,
+                    indexing: InputIndexing::SubmissionRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: String::new(),
+                });
+                s
+            };
+            let prop_name = format!("{prefix}packed-proposal{batch}x8-drafts7");
+            let mut prop = tpl.clone();
+            prop.name = prop_name.clone();
+            prop.batch_capacity = batch;
+            prop.token_capacity = 8;
+            prop.draft_tokens = 7;
+            prop.packed_token_capacity = batch;
+            prop.confidence_width = 7;
+            prop.input_bindings = make_bindings(false);
+            manifest.graphs.push(prop);
+            config.contract.graphs.push(make_sem(prop_name));
+
+            for &packed in verify_budgets {
+                let ver_name =
+                    format!("{prefix}packed-verify{batch}x8-drafts7-tokens{packed}");
+                let mut ver = tpl.clone();
+                ver.name = ver_name.clone();
+                ver.batch_capacity = batch;
+                ver.token_capacity = 8;
+                ver.draft_tokens = 7;
+                ver.packed_token_capacity = packed;
+                ver.confidence_width = 0;
+                ver.input_bindings = make_bindings(true);
+                manifest.graphs.push(ver);
+                config.contract.graphs.push(make_sem(ver_name));
+            }
+        };
+
+        let (tpl1, sem1) = template_for(1);
+        let (tpl2, sem2) = template_for(2);
+        let (tpl4, sem4) = template_for(4);
+        add_split_family(&mut manifest, &mut config, "", 1, &[2, 4, 8], &tpl1, &sem1);
+        add_split_family(&mut manifest, &mut config, "", 2, &[4, 8, 16], &tpl2, &sem2);
+        add_split_family(&mut manifest, &mut config, "", 4, &[8, 16, 32], &tpl4, &sem4);
+        add_split_family(
+            &mut manifest,
+            &mut config,
+            "narrow-",
+            1,
+            &[2, 4, 8],
+            &tpl1,
+            &sem1,
+        );
+        add_split_family(
+            &mut manifest,
+            &mut config,
+            "narrow-",
+            2,
+            &[4, 8, 16],
+            &tpl2,
+            &sem2,
+        );
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+        (config, manifest, frontend)
+    }
+
+    #[test]
+    fn dp4_ep4_dual_catalog_split_only_packed_grammar_narrow_and_wide_burst() {
+        let (config, manifest, frontend) = dual_catalog_split_only_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let mut grammar_target: Vec<u32> = b"{\"status\":\"ok\"}"
+            .iter()
+            .map(|&b| b as u32)
+            .collect();
+        grammar_target.push(256);
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(
+                config.clone(),
+                manifest,
+                frontend,
+                fabric.clone(),
+                grammar_target,
+            );
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Phase A: Narrow C1 plain split speculative decode (uses both tokens2 and tokens8).
+        let (inc_plain, stream_plain) =
+            make_dual_incoming(plain_prompt(vec![65, 66, 67, 68], 14, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_plain]).unwrap();
+        coordinator.wake_all();
+        let (plain_toks, _, _, _) = drain_generation(stream_plain);
+        assert_eq!(plain_toks.len(), 14);
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+        let phase_a_launches = fabric.launches();
+        assert!(
+            phase_a_launches
+                .iter()
+                .any(|(_, name, _, is_narrow, _)| *is_narrow && name == "narrow-packed-proposal1x8-drafts7"),
+            "expected narrow-packed-proposal1x8-drafts7 launches"
+        );
+        assert!(
+            phase_a_launches
+                .iter()
+                .any(|(_, name, _, _, _)| name == "narrow-packed-verify1x8-drafts7-tokens2"),
+            "low-confidence narrow split round must select tokens2 verifier"
+        );
+        assert!(
+            phase_a_launches
+                .iter()
+                .any(|(_, name, _, _, _)| name == "narrow-packed-verify1x8-drafts7-tokens8"),
+            "high-confidence narrow split round must select tokens8 verifier"
+        );
+        assert!(
+            phase_a_launches.iter().all(|(_, _, kind, is_narrow, _)| {
+                *is_narrow
+                    || matches!(
+                        kind,
+                        GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot
+                    )
+            }),
+            "Phase A Narrow C1 must never execute Wide compute graphs"
+        );
+
+        // Phase B: Narrow C1 strict JSON-schema multi-token packed-grammar decode.
+        fabric.clear_launches();
+        let tok = byte_tokenizer();
+        let compiler =
+            GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "status": { "const": "ok" } },
+            "required": ["status"],
+            "additionalProperties": false
+        });
+        let matcher_narrow = compiler.compile_json_schema(&schema).unwrap();
+        let (inc_gram, stream_gram) = make_dual_incoming(
+            plain_prompt(vec![70, 71, 72, 73], 32, Some(matcher_narrow)),
+            metrics.clone(),
+        );
+        dual_ingress.try_enqueue(vec![inc_gram]).unwrap();
+        coordinator.wake_all();
+        let (gram_toks, _, gram_reason, _) = drain_generation(stream_gram);
+        assert_eq!(gram_reason, "stop");
+        let gram_out: String = gram_toks
+            .iter()
+            .filter(|&&t| t < 256)
+            .map(|&t| t as u8 as char)
+            .collect();
+        assert_eq!(gram_out, "{\"status\":\"ok\"}");
+        assert_eq!(gram_toks.last().copied(), Some(256));
+        assert!(
+            fabric.multi_token_grammar_verifies.load(Ordering::Relaxed) >= 4,
+            "Narrow packed-grammar split verify must emit multiple grammar tokens per round on all 4 ranks"
+        );
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Phase C: Narrow -> Wide burst escalation (> narrow_lanes = 2) mixing plain +
+        // strict JSON-schema requests, leaving at least one rank zero-live on split verify.
+        fabric.clear_launches();
+        let before_wide_gram = fabric.multi_token_grammar_verifies.load(Ordering::Relaxed);
+        let mut burst_in = Vec::new();
+        let mut burst_streams = Vec::new();
+        // 3 requests routed across 4 ranks guarantees at least 1 zero-live idle rank during Wide split waves.
+        for i in 0..3u32 {
+            let prompt: Vec<u32> = (0..10).map(|k| 80 + i * 17 + (k % 7)).collect();
+            let matcher = (i == 0).then(|| compiler.compile_json_schema(&schema).unwrap());
+            let max_new = if i == 0 { 32 } else { 14 };
+            let (inc, stream) =
+                make_dual_incoming(plain_prompt(prompt, max_new, matcher), metrics.clone());
+            burst_in.push(inc);
+            burst_streams.push((i == 0, stream));
+        }
+        // Enqueue 3 independent requests before waking so queued_items (3) > narrow_lanes (2)
+        // triggers immediate Narrow -> Wide escalation while distributing across multiple ranks
+        // and leaving at least 1 zero-live idle rank during Wide split waves.
+        for inc in burst_in {
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+        }
+        coordinator.wake_all();
+        for (is_gram, stream) in burst_streams {
+            let (toks, _, reason, _) = drain_generation(stream);
+            if is_gram {
+                assert_eq!(reason, "stop");
+                let out: String = toks
+                    .iter()
+                    .filter(|&&t| t < 256)
+                    .map(|&t| t as u8 as char)
+                    .collect();
+                assert_eq!(out, "{\"status\":\"ok\"}");
+                assert_eq!(toks.last().copied(), Some(256));
+            } else {
+                assert_eq!(toks.len(), 14);
+            }
+        }
+        let wide_launches = fabric.launches();
+        assert!(
+            wide_launches
+                .iter()
+                .any(|(_, name, _, is_narrow, _)| !*is_narrow && name.starts_with("packed-proposal")),
+            "Wide burst must execute wide packed-proposal* graphs"
+        );
+        assert!(
+            wide_launches
+                .iter()
+                .any(|(_, name, _, is_narrow, _)| !*is_narrow && name.starts_with("packed-verify")),
+            "Wide burst must execute wide packed-verify* graphs"
+        );
+        assert!(
+            fabric.multi_token_grammar_verifies.load(Ordering::Relaxed) > before_wide_gram,
+            "Wide split verify must emit multi-token packed-grammar sequences"
+        );
+        assert!(
+            wide_launches
+                .iter()
+                .any(|(_, name, _, is_narrow, live)| !*is_narrow && *live == 0 && name == "speculative1x1"),
+            "Heterogeneous Wide split verify (`ep_max_local_tokens = 1024`) must use zero-live FullMainOnly anchor on idle ranks"
+        );
+
+        // Phase D: Wide -> Narrow clean idle re-entry + post-reentry Narrow split decode.
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+        fabric.clear_launches();
+        let (inc_post, stream_post) =
+            make_dual_incoming(plain_prompt(vec![95, 96, 97, 98], 10, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_post]).unwrap();
+        coordinator.wake_all();
+        let (post_toks, _, _, _) = drain_generation(stream_post);
+        assert_eq!(post_toks.len(), 10);
+        assert!(
+            fabric
+                .launches()
+                .iter()
+                .any(|(_, name, _, is_narrow, _)| *is_narrow && name.starts_with("narrow-packed-verify")),
+            "post-reentry request must execute narrow split speculative graphs"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // Phase E: Homogeneous fail-closed Wide split verify (`ep_max_local_tokens = 0`)
+        // forces idle ranks onto zero-live `packed-verify*` and proves zero-initialized
+        // `packed_grammar_mask` neutralization works on idle peers too.
+        {
+            let (mut homo_cfg, homo_manifest, homo_fe) = dual_catalog_split_only_fixture(2);
+            homo_cfg.parallelism = ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 1024,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            };
+            let homo_cfg = Arc::new(homo_cfg);
+            let homo_fe = Arc::new(homo_fe);
+            let homo_fabric = Arc::new(MockEpFabric::new(4, 1024));
+            let (h_coord, h_router, h_ingress, h_metrics, h_stop, _h_senders, h_threads) =
+                spawn_dual_mode_cluster(
+                    homo_cfg,
+                    homo_manifest,
+                    homo_fe,
+                    homo_fabric.clone(),
+                    b"{\"status\":\"ok\"}"
+                        .iter()
+                        .map(|&b| b as u32)
+                        .chain(std::iter::once(256))
+                        .collect(),
+                );
+            let mut h_streams = Vec::new();
+            for i in 0..3u32 {
+                let prompt: Vec<u32> = (0..10).map(|k| 100 + i * 19 + (k % 7)).collect();
+                let matcher = (i == 0).then(|| compiler.compile_json_schema(&schema).unwrap());
+                let (inc, stream) = make_dual_incoming(
+                    plain_prompt(prompt, if i == 0 { 32 } else { 10 }, matcher),
+                    h_metrics.clone(),
+                );
+                h_ingress.try_enqueue(vec![inc]).unwrap();
+                h_streams.push((i == 0, stream));
+            }
+            h_coord.wake_all();
+            for (is_gram, stream) in h_streams {
+                let (toks, _, reason, _) = drain_generation(stream);
+                if is_gram {
+                    assert_eq!(reason, "stop");
+                    let out: String = toks
+                        .iter()
+                        .filter(|&&t| t < 256)
+                        .map(|&t| t as u8 as char)
+                        .collect();
+                    assert_eq!(out, "{\"status\":\"ok\"}");
+                } else {
+                    assert_eq!(toks.len(), 10);
+                }
+            }
+            assert!(
+                homo_fabric.zero_live_packed_verifies.load(Ordering::Relaxed) >= 1,
+                "Homogeneous Wide split verify (`ep_max_local_tokens = 0`) must neutralize zero-live packed_grammar_mask on idle ranks"
+            );
+            h_stop.store(true, Ordering::Release);
+            h_coord.wake_all();
+            for h in h_threads {
+                h.join().unwrap().unwrap();
+            }
+            assert_eq!(h_router.loads(), vec![0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn dp4_ep4_split_phase1_failure_aborts_midpoint_without_deadlock() {
+        // 1. Narrow split Phase-1 device failure on rank 2 aborts midpoint barrier cleanly.
+        {
+            let (config, manifest, frontend) = dual_catalog_split_only_fixture(2);
+            let config = Arc::new(config);
+            let frontend = Arc::new(frontend);
+            let fabric = Arc::new(MockEpFabric::new(4, 1024).with_proposal_failure(2, true));
+            let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+                spawn_dual_mode_cluster(config, manifest, frontend, fabric, Vec::new());
+            let (inc, mut stream) =
+                make_dual_incoming(plain_prompt(vec![65, 66, 67, 68], 16, None), metrics);
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            coordinator.wake_all();
+            let mut saw_error = false;
+            while let Some(ev) = stream.events.blocking_recv() {
+                if matches!(ev, GenerationEvent::Error(_)) {
+                    saw_error = true;
+                    break;
+                }
+            }
+            assert!(saw_error, "Narrow Phase-1 failure must report request error");
+            assert!(coordinator.is_aborted().is_some());
+            stop.store(true, Ordering::Release);
+            coordinator.wake_all();
+            let results: Vec<_> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(results.iter().any(Result::is_err));
+            assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+        }
+
+        // 2. Wide split Phase-1 device failure on rank 2 aborts midpoint barrier cleanly.
+        {
+            let (config, manifest, frontend) = dual_catalog_split_only_fixture(2);
+            let config = Arc::new(config);
+            let frontend = Arc::new(frontend);
+            let fabric = Arc::new(MockEpFabric::new(4, 1024).with_proposal_failure(2, false));
+            let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+                spawn_dual_mode_cluster(config, manifest, frontend, fabric, Vec::new());
+            // Enqueue 8 independent requests before waking so queued_items (8) > narrow_lanes (2)
+            // escalates immediately to Wide and bounded-skew routing guarantees rank 2 has an
+            // active lane when Wide SplitProposal executes.
+            let mut streams = Vec::new();
+            for i in 0..8u32 {
+                let prompt: Vec<u32> = (0..12).map(|k| 65 + i * 11 + (k % 8)).collect();
+                let (inc, s) = make_dual_incoming(plain_prompt(prompt, 16, None), metrics.clone());
+                dual_ingress.try_enqueue(vec![inc]).unwrap();
+                streams.push(s);
+            }
+            coordinator.wake_all();
+            let mut saw_error = false;
+            for mut s in streams {
+                while let Some(ev) = s.events.blocking_recv() {
+                    if matches!(ev, GenerationEvent::Error(_)) {
+                        saw_error = true;
+                        break;
+                    }
+                }
+            }
+            assert!(saw_error, "Wide Phase-1 failure must report request error");
+            assert!(coordinator.is_aborted().is_some());
+            stop.store(true, Ordering::Release);
+            coordinator.wake_all();
+            let results: Vec<_> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(results.iter().any(Result::is_err));
+            assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn dp4_ep4_narrow_split_verify_host_query_length_agrees_under_rank_timing_skew() {
+        use crate::model::contract::{InputIndexing, ValueBinding, ValueSource};
+
+        let (mut config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+        let qlen_binding = manifest
+            .graphs
+            .iter()
+            .find(|g| g.name == "speculative2x1")
+            .unwrap()
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == "query_lengths")
+            .unwrap()
+            .clone();
+        for graph in &mut manifest.graphs {
+            if graph.name.starts_with("narrow-packed-verify2x8") {
+                graph
+                    .input_bindings
+                    .retain(|b| b.buffer_name != "speculative_prefix_limits");
+                graph.input_bindings.push(qlen_binding.clone());
+            }
+        }
+        for sem in &mut config.contract.graphs {
+            if sem.graph.starts_with("narrow-packed-verify2x8") {
+                sem.inputs
+                    .retain(|i| i.source != ValueSource::SpeculativePrefixLimit);
+                sem.inputs.push(ValueBinding {
+                    buffer: "query_lengths".into(),
+                    source: ValueSource::QueryLength,
+                    indexing: InputIndexing::SubmissionRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: String::new(),
+                });
+            }
+        }
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(
+            MockEpFabric::new(4, 1024)
+                .with_prefill_gpu_ns_by_rank(vec![1_000_000, 40_000_000, 40_000_000, 40_000_000]),
+        );
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(config, manifest, frontend, fabric.clone(), Vec::new());
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Two requests with different prompt lengths under rank-local prefill timing skew
+        // (1ms on rank 0 vs 40ms on ranks 1..3) trigger host QueryLength prefix allocation
+        // on narrow-packed-verify2x8-drafts7-tokens4.
+        let (inc0, stream0) =
+            make_dual_incoming(plain_prompt(vec![65; 8], 14, None), metrics.clone());
+        let (inc1, stream1) =
+            make_dual_incoming(plain_prompt(vec![66; 80], 14, None), metrics);
+        dual_ingress.try_enqueue(vec![inc0]).unwrap();
+        dual_ingress.try_enqueue(vec![inc1]).unwrap();
+        coordinator.wake_all();
+
+        let (toks0, _, _, _) = drain_generation(stream0);
+        let (toks1, _, _, _) = drain_generation(stream1);
+        assert_eq!(toks0.len(), 14);
+        assert_eq!(toks1.len(), 14);
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Group observed narrow-packed-verify2x8 launches in waves of 4 ranks and verify every
+        // rank staged identical per-lane query_lengths.
+        let verify2x8: Vec<_> = fabric
+            .split_verify_lengths()
+            .into_iter()
+            .filter(|(_, name, _)| name.starts_with("narrow-packed-verify2x8"))
+            .collect();
+        assert!(
+            verify2x8
+                .iter()
+                .any(|(_, name, _)| name == "narrow-packed-verify2x8-drafts7-tokens4"),
+            "expected narrow-packed-verify2x8-drafts7-tokens4 launches"
+        );
+        assert_eq!(verify2x8.len() % 4, 0);
+        for wave in verify2x8.chunks_exact(4) {
+            let expected = &wave[0].2;
+            for (rank, name, lengths) in wave {
+                assert_eq!(
+                    lengths, expected,
+                    "rank {rank} staged divergent query_lengths {lengths:?} vs {expected:?} on {name}"
+                );
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_narrow_unbound_split_verify_preserves_2d_sampling_grammar_mask() {
+        let (config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+        // Strip packed_grammar_mask from Narrow split verifiers while keeping it bound on
+        // Wide split verifiers (valid per catalog::validate).
+        for graph in &mut manifest.graphs {
+            if graph.is_narrow() {
+                graph
+                    .input_bindings
+                    .retain(|b| b.buffer_name != "packed_grammar_mask");
+            }
+        }
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024).with_forbidden_probe(65));
+        let mut grammar_target: Vec<u32> = b"{\"status\":\"ok\"}"
+            .iter()
+            .map(|&b| b as u32)
+            .collect();
+        grammar_target.push(256);
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(
+                config.clone(),
+                manifest,
+                frontend,
+                fabric.clone(),
+                grammar_target,
+            );
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        let tok = byte_tokenizer();
+        let compiler =
+            GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "status": { "const": "ok" } },
+            "required": ["status"],
+            "additionalProperties": false
+        });
+        let matcher_narrow = compiler.compile_json_schema(&schema).unwrap();
+
+        // Co-schedule 1 plain lane + 1 grammar-constrained lane in Narrow mode so
+        // narrow-packed-verify2x8* executes without packed_grammar_mask bound.
+        let (inc_plain, stream_plain) =
+            make_dual_incoming(plain_prompt(vec![70, 71, 72, 73], 12, None), metrics.clone());
+        let (inc_gram, stream_gram) = make_dual_incoming(
+            plain_prompt(vec![74, 75, 76, 77], 32, Some(matcher_narrow)),
+            metrics.clone(),
+        );
+        dual_ingress.try_enqueue(vec![inc_plain]).unwrap();
+        dual_ingress.try_enqueue(vec![inc_gram]).unwrap();
+        coordinator.wake_all();
+
+        let (plain_toks, _, _, _) = drain_generation(stream_plain);
+        assert_eq!(plain_toks.len(), 12);
+        let (gram_toks, _, gram_reason, _) = drain_generation(stream_gram);
+        assert_eq!(gram_reason, "stop");
+        let gram_out: String = gram_toks
+            .iter()
+            .filter(|&&t| t < 256)
+            .map(|&t| t as u8 as char)
+            .collect();
+        assert_eq!(gram_out, "{\"status\":\"ok\"}");
+        assert_eq!(gram_toks.last().copied(), Some(256));
+        assert!(
+            fabric
+                .launches()
+                .iter()
+                .any(|(_, name, _, is_narrow, _)| *is_narrow && name.starts_with("narrow-packed-verify2x8")),
+            "expected narrow-packed-verify2x8* to execute with co-scheduled grammar lane"
+        );
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Follow with a Wide burst (> narrow_lanes = 2) to prove Wide packed-verify* still
+        // neutralizes 2-D sampling_grammar_mask and runs multi-token packed_grammar_mask.
+        fabric.clear_launches();
+        let mut burst_streams = Vec::new();
+        for i in 0..3u32 {
+            let prompt: Vec<u32> = (0..10).map(|k| 80 + i * 17 + (k % 7)).collect();
+            let matcher = (i == 0).then(|| compiler.compile_json_schema(&schema).unwrap());
+            let (inc, stream) = make_dual_incoming(
+                plain_prompt(prompt, if i == 0 { 32 } else { 10 }, matcher),
+                metrics.clone(),
+            );
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            burst_streams.push((i == 0, stream));
+        }
+        coordinator.wake_all();
+        for (is_gram, stream) in burst_streams {
+            let (toks, _, reason, _) = drain_generation(stream);
+            if is_gram {
+                assert_eq!(reason, "stop");
+                let out: String = toks
+                    .iter()
+                    .filter(|&&t| t < 256)
+                    .map(|&t| t as u8 as char)
+                    .collect();
+                assert_eq!(out, "{\"status\":\"ok\"}");
+            } else {
+                assert_eq!(toks.len(), 10);
+            }
+        }
+        assert!(
+            fabric.multi_token_grammar_verifies.load(Ordering::Relaxed) >= 1,
+            "Wide bound packed-verify* must still emit multi-token packed-grammar steps"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_c512_dual_catalog_split_only_packed_grammar_128_lanes_per_rank() {
+        use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+        use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
+        use serde_json::json;
+
+        let world_size = 4usize;
+        let lanes_per_rank = 128usize;
+        let narrow_lanes = 32usize;
+        let mut config = ModelConfig {
+            completion_token_capacity: 8,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 256,
+            contract: testing::metadata(),
+            identity: [59; 32],
+            model_id: "dpep-c512-split-grammar".into(),
+            limits: SchedulerLimits {
+                request_slots: lanes_per_rank,
+                max_active: lanes_per_rank,
+                max_sequence_tokens: 256,
+                prefill_chunk_size: 256,
+                pages: (lanes_per_rank as u32) * 16,
+                snapshots: 8,
+            },
+            eos_token_ids: vec![256],
+            sampling_ranges: SamplingRanges::default(),
+            sampling_defaults: SamplingParameters::default(),
+            max_new_tokens: 180,
+            speculative_widths: vec![1, 8],
+            speculative_fixed_width: None,
+            speculative_token_capacity: lanes_per_rank * 8,
+            decode_weight_bytes: 0,
+            parallelism: ParallelismContract::DpEp {
+                world_size,
+                ep_hetero_recv_tokens: lanes_per_rank * 32,
+                ep_max_local_tokens: lanes_per_rank * 8,
+                dp_ep_narrow_max_fleet_concurrency: narrow_lanes,
+            },
+        };
+        config.contract.vocabulary = 260;
+        config.contract.input_vocabulary = 260;
+        // Keep only width-1 speculative + lifecycle/prefill base templates; multi-token speculation is split-only.
+        config.contract.graphs.retain(|g| {
+            g.kind != GraphOperation::Speculative || g.graph.split('-').nth(2) == Some("1")
+        });
+        let base_b4: Vec<_> = config
+            .contract
+            .graphs
+            .iter()
+            .filter(|g| {
+                g.graph.split('-').nth(1) == Some("4")
+                    && matches!(
+                        g.kind,
+                        GraphOperation::Init
+                            | GraphOperation::Restore
+                            | GraphOperation::Snapshot
+                            | GraphOperation::Resume
+                            | GraphOperation::Decode
+                            | GraphOperation::Speculative
+                    )
+            })
+            .cloned()
+            .collect();
+        for batch in [narrow_lanes, lanes_per_rank] {
+            for tpl in &base_b4 {
+                let parts: Vec<_> = tpl.graph.split('-').collect();
+                let mut g = tpl.clone();
+                g.graph = format!("{}-{batch}-{}", parts[0], parts[2]);
+                config.contract.graphs.push(g);
+            }
+        }
+        let mut manifest = testing::manifest(&config);
+        // Add narrow prefill/resume/speculative-w1 base graphs for B in {1, narrow_lanes}.
+        let mut narrow_graphs = Vec::new();
+        let mut narrow_contracts = Vec::new();
+        for g in &manifest.graphs {
+            let include = (g.kind == GraphKind::Prefill
+                && g.batch_capacity == 1
+                && g.token_capacity == 256)
+                || (matches!(g.kind, GraphKind::Resume | GraphKind::Speculative)
+                    && g.token_capacity == 1
+                    && (g.batch_capacity == 1 || g.batch_capacity == narrow_lanes));
+            if include {
+                let mut ng = g.clone();
+                ng.name = format!("narrow-{}", g.name);
+                let mut nc = config.contract.graph(&g.name).unwrap().clone();
+                nc.graph = ng.name.clone();
+                narrow_graphs.push(ng);
+                narrow_contracts.push(nc);
+            }
+        }
+        manifest.graphs.extend(narrow_graphs);
+        config.contract.graphs.extend(narrow_contracts);
+
+        let slots = manifest.request_capacity();
+        assert_eq!(slots, 128);
+        let words = config.contract.vocabulary.div_ceil(32);
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap()
+            .next_multiple_of(4096);
+        let mut next_host = manifest.input_frame_bytes.next_multiple_of(8);
+        let mut add_buf =
+            |name: &str, dtype: Dtype, shape: Vec<usize>, host: bool| -> Option<InputBinding> {
+                let mut strides = vec![1usize; shape.len()];
+                for i in (0..shape.len().saturating_sub(1)).rev() {
+                    strides[i] = strides[i + 1] * shape[i + 1];
+                }
+                let nbytes = shape.iter().product::<usize>() * dtype.size();
+                manifest.buffers.push(BufferDescriptor {
+                    name: name.into(),
+                    address: next_addr,
+                    nbytes,
+                    dtype,
+                    shape,
+                    strides,
+                });
+                next_addr = (next_addr + nbytes).next_multiple_of(4096);
+                if host {
+                    let offset = next_host.next_multiple_of(dtype.size());
+                    next_host = (offset + nbytes).next_multiple_of(8);
+                    manifest.input_frame_bytes = next_host;
+                    Some(InputBinding {
+                        buffer_name: name.into(),
+                        host_offset: offset,
+                        nbytes,
+                    })
+                } else {
+                    None
+                }
+            };
+        let prefix_binding =
+            add_buf("speculative_prefix_limits", Dtype::Int32, vec![slots], true).unwrap();
+        let _ = add_buf("proposal_confidence", Dtype::Float32, vec![2, slots, 7], false);
+        let _ = add_buf("packed_grammar_drafts", Dtype::Int32, vec![slots, 7], false);
+        let mask_binding =
+            add_buf("packed_grammar_mask", Dtype::Int32, vec![slots, 8, words], true).unwrap();
+
+        let template_for = |manifest: &ExecutionManifest, config: &ModelConfig, batch: usize| {
+            let g = manifest
+                .graphs
+                .iter()
+                .find(|g| {
+                    !g.is_narrow()
+                        && g.kind == GraphKind::Speculative
+                        && g.batch_capacity == batch
+                        && g.token_capacity == 1
+                })
+                .unwrap()
+                .clone();
+            let sem = config.contract.graph(&g.name).unwrap().clone();
+            (g, sem)
+        };
+        let add_split_family = |manifest: &mut ExecutionManifest,
+                                config: &mut ModelConfig,
+                                prefix: &str,
+                                batch: usize,
+                                verify_budgets: &[usize],
+                                tpl: &crate::execution::GraphDescriptor,
+                                tpl_sem: &crate::model::contract::GraphContract| {
+            let make_bindings = |with_mask: bool| {
+                let mut b: Vec<_> = tpl
+                    .input_bindings
+                    .iter()
+                    .filter(|b| b.buffer_name != "query_lengths")
+                    .cloned()
+                    .collect();
+                b.push(prefix_binding.clone());
+                if with_mask {
+                    b.push(mask_binding.clone());
+                }
+                b
+            };
+            let make_sem = |name: String| {
+                let mut s = tpl_sem.clone();
+                s.graph = name;
+                s.inputs.retain(|i| i.source != ValueSource::QueryLength);
+                s.inputs.push(ValueBinding {
+                    buffer: "speculative_prefix_limits".into(),
+                    source: ValueSource::SpeculativePrefixLimit,
+                    indexing: InputIndexing::SubmissionRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: String::new(),
+                });
+                s
+            };
+            let prop_name = format!("{prefix}packed-proposal{batch}x8-drafts7");
+            let mut prop = tpl.clone();
+            prop.name = prop_name.clone();
+            prop.batch_capacity = batch;
+            prop.token_capacity = 8;
+            prop.draft_tokens = 7;
+            prop.packed_token_capacity = batch;
+            prop.confidence_width = 7;
+            prop.input_bindings = make_bindings(false);
+            manifest.graphs.push(prop);
+            config.contract.graphs.push(make_sem(prop_name));
+
+            for &packed in verify_budgets {
+                let ver_name =
+                    format!("{prefix}packed-verify{batch}x8-drafts7-tokens{packed}");
+                let mut ver = tpl.clone();
+                ver.name = ver_name.clone();
+                ver.batch_capacity = batch;
+                ver.token_capacity = 8;
+                ver.draft_tokens = 7;
+                ver.packed_token_capacity = packed;
+                ver.confidence_width = 0;
+                ver.input_bindings = make_bindings(true);
+                manifest.graphs.push(ver);
+                config.contract.graphs.push(make_sem(ver_name));
+            }
+        };
+
+        let (tpl1, sem1) = template_for(&manifest, &config, 1);
+        let (tpl2, sem2) = template_for(&manifest, &config, 2);
+        let (tpl4, sem4) = template_for(&manifest, &config, 4);
+        let (tpl32, sem32) = template_for(&manifest, &config, narrow_lanes);
+        let (tpl128, sem128) = template_for(&manifest, &config, lanes_per_rank);
+        add_split_family(&mut manifest, &mut config, "", 1, &[2, 8], &tpl1, &sem1);
+        add_split_family(&mut manifest, &mut config, "", 2, &[4, 16], &tpl2, &sem2);
+        add_split_family(&mut manifest, &mut config, "", 4, &[8, 32], &tpl4, &sem4);
+        add_split_family(
+            &mut manifest,
+            &mut config,
+            "",
+            narrow_lanes,
+            &[64, 256],
+            &tpl32,
+            &sem32,
+        );
+        add_split_family(
+            &mut manifest,
+            &mut config,
+            "",
+            lanes_per_rank,
+            &[256, 512],
+            &tpl128,
+            &sem128,
+        );
+        add_split_family(
+            &mut manifest,
+            &mut config,
+            "narrow-",
+            1,
+            &[2, 8],
+            &tpl1,
+            &sem1,
+        );
+        add_split_family(
+            &mut manifest,
+            &mut config,
+            "narrow-",
+            narrow_lanes,
+            &[64, 256],
+            &tpl32,
+            &sem32,
+        );
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        manifest.validate().unwrap();
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+
+        let (_, _, frontend) = dp_ep_test_config_and_manifest();
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(world_size, lanes_per_rank));
+        let dual_ingress = Arc::new(DualModeIngress::new(router.clone(), world_size, 640));
+        let fabric = Arc::new(MockEpFabric::new(world_size, lanes_per_rank * 32));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::with_request_capacity(
+            config.limits.pages * world_size as u32,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+            config.limits.request_capacity(),
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), world_size));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut grammar_target: Vec<u32> = b"{\"status\":\"ok\"}"
+            .iter()
+            .map(|&b| b as u32)
+            .collect();
+        grammar_target.push(256);
+
+        let mut senders = Vec::with_capacity(world_size);
+        let mut threads = Vec::with_capacity(world_size);
+        for rank in 0..world_size {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(lanes_per_rank + 32);
+            senders.push(tx);
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_dual = dual_ingress.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            let r_target = grammar_target.clone();
+            threads.push(thread::spawn(move || {
+                let (scheduler, dual_catalog_state) =
+                    configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
+                let mut worker = Worker::new(
+                    &r_cfg,
+                    &r_fe,
+                    &r_stop,
+                    &r_metrics,
+                    scheduler,
+                    rx,
+                    lanes_per_rank + 32,
+                );
+                worker.inputs = Some(inputs);
+                worker.dual_catalog = dual_catalog_state;
+                r_fleet.update_worker(rank, &worker, r_coord.mode() == ExecutionMode::Narrow);
+                let mut backend =
+                    MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, r_target);
+                let result = run_dp_ep_rank_with_ingress(
+                    rank,
+                    &mut worker,
+                    &mut backend,
+                    &r_coord,
+                    &r_fleet,
+                    Some(r_dual.as_ref()),
+                );
+                if let Err(err) = &result {
+                    r_coord.abort(err.clone());
+                }
+                result
+            }));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        let tok = byte_tokenizer();
+        let compiler =
+            GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "status": { "const": "ok" } },
+            "required": ["status"],
+            "additionalProperties": false
+        });
+
+        // Phase A: Narrow C1 grammar-constrained split speculative decode.
+        let (inc_narrow, stream_narrow) = make_dual_incoming(
+            plain_prompt(vec![65, 66, 67, 68], 32, Some(compiler.compile_json_schema(&schema).unwrap())),
+            metrics.clone(),
+        );
+        dual_ingress.try_enqueue(vec![inc_narrow]).unwrap();
+        coordinator.wake_all();
+        let (narrow_toks, _, narrow_reason, _) = drain_generation(stream_narrow);
+        assert_eq!(narrow_reason, "stop");
+        let narrow_out: String = narrow_toks
+            .iter()
+            .filter(|&&t| t < 256)
+            .map(|&t| t as u8 as char)
+            .collect();
+        assert_eq!(narrow_out, "{\"status\":\"ok\"}");
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // Phase B: Wide burst exceeding 64 lanes per rank (288 concurrent requests across 4 ranks,
+        // ~72 per rank > 64, including grammar-constrained requests on high slots >= 64).
+        fabric.clear_launches();
+        let total_burst = 288usize;
+        let mut burst_streams = Vec::with_capacity(total_burst);
+        let mut batch_in = Vec::with_capacity(total_burst);
+        for i in 0..total_burst {
+            let is_gram = i >= total_burst - 8;
+            let matcher = is_gram.then(|| compiler.compile_json_schema(&schema).unwrap());
+            let prompt = vec![
+                65 + (i % 180) as u32,
+                ((i / 180) + 1) as u32,
+                70 + (i % 7) as u32,
+                71,
+            ];
+            let (inc, stream) = make_dual_incoming(
+                plain_prompt(prompt, if is_gram { 32 } else { 160 }, matcher),
+                metrics.clone(),
+            );
+            batch_in.push(inc);
+            burst_streams.push((is_gram, stream));
+        }
+        dual_ingress.try_enqueue(batch_in).unwrap();
+        coordinator.wake_all();
+
+        for (is_gram, stream) in burst_streams {
+            let (toks, _, reason, _) = drain_generation(stream);
+            if is_gram {
+                assert_eq!(reason, "stop");
+                let out: String = toks
+                    .iter()
+                    .filter(|&&t| t < 256)
+                    .map(|&t| t as u8 as char)
+                    .collect();
+                assert_eq!(out, "{\"status\":\"ok\"}");
+                assert_eq!(toks.last().copied(), Some(256));
+            } else {
+                assert_eq!(toks.len(), 160);
+            }
+        }
+        let wide_launches = fabric.launches();
+        assert!(
+            wide_launches
+                .iter()
+                .any(|(_, name, _, is_narrow, _)| !*is_narrow && name == "packed-proposal128x8-drafts7"),
+            "expected Wide B=128 split proposal launch across >64 lanes/rank"
+        );
+        assert!(
+            wide_launches.iter().any(|(_, name, _, is_narrow, _)| {
+                !*is_narrow && name.starts_with("packed-verify128x8-drafts7-tokens")
+            }),
+            "expected Wide B=128 split verifier launch across >64 lanes/rank"
+        );
+        assert!(
+            fabric.multi_token_grammar_verifies.load(Ordering::Relaxed) >= 1,
+            "expected multi-token packed_grammar_mask verification at >64 lanes/rank"
+        );
+
+        stop.store(true, Ordering::Release);
+        drop(senders);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
     }
 }

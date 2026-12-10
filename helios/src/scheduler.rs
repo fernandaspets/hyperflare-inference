@@ -620,6 +620,7 @@ pub(crate) struct SchedulerCatalog {
     capabilities: SchedulerCapabilities,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
+    packed_grammar_shapes: Vec<(usize, usize, usize, usize, usize)>,
     speculative_catalog: Vec<(usize, Vec<usize>)>,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
@@ -772,6 +773,7 @@ pub struct RequestScheduler {
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
+    packed_grammar_shapes: Vec<(usize, usize, usize, usize, usize)>,
     speculative_catalog: Vec<(usize, Vec<usize>)>,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
@@ -909,6 +911,7 @@ impl RequestScheduler {
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
+            packed_grammar_shapes: Vec::new(),
             speculative_catalog: Default::default(),
             prefill_catalog: prefill_capacities(limits.prefill_chunk_size).collect(),
             terminal_prefill_catalog: Vec::new(),
@@ -1320,6 +1323,76 @@ impl RequestScheduler {
         self.refresh_speculative_catalog();
         Ok(())
     }
+
+    /// Configures the per-shape per-position verification widths backed by `packed_grammar_mask`
+    /// (`(batch, drafts, width, packed, grammar_width)`). Speculative shapes absent from this list
+    /// restrict grammar-constrained lanes to width 1.
+    pub fn set_packed_grammar_shapes(
+        &mut self,
+        shapes: &[(usize, usize, usize, usize, usize)],
+    ) -> Result<()> {
+        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+            return Err("packed grammar shapes must be configured before admission".into());
+        }
+        let mut normalized: Vec<(usize, usize, usize, usize, usize)> =
+            Vec::with_capacity(shapes.len());
+        for &(batch, drafts, width, packed, grammar_width) in shapes {
+            if batch == 0
+                || batch > self.limits.request_slots
+                || width <= 1
+                || width > self.capabilities.completion_token_capacity
+                || packed < batch
+                || grammar_width == 0
+                || grammar_width > self.capabilities.completion_token_capacity
+            {
+                return Err("packed grammar shape exceeds runtime capacity".into());
+            }
+            let key = (batch, drafts, width, packed);
+            if let Some(&(_, _, _, _, existing)) = normalized
+                .iter()
+                .find(|&&(b, d, w, p, _)| (b, d, w, p) == key)
+            {
+                if existing != grammar_width {
+                    return Err("conflicting packed grammar widths for identical shape".into());
+                }
+                continue;
+            }
+            normalized.push((batch, drafts, width, packed, grammar_width));
+        }
+        self.packed_grammar_shapes = normalized;
+        Ok(())
+    }
+
+    pub(crate) fn packed_grammar_width_for_shape(
+        &self,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        self.packed_grammar_shapes
+            .iter()
+            .find_map(|&(b, d, w, p, gw)| {
+                ((b, d, w, p) == (batch, drafts, width, packed)).then_some(gw)
+            })
+            .unwrap_or(0)
+    }
+
+    pub(super) fn packed_grammar_width_for_batch_width(&self, batch: usize, width: usize) -> usize {
+        self.packed_grammar_shapes
+            .iter()
+            .filter_map(|&(b, _, w, _, gw)| (b == batch && w == width).then_some(gw))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn packed_grammar_width_for_batch(&self, batch: usize, max_width: usize) -> usize {
+        self.packed_grammar_shapes
+            .iter()
+            .filter_map(|&(b, _, w, _, gw)| (b == batch && w <= max_width).then_some(gw.min(w)))
+            .max()
+            .unwrap_or(0)
+    }
     pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
         self.speculative_catalog
             .binary_search_by_key(&batch, |&(b, _)| b)
@@ -1393,6 +1466,7 @@ impl RequestScheduler {
             capabilities: self.capabilities,
             speculative_widths: self.speculative_widths,
             speculative_fixed_width: self.speculative_fixed_width,
+            packed_grammar_shapes: self.packed_grammar_shapes,
             speculative_catalog: self.speculative_catalog,
             prefill_catalog: self.prefill_catalog,
             terminal_prefill_catalog: self.terminal_prefill_catalog,
@@ -1414,6 +1488,10 @@ impl RequestScheduler {
         std::mem::swap(
             &mut self.speculative_fixed_width,
             &mut other.speculative_fixed_width,
+        );
+        std::mem::swap(
+            &mut self.packed_grammar_shapes,
+            &mut other.packed_grammar_shapes,
         );
         std::mem::swap(&mut self.speculative_catalog, &mut other.speculative_catalog);
         std::mem::swap(&mut self.prefill_catalog, &mut other.prefill_catalog);
@@ -1681,6 +1759,23 @@ impl RequestScheduler {
 
     pub fn estimated_duration_ns(&self, step: &ScheduledStep) -> Option<u64> {
         self.costs.get(step)
+    }
+
+    pub fn speculative_duration_ns(
+        &self,
+        batch_capacity: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+    ) -> Option<u64> {
+        self.costs.duration_key(cost::Key {
+            drafts: draft_tokens,
+            kind: GraphKind::Speculative,
+            batch: batch_capacity,
+            tokens: token_capacity,
+            prefill: 0,
+            packed: packed_token_capacity,
+        })
     }
 
     pub fn observe_execution(
@@ -3075,11 +3170,270 @@ impl RequestScheduler {
     }
 
     fn speculative_tokens(&self, request: &LiveRequest, width: usize) -> usize {
+        self.speculative_tokens_with_grammar(request, width, 0)
+    }
+
+    pub(super) fn speculative_tokens_with_grammar(
+        &self,
+        request: &LiveRequest,
+        width: usize,
+        grammar_width: usize,
+    ) -> usize {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.grammar_constrained { 1 } else { width };
+        let proposal = if request.grammar_constrained {
+            grammar_width.max(1)
+        } else {
+            width
+        };
         width.min(context).min(output).min(proposal)
+    }
+
+    pub(super) fn speculative_tokens_for_shape(
+        &self,
+        request: &LiveRequest,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        let grammar_width = self.packed_grammar_width_for_shape(batch, drafts, width, packed);
+        self.speculative_tokens_with_grammar(
+            request,
+            width.min(drafts.saturating_add(1)),
+            grammar_width,
+        )
+    }
+
+    fn grammar_token_cap_for_shape(
+        &self,
+        request: &LiveRequest,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        if request.grammar_constrained {
+            self.packed_grammar_width_for_shape(batch, drafts, width, packed)
+                .max(1)
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Promotes any reserved KV pages required for `plan`'s token horizon into each
+    /// active request's live page table before a non-committing split proposal phase runs.
+    /// Updates `plan`'s frozen epochs for lanes whose reservations were promoted so the
+    /// subsequent [`Self::commit`] for the paired verification phase succeeds with zero
+    /// remaining unpromoted pages.
+    pub fn prepare_step_pages(&mut self, plan: &mut ScheduledPlan) -> Result<()> {
+        if !Arc::ptr_eq(&plan.owner, &self.plan_owner) {
+            return Err("execution plan belongs to another scheduler".into());
+        }
+        let mut needed = Vec::with_capacity(plan.step.lanes.len());
+        for (row, (lane, epoch)) in plan.step.lanes.iter().zip(&plan.epochs).enumerate() {
+            let request = self.request(lane.request)?;
+            if request.epoch != *epoch {
+                return Err("execution plan has stale request state".into());
+            }
+            let through = lane
+                .start_position
+                .checked_add(lane.tokens as u64)
+                .ok_or("consumed token overflow")?;
+            if through > self.limits.max_sequence_tokens as u64 {
+                return Err("scheduled request exceeds sequence capacity".into());
+            }
+            let pages = self.pages_through(request, through);
+            if pages > request.reserved_pages.len() {
+                return Err("scheduled step exceeds the request's reserved page budget".into());
+            }
+            if pages > 0 {
+                needed.push((row, lane.request, pages));
+            }
+        }
+        for (row, handle, pages) in needed {
+            let request = self.request_mut(handle)?;
+            for _ in 0..pages {
+                let page = request.reserved_pages.pop().unwrap();
+                request.private_pages.push(page);
+            }
+            plan.epochs[row] = request.epoch;
+        }
+        Ok(())
+    }
+
+    /// Retargets a planned speculative step to a phase-2 split verification graph shape
+    /// chosen after inspecting phase-1 proposal confidence.
+    pub fn retarget_split_verify(
+        &self,
+        plan: &ScheduledPlan,
+        batch_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+    ) -> Result<ScheduledPlan> {
+        self.retarget_split_verify_inner(
+            plan,
+            batch_capacity,
+            draft_tokens,
+            packed_token_capacity,
+            None,
+        )
+    }
+
+    /// Retargets a planned speculative step to a phase-2 split verification graph shape using
+    /// fleet-agreed per-lane token lengths broadcast across lockstep Narrow DP-EP ranks,
+    /// avoiding rank-local timing/cost recomputation under host prefix allocation.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn retarget_split_verify_locked(
+        &self,
+        plan: &ScheduledPlan,
+        batch_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+        agreed_lane_tokens: &[usize],
+    ) -> Result<ScheduledPlan> {
+        self.retarget_split_verify_inner(
+            plan,
+            batch_capacity,
+            draft_tokens,
+            packed_token_capacity,
+            Some(agreed_lane_tokens),
+        )
+    }
+
+    fn retarget_split_verify_inner(
+        &self,
+        plan: &ScheduledPlan,
+        batch_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+        agreed_lane_tokens: Option<&[usize]>,
+    ) -> Result<ScheduledPlan> {
+        if !Arc::ptr_eq(&plan.owner, &self.plan_owner) {
+            return Err("execution plan belongs to another scheduler".into());
+        }
+        if plan.step.kind != GraphKind::Speculative || plan.step.token_capacity <= 1 {
+            return Err("split verification retarget requires a speculative step".into());
+        }
+        if plan.step.lanes.is_empty() || plan.step.lanes.len() > batch_capacity {
+            return Err("split verification batch capacity does not cover planned lanes".into());
+        }
+        let mut step = plan.step.clone();
+        step.batch_capacity = batch_capacity;
+        step.draft_tokens = draft_tokens;
+        step.packed_token_capacity = packed_token_capacity;
+        step.requires_feedback = true;
+        let max_lane_tokens = step.token_capacity.min(draft_tokens.saturating_add(1));
+        let gpu_alloc = self.gpu_prefix_allocation(
+            batch_capacity,
+            draft_tokens,
+            step.token_capacity,
+            packed_token_capacity,
+        );
+        if let Some(agreed_lengths) = agreed_lane_tokens {
+            if agreed_lengths.len() != step.lanes.len() {
+                return Err(
+                    "agreed split verification lane length count differs from planned lanes".into(),
+                );
+            }
+            for (lane, &agreed) in step.lanes.iter_mut().zip(agreed_lengths) {
+                let request = self.request(lane.request)?;
+                let grammar_cap = self.grammar_token_cap_for_shape(
+                    request,
+                    batch_capacity,
+                    draft_tokens,
+                    step.token_capacity,
+                    packed_token_capacity,
+                );
+                let ceiling = lane.tokens.min(max_lane_tokens).min(grammar_cap);
+                if agreed == 0 || agreed > ceiling {
+                    return Err(
+                        "agreed split verification lane length exceeds planned bounds".into(),
+                    );
+                }
+                lane.tokens = agreed;
+            }
+            if !gpu_alloc {
+                let total = step
+                    .lanes
+                    .iter()
+                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))
+                    .ok_or("agreed split verification lane length sum overflow")?;
+                if total > packed_token_capacity {
+                    return Err(
+                        "agreed split verification lane lengths exceed packed token capacity"
+                            .into(),
+                    );
+                }
+            }
+        } else {
+            for lane in &mut step.lanes {
+                let request = self.request(lane.request)?;
+                let grammar_cap = self.grammar_token_cap_for_shape(
+                    request,
+                    batch_capacity,
+                    draft_tokens,
+                    step.token_capacity,
+                    packed_token_capacity,
+                );
+                lane.tokens = lane.tokens.min(max_lane_tokens).min(grammar_cap).max(1);
+            }
+            if !gpu_alloc {
+                let mut mask = LaneMask::EMPTY;
+                for lane in &step.lanes {
+                    mask.insert(lane.request.slot as usize);
+                }
+                let lengths = self.round_lengths_optimistic(
+                    mask,
+                    batch_capacity,
+                    draft_tokens,
+                    step.token_capacity,
+                    packed_token_capacity,
+                    false,
+                );
+                for lane in &mut step.lanes {
+                    let request = self.request(lane.request)?;
+                    let grammar_cap = self.grammar_token_cap_for_shape(
+                        request,
+                        batch_capacity,
+                        draft_tokens,
+                        step.token_capacity,
+                        packed_token_capacity,
+                    );
+                    lane.tokens = lane
+                        .tokens
+                        .min(lengths[lane.request.slot as usize])
+                        .min(max_lane_tokens)
+                        .min(grammar_cap)
+                        .max(1);
+                }
+            }
+        }
+        step.validate_mixed()?;
+        let old_key = cost::Key::from_step(&plan.step);
+        let new_key = cost::Key::from_step(&step);
+        let duration_ns = self
+            .costs
+            .duration_key(new_key)
+            .ok_or("split verification shape is absent from the prepared graph catalog")?;
+        let origin = if new_key == old_key {
+            plan.origin
+        } else {
+            PlanOrigin::Ordinary
+        };
+        Ok(ScheduledPlan {
+            owner: plan.owner.clone(),
+            step,
+            epochs: plan.epochs.clone(),
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: plan.selection_value_rate,
+            selection_log_scale: plan.selection_log_scale,
+            origin,
+            selected_cost: self.selected_cost(new_key),
+            checkpoint_plans: plan.checkpoint_plans.clone(),
+            cold_seed_prefill: plan.cold_seed_prefill,
+        })
     }
 
     /// Records resource use before enqueueing the matching GPU operation.

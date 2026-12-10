@@ -22,6 +22,7 @@ mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
 mod runtime;
+mod split_speculative;
 mod stops;
 mod websocket;
 #[cfg(feature = "runtime-core")]

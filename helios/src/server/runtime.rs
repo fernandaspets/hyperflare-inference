@@ -1228,16 +1228,19 @@ fn configure_scheduler(
         .filter(|graph| !graph.is_narrow())
         .cloned()
         .collect();
-    configure_scheduler_for_graphs(config, manifest, &wide_graphs, policy)
+    configure_scheduler_for_graphs(config, manifest, &wide_graphs, false, policy)
 }
 
 fn configure_scheduler_for_graphs(
     config: &ModelConfig,
     manifest: &ExecutionManifest,
     graphs: &[crate::execution::GraphDescriptor],
+    narrow: bool,
     policy: crate::scheduler::PolicyConfig,
 ) -> Result<RequestScheduler> {
     let capabilities = crate::model::scheduler_capabilities_for_graphs(config, manifest, graphs)?;
+    let split_catalog =
+        super::split_speculative::SplitCatalog::from_manifest_family(manifest, narrow);
     let mut scheduler = RequestScheduler::new(config.identity, config.limits, capabilities)?;
     scheduler.graph_durations(graphs)?;
     scheduler.configure_policy(policy)?;
@@ -1248,6 +1251,7 @@ fn configure_scheduler_for_graphs(
     }
     scheduler.enable_speculation(&config.speculative_widths)?;
     scheduler.fixed_speculative_width(config.speculative_fixed_width)?;
+    scheduler.set_packed_grammar_shapes(&split_catalog.packed_grammar_shapes())?;
     scheduler.mixed_graphs(
         &graphs
             .iter()
@@ -1850,6 +1854,12 @@ struct CopyoutResources {
     next: Option<(usize, u32, bool)>,
 }
 
+struct PendingSplitRound {
+    fence: crate::cache::Fence,
+    confidence: Vec<Vec<f32>>,
+    proposal_timing: crate::execution::ExecutionTiming,
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -1863,6 +1873,8 @@ struct Worker<'a> {
     active: Vec<Option<Active<'a>>>,
     admissions: Vec<Option<crate::model::Admission>>,
     inputs: Option<crate::model::Inputs>,
+    split_catalog: super::split_speculative::SplitCatalog,
+    pending_split: Option<PendingSplitRound>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
@@ -1947,6 +1959,8 @@ impl<'a> Worker<'a> {
             active: (0..config.limits.max_active).map(|_| None).collect(),
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
             inputs: None,
+            split_catalog: super::split_speculative::SplitCatalog::default(),
+            pending_split: None,
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
             image_preparation: None,
@@ -1984,6 +1998,8 @@ impl<'a> Worker<'a> {
     fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        self.split_catalog =
+            super::split_speculative::SplitCatalog::from_manifest(executor.manifest());
         while !self.stop.load(Ordering::Acquire) {
             self.check_async_transfers()?;
             let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
@@ -3196,6 +3212,20 @@ impl<'a> Worker<'a> {
         self.check_async_transfers()?;
         let completed_at_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(completed_at_ns)?;
+        if self
+            .pending_split
+            .as_ref()
+            .is_some_and(|pending| pending.fence == completion.fence)
+        {
+            let pending = self.pending_split.take().unwrap();
+            if completion.proposal_confidence.is_none() {
+                completion.proposal_confidence = Some(pending.confidence);
+            }
+            super::split_speculative::merge_phase_timing(
+                &mut completion.timing,
+                pending.proposal_timing,
+            );
+        }
         let measured_step = self.scheduler.submitted_step(completion.fence)?.clone();
         let selection = self.scheduler.submitted_timing(completion.fence)?;
         if measured_step.kind != kind {
@@ -4574,6 +4604,20 @@ impl<'a> Worker<'a> {
         self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
+        if step.kind == GraphKind::Speculative
+            && step.token_capacity > 1
+            && let Some(ladder) = self
+                .split_catalog
+                .ladder(
+                    false,
+                    step.batch_capacity,
+                    step.token_capacity,
+                    step.draft_tokens,
+                )
+                .cloned()
+        {
+            return self.submit_split_round(executor, step, &ladder);
+        }
         let graph = crate::model::catalog::select_shape_with_drafts(
             self.config,
             executor.manifest(),
@@ -4604,6 +4648,208 @@ impl<'a> Worker<'a> {
                 .map(|submitted| submitted.requires_feedback),
             Some(feedback),
         );
+        self.submit_staged(executor, graph, step, fence, empty_queue, feedback, true)?;
+        observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
+        self.metrics
+            .scheduler_trace
+            .submitted(super::observation::monotonic_ns(), graph, step, feedback);
+        Ok(true)
+    }
+
+    fn submit_split_round(
+        &mut self,
+        executor: &mut RankExecutor,
+        step: &ScheduledPlan,
+        ladder: &super::split_speculative::SplitLadder,
+    ) -> Result<bool> {
+        if !executor.can_submit_step(ladder.proposal_graph, true, true)
+            || !self
+                .scheduler
+                .submission_window_available(step.estimated_duration_ns())
+        {
+            return Ok(false);
+        }
+        validate_sampling_admissions(step, &self.admissions)?;
+        // Promote any reserved pages needed for the full draft/verify horizon before
+        // phase 1 packs its page tables.
+        let mut step = step.clone();
+        self.scheduler.prepare_step_pages(&mut step)?;
+        let proposal_fence = executor.next_fence()?;
+        {
+            let inputs = self
+                .inputs
+                .as_mut()
+                .expect("worker inputs initialized before submission");
+            crate::model::pack_inputs_for_graph_with_packed_grammar(
+                inputs,
+                self.config,
+                &self.scheduler,
+                &step,
+                &self.admissions,
+                ladder.proposal_graph,
+                &[],
+            )?;
+        }
+        self.submit_staged(
+            executor,
+            ladder.proposal_graph,
+            &step,
+            proposal_fence,
+            true,
+            true,
+            false,
+        )?;
+        let prop_completion = loop {
+            if let Some(completion) = executor.poll()? {
+                if completion.fence != proposal_fence {
+                    return Err("split proposal completion fence mismatch".into());
+                }
+                break completion;
+            }
+            self.check_async_transfers()?;
+            if !executor.park() {
+                std::hint::spin_loop();
+            }
+            thread::yield_now();
+        };
+        self.check_async_transfers()?;
+        for lane in &step.lanes {
+            let record = &prop_completion.records[lane.request.slot as usize];
+            if record.status == 3 {
+                return Err(ExecutionError::Device {
+                    code: record.error_code,
+                }
+                .into());
+            }
+        }
+        let confidence = prop_completion
+            .proposal_confidence
+            .ok_or("split proposal completion lacks proposal_confidence")?;
+        let lane_ceilings: Vec<usize> = step.lanes.iter().map(|lane| lane.tokens).collect();
+        let verify = super::split_speculative::select_verify_entry(
+            ladder,
+            &confidence,
+            &lane_ceilings,
+            usize::MAX,
+            |packed| {
+                self.scheduler.speculative_duration_ns(
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    ladder.draft_tokens,
+                    packed,
+                )
+            },
+        );
+        let verify_plan = self.scheduler.retarget_split_verify(
+            &step,
+            ladder.batch_capacity,
+            ladder.draft_tokens,
+            verify.packed_token_capacity,
+        )?;
+        let packed_buffers = if verify.binds_packed_grammar_mask {
+            let any_constrained = verify_plan.lanes.iter().any(|lane| {
+                self.admissions
+                    .get(lane.request.slot as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|admission| admission.grammar.mask().is_some())
+            });
+            if any_constrained {
+                let layout = self
+                    .split_catalog
+                    .packed_grammar_layout()
+                    .ok_or("split verifier binds packed_grammar_mask without a validated layout")?;
+                let drafts = prop_completion
+                    .packed_grammar_drafts
+                    .as_deref()
+                    .ok_or("split proposal completion lacks packed_grammar_drafts")?;
+                let active = &mut self.active;
+                super::split_speculative::build_packed_grammar_buffers(
+                    layout,
+                    &verify_plan,
+                    drafts,
+                    &self.admissions,
+                    |slot, draft_row, prefix_limit, out| {
+                        let grammar = active
+                            .get_mut(slot)
+                            .and_then(Option::as_mut)
+                            .and_then(|entry| entry.incoming.prompt.grammar.as_mut())
+                            .ok_or("grammar-constrained active lane lacks a grammar matcher")?;
+                        grammar.fill_packed_masks(
+                            draft_row,
+                            prefix_limit,
+                            layout.width,
+                            layout.mask_words,
+                            out,
+                        )?;
+                        Ok(())
+                    },
+                )?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let verify_fence = executor.next_fence()?;
+        self.scheduler.commit(&verify_plan, verify_fence)?;
+        {
+            let inputs = self
+                .inputs
+                .as_mut()
+                .expect("worker inputs initialized before submission");
+            let packed_rows =
+                super::split_speculative::borrow_packed_grammar_rows(&packed_buffers);
+            crate::model::pack_inputs_for_graph_with_packed_grammar(
+                inputs,
+                self.config,
+                &self.scheduler,
+                &verify_plan,
+                &self.admissions,
+                verify.graph_index,
+                &packed_rows,
+            )?;
+        }
+        let feedback = self.scheduler.submitted_step(verify_fence)?.requires_feedback;
+        self.submit_staged(
+            executor,
+            verify.graph_index,
+            &verify_plan,
+            verify_fence,
+            true,
+            feedback,
+            true,
+        )?;
+        self.pending_split = Some(PendingSplitRound {
+            fence: verify_fence,
+            confidence,
+            proposal_timing: prop_completion.timing,
+        });
+        observe_submission(
+            self.metrics,
+            &self.scheduler,
+            &verify_plan,
+            executor.outstanding(),
+        )?;
+        self.metrics.scheduler_trace.submitted(
+            super::observation::monotonic_ns(),
+            verify.graph_index,
+            &verify_plan,
+            feedback,
+        );
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_staged(
+        &mut self,
+        executor: &mut RankExecutor,
+        graph: usize,
+        step: &ScheduledStep,
+        fence: crate::cache::Fence,
+        empty_queue: bool,
+        feedback: bool,
+        include_logprobs: bool,
+    ) -> Result<()> {
         let gate_bytes = self.config.limits.request_capacity() * size_of::<i32>();
         let mut flags = if self.config.max_top_logprobs != 0 {
             vec![0u8; gate_bytes]
@@ -4616,7 +4862,7 @@ impl<'a> Worker<'a> {
             Vec::new()
         };
         let mut selections = Vec::new();
-        if !flags.is_empty() || !counts.is_empty() {
+        if include_logprobs && (!flags.is_empty() || !counts.is_empty()) {
             for lane in &step.lanes {
                 let slot = lane.request.slot as usize;
                 if let Some(active) = &self.active[slot] {
@@ -4640,46 +4886,67 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let mut uploads = crate::model::Inputs::uploads(
-            self.inputs
-                .as_ref()
-                .expect("worker inputs initialized before submission"),
-        );
-        if self.config.max_top_logprobs != 0 {
-            uploads.push(crate::execution::Upload {
-                buffer: "logprob_requested",
-                offset: 0,
-                bytes: &flags[..self.config.limits.request_capacity() * size_of::<i32>()],
-            });
+        if let Err(err) = self.check_async_transfers() {
+            if let Some(inputs) = self.inputs.as_mut() {
+                inputs.invalidate_mask_caches();
+            }
+            return Err(err);
         }
-        if self.config.logprob_token_id_capacity != 0 {
-            uploads.push(crate::execution::Upload {
-                buffer: "logprob_token_id_counts",
-                offset: 0,
-                bytes: &counts[..self.config.limits.request_capacity() * size_of::<i32>()],
-            });
-            for (slot, bytes) in &selections {
+        let result = {
+            let mut uploads = crate::model::Inputs::uploads(
+                self.inputs
+                    .as_ref()
+                    .expect("worker inputs initialized before submission"),
+            );
+            let graph_desc = &executor.manifest().graphs[graph];
+            let binds = |name: &str| {
+                graph_desc
+                    .input_bindings
+                    .iter()
+                    .any(|binding| binding.buffer_name == name)
+            };
+            if self.config.max_top_logprobs != 0 && binds("logprob_requested") {
                 uploads.push(crate::execution::Upload {
-                    buffer: "logprob_token_ids",
-                    offset: slot * crate::execution::MAX_LOGPROB_TOKEN_IDS * size_of::<i32>(),
-                    bytes,
+                    buffer: "logprob_requested",
+                    offset: 0,
+                    bytes: &flags[..self.config.limits.request_capacity() * size_of::<i32>()],
                 });
             }
+            if self.config.logprob_token_id_capacity != 0 && binds("logprob_token_id_counts") {
+                uploads.push(crate::execution::Upload {
+                    buffer: "logprob_token_id_counts",
+                    offset: 0,
+                    bytes: &counts[..self.config.limits.request_capacity() * size_of::<i32>()],
+                });
+                if binds("logprob_token_ids") {
+                    for (slot, bytes) in &selections {
+                        uploads.push(crate::execution::Upload {
+                            buffer: "logprob_token_ids",
+                            offset: slot
+                                * crate::execution::MAX_LOGPROB_TOKEN_IDS
+                                * size_of::<i32>(),
+                            bytes,
+                        });
+                    }
+                }
+            }
+            executor.submit_step(graph, &uploads, empty_queue, feedback)
+        };
+        match result {
+            Ok(Some(submitted)) if submitted == fence => Ok(()),
+            Ok(_) => {
+                if let Some(inputs) = self.inputs.as_mut() {
+                    inputs.invalidate_mask_caches();
+                }
+                Err("executor refused a reserved scheduler submission".into())
+            }
+            Err(err) => {
+                if let Some(inputs) = self.inputs.as_mut() {
+                    inputs.invalidate_mask_caches();
+                }
+                Err(err)
+            }
         }
-        if executor.submit_step(
-            graph,
-            &uploads,
-            empty_queue,
-            feedback,
-        )? != Some(fence)
-        {
-            return Err("executor refused a reserved scheduler submission".into());
-        }
-        observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
-        self.metrics
-            .scheduler_trace
-            .submitted(super::observation::monotonic_ns(), graph, step, feedback);
-        Ok(true)
     }
 
     /// Copy newly ready checkpoints out and apply finished host transfers.
