@@ -37,6 +37,19 @@ const ROUTER_MAX_SKEW: usize = 2;
 /// Upper bound on load-proportional affinity skew at high Wide concurrency so normal
 /// turn-completion jitter does not evict deep KV prefixes onto cold ranks.
 const ROUTER_HIGH_LOAD_MAX_SKEW: usize = 16;
+/// Minimum unique cached prefix token gain (above the deepest prefix held by a peer that
+/// avoids crossing a decode bucket cliff or active-slot ceiling) required to allow bounded
+/// over-subscription queue slack on a saturated warm owner rank.
+const ROUTER_DEEP_PREFIX_MIN_GAIN_TOKENS: usize = 512;
+/// Scaling factor (`tokens * bucket_slots`) governing the unique cached token gain needed
+/// to cross a decode batch bucket cliff (`fleet_bucket -> next_bucket`), proportional to
+/// `(next_bucket - fleet_bucket) / fleet_bucket^2` (fractional bucket jump times expected
+/// dwell waves `~1 / fleet_bucket`).
+const ROUTER_CLIFF_BYPASS_TOKEN_SCALE: usize = 131_072;
+/// Maximum per-rank over-subscription queue slack permitted on a warm owner rank when
+/// preserving a deep unique prefix at active-slot saturation (`max_active_per_rank`),
+/// scaled as `(max_active_per_rank / 16).min(ROUTER_DEEP_PREFIX_MAX_QUEUE_SLACK)`.
+const ROUTER_DEEP_PREFIX_MAX_QUEUE_SLACK: usize = 8;
 /// Maximum consecutive waves a ready prefill may be deferred behind decode.
 pub(crate) const MAX_PREFILL_WAIT_WAVES: usize = 2;
 /// Maximum consecutive waves ready decode may be deferred behind prefill.
@@ -1455,6 +1468,9 @@ struct PrefixDirEntry {
 
 struct RouterState {
     loads: Vec<usize>,
+    /// Count of fresh (unowned) conversations assigned to each rank, used to break equal-load
+    /// ties evenly across ranks instead of letting hash collisions skew long-lived KV ownership.
+    assigned_fresh: Vec<u64>,
     clock: u64,
     max_directory_entries: usize,
     directory: HashMap<(usize, u64), PrefixDirEntry>,
@@ -1569,6 +1585,7 @@ impl DpRouter {
             decode_batch_capacities,
             state: Mutex::new(RouterState {
                 loads: vec![0; world_size],
+                assigned_fresh: vec![0; world_size],
                 clock: 0,
                 max_directory_entries: ROUTER_MAX_DIRECTORY_ENTRIES,
                 directory: HashMap::new(),
@@ -1610,6 +1627,39 @@ impl DpRouter {
             .unwrap_or(usize::MAX)
     }
 
+    #[inline]
+    fn deep_prefix_queue_slack(&self, record_all: bool) -> usize {
+        if record_all {
+            return 0;
+        }
+        (self.max_active_per_rank / 16).min(ROUTER_DEEP_PREFIX_MAX_QUEUE_SLACK)
+    }
+
+    #[inline]
+    fn deep_prefix_required_gain(
+        &self,
+        fleet_bucket: usize,
+        new_load: usize,
+        guard_bucket_cliff: bool,
+    ) -> usize {
+        let next_bucket = self.decode_bucket(new_load);
+        let effective_next = if next_bucket == usize::MAX {
+            self.decode_batch_capacities.last().copied().unwrap_or(0)
+        } else {
+            next_bucket
+        };
+        if !guard_bucket_cliff || effective_next <= fleet_bucket {
+            return ROUTER_DEEP_PREFIX_MIN_GAIN_TOKENS;
+        }
+        let jump = effective_next.saturating_sub(fleet_bucket) as u128;
+        let denom = (fleet_bucket as u128)
+            .saturating_mul(fleet_bucket as u128)
+            .max(1);
+        let scaled = (jump.saturating_mul(ROUTER_CLIFF_BYPASS_TOKEN_SCALE as u128) / denom)
+            .min(usize::MAX as u128) as usize;
+        scaled.max(ROUTER_DEEP_PREFIX_MIN_GAIN_TOKENS)
+    }
+
     fn reserve_rank(&self, prompt_tokens: &[u32], count: usize, record_all: bool) -> usize {
         let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
         let tie_rank = (full_hash as usize) % self.world_size;
@@ -1632,64 +1682,111 @@ impl DpRouter {
             && fleet_bucket >= bucket_guard_threshold
             && fleet_bucket < usize::MAX
             && self.decode_bucket(min_load.saturating_add(count)) <= fleet_bucket;
+        let queue_slack = self.deep_prefix_queue_slack(record_all);
+        let relaxed_load_cap = self.max_active_per_rank.saturating_add(queue_slack);
 
         // Scan deepest -> shallowest for the deepest cached prefix held by a strict subset
-        // of ranks with at least one rank within load-skew, bucket-cliff, and capacity bounds.
-        // When every rank already holds the deepest matching prefix, stop scanning and fall
-        // through to zero-skew least-loaded selection.
+        // of ranks. On the fast path (a warm rank is within load-skew, bucket-cliff, and
+        // active-capacity bounds), select it immediately. When the deepest unique prefix is
+        // blocked only by a decode bucket cliff or saturated active-slot ceiling, continue
+        // scanning to measure the exact cached-token loss (`deep_len - alt_len`) against the
+        // best strictly eligible alternative and keep the warm owner when the saved prefill
+        // outweighs the bucket-widening or brief queueing cost.
         let mut chosen = None;
+        let mut deep_relaxed: Option<(usize, usize, usize)> = None;
+        let mut strict_match: Option<(usize, usize)> = None;
+        let mut alt_len = 0usize;
         for &key in fingerprints.iter().rev() {
             let Some(entry) = state.directory.get(&key) else {
                 continue;
             };
             if entry.ranks.len() >= self.world_size {
+                alt_len = key.0;
                 break;
             }
-            let mut best: Option<(usize, usize)> = None;
+            let mut strict_best: Option<(usize, (usize, u64))> = None;
+            let mut relax_best: Option<(usize, (usize, usize, u64))> = None;
             for offset in 0..self.world_size {
                 let candidate = (tie_rank + offset) % self.world_size;
                 if !entry.ranks.contains(candidate) {
                     continue;
                 }
                 let load = state.loads[candidate];
-                let new_load = load.saturating_add(count);
-                if guard_bucket_cliff && self.decode_bucket(new_load) > fleet_bucket {
+                if load > max_affinity_load {
                     continue;
                 }
-                if load <= max_affinity_load
-                    && new_load <= self.max_active_per_rank
-                    && best.is_none_or(|(_, best_load)| load < best_load)
-                {
-                    best = Some((candidate, load));
+                let fresh = state.assigned_fresh[candidate];
+                let new_load = load.saturating_add(count);
+                let cliff_blocked = guard_bucket_cliff && self.decode_bucket(new_load) > fleet_bucket;
+                let cap_blocked = new_load > self.max_active_per_rank;
+                if !cliff_blocked && !cap_blocked {
+                    let key = (load, fresh);
+                    if strict_best.is_none_or(|(_, best_key)| key < best_key) {
+                        strict_best = Some((candidate, key));
+                    }
+                } else if !record_all && new_load <= relaxed_load_cap {
+                    let req_gain =
+                        self.deep_prefix_required_gain(fleet_bucket, new_load, guard_bucket_cliff);
+                    let key = (req_gain, load, fresh);
+                    if relax_best.is_none_or(|(_, best_key)| key < best_key) {
+                        relax_best = Some((candidate, key));
+                    }
                 }
             }
-            if let Some((rank, _)) = best {
-                chosen = Some(rank);
+            if let Some((rank, _)) = strict_best {
+                if deep_relaxed.is_none() {
+                    chosen = Some(rank);
+                } else {
+                    strict_match = Some((key.0, rank));
+                    alt_len = key.0;
+                }
                 break;
+            }
+            if deep_relaxed.is_none()
+                && let Some((rank, (req_gain, _, _))) = relax_best
+            {
+                deep_relaxed = Some((key.0, rank, req_gain));
             }
         }
 
+        if chosen.is_none() {
+            if let Some((deep_len, deep_rank, req_gain)) = deep_relaxed
+                && deep_len.saturating_sub(alt_len) >= req_gain
+            {
+                chosen = Some(deep_rank);
+            } else if let Some((_, strict_rank)) = strict_match {
+                chosen = Some(strict_rank);
+            }
+        }
+
+        let is_fresh_assignment = chosen.is_none() && deep_relaxed.is_none();
         let chosen = chosen.unwrap_or_else(|| {
             // Prefer least-loaded rank with capacity headroom; if every rank is saturated
             // (ingress queueing above active slots), balance across globally least-loaded ranks.
-            let mut best_with_headroom: Option<(usize, usize)> = None;
-            let mut best_any: Option<(usize, usize)> = None;
+            // Break equal-load ties by fewest assigned fresh conversations so long-lived KV
+            // ownership stays evenly distributed across ranks instead of hash-skewing.
+            let mut best_with_headroom: Option<(usize, (usize, u64))> = None;
+            let mut best_any: Option<(usize, (usize, u64))> = None;
             for offset in 0..self.world_size {
                 let candidate = (tie_rank + offset) % self.world_size;
                 let load = state.loads[candidate];
+                let rank_key = (load, state.assigned_fresh[candidate]);
                 if load.saturating_add(count) <= self.max_active_per_rank
-                    && best_with_headroom.is_none_or(|(_, best_load)| load < best_load)
+                    && best_with_headroom.is_none_or(|(_, best_key)| rank_key < best_key)
                 {
-                    best_with_headroom = Some((candidate, load));
+                    best_with_headroom = Some((candidate, rank_key));
                 }
-                if best_any.is_none_or(|(_, best_load)| load < best_load) {
-                    best_any = Some((candidate, load));
+                if best_any.is_none_or(|(_, best_key)| rank_key < best_key) {
+                    best_any = Some((candidate, rank_key));
                 }
             }
             best_with_headroom.or(best_any).unwrap().0
         });
 
         state.loads[chosen] = state.loads[chosen].saturating_add(count);
+        if is_fresh_assignment && !record_all {
+            state.assigned_fresh[chosen] = state.assigned_fresh[chosen].saturating_add(1);
+        }
         if record_all {
             state.record_all_ranks(self.world_size, &fingerprints);
         } else {
@@ -5006,6 +5103,292 @@ mod tests {
             "Turn 1 past odd 64-token boundary (17,856) must preserve Turn-0 rank affinity"
         );
         drop((g_turn0, g_turn1));
+    }
+
+    #[test]
+    fn router_preserves_deep_unique_prefix_across_bucket_cliffs_by_scaled_gain() {
+        let wide_buckets = vec![1, 2, 4, 6, 8, 12, 16, 24, 32, 64, 96, 128];
+        let router = Arc::new(DpRouter::with_batch_capacities(4, 128, wide_buckets));
+        let shared_preamble: Vec<u32> = (1u32..=2_048).collect();
+
+        // Warm the 2,048-token shared preamble across all 4 ranks.
+        let (_, warm_guard) = router.route_replicated(&shared_preamble);
+        drop(warm_guard);
+
+        // Warm one medium (1,536 unique tok) and one deep (4,608 unique tok) conversation.
+        let mut med_conv = shared_preamble.clone();
+        med_conv.extend((0u32..1_536).map(|i| 200_000 + i));
+        let (med_owner, g_med) = router.route(&med_conv);
+        drop(g_med);
+
+        let mut deep_conv = shared_preamble.clone();
+        deep_conv.extend((0u32..4_608).map(|i| 300_000 + i));
+        let (deep_owner, g_deep) = router.route(&deep_conv);
+        drop(g_deep);
+
+        // Case 1: C256 (`B=64 -> B=96`, required gain = 1,024 tokens).
+        // Put `med_owner` at exactly 64 while peers sit at 62/63 (`guard_bucket_cliff = true`).
+        let mut guards = Vec::new();
+        for idx in 0u32..252 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 1_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            guards.push(g);
+        }
+        assert_eq!(router.loads(), vec![63, 63, 63, 63]);
+        // Push `med_owner` to 64 and release one slot on a peer so loads have 64 vs 62.
+        let mut bump_med = med_conv.clone();
+        bump_med.push(99);
+        let (r_bump, g_bump) = router.route(&bump_med);
+        assert_eq!(r_bump, med_owner);
+        guards.push(g_bump);
+        assert_eq!(router.loads()[med_owner], 64);
+
+        // A continuation saving 1,536 unique tokens (>= 1,024) must stay on `med_owner`.
+        let mut med_next = med_conv.clone();
+        med_next.extend(0u32..128);
+        let (r_hit, g_hit) = router.route(&med_next);
+        assert_eq!(
+            r_hit, med_owner,
+            "deep continuation (1,536 unique tokens) must bypass B=64 -> B=96 cliff"
+        );
+        drop(g_hit);
+
+        // Short unique tail (256 tokens < 1,024) on `med_owner` must still spill inside B=64.
+        let mut short_conv = shared_preamble.clone();
+        short_conv.extend((0u32..256).map(|i| 400_000 + i));
+        drop(guards);
+        let (short_owner, g_short) = router.route(&short_conv);
+        drop(g_short);
+        let mut c256_guards = Vec::new();
+        for idx in 0u32..252 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 2_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            c256_guards.push(g);
+        }
+        let mut bump_short = short_conv.clone();
+        bump_short.push(77);
+        let (r_sb, g_sb) = router.route(&bump_short);
+        assert_eq!(r_sb, short_owner);
+        c256_guards.push(g_sb);
+        assert_eq!(router.loads()[short_owner], 64);
+        let mut short_next = short_conv.clone();
+        short_next.extend(0u32..64);
+        let (r_spill, g_spill) = router.route(&short_next);
+        assert_ne!(
+            r_spill, short_owner,
+            "short unique tail (256 tokens < 1,024) must still honor B=64 -> B=96 bucket cliff"
+        );
+        drop(g_spill);
+        drop(c256_guards);
+
+        // Case 2: C128 (`B=32 -> B=64` 2x jump, required gain = 4,096 tokens).
+        // `med_conv` (1,536 < 4,096) spills to stay in B=32, while `deep_conv` (4,608 >= 4,096)
+        // stays on `deep_owner`.
+        let mut c128_guards = Vec::new();
+        for idx in 0u32..124 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 3_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            c128_guards.push(g);
+        }
+        assert_eq!(router.loads(), vec![31, 31, 31, 31]);
+        // Push both `med_owner` and `deep_owner` to 32 (if distinct; handle same owner too).
+        let mut bm = med_conv.clone();
+        bm.push(55);
+        let (rm, gm) = router.route(&bm);
+        assert_eq!(rm, med_owner);
+        c128_guards.push(gm);
+        if deep_owner != med_owner {
+            let mut bd = deep_conv.clone();
+            bd.push(55);
+            let (rd, gd) = router.route(&bd);
+            assert_eq!(rd, deep_owner);
+            c128_guards.push(gd);
+        }
+        assert_eq!(router.loads()[med_owner], 32);
+        assert_eq!(router.loads()[deep_owner], 32);
+
+        let mut med_c128 = med_conv.clone();
+        med_c128.extend(0u32..64);
+        let (r_med_c128, g_med_c128) = router.route(&med_c128);
+        assert_ne!(
+            r_med_c128, med_owner,
+            "1,536-token unique prefix (< 4,096) must not trip 2x B=32 -> B=64 cliff"
+        );
+        drop(g_med_c128);
+
+        let mut deep_c128 = deep_conv.clone();
+        deep_c128.extend(0u32..64);
+        let (r_deep_c128, g_deep_c128) = router.route(&deep_c128);
+        assert_eq!(
+            r_deep_c128, deep_owner,
+            "4,608-token unique prefix (>= 4,096) must preserve affinity across B=32 -> B=64 cliff"
+        );
+        drop(g_deep_c128);
+        drop(c128_guards);
+    }
+
+    #[test]
+    fn router_queues_deep_prefix_at_saturated_top_bucket_within_bounded_slack() {
+        let wide_buckets = vec![1, 2, 4, 6, 8, 12, 16, 24, 32, 64, 96, 128];
+        let router = Arc::new(DpRouter::with_batch_capacities(4, 128, wide_buckets));
+        let shared_preamble: Vec<u32> = (1u32..=2_048).collect();
+
+        // Warm preamble on all 4 ranks.
+        let (_, warm_guard) = router.route_replicated(&shared_preamble);
+        drop(warm_guard);
+
+        // Warm one deep conversation (1,024 unique tok) and one short conversation (192 unique tok).
+        let mut deep_conv = shared_preamble.clone();
+        deep_conv.extend((0u32..1_024).map(|i| 500_000 + i));
+        let (deep_owner, g0) = router.route(&deep_conv);
+        drop(g0);
+
+        let mut short_conv = shared_preamble.clone();
+        short_conv.extend((0u32..192).map(|i| 600_000 + i));
+        let (short_owner, g1) = router.route(&short_conv);
+        drop(g1);
+
+        // Fill all 4 ranks to [128, 128, 128, 128], then free 1 slot on a peer != deep_owner
+        // and != short_owner if possible, else one peer != deep_owner.
+        let mut fill = Vec::new();
+        for idx in 0u32..512 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 4_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            fill.push(g);
+        }
+        assert_eq!(router.loads(), vec![128, 128, 128, 128]);
+        let peer = (deep_owner + 1) % 4;
+        let peer_pos = fill.iter().position(|g| g.rank == peer).unwrap();
+        drop(fill.remove(peer_pos));
+        assert_eq!(router.loads()[deep_owner], 128);
+        assert_eq!(router.loads()[peer], 127);
+
+        // Deep continuations (>= 512 unique tok) queue onto saturated `deep_owner` up to
+        // `max_active + 8` (`136`), then spill to the peer with headroom (`127`).
+        let mut queued = Vec::new();
+        for step in 0u32..8 {
+            let mut cont = deep_conv.clone();
+            cont.extend((0u32..64).map(|i| 7_000_000 + step * 100 + i));
+            let (r, g) = router.route(&cont);
+            assert_eq!(
+                r, deep_owner,
+                "deep continuation {step} within +8 slack must stay on saturated owner rank"
+            );
+            queued.push(g);
+        }
+        assert_eq!(router.loads()[deep_owner], 136);
+
+        let mut overflow = deep_conv.clone();
+        overflow.extend(0u32..64);
+        let (r_over, g_over) = router.route(&overflow);
+        assert_eq!(
+            r_over, peer,
+            "once owner reaches max_active + queue_slack (136), follow-on must spill to peer"
+        );
+        drop(g_over);
+        drop(queued);
+
+        // Verify short tail (< 512 unique tok) still spills immediately when owner is at 128.
+        let peer2 = (short_owner + 1) % 4;
+        if router.loads()[peer2] == 128 {
+            let p2_pos = fill.iter().position(|g| g.rank == peer2).unwrap();
+            drop(fill.remove(p2_pos));
+        }
+        assert_eq!(router.loads()[short_owner], 128);
+        let mut short_cont = short_conv.clone();
+        short_cont.extend(0u32..64);
+        let (r_short, g_short) = router.route(&short_cont);
+        assert_ne!(
+            r_short, short_owner,
+            "short tail (< 512 unique tokens) must not queue above max_active_per_rank"
+        );
+        drop(g_short);
+        drop(fill);
+    }
+
+    #[test]
+    fn router_balances_fresh_conversation_ownership_on_equal_load_ties() {
+        let router = Arc::new(DpRouter::new(4, 128));
+        let shared_preamble: Vec<u32> = (1u32..=1_024).collect();
+
+        // Seed the shared preamble across all 4 ranks (as after Narrow warmup or a concurrent burst).
+        let (_, warm_guard) = router.route_replicated(&shared_preamble);
+        drop(warm_guard);
+
+        // Route 656 fresh conversations sequentially at equal load (loads == [0, 0, 0, 0]).
+        // Without fresh-assignment balancing, hash ties skew rank ownership; with `assigned_fresh`,
+        // all 4 ranks receive an exact 164-conversation split.
+        let mut owned = [0usize; 4];
+        for conv in 0u32..656 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..128).map(|i| 9_000_000 + conv * 1_000 + i));
+            let (rank, guard) = router.route(&p);
+            owned[rank] += 1;
+            drop(guard);
+        }
+        assert_eq!(
+            owned,
+            [164, 164, 164, 164],
+            "fresh conversations at equal load must balance ownership evenly across ranks"
+        );
+    }
+
+    #[test]
+    fn router_prefers_strict_peer_when_shallower_peer_narrows_saved_gain_below_threshold() {
+        let wide_buckets = vec![1, 2, 4, 6, 8, 12, 16, 24, 32, 64, 96, 128];
+        let router = Arc::new(DpRouter::with_batch_capacities(4, 128, wide_buckets));
+        let shared_preamble: Vec<u32> = (1u32..=2_048).collect();
+
+        let (_, warm_guard) = router.route_replicated(&shared_preamble);
+        drop(warm_guard);
+
+        // Warm base conversation (4,096 unique tok) on rank A, then force a copy up to 4,096
+        // on rank B (by saturating rank A to 128 briefly or routing via `record_rank_prefix`),
+        // and extend rank A by only 256 more tokens (4,352 unique tok).
+        let mut base = shared_preamble.clone();
+        base.extend((0u32..4_096).map(|i| 800_000 + i));
+        let (rank_a, g_a) = router.route(&base);
+        drop(g_a);
+        let rank_b = (rank_a + 1) % 4;
+        router.record_rank_prefix(rank_b, &base);
+
+        let mut ext = base.clone();
+        ext.extend((0u32..256).map(|i| 900_000 + i));
+        router.record_rank_prefix(rank_a, &ext);
+
+        // Put `rank_a` at B=64 cliff while `rank_b` sits at 63.
+        let mut fill = Vec::new();
+        for idx in 0u32..252 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 5_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            fill.push(g);
+        }
+        assert_eq!(router.loads(), vec![63, 63, 63, 63]);
+        // Bump rank_a to 64.
+        let mut bump = ext.clone();
+        bump.push(11);
+        let (rb, gb) = router.route(&bump);
+        assert_eq!(rb, rank_a);
+        fill.push(gb);
+        assert_eq!(router.loads()[rank_a], 64);
+        assert_eq!(router.loads()[rank_b], 63);
+
+        // Continuation of `ext`: `rank_a` is only 256 tokens deeper than strictly eligible
+        // `rank_b` (< 1,024 cliff threshold), so router must choose `rank_b` inside B=64.
+        let mut next = ext.clone();
+        next.extend(0u32..32);
+        let (chosen, g_next) = router.route(&next);
+        assert_eq!(
+            chosen, rank_b,
+            "strictly eligible peer within 256 tokens of cliff-blocked owner must avoid B=64 -> B=96 cliff"
+        );
+        drop(g_next);
+        drop(fill);
     }
 
     #[test]
