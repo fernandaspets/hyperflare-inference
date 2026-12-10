@@ -2603,6 +2603,493 @@ fn best_speculative_graph_family(
 /// inside `ep_hetero_recv_tokens`.
 const WIDE_JOINER_PREFILL_CHUNK_CAP: usize = 2048;
 
+#[derive(Clone, Copy, Debug)]
+struct PackedPrefillCandidateScore {
+    graph_index: usize,
+    batch_capacity: usize,
+    packed_token_capacity: usize,
+    lanes: usize,
+    work_tokens: usize,
+    duration_ns: u64,
+    freshness: crate::scheduler::CostFreshness,
+}
+
+fn is_structurally_dominated(candidates: &[PackedPrefillCandidateScore], idx: usize) -> bool {
+    let target = candidates[idx];
+    candidates.iter().enumerate().any(|(other_idx, other)| {
+        other_idx != idx
+            && other.work_tokens >= target.work_tokens
+            && other.packed_token_capacity <= target.packed_token_capacity
+            && other.batch_capacity <= target.batch_capacity
+            && (other.packed_token_capacity < target.packed_token_capacity
+                || other.batch_capacity < target.batch_capacity)
+    })
+}
+
+/// Estimates total GPU nanoseconds to drain `(ready_lanes, ready_tokens)` starting with `cand`,
+/// accounting for any leftover orphan wave so smaller buckets do not fragment a 5-7 lane batch
+/// into two waves when one wider bucket finishes faster overall.
+fn estimated_packed_drain_ns(
+    candidates: &[PackedPrefillCandidateScore],
+    cand: PackedPrefillCandidateScore,
+    ready_lanes: usize,
+    ready_tokens: usize,
+    single_tail_ns: &impl Fn(usize) -> Option<u64>,
+) -> u128 {
+    let cand_lanes = cand.lanes.max(1);
+    let cand_tokens = cand.work_tokens.max(1);
+    let dur = u128::from(cand.duration_ns);
+    if ready_lanes <= cand_lanes && ready_tokens <= cand_tokens {
+        return dur;
+    }
+    let min_packed_ns = candidates
+        .iter()
+        .filter(|c| c.duration_ns > 0)
+        .map(|c| c.duration_ns)
+        .min()
+        .unwrap_or(cand.duration_ns);
+    let lane_waves = ready_lanes.div_ceil(cand_lanes);
+    let token_waves = ready_tokens.div_ceil(cand_tokens);
+    if token_waves > lane_waves {
+        let full = (ready_tokens / cand_tokens) as u128;
+        let rem_tokens = ready_tokens % cand_tokens;
+        let tail_ns = if rem_tokens == 0 {
+            0u128
+        } else {
+            let packed_tail = candidates
+                .iter()
+                .filter(|c| c.duration_ns > 0 && c.packed_token_capacity >= rem_tokens)
+                .map(|c| c.duration_ns)
+                .min();
+            let single_tail = single_tail_ns(rem_tokens);
+            let raw = match (packed_tail, single_tail) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => (min_packed_ns.saturating_mul(3) / 4).max(1),
+            };
+            u128::from(raw.min(cand.duration_ns))
+        };
+        full.saturating_mul(dur).saturating_add(tail_ns)
+    } else {
+        let full = (ready_lanes / cand_lanes) as u128;
+        let rem_lanes = ready_lanes % cand_lanes;
+        let tail_ns = if rem_lanes == 0 {
+            0u128
+        } else {
+            let rem_tokens = (ready_tokens.saturating_mul(rem_lanes))
+                .div_ceil(ready_lanes.max(1))
+                .max(1);
+            let raw = if rem_lanes == 1 {
+                single_tail_ns(rem_tokens)
+                    .unwrap_or_else(|| (min_packed_ns.saturating_mul(3) / 4).max(1))
+            } else {
+                candidates
+                    .iter()
+                    .filter(|c| {
+                        c.duration_ns > 0
+                            && c.batch_capacity >= rem_lanes
+                            && c.packed_token_capacity >= rem_tokens
+                    })
+                    .map(|c| c.duration_ns)
+                    .min()
+                    .unwrap_or(min_packed_ns)
+            };
+            u128::from(raw.min(cand.duration_ns))
+        };
+        full.saturating_mul(dur).saturating_add(tail_ns)
+    }
+}
+
+fn packed_candidate_better(
+    a: PackedPrefillCandidateScore,
+    a_drain_ns: u128,
+    b: PackedPrefillCandidateScore,
+    b_drain_ns: u128,
+) -> bool {
+    if a_drain_ns != b_drain_ns {
+        return a_drain_ns < b_drain_ns;
+    }
+    if a.work_tokens != b.work_tokens {
+        return a.work_tokens > b.work_tokens;
+    }
+    if a.duration_ns != b.duration_ns {
+        return a.duration_ns < b.duration_ns;
+    }
+    a.graph_index < b.graph_index
+}
+
+/// Selects the best planned wide packed prefill candidate minimizing total estimated GPU
+/// drain time for `(ready_lanes, ready_tokens)` while preserving capacity-covering cold-start
+/// behavior, covering-first Pareto-frontier exploration, and stale-outlier recovery.
+fn select_packed_prefill_candidate_index(
+    candidates: &[PackedPrefillCandidateScore],
+    ready_lanes: usize,
+    target_packed: usize,
+    ready_tokens: usize,
+    single_tail_ns: impl Fn(usize) -> Option<u64>,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let cold_pos = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.batch_capacity >= ready_lanes && c.packed_token_capacity >= target_packed
+        })
+        .min_by_key(|(_, c)| (c.packed_token_capacity, c.batch_capacity, c.graph_index))
+        .or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.packed_token_capacity >= target_packed)
+                .max_by_key(|(_, c)| (c.batch_capacity, c.packed_token_capacity))
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, c)| (c.packed_token_capacity, c.batch_capacity))
+        })
+        .map(|(i, _)| i)?;
+
+    if !candidates.iter().any(|c| c.duration_ns > 0) {
+        return Some(cold_pos);
+    }
+
+    // Prefer probing the natural capacity-covering shape (`cold_pos`) before smaller unmeasured
+    // shapes so opening bursts (e.g. 16 lanes on C64 after small warm-up) drain in one wave
+    // rather than splitting across probes of intermediate buckets.
+    if candidates[cold_pos].duration_ns == 0 && !is_structurally_dominated(candidates, cold_pos) {
+        return Some(cold_pos);
+    }
+    if let Some((probe_idx, _)) = candidates
+        .iter()
+        .enumerate()
+        .filter(|&(i, c)| c.duration_ns == 0 && !is_structurally_dominated(candidates, i))
+        .min_by_key(|(_, c)| (c.packed_token_capacity, c.batch_capacity, c.graph_index))
+    {
+        return Some(probe_idx);
+    }
+
+    if let Some((refresh_idx, _)) = candidates
+        .iter()
+        .enumerate()
+        .filter(|&(i, c)| {
+            c.duration_ns > 0
+                && c.freshness == crate::scheduler::CostFreshness::Stale
+                && !is_structurally_dominated(candidates, i)
+                && candidates.iter().any(|larger| {
+                    larger.duration_ns > 0
+                        && larger.packed_token_capacity >= c.packed_token_capacity
+                        && larger.batch_capacity >= c.batch_capacity
+                        && (larger.packed_token_capacity > c.packed_token_capacity
+                            || larger.batch_capacity > c.batch_capacity)
+                        && c.duration_ns >= larger.duration_ns
+                })
+        })
+        .min_by_key(|(_, c)| (c.packed_token_capacity, c.batch_capacity, c.graph_index))
+    {
+        return Some(refresh_idx);
+    }
+
+    let mut best: Option<(usize, u128)> = None;
+    for (i, &cand) in candidates.iter().enumerate() {
+        if cand.duration_ns == 0 {
+            continue;
+        }
+        let drain_ns =
+            estimated_packed_drain_ns(candidates, cand, ready_lanes, ready_tokens, &single_tail_ns);
+        if best.is_none_or(|(b, b_drain)| {
+            packed_candidate_better(cand, drain_ns, candidates[b], b_drain)
+        }) {
+            best = Some((i, drain_ns));
+        }
+    }
+    best.map(|(i, _)| i).or(Some(cold_pos))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlannedPackedMeta {
+    kind: crate::execution::GraphKind,
+    score: PackedPrefillCandidateScore,
+    lanes: usize,
+    max_lane_tokens: usize,
+    lane_limit: usize,
+    non_terminal: bool,
+    packed_non_terminal: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PackedCandidateProbe {
+    kind: crate::execution::GraphKind,
+    batch_capacity: usize,
+    packed_token_capacity: usize,
+    duration_ns: u64,
+    non_terminal: bool,
+    packed_non_terminal: bool,
+}
+
+/// Returns `true` when an un-planned packed prefill shape `probe` is mathematically
+/// guaranteed to pack `<= prev.score.work_tokens` tokens and cannot alter the winner of
+/// `select_packed_prefill_candidate_index`, allowing `select_wide_prefill_for_class` to
+/// skip invoking `plan_packed_prefill` (and its per-slot checkpoint quoting) on strictly
+/// dominated larger buckets.
+#[allow(clippy::too_many_arguments)]
+fn is_packed_prefill_candidate_prunable(
+    planned: &[PlannedPackedMeta],
+    probe: PackedCandidateProbe,
+    ready_lanes: usize,
+    ready_tokens: usize,
+    prefill_chunk_size: usize,
+    joiner_cap: Option<usize>,
+    max_all_prefill_lanes: usize,
+    max_all_prefill_tokens: usize,
+    has_any_prefill_spans: bool,
+) -> bool {
+    // Candidates are visited in ascending `(packed_token_capacity, batch_capacity)` order,
+    // so every smaller shape that `probe` could serve as a stale-outlier witness for is
+    // already present in `planned`.
+    let acts_as_stale_witness = probe.duration_ns > 0
+        && planned.iter().any(|p| {
+            p.score.freshness == crate::scheduler::CostFreshness::Stale
+                && p.score.duration_ns >= probe.duration_ns
+                && p.score.packed_token_capacity <= probe.packed_token_capacity
+                && p.score.batch_capacity <= probe.batch_capacity
+                && (p.score.packed_token_capacity < probe.packed_token_capacity
+                    || p.score.batch_capacity < probe.batch_capacity)
+        });
+    if acts_as_stale_witness {
+        return false;
+    }
+
+    planned.iter().any(|prev| {
+        if prev.kind != probe.kind
+            || prev.score.packed_token_capacity > probe.packed_token_capacity
+            || prev.score.batch_capacity > probe.batch_capacity
+            || (prev.score.packed_token_capacity == probe.packed_token_capacity
+                && prev.score.batch_capacity == probe.batch_capacity)
+        {
+            return false;
+        }
+        // Guarantee `probe` packs the exact same tokens (`<= prev.score.work_tokens`):
+        // (a) `prev` already packed every ready prefill lane and token on this rank, OR
+        // (b) `prev` shares the exact same `batch_capacity`, filled all `batch_capacity`
+        //     lanes without hitting either `packed_token_capacity` or its per-lane
+        //     `lane_limit` (with no atomic `prefill_spans` rounding and matching
+        //     non-terminal compatibility flags).
+        let covered_all_ready = prev.lanes >= max_all_prefill_lanes
+            && prev.score.work_tokens >= max_all_prefill_tokens;
+        let batch_limited_exact = !has_any_prefill_spans
+            && prev.score.batch_capacity == probe.batch_capacity
+            && prev.non_terminal == probe.non_terminal
+            && prev.packed_non_terminal == probe.packed_non_terminal
+            && prev.lanes == prev.score.batch_capacity
+            && prev.score.work_tokens < prev.score.packed_token_capacity
+            && prev.max_lane_tokens < prev.lane_limit;
+        if !(covered_all_ready || batch_limited_exact) {
+            return false;
+        }
+        let prev_in_capped_tier =
+            joiner_cap.is_some_and(|cap| prev.score.work_tokens <= cap);
+        let tier_target_packed = if let Some(cap) = joiner_cap.filter(|_| prev_in_capped_tier) {
+            ready_tokens.min(cap)
+        } else {
+            ready_tokens.min(prefill_chunk_size)
+        };
+        let any_same_tier_measured = planned.iter().any(|p| {
+            p.score.duration_ns > 0
+                && joiner_cap
+                    .is_none_or(|cap| (p.score.work_tokens <= cap) == prev_in_capped_tier)
+        });
+        if probe.duration_ns == 0 {
+            // Unmeasured dominated shapes are never probed once any shape in the same
+            // joiner-cap tier is measured; on pure cold start, `prev` also beats `probe`
+            // for `cold_pos` once `prev` covers `(ready_lanes, tier_target_packed)`.
+            any_same_tier_measured
+                || (prev.score.batch_capacity >= ready_lanes
+                    && prev.score.packed_token_capacity >= tier_target_packed)
+        } else {
+            // Measured `probe` with `work_tokens <= prev.work_tokens` and strictly larger
+            // duration is strictly slower than `prev` in `work_tokens / duration_ns`.
+            prev.score.duration_ns > 0 && probe.duration_ns > prev.score.duration_ns
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_wide_packed_prefill_pass(
+    worker: &Worker<'_>,
+    catalog: &DpEpCatalog,
+    class: crate::execution::CollectiveClass,
+    packed_indices: &[usize],
+    prefill_chunk_size: usize,
+    joiner_cap: Option<usize>,
+    ready_lanes: usize,
+    ready_tokens: usize,
+    max_all_prefill_lanes: usize,
+    max_all_prefill_tokens: usize,
+    has_any_prefill_spans: bool,
+) -> (Option<(PrefillProposal, ScheduledPlan)>, usize) {
+    let mut candidates: Vec<&DpEpGraphInfo> = packed_indices
+        .iter()
+        .map(|&idx| &catalog.graphs[idx])
+        .collect();
+    candidates.sort_by_key(|g| {
+        (
+            g.packed_token_capacity,
+            g.batch_capacity,
+            g.token_capacity,
+            g.index,
+        )
+    });
+    let mut planned_entries: Vec<(&DpEpGraphInfo, ScheduledPlan)> = Vec::with_capacity(candidates.len());
+    let mut planned_meta: Vec<PlannedPackedMeta> = Vec::with_capacity(candidates.len());
+    let mut plan_calls = 0usize;
+    for info in candidates {
+        let Some((probe_duration_ns, lane_limit, non_terminal, packed_non_terminal)) =
+            worker.scheduler.packed_prefill_shape_probe(
+                info.kind,
+                info.batch_capacity,
+                info.token_capacity,
+                info.packed_token_capacity,
+            )
+        else {
+            continue;
+        };
+        let probe = PackedCandidateProbe {
+            kind: info.kind,
+            batch_capacity: info.batch_capacity,
+            packed_token_capacity: info.packed_token_capacity,
+            duration_ns: probe_duration_ns,
+            non_terminal,
+            packed_non_terminal,
+        };
+        if is_packed_prefill_candidate_prunable(
+            &planned_meta,
+            probe,
+            ready_lanes,
+            ready_tokens,
+            prefill_chunk_size,
+            joiner_cap,
+            max_all_prefill_lanes,
+            max_all_prefill_tokens,
+            has_any_prefill_spans,
+        ) {
+            continue;
+        }
+        plan_calls += 1;
+        if let Some(plan) = worker.scheduler.plan_packed_prefill(
+            info.kind,
+            info.batch_capacity,
+            info.token_capacity,
+            info.packed_token_capacity,
+        ) && plan.lanes.len() >= 2
+        {
+            let work_tokens: usize = plan.lanes.iter().map(|l| l.tokens).sum();
+            if work_tokens > 0 {
+                let max_lane_tokens = plan.lanes.iter().map(|l| l.tokens).max().unwrap_or(0);
+                let lanes = plan.lanes.len();
+                let score = PackedPrefillCandidateScore {
+                    graph_index: info.index,
+                    batch_capacity: info.batch_capacity,
+                    packed_token_capacity: info.packed_token_capacity,
+                    lanes,
+                    work_tokens,
+                    duration_ns: plan.estimated_duration_ns(),
+                    freshness: plan.cost_freshness(),
+                };
+                let meta = PlannedPackedMeta {
+                    kind: info.kind,
+                    score,
+                    lanes,
+                    max_lane_tokens,
+                    lane_limit,
+                    non_terminal,
+                    packed_non_terminal,
+                };
+                planned_entries.push((info, plan));
+                planned_meta.push(meta);
+            }
+        }
+    }
+    if planned_meta.is_empty() {
+        return (None, plan_calls);
+    }
+    let single_indices = catalog.single_prefill_indices_for_class(class);
+    let single_tail_ns = |tokens: usize| -> Option<u64> {
+        let g = single_indices
+            .iter()
+            .map(|&idx| &catalog.graphs[idx])
+            .find(|g| g.token_capacity >= tokens)
+            .or_else(|| single_indices.last().map(|&idx| &catalog.graphs[idx]))?;
+        worker
+            .scheduler
+            .single_prefill_duration_ns(g.kind, g.token_capacity)
+    };
+    // When active decode lanes exist, prefer planned candidates whose actual live
+    // `work_tokens <= joiner_cap` (rather than filtering by static `packed_token_capacity`),
+    // allowing wide short-suffix batches (e.g. 32 x 31 = 992 tokens in `32x4096`) while
+    // still capping long-prompt joiner waves to `joiner_cap` live tokens.
+    let best_pos = if let Some(cap) = joiner_cap {
+        let capped_indices: Vec<usize> = planned_meta
+            .iter()
+            .enumerate()
+            .filter(|(_, meta)| meta.score.work_tokens <= cap)
+            .map(|(i, _)| i)
+            .collect();
+        if !capped_indices.is_empty() {
+            let capped_scores: Vec<PackedPrefillCandidateScore> = capped_indices
+                .iter()
+                .map(|&i| planned_meta[i].score)
+                .collect();
+            select_packed_prefill_candidate_index(
+                &capped_scores,
+                ready_lanes,
+                ready_tokens.min(cap),
+                ready_tokens,
+                &single_tail_ns,
+            )
+            .map(|pos| capped_indices[pos])
+        } else {
+            let all_scores: Vec<PackedPrefillCandidateScore> =
+                planned_meta.iter().map(|meta| meta.score).collect();
+            select_packed_prefill_candidate_index(
+                &all_scores,
+                ready_lanes,
+                ready_tokens.min(prefill_chunk_size),
+                ready_tokens,
+                &single_tail_ns,
+            )
+        }
+    } else {
+        let all_scores: Vec<PackedPrefillCandidateScore> =
+            planned_meta.iter().map(|meta| meta.score).collect();
+        select_packed_prefill_candidate_index(
+            &all_scores,
+            ready_lanes,
+            ready_tokens.min(prefill_chunk_size),
+            ready_tokens,
+            &single_tail_ns,
+        )
+    };
+    let selected = best_pos.map(|best_pos| {
+        let (info, plan) = planned_entries.swap_remove(best_pos);
+        let meta = planned_meta[best_pos];
+        (
+            PrefillProposal {
+                graph_index: info.index,
+                lanes: plan.lanes.len(),
+                work_tokens: meta.score.work_tokens,
+                packed: true,
+            },
+            plan,
+        )
+    });
+    (selected, plan_calls)
+}
+
 fn select_wide_prefill_for_class(
     worker: &Worker<'_>,
     catalog: &DpEpCatalog,
@@ -2624,11 +3111,14 @@ fn select_wide_prefill_for_class(
     //    lanes fit a declared packed prefill graph.
     let packed_indices = catalog.packed_prefill_indices_for_class(class);
     if !packed_indices.is_empty() && summary.ready_prefill_lanes >= 2 {
+        let max_all_prefill_lanes =
+            summary.ready_terminal_prefill_lanes + summary.ready_encoder_prefill_lanes;
+        let max_all_prefill_tokens =
+            summary.ready_terminal_prefill_tokens + summary.ready_encoder_prefill_tokens;
         let (ready_lanes, ready_tokens) = match class {
-            crate::execution::CollectiveClass::FullMainOnly => (
-                summary.ready_terminal_prefill_lanes + summary.ready_encoder_prefill_lanes,
-                summary.ready_terminal_prefill_tokens + summary.ready_encoder_prefill_tokens,
-            ),
+            crate::execution::CollectiveClass::FullMainOnly => {
+                (max_all_prefill_lanes, max_all_prefill_tokens)
+            }
             crate::execution::CollectiveClass::EncoderOnly => (
                 summary.ready_encoder_prefill_lanes,
                 summary.ready_encoder_prefill_tokens,
@@ -2636,61 +3126,22 @@ fn select_wide_prefill_for_class(
             _ => (0, 0),
         };
         if ready_lanes >= 2 {
-            let has_capped_packed = joiner_active
-                && packed_indices
-                    .iter()
-                    .any(|&idx| catalog.graphs[idx].packed_token_capacity <= joiner_cap);
-            let passes: &[bool] = if has_capped_packed {
-                &[true, false]
-            } else {
-                &[false]
-            };
-            for &capped in passes {
-                let effective_limit = if capped {
-                    joiner_cap
-                } else {
-                    worker.config.limits.prefill_chunk_size
-                };
-                let target_packed = ready_tokens.min(effective_limit);
-                let candidates = || {
-                    packed_indices
-                        .iter()
-                        .map(|&idx| &catalog.graphs[idx])
-                        .filter(|g| !capped || g.packed_token_capacity <= effective_limit)
-                };
-                let chosen = candidates()
-                    .filter(|g| {
-                        g.batch_capacity >= ready_lanes && g.packed_token_capacity >= target_packed
-                    })
-                    .min_by_key(|g| (g.packed_token_capacity, g.batch_capacity, g.index))
-                    .or_else(|| {
-                        candidates()
-                            .filter(|g| g.packed_token_capacity >= target_packed)
-                            .max_by_key(|g| (g.batch_capacity, g.packed_token_capacity))
-                    })
-                    .or_else(|| {
-                        candidates().max_by_key(|g| (g.packed_token_capacity, g.batch_capacity))
-                    });
-                if let Some(info) = chosen
-                    && let Some(plan) = worker.scheduler.plan_packed_prefill(
-                        info.kind,
-                        info.batch_capacity,
-                        info.token_capacity,
-                        info.packed_token_capacity,
-                    )
-                    && plan.lanes.len() >= 2
-                {
-                    let work_tokens: usize = plan.lanes.iter().map(|l| l.tokens).sum();
-                    return Some((
-                        PrefillProposal {
-                            graph_index: info.index,
-                            lanes: plan.lanes.len(),
-                            work_tokens,
-                            packed: true,
-                        },
-                        plan,
-                    ));
-                }
+            let has_any_prefill_spans = worker.scheduler.has_any_prefill_spans();
+            let (selected, _) = select_wide_packed_prefill_pass(
+                worker,
+                catalog,
+                class,
+                packed_indices,
+                worker.config.limits.prefill_chunk_size,
+                joiner_active.then_some(joiner_cap),
+                ready_lanes,
+                ready_tokens,
+                max_all_prefill_lanes,
+                max_all_prefill_tokens,
+                has_any_prefill_spans,
+            );
+            if let Some(result) = selected {
+                return Some(result);
             }
         }
     }
@@ -8832,6 +9283,953 @@ mod tests {
         // Adaptive mode (fixed_width = None) selects the tightest covering width.
         assert_eq!(best_speculative_graph(&catalog, 1, 1, 1, None), Some(0));
         assert_eq!(best_speculative_graph(&catalog, 1, 2, 2, None), Some(1));
+    }
+
+    #[test]
+    fn measured_packed_prefill_selector_avoids_superlinear_and_half_empty_cliffs() {
+        use crate::scheduler::CostFreshness;
+        const MS: u64 = 1_000_000;
+        let single_49ms = |_: usize| Some(49 * MS);
+        let cand = |graph_index,
+                    batch_capacity,
+                    packed_token_capacity,
+                    lanes,
+                    work_tokens,
+                    duration_ns,
+                    freshness| {
+            PackedPrefillCandidateScore {
+                graph_index,
+                batch_capacity,
+                packed_token_capacity,
+                lanes,
+                work_tokens,
+                duration_ns,
+                freshness,
+            }
+        };
+
+        // 1. Cold start (all unmeasured): preserves capacity-covering fallback.
+        let cold_9_suffixes = [
+            cand(0, 4, 512, 4, 124, 0, CostFreshness::Unknown),
+            cand(1, 8, 1024, 8, 248, 0, CostFreshness::Unknown),
+            cand(2, 16, 2048, 9, 279, 0, CostFreshness::Unknown),
+            cand(3, 32, 4096, 9, 279, 0, CostFreshness::Unknown),
+        ];
+        assert_eq!(
+            select_packed_prefill_candidate_index(&cold_9_suffixes, 9, 279, 279, single_49ms),
+            Some(2)
+        );
+
+        // 1b. Covering-first probe (C64 opening after small warm-up): when 4x512 is measured
+        //     and both 8x1024 and covering 16x2048 are unmeasured on 16 lanes, probe 16x2048
+        //     first so opening bursts clear in one wave rather than splitting across probes.
+        let opening_16_suffixes = [
+            cand(0, 4, 512, 4, 124, 63 * MS, CostFreshness::Fresh),
+            cand(1, 8, 1024, 8, 248, 0, CostFreshness::Unknown),
+            cand(2, 16, 2048, 16, 496, 0, CostFreshness::Unknown),
+            cand(3, 32, 4096, 16, 496, 0, CostFreshness::Unknown),
+        ];
+        assert_eq!(
+            select_packed_prefill_candidate_index(&opening_16_suffixes, 16, 496, 496, single_49ms),
+            Some(2),
+            "must probe unmeasured covering cold_pos (16x2048) before smaller 8x1024"
+        );
+
+        // 2. Partial measurement once cold_pos (16x2048) is measured explores smallest unmeasured
+        //    non-dominated shape (8x1024) and skips strictly dominated oversized shapes
+        //    (4x4096 dominated by 4x512; 32x4096 dominated by 16x2048).
+        let partial_9_suffixes = [
+            cand(0, 4, 512, 4, 124, 63 * MS, CostFreshness::Fresh),
+            cand(1, 8, 1024, 8, 248, 0, CostFreshness::Unknown),
+            cand(2, 16, 2048, 9, 279, 165 * MS, CostFreshness::Fresh),
+            cand(3, 4, 4096, 4, 124, 0, CostFreshness::Unknown),
+            cand(4, 32, 4096, 9, 279, 0, CostFreshness::Unknown),
+        ];
+        assert_eq!(
+            select_packed_prefill_candidate_index(&partial_9_suffixes, 9, 279, 279, single_49ms),
+            Some(1),
+            "must probe unmeasured non-dominated 8x1024"
+        );
+        // Once 8x1024 is measured too, dominated unmeasured 4x4096 and 32x4096 are NOT probed,
+        // and 8x1024 (95ms + 49ms tail = 144ms) beats half-empty 16x2048 (165ms) and 4x512 (175ms).
+        let measured_9_suffixes = [
+            cand(0, 4, 512, 4, 124, 63 * MS, CostFreshness::Fresh),
+            cand(1, 8, 1024, 8, 248, 95 * MS, CostFreshness::Fresh),
+            cand(2, 16, 2048, 9, 279, 165 * MS, CostFreshness::Fresh),
+            cand(3, 4, 4096, 4, 124, 0, CostFreshness::Unknown),
+            cand(4, 32, 4096, 9, 279, 0, CostFreshness::Unknown),
+        ];
+        assert_eq!(
+            select_packed_prefill_candidate_index(&measured_9_suffixes, 9, 279, 279, single_49ms),
+            Some(1)
+        );
+
+        // 3a. 5 short suffixes (31 tok each): total drain time picks 8x1024 (95ms in 1 wave)
+        //     over 4x512 (63ms + 49ms orphan wave = 112ms across 2 waves).
+        let measured_5_suffixes = [
+            cand(0, 4, 512, 4, 124, 63 * MS, CostFreshness::Fresh),
+            cand(1, 8, 1024, 5, 155, 95 * MS, CostFreshness::Fresh),
+            cand(2, 16, 2048, 5, 155, 165 * MS, CostFreshness::Fresh),
+        ];
+        assert_eq!(
+            select_packed_prefill_candidate_index(&measured_5_suffixes, 5, 155, 155, single_49ms),
+            Some(1),
+            "total drain time must prefer single-wave 8x1024 (95ms) over 4x512 + orphan (112ms)"
+        );
+
+        // 3b. 5 short suffixes with a real half-empty cliff (8x1024 = 165ms vs 4x512 = 60ms):
+        //     4x512 (60 + 49 = 109ms) still beats 8x1024 (165ms).
+        let cliff_5_suffixes = [
+            cand(0, 4, 512, 4, 124, 60 * MS, CostFreshness::Fresh),
+            cand(1, 8, 1024, 5, 155, 165 * MS, CostFreshness::Fresh),
+        ];
+        assert_eq!(
+            select_packed_prefill_candidate_index(&cliff_5_suffixes, 5, 155, 155, single_49ms),
+            Some(0),
+            "4x512 + orphan (109ms) must still beat cliffed 8x1024 (165ms)"
+        );
+
+        // 4. Full 16 short suffixes: 16x2048 (165ms) beats 8x1024 (190ms) and 4x512 (252ms).
+        let measured_16_suffixes = [
+            cand(0, 4, 512, 4, 124, 63 * MS, CostFreshness::Fresh),
+            cand(1, 8, 1024, 8, 248, 95 * MS, CostFreshness::Fresh),
+            cand(2, 16, 2048, 16, 496, 165 * MS, CostFreshness::Fresh),
+        ];
+        assert_eq!(
+            select_packed_prefill_candidate_index(&measured_16_suffixes, 16, 496, 496, single_49ms),
+            Some(2)
+        );
+
+        // 5. Superlinear 32x4096 (619 ms) vs 16x2048 (165 ms) on 32 x 128 tok burst:
+        //    16x2048 (2 * 165 = 330ms) beats 32x4096 (619ms).
+        let burst_32 = [
+            cand(0, 4, 512, 4, 512, 63 * MS, CostFreshness::Fresh),
+            cand(1, 8, 1024, 8, 1024, 95 * MS, CostFreshness::Fresh),
+            cand(2, 16, 2048, 16, 2048, 165 * MS, CostFreshness::Fresh),
+            cand(3, 4, 4096, 4, 512, 270 * MS, CostFreshness::Fresh),
+            cand(4, 32, 4096, 32, 4096, 619 * MS, CostFreshness::Fresh),
+        ];
+        assert_eq!(
+            select_packed_prefill_candidate_index(&burst_32, 32, 4096, 4096, single_49ms),
+            Some(2)
+        );
+
+        // 6. 4 long cold prompts (4 x 1024 tok): 4x4096 (270ms) beats 16x2048 (330ms) and 32x4096 (619ms).
+        let four_long = [
+            cand(0, 4, 512, 4, 512, 63 * MS, CostFreshness::Fresh),
+            cand(1, 8, 1024, 4, 1024, 95 * MS, CostFreshness::Fresh),
+            cand(2, 16, 2048, 4, 2048, 165 * MS, CostFreshness::Fresh),
+            cand(3, 4, 4096, 4, 4096, 270 * MS, CostFreshness::Fresh),
+            cand(4, 32, 4096, 4, 4096, 619 * MS, CostFreshness::Fresh),
+        ];
+        assert_eq!(
+            select_packed_prefill_candidate_index(&four_long, 4, 4096, 4096, single_49ms),
+            Some(3)
+        );
+
+        // 7. Package with fast 32x4096 (220 ms): 32x4096 (220ms) beats 16x2048 (330ms).
+        let mut fast_32 = burst_32;
+        fast_32[4].duration_ns = 220 * MS;
+        assert_eq!(
+            select_packed_prefill_candidate_index(&fast_32, 32, 4096, 4096, single_49ms),
+            Some(4)
+        );
+
+        // 8. Stale outlier recovery: a stale smaller graph with inflated duration >= a larger
+        //    graph is refreshed once stale, whereas a legitimately slow stale large graph is not.
+        let stale_polluted_small = [
+            cand(0, 4, 512, 4, 124, 170 * MS, CostFreshness::Stale),
+            cand(1, 8, 1024, 8, 248, 95 * MS, CostFreshness::Fresh),
+            cand(2, 16, 2048, 9, 279, 165 * MS, CostFreshness::Fresh),
+        ];
+        assert_eq!(
+            select_packed_prefill_candidate_index(
+                &stale_polluted_small,
+                9,
+                279,
+                279,
+                single_49ms
+            ),
+            Some(0)
+        );
+
+        let mut stale_legit_large = burst_32;
+        stale_legit_large[4].freshness = CostFreshness::Stale;
+        assert_eq!(
+            select_packed_prefill_candidate_index(&stale_legit_large, 32, 4096, 4096, single_49ms),
+            Some(2),
+            "legitimately slow stale 32x4096 must not trigger unnecessary re-probe"
+        );
+    }
+
+    #[test]
+    fn select_wide_prefill_for_class_uses_scheduler_measured_packed_costs() {
+        let (mut config, mut manifest, frontend) = dp_ep_test_config_and_manifest();
+        config.limits.request_slots = 32;
+        config.limits.max_active = 32;
+        config.limits.pages = 512;
+        let base_packed = manifest
+            .graphs
+            .iter()
+            .find(|g| g.name == "terminal_packed_prefill4x256")
+            .unwrap()
+            .clone();
+        let base_packed_sem = config
+            .contract
+            .graphs
+            .iter()
+            .find(|g| g.graph == "terminal_packed_prefill4x256")
+            .unwrap()
+            .clone();
+        manifest.graphs.retain(|g| {
+            !g.name.starts_with("narrow-") && !(g.kind.is_prefill() && g.batch_capacity >= 2)
+        });
+        config
+            .contract
+            .graphs
+            .retain(|g| manifest.graphs.iter().any(|mg| mg.name == g.graph));
+        for (name, batch, packed) in [
+            ("terminal_packed_prefill2x64", 2usize, 64usize),
+            ("terminal_packed_prefill4x128", 4, 128),
+            ("terminal_packed_prefill8x256", 8, 256),
+        ] {
+            let mut g = base_packed.clone();
+            g.name = name.to_string();
+            g.batch_capacity = batch;
+            g.token_capacity = packed;
+            g.packed_token_capacity = packed;
+            manifest.graphs.push(g);
+            let mut cg = base_packed_sem.clone();
+            cg.graph = name.to_string();
+            config.contract.graphs.push(cg);
+        }
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let idx_2x64 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_packed_prefill2x64")
+            .unwrap();
+        let idx_4x128 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_packed_prefill4x128")
+            .unwrap();
+        let idx_8x256 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_packed_prefill8x256")
+            .unwrap();
+
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(32);
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 32);
+
+        let mut gens = Vec::new();
+        let mut fence = 1u64;
+        let mut next_seed = 1u32;
+        let admit_and_init = |worker: &mut Worker<'_>,
+                              tx: &mpsc::SyncSender<Vec<Incoming>>,
+                              router: &Arc<DpRouter>,
+                              metrics: &Arc<super::super::super::metrics::Metrics>,
+                              gens: &mut Vec<crate::server::runtime::Generation>,
+                              fence: &mut u64,
+                              next_seed: &mut u32,
+                              count: usize| {
+            let mut batch = Vec::with_capacity(count);
+            for _ in 0..count {
+                let seed = *next_seed;
+                *next_seed += 1;
+                let prompt: Vec<u32> = (0..16).map(|k| 100 + seed * 32 + k).collect();
+                let p = plain_prompt(prompt, 8, None);
+                let (_, guard) = router.route(&p.tokens);
+                let (inc, gen_rx) = make_incoming(p, metrics.clone(), guard);
+                gens.push(gen_rx);
+                batch.push(inc);
+            }
+            tx.send(batch).unwrap();
+            let _ = worker.admit().unwrap();
+            while let Some(init_plan) = worker.scheduler.plan_rank_local() {
+                let f = *fence;
+                *fence += 1;
+                worker.scheduler.commit(&init_plan, crate::cache::Fence(f)).unwrap();
+                let mut records =
+                    vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+                for lane in &init_plan.lanes {
+                    let req = worker.scheduler.request(lane.request).unwrap();
+                    records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: f as i64,
+                        consumed_tokens: req.consumed_tokens as i64,
+                        generated_tokens: req.generated_tokens as i64,
+                        token_id: -1,
+                        status: 1,
+                        ..Default::default()
+                    };
+                }
+                let mut timing = crate::execution::ExecutionTiming::default();
+                timing.gpu_ns[0] = Some(100_000);
+                worker
+                    .scheduler
+                    .complete(crate::cache::Fence(f), &records, timing)
+                    .unwrap();
+            }
+        };
+
+        // Admit 5 short-suffix requests (16 tokens each = 80 total).
+        admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut next_seed, 5);
+
+        // Before measurement: cold capacity fallback picks 8x256 covering 5 lanes.
+        let summary = worker.scheduler.dp_ep_ready_summary();
+        assert_eq!(summary.ready_prefill_lanes, 5);
+        let (cold_prop, _) = select_wide_prefill_for_class(
+            &worker,
+            &catalog,
+            summary,
+            crate::execution::CollectiveClass::FullMainOnly,
+        )
+        .unwrap();
+        assert_eq!(cold_prop.graph_index, idx_8x256);
+
+        // Observe real GPU durations for all three packed shapes:
+        // 2x64 = 50ms (32/50=0.64), 4x128 = 60ms (64/60=1.07), 8x256 = 165ms (80/165=0.48).
+        for (batch, packed, dur_ms) in [(2usize, 64usize, 50u64), (4, 128, 60), (8, 256, 165)] {
+            let need = batch
+                .min(5)
+                .saturating_sub(worker.scheduler.dp_ep_ready_summary().ready_prefill_lanes);
+            if need > 0 {
+                admit_and_init(
+                    &mut worker,
+                    &tx,
+                    &router,
+                    &metrics,
+                    &mut gens,
+                    &mut fence,
+                    &mut next_seed,
+                    need,
+                );
+            }
+            let plan = worker
+                .scheduler
+                .plan_packed_prefill(GraphKind::TerminalPrefill, batch, packed, packed)
+                .unwrap();
+            let f = fence;
+            fence += 1;
+            worker.scheduler.commit(&plan, crate::cache::Fence(f)).unwrap();
+            let mut records =
+                vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+            for lane in &plan.lanes {
+                records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: f as i64,
+                    consumed_tokens: (lane.start_position + lane.tokens as u64) as i64,
+                    generated_tokens: 1,
+                    token_id: 7,
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            let mut timing = crate::execution::ExecutionTiming::default();
+            timing.gpu_ns[0] = Some(dur_ms * 1_000_000);
+            worker
+                .scheduler
+                .complete(crate::cache::Fence(f), &records, timing)
+                .unwrap();
+        }
+
+        // Admit 5 fresh 16-token prefill lanes and verify measured costs select 4x256 over 8x512.
+        let fresh_needed =
+            5usize.saturating_sub(worker.scheduler.dp_ep_ready_summary().ready_prefill_lanes);
+        if fresh_needed > 0 {
+            admit_and_init(
+                &mut worker,
+                &tx,
+                &router,
+                &metrics,
+                &mut gens,
+                &mut fence,
+                &mut next_seed,
+                fresh_needed,
+            );
+        }
+        let measured_summary = worker.scheduler.dp_ep_ready_summary();
+        assert_eq!(measured_summary.ready_prefill_lanes, 5);
+        let (measured_prop, _) = select_wide_prefill_for_class(
+            &worker,
+            &catalog,
+            measured_summary,
+            crate::execution::CollectiveClass::FullMainOnly,
+        )
+        .unwrap();
+        assert_eq!(
+            measured_prop.graph_index, idx_4x128,
+            "measured costs must pick 4x128 (64/60ms=1.07 tok/ms) over half-empty 8x256 (80/165ms=0.48) and 2x64 (32/50ms=0.64)"
+        );
+        assert_ne!(measured_prop.graph_index, idx_2x64);
+    }
+
+    #[test]
+    fn packed_prefill_exact_pareto_pruning_cuts_plan_calls_with_identical_selection() {
+        let (mut config, mut manifest, frontend) = dp_ep_test_config_and_manifest();
+        config.limits.request_slots = 32;
+        config.limits.max_active = 32;
+        config.limits.pages = 1024;
+        let base_packed = manifest
+            .graphs
+            .iter()
+            .find(|g| g.name == "terminal_packed_prefill4x256")
+            .unwrap()
+            .clone();
+        let base_packed_sem = config
+            .contract
+            .graphs
+            .iter()
+            .find(|g| g.graph == "terminal_packed_prefill4x256")
+            .unwrap()
+            .clone();
+        manifest.graphs.retain(|g| {
+            !g.name.starts_with("narrow-") && !(g.kind.is_prefill() && g.batch_capacity >= 2)
+        });
+        config
+            .contract
+            .graphs
+            .retain(|g| manifest.graphs.iter().any(|mg| mg.name == g.graph));
+
+        let shapes = [
+            ("terminal_packed_prefill2x64", 2usize, 64usize, 40u64),
+            ("terminal_packed_prefill2x128", 2, 128, 55),
+            ("terminal_packed_prefill4x128", 4, 128, 60),
+            ("terminal_packed_prefill4x256", 4, 256, 85),
+            ("terminal_packed_prefill8x128", 8, 128, 140),
+            ("terminal_packed_prefill8x256", 8, 256, 210),
+        ];
+        for &(name, batch, packed, _) in &shapes {
+            let mut g = base_packed.clone();
+            g.name = name.to_string();
+            g.batch_capacity = batch;
+            g.token_capacity = packed;
+            g.packed_token_capacity = packed;
+            manifest.graphs.push(g);
+            let mut cg = base_packed_sem.clone();
+            cg.graph = name.to_string();
+            config.contract.graphs.push(cg);
+        }
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let packed_indices =
+            catalog.packed_prefill_indices_for_class(crate::execution::CollectiveClass::FullMainOnly);
+        assert_eq!(packed_indices.len(), 6);
+
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 64);
+
+        let mut gens = Vec::new();
+        let mut fence = 1u64;
+        let mut next_seed = 1u32;
+        let admit_and_init = |worker: &mut Worker<'_>,
+                              tx: &mpsc::SyncSender<Vec<Incoming>>,
+                              router: &Arc<DpRouter>,
+                              metrics: &Arc<super::super::super::metrics::Metrics>,
+                              gens: &mut Vec<crate::server::runtime::Generation>,
+                              fence: &mut u64,
+                              next_seed: &mut u32,
+                              count: usize,
+                              prompt_len: usize| {
+            let mut batch = Vec::with_capacity(count);
+            for _ in 0..count {
+                let seed = *next_seed;
+                *next_seed += 1;
+                let prompt: Vec<u32> = (0..prompt_len as u32)
+                    .map(|k| 200 + seed * 64 + k)
+                    .collect();
+                let p = plain_prompt(prompt, 8, None);
+                let (_, guard) = router.route(&p.tokens);
+                let (inc, gen_rx) = make_incoming(p, metrics.clone(), guard);
+                gens.push(gen_rx);
+                batch.push(inc);
+            }
+            tx.send(batch).unwrap();
+            let _ = worker.admit().unwrap();
+            while let Some(init_plan) = worker.scheduler.plan_rank_local() {
+                let f = *fence;
+                *fence += 1;
+                worker.scheduler.commit(&init_plan, crate::cache::Fence(f)).unwrap();
+                let mut records =
+                    vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+                for lane in &init_plan.lanes {
+                    let req = worker.scheduler.request(lane.request).unwrap();
+                    records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: f as i64,
+                        consumed_tokens: req.consumed_tokens as i64,
+                        generated_tokens: req.generated_tokens as i64,
+                        token_id: -1,
+                        status: 1,
+                        ..Default::default()
+                    };
+                }
+                let mut timing = crate::execution::ExecutionTiming::default();
+                timing.gpu_ns[0] = Some(100_000);
+                worker
+                    .scheduler
+                    .complete(crate::cache::Fence(f), &records, timing)
+                    .unwrap();
+            }
+        };
+
+        let exhaustive_oracle =
+            |worker: &Worker<'_>, ready_lanes: usize, target_packed: usize, ready_tokens: usize| {
+                let mut entries = Vec::new();
+                let mut scores = Vec::new();
+                for &idx in packed_indices {
+                    let info = &catalog.graphs[idx];
+                    if let Some(plan) = worker.scheduler.plan_packed_prefill(
+                        info.kind,
+                        info.batch_capacity,
+                        info.token_capacity,
+                        info.packed_token_capacity,
+                    ) && plan.lanes.len() >= 2
+                    {
+                        let work_tokens: usize = plan.lanes.iter().map(|l| l.tokens).sum();
+                        if work_tokens > 0 {
+                            scores.push(PackedPrefillCandidateScore {
+                                graph_index: info.index,
+                                batch_capacity: info.batch_capacity,
+                                packed_token_capacity: info.packed_token_capacity,
+                                lanes: plan.lanes.len(),
+                                work_tokens,
+                                duration_ns: plan.estimated_duration_ns(),
+                                freshness: plan.cost_freshness(),
+                            });
+                            entries.push((info.index, plan.lanes.len(), work_tokens));
+                        }
+                    }
+                }
+                let single_indices = catalog.single_prefill_indices_for_class(
+                    crate::execution::CollectiveClass::FullMainOnly,
+                );
+                let single_tail_ns = |tokens: usize| -> Option<u64> {
+                    let g = single_indices
+                        .iter()
+                        .map(|&idx| &catalog.graphs[idx])
+                        .find(|g| g.token_capacity >= tokens)
+                        .or_else(|| single_indices.last().map(|&idx| &catalog.graphs[idx]))?;
+                    worker
+                        .scheduler
+                        .single_prefill_duration_ns(g.kind, g.token_capacity)
+                };
+                select_packed_prefill_candidate_index(
+                    &scores,
+                    ready_lanes,
+                    target_packed,
+                    ready_tokens,
+                    single_tail_ns,
+                )
+                .map(|pos| entries[pos])
+            };
+
+        let check_pruned_matches = |worker: &Worker<'_>, max_expected_calls: usize, label: &str| {
+            let summary = worker.scheduler.dp_ep_ready_summary();
+            let ready_lanes =
+                summary.ready_terminal_prefill_lanes + summary.ready_encoder_prefill_lanes;
+            let ready_tokens =
+                summary.ready_terminal_prefill_tokens + summary.ready_encoder_prefill_tokens;
+            let target_packed = ready_tokens.min(worker.config.limits.prefill_chunk_size);
+            let (selected, plan_calls) = select_wide_packed_prefill_pass(
+                worker,
+                &catalog,
+                crate::execution::CollectiveClass::FullMainOnly,
+                packed_indices,
+                worker.config.limits.prefill_chunk_size,
+                None,
+                ready_lanes,
+                ready_tokens,
+                ready_lanes,
+                ready_tokens,
+                worker.scheduler.has_any_prefill_spans(),
+            );
+            let got = selected.map(|(p, _)| (p.graph_index, p.lanes, p.work_tokens));
+            let expected = exhaustive_oracle(worker, ready_lanes, target_packed, ready_tokens);
+            assert_eq!(got, expected, "{label}: pruned selection must match exhaustive oracle");
+            assert!(
+                plan_calls <= max_expected_calls,
+                "{label}: expected <= {max_expected_calls} plan_packed_prefill calls, got {plan_calls}"
+            );
+        };
+
+        // 1. Pure cold start with 2 short requests: 2x32 covers (2, 24), pruning all 5 larger shapes.
+        admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut next_seed, 2, 12);
+        check_pruned_matches(&worker, 1, "cold 2 short suffixes");
+
+        // Record real GPU durations for all 6 packed shapes.
+        for &(_, batch, packed, dur_ms) in &shapes {
+            let need = batch.saturating_sub(worker.scheduler.dp_ep_ready_summary().ready_prefill_lanes);
+            if need > 0 {
+                admit_and_init(
+                    &mut worker,
+                    &tx,
+                    &router,
+                    &metrics,
+                    &mut gens,
+                    &mut fence,
+                    &mut next_seed,
+                    need,
+                    12,
+                );
+            }
+            let plan = worker
+                .scheduler
+                .plan_packed_prefill(GraphKind::TerminalPrefill, batch, packed, packed)
+                .unwrap();
+            let f = fence;
+            fence += 1;
+            worker.scheduler.commit(&plan, crate::cache::Fence(f)).unwrap();
+            let mut records =
+                vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+            for lane in &plan.lanes {
+                records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: f as i64,
+                    consumed_tokens: (lane.start_position + lane.tokens as u64) as i64,
+                    generated_tokens: 1,
+                    token_id: 7,
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            let mut timing = crate::execution::ExecutionTiming::default();
+            timing.gpu_ns[0] = Some(dur_ms * 1_000_000);
+            worker
+                .scheduler
+                .complete(crate::cache::Fence(f), &records, timing)
+                .unwrap();
+        }
+
+        // 2. Measured 2 short suffixes: 2x32 covers all ready work -> 1/6 plan calls.
+        let need_2 = 2usize.saturating_sub(worker.scheduler.dp_ep_ready_summary().ready_prefill_lanes);
+        if need_2 > 0 {
+            admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut next_seed, need_2, 12);
+        }
+        check_pruned_matches(&worker, 1, "measured 2 short suffixes");
+
+        // 3. Measured 4 short suffixes: plans 2x32, skips 2x64 (batch-limited), plans 4x64
+        //    (covers all 4 lanes), skips 4x128/8x128/8x256 -> 2/6 plan calls.
+        let need_4 = 4usize.saturating_sub(worker.scheduler.dp_ep_ready_summary().ready_prefill_lanes);
+        if need_4 > 0 {
+            admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut next_seed, need_4, 12);
+        }
+        check_pruned_matches(&worker, 2, "measured 4 short suffixes");
+
+        // 4. Measured 10 short suffixes: plans 2x32, 4x64, 8x128 and skips all 3 duplicate-batch
+        //    wider buckets (2x64, 4x128, 8x256) -> 3/6 plan calls.
+        let need_10 = 10usize.saturating_sub(worker.scheduler.dp_ep_ready_summary().ready_prefill_lanes);
+        if need_10 > 0 {
+            admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut next_seed, need_10, 12);
+        }
+        check_pruned_matches(&worker, 3, "measured 10 short suffixes");
+
+        // 5. Stale outlier witness preservation: when a smaller shape is stale with duration >=
+        //    a larger candidate, the larger candidate is NOT pruned so stale recovery triggers.
+        let stale_prev = [PlannedPackedMeta {
+            kind: GraphKind::TerminalPrefill,
+            score: PackedPrefillCandidateScore {
+                graph_index: 0,
+                batch_capacity: 4,
+                packed_token_capacity: 128,
+                lanes: 4,
+                work_tokens: 64,
+                duration_ns: 150_000_000,
+                freshness: crate::scheduler::CostFreshness::Stale,
+            },
+            lanes: 4,
+            max_lane_tokens: 16,
+            lane_limit: 128,
+            non_terminal: false,
+            packed_non_terminal: false,
+        }];
+        let faster_larger = PackedCandidateProbe {
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 8,
+            packed_token_capacity: 256,
+            duration_ns: 140_000_000,
+            non_terminal: false,
+            packed_non_terminal: false,
+        };
+        assert!(
+            !is_packed_prefill_candidate_prunable(
+                &stale_prev,
+                faster_larger,
+                4,
+                64,
+                256,
+                None,
+                4,
+                64,
+                false,
+            ),
+            "larger faster shape must not be pruned when smaller shape is a stale outlier"
+        );
+    }
+
+    #[test]
+    fn joiner_cap_filters_packed_prefill_by_live_work_tokens_not_static_capacity() {
+        let (mut config, mut manifest, frontend) = dp_ep_test_config_and_manifest();
+        config.limits.request_slots = 32;
+        config.limits.max_active = 32;
+        config.limits.pages = 1024;
+        let base_packed = manifest
+            .graphs
+            .iter()
+            .find(|g| g.name == "terminal_packed_prefill4x256")
+            .unwrap()
+            .clone();
+        let base_packed_sem = config
+            .contract
+            .graphs
+            .iter()
+            .find(|g| g.graph == "terminal_packed_prefill4x256")
+            .unwrap()
+            .clone();
+        manifest.graphs.retain(|g| {
+            !g.name.starts_with("narrow-") && !(g.kind.is_prefill() && g.batch_capacity >= 2)
+        });
+        config
+            .contract
+            .graphs
+            .retain(|g| manifest.graphs.iter().any(|mg| mg.name == g.graph));
+
+        // Catalog mirrors 4x512 / 16x2048 / 32x4096 scaled by 1/16:
+        // 4x128 fits static joiner_cap = 128, while 8x256 exceeds static cap (256 > 128)
+        // yet carries <= 128 live work tokens for short warm suffixes (8 x 12 = 96 <= 128).
+        for (name, batch, packed) in [
+            ("terminal_packed_prefill4x128", 4usize, 128usize),
+            ("terminal_packed_prefill8x256", 8, 256),
+        ] {
+            let mut g = base_packed.clone();
+            g.name = name.to_string();
+            g.batch_capacity = batch;
+            g.token_capacity = packed;
+            g.packed_token_capacity = packed;
+            manifest.graphs.push(g);
+            let mut cg = base_packed_sem.clone();
+            cg.graph = name.to_string();
+            config.contract.graphs.push(cg);
+        }
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let packed_indices =
+            catalog.packed_prefill_indices_for_class(crate::execution::CollectiveClass::FullMainOnly);
+        let idx_4x128 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_packed_prefill4x128")
+            .unwrap();
+        let idx_8x256 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_packed_prefill8x256")
+            .unwrap();
+
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 64);
+
+        let mut gens = Vec::new();
+        let mut fence = 1u64;
+        let mut next_seed = 1u32;
+        let admit_and_init = |worker: &mut Worker<'_>,
+                              tx: &mpsc::SyncSender<Vec<Incoming>>,
+                              router: &Arc<DpRouter>,
+                              metrics: &Arc<super::super::super::metrics::Metrics>,
+                              gens: &mut Vec<crate::server::runtime::Generation>,
+                              fence: &mut u64,
+                              next_seed: &mut u32,
+                              count: usize,
+                              prompt_len: usize| {
+            let mut batch = Vec::with_capacity(count);
+            for _ in 0..count {
+                let seed = *next_seed;
+                *next_seed += 1;
+                let prompt: Vec<u32> = (0..prompt_len as u32)
+                    .map(|k| 300 + seed * 64 + k)
+                    .collect();
+                let p = plain_prompt(prompt, 8, None);
+                let (_, guard) = router.route(&p.tokens);
+                let (inc, gen_rx) = make_incoming(p, metrics.clone(), guard);
+                gens.push(gen_rx);
+                batch.push(inc);
+            }
+            tx.send(batch).unwrap();
+            let _ = worker.admit().unwrap();
+            while let Some(init_plan) = worker.scheduler.plan_rank_local() {
+                let f = *fence;
+                *fence += 1;
+                worker.scheduler.commit(&init_plan, crate::cache::Fence(f)).unwrap();
+                let mut records =
+                    vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+                for lane in &init_plan.lanes {
+                    let req = worker.scheduler.request(lane.request).unwrap();
+                    records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: f as i64,
+                        consumed_tokens: req.consumed_tokens as i64,
+                        generated_tokens: req.generated_tokens as i64,
+                        token_id: -1,
+                        status: 1,
+                        ..Default::default()
+                    };
+                }
+                let mut timing = crate::execution::ExecutionTiming::default();
+                timing.gpu_ns[0] = Some(100_000);
+                worker
+                    .scheduler
+                    .complete(crate::cache::Fence(f), &records, timing)
+                    .unwrap();
+            }
+        };
+
+        // Measure 4x128 = 60ms and 8x256 = 80ms (so 8x256 wins work/dur whenever allowed).
+        for (batch, packed, dur_ms) in [(4usize, 128usize, 60u64), (8, 256, 80)] {
+            let need = batch.saturating_sub(worker.scheduler.dp_ep_ready_summary().ready_prefill_lanes);
+            if need > 0 {
+                admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut next_seed, need, 12);
+            }
+            let plan = worker
+                .scheduler
+                .plan_packed_prefill(GraphKind::TerminalPrefill, batch, packed, packed)
+                .unwrap();
+            let f = fence;
+            fence += 1;
+            worker.scheduler.commit(&plan, crate::cache::Fence(f)).unwrap();
+            let mut records =
+                vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+            for lane in &plan.lanes {
+                records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: f as i64,
+                    consumed_tokens: (lane.start_position + lane.tokens as u64) as i64,
+                    generated_tokens: 1,
+                    token_id: 7,
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            let mut timing = crate::execution::ExecutionTiming::default();
+            timing.gpu_ns[0] = Some(dur_ms * 1_000_000);
+            worker
+                .scheduler
+                .complete(crate::cache::Fence(f), &records, timing)
+                .unwrap();
+        }
+
+        // 1. Short warm suffixes (8 x 12 = 96 <= joiner_cap 128): 8x256 passes even though
+        //    its static packed_token_capacity (256) exceeds joiner_cap (128).
+        admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut next_seed, 8, 12);
+        let summary_short = worker.scheduler.dp_ep_ready_summary();
+        let ready_lanes =
+            summary_short.ready_terminal_prefill_lanes + summary_short.ready_encoder_prefill_lanes;
+        let ready_tokens =
+            summary_short.ready_terminal_prefill_tokens + summary_short.ready_encoder_prefill_tokens;
+        let (short_sel, _) = select_wide_packed_prefill_pass(
+            &worker,
+            &catalog,
+            crate::execution::CollectiveClass::FullMainOnly,
+            packed_indices,
+            worker.config.limits.prefill_chunk_size,
+            Some(128),
+            ready_lanes,
+            ready_tokens,
+            ready_lanes,
+            ready_tokens,
+            worker.scheduler.has_any_prefill_spans(),
+        );
+        let (short_prop, short_plan) = short_sel.unwrap();
+        assert_eq!(short_prop.graph_index, idx_8x256);
+        assert_eq!(short_prop.lanes, 8);
+        assert_eq!(short_prop.work_tokens, 96);
+
+        // Drain the 8 short requests so we can admit 8 longer (32-token) requests cleanly.
+        let f = fence;
+        fence += 1;
+        worker.scheduler.commit(&short_plan, crate::cache::Fence(f)).unwrap();
+        let mut records =
+            vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+        for lane in &short_plan.lanes {
+            records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: f as i64,
+                consumed_tokens: (lane.start_position + lane.tokens as u64) as i64,
+                generated_tokens: 1,
+                token_id: 7,
+                status: 1,
+                ..Default::default()
+            };
+        }
+        let mut timing = crate::execution::ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(80_000_000);
+        worker
+            .scheduler
+            .complete(crate::cache::Fence(f), &records, timing)
+            .unwrap();
+
+        // 2. Longer burst (8 x 32 = 256 > joiner_cap 128): 8x256 packs 256 > 128 so the
+        //    live work-token joiner cap restricts selection to 4x128 (128 <= 128).
+        admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut next_seed, 8, 32);
+        let summary_long = worker.scheduler.dp_ep_ready_summary();
+        let ready_lanes_l =
+            summary_long.ready_terminal_prefill_lanes + summary_long.ready_encoder_prefill_lanes;
+        let ready_tokens_l =
+            summary_long.ready_terminal_prefill_tokens + summary_long.ready_encoder_prefill_tokens;
+        let (long_sel, _) = select_wide_packed_prefill_pass(
+            &worker,
+            &catalog,
+            crate::execution::CollectiveClass::FullMainOnly,
+            packed_indices,
+            worker.config.limits.prefill_chunk_size,
+            Some(128),
+            ready_lanes_l,
+            ready_tokens_l,
+            ready_lanes_l,
+            ready_tokens_l,
+            worker.scheduler.has_any_prefill_spans(),
+        );
+        let (long_prop, _) = long_sel.unwrap();
+        assert_eq!(
+            long_prop.graph_index, idx_4x128,
+            "live work_tokens (256) exceeding joiner_cap (128) must still pick 4x128"
+        );
+        assert_eq!(long_prop.work_tokens, 128);
     }
 
     #[test]
