@@ -1512,6 +1512,7 @@ impl RequestScheduler {
             &mut other.packed_prefill_catalog,
         );
         std::mem::swap(&mut self.mixed_catalog, &mut other.mixed_catalog);
+        other.costs.copy_missing_maintenance_from(&self.costs);
         std::mem::swap(&mut self.costs, &mut other.costs);
         self.costs
             .advance_to(self.now_ns, self.policy.estimate_ttl_ns);

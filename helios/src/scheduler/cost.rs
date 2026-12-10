@@ -706,6 +706,7 @@ pub(super) struct ActionCosts {
     mixed_context_slopes: Vec<MixedContextSlope>,
     measured_decode_count: usize,
     measured_ordinary_prefill_count: usize,
+    measured_packed_prefill_count: usize,
     measured_scored_prefill_count: usize,
     ordinary_cold_seed: ColdSeedState,
     scored_cold_seed: ColdSeedState,
@@ -929,6 +930,128 @@ impl ActionCosts {
         self.prefill_entry(kind, capacity).flatten()
     }
 
+    /// Fallback constant-rate predictor for an unmeasured solo prefill capacity derived
+    /// solely from already-measured packed prefill peers (`batch >= 2, packed > 0`).
+    ///
+    /// Returns `None` in O(1) when no packed prefill peer has been measured (leaving
+    /// solo-prefill pricing and cold-start behavior untouched) or for `ScoredPrefill`.
+    pub fn packed_prefill_predictor(
+        &self,
+        kind: GraphKind,
+        capacity: usize,
+    ) -> Option<PrefillPredictor> {
+        if capacity == 0 || self.measured_packed_prefill_count == 0 {
+            return None;
+        }
+        let sibling = match kind {
+            GraphKind::Prefill => Some(GraphKind::TerminalPrefill),
+            GraphKind::TerminalPrefill => Some(GraphKind::Prefill),
+            _ => return None,
+        };
+        let better = |same_kind: bool, ns: u64, cur_same: bool, cur_ns: u64| {
+            same_kind > cur_same || (same_kind == cur_same && ns < cur_ns)
+        };
+        let mut exact: Option<(bool, u64)> = None;
+        let mut lo: Option<(usize, bool, u64)> = None;
+        let mut hi: Option<(usize, bool, u64)> = None;
+        let mut decode_floor: Option<u64> = None;
+        for (key, estimate) in &self.entries {
+            if estimate.nanos == 0 {
+                continue;
+            }
+            if matches!(key.kind, GraphKind::Decode | GraphKind::Speculative) {
+                decode_floor = Some(decode_floor.map_or(estimate.nanos, |f| f.min(estimate.nanos)));
+                continue;
+            }
+            if key.batch < 2
+                || key.packed == 0
+                || (key.kind != kind && Some(key.kind) != sibling)
+            {
+                continue;
+            }
+            let same_kind = key.kind == kind;
+            let peer_cap = key.packed;
+            let ns = estimate.nanos;
+            if peer_cap == capacity {
+                if exact.is_none_or(|(cur_same, cur_ns)| better(same_kind, ns, cur_same, cur_ns)) {
+                    exact = Some((same_kind, ns));
+                }
+            } else if peer_cap > capacity {
+                if hi.is_none_or(|(c, cur_same, cur_ns)| {
+                    peer_cap < c || (peer_cap == c && better(same_kind, ns, cur_same, cur_ns))
+                }) {
+                    hi = Some((peer_cap, same_kind, ns));
+                }
+            } else if lo.is_none_or(|(c, cur_same, cur_ns)| {
+                peer_cap > c || (peer_cap == c && better(same_kind, ns, cur_same, cur_ns))
+            }) {
+                lo = Some((peer_cap, same_kind, ns));
+            }
+        }
+        let nanos = if let Some((_, t_exact)) = exact {
+            t_exact.max(1)
+        } else if let Some((c_hi, _, t_hi)) = hi {
+            match lo {
+                Some((c_lo, _, t_lo)) => {
+                    if t_hi <= t_lo {
+                        t_hi.max(1)
+                    } else {
+                        let span = (c_hi - c_lo) as u128;
+                        let offset = (capacity - c_lo) as u128;
+                        let interp = u128::from(t_lo) + (u128::from(t_hi - t_lo) * offset) / span;
+                        (interp.min(u128::from(u64::MAX)) as u64).max(1)
+                    }
+                }
+                None => {
+                    if let Some(floor) = decode_floor {
+                        let t_lo = floor.min(t_hi);
+                        if t_hi <= t_lo {
+                            t_hi.max(1)
+                        } else {
+                            let interp = u128::from(t_lo)
+                                + (u128::from(t_hi - t_lo) * capacity as u128) / c_hi as u128;
+                            (interp.min(u128::from(u64::MAX)) as u64).max(1)
+                        }
+                    } else {
+                        let scaled = (u128::from(t_hi) * capacity as u128) / c_hi as u128;
+                        (scaled.min(u128::from(u64::MAX)) as u64).max(1)
+                    }
+                }
+            }
+        } else if let Some((c_lo, _, t_lo)) = lo {
+            let scaled = (u128::from(t_lo) * capacity as u128) / c_lo as u128;
+            (scaled.min(u128::from(u64::MAX)) as u64).max(1)
+        } else {
+            return None;
+        };
+        Some(PrefillPredictor::constant(capacity, nanos))
+    }
+
+    /// Copies positive measured rank-local maintenance durations (`Snapshot`, `Restore`, `Init`)
+    /// from `source` into entries of `self` that are still unmeasured (`0`), so catalog swaps
+    /// (for example Narrow <-> Wide DP-EP transitions) do not lose shared maintenance timings.
+    #[cfg(feature = "server")]
+    pub(crate) fn copy_missing_maintenance_from(&mut self, source: &Self) {
+        for &(key, ref src) in &source.entries {
+            if src.nanos == 0
+                || !matches!(
+                    key.kind,
+                    GraphKind::Snapshot | GraphKind::Restore | GraphKind::Init
+                )
+            {
+                continue;
+            }
+            if let Some(&idx) = self.index.get(&key) {
+                let dst = &mut self.entries[idx].1;
+                if dst.nanos == 0 {
+                    dst.nanos = src.nanos;
+                    dst.observed_at_ns = src.observed_at_ns;
+                    dst.last_attempt_ns = src.last_attempt_ns;
+                }
+            }
+        }
+    }
+
     pub fn mixed_entry(
         &self,
         batch: usize,
@@ -976,6 +1099,11 @@ impl ActionCosts {
         if was_measured == is_measured {
             return;
         }
+        let is_packed_ordinary_prefill = matches!(
+            key.kind,
+            GraphKind::Prefill | GraphKind::TerminalPrefill
+        ) && key.batch >= 2
+            && key.packed > 0;
         let counter = match key.kind {
             GraphKind::Decode | GraphKind::Speculative => &mut self.measured_decode_count,
             GraphKind::Prefill | GraphKind::TerminalPrefill => {
@@ -986,8 +1114,15 @@ impl ActionCosts {
         };
         if is_measured {
             *counter += 1;
+            if is_packed_ordinary_prefill {
+                self.measured_packed_prefill_count += 1;
+            }
         } else {
             *counter = counter.saturating_sub(1);
+            if is_packed_ordinary_prefill {
+                self.measured_packed_prefill_count =
+                    self.measured_packed_prefill_count.saturating_sub(1);
+            }
         }
     }
 
