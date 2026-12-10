@@ -110,6 +110,11 @@ impl PrefixHistory {
         &self.boundaries[1..]
     }
 
+    /// All aligned hash-block boundaries starting from the root boundary at token 0.
+    pub(super) fn bucket_boundaries(&self) -> &[PrefixKey] {
+        &self.boundaries
+    }
+
     /// Digest of the aligned boundary at or below `consumed_tokens`, which keys
     /// every endpoint inside that hash block in host-store buckets.
     pub fn bucket_at(&self, consumed_tokens: u64) -> Option<[u8; 16]> {

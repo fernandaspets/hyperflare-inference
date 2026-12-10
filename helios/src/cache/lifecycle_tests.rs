@@ -85,6 +85,11 @@ impl Fixture {
                     })
                     .collect(),
                 prefixes: cache.prefixes.clone(),
+                ready_by_bucket: cache.ready_by_bucket.clone(),
+                ready_blocks: cache.ready_blocks.clone(),
+                pending_ready: cache.pending_ready.clone(),
+                children: cache.children.clone(),
+                reused_by_node_epoch: cache.reused_by_node_epoch.clone(),
                 owned_pages: cache.owned_pages.clone(),
                 owned_snapshots: cache.owned_snapshots.clone(),
                 retirement: cache.retirement.clone(),
