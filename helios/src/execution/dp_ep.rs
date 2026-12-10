@@ -25,15 +25,12 @@ use crate::{
     model::ParallelismContract,
 };
 
-/// Token stride between prefix-directory fingerprints for short prefixes (`<= 1024` tokens).
+/// Token stride between prefix-directory fingerprints.
 const ROUTER_PREFIX_BLOCK_TOKENS: usize = crate::cache::HASH_BLOCK_TOKENS;
-/// Prefix length above which [`DpRouter`] records every second block (`2 * HASH_BLOCK_TOKENS`
-/// = 128 tokens) plus the exact prompt length so 20k+ agent prompts consume half as many
-/// directory entries and lock cycles without losing page-aligned prefix resolution.
-const ROUTER_DEEP_STRIDE_THRESHOLD_TOKENS: usize = ROUTER_PREFIX_BLOCK_TOKENS * 16;
 /// Maximum number of `(prefix_len, fingerprint)` entries retained in [`DpRouter`]'s
 /// advisory prefix directory before evicting the least-recently-used quartile.
-/// Sized to hold >3,000 concurrent 20k-token conversations without evicting live sessions.
+/// Sized to hold >1,600 completely disjoint 20k-token conversations at full 64-token
+/// block granularity without evicting live sessions.
 const ROUTER_MAX_DIRECTORY_ENTRIES: usize = 524_288;
 /// Baseline maximum load skew (`preferred_load - min_load`) at low occupancy or Narrow mode.
 const ROUTER_MAX_SKEW: usize = 2;
@@ -612,9 +609,7 @@ impl RankMask {
 fn prefix_fingerprints(tokens: &[u32]) -> (Vec<(usize, u64)>, u64) {
     let full_blocks = tokens.len() / ROUTER_PREFIX_BLOCK_TOKENS;
     let rem = tokens.len() % ROUTER_PREFIX_BLOCK_TOKENS;
-    let dense_blocks = full_blocks.min(ROUTER_DEEP_STRIDE_THRESHOLD_TOKENS / ROUTER_PREFIX_BLOCK_TOKENS);
-    let deep_blocks = full_blocks.saturating_sub(dense_blocks);
-    let mut out = Vec::with_capacity(dense_blocks + deep_blocks.div_ceil(2) + 1);
+    let mut out = Vec::with_capacity(full_blocks + usize::from(rem > 0));
     let mut prev = 0u64;
     let mut block_bytes = [0u8; ROUTER_PREFIX_BLOCK_TOKENS * 4];
     for (idx, chunk) in tokens.chunks_exact(ROUTER_PREFIX_BLOCK_TOKENS).enumerate() {
@@ -626,13 +621,7 @@ fn prefix_fingerprints(tokens: &[u32]) -> (Vec<(usize, u64)>, u64) {
         h.write(&(len as u64).to_le_bytes());
         h.write(&block_bytes);
         prev = h.finish();
-        let is_last_exact = rem == 0 && idx + 1 == full_blocks;
-        if len <= ROUTER_DEEP_STRIDE_THRESHOLD_TOKENS
-            || (idx + 1).is_multiple_of(2)
-            || is_last_exact
-        {
-            out.push((len, prev));
-        }
+        out.push((len, prev));
     }
     if rem > 0 {
         let tail = &tokens[full_blocks * ROUTER_PREFIX_BLOCK_TOKENS..];
@@ -726,11 +715,13 @@ impl RouterState {
     }
 }
 
-/// Prefix-affinity request router with bounded load-skew override for DP-EP fleets.
+/// Prefix-affinity request router with occupancy-scaled load-skew bounds and decode
+/// bucket-cliff protection for DP-EP fleets.
 ///
-/// Tracks block-aligned prefix fingerprints per rank so multi-turn continuations and
-/// replayed prompts stick to the rank holding their deepest cached prefix (within
-/// [`ROUTER_MAX_SKEW`]), while requests that tie across all ranks (for example, fresh
+/// Tracks 64-token block-aligned prefix fingerprints per rank so multi-turn continuations
+/// and replayed prompts stick to the rank holding their deepest cached prefix (within
+/// `ROUTER_MAX_SKEW..=ROUTER_HIGH_LOAD_MAX_SKEW` unless spilling avoids crossing a wide
+/// decode bucket ceiling), while requests that tie across all ranks (for example, fresh
 /// conversations sharing a common system prompt) spread with zero skew across the
 /// least-loaded ranks.
 pub(crate) struct DpRouter {
@@ -2882,7 +2873,11 @@ mod tests {
         c64_guards.push(g_c64_cliff);
         drop(c64_guards);
 
-        // 512 simultaneous 20k-token sessions must fit well under ROUTER_MAX_DIRECTORY_ENTRIES.
+        // 512 simultaneous 20k-token sessions must fit well under ROUTER_MAX_DIRECTORY_ENTRIES
+        // at full 64-token stride without eviction, and a Turn-0 prompt ending in an odd
+        // 64-token block above 1024 past a 4-rank-shared even system preamble (e.g. shared
+        // 17,792 = 278*64, unique Turn-0 ending at 17,915 covering 17,856 = 279*64) must pin
+        // Turn 1 back to the Turn-0 rank even when a peer has slightly lower load.
         let deep_router = Arc::new(DpRouter::new(4, 128));
         for conv in 0u32..512 {
             let prompt: Vec<u32> = (0u32..20_000).map(|i| conv * 100_000 + i).collect();
@@ -2895,6 +2890,34 @@ mod tests {
             deep_router.directory_len(),
             ROUTER_MAX_DIRECTORY_ENTRIES,
         );
+
+        let odd_router = Arc::new(DpRouter::new(4, 128));
+        let shared_preamble: Vec<u32> = (1u32..=17_797).collect();
+        // Seed the shared 17,797-token preamble (even block 17,792 = 278 * 64) on all 4 ranks.
+        let mut seed_guards = Vec::new();
+        for r in 0u32..4 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..32).map(|i| 900_000 + r * 100 + i));
+            let (_, g) = odd_router.route(&p);
+            seed_guards.push(g);
+        }
+        drop(seed_guards);
+        // Route Turn 0 ending at 17,915 tokens (past odd block 17,856 = 279 * 64, before 17,920).
+        let mut turn0_odd = shared_preamble.clone();
+        turn0_odd.extend((0u32..118).map(|i| 5_000_000 + i));
+        assert_eq!(turn0_odd.len(), 17_915);
+        let (owner_rank, g_turn0) = odd_router.route(&turn0_odd);
+        // Keep owner_rank slightly busier (+1 load) than peers so a fallback to the 4-rank-shared
+        // 17,792 entry would misroute Turn 1 onto a peer instead of owner_rank.
+        let mut turn1_odd = turn0_odd.clone();
+        turn1_odd.extend((0u32..713).map(|i| 6_000_000 + i));
+        assert_eq!(turn1_odd.len(), 18_628);
+        let (turn1_rank, g_turn1) = odd_router.route(&turn1_odd);
+        assert_eq!(
+            turn1_rank, owner_rank,
+            "Turn 1 past odd 64-token boundary (17,856) must preserve Turn-0 rank affinity"
+        );
+        drop((g_turn0, g_turn1));
     }
 
     #[test]

@@ -566,7 +566,7 @@ struct Estimate {
     last_attempt_ns: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct ReplayTimes {
     ring: Ring9<u64>,
 }
@@ -1045,6 +1045,7 @@ impl ActionCosts {
                 let dst = &mut self.entries[idx].1;
                 if dst.nanos == 0 {
                     dst.nanos = src.nanos;
+                    dst.replays = src.replays;
                     dst.observed_at_ns = src.observed_at_ns;
                     dst.last_attempt_ns = src.last_attempt_ns;
                 }
@@ -2722,5 +2723,70 @@ mod tests {
         assert!(a2.has_measured_scored_prefill);
         costs.set_measured(&scored, 0);
         assert!(!costs.prefill_discovery_availability().has_measured_scored_prefill);
+    }
+
+    #[test]
+    fn packed_prefill_predictor_interpolates_extrapolates_and_isolates_scored_prefill() {
+        let mut p512_g = make_test_graph("packed_512", GraphKind::Prefill, 4, 512);
+        p512_g.packed_token_capacity = 512;
+        let mut p2048_g = make_test_graph("packed_2048", GraphKind::Prefill, 4, 2048);
+        p2048_g.packed_token_capacity = 2048;
+        let graphs = vec![
+            make_test_graph("decode_b1", GraphKind::Decode, 1, 1),
+            p512_g,
+            p2048_g,
+            make_test_graph("scored_512", GraphKind::ScoredPrefill, 1, 512),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 256).unwrap();
+        let dec = make_test_step(GraphKind::Decode, 1, 1, 1);
+        let mut p512 = make_test_step(GraphKind::Prefill, 4, 512, 512);
+        p512.packed_token_capacity = 512;
+        let mut p2048 = make_test_step(GraphKind::Prefill, 4, 2048, 2048);
+        p2048.packed_token_capacity = 2048;
+
+        costs.set_measured(&dec, 2_000_000);
+        assert!(costs.packed_prefill_predictor(GraphKind::Prefill, 1024).is_none());
+
+        // Single packed measurement: linear extrapolation below and above anchor.
+        costs.set_measured(&p512, 10_000_000);
+        let below = costs.packed_prefill_predictor(GraphKind::Prefill, 256).unwrap();
+        assert_eq!(below.predict(256, 0), 6_000_000);
+        let above = costs.packed_prefill_predictor(GraphKind::Prefill, 1024).unwrap();
+        assert_eq!(above.predict(1024, 0), 20_000_000);
+        // ScoredPrefill remains isolated from ordinary packed prefill measurements.
+        assert!(costs.packed_prefill_predictor(GraphKind::ScoredPrefill, 512).is_none());
+
+        // Two packed measurements: linear interpolation between 512 (10ms) and 2048 (40ms).
+        costs.set_measured(&p2048, 40_000_000);
+        let mid = costs.packed_prefill_predictor(GraphKind::TerminalPrefill, 1280).unwrap();
+        assert_eq!(mid.predict(1280, 0), 25_000_000);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn copy_missing_maintenance_from_preserves_replay_window_for_outlier_rejection() {
+        let graphs = vec![make_test_graph("snap_b1", GraphKind::Snapshot, 1, 1)];
+        let mut src = ActionCosts::prepared(&graphs, 256).unwrap();
+        let mut dst = ActionCosts::prepared(&graphs, 256).unwrap();
+        let step = make_test_step(GraphKind::Snapshot, 1, 1, 1);
+        let timing_of = |ns: u64| {
+            let mut t = super::ExecutionTiming::default();
+            t.gpu_ns[0] = Some(ns);
+            t.wall_ns = ns;
+            t
+        };
+        // Populate 5 steady 1ms samples in src's 9-sample replay window.
+        for _ in 0..5 {
+            src.observe(&step, timing_of(1_000_000));
+        }
+        dst.copy_missing_maintenance_from(&src);
+        assert_eq!(dst.duration(GraphKind::Snapshot, 1, 1), Some(1_000_000));
+        // A single slow 50ms outlier right after catalog swap must not replace the 1ms median.
+        dst.observe(&step, timing_of(50_000_000));
+        assert_eq!(
+            dst.duration(GraphKind::Snapshot, 1, 1),
+            Some(1_000_000),
+            "copied ReplayTimes window must reject single post-swap outlier"
+        );
     }
 }
