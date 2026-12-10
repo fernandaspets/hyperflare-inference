@@ -822,16 +822,17 @@ impl DpRouter {
         let min_load = *state.loads.iter().min().unwrap();
         let max_affinity_load =
             min_load.saturating_add(self.affinity_max_skew(min_load, record_all));
-        // Protect high-occupancy decode batch bucket cliffs (`fleet_bucket >= max_active / 4`)
+        // Protect decode batch bucket cliffs at C64+ (`fleet_bucket >= min(max_active / 4, 16)`)
         // when another rank can absorb the request without widening the fleet's lockstep batch
-        // graph. Below that threshold, prefix reuse outweighs small decode bucket transitions.
+        // graph (e.g. preventing C64 B=16 -> B=24 spills on 128-slot/rank packages). Below that
+        // threshold, prefix reuse outweighs small decode bucket transitions.
         let fleet_bucket = state
             .loads
             .iter()
             .map(|&l| self.decode_bucket(l))
             .max()
             .unwrap_or(0);
-        let bucket_guard_threshold = (self.max_active_per_rank / 4).max(1);
+        let bucket_guard_threshold = (self.max_active_per_rank / 4).clamp(1, 16);
         let guard_bucket_cliff = !self.decode_batch_capacities.is_empty()
             && fleet_bucket >= bucket_guard_threshold
             && fleet_bucket < usize::MAX
@@ -2783,7 +2784,7 @@ mod tests {
         //    jitter inside the same decode bucket, avoids tripping a top-tier B=64 -> B=128 cliff
         //    when peers have headroom in B=64, and retains 512 concurrent 20k-token sessions
         //    without directory eviction.
-        let wide_buckets = vec![1, 2, 4, 8, 16, 32, 64, 128];
+        let wide_buckets = vec![1, 2, 4, 8, 16, 24, 32, 64, 96, 128];
         let high_router = Arc::new(DpRouter::with_batch_capacities(4, 128, wide_buckets));
         let mut warm_prompts = Vec::with_capacity(200);
         let mut warm_owners = Vec::with_capacity(200);
@@ -2847,6 +2848,39 @@ mod tests {
         );
         cliff_guards.push(g_cliff);
         drop(cliff_guards);
+
+        // Also guard C64 (`B=16 -> B=24`) on a 128-slot/rank package: loads [16, 14, 14, 14]
+        // must spill a rank-0 continuation to a peer inside B=16 instead of triggering B=24.
+        // Pick a fresh rank-0 session whose prefix was not re-homed by the B=64 spill above.
+        let r0_c64_idx = warm_owners
+            .iter()
+            .enumerate()
+            .find_map(|(i, &r)| (r == 0 && i != r0_idx).then_some(i))
+            .unwrap();
+        let mut r0_c64_turn2 = warm_prompts[r0_c64_idx].clone();
+        r0_c64_turn2.extend(0u32..64);
+        let mut c64_guards = Vec::new();
+        for conv in 0u32..56 {
+            let prompt: Vec<u32> = (0u32..128).map(|i| 30_000_000 + conv * 1000 + i).collect();
+            let (_, g) = high_router.route(&prompt);
+            c64_guards.push(g);
+        }
+        assert_eq!(high_router.loads(), vec![14, 14, 14, 14]);
+        for extra in 0u32..2 {
+            let mut p = warm_prompts[r0_c64_idx].clone();
+            p.push(2000 + extra);
+            let (r, g) = high_router.route(&p);
+            assert_eq!(r, 0);
+            c64_guards.push(g);
+        }
+        assert_eq!(high_router.loads(), vec![16, 14, 14, 14]);
+        let (c64_cliff_rank, g_c64_cliff) = high_router.route(&r0_c64_turn2);
+        assert_ne!(
+            c64_cliff_rank, 0,
+            "router must avoid crossing C64 B=16 -> B=24 cliff on 128-slot/rank packages"
+        );
+        c64_guards.push(g_c64_cliff);
+        drop(c64_guards);
 
         // 512 simultaneous 20k-token sessions must fit well under ROUTER_MAX_DIRECTORY_ENTRIES.
         let deep_router = Arc::new(DpRouter::new(4, 128));
