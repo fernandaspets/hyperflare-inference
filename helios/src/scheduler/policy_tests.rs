@@ -11164,7 +11164,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         }
 
         // 6c: Eviction path on unguarded Anchor cuts with `rows == 1 && planned_rows == 1`
-        // clones once per lane (reusing `quote` instead of re-quoting `pool.quote_snapshots`).
+        // resolves both single-victim lanes read-only without cloning SnapshotQuotePool.
         {
             let mut s = build_scheduler(2);
             publish_evictable(&mut s, SnapshotId(0), 9600);
@@ -11187,8 +11187,8 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
             let plans = s.plan_checkpoints(&plan.step);
             assert_eq!(
                 cache_memory::SNAPSHOT_POOL_CLONES.get(),
-                2,
-                "each Anchor lane with planned_rows == 1 must clone at most once under eviction"
+                0,
+                "single-victim Anchor lane quoting must not clone SnapshotQuotePool"
             );
             let q0 = plans[0].quote().expect("lane 0 evicted quote");
             let q1 = plans[1].quote().expect("lane 1 evicted quote");
