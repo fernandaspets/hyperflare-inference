@@ -470,22 +470,13 @@ impl DualModeIngress {
             .any(|inc| !inc.prompt.conditioned_inputs.is_empty())
     }
 
-    fn assign_group_owner(&self, group: &mut [Incoming], replicated: bool) -> usize {
+    fn assign_wide_group_owner(&self, group: &mut [Incoming]) -> usize {
         if group.len() == 1 {
-            let (owner, guard) = if replicated {
-                self.router.route_replicated(&group[0].prompt.tokens)
-            } else {
-                self.router.route(&group[0].prompt.tokens)
-            };
+            let (owner, guard) = self.router.route(&group[0].prompt.tokens);
             group[0]._rank_load = Some(guard);
             owner
         } else {
-            let (owner, guards) = if replicated {
-                self.router
-                    .route_group_replicated(&group[0].prompt.tokens, group.len())
-            } else {
-                self.router.route_group(&group[0].prompt.tokens, group.len())
-            };
+            let (owner, guards) = self.router.route_group(&group[0].prompt.tokens, group.len());
             for (incoming, guard) in group.iter_mut().zip(guards) {
                 incoming._rank_load = Some(guard);
             }
@@ -493,10 +484,94 @@ impl DualModeIngress {
         }
     }
 
+    fn assign_narrow_group_owner(&self, group: &mut [Incoming]) -> usize {
+        if group.len() == 1 {
+            let (owner, guard) = self.router.route_narrow(&group[0].prompt.tokens);
+            group[0]._rank_load = Some(guard);
+            owner
+        } else {
+            let (owner, guards) = self
+                .router
+                .route_group_narrow(&group[0].prompt.tokens, group.len());
+            for (incoming, guard) in group.iter_mut().zip(guards) {
+                incoming._rank_load = Some(guard);
+            }
+            owner
+        }
+    }
+
+    fn enqueue_wide_among(&self, candidate_ranks: &[usize], mut incoming: Incoming) {
+        // Release the tentative Narrow load guard before reserving the warm Wide target rank.
+        incoming._rank_load = None;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            drop(inner);
+            incoming.fail(Error::admission(
+                crate::AdmissionError::Unavailable,
+                "native model worker disconnected",
+            ));
+            return;
+        }
+        let (target, guard) = self
+            .router
+            .reserve_among(candidate_ranks, &incoming.prompt.tokens);
+        incoming._rank_load = Some(guard);
+        inner.wide_queues[target].push_back(incoming);
+    }
+
+    fn requeue_wide_from_narrow(&self, mut items: Vec<Incoming>) {
+        if items.is_empty() {
+            return;
+        }
+        for incoming in &mut items {
+            incoming._rank_load = None;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            drop(inner);
+            let err = Error::admission(
+                crate::AdmissionError::Unavailable,
+                "native model worker disconnected",
+            );
+            for incoming in items {
+                incoming.fail(err.clone());
+            }
+            return;
+        }
+        for mut incoming in items {
+            let (owner, guard) = self.router.route(&incoming.prompt.tokens);
+            incoming._rank_load = Some(guard);
+            inner.wide_queues[owner].push_back(incoming);
+        }
+    }
+
+    fn record_wide_owner_prefixes(&self, rank: usize, worker: &Worker<'_>) {
+        for active in worker.active.iter().flatten() {
+            if !active.incoming.shadow_replica {
+                self.router
+                    .record_rank_prefix(rank, &active.incoming.prompt.tokens);
+            }
+        }
+        for (incoming, _) in &worker.parked {
+            if !incoming.shadow_replica {
+                self.router.record_rank_prefix(rank, &incoming.prompt.tokens);
+            }
+        }
+        for incoming in &worker.pending {
+            if !incoming.shadow_replica {
+                self.router.record_rank_prefix(rank, &incoming.prompt.tokens);
+            }
+        }
+    }
+
+    fn record_replicated_prefix(&self, tokens: &[u32]) {
+        self.router.record_replicated_prefix(tokens);
+    }
+
     fn route_queue_to_wide(&self, inner: &mut DualIngressInner) {
         Self::purge_cancelled(inner);
         while let Some(mut group) = inner.queue.pop_front() {
-            let owner = self.assign_group_owner(&mut group, false);
+            let owner = self.assign_wide_group_owner(&mut group);
             inner.wide_queues[owner].extend(group);
         }
         inner.queued_items = 0;
@@ -544,9 +619,10 @@ impl DualModeIngress {
                     let remainder = group.split_off(budget);
                     inner.queue.push_front(remainder);
                 }
-                // Narrow admission replicates the prompt across all `W` ranks; record fleet-wide
-                // residency in the same routing pass so subsequent Wide routing recognizes shared prefixes.
-                let owner = self.assign_group_owner(&mut group, true);
+                // Reserve tentative Narrow owner load without recording fleet-wide residency in
+                // `DpRouter` until Narrow checkpoints actually publish; aborted/escalated Narrow
+                // admissions or dropped shadow replicas must not poison Wide prefix affinity.
+                let owner = self.assign_narrow_group_owner(&mut group);
                 let count = group.len();
                 for mut incoming in group {
                     let request_id = inner.next_narrow_request_id;
@@ -696,6 +772,7 @@ fn drain_narrow_local_snapshots_and_publish<B: RankBackend>(
     worker: &mut Worker<'_>,
     backend: &mut B,
     coordinator: &DpEpCoordinator,
+    dual: &DualModeIngress,
 ) -> Result<bool> {
     let mut drained_snapshot = false;
     while let Some(snap_plan) = worker.scheduler.plan_rank_local_snapshot() {
@@ -718,10 +795,85 @@ fn drain_narrow_local_snapshots_and_publish<B: RankBackend>(
             &snap_plan,
             rank == 0,
         )?;
+        if rank == 0 {
+            record_narrow_snapshot_prefixes(worker, &snap_plan, dual);
+        }
         drained_snapshot = true;
     }
     let published = worker.publish_narrow()?;
     Ok(drained_snapshot || published)
+}
+
+fn record_narrow_snapshot_prefixes(
+    worker: &Worker<'_>,
+    plan: &ScheduledPlan,
+    dual: &DualModeIngress,
+) {
+    if plan.kind != GraphKind::Snapshot {
+        return;
+    }
+    for lane in &plan.lanes {
+        if let Ok(live) = worker.scheduler.request(lane.request) {
+            let tokens = live.tokens();
+            let consumed = (live.consumed_tokens as usize).min(tokens.len());
+            if consumed > 0 {
+                dual.record_replicated_prefix(&tokens[..consumed]);
+            }
+        }
+    }
+}
+
+/// Completes a unanimous Narrow -> Wide escalation triggered during Narrow admission when
+/// at least one rank holds a Wide-warmed checkpoint that Narrow consensus would discard.
+#[allow(clippy::too_many_arguments)]
+fn finish_narrow_escalation_to_wide(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    dual: &DualModeIngress,
+    coordinator: &DpEpCoordinator,
+    fleet_metrics: &DpEpFleetMetrics,
+    deepest_ranks: &[usize],
+    escalated: Incoming,
+    remaining_batch: Vec<Incoming>,
+    prefill_wait_waves: &mut usize,
+    decode_wait_waves: &mut usize,
+    narrow_want_retry_deferred: &mut bool,
+) -> Result<()> {
+    if !escalated.shadow_replica {
+        dual.enqueue_wide_among(deepest_ranks, escalated);
+    }
+    let mut owned_remaining = Vec::new();
+    for inc in worker.pending.drain(..) {
+        if !inc.shadow_replica {
+            owned_remaining.push(inc);
+        }
+    }
+    for inc in remaining_batch {
+        if !inc.shadow_replica {
+            owned_remaining.push(inc);
+        }
+    }
+    dual.requeue_wide_from_narrow(owned_remaining);
+
+    let local_handoff: Result<()> = (|| {
+        worker.drop_shadow_replica_slots()?;
+        dual.record_wide_owner_prefixes(rank, worker);
+        fleet_metrics.update_worker(rank, worker, true);
+        sync_scheduler_mode(worker, ExecutionMode::Wide)?;
+        let _ = worker.publish()?;
+        Ok(())
+    })();
+    coordinator.agree_narrow_to_wide(rank, local_handoff)?;
+
+    *prefill_wait_waves = 0;
+    *decode_wait_waves = 0;
+    *narrow_want_retry_deferred = true;
+    let wide_items = dual.drain_wide_for_rank(rank, coordinator);
+    if !wide_items.is_empty() {
+        worker.enqueue(wide_items);
+    }
+    fleet_metrics.update_worker(rank, worker, false);
+    Ok(())
 }
 
 /// Launches `world_size` independent per-rank worker threads sharing one [`DpEpCoordinator`].
@@ -1309,7 +1461,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
         {
             // Drain all strictly rank-local `Snapshot` captures before publishing once in slot order
             // so uneven snapshot retention cannot desync phase, active counts, or `worker.parked`.
-            if drain_narrow_local_snapshots_and_publish(rank, worker, backend, coordinator)? {
+            if drain_narrow_local_snapshots_and_publish(rank, worker, backend, coordinator, dual)? {
                 narrow_want_retry_deferred = true;
                 fleet_metrics.update_worker(rank, worker, true);
             }
@@ -1374,6 +1526,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                         worker.cancel_narrow_queues(cancels)?;
                     }
                     worker.drop_shadow_replica_slots()?;
+                    dual.record_wide_owner_prefixes(rank, worker);
                     fleet_metrics.update_worker(rank, worker, true);
                     sync_scheduler_mode(worker, ExecutionMode::Wide)?;
                     // Publish or park any owned request immediately finished or preempted when
@@ -1403,6 +1556,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                         worker,
                         backend,
                         coordinator,
+                        dual,
                     )?;
                     if progressed || worker.active_count() < active_count {
                         narrow_want_retry_deferred = true;
@@ -1415,10 +1569,31 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     }
                     // Bounded pass-once FIFO retry executed unanimously by every rank so local
                     // snapshot drain or publication differences cannot split barrier participation.
-                    let hit_capacity =
-                        worker.retry_narrow_deferred_once(rank, coordinator, fleet_metrics)?;
-                    narrow_want_retry_deferred = !hit_capacity;
-                    fleet_metrics.update_worker(rank, worker, true);
+                    match worker.retry_narrow_deferred_once(rank, coordinator, fleet_metrics)? {
+                        super::NarrowRetryOutcome::Completed { hit_capacity } => {
+                            narrow_want_retry_deferred = !hit_capacity;
+                            fleet_metrics.update_worker(rank, worker, true);
+                        }
+                        super::NarrowRetryOutcome::EscalateToWide { deepest_ranks } => {
+                            let escalated = worker
+                                .pending
+                                .pop_front()
+                                .expect("escalated Narrow retry item must sit at front of pending");
+                            finish_narrow_escalation_to_wide(
+                                rank,
+                                worker,
+                                dual,
+                                coordinator,
+                                fleet_metrics,
+                                &deepest_ranks,
+                                escalated,
+                                Vec::new(),
+                                &mut prefill_wait_waves,
+                                &mut decode_wait_waves,
+                                &mut narrow_want_retry_deferred,
+                            )?;
+                        }
+                    }
                 }
                 NarrowCycleDecision::Admit { cancels, count } => {
                     if cancels.any() && worker.cancel_narrow_queues(cancels)? {
@@ -1427,7 +1602,9 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     let batch = dual.take_narrow_batch(rank, count);
                     let mut defer_tail =
                         !worker.parked.is_empty() || !worker.pending.is_empty();
-                    for incoming in batch {
+                    let mut escalated_to_wide = false;
+                    let mut batch_iter = batch.into_iter();
+                    while let Some(incoming) = batch_iter.next() {
                         if defer_tail {
                             worker.pending.push_back(incoming);
                             continue;
@@ -1437,6 +1614,28 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                                 fleet_metrics.record_owned_cache(owned_cache_delta);
                             }
                             NarrowAdmitOutcome::Rejected => {}
+                            NarrowAdmitOutcome::EscalateToWide { deepest_ranks } => {
+                                let escalated = worker
+                                    .pending
+                                    .pop_front()
+                                    .expect("escalated Narrow item must sit at front of pending");
+                                let remaining: Vec<Incoming> = batch_iter.collect();
+                                finish_narrow_escalation_to_wide(
+                                    rank,
+                                    worker,
+                                    dual,
+                                    coordinator,
+                                    fleet_metrics,
+                                    &deepest_ranks,
+                                    escalated,
+                                    remaining,
+                                    &mut prefill_wait_waves,
+                                    &mut decode_wait_waves,
+                                    &mut narrow_want_retry_deferred,
+                                )?;
+                                escalated_to_wide = true;
+                                break;
+                            }
                             NarrowAdmitOutcome::CapacityDeferred => {
                                 if worker.active_count() == 0
                                     && let Some(inc) = worker.pending.pop_front()
@@ -1455,7 +1654,9 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                             }
                         }
                     }
-                    fleet_metrics.update_worker(rank, worker, true);
+                    if !escalated_to_wide {
+                        fleet_metrics.update_worker(rank, worker, true);
+                    }
                 }
                 NarrowCycleDecision::Step { cancels, step } => {
                     if cancels.any() {
@@ -1488,6 +1689,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                                 worker,
                                 backend,
                                 coordinator,
+                                Some(dual),
                                 other,
                             )?;
                             if offered_prefill && !did_prefill {
@@ -1505,6 +1707,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                                 worker,
                                 backend,
                                 coordinator,
+                                dual,
                             )?;
                             if progressed || worker.active_count() < active_count {
                                 narrow_want_retry_deferred = true;
@@ -1822,6 +2025,7 @@ fn execute_narrow_step<B: RankBackend>(
     worker: &mut Worker<'_>,
     backend: &mut B,
     coordinator: &DpEpCoordinator,
+    dual: Option<&DualModeIngress>,
     step: NarrowStep,
 ) -> Result<(bool, bool)> {
     let catalog = coordinator.catalog();
@@ -1882,6 +2086,12 @@ fn execute_narrow_step<B: RankBackend>(
         record_step_metrics,
         Some(rank),
     )?;
+    if rank == 0
+        && materialized.kind == GraphKind::Snapshot
+        && let Some(dual) = dual
+    {
+        record_narrow_snapshot_prefixes(worker, &materialized, dual);
+    }
     Ok(outcome)
 }
 
@@ -7869,6 +8079,523 @@ mod tests {
         assert_eq!(router.loads(), vec![0, 0, 0, 0]);
     }
 
+    impl DualModeIngress {
+        fn enqueue_distinct_burst(&self, items: Vec<Incoming>) {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!inner.closed, "dual ingress unexpectedly closed");
+            for item in items {
+                inner.queued_items += 1;
+                inner.queue.push_back(vec![item]);
+            }
+        }
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_narrow_entry_escalates_zero_copy_to_wide_warm_checkpoint_without_cold_miss() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 128;
+        config.limits.snapshots = 32;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(config, manifest, frontend, fabric.clone(), Vec::new());
+
+        // 1. Warm 8 distinct 128-token prompts (>= page_tokens = 64) in Wide mode (> narrow_lanes = 2)
+        //    so every prompt's checkpoint resides on a single Wide rank with zero shared ancestor.
+        let prompts: Vec<Vec<u32>> = (0..8u32)
+            .map(|idx| (0..128u32).map(|i| 40 + ((idx * 17 + i) % 180)).collect())
+            .collect();
+        let mut warm_items = Vec::with_capacity(prompts.len());
+        let mut warm_streams = Vec::with_capacity(prompts.len());
+        for prompt in &prompts {
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt.clone(), 2, None), metrics.clone());
+            warm_items.push(inc);
+            warm_streams.push(s);
+        }
+        dual_ingress.enqueue_distinct_burst(warm_items);
+        coordinator.wake_all();
+        for s in warm_streams {
+            let (toks, _, _, _) = drain_generation(s);
+            assert_eq!(toks.len(), 2);
+        }
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            coordinator.mode(),
+            ExecutionMode::Narrow,
+            "fleet must return to Narrow after Wide warmup drains"
+        );
+
+        // 2. Rung-start trickle burst: enqueue all 8 Wide-warmed prompts one-by-one while the
+        //    fleet starts in Narrow mode. The very first arrival must escalate zero-copy to Wide
+        //    onto its warm rank so ALL 8 requests reuse 128 tokens with zero cold misses and zero
+        //    Narrow prefill launches.
+        fabric.clear_launches();
+        let prefill_before = metrics.snapshot(true).prefill_tokens;
+        let reused_before = metrics.snapshot(true).reused_tokens;
+        let mut burst_streams = Vec::with_capacity(prompts.len());
+        for prompt in &prompts {
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt.clone(), 2, None), metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            coordinator.wake_all();
+            burst_streams.push(s);
+        }
+        for (idx, s) in burst_streams.into_iter().enumerate() {
+            let (toks, reused, _, _) = drain_generation(s);
+            assert_eq!(toks.len(), 2);
+            assert_eq!(
+                reused, 128,
+                "rung-start arrival {idx} must reuse its Wide-warmed 128-token checkpoint without cold miss"
+            );
+        }
+        assert_eq!(
+            metrics.snapshot(true).prefill_tokens,
+            prefill_before,
+            "expected zero computed prefill tokens across all 8 Wide-warmed rung-start arrivals"
+        );
+        assert_eq!(
+            metrics.snapshot(true).reused_tokens - reused_before,
+            8 * 128,
+            "expected all 8 rung-start arrivals to account 128 reused tokens each"
+        );
+        assert!(
+            fabric
+                .launches()
+                .iter()
+                .all(|(_, _, kind, is_narrow, _)| !(*is_narrow && kind.is_prefill())),
+            "no Narrow cold prefill launch should run when Wide-warmed checkpoints exist"
+        );
+
+        // 3. Drain back to Narrow, then send a single post-drain request whose `DpRouter`
+        //    directory entry has been invalidated (poisoned to all 4 ranks). Ground-truth
+        //    `agree_narrow_prefix` must still route directly to the rank holding the checkpoint
+        //    and achieve a full 128-token hit.
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+        router.record_replicated_prefix(&prompts[0]);
+        fabric.clear_launches();
+        let (inc_single, s_single) =
+            make_dual_incoming(plain_prompt(prompts[0].clone(), 2, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_single]).unwrap();
+        coordinator.wake_all();
+        let (toks_single, reused_single, _, _) = drain_generation(s_single);
+        assert_eq!(toks_single.len(), 2);
+        assert_eq!(
+            reused_single, 128,
+            "post-drain single arrival must escalate to the verified warm rank even with stale router hints"
+        );
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_narrow_entry_escalates_on_deep_wide_history_above_shared_ancestor() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 128;
+        config.limits.snapshots = 32;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(config, manifest, frontend, fabric.clone(), Vec::new());
+
+        // 1. Warm a shared 64-token system prompt in Narrow mode across all 4 ranks.
+        let shared_sys: Vec<u32> = (0..64u32).map(|i| 50 + (i % 40)).collect();
+        let (inc_sys, s_sys) =
+            make_dual_incoming(plain_prompt(shared_sys.clone(), 2, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_sys]).unwrap();
+        coordinator.wake_all();
+        let (toks_sys, _, _, _) = drain_generation(s_sys);
+        assert_eq!(toks_sys.len(), 2);
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 2. Burst into Wide mode with a 352-token prompt extending `shared_sys` by 288 tokens
+        //    (>= prefill_chunk_size = 256), caching 352 on one Wide rank while 3 peers keep 64.
+        let mut deep_prompt = shared_sys.clone();
+        deep_prompt.extend((0..288u32).map(|i| 100 + (i % 90)));
+        let mut batch = Vec::new();
+        let mut streams = Vec::new();
+        for idx in 0..4u32 {
+            let prompt = if idx == 0 {
+                deep_prompt.clone()
+            } else {
+                (0..40u32).map(|i| 40 + idx * 11 + (i % 15)).collect()
+            };
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt, 2, None), metrics.clone());
+            batch.push(inc);
+            streams.push(s);
+        }
+        dual_ingress.enqueue_distinct_burst(batch);
+        coordinator.wake_all();
+        for s in streams {
+            let (toks, _, _, _) = drain_generation(s);
+            assert_eq!(toks.len(), 2);
+        }
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 3. Replay `deep_prompt` after drain: missed = 352 - 64 = 288 >= 256 -> must escalate
+        //    zero-copy to Wide and reuse all 352 tokens instead of truncating back to 64.
+        let (inc_replay, s_replay) =
+            make_dual_incoming(plain_prompt(deep_prompt, 2, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_replay]).unwrap();
+        coordinator.wake_all();
+        let (toks_replay, reused_replay, _, _) = drain_generation(s_replay);
+        assert_eq!(toks_replay.len(), 2);
+        assert_eq!(
+            reused_replay, 352,
+            "deep Wide-warmed multi-turn checkpoint (>= prefill_chunk_size beyond shared ancestor) must escalate and reuse full 352 tokens"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_mixed_cold_and_warm_narrow_batch_escalates_cleanly_preserving_both() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 128;
+        config.limits.snapshots = 32;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(config, manifest, frontend, fabric, Vec::new());
+
+        // 1. Warm one 128-token prompt on a single Wide rank, then drain back to Narrow.
+        let warm_prompt: Vec<u32> = (0..128u32).map(|i| 60 + (i % 100)).collect();
+        let mut batch = Vec::new();
+        let mut streams = Vec::new();
+        for idx in 0..4u32 {
+            let prompt = if idx == 0 {
+                warm_prompt.clone()
+            } else {
+                (0..40u32).map(|i| 150 + idx * 9 + (i % 20)).collect()
+            };
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt, 2, None), metrics.clone());
+            batch.push(inc);
+            streams.push(s);
+        }
+        dual_ingress.enqueue_distinct_burst(batch);
+        coordinator.wake_all();
+        for s in streams {
+            let (toks, _, _, _) = drain_generation(s);
+            assert_eq!(toks.len(), 2);
+        }
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 2. Submit a 2-item Narrow batch `[cold_prompt, warm_prompt]` (<= narrow_lanes = 2):
+        //    item 0 commits in Narrow (`common = 0, deepest = 0`), then item 1 triggers Wide
+        //    escalation mid-batch. Both must complete with zero deadlock; item 1 hits 128 tokens.
+        let cold_prompt: Vec<u32> = (0..96u32).map(|i| 200 + (i % 45)).collect();
+        let (inc_cold, s_cold) =
+            make_dual_incoming(plain_prompt(cold_prompt, 4, None), metrics.clone());
+        let (inc_warm, s_warm) =
+            make_dual_incoming(plain_prompt(warm_prompt, 4, None), metrics.clone());
+        dual_ingress.enqueue_distinct_burst(vec![inc_cold, inc_warm]);
+        coordinator.wake_all();
+
+        let (toks_cold, reused_cold, _, _) = drain_generation(s_cold);
+        let (toks_warm, reused_warm, _, _) = drain_generation(s_warm);
+        assert_eq!(toks_cold.len(), 4);
+        assert_eq!(reused_cold, 0);
+        assert_eq!(toks_warm.len(), 4);
+        assert_eq!(
+            reused_warm, 128,
+            "second item in mixed Narrow batch must escalate to Wide and reuse its 128-token checkpoint"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_transition_to_wide_recovers_sub_threshold_local_prefix_hit() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 64;
+        config.limits.snapshots = 16;
+        let stop = AtomicBool::new(false);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+        let (scheduler, dual_catalog_state) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 16);
+        worker.inputs = Some(crate::model::Inputs::new(&config, &manifest).unwrap());
+        worker.dual_catalog = dual_catalog_state;
+
+        let shared_sys: Vec<u32> = (0..45u32).map(|i| 80 + (i % 20)).collect();
+        let mut extended = shared_sys.clone();
+        extended.extend((0..35u32).map(|i| 130 + (i % 25)));
+
+        // Publish both a 45-token ancestor checkpoint and an 80-token local Wide checkpoint on this rank.
+        let mut publish_prompt = |tokens: &[u32]| {
+            let (inc_pub, _s_pub) =
+                make_dual_incoming(plain_prompt(tokens.to_vec(), 2, None), metrics.clone());
+            let spec = inc_pub.spec(!config.speculative_widths.is_empty());
+            let plan = worker
+                .scheduler
+                .plan_admission_with_core_parameters(&spec, &inc_pub.prompt.core_parameters)
+                .unwrap();
+            let adm = worker
+                .scheduler
+                .admit_planned_with_checkpoint_accounting(spec, plan, None, None)
+                .unwrap();
+            let h = adm.handle;
+            let mut fence = crate::cache::Fence(worker.scheduler.completed().0 + 1);
+            loop {
+                let maybe_plan = worker.scheduler.plan_rank_local().or_else(|| {
+                    let summary = worker.scheduler.dp_ep_ready_summary();
+                    if summary.ready_prefill_lanes > 0 {
+                        worker
+                            .scheduler
+                            .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+                            .or_else(|| worker.scheduler.plan_single_prefill(GraphKind::Prefill, 256))
+                    } else {
+                        None
+                    }
+                });
+                let Some(plan) = maybe_plan else {
+                    worker.scheduler.cancel(h).unwrap();
+                    break;
+                };
+                let (live_consumed, live_generated) = {
+                    let live = worker.scheduler.request(h).unwrap();
+                    (live.consumed_tokens, live.generated_tokens)
+                };
+                let lane_tokens = plan.lanes.iter().map(|l| l.tokens as u64).sum::<u64>();
+                worker.scheduler.commit(&plan, fence).unwrap();
+                let mut records = vec![
+                    crate::execution::CompletionRecord::default();
+                    config.limits.request_capacity()
+                ];
+                let (consumed, generated, token_id, status) = match plan.kind {
+                    GraphKind::TerminalPrefill => (
+                        live_consumed + lane_tokens,
+                        live_generated + 1,
+                        66,
+                        2,
+                    ),
+                    GraphKind::Prefill => (live_consumed + lane_tokens, live_generated, -1, 1),
+                    _ => (live_consumed, live_generated, -1, 1),
+                };
+                records[h.slot as usize] = crate::execution::CompletionRecord {
+                    generation: h.generation as i64,
+                    submission_sequence: fence.0 as i64,
+                    consumed_tokens: consumed as i64,
+                    generated_tokens: generated as i64,
+                    token_id,
+                    status,
+                    ..Default::default()
+                };
+                worker
+                    .scheduler
+                    .complete(fence, &records, crate::execution::ExecutionTiming::default())
+                    .unwrap();
+                fence = crate::cache::Fence(fence.0 + 1);
+            }
+        };
+        publish_prompt(&shared_sys);
+        publish_prompt(&extended);
+
+        // Admit `extended` in Narrow retargeted down to the 45-token shared ancestor (simulating
+        // a sub-threshold Narrow admission where missed = 35 < page_tokens = 64), including a
+        // reasoning_cut to verify cut state is preserved across Parked recovery.
+        let mut prompt = plain_prompt(extended.clone(), 4, None);
+        prompt.reasoning_cut = Some(dual_budget_cut(vec![200], 8));
+        let (inc, _stream) = make_dual_incoming(prompt, metrics.clone());
+        // Retarget directly via scheduler to 45 and place into active slot 0 as an owned Narrow slot.
+        let spec = inc.spec(!config.speculative_widths.is_empty());
+        let mut plan = worker
+            .scheduler
+            .plan_admission_with_core_parameters(&spec, &inc.prompt.core_parameters)
+            .unwrap();
+        assert_eq!(plan.resident_tokens(), 80);
+        worker
+            .scheduler
+            .retarget_admission_plan_prefix(&mut plan, 45)
+            .unwrap();
+        let adm = worker
+            .scheduler
+            .admit_planned_with_checkpoint_accounting(spec, plan, None, None)
+            .unwrap();
+        assert_eq!(worker.scheduler.request(adm.handle).unwrap().consumed_tokens, 45);
+        let slot = adm.handle.slot as usize;
+        metrics.admitted.fetch_add(1, Ordering::Relaxed);
+        let mut inc = inc;
+        let reasoning = inc.prompt.reasoning_cut.as_mut().map(|cut| {
+            crate::server::output::Decoder::new(
+                &frontend,
+                &config.eos_token_ids,
+                cut.output.take(),
+            )
+        });
+        assert!(reasoning.is_some());
+        worker.active[slot] = Some(crate::server::runtime::Active {
+            request: adm.handle,
+            stops: crate::server::stops::TokenStops::new(vec![], config.contract.vocabulary).unwrap(),
+            text_stops: None,
+            incoming: inc,
+            last_token: None,
+            next_image: 0,
+            selected_images: Vec::new(),
+            prepared_image: None,
+            carried: crate::server::runtime::Carried::default(),
+            checkpoint_accounting: worker.scheduler.request(adm.handle).unwrap().checkpoint_accounting(),
+            held_logprobs: VecDeque::new(),
+            reasoning,
+            pending_grammar_park: None,
+        });
+        let admitted_before = metrics.admitted.load(Ordering::Relaxed);
+
+        // TransitionToWide recovery via `drop_shadow_replica_slots` must cancel the 45-token
+        // Narrow handle and park the owned request so Wide admission immediately restores 80.
+        worker.drop_shadow_replica_slots().unwrap();
+        assert_eq!(worker.active_count(), 0);
+        assert_eq!(worker.parked.len(), 1);
+        assert!(worker.parked[0].0.readmitted);
+        assert!(worker.parked[0].1.reasoning.is_some());
+        assert!(worker.parked[0].1.carried.reused_prompt_tokens.is_none());
+
+        sync_scheduler_mode(&mut worker, ExecutionMode::Wide).unwrap();
+        let flow = worker.admit().unwrap();
+        assert!(matches!(flow, std::ops::ControlFlow::Continue(true)));
+        assert_eq!(worker.active_count(), 1);
+        let recovered = worker.active.iter().flatten().next().unwrap();
+        let live = worker.scheduler.request(recovered.request).unwrap();
+        assert_eq!(
+            live.consumed_tokens, 80,
+            "Wide re-admission after drop_shadow_replica_slots must restore the deeper 80-token local checkpoint"
+        );
+        assert_eq!(
+            metrics.admitted.load(Ordering::Relaxed),
+            admitted_before,
+            "Wide local prefix recovery must not double-count admitted requests"
+        );
+        assert!(recovered.reasoning.is_some());
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_escalated_narrow_burst_does_not_poison_wide_router_affinity() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 128;
+        config.limits.snapshots = 32;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(config, manifest, frontend, fabric, Vec::new());
+
+        // 1. Warm 4 distinct 128-token conversations in Wide mode (as separate HTTP requests so
+        //    DpRouter records each prompt on its Wide rank), then drain back to Narrow.
+        let prompts: Vec<Vec<u32>> = (0..4u32)
+            .map(|idx| (0..128u32).map(|i| 40 + idx * 45 + (i % 40)).collect())
+            .collect();
+        let mut warm_items = Vec::new();
+        let mut warm_streams = Vec::new();
+        for p in &prompts {
+            let (inc, s) = make_dual_incoming(plain_prompt(p.clone(), 2, None), metrics.clone());
+            warm_items.push(inc);
+            warm_streams.push(s);
+        }
+        dual_ingress.enqueue_distinct_burst(warm_items);
+        coordinator.wake_all();
+        for s in warm_streams {
+            let (toks, _, _, _) = drain_generation(s);
+            assert_eq!(toks.len(), 2);
+        }
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 2. Re-enter via Narrow with prompts[0] (triggers Wide escalation), then immediately
+        //    send Turn-2 continuations for all 4 conversations while in Wide mode. Because
+        //    tentative Narrow routing did not call `record_all_ranks`, all 4 Turn-2 continuations
+        //    must stick to their original Wide ranks and reuse >= 128 tokens.
+        let (inc0, s0) = make_dual_incoming(plain_prompt(prompts[0].clone(), 2, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc0]).unwrap();
+        coordinator.wake_all();
+        let (t0, r0, _, _) = drain_generation(s0);
+        assert_eq!(t0.len(), 2);
+        assert_eq!(r0, 128);
+
+        let mut t2_items = Vec::new();
+        let mut t2_streams = Vec::new();
+        for (idx, base) in prompts.iter().enumerate() {
+            let mut turn2 = base.clone();
+            turn2.extend((0..32u32).map(|i| 190 + (idx as u32) * 10 + (i % 9)));
+            let (inc, s) = make_dual_incoming(plain_prompt(turn2, 2, None), metrics.clone());
+            t2_items.push(inc);
+            t2_streams.push(s);
+        }
+        dual_ingress.enqueue_distinct_burst(t2_items);
+        coordinator.wake_all();
+        for (idx, s) in t2_streams.into_iter().enumerate() {
+            let (toks, reused, _, _) = drain_generation(s);
+            assert_eq!(toks.len(), 2);
+            assert!(
+                reused >= 128,
+                "Turn-2 continuation {idx} lost Wide prefix affinity (reused={reused}, expected >= 128)"
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
     #[test]
     fn dp4_ep4_dual_mode_midflight_zero_copy_narrow_to_wide_burst_and_wide_to_narrow_reentry() {
         let (config, manifest, frontend) = dual_catalog_fixture(2);
@@ -10018,7 +10745,7 @@ mod tests {
                 }
                 r_ready.wait();
                 let step = r_step.lock().unwrap().clone().unwrap();
-                let res = execute_narrow_step(rank, &mut worker, &mut backend, &r_coord, step);
+                let res = execute_narrow_step(rank, &mut worker, &mut backend, &r_coord, None, step);
                 let _ = r_done.send((rank, res));
             });
         }
