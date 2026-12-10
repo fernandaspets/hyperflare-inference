@@ -247,7 +247,7 @@ pub(super) struct Reference {
     pub offset: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RelocationKind {
     Pointer,
     TensorMap,

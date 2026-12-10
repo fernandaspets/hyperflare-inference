@@ -210,6 +210,33 @@ pub fn validate_channel_health(
     Ok(())
 }
 
+/// Health check used while VMM sleep or a sleep/wake transition intentionally pauses channels.
+///
+/// Permits `Running`, `Draining`, and `Idle` states while still failing immediately on any
+/// latched fatal fault, unexpected `Stopped`, or `FailedDrain`.
+pub fn validate_channel_health_paused(
+    name: &str,
+    rank: usize,
+    state: ChannelState,
+    fatal_error: Option<ErrorCode>,
+) -> crate::Result<()> {
+    if let Some(code) = fatal_error {
+        return Err(crate::Error::execution(
+            crate::ExecutionError::Worker,
+            format!("async transfer channel {name:?} (rank {rank}) faulted with {code:?}"),
+        ));
+    }
+    if matches!(state, ChannelState::Stopped | ChannelState::FailedDrain) {
+        return Err(crate::Error::execution(
+            crate::ExecutionError::Worker,
+            format!(
+                "async transfer channel {name:?} (rank {rank}) stopped unexpectedly (state={state:?})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// One validated, read-only byte extent backed by an opened core file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtentEntry {

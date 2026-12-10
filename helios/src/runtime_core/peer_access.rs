@@ -11,7 +11,7 @@ use super::{
 };
 use crate::Result;
 
-fn grant_mappings(
+pub(super) fn grant_mappings(
     owner: usize,
     name: &str,
     mappings: &[(u64, usize)],

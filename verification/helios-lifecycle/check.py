@@ -454,6 +454,15 @@ def main():
                  "    /\\ before.phase = DRAINING",
                  "StoppedHasZeroInflight"),
                 ("AsyncTransfer",
+                 "FinishPauseOk(before, after) ==\n"
+                 "    /\\ before.phase = DRAINING\n"
+                 "    /\\ before.inDemIo = 0 /\\ before.inBgIo = 0\n"
+                 "    /\\ before.inDemDma = 0 /\\ before.inBgDma = 0\n"
+                 "    /\\ before.inD2h = 0",
+                 "FinishPauseOk(before, after) ==\n"
+                 "    /\\ before.phase = DRAINING",
+                 "IdleHasZeroInflight"),
+                ("AsyncTransfer",
                  "    /\\ \\E isBg \\in BOOLEAN, hasBounce \\in 0..1 :\n"
                  "          /\\ (~isBg \\/ before.inBgDma < MaxBgDma)",
                  "    /\\ \\E isBg \\in BOOLEAN, hasBounce \\in 0..1 :\n"
@@ -1017,9 +1026,13 @@ def main():
             ])
             check_mutations(cargo, ROOT / "helios/src/async_transfer/scheduler.rs", CHECKS[8][1], [
                 ("unconfirmed async transfer drain",
-                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()",
-                 "if true",
+                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",
+                 "if true\n                {\n                    self.state = ChannelState::Stopped;",
                  "unconfirmed drain must not complete into Stopped"),
+                ("unconfirmed async transfer pause",
+                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Idle;",
+                 "if true\n                {\n                    self.state = ChannelState::Idle;",
+                 "unconfirmed pause drain must not return to Idle"),
                 ("exceeded background DMA cap",
                  "if prio.is_background() && (dem_active || bg_used >= self.max_bg_dma) {",
                  "if false {",
@@ -1057,8 +1070,8 @@ def main():
                  "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
                  "hardware-signaled faulted DMA must not overwrite live/reused completion slot"),
                 ("inflight d2h allowed stopped drain",
-                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()",
-                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()",
+                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",
+                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",
                  "unconfirmed drain must not complete into Stopped"),
                 ("hardware-signaled faulted d2h clobbered completion slot",
                  "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = if hardware_signaled {\n            None\n        } else {\n            op.completion_slot\n        };",
@@ -1086,7 +1099,7 @@ def main():
                     ("manifest skipped per-rank async transfer health check",
                      "    pub fn check_async_transfers(&self) -> Result<()> {\n"
                      "        if let Some(health) = &self.async_transfers {\n"
-                     "            (health.0)()?;\n"
+                     "            health.check()?;\n"
                      "        }\n"
                      "        Ok(())\n"
                      "    }",
@@ -1114,6 +1127,17 @@ def main():
                      "        fatal_sentinel_broadcast = true;\n"
                      "    }",
                      "device completion slot"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/async_transfer/worker.rs",
+                "async_transfer::worker::unit_tests::worker_main_cpu_tests::async_transfer_runtime_pause_and_resume_uses_finish_pause_without_stopped_glitch",
+                [
+                    ("worker pause fell back to finish_drain",
+                     "    let pause = args.drain_mode.load(Ordering::Acquire) == DRAIN_PAUSE && !has_fatal_error();",
+                     "    let pause = false;",
+                     "Stopped"),
                 ],
             )
             check_mutations(

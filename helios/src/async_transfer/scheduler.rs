@@ -1209,6 +1209,32 @@ impl TransferScheduler {
             ChannelState::FailedDrain => Err("async transfer channel failed to drain"),
         }
     }
+
+    /// Finalize a resumable pause after storage and CUDA stream drain attempts complete.
+    ///
+    /// Returns to `Idle` only if every in-flight IO and DMA finished and `stream_drained` is true;
+    /// otherwise transitions to `FailedDrain` so callers retain backing memory until process exit.
+    pub fn finish_pause(&mut self, stream_drained: bool) -> Result<(), &'static str> {
+        match self.state {
+            ChannelState::Idle => Ok(()),
+            ChannelState::Draining => {
+                if stream_drained
+                    && self.inflight_io.is_empty()
+                    && self.inflight_dma.is_empty()
+                    && self.inflight_d2h.is_empty()
+                {
+                    self.state = ChannelState::Idle;
+                    Ok(())
+                } else {
+                    self.state = ChannelState::FailedDrain;
+                    Err("async transfer channel failed to confirm hardware drain")
+                }
+            }
+            ChannelState::Running => Err("cannot finish pause before begin_drain"),
+            ChannelState::Stopped => Err("async transfer channel has already been stopped"),
+            ChannelState::FailedDrain => Err("async transfer channel failed to drain"),
+        }
+    }
 }
 
 #[cfg(test)]

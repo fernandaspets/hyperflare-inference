@@ -1808,6 +1808,27 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// Evict every unpinned ready GPU prefix-cache checkpoint, reclaim storage whose last-use
+    /// fence has already completed, and queue eviction notices for any attached host store.
+    pub fn reset_prefix_cache(&mut self) -> Result<crate::execution::CacheResetReport> {
+        let report = self.cache.evict_all_unpinned();
+        self.record_evictions(&report);
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        let stats = self.cache.stats();
+        Ok(crate::execution::CacheResetReport {
+            evicted_checkpoints: report.retired.len(),
+            evicted_pages: report.pages_scheduled,
+            evicted_snapshots: report.snapshots_scheduled,
+            remaining_checkpoints: stats.published_checkpoints + stats.pending_checkpoints,
+        })
+    }
+
+    /// True when the GPU prefix cache owns zero active or retiring pages and snapshots.
+    pub fn prefix_cache_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
         if self.has_active_age_priced_stream() {
             return true;

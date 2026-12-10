@@ -516,7 +516,7 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
             push_next(8, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
         }
 
-        // 9 / 10. FinishDrain (confirmed and unconfirmed)
+        // 9 / 10 / 16. FinishDrain and FinishPause (confirmed and unconfirmed)
         if sched.state() == ChannelState::Draining {
             for stream_drained in [true, false] {
                 let mut n = sched.clone();
@@ -532,6 +532,21 @@ fn async_transfer_scheduler_matches_lifecycle_model() {
                     );
                     assert_eq!(n.state(), ChannelState::FailedDrain);
                     push_next(10, n, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
+                }
+
+                let mut p = sched.clone();
+                let pause_res = p.finish_pause(stream_drained);
+                if stream_drained && io_ids.is_empty() && dma_ids.is_empty() && d2h_ids.is_empty() {
+                    assert!(pause_res.is_ok());
+                    assert_eq!(p.state(), ChannelState::Idle);
+                    push_next(16, p, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
+                } else {
+                    assert!(
+                        pause_res.is_err(),
+                        "unconfirmed pause drain must not return to Idle"
+                    );
+                    assert_eq!(p.state(), ChannelState::FailedDrain);
+                    push_next(10, p, io_ids.clone(), dma_ids.clone(), d2h_ids.clone());
                 }
             }
         }

@@ -170,6 +170,7 @@ impl Fixture {
             graph.estimated_duration_ns = 1000;
         }
         scheduler.measured_graph_durations(&graphs).unwrap();
+        let (_admin_tx, admin_rx) = mpsc::channel();
         let mut worker = Worker::new(
             &self.config,
             &self.frontend,
@@ -177,6 +178,9 @@ impl Fixture {
             &self.metrics,
             scheduler,
             receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
             4,
         );
         worker.inputs = Some(
@@ -1920,6 +1924,7 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
         sender.send(vec![incoming]).unwrap();
         generations.push(generation);
     }
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
         &fixture.frontend,
@@ -1927,6 +1932,9 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
         &fixture.metrics,
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -4332,11 +4340,16 @@ fn group_runtime(
     capacity: usize,
 ) -> (ModelRuntime, mpsc::Receiver<Vec<Incoming>>) {
     let (sender, receiver) = mpsc::sync_channel(2);
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     (
         ModelRuntime {
             ingress: RuntimeIngress::Single(sender),
+            admin_tx,
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
+            sleep_controller: Arc::new(Mutex::new(None)),
+            sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
             config: Arc::new(fixture.config.clone()),
             event_capacity: 16,
             capacity: Arc::new(tokio::sync::Semaphore::new(capacity)),
@@ -4853,10 +4866,15 @@ fn http_state_for(
         &[],
     )
     .unwrap();
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     let model = Arc::new(ModelRuntime {
         ingress: RuntimeIngress::Single(sender),
+        admin_tx,
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(None)),
+        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
@@ -4880,6 +4898,7 @@ fn http_state_for(
         grammar: Arc::new(grammar),
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -4894,6 +4913,7 @@ fn http_state_for(
         generated: Default::default(),
         prefix_cache: Mutex::new(super::super::http::RenderedPrefixCache::default()),
         accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
         shutdown_tx: tokio::sync::watch::channel(false).0,
     })
 }
@@ -6923,6 +6943,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
     scheduler
         .measured_graph_durations(&manifest.graphs)
         .unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
         &fixture.frontend,
@@ -6930,6 +6951,9 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         &fixture.metrics,
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -10391,6 +10415,7 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
         crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
     )
     .unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
         &fixture.frontend,
@@ -10398,6 +10423,9 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
         &fixture.metrics,
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     assert_eq!(
@@ -11417,6 +11445,7 @@ fn worker_for_http_state<'a>(
         graph.estimated_duration_ns = 1000;
     }
     scheduler.measured_graph_durations(&graphs).unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         config,
         &state.frontend,
@@ -11424,6 +11453,9 @@ fn worker_for_http_state<'a>(
         state.model.metrics(),
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(config, &manifest).unwrap());
@@ -13954,7 +13986,7 @@ fn worker_complete_and_health_fail_active_request_on_faulted_async_transfer() {
 
     let fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
     let fault_check = fault.clone();
-    let health_hook = AsyncTransferHealth(Arc::new(move || {
+    let health_hook = AsyncTransferHealth::new(Arc::new(move || {
         let raw = fault_check.load(Ordering::Acquire);
         let code = ErrorCode::from_u32(raw).filter(|c| c.is_fatal_transfer_fault());
         let state = if code.is_some() {
@@ -13969,7 +14001,7 @@ fn worker_complete_and_health_fail_active_request_on_faulted_async_transfer() {
     let mut fixture = Fixture::new();
     let mut rank0 = crate::model::testing::manifest(&fixture.config);
     let mut rank1 = rank0.clone();
-    rank0.async_transfers = Some(AsyncTransferHealth(Arc::new(|| Ok(()))));
+    rank0.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
     rank1.async_transfers = Some(health_hook.clone());
     let peers = RankPeers::Threads(vec![rank1]);
     let collected = collect_async_transfer_health(&rank0, Some(&peers));
@@ -14209,6 +14241,7 @@ fn worker_pending_split_round_merges_proposal_confidence_and_timing() {
         .unwrap();
 
     let (sender, receiver) = mpsc::channel();
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![1; 8], 16);
     sender.send(vec![incoming]).unwrap();
     let mut worker = Worker::new(
@@ -14218,6 +14251,9 @@ fn worker_pending_split_round_merges_proposal_confidence_and_timing() {
         &fixture.metrics,
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -14588,4 +14624,857 @@ fn unbound_speculative_shape_clamps_grammar_lanes_even_when_smaller_batch_binds_
             &*policy_plan
         );
     }
+}
+
+#[test]
+fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fails_stopped_or_fault()
+{
+    use crate::async_transfer::{
+        ChannelState, ErrorCode, validate_channel_health, validate_channel_health_paused,
+    };
+    use crate::execution::AsyncTransferHealth;
+    use std::sync::atomic::AtomicU32;
+
+    let state = Arc::new(AtomicU32::new(ChannelState::Running as u32));
+    let fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
+    let hook = {
+        let state = state.clone();
+        let fault = fault.clone();
+        AsyncTransferHealth::with_pause_mode(Arc::new(move |allow_paused| {
+            let st = ChannelState::from_u32(state.load(Ordering::Acquire));
+            let code = ErrorCode::from_u32(fault.load(Ordering::Acquire))
+                .filter(|c| c.is_fatal_transfer_fault());
+            if allow_paused {
+                validate_channel_health_paused("experts", 0, st, code)
+            } else {
+                validate_channel_health("experts", 0, st, code)
+            }
+        }))
+    };
+
+    let mut fixture = Fixture::new();
+    Arc::get_mut(&mut fixture.metrics)
+        .unwrap()
+        .async_transfer_health = vec![hook];
+
+    let (sender, _rx) = mpsc::sync_channel(4);
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
+    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let sleep_transitioning = Arc::new(AtomicBool::new(false));
+    let model = ModelRuntime {
+        ingress: RuntimeIngress::Single(sender),
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(None)),
+        sleep_state: sleep_state.clone(),
+        sleep_transitioning: sleep_transitioning.clone(),
+        config: Arc::new(fixture.config.clone()),
+        event_capacity: 16,
+        capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+        threads: Mutex::new(Vec::new()),
+        shutdown: Mutex::new(Some(Shutdown {
+            drained: true,
+            error: None,
+        })),
+        finished: Arc::new((Mutex::new(true), Condvar::new())),
+        metrics: fixture.metrics.clone(),
+        input_store: None,
+    };
+
+    // Running is healthy in both awake and paused checks.
+    assert!(check_async_transfers_health(&fixture.metrics).is_ok());
+    assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
+    assert!(model.healthy());
+
+    // Draining and Idle fail the awake check but stay healthy while sleep_transitioning is set
+    // (before sleep_state.is_sleeping becomes true) and while is_sleeping is true.
+    for paused_state in [ChannelState::Draining, ChannelState::Idle] {
+        state.store(paused_state as u32, Ordering::Release);
+        assert!(check_async_transfers_health(&fixture.metrics).is_err());
+        assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
+        assert!(!model.healthy());
+        {
+            let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+            assert!(model.healthy());
+            let err = model
+                .generate(Fixture::prompt_for(vec![1], 1, PromptData::default()))
+                .err()
+                .expect("in-process generate must reject synchronously during sleep transitions");
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Unavailable(_))),
+                "{err:?}"
+            );
+        }
+        assert!(!model.healthy());
+        sleep_state.lock().unwrap().is_sleeping = true;
+        assert!(model.healthy());
+        sleep_state.lock().unwrap().is_sleeping = false;
+    }
+
+    // Stopped and FailedDrain fail both checks even during sleep or transition.
+    for terminal_state in [ChannelState::Stopped, ChannelState::FailedDrain] {
+        state.store(terminal_state as u32, Ordering::Release);
+        assert!(check_async_transfers_health(&fixture.metrics).is_err());
+        assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
+        let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+        assert!(!model.healthy());
+    }
+
+    // A latched fatal error fails both checks even if state reports Idle while sleeping.
+    state.store(ChannelState::Idle as u32, Ordering::Release);
+    fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
+    sleep_state.lock().unwrap().is_sleeping = true;
+    assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
+    assert!(!model.healthy());
+}
+
+#[tokio::test]
+async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drain_rollback() {
+    use super::super::HttpState;
+    use tokio::sync::Semaphore;
+
+    struct MockSleep {
+        status: Mutex<crate::execution::SleepStatus>,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl MockSleep {
+        fn new() -> Self {
+            Self {
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::execution::SleepController for MockSleep {
+        fn validate(&self, level: crate::execution::SleepLevel) -> Result<()> {
+            let status = self.status.lock().unwrap();
+            if status.is_sleeping
+                && status.level == Some(2)
+                && level == crate::execution::SleepLevel::Level1
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "cannot transition from sleep level 2 to level 1",
+                ));
+            }
+            Ok(())
+        }
+
+        fn sleep(
+            &self,
+            level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            self.validate(level)?;
+            let mut status = self.status.lock().unwrap();
+            let mut calls = self.calls.lock().unwrap();
+            match level {
+                crate::execution::SleepLevel::Level1 => {
+                    calls.push("sleep_l1");
+                    status.is_sleeping = true;
+                    status.level = Some(1);
+                    status.reclaimed_bytes = 8 << 30;
+                    status.kept_mapped_bytes = 32 << 20;
+                    status.host_backup_bytes = 6 << 30;
+                }
+                crate::execution::SleepLevel::Level2 => {
+                    calls.push("sleep_l2");
+                    status.is_sleeping = true;
+                    status.level = Some(2);
+                    status.reclaimed_bytes = 8 << 30;
+                    status.kept_mapped_bytes = 32 << 20;
+                    status.host_backup_bytes = 0;
+                }
+            }
+            Ok(crate::execution::SleepOutcome {
+                level: status.level.unwrap(),
+                reclaimed_bytes: status.reclaimed_bytes,
+                kept_mapped_bytes: status.kept_mapped_bytes,
+                host_backup_bytes: status.host_backup_bytes,
+            })
+        }
+
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            let mut status = self.status.lock().unwrap();
+            if !status.is_sleeping {
+                return Ok(crate::execution::WakeOutcome { restored_bytes: 0 });
+            }
+            self.calls.lock().unwrap().push("wake");
+            *status = crate::execution::SleepStatus::default();
+            Ok(crate::execution::WakeOutcome {
+                restored_bytes: 8 << 30,
+            })
+        }
+
+        fn status(&self) -> crate::execution::SleepStatus {
+            *self.status.lock().unwrap()
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
+        Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let mock_sleep = Arc::new(MockSleep::new());
+    let controller_for_worker: Arc<dyn crate::execution::SleepController> = mock_sleep.clone();
+    let state_for_worker = sleep_state.clone();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(command) = admin_rx.recv() {
+            match command {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport {
+                        evicted_checkpoints: 3,
+                        evicted_pages: 12,
+                        evicted_snapshots: 3,
+                        remaining_checkpoints: 1,
+                    }));
+                }
+                AdminCommand::Sleep {
+                    level,
+                    timeout: _,
+                    reply,
+                } => {
+                    let result = controller_for_worker.sleep(level).map(|outcome| {
+                        let status = controller_for_worker.status();
+                        *state_for_worker.lock().unwrap() = status;
+                        SleepReport {
+                            level: outcome.level,
+                            reclaimed_bytes: outcome.reclaimed_bytes,
+                            kept_mapped_bytes: outcome.kept_mapped_bytes,
+                            host_backup_bytes: outcome.host_backup_bytes,
+                            evicted_checkpoints: 2,
+                            evicted_pages: 8,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Wake(reply) => {
+                    let result = controller_for_worker.wake().map(|outcome| {
+                        let status = controller_for_worker.status();
+                        *state_for_worker.lock().unwrap() = status;
+                        WakeReport {
+                            restored_bytes: outcome.restored_bytes,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let model = Arc::new(ModelRuntime {
+        ingress: RuntimeIngress::Single(sender),
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        threads: Mutex::new(Vec::new()),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    model.attach_sleep_controller(mock_sleep.clone());
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        model,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        grammar: Arc::new(grammar),
+        frontend_slots: Arc::new(Semaphore::new(1)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        max_body_bytes: 65536,
+        frontend_capacity: 1,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: Some("secret-admin-key".into()),
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: std::time::Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+    });
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send = move |method: &'static str,
+                     path: &'static str,
+                     auth: Option<&'static str>,
+                     body: &'static str| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+            if let Some(token) = auth {
+                req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+            }
+            if !body.is_empty() {
+                req.push_str("Content-Type: application/json\r\n");
+            }
+            req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+            (status, json)
+        })
+        .await
+        .unwrap()
+    };
+
+    // 1. Admin routes enforce API key authentication while /health remains unauthenticated.
+    let (code, body) = send("GET", "/health", None, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "ok");
+
+    for (method, uri) in [
+        ("GET", "/v1/sleep"),
+        ("POST", "/v1/sleep"),
+        ("POST", "/v1/wake_up"),
+        ("POST", "/v1/cache/reset"),
+    ] {
+        let (code, _) = send(method, uri, None, "").await;
+        assert_eq!(code, 401, "{method} {uri} must require auth");
+    }
+
+    // 2. GET /v1/sleep reports awake state and POST /v1/cache/reset reports eviction counts.
+    let (code, body) = send("GET", "/v1/sleep", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["is_sleeping"], false);
+    assert!(body.get("sleeping").is_none());
+    assert_eq!(body["host_backup_bytes"], 0);
+    assert!(body["level"].is_null());
+
+    let (code, body) = send("POST", "/v1/cache/reset", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["reset"], true);
+    assert_eq!(body["evicted_checkpoints"], 3);
+    assert_eq!(body["evicted_pages"], 12);
+    assert_eq!(body["remaining_checkpoints"], 1);
+
+    // 3. Active ingress permit causes POST /v1/sleep to time out with 409 and resume admission.
+    let held_permit = state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let (code, body) = send(
+        "POST",
+        "/v1/sleep",
+        Some("secret-admin-key"),
+        r#"{"level":1,"timeout_seconds":1}"#,
+    )
+    .await;
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        *state.accepting.lock().unwrap(),
+        "admission must resume after timeout rollback"
+    );
+    assert!(!state.model.sleep_status().is_sleeping);
+    drop(held_permit);
+
+    // 4. POST /v1/sleep (level 1) succeeds, pauses admission, updates /health, and blocks completions with 503.
+    let (code, body) = send(
+        "POST",
+        "/v1/sleep",
+        Some("secret-admin-key"),
+        r#"{"level":1}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["is_sleeping"], true);
+    assert_eq!(body["level"], 1);
+    assert_eq!(body["reclaimed_bytes"], 8u64 << 30);
+    assert_eq!(body["host_backup_bytes"], 6u64 << 30);
+
+    let (code, body) = send("GET", "/health", None, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "sleeping");
+    assert_eq!(body["level"], 1);
+
+    let (code, body) = send(
+        "POST",
+        "/v1/completions",
+        Some("secret-admin-key"),
+        r#"{"prompt":"a","max_tokens":1}"#,
+    )
+    .await;
+    assert_eq!(code, 503, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("sleeping"));
+
+    // 5. Downgrade level 1 -> level 2 succeeds; upgrade level 2 -> level 1 returns 400.
+    let (code, body) = send("POST", "/v1/sleep?level=2", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["level"], 2);
+
+    let (code, body) = send(
+        "POST",
+        "/v1/sleep",
+        Some("secret-admin-key"),
+        r#"{"level":1}"#,
+    )
+    .await;
+    assert_eq!(code, 400, "{body}");
+
+    // 6. POST /v1/wake_up restores state and resumes admission; second wake is idempotent.
+    let (code, body) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["is_sleeping"], false);
+    assert_eq!(body["restored_bytes"], 8u64 << 30);
+    assert!(*state.accepting.lock().unwrap());
+
+    let (code, body) = send("GET", "/health", None, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "ok");
+
+    let (code, body) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["is_sleeping"], false);
+    assert_eq!(body["restored_bytes"], 0);
+
+    // 7. Operator pause_admission() must NOT be overridden by POST /v1/wake_up (idempotent or after sleep).
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(false, Ordering::Release);
+    let (code, _) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert!(
+        !*state.accepting.lock().unwrap(),
+        "idempotent wake_up must preserve explicit operator pause_admission()"
+    );
+    let (code, _) = send("POST", "/v1/sleep", Some("secret-admin-key"), r#"{"level":1}"#).await;
+    assert_eq!(code, 200);
+    let (code, _) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert!(
+        !*state.accepting.lock().unwrap(),
+        "wake_up after sleep must preserve pre-existing explicit operator pause_admission()"
+    );
+
+    assert_eq!(
+        *mock_sleep.calls.lock().unwrap(),
+        vec!["sleep_l1", "sleep_l2", "wake", "sleep_l1", "wake"]
+    );
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    worker_handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
+    use super::super::HttpState;
+    use crate::error::{AdmissionError, Failure};
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use tokio::sync::Semaphore;
+
+    struct FaultySleep {
+        status: Mutex<SleepStatus>,
+        next_sleep_error: Mutex<Option<AdmissionError>>,
+        next_wake_error: Mutex<Option<AdmissionError>>,
+    }
+
+    impl SleepController for FaultySleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            if let Some(err) = self.next_sleep_error.lock().unwrap().take() {
+                return Err(Error::Admission(err));
+            }
+            let mut status = self.status.lock().unwrap();
+            status.is_sleeping = true;
+            status.level = Some(level.as_u8());
+            status.reclaimed_bytes = 4 << 30;
+            status.host_backup_bytes = if level == SleepLevel::Level1 { 2 << 30 } else { 0 };
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: status.reclaimed_bytes,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: status.host_backup_bytes,
+            })
+        }
+
+        fn wake(&self) -> Result<WakeOutcome> {
+            if let Some(err) = self.next_wake_error.lock().unwrap().take() {
+                return Err(Error::Admission(err));
+            }
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 4 << 30,
+            })
+        }
+
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn SleepController>>>> = Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
+    let faulty = Arc::new(FaultySleep {
+        status: Mutex::new(SleepStatus::default()),
+        next_sleep_error: Mutex::new(Some(AdmissionError::Conflict(Failure::new(
+            "injected drain timeout",
+        )))),
+        next_wake_error: Mutex::new(Some(AdmissionError::Capacity(Failure::new(
+            "injected wake OOM",
+        )))),
+    });
+    let ctrl_worker: Arc<dyn SleepController> = faulty.clone();
+    let state_worker = sleep_state.clone();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(command) = admin_rx.recv() {
+            match command {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                }
+                AdminCommand::Sleep {
+                    level,
+                    timeout: _,
+                    reply,
+                } => {
+                    let result = ctrl_worker.sleep(level).map(|outcome| {
+                        *state_worker.lock().unwrap() = ctrl_worker.status();
+                        SleepReport {
+                            level: outcome.level,
+                            reclaimed_bytes: outcome.reclaimed_bytes,
+                            kept_mapped_bytes: outcome.kept_mapped_bytes,
+                            host_backup_bytes: outcome.host_backup_bytes,
+                            evicted_checkpoints: 0,
+                            evicted_pages: 0,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Wake(reply) => {
+                    let result = ctrl_worker.wake().map(|outcome| {
+                        *state_worker.lock().unwrap() = ctrl_worker.status();
+                        WakeReport {
+                            restored_bytes: outcome.restored_bytes,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let model = Arc::new(ModelRuntime {
+        ingress: RuntimeIngress::Single(sender),
+        admin_tx,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        threads: Mutex::new(Vec::new()),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    model.attach_sleep_controller(faulty.clone());
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        model,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        grammar: Arc::new(grammar),
+        frontend_slots: Arc::new(Semaphore::new(1)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        max_body_bytes: 65536,
+        frontend_capacity: 1,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: std::time::Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+    });
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send = move |method: &'static str, path: &'static str, body: &'static str| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+            if !body.is_empty() {
+                req.push_str("Content-Type: application/json\r\n");
+            }
+            req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+            (status, json)
+        })
+        .await
+        .unwrap()
+    };
+
+    // 1. Worker-side AdmissionError::Conflict (e.g., Selene drain timeout) maps to HTTP 409 and resumes admission.
+    let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(code, 409, "{body}");
+    assert!(*state.accepting.lock().unwrap());
+    assert!(!state.model.sleep_status().is_sleeping);
+
+    // 2. Worker-side AdmissionError::Capacity (host OOM) maps to HTTP 503 and leaves server healthy and awake.
+    *faulty.next_sleep_error.lock().unwrap() =
+        Some(AdmissionError::Capacity(Failure::new("injected host OOM")));
+    let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(code, 503, "{body}");
+    assert!(*state.accepting.lock().unwrap());
+    assert!(!state.model.sleep_status().is_sleeping);
+
+    // 3. Subsequent sleep succeeds.
+    let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(state.model.sleep_status().is_sleeping);
+    assert!(!*state.accepting.lock().unwrap());
+
+    // 4. Worker-side wake OOM (AdmissionError::Capacity) returns HTTP 503 while preserving sleeping state for retry.
+    let (code, body) = send("POST", "/v1/wake_up", "").await;
+    assert_eq!(code, 503, "{body}");
+    assert!(state.model.sleep_status().is_sleeping);
+    assert!(!*state.accepting.lock().unwrap());
+
+    // 5. Retry wake succeeds and resumes admission.
+    let (code, body) = send("POST", "/v1/wake_up", "").await;
+    assert_eq!(code, 200, "{body}");
+    assert!(!state.model.sleep_status().is_sleeping);
+    assert!(*state.accepting.lock().unwrap());
+
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    worker_handle.join().unwrap();
+}
+
+#[test]
+fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
+    let fixture = Fixture::new();
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    let make_worker = |receiver: mpsc::Receiver<Vec<Incoming>>,
+                       admin_rx: mpsc::Receiver<AdminCommand>| {
+        let mut scheduler = RequestScheduler::new(
+            fixture.config.identity,
+            fixture.config.limits,
+            crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+        )
+        .unwrap();
+        let mut graphs = manifest.graphs.clone();
+        for graph in &mut graphs {
+            graph.estimated_duration_ns = 1000;
+        }
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus {
+            is_sleeping: true,
+            level: Some(1),
+            reclaimed_bytes: 1 << 30,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 1 << 30,
+        }));
+        Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            sleep_state,
+            4,
+        )
+    };
+
+    // 1. Disconnected request channel rejects buffered stray requests and breaks the sleep loop.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    let (incoming, mut generation) = fixture.incoming(vec![1, 2], 4);
+    sender.send(vec![incoming]).unwrap();
+    drop(sender);
+    let mut worker = make_worker(receiver, admin_rx);
+    let flow = worker
+        .poll_sleep_channels(|_, _| panic!("admin handler must not run after request disconnect"))
+        .unwrap();
+    assert_eq!(flow, ControlFlow::Break(()));
+    let rejected = generation
+        .admission
+        .try_recv()
+        .expect("buffered request must be rejected before exit");
+    assert!(
+        matches!(rejected, Err(Error::Admission(AdmissionError::Unavailable(_)))),
+        "expected Unavailable sleeping rejection, got {rejected:?}"
+    );
+    drop(admin_tx);
+
+    // 2. Disconnected admin channel breaks the sleep loop immediately without spinning.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    drop(admin_tx);
+    let mut worker = make_worker(receiver, admin_rx);
+    let flow = worker
+        .poll_sleep_channels(|_, _| panic!("admin handler must not run on disconnected admin_rx"))
+        .unwrap();
+    assert_eq!(flow, ControlFlow::Break(()));
+    drop(sender);
+
+    // 3. Connected channels with an admin command invoke the handler and keep looping.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+    admin_tx.send(AdminCommand::Wake(reply_tx)).unwrap();
+    let mut worker = make_worker(receiver, admin_rx);
+    let mut handled = false;
+    let flow = worker
+        .poll_sleep_channels(|_, command| {
+            assert!(matches!(command, AdminCommand::Wake(_)));
+            handled = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(handled);
+    assert_eq!(flow, ControlFlow::Continue(()));
+    drop(sender);
+    drop(admin_tx);
+}
+
+#[test]
+fn server_resume_admission_while_sleeping_defers_until_wake() {
+    use super::super::{HttpControl, IngressRejection, Server};
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let server = Server {
+        address: "127.0.0.1:0".parse().unwrap(),
+        model: state.model.clone(),
+        control: Mutex::new(HttpControl {
+            stop: None,
+            thread: None,
+        }),
+        shutdown: Mutex::new(None),
+        dashboard: Mutex::new(None),
+        state: state.clone(),
+        http_alive: Arc::new(AtomicBool::new(true)),
+    };
+
+    // Enter sleeping state with sleep-owned admission pause.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(true, Ordering::Release);
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        reclaimed_bytes: 4 << 30,
+        kept_mapped_bytes: 0,
+        host_backup_bytes: 2 << 30,
+    };
+
+    // Cancelled model switch calls pause_admission() then resume_admission() while sleeping.
+    server.pause_admission();
+    server.resume_admission();
+    let sleeping_snap = server.snapshot();
+    assert!(sleeping_snap.healthy);
+    assert!(!sleeping_snap.accepting);
+    assert!(!sleeping_snap.ready);
+    assert!(matches!(
+        super::super::acquire_ingress(&state.accepting, &state.ingress_slots),
+        Err(IngressRejection::Paused)
+    ));
+    assert!(
+        state.sleep_paused_admission.load(Ordering::Acquire),
+        "resume_admission while sleeping must defer admission restore until wake"
+    );
+
+    // Completing wake restores admission because resume_admission requested it.
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    super::super::restore_sleep_paused_admission(&state);
+    let awake_snap = server.snapshot();
+    assert!(awake_snap.healthy);
+    assert!(awake_snap.accepting);
+    assert!(awake_snap.ready);
+
+    // Explicitly pausing while sleeping without calling resume_admission stays paused on wake.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(true, Ordering::Release);
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        reclaimed_bytes: 4 << 30,
+        kept_mapped_bytes: 0,
+        host_backup_bytes: 2 << 30,
+    };
+    server.pause_admission();
+    *state.model.sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    super::super::restore_sleep_paused_admission(&state);
+    let paused_snap = server.snapshot();
+    assert!(paused_snap.healthy);
+    assert!(!paused_snap.accepting);
+    assert!(!paused_snap.ready);
 }

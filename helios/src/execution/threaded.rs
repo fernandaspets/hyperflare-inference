@@ -1084,6 +1084,15 @@ impl ThreadedExecutor {
         self.0.is_poisoned()
     }
     #[inline]
+    pub(crate) fn synchronize_idle(&self) -> Result<()> {
+        if !self.0.pending.is_empty() || self.0.local.outstanding() != 0 {
+            return Err(invalid(
+                "cannot synchronize threaded executor while frames are outstanding",
+            ));
+        }
+        self.0.local.synchronize_idle()
+    }
+    #[inline]
     pub fn close(&mut self) -> Shutdown {
         self.0.close()
     }

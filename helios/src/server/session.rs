@@ -113,6 +113,7 @@ impl LoadedSession {
             Ok(server) => {
                 if let Some(model) = owner.value.as_ref() {
                     server.attach_async_transfers(model.async_transfer_handles());
+                    server.attach_sleep_controller(model.sleep_controller());
                 }
                 Ok(ServingSession {
                     server,

@@ -164,7 +164,12 @@ Agents own rank processes across controller disconnect, sleep, or crash. Ctrl-C 
 `orbit run` stops the group; Ctrl-C in `orbit attach` detaches only. `orbit stop` sends
 `STOP` (`SIGTERM`) to rank zero first and waits for `EXIT` so collectives drain; peers still
 running 30 seconds after rank zero exits receive `STOP` (peers are not signaled during
-drain). Because `flare-agent.service` sets no `KillMode`, systemd's default `control-group`
+drain). `orbit sleep [--cluster NAME] [--level 1|2] [--timeout SECS] [GROUP]` and
+`orbit wake [--cluster NAME] [GROUP]` target rank zero of matching running groups over
+authenticated `SLEEP` and `WAKE` frames (negotiated via `Hello.sleep` within protocol 7);
+rank zero's agent forwards the request to rank zero's local HTTP `/v1/sleep` or `/v1/wake_up`
+endpoint (using rank zero's configured bearer key when present), and rank zero coordinates
+peer ranks over the serving rank channel. Because `flare-agent.service` sets no `KillMode`, systemd's default `control-group`
 stops running ranks on service stop or restart (including `flare agent install`). Neither
 failed ranks nor saved groups auto-restart after failure or reboot. Run history is held in
 agent memory and lost on agent restart (including failed logs): successful runs expire after

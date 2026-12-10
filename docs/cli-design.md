@@ -49,8 +49,8 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   `--core-cache` accepts aliases `--model-cache` and `--package-cache`.
 - Multi-host (Unix only; Windows rejects them): `agent` (`install`, `pair`,
   `reset`), `orbit` (`pair`, `controllers`, `status`, `run`, `attach`, `stop`,
-  `rm`, `forget`, `push`, `cores` aliasing `packages`, `ls`, `dashboard`); see
-  [multi-host serving](multi-host.md) and [Orbit](orbit.md).
+  `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing `packages`, `ls`,
+  `dashboard`); see [multi-host serving](multi-host.md) and [Orbit](orbit.md).
 
 `flare run --hosts` runs rank 0 locally and forwards resolved options to paired
 peers. `flare orbit run` applies serving flags (including `--roce-switch-only`)

@@ -2036,6 +2036,160 @@ mod tests {
             .sum();
         assert_eq!(zero_exec.handle_charge(1, &[1, 1]).unwrap(), zero_chunks);
     }
+
+    #[test]
+    fn physical_plan_preserves_multi_va_aliases_and_physical_byte_count() {
+        let align = 2 << 20;
+        let row_bytes = 6 << 20;
+        let geo = geometry(row_bytes, &[1 << 20, 1 << 20], 16, 4);
+        let layout = Layout::new(&geo, 2, &[align, align], align).unwrap();
+        let plane_nbytes: Vec<(String, usize)> = geo
+            .planes
+            .iter()
+            .map(|p| (p.name.clone(), (p.unit_bytes * geo.page_capacity) as usize))
+            .collect();
+        let plan = layout.physical_plan(&geo, &plane_nbytes);
+        // Sentinel granule maps multiple VAs onto one physical chunk without double-counting physical bytes.
+        let (count, granule, tail) = layout.fixed_segments();
+        assert!(count > 1 && granule > 0);
+        assert_eq!(plan.chunks[0].bytes, granule);
+        assert_eq!(plan.chunks[0].mappings.len(), count as usize);
+        for (idx, (name, addr, len)) in plan.chunks[0].mappings.iter().enumerate() {
+            assert_eq!(name, &geo.row.name);
+            assert_eq!(*addr, geo.row.address + idx as u64 * granule);
+            assert_eq!(*len, granule);
+        }
+        // Aliased KV+row chunks map both the plane VA and row VA onto the same physical chunk.
+        let aliased: Vec<_> = plan
+            .chunks
+            .iter()
+            .filter(|c| {
+                c.mappings.iter().any(|(n, _, _)| n == &geo.planes[0].name)
+                    && c.mappings.len() == 2
+            })
+            .collect();
+        assert!(!aliased.is_empty());
+        for chunk in aliased {
+            assert_eq!(chunk.mappings[0].0, geo.planes[0].name);
+            assert_eq!(chunk.mappings[1].0, geo.row.name);
+            assert!(chunk.mappings[1].2 <= chunk.bytes);
+        }
+        // Physical total matches granule + tail + sum(chunk.bytes), strictly less than mapped VA total.
+        let physical_total: u64 = plan.chunks.iter().map(|c| c.bytes).sum();
+        let mapped_va_total: u64 = plan
+            .chunks
+            .iter()
+            .flat_map(|c| c.mappings.iter())
+            .map(|(_, _, len)| *len)
+            .sum();
+        assert_eq!(
+            physical_total,
+            granule + tail + layout.chunks.iter().map(|c| c.bytes).sum::<u64>()
+        );
+        assert!(mapped_va_total > physical_total);
+        assert_eq!(
+            plan.allocation_names,
+            vec![
+                geo.row.name.clone(),
+                geo.planes[0].name.clone(),
+                geo.planes[1].name.clone(),
+            ]
+        );
+    }
+}
+
+/// One physical VMM allocation and every virtual address alias that maps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PhysicalChunkPlan {
+    pub(super) bytes: u64,
+    pub(super) mappings: Vec<(String, u64, u64)>,
+}
+
+/// Complete replay plan for re-backing shared KV and continuation-row cache storage on VMM wake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SharedCachePlan {
+    pub(super) chunks: Vec<PhysicalChunkPlan>,
+    pub(super) allocation_names: Vec<String>,
+    pub(super) zero_ranges: Vec<(u64, usize)>,
+}
+
+impl Layout {
+    /// Materialize the exact sequence of physical chunks, multi-VA aliases, and zero ranges
+    /// corresponding to `allocate_shared_cache`.
+    pub(super) fn physical_plan(
+        &self,
+        geometry: &CacheGeometry,
+        plane_nbytes: &[(String, usize)],
+    ) -> SharedCachePlan {
+        let mut chunks = Vec::new();
+        let mut zero_ranges = Vec::new();
+        let (count, granule, tail) = self.fixed_segments();
+        if granule > 0 {
+            let mappings = (0..count)
+                .map(|i| {
+                    (
+                        geometry.row.name.clone(),
+                        geometry.row.address + i * granule,
+                        granule,
+                    )
+                })
+                .collect();
+            chunks.push(PhysicalChunkPlan {
+                bytes: granule,
+                mappings,
+            });
+            zero_ranges.push((geometry.row.address, granule as usize));
+        }
+        if tail > 0 {
+            let tail_offset = count * granule;
+            chunks.push(PhysicalChunkPlan {
+                bytes: tail,
+                mappings: vec![(
+                    geometry.row.name.clone(),
+                    geometry.row.address + tail_offset,
+                    tail,
+                )],
+            });
+            zero_ranges.push((geometry.row.address + tail_offset, tail as usize));
+        }
+        for chunk in &self.chunks {
+            let plane = &geometry.planes[chunk.plane];
+            let mut mappings = vec![(
+                plane.name.clone(),
+                plane.address + chunk.offset,
+                chunk.bytes,
+            )];
+            if chunk.row_bytes != 0 {
+                mappings.push((
+                    geometry.row.name.clone(),
+                    geometry.row.address + chunk.row_offset,
+                    chunk.row_bytes,
+                ));
+            }
+            chunks.push(PhysicalChunkPlan {
+                bytes: chunk.bytes,
+                mappings,
+            });
+        }
+        for plane in &geometry.planes {
+            let bytes = plane_nbytes
+                .iter()
+                .find(|(name, _)| *name == plane.name)
+                .map(|(_, bytes)| *bytes)
+                .unwrap_or(0);
+            if bytes > 0 {
+                zero_ranges.push((plane.address, bytes));
+            }
+        }
+        let allocation_names = std::iter::once(geometry.row.name.clone())
+            .chain(geometry.planes.iter().map(|plane| plane.name.clone()))
+            .collect();
+        SharedCachePlan {
+            chunks,
+            allocation_names,
+            zero_ranges,
+        }
+    }
 }
 
 impl NativeResources {
@@ -2048,12 +2202,16 @@ impl NativeResources {
         unsafe {
             self.driver
                 .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            let mut plane_nbytes = Vec::with_capacity(geometry.planes.len());
             for plane in std::iter::once(&geometry.row).chain(&geometry.planes) {
                 let allocation = core
                     .allocations
                     .iter()
                     .find(|a| a.name == plane.name)
                     .unwrap();
+                if plane.name != geometry.row.name {
+                    plane_nbytes.push((plane.name.clone(), allocation.nbytes));
+                }
                 self.allocations.insert(
                     plane.name.clone(),
                     Storage {
@@ -2066,73 +2224,26 @@ impl NativeResources {
                     },
                 );
             }
-            let (count, granule, tail) = layout.fixed_segments();
-            if granule > 0 {
-                let mappings: Vec<_> = (0..count)
-                    .map(|i| {
-                        (
-                            geometry.row.name.as_str(),
-                            geometry.row.address + i * granule,
-                            granule,
-                        )
-                    })
+            let plan = layout.physical_plan(geometry, &plane_nbytes);
+            for chunk in &plan.chunks {
+                let borrowed: Vec<(&str, u64, u64)> = chunk
+                    .mappings
+                    .iter()
+                    .map(|(name, address, length)| (name.as_str(), *address, *length))
                     .collect();
-                self.map_cache_chunk(granule, &mappings)?;
+                self.map_cache_chunk(chunk.bytes, &borrowed)?;
             }
-            if tail > 0 {
-                let tail_offset = count * granule;
-                self.map_cache_chunk(
-                    tail,
-                    &[(
-                        geometry.row.name.as_str(),
-                        geometry.row.address + tail_offset,
-                        tail,
-                    )],
-                )?;
-            }
-            for chunk in &layout.chunks {
-                let plane = &geometry.planes[chunk.plane];
-                let mut mappings = vec![(
-                    plane.name.as_str(),
-                    plane.address + chunk.offset,
-                    chunk.bytes,
-                )];
-                if chunk.row_bytes != 0 {
-                    mappings.push((
-                        geometry.row.name.as_str(),
-                        geometry.row.address + chunk.row_offset,
-                        chunk.row_bytes,
-                    ));
-                }
-                self.map_cache_chunk(chunk.bytes, &mappings)?;
-            }
-            for plane in std::iter::once(&geometry.row).chain(&geometry.planes) {
-                self.grant_storage_access(&plane.name)?;
+            for name in &plan.allocation_names {
+                self.grant_storage_access(name)?;
             }
             // Zero each physical byte once, before any graph or transfer can read an alias.
-            if granule > 0 {
-                self.driver.check(
-                    "cuMemsetD8_v2",
-                    (self.driver.zero)(geometry.row.address, 0, granule as usize),
-                )?;
-            }
-            if tail > 0 {
-                self.driver.check(
-                    "cuMemsetD8_v2",
-                    (self.driver.zero)(
-                        geometry.row.address + count * granule,
-                        0,
-                        tail as usize,
-                    ),
-                )?;
-            }
-            for plane in &geometry.planes {
-                let bytes = self.allocations[&plane.name].nbytes;
+            for &(address, bytes) in &plan.zero_ranges {
                 self.driver
-                    .check("cuMemsetD8_v2", (self.driver.zero)(plane.address, 0, bytes))?;
+                    .check("cuMemsetD8_v2", (self.driver.zero)(address, 0, bytes))?;
             }
             self.driver
                 .check("cuCtxSynchronize", (self.driver.context_sync)())?;
+            self.shared_cache_plan = Some(plan);
         }
         Ok(())
     }

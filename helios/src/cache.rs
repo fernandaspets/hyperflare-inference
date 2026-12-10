@@ -934,6 +934,14 @@ impl PrefixCheckpointCache {
     }
 
     fn retire_leaf(&mut self, id: CheckpointId) -> RetiredResources {
+        self.retire_leaf_with_only_child(id, None)
+    }
+
+    fn retire_leaf_with_only_child(
+        &mut self,
+        id: CheckpointId,
+        known_only_child: Option<Option<CheckpointId>>,
+    ) -> RetiredResources {
         let page_horizon = self.ready_tail_pages.max(1) as u64;
         let node_horizon = self.ready_checkpoints.max(1) as u64;
         let node = self.nodes.remove(&id).unwrap();
@@ -980,6 +988,8 @@ impl PrefixCheckpointCache {
                 parent_node.child_count,
                 self.children.get(&parent).map_or(0, Vec::len)
             );
+            debug_assert!(known_only_child.is_none_or(|known| known == only_child));
+            let _ = known_only_child;
             parent_node.only_child = only_child;
         }
         let retired = RetiredResources {
@@ -1242,6 +1252,83 @@ impl PrefixCheckpointCache {
         report
     }
 
+    /// Retire every removable ready checkpoint (unpinned leaves and compactable ancestors)
+    /// in O(N) bottom-up worklist order without disturbing pinned entries or bypassing GPU
+    /// read retirement fences.
+    pub fn evict_all_unpinned(&mut self) -> EvictionReport {
+        let mut report = EvictionReport::default();
+        if self.nodes.is_empty() {
+            return report;
+        }
+        let mut children: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
+        let mut worklist: Vec<CheckpointId> = Vec::new();
+        for node in self.nodes.values() {
+            if let Some(parent) = node.parent {
+                children.entry(parent).or_default().push(node.id);
+            }
+            if node.ready
+                && ((node.pins == 0 && node.child_count == 0)
+                    || (node.direct_pins == 0 && node.child_count == 1))
+            {
+                worklist.push(node.id);
+            }
+        }
+        while let Some(id) = worklist.pop() {
+            let Some((ready, pins, direct_pins, child_count, parent)) = self.nodes.get(&id).map(
+                |node| {
+                    (
+                        node.ready,
+                        node.pins,
+                        node.direct_pins,
+                        node.child_count,
+                        node.parent,
+                    )
+                },
+            ) else {
+                continue;
+            };
+            if !ready {
+                continue;
+            }
+            let retired = if pins == 0 && child_count == 0 {
+                let only_child = if let Some(parent_id) = parent {
+                    let list = children.entry(parent_id).or_default();
+                    if let Some(pos) = list.iter().position(|&c| c == id) {
+                        list.swap_remove(pos);
+                    }
+                    Some(if list.len() == 1 { Some(list[0]) } else { None })
+                } else {
+                    None
+                };
+                children.remove(&id);
+                let retired = self.retire_leaf_with_only_child(id, only_child);
+                if let Some(parent_id) = parent {
+                    worklist.push(parent_id);
+                }
+                retired
+            } else if direct_pins == 0 && child_count == 1 {
+                let retired = self.compact_ancestor(id);
+                let heir = retired.heir.expect("compact_ancestor must report heir");
+                children.remove(&id);
+                if let Some(parent_id) = parent {
+                    let list = children.entry(parent_id).or_default();
+                    if let Some(slot) = list.iter_mut().find(|c| **c == id) {
+                        *slot = heir;
+                    }
+                    worklist.push(parent_id);
+                }
+                worklist.push(heir);
+                retired
+            } else {
+                continue;
+            };
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+        }
+        report
+    }
+
     /// What `evict` could retire if `pin(id)` had happened: both of its rules
     /// run to a fixpoint on the pin-adjusted counts, read-only. A node's
     /// unready children count as live; compaction keeps a node's pages (they
@@ -1362,6 +1449,15 @@ impl PrefixCheckpointCache {
             false
         });
         Ok(update)
+    }
+
+    /// True when the cache holds zero published, pending, owned, or retiring resources.
+    pub fn is_empty(&self) -> bool {
+        self.ready_checkpoints == 0
+            && self.unready_checkpoints == 0
+            && self.owned_pages.is_empty()
+            && self.owned_snapshots.is_empty()
+            && self.retirement.is_empty()
     }
 
     pub fn stats(&self) -> CacheStats {

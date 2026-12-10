@@ -397,8 +397,8 @@ drain ownership across five phases (`IDLE`, `RUNNING`, `DRAINING`, `STOPPED`,
 `MaxQueue = 2`.
 Invariants enforce no memory release while any storage I/O, H2D DMA, or D2H DMA
 is in flight (`NoUnmapWhileInflight`), permanent retention after failed drain
-(`FailedDrainRetainsResources`), zero in-flight work when stopped
-(`StoppedHasZeroInflight`), bounded total, background, and D2H hardware
+(`FailedDrainRetainsResources`), zero in-flight work when stopped or paused back
+to idle (`StoppedHasZeroInflight`, `IdleHasZeroInflight`), bounded total, background, and D2H hardware
 concurrency (`BoundedHardwareDepth`), exact conservation of internal bounce
 slots across in-flight I/O, queued follow-on DMA, and in-flight DMA
 (`BounceSlotConservation`), bounded aggregate background bounce-slot residency
@@ -415,11 +415,11 @@ faulted H2D or D2H DMAs whose completion slot was already signaled by hardware
 drives production `TransferScheduler` transitions (`start`, `enqueue`,
 `cancel_epoch`, `dispatch_io`, `mark_io_flushed`, `complete_io`, `dispatch_dma`,
 `complete_dma`, `mark_dma_faulted`, `dispatch_d2h`, `complete_d2h`,
-`mark_d2h_faulted`, `begin_drain`, `finish_drain`, `fail_drain`)
+`mark_d2h_faulted`, `begin_drain`, `finish_drain`, `finish_pause`, `fail_drain`)
 across priority preemption, epoch cancellation, partial and full SQE flushes,
 unflushed-completion rejection, fused bounce-staged transfers, partial-DMA and
 D2H fault retention, hardware-signaled vs. host-signaled faulted DMA notices,
-and confirmed vs. failed drain. Its 23-integer projection carries the phase,
+confirmed resumable pause (`DRAINING -> IDLE -> RUNNING`), and confirmed vs. failed drain. Its 23-integer projection carries the phase,
 active epoch, queued I/O and DMA counts, demand/background in-flight I/O and
 DMA counts, bounce-slot partition, release predicate, faulted in-flight DMA
 count, unflushed I/O count, hardware-signaled faulted DMA count, queued,

@@ -82,6 +82,8 @@ pub enum AdmissionError {
     Image(Failure),
     #[error(transparent)]
     Unavailable(Failure),
+    #[error(transparent)]
+    Conflict(Failure),
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
