@@ -3606,7 +3606,7 @@ impl RequestScheduler {
         } else {
             GraphKind::Prefill
         };
-        let mut best: Option<(bool, bool, usize, usize)> = None;
+        let mut best: Option<(bool, bool, bool, usize, usize)> = None;
         let is_standalone_full_main = kind == GraphKind::Prefill
             && !self.terminal_prefill_catalog.is_empty()
             && !self.is_non_terminal_prefill(kind, capacity);
@@ -3652,14 +3652,18 @@ impl RequestScheduler {
                 continue;
             }
             let prefers = resolved == kind || (kind == GraphKind::TerminalPrefill && terminal_only);
-            if best.is_none_or(|(b_pref, b_complete, b_work, b_slot)| {
-                (prefers, completes_prompt, work, std::cmp::Reverse(slot))
-                    > (b_pref, b_complete, b_work, std::cmp::Reverse(b_slot))
+            // Prefer finishing an already-started multi-chunk prefill over starting an
+            // unstarted request so a shared-prefix leader reaches its checkpoint cut and
+            // unlocks late-prefix rebinding for waiting peers without redundant prefill.
+            let in_progress = r.scheduled_consumed > r.prefix_tokens;
+            if best.is_none_or(|(b_pref, b_complete, b_prog, b_work, b_slot)| {
+                (prefers, completes_prompt, in_progress, work, std::cmp::Reverse(slot))
+                    > (b_pref, b_complete, b_prog, b_work, std::cmp::Reverse(b_slot))
             }) {
-                best = Some((prefers, completes_prompt, work, slot));
+                best = Some((prefers, completes_prompt, in_progress, work, slot));
             }
         }
-        let (_, _, work, slot) = best?;
+        let (_, _, _, work, slot) = best?;
         let r = self.slots[slot].request.as_ref().unwrap();
         let step = ScheduledStep {
             draft_tokens: 0,
@@ -3741,7 +3745,7 @@ impl RequestScheduler {
             packed_token_capacity,
         );
         let _checkpoint_selections = self.checkpoint_planning_scope();
-        let mut candidates: Vec<(bool, usize, usize)> = Vec::new();
+        let mut candidates: Vec<(bool, bool, usize, usize)> = Vec::new();
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry.request.as_ref().filter(|r| {
                 self.eligible(r)
@@ -3778,20 +3782,47 @@ impl RequestScheduler {
                 GraphKind::Prefill => can_use_non_terminal,
                 _ => false,
             };
-            candidates.push((prefers, max_work, slot));
+            let in_progress = r.scheduled_consumed > r.prefix_tokens;
+            candidates.push((prefers, in_progress, max_work, slot));
         }
         if candidates.is_empty() {
             return None;
         }
-        candidates.sort_by_key(|&(prefers, max_work, slot)| (!prefers, max_work, slot));
+        candidates.sort_by_key(|&(prefers, in_progress, max_work, slot)| {
+            (!prefers, !in_progress, max_work, slot)
+        });
         let mut remaining = packed_token_capacity;
         let mut lanes = Vec::with_capacity(batch_capacity.min(candidates.len()));
         let mut epochs = Vec::with_capacity(batch_capacity.min(candidates.len()));
-        for (_, _, slot) in candidates {
+        let page_tokens = self.capabilities.page_tokens as u64;
+        let mut pending_cut_keys: Vec<(u64, crate::cache::PrefixKey)> = Vec::new();
+        for (_, _, _, slot) in candidates {
             if lanes.len() >= batch_capacity || remaining == 0 {
                 break;
             }
             let r = self.slots[slot].request.as_ref().unwrap();
+            let unstarted = !self.coordinated_preemption
+                && r.fresh_admission
+                && !r.prompt_logprobs
+                && r.consumed_tokens == r.prefix_tokens
+                && r.scheduled_consumed == r.prefix_tokens
+                && r.private_pages.is_empty();
+            if unstarted
+                && pending_cut_keys.iter().any(|&(cut_pos, cut_key)| {
+                    cut_pos > r.prefix_tokens
+                        && cut_pos < r.prompt_tokens as u64
+                        && cut_pos / page_tokens > r.prefix_tokens / page_tokens
+                        && !r.prefill_spans.iter().any(|span| {
+                            span.start < cut_pos as usize && (cut_pos as usize) < span.end
+                        })
+                        && r.history.key_at(cut_pos) == Some(cut_key)
+                })
+            {
+                // Defer unstarted duplicate-prefix followers when an earlier lane in
+                // this packed wave is already heading toward their shared checkpoint cut
+                // so they rebind via `RequestPhase::Restore` instead of duplicating prefill.
+                continue;
+            }
             let cut = self.checkpoint_cut(r);
             let terminal_only = self.prefill_requires_terminal_completion(r, cut);
             let take = self.prefill_work_through(r, lane_limit.min(remaining), cut);
@@ -3815,6 +3846,14 @@ impl RequestScheduler {
                 cut,
             ) {
                 continue;
+            }
+            if self.limits.snapshots > 0
+                && let Some(cut_pos) = cut
+                && cut_pos < r.prompt_tokens
+                && (cut_pos as u64) / page_tokens > r.prefix_tokens / page_tokens
+                && let Some(cut_key) = r.history.key_at(cut_pos as u64)
+            {
+                pending_cut_keys.push((cut_pos as u64, cut_key));
             }
             epochs.push(r.epoch);
             lanes.push(ScheduledLane {
