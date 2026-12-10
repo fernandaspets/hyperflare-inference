@@ -15,7 +15,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -26,11 +26,11 @@ use crate::{
         Upload,
         dp_ep::{
             DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpGraphInfo, DpEpRankAction,
-            DpEpRankProposal, DpEpSplitLadder, DpEpSplitVerifyAction, DpEpVerifyEntry,
-            DpEpWaveDecision, DpRouter, ExecutionMode, NarrowCancelMasks, NarrowCycleDecision,
-            NarrowPressureAction, NarrowRankStatus, NarrowReservationPressure,
-            NarrowSplitVerifyAgreement, NarrowStep, NarrowSurvivingCounts, PrefillProposal,
-            SplitDecodeProposal,
+            DpEpRankProposal, DpEpSplitLadder, DpEpSplitMidpointBid, DpEpSplitRankOutcome,
+            DpEpSplitVerifyAction, DpEpVerifyEntry, DpEpWaveDecision, DpRouter, ExecutionMode,
+            NarrowCancelMasks, NarrowCycleDecision, NarrowPressureAction, NarrowRankStatus,
+            NarrowReservationPressure, NarrowSplitVerifyAgreement, NarrowStep,
+            NarrowSurvivingCounts, PrefillProposal, SplitDecodeProposal,
         },
     },
     model::ModelConfig,
@@ -47,8 +47,8 @@ use super::{
     validate_sampling_admissions,
 };
 use super::super::split_speculative::{
-    SplitCatalog, borrow_packed_grammar_rows, build_packed_grammar_buffers,
-    demanded_verify_tokens, merge_phase_timing, select_verify_entry,
+    SplitCatalog, SplitLaneInput, SplitLaneOutcome, borrow_packed_grammar_rows,
+    build_packed_grammar_buffers, demanded_verify_tokens, merge_phase_timing, select_verify_entry,
 };
 
 /// Minimal rank execution seam allowing production [`GraphExecutor`] execution and
@@ -64,6 +64,16 @@ pub(super) trait RankBackend {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>>;
+    fn submit_step_with_options(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        _read_grammar_drafts: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit_step(graph_index, uploads, requires_empty_queue, blocks_following)
+    }
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn park(&self) -> bool;
 }
@@ -94,6 +104,24 @@ impl RankBackend for GraphExecutor {
             uploads,
             requires_empty_queue,
             blocks_following,
+        )
+    }
+
+    fn submit_step_with_options(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        read_grammar_drafts: bool,
+    ) -> Result<Option<Fence>> {
+        GraphExecutor::submit_step_with_options(
+            self,
+            graph_index,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            read_grammar_drafts,
         )
     }
 
@@ -2417,12 +2445,27 @@ fn select_wide_prefill_proposals(
     }
 }
 
+/// Cap continuous joiner prefill chunks to 2048 tokens when active decode lanes exist on
+/// the rank (when the manifest declares a covering graph <= 2048 tokens) so prefill waves
+/// halve decode pause latency and fit multiple prefill ranks alongside sibling decoders
+/// inside `ep_hetero_recv_tokens`.
+const WIDE_JOINER_PREFILL_CHUNK_CAP: usize = 2048;
+
 fn select_best_prefill_proposal_family(
     worker: &Worker<'_>,
     catalog: &DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
     narrow: bool,
 ) -> Option<(PrefillProposal, ScheduledPlan)> {
+    let joiner_cap = if !narrow && summary.ready_decode_lanes > 0 {
+        worker
+            .config
+            .limits
+            .prefill_chunk_size
+            .min(WIDE_JOINER_PREFILL_CHUNK_CAP)
+    } else {
+        worker.config.limits.prefill_chunk_size
+    };
     // 1. Prefer multi-lane packed prefill when >= 2 non-scored prefill lanes fit a
     //    declared packed prefill graph.
     if summary.ready_prefill_lanes >= 2 {
@@ -2481,21 +2524,35 @@ fn select_best_prefill_proposal_family(
             if ready_lanes < 2 {
                 continue;
             }
-            let candidates = || indices.iter().map(|&idx| &catalog.graphs[idx]);
+            let has_capped_packed = !narrow
+                && summary.ready_decode_lanes > 0
+                && indices
+                    .iter()
+                    .any(|&idx| catalog.graphs[idx].packed_token_capacity <= joiner_cap);
+            let effective_tokens_limit = if has_capped_packed {
+                joiner_cap
+            } else {
+                worker.config.limits.prefill_chunk_size
+            };
+            let target_packed = ready_tokens.min(effective_tokens_limit);
+            let candidates = || {
+                indices.iter().map(|&idx| &catalog.graphs[idx]).filter(|g| {
+                    !has_capped_packed || g.packed_token_capacity <= effective_tokens_limit
+                })
+            };
             let chosen = candidates()
                 .filter(|g| {
-                    g.batch_capacity >= ready_lanes && g.packed_token_capacity >= ready_tokens
+                    g.batch_capacity >= ready_lanes && g.packed_token_capacity >= target_packed
                 })
                 .min_by_key(|g| (g.packed_token_capacity, g.batch_capacity, g.index))
                 .or_else(|| {
                     candidates()
-                        .filter(|g| {
-                            g.packed_token_capacity
-                                >= ready_tokens.min(worker.config.limits.prefill_chunk_size)
-                        })
+                        .filter(|g| g.packed_token_capacity >= target_packed)
                         .max_by_key(|g| (g.batch_capacity, g.packed_token_capacity))
                 })
-                .or_else(|| candidates().max_by_key(|g| (g.packed_token_capacity, g.batch_capacity)));
+                .or_else(|| {
+                    candidates().max_by_key(|g| (g.packed_token_capacity, g.batch_capacity))
+                });
             if let Some(info) = chosen
                 && let Some(plan) = worker.scheduler.plan_packed_prefill(
                     info.kind,
@@ -2588,6 +2645,16 @@ fn select_best_prefill_proposal_family(
         if indices.is_empty() {
             continue;
         }
+        let has_capped_single = !narrow
+            && summary.ready_decode_lanes > 0
+            && indices
+                .iter()
+                .any(|&idx| catalog.graphs[idx].token_capacity <= joiner_cap);
+        let target_tokens = if has_capped_single {
+            target_tokens.min(joiner_cap)
+        } else {
+            target_tokens
+        };
         // Probe the first sorted bucket covering `target_tokens` (or the first largest bucket
         // when `target_tokens` exceeds the catalog max) so the common case plans once instead
         // of allocating a `ScheduledPlan` and checkpoints for every smaller/larger bucket.
@@ -2926,9 +2993,25 @@ fn execute_hetero_split_wave<B: RankBackend>(
                 let mut verify_completion =
                     poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
                 if verify_completion.proposal_confidence.is_none() {
-                    verify_completion.proposal_confidence = Some(confidence);
+                    verify_completion.proposal_confidence = Some(confidence.clone());
                 }
                 merge_phase_timing(&mut verify_completion.timing, prop_completion.timing);
+                let round_us = (verify_completion
+                    .timing
+                    .wall_ns
+                    .max(verify_completion.timing.gpu_ns[0].unwrap_or(0))
+                    / 1_000)
+                    .max(1);
+                observe_split_round(
+                    worker,
+                    &verify_plan,
+                    &confidence,
+                    &verify_completion,
+                    batch_capacity,
+                    agreed.packed_token_capacity,
+                    round_us,
+                    false,
+                );
                 let kind = backend.manifest().graphs[verify_completion.graph_index].kind;
                 worker.complete_with_metrics(kind, verify_completion, true)?;
                 return Ok((false, true));
@@ -3042,6 +3125,92 @@ fn build_packed_grammar_for_verify(
     )
 }
 
+fn build_split_lane_inputs<'a>(
+    plan: &ScheduledPlan,
+    confidence: &'a [Vec<f32>],
+) -> Vec<SplitLaneInput<'a>> {
+    plan.lanes
+        .iter()
+        .enumerate()
+        .map(|(row, lane)| SplitLaneInput {
+            slot: lane.request.slot as usize,
+            generation: lane.request.generation as i64,
+            ceiling: lane.tokens,
+            confidence: confidence.get(row).map(Vec::as_slice).unwrap_or(&[]),
+        })
+        .collect()
+}
+
+fn split_round_us(round_start: Instant, timing: &crate::execution::ExecutionTiming) -> u64 {
+    let elapsed_ns = round_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    let timing_ns = elapsed_ns
+        .max(timing.wall_ns)
+        .max(timing.gpu_ns[0].unwrap_or(0));
+    (timing_ns / 1_000).max(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn observe_split_round(
+    worker: &mut Worker<'_>,
+    verify_plan: &ScheduledPlan,
+    confidence: &[Vec<f32>],
+    verify_completion: &FrameCompletion,
+    batch_capacity: usize,
+    packed_token_capacity: usize,
+    round_us: u64,
+    steady: bool,
+) -> usize {
+    let mut emitted_total = 0usize;
+    let mut outcomes = Vec::with_capacity(verify_plan.lanes.len());
+    for (row, lane) in verify_plan.lanes.iter().enumerate() {
+        let slot = lane.request.slot as usize;
+        let record = &verify_completion.records[slot];
+        let pre_generated = worker
+            .scheduler
+            .request(lane.request)
+            .map_or(0, |live| live.generated_tokens);
+        let emitted = if matches!(record.status, 1 | 2) {
+            (record.generated_tokens.max(0) as u64).saturating_sub(u64::from(pre_generated))
+                as usize
+        } else {
+            0
+        };
+        emitted_total = emitted_total.saturating_add(emitted);
+        let (offered, accepted) = match record.vector.as_ref() {
+            Some(vector) => {
+                let offered =
+                    (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
+                let accepted = (vector.accepted_drafts as usize).min(offered);
+                (offered, accepted)
+            }
+            None => (0, 0),
+        };
+        let conf = confidence.get(row).map(Vec::as_slice).unwrap_or(&[]);
+        let survival = verify_completion
+            .speculative_survival
+            .as_ref()
+            .and_then(|rows| rows.get(slot))
+            .map(Vec::as_slice);
+        outcomes.push(SplitLaneOutcome {
+            slot,
+            generation: lane.request.generation as i64,
+            offered,
+            accepted,
+            confidence: conf,
+            survival,
+        });
+    }
+    worker.split_depth.observe_round(
+        batch_capacity,
+        packed_token_capacity,
+        round_us,
+        steady && !verify_plan.lanes.is_empty(),
+        emitted_total,
+        &outcomes,
+    );
+    emitted_total
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_split_speculative_wave<B: RankBackend>(
     rank: usize,
@@ -3059,101 +3228,83 @@ fn execute_split_speculative_wave<B: RankBackend>(
         .split_ladder(false, batch_capacity, token_capacity, draft_tokens)
         .ok_or("elected wide split speculative ladder is absent from catalog")?;
     let max_packed = ladder.max_packed_token_capacity();
+    let ladder_packeds: Vec<usize> = ladder
+        .verifiers
+        .iter()
+        .map(|entry| entry.packed_token_capacity)
+        .collect();
+    let round_start = Instant::now();
 
     // Phase 1: Wide SplitProposal across all W ranks in lockstep.
-    let phase1 =
-        (|| -> Result<Option<(ScheduledPlan, FrameCompletion, Vec<Vec<f32>>, DpEpVerifyEntry)>> {
-            if active {
-                worker
-                    .scheduler
-                    .advance_to(super::super::observation::monotonic_ns())?;
-                if let Some(mut plan) = worker.scheduler.plan_speculative_shape(
-                    batch_capacity,
-                    token_capacity,
-                    draft_tokens,
-                    max_packed,
-                ) {
-                    validate_sampling_admissions(&plan, &worker.admissions)?;
-                    worker.scheduler.prepare_step_pages(&mut plan)?;
-                    let fence = backend.next_fence()?;
-                    {
-                        let inputs = worker
-                            .inputs
-                            .as_mut()
-                            .expect("worker inputs initialized before submission");
-                        crate::model::pack_inputs_for_graph_with_packed_grammar(
-                            inputs,
-                            worker.config,
-                            &worker.scheduler,
-                            &plan,
-                            &worker.admissions,
-                            proposal_graph,
-                            &[],
-                        )?;
-                    }
-                    submit_staged_backend(
-                        worker,
-                        backend,
-                        coordinator,
+    let phase1 = (|| -> Result<Option<(ScheduledPlan, FrameCompletion, Vec<Vec<f32>>, DpEpSplitMidpointBid)>> {
+        if active {
+            worker
+                .scheduler
+                .advance_to(super::super::observation::monotonic_ns())?;
+            if let Some(mut plan) = worker.scheduler.plan_speculative_shape(
+                batch_capacity,
+                token_capacity,
+                draft_tokens,
+                max_packed,
+            ) {
+                validate_sampling_admissions(&plan, &worker.admissions)?;
+                worker.scheduler.prepare_step_pages(&mut plan)?;
+                let fence = backend.next_fence()?;
+                {
+                    let inputs = worker
+                        .inputs
+                        .as_mut()
+                        .expect("worker inputs initialized before submission");
+                    crate::model::pack_inputs_for_graph_with_packed_grammar(
+                        inputs,
+                        worker.config,
+                        &worker.scheduler,
+                        &plan,
+                        &worker.admissions,
                         proposal_graph,
-                        Some(&plan),
-                        fence,
-                        true,
-                        true,
-                        false,
+                        &[],
                     )?;
-                    let prop_completion =
-                        poll_until_fence(backend, fence, coordinator, worker.metrics)?;
-                    worker.check_async_transfers()?;
-                    for lane in &plan.lanes {
-                        let record = &prop_completion.records[lane.request.slot as usize];
-                        if record.status == 3 {
-                            return Err(ExecutionError::Device {
-                                code: record.error_code,
-                            }
-                            .into());
-                        }
-                    }
-                    let confidence = prop_completion
-                        .proposal_confidence
-                        .clone()
-                        .ok_or("DP-EP split proposal completion lacks proposal_confidence")?;
-                    let ceilings: Vec<usize> = plan.lanes.iter().map(|lane| lane.tokens).collect();
-                    let chosen = if let Some(split_ladder) = worker.split_catalog.ladder(
-                        false,
-                        batch_capacity,
-                        token_capacity,
-                        draft_tokens,
-                    ) {
-                        let entry = select_verify_entry(
-                            split_ladder,
-                            &confidence,
-                            &ceilings,
-                            usize::MAX,
-                            |packed| {
-                                worker.scheduler.speculative_duration_ns(
-                                    batch_capacity,
-                                    token_capacity,
-                                    draft_tokens,
-                                    packed,
-                                )
-                            },
-                        );
-                        DpEpVerifyEntry {
-                            graph_index: entry.graph_index,
-                            packed_token_capacity: entry.packed_token_capacity,
-                            binds_packed_grammar_mask: entry.binds_packed_grammar_mask,
-                        }
-                    } else {
-                        let demand = demanded_verify_tokens(&confidence, &ceilings, draft_tokens);
-                        ladder.verifier_for_demand(demand)
-                    };
-                    return Ok(Some((plan, prop_completion, confidence, chosen)));
                 }
+                submit_staged_backend(
+                    worker,
+                    backend,
+                    coordinator,
+                    proposal_graph,
+                    Some(&plan),
+                    fence,
+                    true,
+                    true,
+                    false,
+                )?;
+                let prop_completion =
+                    poll_until_fence(backend, fence, coordinator, worker.metrics)?;
+                worker.check_async_transfers()?;
+                for lane in &plan.lanes {
+                    let record = &prop_completion.records[lane.request.slot as usize];
+                    if record.status == 3 {
+                        return Err(ExecutionError::Device {
+                            code: record.error_code,
+                        }
+                        .into());
+                    }
+                }
+                let confidence = prop_completion
+                    .proposal_confidence
+                    .clone()
+                    .ok_or("DP-EP split proposal completion lacks proposal_confidence")?;
+                let lane_inputs = build_split_lane_inputs(&plan, &confidence);
+                let bid = worker.split_depth.build_dp_ep_bid(
+                    batch_capacity,
+                    max_packed,
+                    &lane_inputs,
+                    &ladder_packeds,
+                );
+                return Ok(Some((plan, prop_completion, confidence, bid)));
             }
-            execute_zero_live(worker, backend, coordinator, proposal_graph)?;
-            Ok(None)
-        })();
+        }
+        execute_zero_live(worker, backend, coordinator, proposal_graph)?;
+        Ok(None)
+    })();
     let active_phase1 = match phase1 {
         Ok(state) => state,
         Err(err) => {
@@ -3162,10 +3313,15 @@ fn execute_split_speculative_wave<B: RankBackend>(
         }
     };
 
-    // Midpoint agreement across all W ranks on per-rank Phase 2 verification actions
-    // (heterogeneous when single-strip FullMainOnly within budget; homogeneous fail-closed otherwise).
-    let my_choice = active_phase1.as_ref().map(|(_, _, _, chosen)| *chosen);
-    let action = coordinator.agree_split_verify(rank, ladder, my_choice)?;
+    // Midpoint agreement across all W ranks using causal marginal token-gain bids so
+    // the world-shared controller elects a lockstep verifier capacity without stalling in
+    // cold mode or peeking past each rung's admitted depth.
+    let bid = active_phase1
+        .as_ref()
+        .map(|(_, _, _, bid)| bid.clone())
+        .unwrap_or_else(|| DpEpSplitMidpointBid::idle(batch_capacity, max_packed));
+    let (wave_step, agreed_packed, action) =
+        coordinator.agree_split_verify_causal(rank, ladder, bid)?;
 
     // Phase 2: Wide SplitVerify (or zero-live FullMainOnly anchor) across all W ranks in lockstep.
     let phase2 = (|| -> Result<bool> {
@@ -3234,15 +3390,52 @@ fn execute_split_speculative_wave<B: RankBackend>(
                 let mut verify_completion =
                     poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
                 if verify_completion.proposal_confidence.is_none() {
-                    verify_completion.proposal_confidence = Some(confidence);
+                    verify_completion.proposal_confidence = Some(confidence.clone());
                 }
                 merge_phase_timing(&mut verify_completion.timing, prop_completion.timing);
+                let round_us = split_round_us(round_start, &verify_completion.timing);
+                let emitted_total = observe_split_round(
+                    worker,
+                    &verify_plan,
+                    &confidence,
+                    &verify_completion,
+                    batch_capacity,
+                    agreed.packed_token_capacity,
+                    round_us,
+                    true,
+                );
+                coordinator.record_split_outcome(
+                    rank,
+                    DpEpSplitRankOutcome {
+                        wave_step,
+                        batch: batch_capacity,
+                        packed: agreed.packed_token_capacity,
+                        submitted_lanes: verify_plan.lanes.len(),
+                        emitted_tokens: emitted_total,
+                        wall_us: round_us,
+                        steady: true,
+                    },
+                );
                 let kind = backend.manifest().graphs[verify_completion.graph_index].kind;
                 worker.complete_with_metrics(kind, verify_completion, true)?;
                 Ok(true)
             }
             (None, DpEpSplitVerifyAction::ZeroLive { graph_index }) => {
                 execute_zero_live(worker, backend, coordinator, graph_index)?;
+                let round_us =
+                    (round_start.elapsed().as_nanos().min(u64::MAX as u128) as u64 / 1_000).max(1);
+                coordinator.record_split_outcome(
+                    rank,
+                    DpEpSplitRankOutcome {
+                        wave_step,
+                        batch: batch_capacity,
+                        packed: agreed_packed,
+                        submitted_lanes: 0,
+                        emitted_tokens: 0,
+                        wall_us: round_us,
+                        steady: true,
+                    },
+                );
                 Ok(false)
             }
             _ => Err("DP-EP split verify midpoint action mismatched rank active state".into()),
@@ -3274,6 +3467,7 @@ fn execute_narrow_split_speculative<B: RankBackend>(
         .split_ladder(true, batch_capacity, token_capacity, draft_tokens)
         .ok_or("elected narrow split speculative ladder is absent from catalog")?;
     debug_assert!(coordinator.catalog().graph(proposal_graph).is_narrow);
+    let round_start = Instant::now();
 
     // Phase 1: Lockstep narrow-packed-proposal* across all W ranks, gated by a pre-submit
     // staging barrier so local staging failure never strands a peer inside the collective.
@@ -3345,26 +3539,17 @@ fn execute_narrow_split_speculative<B: RankBackend>(
             .proposal_confidence
             .ok_or("DP-EP narrow split proposal completion lacks proposal_confidence")?;
         let rank0_agreement = if rank == 0 {
-            let ceilings: Vec<usize> = plan.lanes.iter().map(|lane| lane.tokens).collect();
             let chosen = if let Some(split_ladder) = worker.split_catalog.ladder(
                 true,
                 batch_capacity,
                 token_capacity,
                 draft_tokens,
             ) {
-                let entry = select_verify_entry(
+                let lane_inputs = build_split_lane_inputs(&plan, &confidence);
+                let entry = worker.split_depth.choose_verify_entry_causal(
                     split_ladder,
-                    &confidence,
-                    &ceilings,
+                    &lane_inputs,
                     usize::MAX,
-                    |packed| {
-                        worker.scheduler.speculative_duration_ns(
-                            batch_capacity,
-                            token_capacity,
-                            draft_tokens,
-                            packed,
-                        )
-                    },
                 );
                 DpEpVerifyEntry {
                     graph_index: entry.graph_index,
@@ -3372,6 +3557,7 @@ fn execute_narrow_split_speculative<B: RankBackend>(
                     binds_packed_grammar_mask: entry.binds_packed_grammar_mask,
                 }
             } else {
+                let ceilings: Vec<usize> = plan.lanes.iter().map(|lane| lane.tokens).collect();
                 let demand = demanded_verify_tokens(&confidence, &ceilings, draft_tokens);
                 ladder.verifier_for_demand(demand)
             };
@@ -3494,9 +3680,22 @@ fn execute_narrow_split_speculative<B: RankBackend>(
         let mut verify_completion =
             poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
         if verify_completion.proposal_confidence.is_none() {
-            verify_completion.proposal_confidence = Some(agreed.confidence);
+            verify_completion.proposal_confidence = Some(agreed.confidence.clone());
         }
         merge_phase_timing(&mut verify_completion.timing, prop_timing);
+        if rank == 0 {
+            let round_us = split_round_us(round_start, &verify_completion.timing);
+            observe_split_round(
+                worker,
+                &verify_plan,
+                &agreed.confidence,
+                &verify_completion,
+                batch_capacity,
+                agreed.entry.packed_token_capacity,
+                round_us,
+                true,
+            );
+        }
         let kind = backend.manifest().graphs[verify_completion.graph_index].kind;
         worker.complete_with_metrics(kind, verify_completion, rank == 0)?;
         Ok(())
@@ -3788,7 +3987,22 @@ fn submit_staged_backend<B: RankBackend>(
                 }
             }
         }
-        backend.submit_step(graph_index, &uploads, requires_empty_queue, blocks_following)
+        let read_grammar_drafts = step.is_some_and(|step| {
+            step.lanes.iter().any(|lane| {
+                worker
+                    .admissions
+                    .get(lane.request.slot as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|admission| admission.grammar.mask().is_some())
+            })
+        });
+        backend.submit_step_with_options(
+            graph_index,
+            &uploads,
+            requires_empty_queue,
+            blocks_following,
+            read_grammar_drafts,
+        )
     };
     match result {
         Ok(Some(submitted)) if submitted == fence => Ok(()),

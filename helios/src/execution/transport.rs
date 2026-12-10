@@ -480,6 +480,7 @@ struct Pending {
     fence: Fence,
     graph_index: usize,
     blocks_following: bool,
+    read_grammar_drafts: bool,
     dispatched: Instant,
     queued: bool,
 }
@@ -1246,6 +1247,25 @@ impl GraphExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_step_with_options(
+            graph_index,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            true,
+        )
+    }
+
+    /// Submit a graph with explicit queue/blocking constraints and optional suppression of
+    /// `packed_grammar_drafts` readback on unmasked split proposals.
+    pub(crate) fn submit_step_with_options(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        read_grammar_drafts: bool,
+    ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
                 format!("executor failed: {error}"),
@@ -1330,6 +1350,7 @@ impl GraphExecutor {
             fence,
             graph_index,
             blocks_following,
+            read_grammar_drafts,
             dispatched,
             queued,
         });
@@ -1420,7 +1441,7 @@ impl GraphExecutor {
                         )?;
                     }
                 }
-                if is_split_proposal {
+                if is_split_proposal && read_grammar_drafts {
                     if let Some(readback) = &frame.packed_grammar_drafts {
                         let buffer = self.manifest.buffer("packed_grammar_drafts")?;
                         downloads.push_readback(
@@ -1613,7 +1634,7 @@ impl GraphExecutor {
                 return Err(error);
             }
         }
-        let packed_grammar_drafts = if is_split_proposal {
+        let packed_grammar_drafts = if is_split_proposal && pending.read_grammar_drafts {
             if let Some(readback) = &frame.packed_grammar_drafts {
                 let Some(layout) = self.manifest.packed_grammar_layout() else {
                     let error = Error::execution(
