@@ -17,13 +17,13 @@ use std::sync::Mutex;
 
 use super::dp_ep::{
     DpEpCatalog, DpEpSplitLadder, DpEpSplitMidpointBid, DpEpSplitVerifyAction, DpEpWaveDecision,
-    MAX_DP_EP_SPLIT_PAIRS, MAX_DP_EP_SPLIT_RUNGS, dp_ep_split_pair_index,
+    MAX_DP_EP_SPLIT_PAIRS, MAX_DP_EP_SPLIT_RUNGS, dp_ep_split_pair_index, spec_load_bucket,
 };
 use super::manifest::{CollectiveClass, GraphKind, SpeculativeRole};
 
 /// Ladder key for steady-state unmasked split-speculative stream chaining:
-/// `(is_narrow, batch_capacity, token_capacity, draft_tokens)`.
-pub(crate) type SplitChainKey = (bool, usize, usize, usize);
+/// `(is_narrow, batch_capacity, token_capacity, draft_tokens, load_bucket)`.
+pub(crate) type SplitChainKey = (bool, usize, usize, usize, usize);
 
 /// Consecutive identical midpoint-agreed waves required before chaining a multi-rung ladder.
 ///
@@ -53,6 +53,7 @@ pub(crate) struct SplitChainRankAssignment {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SplitChainBaseline {
     pub rung_count: usize,
+    pub min_packed: usize,
     pub packeds: [usize; MAX_DP_EP_SPLIT_RUNGS],
     pub delta_e: [f64; MAX_DP_EP_SPLIT_PAIRS],
 }
@@ -60,12 +61,16 @@ pub(crate) struct SplitChainBaseline {
 impl SplitChainBaseline {
     pub(crate) fn from_bids(bids: &[DpEpSplitMidpointBid]) -> Option<Self> {
         let mut shared: Option<(usize, [usize; MAX_DP_EP_SPLIT_RUNGS])> = None;
+        let mut min_packed = 0usize;
         let mut delta_e = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
         for b in bids {
+            if !b.eligible {
+                return None;
+            }
             if b.submitted_lanes == 0 {
                 continue;
             }
-            if !b.eligible || b.rung_count == 0 || b.rung_count > MAX_DP_EP_SPLIT_RUNGS {
+            if b.rung_count == 0 || b.rung_count > MAX_DP_EP_SPLIT_RUNGS {
                 return None;
             }
             match shared {
@@ -73,6 +78,7 @@ impl SplitChainBaseline {
                 Some((n, p)) if n == b.rung_count && p[..n] == b.packeds[..n] => {}
                 Some(_) => return None,
             }
+            min_packed = min_packed.max(b.first_draft_floor);
             for (acc, &val) in delta_e.iter_mut().zip(&b.delta_e) {
                 *acc += val;
             }
@@ -80,6 +86,7 @@ impl SplitChainBaseline {
         let (rung_count, packeds) = shared?;
         Some(Self {
             rung_count,
+            min_packed,
             packeds,
             delta_e,
         })
@@ -219,16 +226,19 @@ pub(crate) fn resolve_single_candidate_plan(
 fn plan_is_chain_safe(
     catalog: &DpEpCatalog,
     plan: &SplitChainPlan,
-    pre_wave_active: &[usize],
+    batch_capacity: usize,
+    pre_wave_active_decode: &[usize],
 ) -> bool {
-    if plan.actions.len() != pre_wave_active.len() {
+    if plan.actions.len() != pre_wave_active_decode.len() {
         return false;
     }
     plan.actions
         .iter()
-        .zip(pre_wave_active)
-        .all(|(action, &active_count)| match *action {
-            DpEpSplitVerifyAction::Verify(entry) => entry.packed_token_capacity >= active_count,
+        .zip(pre_wave_active_decode)
+        .all(|(action, &active_decode)| match *action {
+            DpEpSplitVerifyAction::Verify(entry) => {
+                entry.packed_token_capacity >= active_decode.min(batch_capacity)
+            }
             DpEpSplitVerifyAction::ZeroLive { graph_index } => {
                 let info = catalog.graph(graph_index);
                 info.role == Some(SpeculativeRole::SplitVerify)
@@ -297,6 +307,15 @@ pub(crate) fn retrospective_bids_support_packed(
             .iter()
             .position(|&p| p == agreed_packed)
     {
+        // If the live first-draft floor dropped below the baseline floor, previously skipped
+        // sub-floor rungs may now be eligible and require a fresh midpoint baseline.
+        if live.min_packed < base.min_packed
+            && base.packeds[..k]
+                .iter()
+                .any(|&p_u| p_u >= max_rank_lanes && p_u >= min_packed && p_u < base.min_packed)
+        {
+            return false;
+        }
         for u in 0..k {
             let p_u = base.packeds[u];
             if p_u < max_rank_lanes || (p_u != max_packed && p_u < min_packed) {
@@ -305,6 +324,9 @@ pub(crate) fn retrospective_bids_support_packed(
             let idx = dp_ep_split_pair_index(u, k);
             let base_gain = base.delta_e[idx];
             let live_gain = live.delta_e[idx];
+            if !base_gain.is_finite() || !live_gain.is_finite() {
+                return false;
+            }
             if base_gain > 0.1 && live_gain < base_gain * 0.5 {
                 return false;
             }
@@ -318,6 +340,9 @@ pub(crate) fn retrospective_bids_support_packed(
             let idx = dp_ep_split_pair_index(k, v);
             let base_gain = base.delta_e[idx];
             let live_gain = live.delta_e[idx];
+            if !base_gain.is_finite() || !live_gain.is_finite() {
+                return false;
+            }
             if live_gain > (base_gain * 2.0).max(surge_floor) && live_gain > base_gain + 0.5 {
                 return false;
             }
@@ -330,7 +355,7 @@ struct SplitChainInner {
     world_size: usize,
     pre_wave_grammar: Vec<bool>,
     pre_wave_active: Vec<usize>,
-    prev_midpoint_meta: Option<(SplitChainKey, usize)>,
+    prev_midpoint_meta: Option<((bool, usize, usize, usize), usize)>,
     prev_midpoint_actions: Vec<Option<DpEpSplitVerifyAction>>,
     prev_midpoint_bids: Vec<Option<DpEpSplitMidpointBid>>,
     prev_chained_active: Option<(SplitChainKey, usize)>,
@@ -392,19 +417,31 @@ impl DpEpSplitChain {
         }
     }
 
+    /// Clears settled Wide tracking across `ReturnToNarrow -> TransitionToWide` transitions so
+    /// stale Wide entries do not persist across idle Narrow regimes.
+    pub(crate) fn clear_settled(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.tracker.entries.clear();
+        inner.prev_midpoint_meta = None;
+        inner.prev_midpoint_actions.fill(None);
+        inner.prev_midpoint_bids.fill(None);
+        inner.prev_chained_active = None;
+        inner.prev_chained_bids.fill(None);
+    }
+
     /// Publishes `rank`'s agreed phase-2 action and causal bid from a midpoint-synced split wave
     /// before entering the next wave barrier.
     pub(crate) fn record_midpoint_action(
         &self,
         rank: usize,
-        key: SplitChainKey,
+        ladder_key: (bool, usize, usize, usize),
         agreed_packed: usize,
         action: DpEpSplitVerifyAction,
         bid: DpEpSplitMidpointBid,
     ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if rank < inner.world_size {
-            inner.prev_midpoint_meta = Some((key, agreed_packed));
+            inner.prev_midpoint_meta = Some((ladder_key, agreed_packed));
             inner.prev_midpoint_actions[rank] = Some(action);
             inner.prev_midpoint_bids[rank] = Some(bid);
         }
@@ -440,7 +477,9 @@ impl DpEpSplitChain {
         }
 
         // First rank arriving after the wave barrier integrates prior-wave feedback from all W ranks.
-        if let Some((prev_key, agreed_packed)) = inner.prev_midpoint_meta.take() {
+        if let Some(((is_narrow, batch, width, drafts), agreed_packed)) =
+            inner.prev_midpoint_meta.take()
+        {
             let all_present = inner.prev_midpoint_actions.iter().all(Option::is_some)
                 && inner.prev_midpoint_bids.iter().all(Option::is_some);
             if all_present {
@@ -454,6 +493,9 @@ impl DpEpSplitChain {
                     .iter_mut()
                     .map(|slot| slot.take().unwrap())
                     .collect();
+                let fleet_lanes: usize = bids.iter().map(|b| b.submitted_lanes).sum();
+                let load_bucket = spec_load_bucket(fleet_lanes, batch, inner.world_size);
+                let prev_key = (is_narrow, batch, width, drafts, load_bucket);
                 let baseline = SplitChainBaseline::from_bids(&bids);
                 inner.tracker.observe_midpoint(
                     prev_key,
@@ -519,13 +561,18 @@ impl DpEpSplitChain {
             && let Some(ladder) =
                 catalog.split_ladder(false, batch_capacity, token_capacity, draft_tokens)
         {
-            let key = (false, batch_capacity, token_capacity, draft_tokens);
+            let fleet_lanes: usize = active_ranks
+                .iter()
+                .zip(&pre_wave_active)
+                .map(|(&active, &lanes)| if active { lanes.min(batch_capacity) } else { 0 })
+                .sum();
+            let load_bucket = spec_load_bucket(fleet_lanes, batch_capacity, catalog.world_size);
+            let key = (false, batch_capacity, token_capacity, draft_tokens, load_bucket);
             let single_candidate = resolve_single_candidate_plan(catalog, ladder, active_ranks);
-            let predicted =
-                inner
-                    .tracker
-                    .predict_chained(key, active_ranks, single_candidate)
-                    .filter(|plan| plan_is_chain_safe(catalog, plan, &pre_wave_active));
+            let predicted = inner
+                .tracker
+                .predict_chained(key, active_ranks, single_candidate)
+                .filter(|plan| plan_is_chain_safe(catalog, plan, batch_capacity, &pre_wave_active));
             if let Some(ref plan) = predicted {
                 inner.prev_chained_active = Some((key, plan.agreed_packed));
                 inner.chained_waves += 1;
@@ -587,6 +634,8 @@ mod tests {
         DpEpSplitMidpointBid {
             eligible,
             batch: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
             max_packed: 305,
             submitted_lanes,
             total_ceiling,
@@ -605,7 +654,7 @@ mod tests {
     #[test]
     fn tracker_chains_single_candidate_immediately_and_multi_rung_after_warmup() {
         let mut tracker = SplitChainTracker::default();
-        let key = (false, 64, 8, 7);
+        let key = (false, 64, 8, 7, 4);
         let active = [true; 4];
         let p182 = plan(182, 10);
         let p305 = plan(305, 11);
@@ -712,10 +761,29 @@ mod tests {
         assert!(!retrospective_bids_support_packed(&ladder, 305, &ceiling_drop, None));
         assert!(retrospective_bids_support_packed(&ladder, 182, &ceiling_drop, low_base));
 
-        // Ineligible bid forces widest rung.
+        // Ineligible bid forces widest rung and returns None from SplitChainBaseline::from_bids
+        // even when submitted_lanes == 0 on the ineligible rank.
         let mut ineligible = low.clone();
         ineligible[2].eligible = false;
         assert!(!retrospective_bids_support_packed(&ladder, 182, &ineligible, low_base));
         assert!(retrospective_bids_support_packed(&ladder, 305, &ineligible, high_base));
+        ineligible[2].submitted_lanes = 0;
+        assert!(SplitChainBaseline::from_bids(&ineligible).is_none());
+
+        // Floor drop below baseline min_packed unlocks previously sub-floor rung (e.g., 182 when
+        // baseline settled at floor 200 with zeroed delta_e[0, 1]) and forces midpoint audit.
+        let high_floor = vec![bid(64, 512, 200, true, 0.0); 4];
+        let high_floor_base = SplitChainBaseline::from_bids(&high_floor);
+        assert_eq!(high_floor_base.unwrap().min_packed, 200);
+        let dropped_floor = vec![bid(64, 512, 128, true, 0.0); 4];
+        assert!(
+            !retrospective_bids_support_packed(&ladder, 305, &dropped_floor, high_floor_base),
+            "live floor drop unlocking narrower rung 182 must trigger midpoint re-audit"
+        );
+
+        // Non-finite delta_e must fail closed to midpoint re-audit.
+        let mut nan_bids = high.clone();
+        nan_bids[0].delta_e[dp_ep_split_pair_index(0, 1)] = f64::NAN;
+        assert!(!retrospective_bids_support_packed(&ladder, 305, &nan_bids, high_base));
     }
 }

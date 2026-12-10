@@ -1422,7 +1422,8 @@ impl GraphExecutor {
         let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
             Error::execution(ExecutionError::State, "graph index out of range")
         })?;
-        if self.manifest.is_split_proposal(graph)
+        if !(self.manifest.is_split_verify(graph) || graph.token_capacity <= 1)
+            || self.manifest.is_split_proposal(graph)
             || graph.confidence_width != 0
             || !matches!(
                 graph.kind,

@@ -1699,7 +1699,18 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             && worker.scheduler.plan_rank_local().is_none();
         let narrow_lanes = coordinator.catalog().dp_ep_narrow_max_fleet_concurrency;
         if let Some(chain) = split_chain {
-            chain.record_pre_wave(rank, has_active_grammar_mask(worker), worker.active_count());
+            let active_decode = worker
+                .active
+                .iter()
+                .flatten()
+                .filter(|active| {
+                    worker
+                        .scheduler
+                        .request(active.request)
+                        .is_ok_and(|req| req.phase == crate::scheduler::RequestPhase::Decode)
+                })
+                .count();
+            chain.record_pre_wave(rank, has_active_grammar_mask(worker), active_decode);
         }
 
         let (wake_epoch, decision) = coordinator.agree_wave_with_reentry(
@@ -1716,6 +1727,11 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
         let (did_prefill, did_decode, used_width_one_fallback, wave_had_prefill) = match decision {
             DpEpWaveDecision::Stop => return Ok(()),
             DpEpWaveDecision::ReturnToNarrow => {
+                if rank == 0
+                    && let Some(chain) = split_chain
+                {
+                    chain.clear_settled();
+                }
                 sync_scheduler_mode(worker, ExecutionMode::Narrow)?;
                 prefill_wait_waves = 0;
                 prefill_bypass_waves = 0;
@@ -3625,6 +3641,24 @@ fn execute_split_speculative_wave<B: RankBackend>(
     }
 }
 
+/// High-bit tag separating chained split wave step numbers from midpoint `midpoint_generation`
+/// sequence numbers inside `DpEpSplitRankOutcome.wave_step`.
+const CHAINED_SPLIT_WAVE_STEP_TAG: u64 = 1u64 << 63;
+
+/// Combines Phase-1 (`SplitProposal`) and chained Phase-2 (`SplitVerify`) timings without
+/// double-counting the overlapped host `[t_verify_submit, t_prop_done]` interval in `wall_ns`
+/// while still summing disjoint CUDA `gpu_ns` intervals.
+fn merge_chained_phase_timing(
+    verify: &mut crate::execution::ExecutionTiming,
+    proposal: crate::execution::ExecutionTiming,
+    round_elapsed_ns: u64,
+) {
+    let prop_wall_ns = proposal.wall_ns;
+    let verify_wall_ns = verify.wall_ns;
+    merge_phase_timing(verify, proposal);
+    verify.wall_ns = round_elapsed_ns.max(verify_wall_ns).max(prop_wall_ns);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_chained_split_speculative_wave<B: RankBackend>(
     rank: usize,
@@ -3672,7 +3706,13 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                     )?;
                     split_chain.record_chained_bid(
                         rank,
-                        DpEpSplitMidpointBid::fallback(batch_capacity, max_packed),
+                        DpEpSplitMidpointBid::fallback(
+                            batch_capacity,
+                            token_capacity,
+                            draft_tokens,
+                            max_packed,
+                            0,
+                        ),
                     );
                     let round_us = (round_start.elapsed().as_nanos().min(u64::MAX as u128) as u64
                         / 1_000)
@@ -3680,8 +3720,10 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                     coordinator.record_split_outcome(
                         rank,
                         DpEpSplitRankOutcome {
-                            wave_step: wave_seq,
+                            wave_step: CHAINED_SPLIT_WAVE_STEP_TAG | wave_seq,
                             batch: batch_capacity,
+                            token_capacity,
+                            draft_tokens,
                             packed: chained.agreed_packed,
                             submitted_lanes: 0,
                             emitted_tokens: 0,
@@ -3795,6 +3837,8 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                 let lane_inputs = build_split_lane_inputs(&plan, &confidence);
                 let bid = worker.split_depth.build_dp_ep_bid(
                     batch_capacity,
+                    token_capacity,
+                    draft_tokens,
                     max_packed,
                     &lane_inputs,
                     &ladder_packeds,
@@ -3803,14 +3847,23 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                 if verify_completion.proposal_confidence.is_none() {
                     verify_completion.proposal_confidence = Some(confidence.clone());
                 }
-                merge_phase_timing(&mut verify_completion.timing, prop_completion.timing);
+                let round_elapsed_ns =
+                    round_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                merge_chained_phase_timing(
+                    &mut verify_completion.timing,
+                    prop_completion.timing,
+                    round_elapsed_ns,
+                );
                 let round_us = split_round_us(round_start, &verify_completion.timing);
                 let emitted_total = observe_split_round(
                     worker,
                     &verify_plan,
                     &confidence,
                     &verify_completion,
+                    false,
                     batch_capacity,
+                    token_capacity,
+                    draft_tokens,
                     agreed.packed_token_capacity,
                     round_us,
                     true,
@@ -3818,8 +3871,10 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                 coordinator.record_split_outcome(
                     rank,
                     DpEpSplitRankOutcome {
-                        wave_step: wave_seq,
+                        wave_step: CHAINED_SPLIT_WAVE_STEP_TAG | wave_seq,
                         batch: batch_capacity,
+                        token_capacity,
+                        draft_tokens,
                         packed: agreed.packed_token_capacity,
                         submitted_lanes: verify_plan.lanes.len(),
                         emitted_tokens: emitted_total,
@@ -3841,7 +3896,12 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                 )?;
                 split_chain.record_chained_bid(
                     rank,
-                    DpEpSplitMidpointBid::idle(batch_capacity, max_packed),
+                    DpEpSplitMidpointBid::idle(
+                        batch_capacity,
+                        token_capacity,
+                        draft_tokens,
+                        max_packed,
+                    ),
                 );
                 let round_us = (round_start.elapsed().as_nanos().min(u64::MAX as u128) as u64
                     / 1_000)
@@ -3849,8 +3909,10 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                 coordinator.record_split_outcome(
                     rank,
                     DpEpSplitRankOutcome {
-                        wave_step: wave_seq,
+                        wave_step: CHAINED_SPLIT_WAVE_STEP_TAG | wave_seq,
                         batch: batch_capacity,
+                        token_capacity,
+                        draft_tokens,
                         packed: chained.agreed_packed,
                         submitted_lanes: 0,
                         emitted_tokens: 0,
@@ -13939,5 +14001,32 @@ mod tests {
         let results: Vec<_> = threads.into_iter().map(|h| h.join().unwrap()).collect();
         assert!(results.iter().any(Result::is_err));
         assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn merge_chained_phase_timing_does_not_double_count_overlapped_wall_ns() {
+        // Phase 1 runs [t0=0, t2=30ms]; Phase 2 is submitted at t1=1ms and finishes at t3=100ms,
+        // so prop.wall_ns=30ms and verify.wall_ns=99ms overlap by 29ms, while CUDA gpu_ns
+        // intervals (28ms + 68ms = 96ms) are disjoint on resources.model.
+        let mut prop = crate::execution::ExecutionTiming {
+            wall_ns: 30_000_000,
+            ..Default::default()
+        };
+        prop.gpu_ns[0] = Some(28_000_000);
+        let mut verify = crate::execution::ExecutionTiming {
+            wall_ns: 99_000_000,
+            ..Default::default()
+        };
+        verify.gpu_ns[0] = Some(68_000_000);
+        merge_chained_phase_timing(&mut verify, prop, 100_000_000);
+        assert_eq!(
+            verify.wall_ns, 100_000_000,
+            "chained wall_ns must not sum overlapped prop + verify host intervals"
+        );
+        assert_eq!(
+            verify.gpu_ns[0],
+            Some(96_000_000),
+            "disjoint CUDA gpu_ns intervals must still sum across Phase 1 and Phase 2"
+        );
     }
 }
