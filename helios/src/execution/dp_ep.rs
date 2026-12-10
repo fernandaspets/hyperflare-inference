@@ -95,6 +95,14 @@ pub(crate) const SPLIT_COST_PROBE_SAMPLES: usize = 2;
 const SPLIT_WALL_RING_CAPACITY: usize = 5;
 const SPLIT_MAX_PROBE_ATTEMPTS: u64 = 6;
 const SPLIT_REFRESH_INTERVAL_STEPS: u64 = 64;
+/// Maximum exponential refresh backoff shift (`1 << 3 = 8x`, up to `512` steady steps between
+/// periodic refreshes for heavily dominated rungs).
+const SPLIT_MAX_REFRESH_BACKOFF_SHIFT: u8 = 3;
+/// A rung whose steady realized throughput (`tokens / us`) stays below this fraction of the
+/// active `(batch, load_bucket)` best calibrated rung rate backs off its periodic refresh
+/// interval exponentially when confirmed by a periodic refresh, resetting immediately if rates
+/// shift.
+const SPLIT_DOMINATED_RUNG_RATE_RATIO: f64 = 0.85;
 const SPLIT_RATE_DECAY: f64 = 63.0 / 64.0;
 
 #[inline]
@@ -132,6 +140,9 @@ pub(crate) struct DpEpSplitMidpointBid {
     pub first_draft_floor: usize,
     pub rung_count: usize,
     pub packeds: [usize; MAX_DP_EP_SPLIT_RUNGS],
+    /// Upper-triangular marginal token-gain matrix `delta_e[dp_ep_split_pair_index(u, v)]`.
+    /// Entries with `packeds[u] < first_draft_floor` are intentionally left at `0.0` because
+    /// fleet election skips non-final rungs below `max_r(first_draft_floor)`.
     pub delta_e: [f64; MAX_DP_EP_SPLIT_PAIRS],
 }
 
@@ -196,6 +207,17 @@ struct SplitRungTiming {
     steady_samples: u64,
     total_attempts: u64,
     last_used_step: u64,
+    /// Fast EWMA of realized steady throughput (`rate_tokens / rate_micros`) observed strictly
+    /// from completed prior rounds.
+    rate_tokens: f64,
+    rate_micros: f64,
+    /// Exponential refresh backoff exponent (`0..=SPLIT_MAX_REFRESH_BACKOFF_SHIFT`), increased
+    /// only when post-calibration periodic refreshes confirm heavy rate dominance.
+    refresh_backoff_shift: u8,
+    /// True only while a periodic refresh elected for this rung is in flight so Dinkelbach
+    /// exploitation rounds (which carry round-`t` confidence selection bias) never increment
+    /// backoff.
+    pending_refresh_probe: bool,
 }
 
 impl SplitRungTiming {
@@ -213,6 +235,25 @@ impl SplitRungTiming {
 
     fn median_wall_us(&self) -> Option<u64> {
         (self.wall_len != 0).then_some(self.wall_median)
+    }
+
+    fn realized_rate(&self) -> Option<f64> {
+        (self.rate_micros > 1.0).then(|| self.rate_tokens / self.rate_micros)
+    }
+
+    fn effective_backoff_shift(&self, reference_rate: f64) -> u8 {
+        if self.refresh_backoff_shift == 0 || reference_rate <= 0.0 {
+            return 0;
+        }
+        if self
+            .realized_rate()
+            .is_some_and(|r| r < SPLIT_DOMINATED_RUNG_RATE_RATIO * reference_rate)
+        {
+            self.refresh_backoff_shift
+                .min(SPLIT_MAX_REFRESH_BACKOFF_SHIFT)
+        } else {
+            0
+        }
     }
 
     fn needs_probe(&self) -> bool {
@@ -325,31 +366,82 @@ impl DpEpSplitWorldController {
         }
     }
 
+    fn best_rung_rate(
+        &self,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        load_bucket: usize,
+    ) -> f64 {
+        let mut best = 0.0f64;
+        for (&(_, _, _, _, lb), stats) in self.rungs.range(
+            (batch, token_capacity, draft_tokens, 0, 0)
+                ..=(batch, token_capacity, draft_tokens, usize::MAX, usize::MAX),
+        ) {
+            if lb == load_bucket
+                && stats.steady_samples >= SPLIT_COST_PROBE_SAMPLES as u64
+                && let Some(rate) = stats.realized_rate()
+                && rate > best
+            {
+                best = rate;
+            }
+        }
+        best
+    }
+
     fn commit_fleet_outcome(&mut self, done: PendingSplitOutcome) {
         let lb = spec_load_bucket(done.fleet_lanes, done.batch, self.world_size);
         if lb == 0 || done.batch == 0 || done.packed == 0 {
             return;
         }
-        let stats = self
-            .rungs
-            .entry((
-                done.batch,
-                done.token_capacity,
-                done.draft_tokens,
-                done.packed,
-                lb,
-            ))
-            .or_default();
-        stats.total_attempts = stats.total_attempts.saturating_add(1);
-        if done.all_steady && done.max_wall_us > 0 {
-            stats.push_wall(done.max_wall_us);
-            self.rates
-                .entry((done.batch, done.token_capacity, done.draft_tokens, lb))
-                .or_insert(SplitWorldRate {
-                    tokens: done.fleet_emitted as f64 * 4.0,
-                    micros: done.max_wall_us as f64 * 4.0,
-                })
-                .observe(done.fleet_emitted, done.max_wall_us);
+        let rung_key = (
+            done.batch,
+            done.token_capacity,
+            done.draft_tokens,
+            done.packed,
+            lb,
+        );
+        let was_refresh_probe;
+        let check_backoff;
+        {
+            let stats = self.rungs.entry(rung_key).or_default();
+            stats.total_attempts = stats.total_attempts.saturating_add(1);
+            was_refresh_probe = stats.pending_refresh_probe;
+            stats.pending_refresh_probe = false;
+            if done.all_steady && done.max_wall_us > 0 {
+                stats.push_wall(done.max_wall_us);
+                stats.rate_tokens = stats.rate_tokens * 0.5 + done.fleet_emitted as f64;
+                stats.rate_micros = stats.rate_micros * 0.5 + done.max_wall_us as f64;
+                self.rates
+                    .entry((done.batch, done.token_capacity, done.draft_tokens, lb))
+                    .or_insert(SplitWorldRate {
+                        tokens: done.fleet_emitted as f64 * 4.0,
+                        micros: done.max_wall_us as f64 * 4.0,
+                    })
+                    .observe(done.fleet_emitted, done.max_wall_us);
+                check_backoff = stats.steady_samples > SPLIT_COST_PROBE_SAMPLES as u64
+                    && (was_refresh_probe || stats.refresh_backoff_shift > 0);
+            } else {
+                check_backoff = false;
+            }
+        }
+        if check_backoff {
+            let best_rate =
+                self.best_rung_rate(done.batch, done.token_capacity, done.draft_tokens, lb);
+            if let Some(stats) = self.rungs.get_mut(&rung_key) {
+                let dominated = best_rate > 0.0
+                    && stats
+                        .realized_rate()
+                        .is_some_and(|r| r < SPLIT_DOMINATED_RUNG_RATE_RATIO * best_rate);
+                if !dominated {
+                    stats.refresh_backoff_shift = 0;
+                } else if was_refresh_probe {
+                    stats.refresh_backoff_shift = stats
+                        .refresh_backoff_shift
+                        .saturating_add(1)
+                        .min(SPLIT_MAX_REFRESH_BACKOFF_SHIFT);
+                }
+            }
         }
     }
 
@@ -510,18 +602,19 @@ impl DpEpSplitWorldController {
             return max_packed;
         }
 
-        let finish = |this: &mut Self, u: usize| -> usize {
+        let finish = |this: &mut Self, u: usize, periodic_refresh: bool| -> usize {
             let p = packeds[u];
             let entry = this
                 .rungs
                 .entry((batch, token_capacity, draft_tokens, p, load_bucket))
                 .or_default();
             entry.last_used_step = entry.last_used_step.max(step_key);
+            entry.pending_refresh_probe = periodic_refresh;
             p
         };
 
         if kept_len == 1 {
-            return finish(self, kept[0]);
+            return finish(self, kept[0], false);
         }
 
         // 1. Causal active probing widest -> narrowest so lambda anchors on the widest rung
@@ -529,11 +622,16 @@ impl DpEpSplitWorldController {
         for &u in kept[..kept_len].iter().rev() {
             let key = (batch, token_capacity, draft_tokens, packeds[u], load_bucket);
             if self.rungs.get(&key).is_none_or(SplitRungTiming::needs_probe) {
-                return finish(self, u);
+                return finish(self, u, false);
             }
         }
 
-        // 2. Strictly causal periodic refresh of the stalest rung every 64 steady steps.
+        // 2. Strictly causal periodic refresh every `SPLIT_REFRESH_INTERVAL_STEPS` steady steps,
+        //    checked before inspecting round `t`'s `delta_e`. Resets the counter unconditionally
+        //    on each 64-step tick so backed-off buckets never rescan rungs on every `elect()`.
+        //    Heavily dominated rungs (`rung_rate < 0.85 * best_rung_rate`, confirmed by a periodic
+        //    refresh) back off exponentially (`64 -> 128 -> 256 -> 512` steps) using only
+        //    completed prior outcomes, resetting immediately if `best_rung_rate` drops into range.
         let counter = self
             .steps_since_refresh
             .entry((batch, token_capacity, draft_tokens, load_bucket))
@@ -541,19 +639,78 @@ impl DpEpSplitWorldController {
         *counter = counter.saturating_add(1);
         if *counter >= SPLIT_REFRESH_INTERVAL_STEPS {
             *counter = 0;
-            if let Some(&stalest_u) = kept[..kept_len].iter().min_by_key(|&&u| {
-                let last = self
-                    .rungs
-                    .get(&(batch, token_capacity, draft_tokens, packeds[u], load_bucket))
-                    .map_or(0, |s| s.last_used_step);
-                (last, std::cmp::Reverse(packeds[u]))
-            }) {
-                return finish(self, stalest_u);
+            // Scope reference best rate to active `kept[..kept_len]` rungs so an excluded rung's
+            // frozen rate never backs off currently eligible rungs.
+            let mut best_rate = 0.0f64;
+            for &u in &kept[..kept_len] {
+                if let Some(st) = self.rungs.get(&(
+                    batch,
+                    token_capacity,
+                    draft_tokens,
+                    packeds[u],
+                    load_bucket,
+                )) && st.steady_samples >= SPLIT_COST_PROBE_SAMPLES as u64
+                    && let Some(rate) = st.realized_rate()
+                    && rate > best_rate
+                {
+                    best_rate = rate;
+                }
+            }
+            let mut stalest_overall: Option<(usize, u64, usize, u8, u64)> = None;
+            let mut stalest_due: Option<(usize, u64, usize)> = None;
+            for &u in &kept[..kept_len] {
+                let p = packeds[u];
+                let key = (batch, token_capacity, draft_tokens, p, load_bucket);
+                let (last, shift) = if let Some(st) = self.rungs.get_mut(&key) {
+                    let eff = st.effective_backoff_shift(best_rate);
+                    if eff == 0 && st.refresh_backoff_shift != 0 {
+                        st.refresh_backoff_shift = 0;
+                    }
+                    (st.last_used_step, eff)
+                } else {
+                    (0, 0)
+                };
+                let age = step_key.saturating_sub(last);
+                let interval = SPLIT_REFRESH_INTERVAL_STEPS << shift;
+                if stalest_overall.is_none_or(|(_, bl, bp, _, _)| {
+                    (last, std::cmp::Reverse(p)) < (bl, std::cmp::Reverse(bp))
+                }) {
+                    stalest_overall = Some((u, last, p, shift, age));
+                }
+                if age >= interval
+                    && stalest_due.is_none_or(|(_, bl, bp)| {
+                        (last, std::cmp::Reverse(p)) < (bl, std::cmp::Reverse(bp))
+                    })
+                {
+                    stalest_due = Some((u, last, p));
+                }
+            }
+            let probe_u = match stalest_overall {
+                Some((u, _, _, 0, _)) => Some(u),
+                Some((u, _, _, shift, age))
+                    if age >= (SPLIT_REFRESH_INTERVAL_STEPS << shift) =>
+                {
+                    Some(u)
+                }
+                _ => stalest_due.map(|(u, _, _)| u),
+            };
+            if let Some(u) = probe_u {
+                return finish(self, u, true);
             }
         }
 
         // 3. Exact joint-filtration causal Dinkelbach stopping rule across all ranks.
         let lambda = self.lambda_for(batch, token_capacity, draft_tokens, load_bucket, fleet_lanes);
+        let mut rung_us = [0.0f64; MAX_DP_EP_SPLIT_RUNGS];
+        for (k, &u) in kept.iter().enumerate().take(kept_len) {
+            rung_us[k] = self.estimated_total_us(
+                batch,
+                token_capacity,
+                draft_tokens,
+                packeds[u],
+                load_bucket,
+            );
+        }
         let mut chosen_k = 0usize;
         for k in 0..kept_len {
             chosen_k = k;
@@ -565,12 +722,10 @@ impl DpEpSplitWorldController {
             if p_u >= max_rank_ceiling {
                 break;
             }
-            let t_u = self.estimated_total_us(batch, token_capacity, draft_tokens, p_u, load_bucket);
+            let t_u = rung_us[k];
             let mut upgrade = false;
-            for &v in &kept[k + 1..kept_len] {
-                let p_v = packeds[v];
-                let t_v =
-                    self.estimated_total_us(batch, token_capacity, draft_tokens, p_v, load_bucket);
+            for (v_idx, &v) in kept.iter().enumerate().take(kept_len).skip(k + 1) {
+                let t_v = rung_us[v_idx];
                 let idx = dp_ep_split_pair_index(u, v);
                 let delta_e: f64 = bids
                     .iter()
@@ -586,7 +741,7 @@ impl DpEpSplitWorldController {
                 break;
             }
         }
-        finish(self, kept[chosen_k])
+        finish(self, kept[chosen_k], false)
     }
 }
 
@@ -8063,6 +8218,263 @@ mod tests {
             b.draft_tokens = 3;
         }
         assert_eq!(ctrl.elect(&alt_bids, step + 2), 512);
+    }
+
+    #[test]
+    fn dominated_rung_backs_off_refresh_causally_and_resets_on_regime_shift() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        packeds[..2].copy_from_slice(&[129, 256]);
+        let mut delta_e = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
+        // P=129 -> P=256 yields +100 extra tokens per rank (+400 fleet) for +10ms -> P=256 wins.
+        delta_e[dp_ep_split_pair_index(0, 1)] = 100.0;
+        let bid = DpEpSplitMidpointBid {
+            eligible: true,
+            batch: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            max_packed: 256,
+            submitted_lanes: 64,
+            total_ceiling: 512,
+            first_draft_floor: 128,
+            rung_count: 2,
+            packeds,
+            delta_e,
+        };
+        let bids = vec![bid; 4];
+
+        let mut step = 1u64;
+        for &(p, emitted, wall) in &[(129usize, 110usize, 80_000u64), (256, 210, 90_000)] {
+            for _ in 0..SPLIT_COST_PROBE_SAMPLES {
+                for rank in 0..4 {
+                    world.record_outcome(
+                        rank,
+                        DpEpSplitRankOutcome {
+                            wave_step: step,
+                            batch: 64,
+                            token_capacity: 8,
+                            draft_tokens: 7,
+                            packed: p,
+                            submitted_lanes: 64,
+                            emitted_tokens: emitted,
+                            wall_us: wall,
+                            steady: true,
+                        },
+                    );
+                }
+                step += 1;
+            }
+        }
+
+        // Steps 1..63 exploit P=256; step 64 fires the first periodic refresh on P=129.
+        for s in 1..SPLIT_REFRESH_INTERVAL_STEPS {
+            assert_eq!(world.elect(&bids, s), 256);
+        }
+        assert_eq!(world.elect(&bids, SPLIT_REFRESH_INTERVAL_STEPS), 129);
+
+        // Record dominated steady outcome for P=129 (110/80ms << 0.85 * 210/90ms).
+        for rank in 0..4 {
+            world.record_outcome(
+                rank,
+                DpEpSplitRankOutcome {
+                    wave_step: 200,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: 129,
+                    submitted_lanes: 64,
+                    emitted_tokens: 110,
+                    wall_us: 80_000,
+                    steady: true,
+                },
+            );
+        }
+
+        // Next 64 steps (65..=128) must NOT re-probe P=129 (backed off to 128 steps), and the
+        // 64-step tick at step 128 must reset steps_since_refresh to 0.
+        for s in (SPLIT_REFRESH_INTERVAL_STEPS + 1)..=(SPLIT_REFRESH_INTERVAL_STEPS * 2) {
+            assert_eq!(
+                world.elect(&bids, s),
+                256,
+                "dominated rung must back off at step {s}"
+            );
+        }
+        assert_eq!(
+            world.steps_since_refresh.get(&(64, 8, 7, 4)).copied(),
+            Some(0),
+            "refresh counter must reset on the 64-step tick even when all rungs are backed off"
+        );
+
+        // At step 64 + 128 = 192, P=129 becomes due again and refreshes causally.
+        for s in (SPLIT_REFRESH_INTERVAL_STEPS * 2 + 1)..(SPLIT_REFRESH_INTERVAL_STEPS * 3) {
+            assert_eq!(world.elect(&bids, s), 256);
+        }
+        assert_eq!(world.elect(&bids, SPLIT_REFRESH_INTERVAL_STEPS * 3), 129);
+
+        // Regime shift: if P=256 slows down so P=129 is no longer dominated, backoff resets
+        // immediately and P=129 refreshes after SPLIT_REFRESH_INTERVAL_STEPS (64).
+        for s in 0..40u64 {
+            for rank in 0..4 {
+                world.record_outcome(
+                    rank,
+                    DpEpSplitRankOutcome {
+                        wave_step: 400 + s,
+                        batch: 64,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: 256,
+                        submitted_lanes: 64,
+                        emitted_tokens: 100,
+                        wall_us: 120_000,
+                        steady: true,
+                    },
+                );
+            }
+        }
+        let next_step = SPLIT_REFRESH_INTERVAL_STEPS * 4;
+        for s in (SPLIT_REFRESH_INTERVAL_STEPS * 3 + 1)..next_step {
+            let _ = world.elect(&bids, s);
+        }
+        assert_eq!(world.elect(&bids, next_step), 129);
+    }
+
+    #[test]
+    fn dinkelbach_exploitation_never_increments_backoff_and_does_not_starve_stale_sibling() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        packeds[..3].copy_from_slice(&[47, 78, 128]);
+        let mut step = 1u64;
+        for &(p, emitted, wall) in &[
+            (47usize, 24usize, 20_500u64),
+            (78, 52, 25_000),
+            (128, 90, 33_000),
+        ] {
+            for _ in 0..SPLIT_COST_PROBE_SAMPLES {
+                for rank in 0..4 {
+                    world.record_outcome(
+                        rank,
+                        DpEpSplitRankOutcome {
+                            wave_step: step,
+                            batch: 16,
+                            token_capacity: 8,
+                            draft_tokens: 7,
+                            packed: p,
+                            submitted_lanes: 16,
+                            emitted_tokens: emitted,
+                            wall_us: wall,
+                            steady: true,
+                        },
+                    );
+                }
+                step += 1;
+            }
+        }
+        let mut high_delta = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
+        high_delta[dp_ep_split_pair_index(0, 1)] = 30.0;
+        high_delta[dp_ep_split_pair_index(0, 2)] = 70.0;
+        high_delta[dp_ep_split_pair_index(1, 2)] = 40.0;
+        let high_bids = vec![
+            DpEpSplitMidpointBid {
+                eligible: true,
+                batch: 16,
+                token_capacity: 8,
+                draft_tokens: 7,
+                max_packed: 128,
+                submitted_lanes: 16,
+                total_ceiling: 128,
+                first_draft_floor: 32,
+                rung_count: 3,
+                packeds,
+                delta_e: high_delta,
+            };
+            4
+        ];
+        let low_bids = vec![
+            DpEpSplitMidpointBid {
+                eligible: true,
+                batch: 16,
+                token_capacity: 8,
+                draft_tokens: 7,
+                max_packed: 128,
+                submitted_lanes: 16,
+                total_ceiling: 128,
+                first_draft_floor: 32,
+                rung_count: 3,
+                packeds,
+                delta_e: [0.0; MAX_DP_EP_SPLIT_PAIRS],
+            };
+            4
+        ];
+
+        // Repeated low-confidence Dinkelbach exploitation on P=47 must NEVER bump its refresh
+        // backoff shift, even though low-confidence P=47 emits at < 0.85x of P=128's rate.
+        for s in 1..=10u64 {
+            assert_eq!(world.elect(&low_bids, s), 47);
+            for rank in 0..4 {
+                world.record_outcome(
+                    rank,
+                    DpEpSplitRankOutcome {
+                        wave_step: 100 + s,
+                        batch: 16,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: 47,
+                        submitted_lanes: 16,
+                        emitted_tokens: 24,
+                        wall_us: 20_500,
+                        steady: true,
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            world.rungs[&(16, 8, 7, 47, 4)].refresh_backoff_shift,
+            0,
+            "Dinkelbach exploitation must never increment refresh_backoff_shift"
+        );
+
+        // When P=47 is the stalest rung overall (last = 1) and backed off (shift = 2, interval =
+        // 256), a due un-backed-off sibling P=78 (last = 5, age >= 64) must still be refreshed.
+        world
+            .rungs
+            .get_mut(&(16, 8, 7, 47, 4))
+            .unwrap()
+            .refresh_backoff_shift = 2;
+        world
+            .rungs
+            .get_mut(&(16, 8, 7, 47, 4))
+            .unwrap()
+            .last_used_step = 1;
+        world
+            .rungs
+            .get_mut(&(16, 8, 7, 78, 4))
+            .unwrap()
+            .last_used_step = 5;
+        world.steps_since_refresh.clear();
+        for s in 11..(11 + SPLIT_REFRESH_INTERVAL_STEPS - 1) {
+            assert_eq!(world.elect(&high_bids, s), 128);
+        }
+        let tick_step = 11 + SPLIT_REFRESH_INTERVAL_STEPS - 1;
+        assert_eq!(
+            world.elect(&high_bids, tick_step),
+            78,
+            "backed-off stalest P=47 must not starve due sibling P=78"
+        );
+
+        // If P=47 is still backed off (age < 256) and P=78 is fresh (age < 64), the next 64-step
+        // tick must NOT falsely probe active P=128 or fresh P=78.
+        world
+            .rungs
+            .get_mut(&(16, 8, 7, 78, 4))
+            .unwrap()
+            .last_used_step = tick_step + 40;
+        for s in (tick_step + 1)..=(tick_step + SPLIT_REFRESH_INTERVAL_STEPS) {
+            assert_eq!(
+                world.elect(&high_bids, s),
+                128,
+                "backed-off P=47 must not force a probe on fresh siblings at step {s}"
+            );
+        }
     }
 
     #[test]
