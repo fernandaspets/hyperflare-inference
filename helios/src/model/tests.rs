@@ -4106,3 +4106,183 @@ fn scheduler_and_input_packing_run_128_and_256_request_lanes() {
         assert!(saw_wide_decode, "expected full {lanes}-lane Decode step");
     }
 }
+
+#[test]
+fn grammar_mask_cache_evicts_only_overlapping_lane_ranges() {
+    let (config, manifest, scheduler, mut admissions, mut step) = grammar_packing_fixture();
+    step.lanes = [6, 1, 3].map(|slot| step.lanes[slot].clone()).into();
+    let words = config.contract.vocabulary.div_ceil(32);
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+
+    // Round 0: all three lanes unconstrained -> all three upload 0xff and become cached.
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let uploaded_r0: Vec<usize> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "sampling_grammar_mask")
+        .map(|u| u.offset)
+        .collect();
+    assert_eq!(uploaded_r0, vec![6 * words * 4, 1 * words * 4, 3 * words * 4]);
+
+    // Round 1: all three still unconstrained -> zero mask uploads.
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    assert!(
+        !inputs
+            .uploads()
+            .iter()
+            .any(|u| u.buffer == "sampling_grammar_mask"),
+        "all unconstrained rows should remain cached"
+    );
+
+    // Round 2: constrain ONLY slot 1 -> ONLY slot 1 uploads; slots 6 and 3 stay cached.
+    admissions[1].as_mut().unwrap().grammar = AdmissionGrammar::Masked(vec![0x55; words]);
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let uploaded_r2: Vec<usize> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "sampling_grammar_mask")
+        .map(|u| u.offset)
+        .collect();
+    assert_eq!(uploaded_r2, vec![1 * words * 4]);
+
+    // Round 3: return slot 1 to unconstrained -> ONLY slot 1 re-uploads 0xff;
+    // disjoint slots 6 and 3 must NOT have been evicted by slot 1's constrained write.
+    admissions[1].as_mut().unwrap().grammar = AdmissionGrammar::Disabled;
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let uploaded_r3: Vec<usize> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "sampling_grammar_mask")
+        .map(|u| u.offset)
+        .collect();
+    assert_eq!(
+        uploaded_r3,
+        vec![1 * words * 4],
+        "only the previously constrained lane should re-upload neutral mask bytes"
+    );
+}
+
+#[test]
+fn prompt_histogram_direct_pack_matches_legacy_input_step_and_skips_oob_tokens() {
+    let mut cfg = config();
+    cfg.contract.vocabulary = 128;
+    cfg.contract.input_vocabulary = 128;
+    let m = manifest(&cfg);
+    let mut scheduler = RequestScheduler::new(
+        cfg.identity,
+        cfg.limits,
+        scheduler_capabilities(&cfg),
+    )
+    .unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+    // Mix duplicate tokens, token 0, vocab-1, and an out-of-vocab token (999) which must be ignored.
+    let prompt = vec![0, 7, 7, 7, 127, 127, 42, 999];
+    let handle = scheduler
+        .admit(RequestSpec {
+            message_boundaries: vec![],
+            prompt: prompt.clone(),
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    admissions[handle.slot as usize] = Some(Admission {
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 4,
+        prompt: prompt.clone(),
+        data: PromptData {
+            positions: (0..prompt.len() as i64).map(|p| [p; 3]).collect(),
+            vision_token_indices: vec![-1; prompt.len()],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+    let step = scheduler.plan().unwrap();
+    scheduler.commit(&step, Fence(1)).unwrap();
+
+    let mut fast_inputs = Inputs::new(&cfg, &m).unwrap();
+    pack_inputs(&mut fast_inputs, &cfg, &scheduler, &step, &admissions).unwrap();
+    let fast_hist: Vec<i32> = fast_inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "admission_histogram")
+        .expect("init must stage admission_histogram")
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+
+    assert_eq!(fast_hist.len(), 128);
+    assert_eq!(fast_hist[0], 1);
+    assert_eq!(fast_hist[7], 3);
+    assert_eq!(fast_hist[42], 1);
+    assert_eq!(fast_hist[127], 2);
+    assert_eq!(fast_hist.iter().sum::<i32>(), 7);
+
+    // Compare byte-for-byte with explicit InputStep + Inputs::pack path.
+    let mut legacy_inputs = Inputs::new(&cfg, &m).unwrap();
+    let frame = InputStep {
+        config: &cfg,
+        scheduler: &scheduler,
+        step: &step,
+        graph_index: None,
+        admissions: &admissions,
+        slots: vec![handle.slot as i32; cfg.limits.request_capacity()],
+        generations: vec![handle.generation as i64; cfg.limits.request_capacity()],
+        lengths: vec![0; cfg.limits.request_capacity()],
+        samples: vec![0; cfg.limits.request_capacity()],
+    };
+    legacy_inputs.pack(&frame).unwrap();
+    let fast_all: Vec<(String, usize, Vec<u8>)> = fast_inputs
+        .uploads()
+        .into_iter()
+        .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+        .collect();
+    let legacy_all: Vec<(String, usize, Vec<u8>)> = legacy_inputs
+        .uploads()
+        .into_iter()
+        .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+        .collect();
+    assert_eq!(fast_all, legacy_all);
+}
+
+#[test]
+fn pack_zero_live_cached_template_matches_fresh_pack_across_repeated_calls() {
+    let (config, manifest, _, _, _) = grammar_packing_fixture();
+    let decode_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Decode)
+        .unwrap();
+    let mut cached = Inputs::new(&config, &manifest).unwrap();
+    cached.pack_zero_live(decode_idx, &config).unwrap();
+    let first: Vec<(String, usize, Vec<u8>)> = cached
+        .uploads()
+        .into_iter()
+        .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+        .collect();
+    // Second call hits the cached template for `decode_idx`.
+    cached.pack_zero_live(decode_idx, &config).unwrap();
+    let second: Vec<(String, usize, Vec<u8>)> = cached
+        .uploads()
+        .into_iter()
+        .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+        .collect();
+    let mut fresh = Inputs::new(&config, &manifest).unwrap();
+    fresh.pack_zero_live(decode_idx, &config).unwrap();
+    let expected: Vec<(String, usize, Vec<u8>)> = fresh
+        .uploads()
+        .into_iter()
+        .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+        .collect();
+    assert_eq!(first, expected);
+    assert_eq!(second, expected);
+}
