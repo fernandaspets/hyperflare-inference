@@ -2123,6 +2123,9 @@ struct Worker<'a> {
         crate::execution::dp_ep::ExecutionMode,
         crate::scheduler::SchedulerCatalog,
     )>,
+    /// When set, `complete_with_metrics` keeps Prometheus/trace GPU metrics intact while
+    /// withholding the peer-stretched timing sample from `scheduler.costs` and `prefill_rate`.
+    suppress_cost_observation: bool,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -2214,6 +2217,7 @@ impl<'a> Worker<'a> {
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
             dual_catalog: None,
+            suppress_cost_observation: false,
         }
     }
 
@@ -4159,15 +4163,21 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let observe_cost = !std::mem::take(&mut self.suppress_cost_observation);
+        let scheduler_timing = if observe_cost {
+            completion.timing
+        } else {
+            crate::execution::ExecutionTiming::default()
+        };
         let generated = if let Some(confidence) = completion.proposal_confidence.as_ref() {
             self.scheduler.complete_packed_round_with_survival(
-                completion.fence, &completion.records, completion.timing,
+                completion.fence, &completion.records, scheduler_timing,
                 &confidence[..measured_step.batch_capacity],
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         } else {
             self.scheduler.complete_with_survival(
-                completion.fence, &completion.records, completion.timing,
+                completion.fence, &completion.records, scheduler_timing,
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
@@ -4186,7 +4196,7 @@ impl<'a> Worker<'a> {
             self.metrics
                 .replay_completed_for_kind(kind, completed_at_ns, completion.timing, prefill);
         }
-        if prefill > 0 && self.store.is_some() {
+        if prefill > 0 && observe_cost && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
         }
         if record_step_metrics {

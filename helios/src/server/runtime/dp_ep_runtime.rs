@@ -2001,12 +2001,15 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                     .iter()
                     .any(|a| matches!(a, DpEpRankAction::Prefill { .. }));
                 let action = actions[rank];
-                let (p, d) = execute_hetero_action(
+                let observe_cost =
+                    hetero_action_should_observe_cost(coordinator.catalog(), &actions, rank);
+                let (p, d) = execute_hetero_action_with_cost_observation(
                     worker,
                     backend,
                     coordinator,
                     action,
                     &mut cached_prefill_plans,
+                    observe_cost,
                 )?;
                 // `SpecWidthOne` runs a degraded width=1 fallback alongside peer prefill; do not
                 // treat it as satisfying a proposed multi-token speculative decode wave.
@@ -3559,12 +3562,94 @@ fn select_best_prefill_proposal_family(
     None
 }
 
+fn hetero_action_compute_tokens(catalog: &DpEpCatalog, action: DpEpRankAction) -> usize {
+    match action {
+        DpEpRankAction::Prefill { graph_index, .. } => {
+            let info = catalog.graph(graph_index);
+            if info.packed_prefill {
+                info.packed_token_capacity
+            } else {
+                info.token_capacity
+            }
+        }
+        DpEpRankAction::Decode { graph_index }
+        | DpEpRankAction::SpecWidthOne { graph_index } => {
+            let info = catalog.graph(graph_index);
+            info.packed_token_capacity
+                .max(info.batch_capacity.saturating_mul(info.token_capacity))
+        }
+        DpEpRankAction::SplitVerify { verify_budget } => verify_budget,
+        DpEpRankAction::ZeroLive { .. } => 0,
+    }
+}
+
+/// Returns `true` when `actions[rank]` is not dominated by a strictly larger peer graph in the
+/// same heterogeneous collective wave.
+///
+/// In a heterogeneous DP-EP wave, every MoE all-to-all layer synchronizes all ranks, so a rank
+/// running a smaller graph (e.g. `16x2048`, `8x1024`, or `Decode`/`SpecWidthOne`) alongside a
+/// peer running `32x4096` or `prefill4096` measures the straggler peer's GPU duration. Feeding
+/// that stretched timing into `scheduler.costs` would poison the smaller shape's EMA.
+fn hetero_action_should_observe_cost(
+    catalog: &DpEpCatalog,
+    actions: &[DpEpRankAction],
+    rank: usize,
+) -> bool {
+    let Some(&local_action) = actions.get(rank) else {
+        return false;
+    };
+    let local = hetero_action_compute_tokens(catalog, local_action);
+    if local == 0 {
+        return false;
+    }
+    let peer_max = actions
+        .iter()
+        .enumerate()
+        .filter(|&(r, _)| r != rank)
+        .map(|(_, &act)| hetero_action_compute_tokens(catalog, act))
+        .max()
+        .unwrap_or(0);
+    local >= peer_max
+}
+
+fn execute_active_single_phase_hetero<B: RankBackend>(
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    graph_index: usize,
+    plan: &ScheduledPlan,
+    observe_cost_timing: bool,
+) -> Result<()> {
+    worker.suppress_cost_observation = !observe_cost_timing;
+    let result = execute_active_single_phase(worker, backend, coordinator, graph_index, plan);
+    worker.suppress_cost_observation = false;
+    result
+}
+
 fn execute_hetero_action<B: RankBackend>(
     worker: &mut Worker<'_>,
     backend: &mut B,
     coordinator: &DpEpCoordinator,
     action: DpEpRankAction,
     cached_prefill_plans: &mut CachedPrefillPlans,
+) -> Result<(bool, bool)> {
+    execute_hetero_action_with_cost_observation(
+        worker,
+        backend,
+        coordinator,
+        action,
+        cached_prefill_plans,
+        true,
+    )
+}
+
+fn execute_hetero_action_with_cost_observation<B: RankBackend>(
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    action: DpEpRankAction,
+    cached_prefill_plans: &mut CachedPrefillPlans,
+    observe_cost_timing: bool,
 ) -> Result<(bool, bool)> {
     let catalog = coordinator.catalog();
     match action {
@@ -3590,7 +3675,14 @@ fn execute_hetero_action<B: RankBackend>(
                     }
                 });
             if let Some(plan) = plan {
-                execute_active_single_phase(worker, backend, coordinator, graph_index, &plan)?;
+                execute_active_single_phase_hetero(
+                    worker,
+                    backend,
+                    coordinator,
+                    graph_index,
+                    &plan,
+                    observe_cost_timing,
+                )?;
                 Ok((true, false))
             } else {
                 execute_zero_live(worker, backend, coordinator, graph_index)?;
@@ -3600,7 +3692,14 @@ fn execute_hetero_action<B: RankBackend>(
         DpEpRankAction::Decode { graph_index } => {
             let info = catalog.graph(graph_index);
             if let Some(plan) = worker.scheduler.plan_decode_shape(info.batch_capacity) {
-                execute_active_single_phase(worker, backend, coordinator, graph_index, &plan)?;
+                execute_active_single_phase_hetero(
+                    worker,
+                    backend,
+                    coordinator,
+                    graph_index,
+                    &plan,
+                    observe_cost_timing,
+                )?;
                 Ok((false, true))
             } else {
                 execute_zero_live(worker, backend, coordinator, graph_index)?;
@@ -3615,7 +3714,14 @@ fn execute_hetero_action<B: RankBackend>(
                 info.draft_tokens,
                 info.packed_token_capacity,
             ) {
-                execute_active_single_phase(worker, backend, coordinator, graph_index, &plan)?;
+                execute_active_single_phase_hetero(
+                    worker,
+                    backend,
+                    coordinator,
+                    graph_index,
+                    &plan,
+                    observe_cost_timing,
+                )?;
                 Ok((false, true))
             } else {
                 execute_zero_live(worker, backend, coordinator, graph_index)?;
@@ -9051,6 +9157,233 @@ mod tests {
         let snap_idle = metrics.snapshot(true);
         assert_eq!(snap_idle.active, 0);
         assert_eq!(snap_idle.pending, 0);
+    }
+
+    #[test]
+    fn hetero_action_cost_observation_suppresses_peer_stretched_smaller_graphs() {
+        let (config, mut manifest, _) = dp_ep_test_config_and_manifest();
+        let tpl = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+            .unwrap()
+            .clone();
+        let mut push_packed = |name: &str, kind: GraphKind, batch: usize, packed: usize| -> usize {
+            let mut g = tpl.clone();
+            g.name = name.into();
+            g.kind = kind;
+            g.batch_capacity = batch;
+            g.token_capacity = packed;
+            g.packed_token_capacity = packed;
+            g.handle = manifest.graphs.len() + 1;
+            let idx = manifest.graphs.len();
+            manifest.graphs.push(g);
+            idx
+        };
+        let p8 = push_packed("terminal_packed_prefill8x1024", GraphKind::TerminalPrefill, 8, 1024);
+        let p16 = push_packed("terminal_packed_prefill16x2048", GraphKind::TerminalPrefill, 16, 2048);
+        let p32 = push_packed("terminal_packed_prefill32x4096", GraphKind::TerminalPrefill, 32, 4096);
+        let single_small = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+            .unwrap();
+        let spec_w1 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Speculative && g.token_capacity == 1)
+            .unwrap();
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+
+        // 32x4096 + 16x2048 + 8x1024 + SpecWidthOne: only the 32x4096 straggler rank observes cost.
+        let mixed = [
+            DpEpRankAction::Prefill {
+                graph_index: p32,
+                packed: true,
+            },
+            DpEpRankAction::Prefill {
+                graph_index: p16,
+                packed: true,
+            },
+            DpEpRankAction::Prefill {
+                graph_index: p8,
+                packed: true,
+            },
+            DpEpRankAction::SpecWidthOne {
+                graph_index: spec_w1,
+            },
+        ];
+        assert!(hetero_action_should_observe_cost(&catalog, &mixed, 0));
+        assert!(!hetero_action_should_observe_cost(&catalog, &mixed, 1));
+        assert!(!hetero_action_should_observe_cost(&catalog, &mixed, 2));
+        assert!(!hetero_action_should_observe_cost(&catalog, &mixed, 3));
+
+        // Equal-capacity peers both observe; ZeroLive peers never observe and never block others.
+        let with_zero = [
+            DpEpRankAction::Prefill {
+                graph_index: single_small,
+                packed: false,
+            },
+            DpEpRankAction::ZeroLive {
+                graph_index: single_small,
+            },
+            DpEpRankAction::Prefill {
+                graph_index: single_small,
+                packed: false,
+            },
+            DpEpRankAction::ZeroLive {
+                graph_index: single_small,
+            },
+        ];
+        assert!(hetero_action_should_observe_cost(&catalog, &with_zero, 0));
+        assert!(!hetero_action_should_observe_cost(&catalog, &with_zero, 1));
+        assert!(hetero_action_should_observe_cost(&catalog, &with_zero, 2));
+        assert!(!hetero_action_should_observe_cost(&catalog, &with_zero, 3));
+    }
+
+    #[test]
+    fn hetero_wave_suppresses_peer_stretched_cost_ema_while_preserving_metrics() {
+        let (config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+        worker.inputs = Some(crate::model::Inputs::new(&config, &manifest).unwrap());
+
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let mut fabric_clean = MockEpFabric::new(1, 8192);
+        fabric_clean.prefill_gpu_ns_by_rank = Some(vec![150_000_000]);
+        let mut backend_clean = MockRankBackend::new(
+            0,
+            manifest.clone(),
+            &config,
+            Arc::new(fabric_clean),
+            vec![],
+        );
+
+        let admit_and_init = |worker: &mut Worker<'_>,
+                              backend: &mut MockRankBackend,
+                              seed: u32| {
+            let p = plain_prompt(vec![seed; 64], 8, None);
+            let (_, guard) = router.route(&p.tokens);
+            let (inc, _gen) = make_incoming(p, metrics.clone(), guard);
+            tx.send(vec![inc]).unwrap();
+            assert!(matches!(
+                worker.admit().unwrap(),
+                std::ops::ControlFlow::Continue(true)
+            ));
+            while let Some(local_plan) = worker.scheduler.plan_rank_local() {
+                let gidx = crate::model::catalog::select_shape_with_drafts(
+                    worker.config,
+                    &manifest,
+                    local_plan.kind,
+                    local_plan.batch_capacity,
+                    local_plan.token_capacity,
+                    local_plan.prefill_capacity(),
+                    local_plan.packed_token_capacity,
+                    local_plan.draft_tokens,
+                    crate::execution::SamplingMode::General,
+                )
+                .unwrap();
+                execute_active_single_phase(worker, backend, &coordinator, gidx, &local_plan)
+                    .unwrap();
+            }
+        };
+
+        // 1. Clean observation (observe_cost = true) records 150 ms in scheduler.costs.
+        admit_and_init(&mut worker, &mut backend_clean, 10);
+        let summary1 = worker.scheduler.dp_ep_ready_summary();
+        let (prop1, mut cache_plans1) =
+            build_rank_proposal(&worker, coordinator.catalog(), summary1, 0, 0, 0);
+        let pf1 = prop1.prefill.expect("expected prefill proposal");
+        let pf_info = coordinator.catalog().graph(pf1.graph_index);
+        let probe_step = ScheduledStep {
+            draft_tokens: 0,
+            kind: pf_info.kind,
+            batch_capacity: pf_info.batch_capacity,
+            token_capacity: pf_info.token_capacity,
+            packed_token_capacity: pf_info.packed_token_capacity,
+            mixed: None,
+            lanes: Vec::new(),
+            requires_feedback: true,
+        };
+        let action = DpEpRankAction::Prefill {
+            graph_index: pf1.graph_index,
+            packed: pf1.packed,
+        };
+        let dur_before_clean = worker.scheduler.estimated_duration_ns(&probe_step);
+        let (did_p, did_d) = execute_hetero_action_with_cost_observation(
+            &mut worker,
+            &mut backend_clean,
+            &coordinator,
+            action,
+            &mut cache_plans1,
+            true,
+        )
+        .unwrap();
+        assert!(did_p && !did_d);
+        assert!(!worker.suppress_cost_observation);
+        let dur_after_clean = worker
+            .scheduler
+            .estimated_duration_ns(&probe_step)
+            .expect("clean hetero wave must observe graph duration");
+        assert_ne!(Some(dur_after_clean), dur_before_clean);
+        assert!(dur_after_clean > 0 && dur_after_clean < 350_000_000);
+        let prom_after_clean = metrics.render();
+        assert!(
+            prom_after_clean.contains("flare_graph_gpu_nanoseconds_total{kind=\"prefill\"} 150000000\n"),
+            "expected 150ms prefill GPU ns in Prometheus: {prom_after_clean}"
+        );
+
+        // 2. Peer-stretched hetero wave (350 ms, observe_cost = false) must leave scheduler.costs
+        //    untouched at `dur_after_clean` while still accumulating the true 350 ms into metrics.
+        let mut fabric_stretched = MockEpFabric::new(1, 8192);
+        fabric_stretched.prefill_gpu_ns_by_rank = Some(vec![350_000_000]);
+        let mut backend_stretched = MockRankBackend::new(
+            0,
+            manifest.clone(),
+            &config,
+            Arc::new(fabric_stretched),
+            vec![],
+        );
+        backend_stretched.next_fence = backend_clean.next_fence;
+        backend_stretched.slots = backend_clean.slots.clone();
+        admit_and_init(&mut worker, &mut backend_stretched, 20);
+        let summary2 = worker.scheduler.dp_ep_ready_summary();
+        let (prop2, mut cache_plans2) =
+            build_rank_proposal(&worker, coordinator.catalog(), summary2, 0, 0, 0);
+        let pf2 = prop2.prefill.expect("expected second prefill proposal");
+        assert_eq!(pf2.graph_index, pf1.graph_index);
+        let (did_p2, did_d2) = execute_hetero_action_with_cost_observation(
+            &mut worker,
+            &mut backend_stretched,
+            &coordinator,
+            action,
+            &mut cache_plans2,
+            false,
+        )
+        .unwrap();
+        assert!(did_p2 && !did_d2);
+        assert!(!worker.suppress_cost_observation);
+        assert_eq!(
+            worker.scheduler.estimated_duration_ns(&probe_step),
+            Some(dur_after_clean),
+            "peer-stretched hetero timing must not poison scheduler.costs EMA"
+        );
+        let prom_after_stretched = metrics.render();
+        assert!(
+            prom_after_stretched
+                .contains("flare_graph_gpu_nanoseconds_total{kind=\"prefill\"} 500000000\n"),
+            "Prometheus graph_gpu_nanoseconds must still include the stretched hetero wave: {prom_after_stretched}"
+        );
     }
 
     #[test]
