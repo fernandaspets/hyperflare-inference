@@ -2243,6 +2243,137 @@ impl Controller {
             eprintln!("{error}");
         }
     }
+
+    /// Discover running rank-zero nodes matching `cluster` and optional `group` filter.
+    fn running_group_rank_zeros(
+        &self,
+        cluster: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<(String, Vec<(String, Node)>), Failure> {
+        let (name, nodes) = self.cluster(cluster)?;
+        let mut groups: BTreeMap<String, Vec<(usize, Node)>> = BTreeMap::new();
+        let results = parallel(&nodes, |_, node| self.node_status(node, None));
+        for (node, result) in nodes.iter().zip(results) {
+            match result {
+                Ok(status) => {
+                    for g in status
+                        .running()
+                        .filter(|g| group.is_none_or(|target| g.name == target || g.id == target))
+                    {
+                        groups
+                            .entry(g.id.clone())
+                            .or_default()
+                            .push((g.rank, node.clone()));
+                    }
+                }
+                Err(error) => eprintln!("{error}"),
+            }
+        }
+        if groups.is_empty() {
+            if let Some(target) = group {
+                return Err(format!("no running group {target:?} on cluster {name}").into());
+            }
+            return Ok((name, Vec::new()));
+        }
+        let mut rank_zeros = Vec::with_capacity(groups.len());
+        for (group_id, members) in groups {
+            let Some((_, zero)) = members.into_iter().find(|(rank, _)| *rank == 0) else {
+                return Err(
+                    format!("group {group_id} has no running rank 0 on cluster {name}").into(),
+                );
+            };
+            rank_zeros.push((group_id, zero));
+        }
+        Ok((name, rank_zeros))
+    }
+
+    /// Put running groups on a cluster's nodes (or the matching `group`) to sleep via rank zero.
+    pub fn sleep(
+        &self,
+        cluster: Option<&str>,
+        group: Option<&str>,
+        level: u8,
+        timeout_seconds: u64,
+    ) -> Result<(), Failure> {
+        let (name, groups) = self.running_group_rank_zeros(cluster, group)?;
+        if groups.is_empty() {
+            eprintln!("no group runs on cluster {name}");
+            return Ok(());
+        }
+        for (group_id, zero) in groups {
+            let reply = self.send_sleep(&zero, &group_id, level, timeout_seconds)?;
+            let reclaimed = reply["reclaimed_bytes"].as_u64().unwrap_or(0);
+            let backup = reply["host_backup_bytes"].as_u64().unwrap_or(0);
+            let elapsed = reply["elapsed_ms"].as_u64().unwrap_or(0);
+            if backup > 0 {
+                eprintln!(
+                    "group {group_id} sleeping (level {level}): reclaimed {}, backed up {} to host RAM ({elapsed} ms)",
+                    gib(reclaimed),
+                    gib(backup),
+                );
+            } else {
+                eprintln!(
+                    "group {group_id} sleeping (level {level}): reclaimed {} ({elapsed} ms)",
+                    gib(reclaimed),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Wake sleeping groups on a cluster's nodes (or the matching `group`) via rank zero.
+    pub fn wake(&self, cluster: Option<&str>, group: Option<&str>) -> Result<(), Failure> {
+        let (name, groups) = self.running_group_rank_zeros(cluster, group)?;
+        if groups.is_empty() {
+            eprintln!("no group runs on cluster {name}");
+            return Ok(());
+        }
+        for (group_id, zero) in groups {
+            let reply = self.send_wake(&zero, &group_id)?;
+            let restored = reply["restored_bytes"].as_u64().unwrap_or(0);
+            let elapsed = reply["elapsed_ms"].as_u64().unwrap_or(0);
+            eprintln!(
+                "group {group_id} awake: restored {} ({elapsed} ms)",
+                gib(restored),
+            );
+        }
+        Ok(())
+    }
+
+    /// Send SLEEP for `group` to its rank-zero node.
+    pub fn send_sleep(
+        &self,
+        node: &Node,
+        group: &str,
+        level: u8,
+        timeout_seconds: u64,
+    ) -> Result<Value, Failure> {
+        (|| -> Result<Value, Failure> {
+            let (mut session, hello) = self.node_session(node)?;
+            hello.require_sleep()?;
+            let body = session.request(
+                frame::SLEEP,
+                &json!({
+                    "group": group,
+                    "level": level,
+                    "timeout_seconds": timeout_seconds,
+                }),
+            )?;
+            Ok(serde_json::from_slice(&body)?)
+        })()
+        .map_err(|e| at(&node.name, e))
+    }
+
+    /// Send WAKE for `group` to its rank-zero node.
+    pub fn send_wake(&self, node: &Node, group: &str) -> Result<Value, Failure> {
+        (|| -> Result<Value, Failure> {
+            let (mut session, hello) = self.node_session(node)?;
+            hello.require_sleep()?;
+            let body = session.request(frame::WAKE, &json!({"group": group}))?;
+            Ok(serde_json::from_slice(&body)?)
+        })()
+        .map_err(|e| at(&node.name, e))
+    }
 }
 
 // ---- requests ----------------------------------------------------------------------------------
@@ -5009,6 +5140,7 @@ mod tests {
                         executable: None,
                         download_progress: true,
                         roce_hairpin: true,
+                        sleep: true,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;
@@ -6532,6 +6664,7 @@ mod tests {
                         executable: Some("/bin/true".into()),
                         download_progress: true,
                         roce_hairpin: false,
+                        sleep: false,
                     };
                     let _ = exchange_hello(&mut session, &hello);
                 }));
@@ -6688,6 +6821,7 @@ mod tests {
                             executable: Some("/bin/true".into()),
                             download_progress: true,
                             roce_hairpin: false,
+                            sleep: false,
                         };
                         if exchange_hello(&mut session, &hello).is_err() {
                             return;

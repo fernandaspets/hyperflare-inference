@@ -171,6 +171,28 @@ impl DeviceLoadPlan {
     pub(super) fn planned_bytes(&self) -> u64 {
         planned_bytes(&self.chunks)
     }
+
+    /// Replace every chunk's container handle with a deduplicated direct-I/O handle so retaining
+    /// the reload plan across serving never keeps buffered startup descriptors open.
+    pub(super) fn rebind_to_direct(&mut self) -> Result<()> {
+        let mut reopened: std::collections::HashMap<usize, Arc<File>> =
+            std::collections::HashMap::new();
+        for chunk in &mut self.chunks {
+            let key = Arc::as_ptr(&chunk.file) as usize;
+            let direct = match reopened.get(&key) {
+                Some(file) => Arc::clone(file),
+                None => {
+                    let file = Arc::new(crate::os::direct_reopen(&chunk.file).map_err(|error| {
+                        invalid(format!("open core payload for direct reload: {error}"))
+                    })?);
+                    reopened.insert(key, Arc::clone(&file));
+                    file
+                }
+            };
+            chunk.file = direct;
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct HostLoadPlan {
@@ -1833,6 +1855,42 @@ pub(super) unsafe fn load_device_plan(
     device_plan: &DeviceLoadPlan,
     peer_intervals: &[(u64, u64)],
 ) -> Result<HashSet<String>> {
+    unsafe {
+        load_device_plan_inner(
+            &owner.driver,
+            path,
+            Some(core),
+            phase,
+            device_plan,
+            peer_intervals,
+        )
+    }
+}
+
+/// Reload pre-collected `Device` payload chunks during level-2 VMM wake without re-scanning
+/// peer-pointer tables.
+///
+/// # Safety
+/// Every target device allocation in `device_plan` must be backed and unused by graph execution,
+/// and the owning CUDA context must be current on the calling thread.
+pub(super) unsafe fn load_device_plan_direct(
+    driver: &Driver,
+    path: &Path,
+    device_plan: &DeviceLoadPlan,
+) -> Result<()> {
+    let phase = crate::startup::StartupProgress::silent().phase("Wake reload", None);
+    let _ = unsafe { load_device_plan_inner(driver, path, None, &phase, device_plan, &[])? };
+    Ok(())
+}
+
+unsafe fn load_device_plan_inner(
+    driver: &Driver,
+    path: &Path,
+    core: Option<&Core>,
+    phase: &Phase,
+    device_plan: &DeviceLoadPlan,
+    peer_intervals: &[(u64, u64)],
+) -> Result<HashSet<String>> {
     let chunks = &device_plan.chunks;
     let plan = device_plan.plan;
     if chunks.is_empty() {
@@ -1841,9 +1899,8 @@ pub(super) unsafe fn load_device_plan(
     let peer_flagged: Vec<AtomicBool> = if peer_intervals.is_empty() {
         Vec::new()
     } else {
-        (0..core.allocations.len())
-            .map(|_| AtomicBool::new(false))
-            .collect()
+        let count = core.map_or(0, |c| c.allocations.len());
+        (0..count).map(|_| AtomicBool::new(false)).collect()
     };
     let chunk_size = chunks
         .iter()
@@ -1853,7 +1910,7 @@ pub(super) unsafe fn load_device_plan(
     let count = device_staging_slots(plan, chunks.len(), chunk_size);
     let readers = plan.readers.min(count).max(1);
     // SAFETY: The owning context is current throughout loading and cleanup.
-    let staging = unsafe { Staging::new(&owner.driver, count, chunk_size)? };
+    let staging = unsafe { Staging::new(driver, count, chunk_size)? };
     let buffers: Vec<_> = staging
         .buffers
         .iter()
@@ -1955,18 +2012,18 @@ pub(super) unsafe fn load_device_plan(
                         // SAFETY: This slot remains unavailable to readers until its
                         // event has completed; the owner retains the destination.
                         unsafe {
-                            owner.driver.check(
+                            driver.check(
                                 "cuMemcpyHtoDAsync_v2",
-                                (owner.driver.upload_async)(
+                                (driver.upload_async)(
                                     *destination,
                                     staging.buffers[slot].byte_add(chunk.read_range().1),
                                     chunk.nbytes,
                                     staging.stream,
                                 ),
                             )?;
-                            owner.driver.check(
+                            driver.check(
                                 "cuEventRecord",
-                                (owner.driver.event_record)(staging.events[slot], staging.stream),
+                                (driver.event_record)(staging.events[slot], staging.stream),
                             )?;
                         }
                         inflight.push_back((slot, index));
@@ -1986,9 +2043,9 @@ pub(super) unsafe fn load_device_plan(
                                     continue;
                                 }
                                 if *record_count == 1 && field.inner_count == 1 {
-                                    owner.driver.check(
+                                    driver.check(
                                         "cuMemcpyHtoDAsync_v2",
-                                        (owner.driver.upload_async)(
+                                        (driver.upload_async)(
                                             field.destination_base,
                                             staging.buffers[slot]
                                                 .byte_add(skip + field.source_offset),
@@ -2007,9 +2064,9 @@ pub(super) unsafe fn load_device_plan(
                                         field.nbytes,
                                         *record_count,
                                     );
-                                    owner.driver.check(
+                                    driver.check(
                                         "cuMemcpy2DAsync_v2",
-                                        (owner.driver.upload_2d_async)(&copy, staging.stream),
+                                        (driver.upload_2d_async)(&copy, staging.stream),
                                     )?;
                                 } else {
                                     for record in 0..*record_count {
@@ -2025,16 +2082,16 @@ pub(super) unsafe fn load_device_plan(
                                             field.nbytes,
                                             field.inner_count,
                                         );
-                                        owner.driver.check(
+                                        driver.check(
                                             "cuMemcpy2DAsync_v2",
-                                            (owner.driver.upload_2d_async)(&copy, staging.stream),
+                                            (driver.upload_2d_async)(&copy, staging.stream),
                                         )?;
                                     }
                                 }
                             }
-                            owner.driver.check(
+                            driver.check(
                                 "cuEventRecord",
-                                (owner.driver.event_record)(staging.events[slot], staging.stream),
+                                (driver.event_record)(staging.events[slot], staging.stream),
                             )?;
                         }
                         inflight.push_back((slot, index));
@@ -2047,9 +2104,9 @@ pub(super) unsafe fn load_device_plan(
                 let (slot, index) = inflight.pop_front().unwrap();
                 // SAFETY: Each event follows the upload that owns this slot.
                 unsafe {
-                    owner.driver.check(
+                    driver.check(
                         "cuEventSynchronize",
-                        (owner.driver.event_sync)(staging.events[slot]),
+                        (driver.event_sync)(staging.events[slot]),
                     )?;
                 }
                 (slot, index)
@@ -2065,9 +2122,11 @@ pub(super) unsafe fn load_device_plan(
         Ok(())
     })?;
     let mut peer_tables = HashSet::new();
-    for (alloc_index, flag) in peer_flagged.into_iter().enumerate() {
-        if flag.into_inner() {
-            peer_tables.insert(core.allocations[alloc_index].name.clone());
+    if let Some(core) = core {
+        for (alloc_index, flag) in peer_flagged.into_iter().enumerate() {
+            if flag.into_inner() {
+                peer_tables.insert(core.allocations[alloc_index].name.clone());
+            }
         }
     }
     Ok(peer_tables)

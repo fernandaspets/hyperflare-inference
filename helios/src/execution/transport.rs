@@ -1702,6 +1702,26 @@ impl GraphExecutor {
         }))
     }
 
+    /// Synchronize model and copy streams (and any Engram queue) while no frames are in flight.
+    pub(crate) fn synchronize_idle(&self) -> Result<()> {
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot synchronize streams while execution frames are outstanding",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        resources.model.synchronize().map_err(Error::drain)?;
+        resources.copy.synchronize().map_err(Error::drain)?;
+        if let Some(engram) = &resources.engram {
+            engram.drain().map_err(Error::drain)?;
+        }
+        Ok(())
+    }
+
     pub fn close(&mut self) -> Shutdown {
         if let Some(shutdown) = &self.shutdown {
             return shutdown.clone();

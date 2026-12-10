@@ -64,6 +64,10 @@ pub mod frame {
     pub const FETCH_FABRIC: u8 = 22;
     /// Live DOWNLOAD progress from a node that negotiated `download_progress`.
     pub const DOWNLOAD_PROGRESS: u8 = 23;
+    /// Pause serving and release GPU physical memory for a running rank-zero group.
+    pub const SLEEP: u8 = 24;
+    /// Remap GPU physical memory and resume serving for a sleeping rank-zero group.
+    pub const WAKE: u8 = 25;
 }
 
 pub fn hex(bytes: &[u8]) -> String {

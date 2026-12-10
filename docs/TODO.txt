@@ -277,3 +277,19 @@
     per-rank aligned occurrence and distinct-address counts. Close when both
     exports have run on four-GPU and eight-GPU hardware and the per-rank
     counts and printed per-kernel examples have been reviewed.
+
+[ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`, `flare orbit sleep`,
+    `flare orbit wake`) on a two-host physical RoCE RDMA deployment (verifying
+    that RDMA memory-region-backed allocations stay mapped across peer sleep
+    and wake and that post-wake collectives match pre-sleep output) and on
+    TP4 Level-1 sleep on a host with enough free DRAM to back up all four
+    ranks. Close when both configurations pass end-to-end on hardware.
+
+[ ] Support and qualify GPU sleep and wake on cores declaring
+    `Execution.async_transfers` (currently rejected with HTTP 400
+    `unsupported_feature` in `RankVmmState::validate_sleepable`). Requires
+    preserving `device_completions` monotonic state across wake and defining
+    how graph-owned `DEVICE_POOL` slot directories remain coherent when
+    `DEVICE_POOL` physical backing is unmapped and re-created. Close when
+    implemented, covered by conformance tests, and qualified on hardware with
+    an `Execution.async_transfers` core.

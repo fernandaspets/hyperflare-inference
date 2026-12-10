@@ -23,8 +23,9 @@ pub use ring::{
     FLAG_STREAM_WRITE_VALUE64, HEADER_BYTES, MAX_RING_CAPACITY, MIN_ALIGNMENT, MIN_RING_CAPACITY,
     NO_COMPLETION_SLOT, Opcode, Priority, TransferCommand, ValidatedCommand,
     completion_error_sentinel, decode_extent_directory, host_completions_offset,
-    required_control_bytes, resolve_pool_bytes, validate_channel_health, validate_command,
-    validate_control_layout, validate_extent_entry,
+    required_control_bytes, resolve_pool_bytes, validate_channel_health,
+    validate_channel_health_paused, validate_command, validate_control_layout,
+    validate_extent_entry,
 };
 pub use scheduler::{CompletionNotice, InflightDma, InflightIo, OpId, QueuedOp, TransferScheduler};
 #[cfg(feature = "runtime-core")]

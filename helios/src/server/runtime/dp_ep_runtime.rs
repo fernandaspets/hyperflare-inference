@@ -876,6 +876,38 @@ fn finish_narrow_escalation_to_wide(
     Ok(())
 }
 
+/// Builds a DP-EP rank worker with a detached admin command receiver and default awake sleep
+/// state. DP-EP runtimes run `run_dp_ep_rank` rather than `Worker::run`, and `ModelRuntime`
+/// rejects sleep, wake, and cache-reset admin calls with `AdmissionError::Feature` for DP-EP.
+fn new_dp_ep_worker<'a>(
+    config: &'a ModelConfig,
+    frontend: &'a crate::frontend::Frontend,
+    stop: &'a AtomicBool,
+    metrics: &'a super::super::metrics::Metrics,
+    scheduler: RequestScheduler,
+    receiver: mpsc::Receiver<Vec<Incoming>>,
+    queue_capacity: usize,
+) -> Worker<'a> {
+    let (_admin_tx, admin_rx) = mpsc::sync_channel(1);
+    Worker::new(
+        config,
+        frontend,
+        stop,
+        metrics,
+        scheduler,
+        receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        queue_capacity,
+    )
+}
+
+fn disabled_dp_ep_admin_tx() -> mpsc::SyncSender<super::AdminCommand> {
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(1);
+    admin_tx
+}
+
 /// Launches `world_size` independent per-rank worker threads sharing one [`DpEpCoordinator`].
 ///
 /// # Safety
@@ -1021,6 +1053,10 @@ pub(super) unsafe fn start_dp_ep_runtime(
         config,
         event_capacity,
         input_store: None,
+        admin_tx: disabled_dp_ep_admin_tx(),
+        sleep_controller: Arc::new(Mutex::new(None)),
+        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
         capacity,
         threads: Mutex::new(threads),
         shutdown: Mutex::new(None),
@@ -1330,7 +1366,7 @@ fn run_dp_ep_rank_thread(
             let (scheduler, dual_catalog_state) =
                 configure_dual_rank_scheduler(config, executor.manifest(), policy)?;
             let inputs = crate::model::Inputs::new(config, executor.manifest())?;
-            let mut worker = Worker::new(
+            let mut worker = new_dp_ep_worker(
                 config,
                 frontend,
                 stop,
@@ -5451,7 +5487,7 @@ mod tests {
             threads.push(thread::spawn(move || {
                 let scheduler =
                     configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
-                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 64);
+                let mut worker = new_dp_ep_worker(&cfg, &fe, &st, &m, scheduler, rx, 64);
                 worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
                 let mut backend = MockRankBackend::new(rank, man, &cfg, fab, target);
                 let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
@@ -5580,7 +5616,7 @@ mod tests {
             threads.push(thread::spawn(move || {
                 let scheduler =
                     configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
-                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 64);
+                let mut worker = new_dp_ep_worker(&cfg, &fe, &st, &m, scheduler, rx, 64);
                 worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
                 let mut backend = MockRankBackend::new(rank, man, &cfg, fab, vec![]);
                 let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
@@ -5680,7 +5716,7 @@ mod tests {
             threads.push(thread::spawn(move || {
                 let scheduler =
                     configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
-                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 16);
+                let mut worker = new_dp_ep_worker(&cfg, &fe, &st, &m, scheduler, rx, 16);
                 worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
                 let mut backend = MockRankBackend::new(rank, man, &cfg, fab, vec![]);
                 let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
@@ -5761,7 +5797,7 @@ mod tests {
             threads.push(thread::spawn(move || {
                 let scheduler =
                     configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
-                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 16);
+                let mut worker = new_dp_ep_worker(&cfg, &fe, &st, &m, scheduler, rx, 16);
                 worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
                 let mut backend = MockRankBackend::new(rank, man, &cfg, fab, target);
                 let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
@@ -6086,7 +6122,7 @@ mod tests {
             threads.push(thread::spawn(move || {
                 let scheduler =
                     configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
-                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 16);
+                let mut worker = new_dp_ep_worker(&cfg, &fe, &st, &m, scheduler, rx, 16);
                 worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
                 let mut backend = PreSubmitFailBackend {
                     rank,
@@ -6295,6 +6331,10 @@ mod tests {
             config: Arc::new(config),
             event_capacity: 16,
             input_store: None,
+            admin_tx: disabled_dp_ep_admin_tx(),
+            sleep_controller: Arc::new(Mutex::new(None)),
+            sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
             capacity: capacity.clone(),
             threads: Mutex::new(Vec::new()),
             shutdown: Mutex::new(Some(Shutdown {
@@ -6394,6 +6434,71 @@ mod tests {
     }
 
     #[test]
+    fn dp4_ep4_rejects_sleep_wake_and_cache_reset_as_unsupported_feature() {
+        let (config, manifest, _frontend) = dp_ep_test_config_and_manifest();
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let mut senders = Vec::new();
+        let mut _receivers = Vec::new();
+        for _ in 0..4 {
+            let (tx, rx) = mpsc::sync_channel(1);
+            senders.push(tx);
+            _receivers.push(rx);
+        }
+        let runtime = ModelRuntime {
+            ingress: RuntimeIngress::DpEp {
+                senders,
+                router,
+                coordinator,
+                dual_ingress: None,
+            },
+            stop: Arc::new(AtomicBool::new(false)),
+            healthy: Arc::new(AtomicBool::new(true)),
+            config: Arc::new(config),
+            event_capacity: 16,
+            input_store: None,
+            admin_tx: disabled_dp_ep_admin_tx(),
+            sleep_controller: Arc::new(Mutex::new(None)),
+            sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
+            capacity: Arc::new(tokio::sync::Semaphore::new(16)),
+            threads: Mutex::new(Vec::new()),
+            shutdown: Mutex::new(Some(Shutdown {
+                drained: true,
+                error: None,
+            })),
+            finished: Arc::new((Mutex::new(true), Condvar::new())),
+            metrics,
+        };
+        assert!(runtime.healthy());
+        assert!(!runtime.sleep_status().is_sleeping);
+        assert!(matches!(
+            runtime.validate_sleep(crate::execution::SleepLevel::Level1),
+            Err(Error::Admission(crate::AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            runtime.sleep(crate::execution::SleepLevel::Level1, Duration::from_secs(1)),
+            Err(Error::Admission(crate::AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            runtime.wake_up(),
+            Err(Error::Admission(crate::AdmissionError::Feature(_)))
+        ));
+        assert!(matches!(
+            runtime.reset_cache(),
+            Err(Error::Admission(crate::AdmissionError::Feature(_)))
+        ));
+        assert!(runtime.healthy());
+    }
+
+    #[test]
     fn dp4_ep4_rejects_prompt_logprobs_at_admission_without_partial_mutation() {
         let (config, manifest, _frontend) = dp_ep_test_config_and_manifest();
         let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
@@ -6425,6 +6530,10 @@ mod tests {
             config: Arc::new(config),
             event_capacity: 16,
             input_store: None,
+            admin_tx: disabled_dp_ep_admin_tx(),
+            sleep_controller: Arc::new(Mutex::new(None)),
+            sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
             capacity: capacity.clone(),
             threads: Mutex::new(Vec::new()),
             shutdown: Mutex::new(Some(Shutdown {
@@ -6620,7 +6729,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let (_tx, rx) = mpsc::sync_channel(4);
         let scheduler = configure_scheduler(&cfg2, &m2, PolicyConfig::default()).unwrap();
-        let mut worker = Worker::new(&cfg2, &fe2, &stop, &metrics, scheduler, rx, 4);
+        let mut worker = new_dp_ep_worker(&cfg2, &fe2, &stop, &metrics, scheduler, rx, 4);
         let mut inputs = crate::model::Inputs::new(&cfg2, &m2).unwrap();
         let decode_idx = m2
             .graphs
@@ -7057,7 +7166,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let (tx, rx) = mpsc::sync_channel(8);
         let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
         let router = Arc::new(DpRouter::new(4, config.limits.max_active));
         let p = plain_prompt(vec![65; 100], 8, None);
         let (_, guard) = router.route(&p.tokens);
@@ -7165,6 +7274,10 @@ mod tests {
                     config: Arc::clone(config),
                     event_capacity: 2,
                     input_store: None,
+                    admin_tx: disabled_dp_ep_admin_tx(),
+                    sleep_controller: Arc::new(Mutex::new(None)),
+                    sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+                    sleep_transitioning: Arc::new(AtomicBool::new(false)),
                     capacity: Arc::new(tokio::sync::Semaphore::new(CAPACITY)),
                     threads: Mutex::new(Vec::new()),
                     shutdown: Mutex::new(Some(Shutdown {
@@ -7415,7 +7528,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let (_tx, rx) = mpsc::sync_channel(8);
         let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-        let worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+        let worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
         let summary = crate::scheduler::DpEpReadySummary {
             ready_decode_lanes: 1,
             max_decode_width: 1,
@@ -7655,7 +7768,7 @@ mod tests {
             threads.push(thread::spawn(move || {
                 let scheduler =
                     configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
-                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 64);
+                let mut worker = new_dp_ep_worker(&cfg, &fe, &st, &m, scheduler, rx, 64);
                 worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
                 let mut backend = MockRankBackend::new(rank, man, &cfg, fab, Vec::new());
                 let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
@@ -7816,10 +7929,10 @@ mod tests {
         let mut peer_manifest = rank0_manifest.clone();
         let faulted = Arc::new(AtomicBool::new(true));
         let peer_faulted = faulted.clone();
-        rank0_manifest.async_transfers = Some(crate::execution::AsyncTransferHealth(Arc::new(
+        rank0_manifest.async_transfers = Some(crate::execution::AsyncTransferHealth::new(Arc::new(
             || Ok(()),
         )));
-        peer_manifest.async_transfers = Some(crate::execution::AsyncTransferHealth(Arc::new(
+        peer_manifest.async_transfers = Some(crate::execution::AsyncTransferHealth::new(Arc::new(
             move || {
                 if peer_faulted.load(Ordering::Acquire) {
                     Err(Error::execution(
@@ -7845,7 +7958,7 @@ mod tests {
             configure_scheduler(&config, &rank0_manifest, PolicyConfig::default()).unwrap();
         let stop = AtomicBool::new(false);
         let (_tx, rx) = mpsc::channel();
-        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 4);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 4);
         let fabric = Arc::new(MockEpFabric::new(4, 0));
         let mut backend = MockRankBackend::new(0, rank0_manifest, &config, fabric, Vec::new());
 
@@ -7915,7 +8028,7 @@ mod tests {
 
         let stop = AtomicBool::new(false);
         let (_tx0, rx0) = mpsc::channel();
-        let mut worker0 = Worker::new(
+        let mut worker0 = new_dp_ep_worker(
             &config,
             &frontend,
             &stop,
@@ -7951,7 +8064,7 @@ mod tests {
         );
 
         let (_tx1, rx1) = mpsc::channel();
-        let mut worker1 = Worker::new(
+        let mut worker1 = new_dp_ep_worker(
             &config,
             &frontend,
             &stop,
@@ -8024,7 +8137,7 @@ mod tests {
             threads.push(thread::spawn(move || {
                 let scheduler =
                     configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
-                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 64);
+                let mut worker = new_dp_ep_worker(&cfg, &fe, &st, &m, scheduler, rx, 64);
                 worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
                 let mut backend = MockRankBackend::new(rank, man, &cfg, fab, Vec::new());
                 let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
@@ -8251,7 +8364,7 @@ mod tests {
                 let (scheduler, dual_catalog_state) =
                     configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
                 let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
-                let mut worker = Worker::new(
+                let mut worker = new_dp_ep_worker(
                     &r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 32,
                 );
                 worker.inputs = Some(inputs);
@@ -8930,7 +9043,7 @@ mod tests {
         let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
         let (scheduler, dual_catalog_state) =
             configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 16);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 16);
         worker.inputs = Some(crate::model::Inputs::new(&config, &manifest).unwrap());
         worker.dual_catalog = dual_catalog_state;
 
@@ -9405,7 +9518,7 @@ mod tests {
                     configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())
                         .unwrap();
                 let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest).unwrap();
-                let mut worker = Worker::new(
+                let mut worker = new_dp_ep_worker(
                     &r_cfg,
                     &r_fe,
                     &r_stop,
@@ -9462,6 +9575,10 @@ mod tests {
             config,
             event_capacity: 256,
             input_store: None,
+            admin_tx: disabled_dp_ep_admin_tx(),
+            sleep_controller: Arc::new(Mutex::new(None)),
+            sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
             capacity,
             threads: Mutex::new(threads),
             shutdown: Mutex::new(None),
@@ -9686,7 +9803,7 @@ mod tests {
                 let (_tx, rx) = mpsc::sync_channel(8);
                 let (sched, dual_cat) =
                     configure_dual_rank_scheduler(&cfg, &mf, PolicyConfig::default()).unwrap();
-                let mut worker = Worker::new(&cfg, &fe, &stop, &m, sched, rx, 8);
+                let mut worker = new_dp_ep_worker(&cfg, &fe, &stop, &m, sched, rx, 8);
                 worker.dual_catalog = dual_cat;
                 worker.admit_narrow_item(rank, inc, None, &c).unwrap()
             }));
@@ -9824,7 +9941,7 @@ mod tests {
         let (_tx, rx) = mpsc::sync_channel(8);
         let (sched, dual_cat) =
             configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, sched, rx, 8);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, sched, rx, 8);
         worker.dual_catalog = dual_cat;
         let backend = MockRankBackend::new(
             0,
@@ -10172,7 +10289,7 @@ mod tests {
             let (_tx, rx) = mpsc::sync_channel(8);
             let (sched, dual_cat) =
                 configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-            let mut w = Worker::new(&config, &frontend, &stop, &metrics, sched, rx, 8);
+            let mut w = new_dp_ep_worker(&config, &frontend, &stop, &metrics, sched, rx, 8);
             w.dual_catalog = dual_cat;
             w.enqueue(vec![inc]);
             let _ = w.admit().unwrap();
@@ -10497,7 +10614,7 @@ mod tests {
                 }
                 let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
                 let mut worker =
-                    Worker::new(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 16);
+                    new_dp_ep_worker(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 16);
                 worker.inputs = Some(inputs);
                 worker.dual_catalog = dual_catalog_state;
                 r_fleet.update_worker(rank, &worker, r_coord.mode() == ExecutionMode::Narrow);
@@ -10644,7 +10761,7 @@ mod tests {
                 let (mut sched, dual_cat) =
                     configure_dual_rank_scheduler(&cfg, &mf, PolicyConfig::default()).unwrap();
                 sched.share_snapshot_pages(&aliases_r).unwrap();
-                let mut worker = Worker::new(&cfg, &fe, &stop, &m, sched, rx, 8);
+                let mut worker = new_dp_ep_worker(&cfg, &fe, &stop, &m, sched, rx, 8);
                 worker.inputs = Some(crate::model::Inputs::new(&cfg, &mf).unwrap());
                 worker.dual_catalog = dual_cat;
                 let local_fabric = Arc::new(MockEpFabric::new(1, 1024));
@@ -10811,7 +10928,7 @@ mod tests {
                     configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
                 scheduler.share_snapshot_pages(&r_aliases)?;
                 let mut worker =
-                    Worker::new(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 16);
+                    new_dp_ep_worker(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 16);
                 worker.inputs = Some(crate::model::Inputs::new(&r_cfg, &r_manifest)?);
                 worker.dual_catalog = dual_catalog_state;
                 let warm_fabric = Arc::new(MockEpFabric::new(1, 1024));
@@ -11112,7 +11229,7 @@ mod tests {
                         scheduler.share_snapshot_pages(&[0..16, 0..16, 0..16])?;
                     }
                     let mut worker =
-                        Worker::new(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 16);
+                        new_dp_ep_worker(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 16);
                     worker.inputs = Some(crate::model::Inputs::new(&r_cfg, &r_manifest)?);
                     worker.dual_catalog = dual_catalog_state;
                     r_fleet.update_worker(rank, &worker, r_coord.mode() == ExecutionMode::Narrow);
@@ -11274,7 +11391,7 @@ mod tests {
                 let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(4);
                 let (scheduler, dual_cat) =
                     configure_dual_rank_scheduler(&r_cfg, &r_mf, PolicyConfig::default()).unwrap();
-                let mut worker = Worker::new(&r_cfg, &r_fe, &stop, &r_metrics, scheduler, rx, 4);
+                let mut worker = new_dp_ep_worker(&r_cfg, &r_fe, &stop, &r_metrics, scheduler, rx, 4);
                 worker.inputs = Some(crate::model::Inputs::new(&r_cfg, &r_mf).unwrap());
                 worker.dual_catalog = dual_cat;
                 let prompt_len = if rank == 0 { 64 } else { 32 };
@@ -11358,7 +11475,7 @@ mod tests {
         let (mut scheduler, dual_cat) =
             configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
         scheduler.share_snapshot_pages(&[0..0, 5..8, 5..8, 5..8]).unwrap();
-        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
         worker.inputs = Some(crate::model::Inputs::new(&config, &manifest).unwrap());
         worker.dual_catalog = dual_cat;
         let local_fabric = Arc::new(MockEpFabric::new(1, 1024));
@@ -11527,7 +11644,7 @@ mod tests {
                     let scheduler =
                         configure_rank_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
                     let mut worker =
-                        Worker::new(&cfg, &fe, &st, &m, scheduler, rx, lanes_per_rank + 16);
+                        new_dp_ep_worker(&cfg, &fe, &st, &m, scheduler, rx, lanes_per_rank + 16);
                     worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
                     let mut backend = MockRankBackend::new(rank, man, &cfg, fab, vec![65, 66, 256]);
                     let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
@@ -12592,7 +12709,7 @@ mod tests {
                 let (scheduler, dual_catalog_state) =
                     configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
                 let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
-                let mut worker = Worker::new(
+                let mut worker = new_dp_ep_worker(
                     &r_cfg,
                     &r_fe,
                     &r_stop,
@@ -12778,7 +12895,7 @@ mod tests {
                 let scheduler =
                     configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
                 let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
-                let mut worker = Worker::new(
+                let mut worker = new_dp_ep_worker(
                     &r_cfg,
                     &r_fe,
                     &r_stop,
@@ -12952,7 +13069,7 @@ mod tests {
                 let scheduler =
                     configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
                 let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
-                let mut worker = Worker::new(
+                let mut worker = new_dp_ep_worker(
                     &r_cfg,
                     &r_fe,
                     &r_stop,
@@ -13078,7 +13195,7 @@ mod tests {
                 let scheduler =
                     configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
                 let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
-                let mut worker = Worker::new(
+                let mut worker = new_dp_ep_worker(
                     &r_cfg,
                     &r_fe,
                     &r_stop,

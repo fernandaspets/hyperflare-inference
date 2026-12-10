@@ -2043,6 +2043,12 @@ impl NativeModel {
                 options.pool_ram_limit.is_none(),
                 progress,
             )?;
+            model.initialize_vmm_sleep(
+                files.path(),
+                &cores,
+                device_plans,
+                &prepared.capacity_publication,
+            )?;
         }
         #[cfg(feature = "server")]
         {
@@ -2558,6 +2564,137 @@ impl NativeModel {
     /// Embedded per-rank GPU KV codec cubins loaded when `--lossless-kv-compression gpu` is active.
     pub fn gpu_codec_cubins(&self) -> &[std::sync::Arc<Vec<u8>>] {
         &self.gpu_codec_cubins
+    }
+
+    /// Build per-rank VMM sleep state and retain direct-I/O level-2 reload metadata.
+    fn initialize_vmm_sleep(
+        &mut self,
+        source_path: &std::path::Path,
+        cores: &[Core],
+        device_plans: Vec<super::payload::DeviceLoadPlan>,
+        capacity_publication: &super::memory::PendingCapacityPublication,
+    ) -> Result<()> {
+        for (idx, ((rank, core), mut device_plan)) in self
+            .ranks
+            .iter_mut()
+            .zip(cores.iter())
+            .zip(device_plans.into_iter())
+            .enumerate()
+        {
+            device_plan.rebind_to_direct()?;
+            let roce_counters = self
+                .roce
+                .get(idx)
+                .and_then(Option::as_ref)
+                .map(|spec| (spec.counters_address, spec.counters_bytes));
+            let mut pinned = HashSet::new();
+            let mut payload_backed = HashSet::new();
+            let mut zero_on_level2 = HashSet::new();
+            let mut relocations = Vec::new();
+            let mut tuning_output_spans = Vec::new();
+
+            if let Some(exec) = rank.execution.as_ref() {
+                let tuning_output_names: HashSet<&str> = exec
+                    .tuning_graphs
+                    .iter()
+                    .flat_map(|g| g.outputs.iter().map(String::as_str))
+                    .collect();
+                for buffer in &exec.buffers {
+                    let Some(reference) = buffer.reference.as_ref() else {
+                        continue;
+                    };
+                    let Some(storage) = rank.allocations.get(&reference.allocation) else {
+                        continue;
+                    };
+                    if !matches!(storage.memory, Memory::Device) {
+                        continue;
+                    }
+                    if buffer.name == "memory_capacity" {
+                        payload_backed.insert(reference.allocation.clone());
+                    }
+                    if tuning_output_names.contains(buffer.name.as_str()) {
+                        payload_backed.insert(reference.allocation.clone());
+                        let nbytes = super::protobuf::size(buffer.nbytes)?;
+                        let offset = super::protobuf::size(reference.offset)?;
+                        if nbytes > 0 && offset.saturating_add(nbytes) <= storage.nbytes {
+                            tuning_output_spans.push((storage.address + offset as u64, nbytes));
+                        }
+                    }
+                }
+            }
+
+            let capacity_target = capacity_publication
+                .targets
+                .get(idx)
+                .copied()
+                .map(|addr| (addr, capacity_publication.values));
+
+            for allocation in &core.allocations {
+                if !matches!(allocation.memory, Memory::Device) {
+                    continue;
+                }
+                let Some(storage) = rank.allocations.get(&allocation.name) else {
+                    continue;
+                };
+                if storage.nbytes == 0 {
+                    continue;
+                }
+                if let Some((c_addr, c_bytes)) = roce_counters
+                    && super::sleep::range_overlaps(
+                        storage.address,
+                        storage.nbytes as u64,
+                        c_addr,
+                        c_bytes,
+                    )
+                {
+                    pinned.insert(allocation.name.clone());
+                }
+                let stored = allocation
+                    .stored_bytes()
+                    .saturating_add(core.strided_destination_bytes(&allocation.name));
+                if stored > 0 || !allocation.relocations.is_empty() {
+                    payload_backed.insert(allocation.name.clone());
+                }
+                if stored < storage.nbytes {
+                    zero_on_level2.insert(allocation.name.clone());
+                }
+                for reloc in &allocation.relocations {
+                    let target_storage = &rank.allocations[&reloc.target.allocation];
+                    relocations.push(super::sleep::ResolvedDeviceRelocation {
+                        destination_address: storage.address + reloc.offset as u64,
+                        target_address: target_storage.address + reloc.target.offset as u64,
+                        kind: reloc.kind,
+                    });
+                }
+            }
+
+            let reload_plan = super::sleep::DeviceReloadPlan {
+                source_path: source_path.to_path_buf(),
+                device_plan,
+                relocations,
+                capacity_target,
+                tuning_output_spans,
+            };
+            let vmm = super::sleep::RankVmmState::from_rank(
+                rank,
+                &pinned,
+                &payload_backed,
+                &zero_on_level2,
+                Some(reload_plan),
+            );
+            rank.vmm_sleep = Some(std::sync::Arc::new(std::sync::Mutex::new(vmm)));
+        }
+        Ok(())
+    }
+
+    /// Return a domain-agnostic VMM sleep/wake controller bound weakly to this model's ranks.
+    pub fn sleep_controller(&self) -> std::sync::Arc<dyn crate::execution::SleepController> {
+        let ranks = self
+            .ranks
+            .iter()
+            .filter_map(|rank| rank.vmm_sleep.as_ref().map(std::sync::Arc::downgrade))
+            .collect();
+        super::sleep::ModelSleepController::new(ranks)
     }
 
     /// The RoCE transport local rank `rank` launches, if any.

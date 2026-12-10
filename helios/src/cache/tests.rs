@@ -2016,3 +2016,54 @@ fn bench_prefix_cache_bucket_index_vs_linear_scan_ab() {
     measure("shared_sys_hit", &shared_sys_hist);
     measure("cold_20k_miss", &cold_hist);
 }
+
+#[test]
+fn evict_all_unpinned_clears_idle_entries_and_preserves_pinned_branches() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 16, 16, 64).unwrap();
+    let pinned = cache
+        .publish_with_retention(
+            &history(2, 100),
+            &proposal(None, 128, &[1, 2], 1, 0),
+            RetentionRole::Endpoint,
+            1,
+        )
+        .unwrap()
+        .id();
+    let unpinned_parent = cache
+        .publish_with_retention(
+            &history(1, 200),
+            &proposal(None, 64, &[3], 2, 0),
+            RetentionRole::Endpoint,
+            2,
+        )
+        .unwrap()
+        .id();
+    let mut child_hist = history(1, 200);
+    child_hist.append(&[300; 64], &[]).unwrap();
+    let unpinned_child = cache
+        .publish_with_retention(
+            &child_hist,
+            &proposal(Some(unpinned_parent), 128, &[4], 3, 0),
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+    cache.pin(pinned).unwrap();
+
+    let report = cache.evict_all_unpinned();
+    assert_eq!(report.retired.len(), 2);
+    assert_eq!(report.pages_scheduled, 2);
+    assert!(cache.checkpoint(pinned).is_ok());
+    assert!(cache.checkpoint(unpinned_parent).is_err());
+    assert!(cache.checkpoint(unpinned_child).is_err());
+    assert_eq!(cache.stats().published_checkpoints, 1);
+    assert_eq!(cache.stats().cached_pages, 2);
+
+    cache.unpin(pinned).unwrap();
+    let second = cache.evict_all_unpinned();
+    assert_eq!(second.retired.len(), 1);
+    assert_eq!(second.pages_scheduled, 2);
+    assert_eq!(cache.stats().published_checkpoints, 0);
+    assert_eq!(cache.stats().cached_pages, 0);
+}

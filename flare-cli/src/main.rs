@@ -651,6 +651,15 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
         cli::OrbitCommand::Stop { cluster, group } => {
             controller.stop(cluster.as_deref(), group.as_deref())
         }
+        cli::OrbitCommand::Sleep {
+            cluster,
+            level,
+            timeout,
+            group,
+        } => controller.sleep(cluster.as_deref(), group.as_deref(), level, timeout),
+        cli::OrbitCommand::Wake { cluster, group } => {
+            controller.wake(cluster.as_deref(), group.as_deref())
+        }
         cli::OrbitCommand::Rm { group } => controller.remove(&group),
         cli::OrbitCommand::Forget { node } => controller.forget(&node),
         cli::OrbitCommand::Push(push) => controller.push(
@@ -714,10 +723,17 @@ fn serve_peer(
         "Serving rank {} of {} for rank zero at {address}",
         cluster.rank, cluster.world
     );
+    let sleep_controller = owner.sleep_controller();
     // SAFETY: The core owner and the transport stay live until rank zero confirms drain, and
     // are intentionally retained when it does not.
     let shutdown = unsafe {
-        flare_helios::execution::serve_rank(manifest, joined.streams, cluster.rank, cluster.world)
+        flare_helios::execution::serve_rank_with_sleep(
+            manifest,
+            joined.streams,
+            cluster.rank,
+            cluster.world,
+            Some(sleep_controller),
+        )
     };
     if !shutdown.drained {
         std::mem::forget(records);
@@ -802,6 +818,7 @@ fn serve(
     } {
         Ok(server) => {
             server.attach_async_transfers(owner.async_transfer_handles());
+            server.attach_sleep_controller(owner.sleep_controller());
             server
         }
         Err(error) => {

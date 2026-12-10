@@ -69,6 +69,10 @@ pub struct Hello {
     /// transport modes.
     #[serde(default)]
     pub roce_hairpin: bool,
+    /// The sender handles `frame::SLEEP` and `frame::WAKE` by forwarding authenticated requests to
+    /// rank zero's HTTP administration endpoints.
+    #[serde(default)]
+    pub sleep: bool,
 }
 
 impl Hello {
@@ -85,6 +89,17 @@ impl Hello {
         } else {
             Err(
                 "agent does not support Grant.roce_hairpin (--roce-ring / --roce-chain); update it with `flare agent install`"
+                    .into(),
+            )
+        }
+    }
+
+    pub fn require_sleep(&self) -> Result<(), Failure> {
+        if self.sleep {
+            Ok(())
+        } else {
+            Err(
+                "agent does not support sleep/wake (`frame::SLEEP` / `frame::WAKE`); update it with `flare agent install`"
                     .into(),
             )
         }
@@ -241,32 +256,43 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// The URL of rank zero's metrics endpoint for its last `--host` and `--port` options;
+fn option_value(args: &[String], name: &str) -> Option<String> {
+    args.iter().enumerate().rev().find_map(|(i, argument)| {
+        if argument == name {
+            args.get(i + 1).cloned()
+        } else {
+            argument
+                .strip_prefix(name)?
+                .strip_prefix('=')
+                .map(str::to_owned)
+        }
+    })
+}
+
+/// The base HTTP URL of rank zero for its last `--host` and `--port` options;
 /// a wildcard bind is reached through the loopback address.
-pub fn metrics_url(rank_zero: &[String]) -> String {
-    let option = |name: &str| {
-        rank_zero
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(i, argument)| {
-                if argument == name {
-                    rank_zero.get(i + 1).cloned()
-                } else {
-                    argument
-                        .strip_prefix(name)?
-                        .strip_prefix('=')
-                        .map(str::to_owned)
-                }
-            })
-    };
-    let host = match option("--host").as_deref() {
+pub fn base_url(rank_zero: &[String]) -> String {
+    let host = match option_value(rank_zero, "--host").as_deref() {
         None | Some("0.0.0.0") | Some("::") => "127.0.0.1".to_owned(),
         Some(host) if host.contains(':') => format!("[{host}]"),
         Some(host) => host.to_owned(),
     };
-    let port = option("--port").unwrap_or_else(|| "8000".into());
-    format!("http://{host}:{port}/metrics?format=json")
+    let port = option_value(rank_zero, "--port").unwrap_or_else(|| "8000".into());
+    format!("http://{host}:{port}")
+}
+
+/// The URL of rank zero's metrics endpoint for its last `--host` and `--port` options;
+/// a wildcard bind is reached through the loopback address.
+pub fn metrics_url(rank_zero: &[String]) -> String {
+    format!("{}/metrics?format=json", base_url(rank_zero))
+}
+
+fn api_key_file(rank_zero: &[String]) -> Option<PathBuf> {
+    option_value(rank_zero, "--api-key-file").map(PathBuf::from)
+}
+
+fn config_file(rank_zero: &[String]) -> Option<PathBuf> {
+    option_value(rank_zero, "--config").map(PathBuf::from)
 }
 
 /// Free bytes on the filesystem holding `path`.
@@ -370,6 +396,12 @@ pub struct Group {
     exited: AtomicBool,
     /// Rank zero's metrics URL, derived from its HTTP bind options; None for a peer rank.
     pub metrics_url: Option<String>,
+    /// Rank zero's base HTTP URL for administration calls; None for a peer rank.
+    pub api_url: Option<String>,
+    /// Optional `--api-key-file` passed to rank zero for authenticating administration calls.
+    api_key_file: Option<PathBuf>,
+    /// Optional `--config` passed to rank zero for resolving host-configured API keys.
+    config_file: Option<PathBuf>,
     started: Instant,
     log: Mutex<Log>,
     /// The latest metrics document scraped from the rank, with the Unix millisecond it was read.
@@ -1118,6 +1150,7 @@ impl Agent {
             executable: Some(self.executable.clone()),
             download_progress: true,
             roce_hairpin: true,
+            sleep: true,
         })
     }
 
@@ -1441,6 +1474,14 @@ fn session(
             frame::STOP => {
                 let request = json_body(&mut session, length)?;
                 stop(agent, &request)
+            }
+            frame::SLEEP => {
+                let request = json_body(&mut session, length)?;
+                sleep_group(agent, &request)
+            }
+            frame::WAKE => {
+                let request = json_body(&mut session, length)?;
+                wake_group(agent, &request)
             }
             frame::REMOVE => {
                 let request = json_body(&mut session, length)?;
@@ -2429,6 +2470,13 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         reap: Mutex::new(()),
         exited: AtomicBool::new(false),
         metrics_url: (rank == 0).then(|| metrics_url(&grant.rank_zero)),
+        api_url: (rank == 0).then(|| base_url(&grant.rank_zero)),
+        api_key_file: (rank == 0)
+            .then(|| api_key_file(&grant.rank_zero))
+            .flatten(),
+        config_file: (rank == 0)
+            .then(|| config_file(&grant.rank_zero))
+            .flatten(),
         started: Instant::now(),
         metrics: Mutex::new(None),
         log: Mutex::new(Log {
@@ -2571,6 +2619,105 @@ fn stream_group(session: &mut Session, group: &Group) -> Result<(), Failure> {
             }
         }
     }
+}
+
+fn resolve_group_api_key(group: &Group) -> Result<Option<String>, Failure> {
+    let home = super::home();
+    let config_path = group
+        .config_file
+        .as_deref()
+        .map(|path| crate::config::expand(&home, path))
+        .unwrap_or_else(|| home.join(".config/flare/config.toml"));
+    let config = crate::config::Configuration::load(&config_path, group.config_file.is_some())?;
+    let key = config.api_key(group.api_key_file.as_deref())?;
+    Ok((!key.is_empty()).then_some(key))
+}
+
+fn post_rank_zero_admin(
+    group: &Group,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Vec<u8>, Failure> {
+    if !group.running() {
+        return Err(format!("group {} rank {} is not running", group.id, group.rank).into());
+    }
+    let Some(base) = group.api_url.as_deref() else {
+        return Err(format!(
+            "group {} rank {} is not rank 0; send administration requests to rank 0",
+            group.id, group.rank
+        )
+        .into());
+    };
+    let url = format!("{base}{path}");
+    let api_key = resolve_group_api_key(group)?;
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut request = client.post(&url).header("Content-Type", "application/json");
+    if let Some(key) = api_key {
+        request = request.header("Authorization", &format!("Bearer {key}"));
+    }
+    let mut response = request
+        .send(serde_json::to_vec(body)?)
+        .map_err(|error| format!("POST {url}: {error}"))?;
+    let status = response.status().as_u16();
+    let bytes = response
+        .body_mut()
+        .read_to_vec()
+        .map_err(|error| format!("POST {url} response read failed: {error}"))?;
+    if (200..300).contains(&status) {
+        return Ok(bytes);
+    }
+    let detail = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).trim().to_owned());
+    Err(format!("POST {url} returned HTTP {status}: {detail}").into())
+}
+
+fn sleep_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
+    let group = named_group(agent, request)?;
+    let level = request
+        .get("level")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    if level != 1 && level != 2 {
+        return Err(format!("invalid sleep level {level}: expected 1 or 2").into());
+    }
+    let timeout_seconds = request
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(30);
+    if !(1..=3600).contains(&timeout_seconds) {
+        return Err(
+            format!("invalid timeout_seconds {timeout_seconds}: expected 1..=3600").into(),
+        );
+    }
+    // Allow drain timeout plus time to back up weights to host RAM and unmap VMM allocations.
+    let http_timeout = Duration::from_secs(timeout_seconds.saturating_add(300));
+    post_rank_zero_admin(
+        &group,
+        "/v1/sleep",
+        &json!({
+            "level": level,
+            "timeout_seconds": timeout_seconds,
+        }),
+        http_timeout,
+    )
+}
+
+fn wake_group(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
+    let group = named_group(agent, request)?;
+    // Level-2 wake reloads weights from local core files before returning.
+    post_rank_zero_admin(&group, "/v1/wake_up", &json!({}), Duration::from_secs(600))
 }
 
 fn stop(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
@@ -3105,6 +3252,7 @@ pub mod tests {
             executable: None,
             download_progress: true,
             roce_hairpin: true,
+            sleep: true,
         }
     }
 
@@ -3944,6 +4092,9 @@ pub mod tests {
             reap: Mutex::new(()),
             exited: AtomicBool::new(false),
             metrics_url: None,
+            api_url: None,
+            api_key_file: None,
+            config_file: None,
             started,
             log: Mutex::new(Log {
                 lines: VecDeque::new(),
@@ -5766,5 +5917,150 @@ exit 0
             .unwrap()
             .expect("verified metadata");
         assert!(!tp_meta.dp_ep);
+    }
+
+    #[test]
+    fn sleep_capability_is_negotiated_within_protocol_seven() {
+        let harness = harness(97);
+        let hello = harness.agent.hello().unwrap();
+        assert!(hello.sleep);
+        hello.require_sleep().unwrap();
+        let mut value = serde_json::to_value(&hello).unwrap();
+        value.as_object_mut().unwrap().remove("sleep");
+        let legacy: Hello = serde_json::from_value(value).unwrap();
+        assert!(!legacy.sleep);
+        let err = legacy.require_sleep().unwrap_err().to_string();
+        assert!(err.contains("sleep/wake"), "{err}");
+    }
+
+    #[test]
+    fn agent_forwards_sleep_and_wake_to_rank_zero_with_bearer_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let recorded_thread = recorded.clone();
+        let server = thread::spawn(move || {
+            for response_body in [
+                (
+                    "200 OK",
+                    r#"{"is_sleeping":true,"level":2,"reclaimed_bytes":1073741824,"host_backup_bytes":0,"elapsed_ms":12}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"is_sleeping":false,"level":null,"restored_bytes":1073741824,"elapsed_ms":8}"#,
+                ),
+                (
+                    "409 Conflict",
+                    r#"{"error":{"message":"in-flight requests did not drain"}}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut auth = String::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(val) = lower.strip_prefix("content-length:") {
+                        content_len = val.trim().parse().unwrap_or(0);
+                    }
+                    if lower.starts_with("authorization:") {
+                        auth = line.split_once(':').unwrap().1.trim().to_owned();
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                recorded_thread.lock().unwrap().push((
+                    request_line.trim().to_owned(),
+                    auth,
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
+                let reply = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.0,
+                    response_body.1.len(),
+                    response_body.1
+                );
+                use std::io::Write;
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let harness = harness(98);
+        let key_file = harness.temp.path().join("api.key");
+        fs::write(&key_file, "orbit-secret-token\n").unwrap();
+        let group = Arc::new(Group {
+            id: "grp-sleep".into(),
+            name: "sleep-test".into(),
+            rank: 0,
+            core: "model.safetensors".into(),
+            gpus: Vec::new(),
+            pid: 0,
+            reap: Mutex::new(()),
+            exited: AtomicBool::new(false),
+            metrics_url: None,
+            api_url: Some(format!("http://{addr}")),
+            api_key_file: Some(key_file),
+            config_file: None,
+            started: Instant::now(),
+            log: Mutex::new(Log {
+                lines: VecDeque::new(),
+                bytes: 0,
+                exit: None,
+                subscribers: Vec::new(),
+                pins: None,
+                core_lease: None,
+                staging_lease: None,
+            }),
+            metrics: Mutex::new(None),
+        });
+        harness.agent.groups.lock().unwrap().push(group);
+
+        let mut session = pair_accept_first(&harness);
+        let slept: Value = serde_json::from_slice(
+            &session
+                .request(
+                    frame::SLEEP,
+                    &json!({"group": "grp-sleep", "level": 2, "timeout_seconds": 45}),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(slept["is_sleeping"], true);
+        assert_eq!(slept["level"], 2);
+
+        let woken: Value = serde_json::from_slice(
+            &session
+                .request(frame::WAKE, &json!({"group": "grp-sleep"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(woken["is_sleeping"], false);
+        assert_eq!(woken["restored_bytes"], 1073741824);
+
+        let err = session
+            .request(frame::SLEEP, &json!({"group": "grp-sleep", "level": 1}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("409") && err.contains("did not drain"), "{err}");
+
+        server.join().unwrap();
+        let seen = recorded.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].0.starts_with("POST /v1/sleep "), "{:?}", seen[0]);
+        assert_eq!(seen[0].1, "Bearer orbit-secret-token");
+        let body0: Value = serde_json::from_str(&seen[0].2).unwrap();
+        assert_eq!(body0["level"], 2);
+        assert_eq!(body0["timeout_seconds"], 45);
+        assert!(seen[1].0.starts_with("POST /v1/wake_up "), "{:?}", seen[1]);
+        assert_eq!(seen[1].1, "Bearer orbit-secret-token");
     }
 }

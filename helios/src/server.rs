@@ -35,8 +35,11 @@ pub use config::Bootstrap;
 pub(crate) use config::{PreloadedFrontend, preload_frontend};
 pub use dashboard::view;
 pub use metrics::Snapshot;
-pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt};
-pub use crate::execution::{PersistentWorkerSnapshot, WorkerState};
+pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
+pub use crate::execution::{
+    CacheResetReport, PersistentWorkerSnapshot, SleepController, SleepLevel, SleepOutcome,
+    SleepStatus, WakeOutcome, WorkerState,
+};
 
 /// Read-only JSON payload served by `GET /v1/worker`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -178,7 +181,11 @@ struct HttpState {
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
+    /// True only when `sleep_handler` paused admission, so `wake_up_handler` never overrides
+    /// an explicit operator `Server::pause_admission()`.
+    sleep_paused_admission: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
+    admin_lock: Arc<tokio::sync::Mutex<()>>,
 }
 /// Distinguishes one server start from another; the standard hasher's keys are random.
 fn run_id() -> u64 {
@@ -339,7 +346,9 @@ impl Server {
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
             shutdown_tx: shutdown_watch_tx,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -478,6 +487,18 @@ impl Server {
     ) {
         self.model.attach_async_transfers(channels);
     }
+    /// Attach a VMM sleep/wake controller owned by the loaded model.
+    pub fn attach_sleep_controller(&self, controller: Arc<dyn SleepController>) {
+        self.model.attach_sleep_controller(controller);
+    }
+    /// Current VMM sleep state.
+    pub fn sleep_status(&self) -> SleepStatus {
+        self.model.sleep_status()
+    }
+    /// Evict all unpinned GPU prefix-cache checkpoints and notify any attached host store.
+    pub fn reset_cache(&self) -> Result<CacheResetReport> {
+        self.model.reset_cache()
+    }
     pub fn snapshot(&self) -> ServerSnapshot {
         let accepting = *self.state.accepting.lock().unwrap_or_else(|e| e.into_inner());
         let healthy = self.healthy();
@@ -498,27 +519,45 @@ impl Server {
     }
     /// Rejects subsequent HTTP generation requests while admitted responses finish.
     pub fn pause_admission(&self) {
-        *self.state.accepting.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let mut accepting = self.state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+        self.state
+            .sleep_paused_admission
+            .store(false, Ordering::Release);
+        *accepting = false;
     }
     pub fn resume_admission(&self) {
         let mut accepting = self.state.accepting.lock().unwrap_or_else(|e| e.into_inner());
-        if self.healthy() && !self.state.ingress_slots.is_closed() {
-            *accepting = true;
+        if !self.healthy() || self.state.ingress_slots.is_closed() {
+            self.state
+                .sleep_paused_admission
+                .store(false, Ordering::Release);
+            return;
         }
+        if self.model.sleep_or_transitioning() {
+            // Defer reopening HTTP admission until the sleep lifecycle returns to awake.
+            self.state
+                .sleep_paused_admission
+                .store(true, Ordering::Release);
+            return;
+        }
+        self.state
+            .sleep_paused_admission
+            .store(false, Ordering::Release);
+        *accepting = true;
     }
     /// Waits for HTTP preparation and response owners after admission is paused.
     /// A timed-out wait leaves the server paused and permits resuming admission.
     pub fn wait_for_requests(&self, timeout: Duration) -> bool {
         let started = Instant::now();
         loop {
-            {
-                let accepting = self.state.accepting.lock().unwrap_or_else(|e| e.into_inner());
-                if *accepting { return false; }
-                if self.state.ingress_slots.available_permits() == self.state.ingress_capacity {
-                    return true;
-                }
+            match ingress_drain_poll(&self.state) {
+                Some(true) => return true,
+                None => return false,
+                Some(false) => {}
             }
-            if !self.healthy() || started.elapsed() >= timeout { return false; }
+            if !self.healthy() || started.elapsed() >= timeout {
+                return false;
+            }
             thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())));
         }
     }
@@ -613,6 +652,9 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         )
         .route("/v1/systemone", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
+        .route("/v1/wake_up", post(wake_up_handler))
+        .route("/v1/cache/reset", post(cache_reset_handler))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
@@ -622,13 +664,271 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
 }
 
 async fn health(State(state): State<Arc<HttpState>>) -> Response {
-    if state.model.healthy() {
-        Json(json!({"status":"ok"})).into_response()
-    } else {
-        error(
+    if !state.model.healthy() {
+        return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "prepared model runtime is unavailable",
-        )
+        );
+    }
+    let sleep = state.model.sleep_status();
+    if sleep.is_sleeping {
+        Json(json!({"status": "sleeping", "level": sleep.level})).into_response()
+    } else {
+        Json(json!({"status": "ok"})).into_response()
+    }
+}
+
+const DEFAULT_SLEEP_TIMEOUT_SECS: u64 = 30;
+const MAX_SLEEP_TIMEOUT_SECS: u64 = 3600;
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SleepRequestBody {
+    level: Option<u8>,
+    timeout_seconds: Option<u64>,
+}
+
+fn parse_sleep_params(
+    query: Option<&str>,
+    body: &[u8],
+) -> std::result::Result<(SleepLevel, Duration), String> {
+    let mut query_level: Option<u8> = None;
+    let mut query_timeout: Option<u64> = None;
+    if let Some(query) = query {
+        for pair in query.split('&').filter(|s| !s.is_empty()) {
+            let (key, val) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("malformed query parameter {pair:?}"))?;
+            match key {
+                "level" => {
+                    let parsed = val
+                        .parse::<u8>()
+                        .map_err(|_| format!("invalid sleep level {val:?}"))?;
+                    query_level = Some(parsed);
+                }
+                "timeout_seconds" => {
+                    let parsed = val
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid timeout_seconds {val:?}"))?;
+                    query_timeout = Some(parsed);
+                }
+                other => return Err(format!("unknown query parameter {other:?}")),
+            }
+        }
+    }
+    let body_req: SleepRequestBody = if body.iter().all(u8::is_ascii_whitespace) {
+        SleepRequestBody::default()
+    } else {
+        serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?
+    };
+    if let (Some(q), Some(b)) = (query_level, body_req.level)
+        && q != b
+    {
+        return Err(format!(
+            "conflicting sleep level between query ({q}) and body ({b})"
+        ));
+    }
+    if let (Some(q), Some(b)) = (query_timeout, body_req.timeout_seconds)
+        && q != b
+    {
+        return Err(format!(
+            "conflicting timeout_seconds between query ({q}) and body ({b})"
+        ));
+    }
+    let raw_level = query_level.or(body_req.level).unwrap_or(1);
+    let level = SleepLevel::from_u8(raw_level).map_err(|e| e.to_string())?;
+    let timeout_secs = query_timeout
+        .or(body_req.timeout_seconds)
+        .unwrap_or(DEFAULT_SLEEP_TIMEOUT_SECS);
+    if !(1..=MAX_SLEEP_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err(format!(
+            "timeout_seconds must be between 1 and {MAX_SLEEP_TIMEOUT_SECS}"
+        ));
+    }
+    Ok((level, Duration::from_secs(timeout_secs)))
+}
+
+/// Poll whether paused HTTP ingress has drained:
+/// - `None`: admission was resumed while waiting (abort drain).
+/// - `Some(true)`: all ingress permits are free.
+/// - `Some(false)`: at least one HTTP generation request is still active.
+fn ingress_drain_poll(state: &HttpState) -> Option<bool> {
+    let accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+    if *accepting {
+        return None;
+    }
+    Some(state.ingress_slots.available_permits() == state.ingress_capacity)
+}
+
+async fn wait_for_ingress_drain(state: &HttpState, timeout: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        match ingress_drain_poll(state) {
+            Some(true) => return true,
+            None => return false,
+            Some(false) => {}
+        }
+        if !state.model.healthy() || started.elapsed() >= timeout {
+            return false;
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        tokio::time::sleep(Duration::from_millis(10).min(remaining)).await;
+    }
+}
+
+fn restore_sleep_paused_admission(state: &HttpState) {
+    let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+    if state
+        .sleep_paused_admission
+        .swap(false, Ordering::AcqRel)
+        && state.model.healthy()
+        && !state.ingress_slots.is_closed()
+        && !state.model.sleep_or_transitioning()
+    {
+        *accepting = true;
+    }
+}
+
+async fn sleep_status_handler(State(state): State<Arc<HttpState>>) -> Response {
+    if !state.model.healthy() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared model runtime is unavailable",
+        );
+    }
+    Json(state.model.sleep_status()).into_response()
+}
+
+async fn sleep_handler(
+    State(state): State<Arc<HttpState>>,
+    uri: Uri,
+    body: axum::body::Bytes,
+) -> Response {
+    let (level, timeout) = match parse_sleep_params(uri.query(), &body) {
+        Ok(parsed) => parsed,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
+    let _admin = state.admin_lock.lock().await;
+    if let Err(err) = state.model.validate_sleep(level) {
+        return error(status(&err), err);
+    }
+    let started = Instant::now();
+    let already_sleeping = state.model.sleep_status().is_sleeping;
+    if !already_sleeping {
+        let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+        if *accepting {
+            *accepting = false;
+            state.sleep_paused_admission.store(true, Ordering::Release);
+        }
+    }
+    if !already_sleeping && !wait_for_ingress_drain(&state, timeout).await {
+        restore_sleep_paused_admission(&state);
+        return error(
+            StatusCode::CONFLICT,
+            "timed out waiting for active requests to finish before sleep",
+        );
+    }
+    let remaining = timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1));
+    let model = state.model.clone();
+    let result = tokio::task::spawn_blocking(move || model.sleep(level, remaining)).await;
+    match result {
+        Ok(Ok(report)) => Json(json!({
+            "is_sleeping": true,
+            "level": report.level,
+            "reclaimed_bytes": report.reclaimed_bytes,
+            "kept_mapped_bytes": report.kept_mapped_bytes,
+            "host_backup_bytes": report.host_backup_bytes,
+            "evicted_checkpoints": report.evicted_checkpoints,
+            "evicted_pages": report.evicted_pages,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+        }))
+        .into_response(),
+        Ok(Err(err)) => {
+            if !state.model.sleep_status().is_sleeping {
+                restore_sleep_paused_admission(&state);
+            }
+            error(status(&err), err)
+        }
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "sleep task panicked before completion",
+        ),
+    }
+}
+
+async fn wake_up_handler(
+    State(state): State<Arc<HttpState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !body.iter().all(u8::is_ascii_whitespace) {
+        let parsed: std::result::Result<serde_json::Map<String, Value>, _> =
+            serde_json::from_slice(&body);
+        if let Err(err) = parsed {
+            return error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}"));
+        }
+    }
+    let _admin = state.admin_lock.lock().await;
+    if !state.model.healthy() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared model runtime is unavailable",
+        );
+    }
+    let started = Instant::now();
+    let model = state.model.clone();
+    let result = tokio::task::spawn_blocking(move || model.wake_up()).await;
+    match result {
+        Ok(Ok(report)) => {
+            restore_sleep_paused_admission(&state);
+            Json(json!({
+                "is_sleeping": false,
+                "level": Value::Null,
+                "restored_bytes": report.restored_bytes,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => error(status(&err), err),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "wake task panicked before completion",
+        ),
+    }
+}
+
+async fn cache_reset_handler(
+    State(state): State<Arc<HttpState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !body.iter().all(u8::is_ascii_whitespace) {
+        let parsed: std::result::Result<serde_json::Map<String, Value>, _> =
+            serde_json::from_slice(&body);
+        if let Err(err) = parsed {
+            return error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}"));
+        }
+    }
+    let _admin = state.admin_lock.lock().await;
+    if !state.model.healthy() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared model runtime is unavailable",
+        );
+    }
+    let model = state.model.clone();
+    match tokio::task::spawn_blocking(move || model.reset_cache()).await {
+        Ok(Ok(report)) => Json(json!({
+            "reset": true,
+            "evicted_checkpoints": report.evicted_checkpoints,
+            "evicted_pages": report.evicted_pages,
+            "evicted_snapshots": report.evicted_snapshots,
+            "remaining_checkpoints": report.remaining_checkpoints,
+        }))
+        .into_response(),
+        Ok(Err(err)) => error(status(&err), err),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cache reset task panicked before completion",
+        ),
     }
 }
 async fn worker_telemetry(State(state): State<Arc<HttpState>>) -> Response {
@@ -759,6 +1059,7 @@ fn status(failure: &Error) -> StatusCode {
         Error::Admission(AdmissionError::Capacity(_) | AdmissionError::Unavailable(_)) => {
             StatusCode::SERVICE_UNAVAILABLE
         }
+        Error::Admission(AdmissionError::Conflict(_)) => StatusCode::CONFLICT,
         Error::Admission(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -768,6 +1069,7 @@ fn error_code(failure: &Error) -> &'static str {
     match failure {
         Error::Admission(AdmissionError::Capacity(_)) => "capacity_exhausted",
         Error::Admission(AdmissionError::Unavailable(_)) => "server_unavailable",
+        Error::Admission(AdmissionError::Conflict(_)) => "conflict",
         Error::Admission(AdmissionError::Context(_)) => "context_length_exceeded",
         Error::Admission(AdmissionError::Feature(_)) => "unsupported_feature",
         Error::Admission(AdmissionError::Grammar(_)) => "invalid_grammar",
@@ -834,10 +1136,14 @@ fn admit_generation(
     }
     match acquire_ingress(&state.accepting, &state.ingress_slots) {
         Ok(permit) => Ok(Arc::new(permit)),
-        Err(IngressRejection::Paused) => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "HTTP admission is paused".into(),
-        )),
+        Err(IngressRejection::Paused) => {
+            let message = if state.model.sleep_status().is_sleeping {
+                "server is sleeping"
+            } else {
+                "HTTP admission is paused"
+            };
+            Err((StatusCode::SERVICE_UNAVAILABLE, message.into()))
+        }
         Err(IngressRejection::Full) => {
             let mut message = format!(
                 "native HTTP admission is full: {} requests are active or queued",
@@ -1465,5 +1771,23 @@ mod observation_tests {
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn parse_sleep_params_rejects_conflicting_level_and_timeout_seconds() {
+        let err = parse_sleep_params(Some("level=1"), br#"{"level":2}"#).unwrap_err();
+        assert!(err.contains("conflicting sleep level"), "{err}");
+
+        let err = parse_sleep_params(Some("timeout_seconds=10"), br#"{"timeout_seconds":20}"#)
+            .unwrap_err();
+        assert!(err.contains("conflicting timeout_seconds"), "{err}");
+
+        let (level, timeout) = parse_sleep_params(
+            Some("level=2&timeout_seconds=45"),
+            br#"{"level":2,"timeout_seconds":45}"#,
+        )
+        .unwrap();
+        assert_eq!(level, SleepLevel::Level2);
+        assert_eq!(timeout, Duration::from_secs(45));
     }
 }

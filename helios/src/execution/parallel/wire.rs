@@ -24,8 +24,21 @@ pub(super) const PREPARE_MORE: u8 = 10;
 pub(super) const TUNE: u8 = 11;
 pub(super) const TUNED: u8 = 12;
 pub(super) const STARTED: u8 = 13;
+pub(super) const SLEEP: u8 = 14;
+pub(super) const SLEPT: u8 = 15;
+pub(super) const WAKE: u8 = 16;
+pub(super) const WOKEN: u8 = 17;
+/// Sub-operations carried in the first byte of a `SLEEP` frame payload.
+pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
+pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
+/// Status byte carried in `SLEPT` and `WOKEN` replies.
+pub(super) const REPLY_OK: u8 = 0;
+pub(super) const REPLY_RECOVERABLE_INVALID: u8 = 1;
+pub(super) const REPLY_RECOVERABLE_CAPACITY: u8 = 2;
 const MAX_PACKET: usize = 64 * 1024 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const SLEEP_TIMEOUT_PAD: Duration = Duration::from_secs(300);
+pub(super) const WAKE_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Worker, message)
@@ -121,7 +134,16 @@ impl Channel {
     }
 
     pub fn receive(&mut self, expected: u8) -> Result<Vec<u8>> {
-        let (tag, data) = self.wait(false)?;
+        self.receive_with_timeout(expected, TIMEOUT)
+    }
+
+    pub fn receive_with_timeout(&mut self, expected: u8, timeout: Duration) -> Result<Vec<u8>> {
+        let timeout = timeout.max(Duration::from_secs(1));
+        self.stream.set_read_timeout(Some(timeout)).map_err(io)?;
+        let message = self.poll();
+        let _ = self.stream.set_read_timeout(Some(TIMEOUT));
+        let (tag, data) =
+            message?.ok_or_else(|| invalid("tensor-parallel control deadline expired"))?;
         if tag != expected {
             return Err(invalid(format!(
                 "expected rank message {expected}, received {tag}"
@@ -183,7 +205,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(super) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        6,
+        7,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,

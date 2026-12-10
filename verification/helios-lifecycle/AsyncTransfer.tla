@@ -240,6 +240,18 @@ FinishDrainFail(before, after) ==
     /\ before.phase = DRAINING
     /\ after = WithRelease([before EXCEPT !.phase = FAILED_DRAIN])
 
+FinishPauseOk(before, after) ==
+    /\ before.phase = DRAINING
+    /\ before.inDemIo = 0 /\ before.inBgIo = 0
+    /\ before.inDemDma = 0 /\ before.inBgDma = 0
+    /\ before.inD2h = 0
+    /\ before.unflushedIo = 0
+    /\ before.faultedDma = 0 /\ before.hwSignaledFaulted = 0
+    /\ before.faultedD2h = 0 /\ before.hwSignaledFaultedD2h = 0
+    /\ before.bgBInIo = 0 /\ before.bgBQDma = 0 /\ before.bgBInDma = 0
+    /\ before.freeBounce = BounceSlots
+    /\ after = WithRelease([before EXCEPT !.phase = IDLE])
+
 Step(before, after) ==
     \/ Start(before, after)
     \/ Enqueue(before, after)
@@ -256,6 +268,7 @@ Step(before, after) ==
     \/ DispatchD2h(before, after)
     \/ CompleteD2h(before, after)
     \/ MarkD2hFaulted(before, after)
+    \/ FinishPauseOk(before, after)
 
 Next == Step(state, state') \/ UNCHANGED state
 
@@ -292,6 +305,20 @@ FailedDrainRetainsResourcesAt(st) ==
 
 StoppedHasZeroInflightAt(st) ==
     st.phase = STOPPED =>
+        /\ st.inDemIo = 0 /\ st.inBgIo = 0
+        /\ st.inDemDma = 0 /\ st.inBgDma = 0
+        /\ st.inD2h = 0
+        /\ st.unflushedIo = 0
+        /\ st.faultedDma = 0
+        /\ st.hwSignaledFaulted = 0
+        /\ st.faultedD2h = 0
+        /\ st.hwSignaledFaultedD2h = 0
+        /\ st.qIo = 0 /\ st.qDma = 0 /\ st.qD2h = 0
+        /\ st.bgBInIo = 0 /\ st.bgBQDma = 0 /\ st.bgBInDma = 0
+        /\ st.freeBounce = BounceSlots
+
+IdleHasZeroInflightAt(st) ==
+    st.phase = IDLE =>
         /\ st.inDemIo = 0 /\ st.inBgIo = 0
         /\ st.inDemDma = 0 /\ st.inBgDma = 0
         /\ st.inD2h = 0
@@ -355,6 +382,7 @@ ObservedSafe(st) ==
     /\ NoUnmapWhileInflightAt(st)
     /\ FailedDrainRetainsResourcesAt(st)
     /\ StoppedHasZeroInflightAt(st)
+    /\ IdleHasZeroInflightAt(st)
     /\ BoundedHardwareDepthAt(st)
     /\ BounceSlotConservationAt(st)
     /\ BgBounceBoundedAt(st)
@@ -368,6 +396,7 @@ TypeOK == WellTyped(state)
 NoUnmapWhileInflight == NoUnmapWhileInflightAt(state)
 FailedDrainRetainsResources == FailedDrainRetainsResourcesAt(state)
 StoppedHasZeroInflight == StoppedHasZeroInflightAt(state)
+IdleHasZeroInflight == IdleHasZeroInflightAt(state)
 BoundedHardwareDepth == BoundedHardwareDepthAt(state)
 BounceSlotConservation == BounceSlotConservationAt(state)
 BgBounceBounded == BgBounceBoundedAt(state)
@@ -428,6 +457,7 @@ ActionMatches(before, kind, after) ==
     \/ /\ kind = 13 /\ DispatchD2h(before, after)
     \/ /\ kind = 14 /\ CompleteD2h(before, after)
     \/ /\ kind = 15 /\ MarkD2hFaulted(before, after)
+    \/ /\ kind = 16 /\ FinishPauseOk(before, after)
 
 AllowedEdge(edge) ==
     LET before == ObservedState(edge[1])

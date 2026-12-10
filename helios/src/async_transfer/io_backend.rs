@@ -256,7 +256,7 @@ pub mod linux_uring {
 
     impl IoBackend for IoUringBackend {
         fn bind_worker_thread(&mut self) -> io::Result<()> {
-            if !self.expected.is_empty() || !self.fixed_bufs.is_empty() {
+            if !self.expected.is_empty() {
                 return Ok(());
             }
             if let Some(ring) = Self::build_worker_ring() {
@@ -267,6 +267,7 @@ pub mod linux_uring {
                 };
                 self.ring = ring;
                 self.registered_files = registered_files;
+                self.fixed_bufs.clear();
             }
             Ok(())
         }
@@ -710,5 +711,79 @@ mod tests {
         assert_eq!(done.len(), 2);
         assert!(done.iter().all(|c| c.ok));
         assert_eq!(buf, payload);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn io_uring_rebind_across_worker_threads_re_registers_buffers_and_reads() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let path = std::env::temp_dir().join(format!(
+            "flare_io_uring_rebind_test_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let payload: Vec<u8> = (0..8192usize)
+            .map(|i| (i.wrapping_mul(53).wrapping_add(7) & 0xff) as u8)
+            .collect();
+        {
+            let mut f = File::create(&path).expect("create test file");
+            f.write_all(&payload).expect("write test payload");
+            f.sync_all().expect("sync test file");
+        }
+        let f = File::open(&path).expect("open test file");
+        let backend = IoUringBackend::new(vec![f]).expect("create io_uring backend");
+
+        let run_on_thread = |mut backend: IoUringBackend, op_base: u64| {
+            std::thread::spawn(move || {
+                backend
+                    .bind_worker_thread()
+                    .expect("bind worker thread ring");
+                let mut buf = vec![0u8; 8192];
+                unsafe {
+                    backend
+                        .register_buffers(&[(buf.as_mut_ptr(), buf.len())])
+                        .expect("register fixed buffer on bound worker thread");
+                    backend
+                        .submit_read(op_base, 0, 0, buf.as_mut_ptr(), 4096)
+                        .expect("submit first read");
+                    backend
+                        .submit_read(op_base + 1, 0, 4096, buf.as_mut_ptr().add(4096), 4096)
+                        .expect("submit second read");
+                }
+                backend.flush().expect("flush reads");
+                let mut done: Vec<IoCompletion> = Vec::new();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while done.len() < 2 && Instant::now() < deadline {
+                    backend
+                        .poll_completions(&mut done)
+                        .expect("poll completions");
+                    if done.len() < 2 {
+                        std::thread::yield_now();
+                    }
+                }
+                (backend, done, buf)
+            })
+            .join()
+            .expect("worker thread join")
+        };
+
+        // Thread 1 binds a SINGLE_ISSUER | DEFER_TASKRUN ring, registers fixed buffers, and reads.
+        let (backend, done1, buf1) = run_on_thread(backend, 100);
+        assert_eq!(done1.len(), 2);
+        assert!(done1.iter().all(|c| c.ok));
+        assert_eq!(buf1, payload);
+
+        // Thread 2 simulates AsyncTransferRuntime::pause() -> start(): must rebuild the ring and
+        // re-register fixed buffers instead of hitting -EEXIST on Thread 1's SINGLE_ISSUER ring.
+        let (_backend, done2, buf2) = run_on_thread(backend, 200);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(done2.len(), 2);
+        assert!(done2.iter().all(|c| c.ok));
+        assert_eq!(buf2, payload);
     }
 }

@@ -20,6 +20,10 @@ pub mod rendezvous;
 pub mod roce;
 pub mod roce_proxy;
 pub mod roce_fabric;
+mod sleep;
+pub use sleep::{
+    CacheResetReport, SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome,
+};
 mod threaded;
 mod watchdog;
 pub use rank_stream::RankStream;
@@ -29,7 +33,7 @@ mod transport;
 pub(crate) use transport::decode_frame_records;
 pub(crate) use transport::validate_speculative_survival;
 mod worker;
-pub use parallel::{TensorParallelExecutor, serve_rank};
+pub use parallel::{TensorParallelExecutor, serve_rank, serve_rank_with_sleep};
 pub(crate) use ranks::RankExecutor;
 pub use transport::{
     CompletionRecord, ExecutionTiming, FrameCompletion, GraphExecutor, PromptLogprobs, TokenLogprobs,

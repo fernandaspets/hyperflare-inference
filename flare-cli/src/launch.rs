@@ -394,6 +394,7 @@ mod tests {
                         executable: Some("/bin/true".into()),
                         download_progress: true,
                         roce_hairpin: false,
+                        sleep: false,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;

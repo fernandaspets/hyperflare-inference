@@ -7,7 +7,8 @@
 //! Direct scheduler execution on one CUDA rank or a coordinated rank group.
 
 use super::{
-    ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, TensorParallelExecutor, Upload,
+    ExecutionManifest, FrameCompletion, GraphExecutor, RankStream, SleepLevel, SleepOutcome,
+    TensorParallelExecutor, Upload, WakeOutcome,
 };
 use crate::{Result, Shutdown, cache::Fence, offload::PeerGraphLeases};
 
@@ -123,6 +124,53 @@ impl RankExecutorInner {
             Self::Local(executor) => executor.is_poisoned(),
             Self::Parallel(executor) => executor.is_poisoned(),
             Self::Threaded(executor) => executor.is_poisoned(),
+        }
+    }
+
+    fn synchronize_idle(&self) -> Result<()> {
+        match self {
+            Self::Local(executor) => executor.synchronize_idle(),
+            Self::Parallel(executor) => executor.synchronize_idle(),
+            Self::Threaded(executor) => executor.synchronize_idle(),
+        }
+    }
+
+    fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(()),
+            Self::Parallel(executor) => executor.validate_peers_sleep(level),
+        }
+    }
+
+    fn sleep_peers(
+        &mut self,
+        level: SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<SleepOutcome>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor.sleep_peers(level, timeout).map(Some),
+        }
+    }
+
+    fn downgrade_peers(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<SleepOutcome>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor.downgrade_peers(timeout).map(Some),
+        }
+    }
+
+    fn wake_peers(
+        &mut self,
+        current_level: SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<WakeOutcome>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor.wake_peers(current_level, timeout).map(Some),
         }
     }
 
@@ -273,6 +321,42 @@ impl RankExecutor {
     #[cfg(feature = "server")]
     pub(crate) fn set_offload_background_urgent(&self, urgent: bool) {
         self.leases.set_background_urgent(urgent);
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn synchronize_idle(&self) -> Result<()> {
+        self.inner.synchronize_idle()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+        self.inner.validate_peers_sleep(level)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn sleep_peers(
+        &mut self,
+        level: SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<SleepOutcome>> {
+        self.inner.sleep_peers(level, timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn downgrade_peers(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<Option<SleepOutcome>> {
+        self.inner.downgrade_peers(timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn wake_peers(
+        &mut self,
+        current_level: SleepLevel,
+        timeout: std::time::Duration,
+    ) -> Result<Option<WakeOutcome>> {
+        self.inner.wake_peers(current_level, timeout)
     }
 
     pub(crate) fn close(&mut self) -> Shutdown {

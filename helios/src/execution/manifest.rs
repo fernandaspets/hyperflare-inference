@@ -504,7 +504,35 @@ impl std::fmt::Debug for CollectiveHealth {
 /// Per-rank health check for prepared `AsyncTransfer` channels: any latched fatal transfer fault
 /// or unexpected channel stop invalidates startup tuning, graph submission, and frame completions.
 #[derive(Clone)]
-pub struct AsyncTransferHealth(pub std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>);
+pub struct AsyncTransferHealth {
+    check: std::sync::Arc<dyn Fn(bool) -> crate::Result<()> + Send + Sync>,
+}
+
+impl AsyncTransferHealth {
+    /// Construct a health check whose closure receives `allow_paused`: `false` during awake
+    /// serving (requiring `Running`), `true` during sleep or sleep/wake transitions (allowing
+    /// `Idle` / `Draining` while still failing on fatal faults, `Stopped`, or `FailedDrain`).
+    pub fn with_pause_mode(
+        check: std::sync::Arc<dyn Fn(bool) -> crate::Result<()> + Send + Sync>,
+    ) -> Self {
+        Self { check }
+    }
+
+    /// Construct a health check that runs the same predicate in awake and paused modes.
+    pub fn new(check: std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>) -> Self {
+        Self {
+            check: std::sync::Arc::new(move |_allow_paused| check()),
+        }
+    }
+
+    pub fn check(&self) -> crate::Result<()> {
+        (self.check)(false)
+    }
+
+    pub fn check_allowing_paused(&self) -> crate::Result<()> {
+        (self.check)(true)
+    }
+}
 
 impl std::fmt::Debug for AsyncTransferHealth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -755,7 +783,7 @@ impl ExecutionManifest {
     /// Verify that every `AsyncTransfer` channel owned by this rank remains healthy and running.
     pub fn check_async_transfers(&self) -> Result<()> {
         if let Some(health) = &self.async_transfers {
-            (health.0)()?;
+            health.check()?;
         }
         Ok(())
     }
