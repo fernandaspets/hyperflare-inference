@@ -6401,6 +6401,98 @@ mod tests {
     }
 
     #[test]
+    fn dp4_ep4_dual_mode_narrow_prefix_consensus_retargets_greatest_common_ancestor() {
+        let (config, manifest, frontend) = dual_catalog_fixture(2);
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(config, manifest, frontend, fabric.clone(), Vec::new());
+
+        // 1. Warm a shared 45-token system prompt in Narrow mode so all 4 ranks cache it.
+        let shared_system: Vec<u32> = (0..45).map(|i| 80 + (i % 20)).collect();
+        let (inc_sys, s_sys) =
+            make_dual_incoming(plain_prompt(shared_system.clone(), 2, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_sys]).unwrap();
+        coordinator.wake_all();
+        let (toks_sys, _, _, _) = drain_generation(s_sys);
+        assert_eq!(toks_sys.len(), 2);
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 2. Burst 4 requests (> narrow_lanes = 2) into Wide mode where prompt 0 extends
+        //    `shared_system` by 35 tokens (total 80). Only ONE rank caches the 80-token
+        //    endpoint while all 4 ranks still retain the 45-token system-prompt ancestor.
+        let mut extended_prompt = shared_system.clone();
+        extended_prompt.extend((0..35).map(|i| 130 + (i % 25)));
+        let mut batch = Vec::new();
+        let mut streams = Vec::new();
+        for idx in 0..4u32 {
+            let prompt = if idx == 0 {
+                extended_prompt.clone()
+            } else {
+                (0..40).map(|i| 40 + idx * 7 + (i % 15)).collect()
+            };
+            let (inc, stream) = make_dual_incoming(plain_prompt(prompt, 2, None), metrics.clone());
+            batch.push(inc);
+            streams.push(stream);
+        }
+        dual_ingress.try_enqueue(batch).unwrap();
+        coordinator.wake_all();
+        for s in streams {
+            let (toks, _, _, _) = drain_generation(s);
+            assert_eq!(toks.len(), 2);
+        }
+        for _ in 0..200 {
+            if coordinator.mode() == ExecutionMode::Narrow {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 3. Replay `extended_prompt` in Narrow mode: 1 rank matches [45, 80] while 3 peers
+        //    match [45]. Narrow consensus must retarget the deeper rank down to the greatest
+        //    common resident prefix (45) and Restore in lockstep instead of discarding all 45
+        //    tokens and running cold prefill from 0.
+        fabric.clear_launches();
+        let (inc_replay, s_replay) = make_dual_incoming(
+            plain_prompt(extended_prompt.clone(), 2, None),
+            metrics.clone(),
+        );
+        dual_ingress.try_enqueue(vec![inc_replay]).unwrap();
+        coordinator.wake_all();
+        let (toks_replay, reused_replay, _, _) = drain_generation(s_replay);
+        assert_eq!(toks_replay.len(), 2);
+        assert_eq!(
+            reused_replay, 45,
+            "Narrow admission must restore the shared 45-token ancestor instead of falling back cold"
+        );
+        assert!(
+            fabric
+                .launches()
+                .iter()
+                .any(|(_, _, kind, _, _)| *kind == GraphKind::Restore),
+            "expected lockstep Restore on the shared 45-token ancestor"
+        );
+
+        // 4. Now all 4 ranks cached the full 80-token prompt; a subsequent Narrow replay hits 80.
+        let (inc_full, s_full) =
+            make_dual_incoming(plain_prompt(extended_prompt, 2, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![inc_full]).unwrap();
+        coordinator.wake_all();
+        let (toks_full, reused_full, _, _) = drain_generation(s_full);
+        assert_eq!(toks_full.len(), 2);
+        assert_eq!(reused_full, 80);
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
     fn dp4_ep4_dual_mode_midflight_zero_copy_narrow_to_wide_burst_and_wide_to_narrow_reentry() {
         let (config, manifest, frontend) = dual_catalog_fixture(2);
         let config = Arc::new(config);
