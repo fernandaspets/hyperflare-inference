@@ -763,8 +763,13 @@ pub(super) unsafe fn start_dp_ep_runtime(
         .checked_mul(world_size)
         .ok_or("DP-EP fleet active slot capacity overflow")?;
     let dual_catalog = catalog.is_dual_catalog();
+    let wide_decode_buckets = catalog.wide_decode_batch_capacities();
     let coordinator = Arc::new(DpEpCoordinator::new(catalog));
-    let router = Arc::new(DpRouter::new(world_size, config.limits.max_active));
+    let router = Arc::new(DpRouter::with_batch_capacities(
+        world_size,
+        config.limits.max_active,
+        wide_decode_buckets,
+    ));
     let dual_queue_cap = queue_capacity.saturating_add(fleet_slots);
     let dual_ingress =
         dual_catalog.then(|| Arc::new(DualModeIngress::new(router.clone(), world_size, dual_queue_cap)));

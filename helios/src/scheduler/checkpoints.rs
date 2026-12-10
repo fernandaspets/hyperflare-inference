@@ -225,9 +225,14 @@ impl RequestScheduler {
             .iter()
             .map(|&capacity| {
                 // Prefill dispatch retains measured costs after expiry; aging alone
-                // does not make its predicted work unknown.
-                let prefill = self.costs.prefill_predictor(kind, capacity);
+                // does not make its predicted work unknown. Prefer same-capacity solo
+                // siblings (preserving affine partial-fill and history slopes) before
+                // falling back to measured packed prefill peers so packed-only workloads
+                // still price prompt-endpoint and terminal captures.
+                let solo_prefill = self.costs.prefill_predictor(kind, capacity);
                 if !has_terminal_catalog {
+                    let prefill = solo_prefill
+                        .or_else(|| self.costs.packed_prefill_predictor(kind, capacity));
                     return PrefillCatalogCost {
                         capacity,
                         has_terminal: false,
@@ -236,9 +241,22 @@ impl RequestScheduler {
                     };
                 }
                 let has_terminal = self.terminal_prefill_catalog.binary_search(&capacity).is_ok();
-                let terminal = if has_terminal {
+                let solo_terminal = if has_terminal {
                     self.costs
                         .prefill_predictor(GraphKind::TerminalPrefill, capacity)
+                } else {
+                    None
+                };
+                let prefill = solo_prefill
+                    .or(solo_terminal)
+                    .or_else(|| self.costs.packed_prefill_predictor(kind, capacity));
+                let terminal = if has_terminal {
+                    solo_terminal
+                        .or(solo_prefill)
+                        .or_else(|| {
+                            self.costs
+                                .packed_prefill_predictor(GraphKind::TerminalPrefill, capacity)
+                        })
                         .or(prefill)
                 } else {
                     prefill
@@ -5802,5 +5820,172 @@ mod tests {
             "dropping an unconsumed checkpoint_capture must refund its reserved copy_ns"
         );
         assert_eq!(scheduler.free_snapshots.len(), free_before);
+    }
+
+    #[test]
+    fn packed_prefill_measurement_prices_prompt_endpoint_and_terminal_captures_without_solo_prefill() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        let caps = [128usize, 256, 512];
+        scheduler.prefill_graphs(&caps).unwrap();
+        scheduler.terminal_prefill_graphs(&caps).unwrap();
+        let mut graphs = super::super::tests::duration_graphs(2);
+        let template = graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Prefill)
+            .cloned()
+            .unwrap();
+        for &cap in &caps {
+            let mut tg = template.clone();
+            tg.name = format!("terminal-prefill-{cap}");
+            tg.kind = GraphKind::TerminalPrefill;
+            tg.batch_capacity = 1;
+            tg.token_capacity = cap;
+            tg.packed_token_capacity = 0;
+            graphs.push(tg);
+        }
+        let mut packed = template;
+        packed.name = "terminal-packed-prefill-b64-p512".to_owned();
+        packed.kind = GraphKind::TerminalPrefill;
+        packed.batch_capacity = 64;
+        packed.token_capacity = 512;
+        packed.packed_token_capacity = 512;
+        graphs.push(packed);
+        scheduler.graph_durations(&graphs).unwrap();
+        // Measure ONLY packed TerminalPrefill(B=64, P=512) and Snapshot(1); every solo
+        // batch=1 Prefill and TerminalPrefill entry remains unmeasured (0 ns).
+        scheduler.costs.set_measured(
+            &ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::TerminalPrefill,
+                batch_capacity: 64,
+                token_capacity: 512,
+                packed_token_capacity: 512,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: false,
+            },
+            160_000_000,
+        );
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 200_000);
+        assert!(scheduler.costs.prefill_predictor(GraphKind::Prefill, 128).is_none());
+        assert!(scheduler.costs.prefill_predictor(GraphKind::TerminalPrefill, 512).is_none());
+
+        let mut spec = super::super::tests::spec(1500, 16);
+        spec.message_boundaries = vec![1024];
+        let handle = scheduler.admit(spec).unwrap();
+        let (selected, unknown, budget) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(!unknown, "packed prefill measurement must eliminate unknown_cost skips");
+        assert!(!budget);
+        assert!(selected.initial_prefill_ns.is_some());
+        assert!(
+            selected
+                .cuts
+                .iter()
+                .any(|cut| cut.endpoint == 1500 && cut.role == RetentionRole::Endpoint),
+            "exact prompt Endpoint must be scheduled when packed prefill is measured: {:?}",
+            selected.cuts
+        );
+
+        // Terminal EOS capture must also succeed with 0 unknown_cost skips.
+        {
+            let req = scheduler.request_mut(handle).unwrap();
+            req.consumed_tokens = 1516;
+            req.checkpoints.productive_decode_ns = 20_000_000;
+        }
+        let terminal_snap = scheduler
+            .allocate_terminal_capture(handle)
+            .unwrap()
+            .expect("terminal EOS capture must succeed after packed prefill measurement");
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 0);
+        scheduler.release_snapshot(terminal_snap);
+    }
+
+    #[test]
+    fn solo_sibling_precedes_packed_prefill_predictor_for_both_prefill_and_terminal() {
+        let make_dual_scheduler = || {
+            let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+            let caps = [256usize, 512];
+            scheduler.prefill_graphs(&caps).unwrap();
+            scheduler.terminal_prefill_graphs(&caps).unwrap();
+            let mut graphs = super::super::tests::duration_graphs(2);
+            let template = graphs
+                .iter()
+                .find(|g| g.kind == GraphKind::Prefill)
+                .cloned()
+                .unwrap();
+            for &cap in &caps {
+                let mut tg = template.clone();
+                tg.name = format!("terminal-prefill-{cap}");
+                tg.kind = GraphKind::TerminalPrefill;
+                tg.batch_capacity = 1;
+                tg.token_capacity = cap;
+                tg.packed_token_capacity = 0;
+                graphs.push(tg);
+            }
+            let mut packed_p = template.clone();
+            packed_p.name = "packed-prefill-b4-p512".to_owned();
+            packed_p.kind = GraphKind::Prefill;
+            packed_p.batch_capacity = 4;
+            packed_p.token_capacity = 512;
+            packed_p.packed_token_capacity = 512;
+            graphs.push(packed_p);
+            let mut packed_t = template;
+            packed_t.name = "packed-tprefill-b4-p512".to_owned();
+            packed_t.kind = GraphKind::TerminalPrefill;
+            packed_t.batch_capacity = 4;
+            packed_t.token_capacity = 512;
+            packed_t.packed_token_capacity = 512;
+            graphs.push(packed_t);
+            scheduler.graph_durations(&graphs).unwrap();
+            scheduler
+        };
+        let measure_step =
+            |scheduler: &mut RequestScheduler, kind: GraphKind, batch: usize, cap: usize, packed: usize, ns: u64| {
+                scheduler.costs.set_measured(
+                    &ScheduledStep {
+                        draft_tokens: 0,
+                        kind,
+                        batch_capacity: batch,
+                        token_capacity: cap,
+                        packed_token_capacity: packed,
+                        mixed: None,
+                        lanes: vec![],
+                        requires_feedback: false,
+                    },
+                    ns,
+                );
+            };
+
+        // Case 1: Solo TerminalPrefill(256) measured (11ms) alongside a slower packed
+        // Prefill(batch=4, 512) (80ms). Same-capacity solo TerminalPrefill must take precedence
+        // for `non_terminal` over `packed_prefill_predictor`.
+        let mut s_term = make_dual_scheduler();
+        measure_step(&mut s_term, GraphKind::Decode, 1, 1, 0, 2_000_000);
+        measure_step(&mut s_term, GraphKind::TerminalPrefill, 1, 256, 0, 11_000_000);
+        measure_step(&mut s_term, GraphKind::Prefill, 4, 512, 512, 80_000_000);
+        let costs_term = s_term.prefill_catalog_costs_for(false);
+        let c256 = costs_term.iter().find(|c| c.capacity == 256).unwrap();
+        assert_eq!(
+            c256.non_terminal.unwrap().predict(256, 0),
+            11_000_000,
+            "solo TerminalPrefill must precede packed Prefill predictor for non_terminal"
+        );
+        assert_eq!(c256.terminal.unwrap().predict(256, 0), 11_000_000);
+
+        // Case 2: Solo Prefill(256) measured (13ms) alongside packed TerminalPrefill(batch=4, 512)
+        // (80ms). Same-capacity solo Prefill must take precedence for `terminal`.
+        let mut s_pref = make_dual_scheduler();
+        measure_step(&mut s_pref, GraphKind::Decode, 1, 1, 0, 2_000_000);
+        measure_step(&mut s_pref, GraphKind::Prefill, 1, 256, 0, 13_000_000);
+        measure_step(&mut s_pref, GraphKind::TerminalPrefill, 4, 512, 512, 80_000_000);
+        let costs_pref = s_pref.prefill_catalog_costs_for(false);
+        let c256_p = costs_pref.iter().find(|c| c.capacity == 256).unwrap();
+        assert_eq!(c256_p.non_terminal.unwrap().predict(256, 0), 13_000_000);
+        assert_eq!(
+            c256_p.terminal.unwrap().predict(256, 0),
+            13_000_000,
+            "solo Prefill must precede packed TerminalPrefill predictor for terminal"
+        );
     }
 }
