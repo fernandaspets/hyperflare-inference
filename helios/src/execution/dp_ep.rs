@@ -2251,6 +2251,50 @@ fn elect_prefill_winner(
         .map(|(rank, _, _, pf)| (rank, pf))
 }
 
+fn should_homogenize_full_fleet_packed_prefill(
+    catalog: &DpEpCatalog,
+    win_prefill: PrefillProposal,
+    prefill_candidates: &[(usize, PrefillProposal)],
+    actions: &[Option<DpEpRankAction>],
+) -> bool {
+    if !win_prefill.packed || win_prefill.lanes <= 1 || prefill_candidates.len() != actions.len() {
+        return false;
+    }
+    let win_info = catalog.graph(win_prefill.graph_index);
+    if !win_info.packed_prefill {
+        return false;
+    }
+    let mut should_promote = false;
+    for &(r, pf) in prefill_candidates {
+        if !pf.packed {
+            return false;
+        }
+        let info = catalog.graph(pf.graph_index);
+        if !info.packed_prefill
+            || info.kind != win_info.kind
+            || info.batch_capacity > win_info.batch_capacity
+            || info.packed_token_capacity > win_info.packed_token_capacity
+            || info.token_capacity > win_info.token_capacity
+            || u128::from(win_info.packed_token_capacity as u64)
+                * u128::from(info.batch_capacity as u64)
+                < u128::from(info.packed_token_capacity as u64)
+                    * u128::from(win_info.batch_capacity as u64)
+        {
+            return false;
+        }
+        if pf.graph_index != win_prefill.graph_index {
+            let strictly_smaller = info.batch_capacity < win_info.batch_capacity
+                || info.packed_token_capacity < win_info.packed_token_capacity;
+            let saturated =
+                pf.lanes >= info.batch_capacity || pf.work_tokens >= info.packed_token_capacity;
+            if actions[r].is_none() || (strictly_smaller && saturated) {
+                should_promote = true;
+            }
+        }
+    }
+    should_promote
+}
+
 fn try_decide_hetero_prefill_wave(
     catalog: &DpEpCatalog,
     proposals: &[DpEpRankProposal],
@@ -2307,7 +2351,7 @@ fn try_decide_hetero_prefill_wave(
         )
     });
     let mut hetero_prefill_tokens = 0usize;
-    for (r, pf) in prefill_candidates {
+    for &(r, pf) in &prefill_candidates {
         let toks = pf.work_tokens.max(1);
         if toks <= remaining {
             actions[r] = Some(DpEpRankAction::Prefill {
@@ -2336,6 +2380,21 @@ fn try_decide_hetero_prefill_wave(
         if homog_prefill_tokens > hetero_prefill_tokens {
             return None;
         }
+    }
+
+    // Full-fleet packed homogenization: when every rank offers a same-kind packed
+    // prefill within `win_prefill`'s shape and at least one peer is capacity-saturated
+    // on a narrower shape (or parked by `ep_hetero_recv_tokens`), running mixed packed
+    // graphs in `Hetero` makes every rank pay `win_prefill`'s full collective MoE wave
+    // duration while retiring fewer lanes on the narrower peers. Promote to `Homogeneous`
+    // so every rank upgrades to `win_prefill`'s wider packed shape in lockstep.
+    if should_homogenize_full_fleet_packed_prefill(
+        catalog,
+        win_prefill,
+        &prefill_candidates,
+        &actions,
+    ) {
+        return None;
     }
 
     // Pass 2 (`FullMainOnly` only): overlap decode riders on unassigned sibling ranks.
@@ -8126,5 +8185,294 @@ mod tests {
                 assert!(matches!(action, DpEpSplitVerifyAction::ZeroLive { .. }));
             }
         }
+    }
+
+    #[test]
+    fn full_fleet_saturated_packed_prefill_promotes_to_homogeneous_winner() {
+        let mut manifest = dp_ep_manifest();
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill16x2048",
+            GraphKind::TerminalPrefill,
+            16,
+            2048,
+            2048,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill32x4096",
+            GraphKind::TerminalPrefill,
+            32,
+            4096,
+            4096,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "packed_prefill16x2048",
+            GraphKind::Prefill,
+            16,
+            2048,
+            2048,
+            0,
+        ));
+        manifest
+            .graphs
+            .push(graph("decode4", GraphKind::Decode, 4, 1, 0, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 4096,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let tp16 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_packed_prefill16x2048")
+            .unwrap();
+        let tp32 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_packed_prefill32x4096")
+            .unwrap();
+        let p16 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "packed_prefill16x2048")
+            .unwrap();
+        let single_tp = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_prefill256")
+            .unwrap();
+        let decode_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Decode)
+            .unwrap();
+
+        // 1. Rank 0 proposes 32x4096 while ranks 1..3 are batch-saturated on 16x2048 (16/16 lanes):
+        //    must promote to Homogeneous(32x4096) so every rank drains 32 lanes in lockstep.
+        let saturated_mixed = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp32,
+                    lanes: 32,
+                    work_tokens: 992,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 496,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 496,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 496,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &saturated_mixed, false),
+            DpEpWaveDecision::Homogeneous { graph_index: tp32 },
+            "full-fleet saturated narrower packed peers must promote to Homogeneous winner"
+        );
+
+        // 2. Unsaturated narrower peers (6/16 lanes, < 2048 tokens) stay Hetero to avoid
+        //    padding small tails into 32x4096 when no extra lanes can be retired.
+        let unsaturated_mixed = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp32,
+                    lanes: 32,
+                    work_tokens: 992,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 6,
+                    work_tokens: 186,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 6,
+                    work_tokens: 186,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 6,
+                    work_tokens: 186,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &unsaturated_mixed, false),
+            DpEpWaveDecision::Hetero { .. }
+        ));
+
+        // 3. Partial fleet (rank 3 decoding) must stay Hetero so the decode rider is preserved.
+        let mut with_decode_rider = saturated_mixed.clone();
+        with_decode_rider[3] = DpEpRankProposal {
+            decode: Some(DecodeProposal {
+                graph_index: decode_idx,
+                lanes: 4,
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &with_decode_rider, false),
+            DpEpWaveDecision::Hetero { ref actions, .. }
+                if matches!(actions[3], DpEpRankAction::Decode { .. })
+        ));
+
+        // 4. Mixed GraphKind (TerminalPrefill winner + non-terminal Prefill peer) stays Hetero.
+        let mut mixed_kind = saturated_mixed.clone();
+        mixed_kind[3].prefill = Some(PrefillProposal {
+            graph_index: p16,
+            lanes: 16,
+            work_tokens: 512,
+            packed: true,
+        });
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &mixed_kind, false),
+            DpEpWaveDecision::Hetero { .. }
+        ));
+
+        // 5. Non-packed single-lane peer (e.g. vision or prompt_logprobs) stays Hetero.
+        let mut with_single = saturated_mixed.clone();
+        with_single[3].prefill = Some(PrefillProposal {
+            graph_index: single_tp,
+            lanes: 1,
+            work_tokens: 31,
+            packed: false,
+        });
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &with_single, false),
+            DpEpWaveDecision::Hetero { .. }
+        ));
+
+        // 6. Narrower winner (16x2048 with higher work_tokens than 32x4096 peer) never downgrades.
+        let narrower_winner = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 1600,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp32,
+                    lanes: 32,
+                    work_tokens: 992,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 496,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 496,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &narrower_winner, false),
+            DpEpWaveDecision::Hetero { .. }
+        ));
+
+        // 7. Parked narrower packed peer exceeding ep_hetero_recv_tokens (4096) promotes to
+        //    Homogeneous(32x4096) so all 4 ranks execute instead of parking rank 3.
+        let parked_narrower = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp32,
+                    lanes: 32,
+                    work_tokens: 2000,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 10,
+                    work_tokens: 1000,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 10,
+                    work_tokens: 1000,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 10,
+                    work_tokens: 1000,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &parked_narrower, false),
+            DpEpWaveDecision::Homogeneous { graph_index: tp32 },
+            "full-fleet packed wave with narrower peer parked by ep_hetero_recv_tokens must promote to Homogeneous"
+        );
     }
 }
