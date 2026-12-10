@@ -10,12 +10,13 @@ use super::{Stats, cache::RowCache};
 use crate::{Result, os::ThpAdvice, startup::Phase};
 #[cfg(unix)]
 use io_uring::{EnterFlags, IoUring, opcode, types};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::{
     fs::File,
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -34,6 +35,11 @@ const LOAD_CHUNK: usize = 4 << 20;
 const LOAD_READERS: usize = 4;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 const MAX_GATHER_THREADS: usize = 16;
+const GATHER_POOL_SLOTS: usize = 16;
+const GATHER_POOL_MIN_PARALLEL_ROWS: usize = 512;
+const GATHER_POOL_MIN_CHUNK_ROWS: usize = 256;
+const GATHER_POOL_MAX_WORKERS: usize = 12;
+const GATHER_POOL_SPIN_MICROS: u64 = 100;
 const PREFETCH_DISTANCE: usize = 16;
 #[cfg(target_os = "linux")]
 const MAPPED_WARM_CHUNK_BYTES: usize = 4 << 20;
@@ -187,12 +193,20 @@ unsafe impl Sync for MappedPlane {}
 
 #[cfg(target_os = "linux")]
 impl MappedPlane {
-    fn map_plane(files: &[Arc<File>], plane: &Plane) -> Result<Self> {
+    fn map_plane(
+        files: &[Arc<File>],
+        plane: &Plane,
+        numa: Option<&super::numa::NumaTarget>,
+        warm_cpus: Option<&[usize]>,
+    ) -> Result<Self> {
         if plane.row_bytes == 0 || !plane.nbytes.is_multiple_of(plane.row_bytes) {
             return Err("invalid mapped embedding plane geometry".into());
         }
         let page = crate::os::page_size().max(BLOCK);
         let mut segments: Vec<MappedSegment> = Vec::with_capacity(plane.segments.len());
+        let mut rehome_files: Vec<Arc<File>> = Vec::new();
+        let mut file_map: Vec<(usize, usize)> = Vec::new();
+        let mut rehome_extents: Vec<(usize, u64, u64)> = Vec::with_capacity(plane.segments.len());
         let mut start_row = 0usize;
         let mut total_nbytes = 0usize;
         let mut total_map_bytes = 0usize;
@@ -245,6 +259,16 @@ impl MappedPlane {
                 return Err(format!("mmap resident embedding plane: {err}").into());
             }
             let address = ptr as usize;
+            let local_file_idx = match file_map.iter().find(|&&(orig, _)| orig == seg.file) {
+                Some(&(_, mapped_idx)) => mapped_idx,
+                None => {
+                    let mapped_idx = rehome_files.len();
+                    rehome_files.push(Arc::clone(file));
+                    file_map.push((seg.file, mapped_idx));
+                    mapped_idx
+                }
+            };
+            rehome_extents.push((local_file_idx, aligned_offset, map_len as u64));
             let rows = seg.nbytes / plane.row_bytes;
             segments.push(MappedSegment {
                 address,
@@ -270,6 +294,10 @@ impl MappedPlane {
             total_map_bytes,
             mlock_reserved > 0,
             &warm_stop,
+            rehome_files,
+            rehome_extents,
+            numa.cloned(),
+            warm_cpus.map(|cpus| cpus.to_vec()),
         );
         Ok(Self {
             segments,
@@ -322,14 +350,30 @@ impl MappedPlane {
         total_map_bytes: usize,
         try_mlock: bool,
         stop: &Arc<AtomicBool>,
+        rehome_files: Vec<Arc<File>>,
+        rehome_extents: Vec<(usize, u64, u64)>,
+        numa: Option<super::numa::NumaTarget>,
+        warm_cpus: Option<Vec<usize>>,
     ) -> Vec<std::thread::JoinHandle<()>> {
         if total_map_bytes == 0 {
             return Vec::new();
         }
+        let effective_cpus = numa
+            .as_ref()
+            .map(|target| target.cpus.clone())
+            .filter(|cpus| !cpus.is_empty())
+            .or_else(|| warm_cpus.filter(|cpus| !cpus.is_empty()));
         let stripe_count = total_map_bytes.div_ceil(MAPPED_WARM_STRIPE_BYTES);
-        let workers = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(4)
+        let available_cpus = effective_cpus
+            .as_ref()
+            .map(Vec::len)
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+            });
+        let workers = available_cpus
             .clamp(1, MAPPED_WARM_MAX_WORKERS)
             .min(stripe_count.max(1));
         let ranges: Arc<Vec<(usize, usize)>> = Arc::new(
@@ -344,6 +388,28 @@ impl MappedPlane {
         if let Ok(handle) = std::thread::Builder::new()
             .name("flare-engram-warm".to_owned())
             .spawn(move || {
+                // Pin coordinator before spawning scoped warm workers so every worker
+                // runs on the shared GPU NUMA node when uniform, or restores the
+                // process-baseline allowed CPU mask on multi-NUMA topologies rather
+                // than inheriting whichever single rank thread won the spawn race.
+                if let Some(cpus) = &effective_cpus {
+                    super::numa::pin_current_thread(cpus);
+                }
+                if let Some(target) = &numa {
+                    // Drop any clean remote-NUMA page-cache windows before MADV_POPULATE_READ
+                    // installs page-table entries so the pinned walk brings them onto the
+                    // GPUs' local node.
+                    let _ = super::numa::rehome_file_extents(
+                        &rehome_files,
+                        &rehome_extents,
+                        target.node,
+                        &stop_coord,
+                    );
+                }
+                drop(rehome_files);
+                if stop_coord.load(Ordering::Acquire) {
+                    return;
+                }
                 // Phase 1: 8-way interleaved 64 MiB stripes with 4 MiB MADV_POPULATE_READ chunks
                 // (read-only mmap_lock) to saturate NVMe read-ahead and parallel PTE installation.
                 std::thread::scope(|scope| {
@@ -422,9 +488,14 @@ impl MappedPlane {
         })
     }
 
-    #[inline]
+    #[inline(always)]
     fn row_ptr(&self, id: usize) -> *const u8 {
-        for seg in &self.segments {
+        if let Some(first) = self.segments.first()
+            && id < first.rows
+        {
+            return (first.address + first.skip + id * self.row_bytes) as *const u8;
+        }
+        for seg in self.segments.iter().skip(1) {
             if id < seg.start_row + seg.rows {
                 let local = id - seg.start_row;
                 return (seg.address + seg.skip + local * self.row_bytes) as *const u8;
@@ -457,6 +528,361 @@ impl Drop for MappedPlane {
     }
 }
 
+#[repr(align(64))]
+struct GatherPoolSlot {
+    /// Bit 0 = active job callable; bits 1.. = count of helper workers inside the slot.
+    state: AtomicUsize,
+    claimed: AtomicBool,
+    work: AtomicUsize,
+    ctx: AtomicUsize,
+    total_chunks: AtomicUsize,
+    next_chunk: AtomicUsize,
+    panicked: AtomicBool,
+}
+
+impl GatherPoolSlot {
+    fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(0),
+            claimed: AtomicBool::new(false),
+            work: AtomicUsize::new(0),
+            ctx: AtomicUsize::new(0),
+            total_chunks: AtomicUsize::new(0),
+            next_chunk: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+        }
+    }
+}
+
+struct GatherPoolState {
+    slots: [GatherPoolSlot; GATHER_POOL_SLOTS],
+    epoch: AtomicU64,
+    parked: AtomicUsize,
+    stop: AtomicBool,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
+}
+
+/// Persistent shared worker pool for resident and mapped embedding gathers.
+///
+/// Workers are spawned lazily on the first parallel gather, optionally pinned
+/// to the GPUs' shared host NUMA node, spin briefly between waves for
+/// microsecond wakeups, and sleep cleanly on a condvar when idle.
+pub(crate) struct GatherPool {
+    state: Arc<GatherPoolState>,
+    started: AtomicBool,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    worker_count: usize,
+    #[cfg(target_os = "linux")]
+    pin_cpus: Option<Vec<usize>>,
+}
+
+impl GatherPool {
+    #[cfg(unix)]
+    pub(super) fn for_current_process() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::new(super::numa::allowed_cpus().filter(|cpus| !cpus.is_empty()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::new()
+        }
+    }
+
+    fn new(#[cfg(target_os = "linux")] pin_cpus: Option<Vec<usize>>) -> Self {
+        #[cfg(target_os = "linux")]
+        let avail = pin_cpus
+            .as_ref()
+            .map(|cpus| cpus.len())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+            });
+        #[cfg(not(target_os = "linux"))]
+        let avail = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let worker_count = avail.saturating_sub(1).min(GATHER_POOL_MAX_WORKERS);
+        Self {
+            state: Arc::new(GatherPoolState {
+                slots: std::array::from_fn(|_| GatherPoolSlot::new()),
+                epoch: AtomicU64::new(0),
+                parked: AtomicUsize::new(0),
+                stop: AtomicBool::new(false),
+                wake_lock: Mutex::new(()),
+                wake_cv: Condvar::new(),
+            }),
+            started: AtomicBool::new(false),
+            workers: Mutex::new(Vec::new()),
+            worker_count,
+            #[cfg(target_os = "linux")]
+            pin_cpus,
+        }
+    }
+
+    fn ensure_started(&self) {
+        if self.worker_count == 0 || self.started.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if self.started.load(Ordering::Acquire) {
+            return;
+        }
+        for worker_id in 0..self.worker_count {
+            let state = Arc::clone(&self.state);
+            #[cfg(target_os = "linux")]
+            let cpus = self.pin_cpus.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("flare-engram-gather-{worker_id}"))
+                .spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    if let Some(cpus) = &cpus {
+                        super::numa::pin_current_thread(cpus);
+                    }
+                    Self::worker_loop(worker_id, state);
+                })
+            {
+                guard.push(handle);
+            }
+        }
+        self.started.store(true, Ordering::Release);
+    }
+
+    fn worker_loop(worker_id: usize, state: Arc<GatherPoolState>) {
+        struct HelperGuard<'a>(&'a GatherPoolSlot);
+        impl Drop for HelperGuard<'_> {
+            fn drop(&mut self) {
+                self.0.state.fetch_sub(2, Ordering::Release);
+            }
+        }
+
+        let spin_budget = Duration::from_micros(GATHER_POOL_SPIN_MICROS);
+        let mut last_epoch = state.epoch.load(Ordering::Acquire);
+        let mut idle_since: Option<Instant> = None;
+        loop {
+            let mut did_work = false;
+            for offset in 0..GATHER_POOL_SLOTS {
+                let slot = &state.slots[(worker_id + offset) % GATHER_POOL_SLOTS];
+                let mut cur = slot.state.load(Ordering::Relaxed);
+                if cur & 1 == 0
+                    || slot.next_chunk.load(Ordering::Relaxed)
+                        >= slot.total_chunks.load(Ordering::Relaxed)
+                {
+                    continue;
+                }
+                let entered = loop {
+                    if cur & 1 == 0
+                        || slot.next_chunk.load(Ordering::Relaxed)
+                            >= slot.total_chunks.load(Ordering::Relaxed)
+                    {
+                        break false;
+                    }
+                    match slot.state.compare_exchange_weak(
+                        cur,
+                        cur + 2,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break true,
+                        Err(actual) => cur = actual,
+                    }
+                };
+                if !entered {
+                    continue;
+                }
+                let _guard = HelperGuard(slot);
+                let total = slot.total_chunks.load(Ordering::Relaxed);
+                let work_addr = slot.work.load(Ordering::Relaxed);
+                let ctx = slot.ctx.load(Ordering::Relaxed) as *const ();
+                // SAFETY: `work_addr` was written as `fn(*const (), usize)` before
+                // setting bit 0 of `slot.state` with Release ordering.
+                let work: fn(*const (), usize) = unsafe { std::mem::transmute(work_addr) };
+                loop {
+                    let idx = slot.next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    did_work = true;
+                    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || {
+                            work(ctx, idx);
+                        },
+                    )) {
+                        slot.panicked.store(true, Ordering::Release);
+                        drop(payload);
+                    }
+                }
+            }
+            if did_work {
+                idle_since = None;
+                last_epoch = state.epoch.load(Ordering::Acquire);
+                continue;
+            }
+            if state.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let current_epoch = state.epoch.load(Ordering::Acquire);
+            if current_epoch != last_epoch {
+                last_epoch = current_epoch;
+                idle_since = None;
+                continue;
+            }
+            let start = *idle_since.get_or_insert_with(Instant::now);
+            if start.elapsed() < spin_budget {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mut guard = state.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.parked.fetch_add(1, Ordering::SeqCst);
+            while !state.stop.load(Ordering::Acquire)
+                && state.epoch.load(Ordering::SeqCst) == last_epoch
+            {
+                guard = state.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            state.parked.fetch_sub(1, Ordering::Release);
+            last_epoch = state.epoch.load(Ordering::Acquire);
+            idle_since = None;
+        }
+    }
+
+    fn parallel_for<F>(&self, total_items: usize, min_chunk: usize, f: F)
+    where
+        F: Fn(usize, usize) + Sync,
+    {
+        if total_items < GATHER_POOL_MIN_PARALLEL_ROWS || self.worker_count == 0 {
+            f(0, total_items);
+            return;
+        }
+        let min_chunk = min_chunk.max(1);
+        let max_chunks = (total_items / min_chunk).max(1);
+        if max_chunks <= 1 {
+            f(0, total_items);
+            return;
+        }
+        let total_chunks = max_chunks.min((self.worker_count + 1).saturating_mul(2));
+        let chunk_size = total_items.div_ceil(total_chunks);
+        let total_chunks = total_items.div_ceil(chunk_size);
+        if total_chunks <= 1 {
+            f(0, total_items);
+            return;
+        }
+        self.ensure_started();
+
+        let slot_idx = (0..GATHER_POOL_SLOTS).find(|&i| {
+            self.state.slots[i]
+                .claimed
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        });
+        let Some(slot_idx) = slot_idx else {
+            f(0, total_items);
+            return;
+        };
+
+        struct Dispatch<'a, F: Fn(usize, usize) + Sync> {
+            f: &'a F,
+            total_items: usize,
+            chunk_size: usize,
+        }
+        fn run_chunk<F: Fn(usize, usize) + Sync>(ctx: *const (), chunk_idx: usize) {
+            // SAFETY: Caller's `SlotGuard` blocks until `slot.state == 0`, so `ctx`
+            // remains valid for the entire duration any helper holds the slot.
+            let dispatch = unsafe { &*(ctx as *const Dispatch<'_, F>) };
+            let start = chunk_idx * dispatch.chunk_size;
+            if start < dispatch.total_items {
+                let end = start
+                    .saturating_add(dispatch.chunk_size)
+                    .min(dispatch.total_items);
+                (dispatch.f)(start, end);
+            }
+        }
+
+        struct OwnerGuard<'a> {
+            slot: &'a GatherPoolSlot,
+            panicked: &'a mut bool,
+        }
+        impl Drop for OwnerGuard<'_> {
+            fn drop(&mut self) {
+                self.slot.state.fetch_and(!1usize, Ordering::AcqRel);
+                while self.slot.state.load(Ordering::Acquire) != 0 {
+                    std::hint::spin_loop();
+                }
+                *self.panicked = self.slot.panicked.load(Ordering::Acquire);
+                self.slot.claimed.store(false, Ordering::Release);
+            }
+        }
+
+        let dispatch = Dispatch {
+            f: &f,
+            total_items,
+            chunk_size,
+        };
+        let slot = &self.state.slots[slot_idx];
+        let work_fn: fn(*const (), usize) = run_chunk::<F>;
+        slot.work.store(work_fn as usize, Ordering::Relaxed);
+        slot.ctx
+            .store(&dispatch as *const Dispatch<'_, F> as usize, Ordering::Relaxed);
+        slot.total_chunks.store(total_chunks, Ordering::Relaxed);
+        slot.next_chunk.store(0, Ordering::Relaxed);
+        slot.panicked.store(false, Ordering::Relaxed);
+        slot.state.store(1, Ordering::Release);
+
+        let mut worker_panicked = false;
+        {
+            let _guard = OwnerGuard {
+                slot,
+                panicked: &mut worker_panicked,
+            };
+            self.state.epoch.fetch_add(1, Ordering::SeqCst);
+            if self.state.parked.load(Ordering::SeqCst) > 0 {
+                let _lock = self
+                    .state
+                    .wake_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.state.wake_cv.notify_all();
+            }
+            let ctx = &dispatch as *const Dispatch<'_, F> as *const ();
+            loop {
+                let idx = slot.next_chunk.fetch_add(1, Ordering::Relaxed);
+                if idx >= total_chunks {
+                    break;
+                }
+                run_chunk::<F>(ctx, idx);
+            }
+        }
+        if worker_panicked {
+            panic!("Engram gather worker panicked");
+        }
+    }
+}
+
+impl Drop for GatherPool {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::Release);
+        {
+            let _lock = self
+                .state
+                .wake_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.state.wake_cv.notify_all();
+        }
+        let handles: Vec<_> = self
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Thread-safe single-flight cache deduplicating identical read-only resident
 /// embedding planes while allowing distinct shard planes to load concurrently.
 pub(crate) struct ResidentPlanes {
@@ -466,6 +892,11 @@ pub(crate) struct ResidentPlanes {
     mapped: std::sync::Mutex<std::collections::HashMap<Plane, MappedPlaneEntry>>,
     #[cfg(target_os = "linux")]
     mapped_ready: std::sync::Condvar,
+    #[cfg(target_os = "linux")]
+    numa_target: Option<super::numa::NumaTarget>,
+    #[cfg(target_os = "linux")]
+    baseline_cpus: Option<Vec<usize>>,
+    gather_pool: Arc<GatherPool>,
 }
 
 impl Default for ResidentPlanes {
@@ -476,14 +907,55 @@ impl Default for ResidentPlanes {
 
 impl ResidentPlanes {
     pub(crate) fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::with_numa_target(None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+                ready: std::sync::Condvar::new(),
+                gather_pool: Arc::new(GatherPool::new()),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_numa_target(numa_target: Option<super::numa::NumaTarget>) -> Self {
+        let baseline_cpus = super::numa::allowed_cpus().filter(|cpus| !cpus.is_empty());
+        let pin_cpus = numa_target
+            .as_ref()
+            .map(|target| target.cpus.clone())
+            .filter(|cpus| !cpus.is_empty())
+            .or_else(|| baseline_cpus.clone());
         Self {
             entries: std::sync::Mutex::new(std::collections::HashMap::new()),
             ready: std::sync::Condvar::new(),
-            #[cfg(target_os = "linux")]
             mapped: std::sync::Mutex::new(std::collections::HashMap::new()),
-            #[cfg(target_os = "linux")]
             mapped_ready: std::sync::Condvar::new(),
+            numa_target,
+            baseline_cpus,
+            gather_pool: Arc::new(GatherPool::new(pin_cpus)),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn numa_target(&self) -> Option<&super::numa::NumaTarget> {
+        self.numa_target.as_ref()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn warm_cpus(&self) -> Option<&[usize]> {
+        self.numa_target
+            .as_ref()
+            .map(|target| target.cpus.as_slice())
+            .filter(|cpus| !cpus.is_empty())
+            .or(self.baseline_cpus.as_deref())
+    }
+
+    pub(crate) fn gather_pool(&self) -> Arc<GatherPool> {
+        Arc::clone(&self.gather_pool)
     }
 
     #[cfg(test)]
@@ -2218,10 +2690,34 @@ fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mu
     }
 }
 
+fn gather_scales_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+    if row_bytes == 8 {
+        let base = data.as_ptr();
+        let out_base = output.as_mut_ptr();
+        for (row, &id) in ids.iter().enumerate() {
+            if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE)
+                && next_id >= 0
+            {
+                prefetch_read(unsafe { base.add(next_id as usize * 8) });
+            }
+            let val = if id < 0 {
+                0u64
+            } else {
+                // SAFETY: `id` was validated against the scale plane row count.
+                unsafe { (base.add(id as usize * 8) as *const u64).read_unaligned() }
+            };
+            // SAFETY: `output.len() == ids.len() * 8`.
+            unsafe { (out_base.add(row * 8) as *mut u64).write_unaligned(val) };
+        }
+        return;
+    }
+    gather_resident_slice(data, row_bytes, ids, output);
+}
+
 fn gather_bytes(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
     let threads = gather_thread_count(ids.len());
     if threads <= 1 {
-        gather_resident_slice(data, row_bytes, ids, output);
+        gather_scales_slice(data, row_bytes, ids, output);
         return;
     }
     let chunk_rows = ids.len().div_ceil(threads);
@@ -2231,9 +2727,9 @@ fn gather_bytes(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
         let first_ids = id_chunks.next().unwrap_or(&[]);
         let first_out = out_chunks.next().unwrap_or(&mut []);
         for (id_chunk, out_chunk) in id_chunks.zip(out_chunks) {
-            scope.spawn(move || gather_resident_slice(data, row_bytes, id_chunk, out_chunk));
+            scope.spawn(move || gather_scales_slice(data, row_bytes, id_chunk, out_chunk));
         }
-        gather_resident_slice(data, row_bytes, first_ids, first_out);
+        gather_scales_slice(data, row_bytes, first_ids, first_out);
     });
 }
 
@@ -2299,33 +2795,85 @@ fn gather_mapped_segments_slice(plane: &MappedPlane, ids: &[i64], output: &mut [
     }
 }
 
-#[cfg(target_os = "linux")]
-fn gather_mapped(plane: &MappedPlane, ids: &[i64], output: &mut [u8]) {
-    if let Some(bytes) = plane.contiguous_bytes() {
-        gather_bytes(bytes, plane.row_bytes, ids, output);
-        return;
-    }
-    let row_bytes = plane.row_bytes;
-    let threads = gather_thread_count(ids.len());
-    if threads <= 1 {
-        gather_mapped_segments_slice(plane, ids, output);
-        return;
-    }
-    let chunk_rows = ids.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let mut id_chunks = ids.chunks(chunk_rows);
-        let mut out_chunks = output.chunks_mut(chunk_rows * row_bytes);
-        let first_ids = id_chunks.next().unwrap_or(&[]);
-        let first_out = out_chunks.next().unwrap_or(&mut []);
-        for (id_chunk, out_chunk) in id_chunks.zip(out_chunks) {
-            scope.spawn(move || gather_mapped_segments_slice(plane, id_chunk, out_chunk));
+fn gather_resident_fused(
+    pool: &GatherPool,
+    weights: &Resident,
+    weight_row: usize,
+    scales: Option<(&Resident, usize)>,
+    ids: &[i64],
+    output: &mut [u8],
+) {
+    let weight_bytes = weights.bytes();
+    let scale_bytes = scales.map(|(s, r)| (s.bytes(), r));
+    let scale_base = ids.len() * weight_row;
+    let out_addr = output.as_mut_ptr() as usize;
+    pool.parallel_for(ids.len(), GATHER_POOL_MIN_CHUNK_ROWS, |start, end| {
+        let count = end - start;
+        let id_chunk = &ids[start..end];
+        // SAFETY: Chunks `[start..end)` partition `0..ids.len()` disjointly.
+        let w_out = unsafe {
+            std::slice::from_raw_parts_mut(
+                (out_addr + start * weight_row) as *mut u8,
+                count * weight_row,
+            )
+        };
+        gather_resident_slice(weight_bytes, weight_row, id_chunk, w_out);
+        if let Some((s_bytes, s_row)) = scale_bytes {
+            let s_out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (out_addr + scale_base + start * s_row) as *mut u8,
+                    count * s_row,
+                )
+            };
+            gather_scales_slice(s_bytes, s_row, id_chunk, s_out);
         }
-        gather_mapped_segments_slice(plane, first_ids, first_out);
     });
 }
+
+#[cfg(target_os = "linux")]
+fn gather_mapped_fused(
+    pool: &GatherPool,
+    weights: &MappedPlane,
+    scales: Option<(&Resident, usize)>,
+    ids: &[i64],
+    output: &mut [u8],
+) {
+    let weight_row = weights.row_bytes;
+    let contiguous = weights.contiguous_bytes();
+    let scale_bytes = scales.map(|(s, r)| (s.bytes(), r));
+    let scale_base = ids.len() * weight_row;
+    let out_addr = output.as_mut_ptr() as usize;
+    pool.parallel_for(ids.len(), GATHER_POOL_MIN_CHUNK_ROWS, |start, end| {
+        let count = end - start;
+        let id_chunk = &ids[start..end];
+        // SAFETY: Chunks `[start..end)` partition `0..ids.len()` disjointly.
+        let w_out = unsafe {
+            std::slice::from_raw_parts_mut(
+                (out_addr + start * weight_row) as *mut u8,
+                count * weight_row,
+            )
+        };
+        if let Some(bytes) = contiguous {
+            gather_resident_slice(bytes, weight_row, id_chunk, w_out);
+        } else {
+            gather_mapped_segments_slice(weights, id_chunk, w_out);
+        }
+        if let Some((s_bytes, s_row)) = scale_bytes {
+            let s_out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (out_addr + scale_base + start * s_row) as *mut u8,
+                    count * s_row,
+                )
+            };
+            gather_scales_slice(s_bytes, s_row, id_chunk, s_out);
+        }
+    });
+}
+
 pub(crate) struct Reader {
     data: Data,
     stats: Arc<Stats>,
+    gather_pool: Arc<GatherPool>,
 }
 impl Reader {
     #[cfg(test)]
@@ -2502,6 +3050,7 @@ impl Reader {
         let load_shared = |plane: &Plane| -> Result<(Arc<Resident>, bool)> {
             shared_planes.load_or_share(plane, || Resident::load_plane(files, plane, thp, progress))
         };
+        let gather_pool = shared_planes.gather_pool();
         let data = if resident {
             let (weights, _) = load_shared(&planes.weights)?;
             let scales = planes
@@ -2516,8 +3065,11 @@ impl Reader {
                 if planes.scales.is_some() && !resident_scales {
                     return Err("mapped embedding weight planes require resident scale planes".into());
                 }
-                let (weights, _) = shared_planes
-                    .map_or_share(&planes.weights, || MappedPlane::map_plane(files, &planes.weights))?;
+                let numa = shared_planes.numa_target();
+                let warm_cpus = shared_planes.warm_cpus();
+                let (weights, _) = shared_planes.map_or_share(&planes.weights, || {
+                    MappedPlane::map_plane(files, &planes.weights, numa, warm_cpus)
+                })?;
                 let scales = if let Some(scale_plane) = &planes.scales {
                     Some(load_resident_scale_plane(
                         files,
@@ -2533,6 +3085,7 @@ impl Reader {
                 return Ok(Self {
                     data: Data::Mapped(weights, scales),
                     stats,
+                    gather_pool,
                 });
             }
             let mut disk =
@@ -2560,18 +3113,38 @@ impl Reader {
                 Data::Disk(disk)
             }
         };
-        Ok(Self { data, stats })
+        Ok(Self {
+            data,
+            stats,
+            gather_pool,
+        })
     }
     #[cfg(unix)]
+    pub(super) fn resident_with_pool(
+        weights: Arc<Resident>,
+        scales: Option<Arc<Resident>>,
+        stats: Arc<Stats>,
+        gather_pool: Arc<GatherPool>,
+    ) -> Self {
+        Self {
+            data: Data::Ram(weights, scales),
+            stats,
+            gather_pool,
+        }
+    }
+
+    #[cfg(all(unix, test))]
     pub(super) fn resident(
         weights: Arc<Resident>,
         scales: Option<Arc<Resident>>,
         stats: Arc<Stats>,
     ) -> Self {
-        Self {
-            data: Data::Ram(weights, scales),
+        Self::resident_with_pool(
+            weights,
+            scales,
             stats,
-        }
+            Arc::new(GatherPool::for_current_process()),
+        )
     }
     #[cfg(test)]
     pub fn gather(&mut self, planes: &Planes, ids: &[i64], output: &mut [u8]) -> Result<()> {
@@ -2598,12 +3171,17 @@ impl Reader {
             if plane.row_bytes == 0 {
                 return Err("Engram plane has zero row width".into());
             }
-            if ids
-                .iter()
-                .any(|id| *id < -1 || (*id >= 0 && *id as usize >= plane.nbytes / plane.row_bytes))
-            {
-                return Err("Engram row exceeds its table".into());
-            }
+        }
+        let max_rows = planes
+            .iter()
+            .map(|plane| plane.nbytes / plane.row_bytes)
+            .min()
+            .unwrap_or(0);
+        if ids
+            .iter()
+            .any(|&id| id < -1 || (id >= 0 && id as usize >= max_rows))
+        {
+            return Err("Engram row exceeds its table".into());
         }
         let begin = Instant::now();
         let result = match &mut self.data {
@@ -2621,11 +3199,18 @@ impl Reader {
                 {
                     return Err("Engram resident scale buffer is smaller than its plane".into());
                 }
-                let base = ids.len() * planes.weights.row_bytes;
-                gather_resident(weights, planes.weights.row_bytes, ids, &mut output[..base]);
-                if let (Some(plane), Some(data)) = (&planes.scales, scales.as_deref()) {
-                    gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
-                }
+                let scale_arg = match (&planes.scales, scales.as_deref()) {
+                    (Some(plane), Some(data)) => Some((data, plane.row_bytes)),
+                    _ => None,
+                };
+                gather_resident_fused(
+                    &self.gather_pool,
+                    weights,
+                    planes.weights.row_bytes,
+                    scale_arg,
+                    ids,
+                    output,
+                );
                 Ok(false)
             }
             #[cfg(target_os = "linux")]
@@ -2643,11 +3228,11 @@ impl Reader {
                 {
                     return Err("Engram resident scale buffer is smaller than its plane".into());
                 }
-                let base = ids.len() * planes.weights.row_bytes;
-                gather_mapped(weights, ids, &mut output[..base]);
-                if let (Some(plane), Some(data)) = (&planes.scales, scales.as_deref()) {
-                    gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
-                }
+                let scale_arg = match (&planes.scales, scales.as_deref()) {
+                    (Some(plane), Some(data)) => Some((data, plane.row_bytes)),
+                    _ => None,
+                };
+                gather_mapped_fused(&self.gather_pool, weights, scale_arg, ids, output);
                 Ok(false)
             }
         };
@@ -4291,7 +4876,7 @@ mod tests {
             Plane::single(0, 0, rows * w_bytes, w_bytes),
             Plane::single(1, 0, rows * s_bytes, s_bytes),
         );
-        let err = MappedPlane::map_plane(&files, &planes.weights)
+        let err = MappedPlane::map_plane(&files, &planes.weights, None, None)
             .err()
             .expect("truncated file must be rejected");
         assert!(
@@ -4455,5 +5040,196 @@ CapEff:\t0000000000004000
             false,
             Some(256 * GIB),
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gather_pool_handles_concurrent_multirank_fused_gathers_and_reuses_workers() {
+        let dir = std::env::temp_dir().join(format!(
+            "helios-engram-pool-concurrent-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w_bytes = 256usize;
+        let s_bytes = 8usize;
+        let total_rows = 4096usize;
+        let mut weights_data = vec![0u8; total_rows * w_bytes];
+        for row in 0..total_rows {
+            for b in 0..w_bytes {
+                weights_data[row * w_bytes + b] = ((row * 37 + b * 11) % 251) as u8;
+            }
+        }
+        let mut scales_data = vec![0u8; total_rows * s_bytes];
+        for row in 0..total_rows {
+            for b in 0..s_bytes {
+                scales_data[row * s_bytes + b] = ((row * 19 + b * 3 + 7) % 241) as u8;
+            }
+        }
+        let pw = dir.join("weights.bin");
+        let ps = dir.join("scales.bin");
+        std::fs::write(&pw, &weights_data).unwrap();
+        std::fs::write(&ps, &scales_data).unwrap();
+        let files = [
+            Arc::new(open_file(&pw).unwrap()),
+            Arc::new(open_file(&ps).unwrap()),
+        ];
+        let planes = Planes::two(
+            Plane::from_segments(
+                vec![
+                    PlaneSegment {
+                        file: 0,
+                        offset: 0,
+                        nbytes: 2048 * w_bytes,
+                    },
+                    PlaneSegment {
+                        file: 0,
+                        offset: (2048 * w_bytes) as u64,
+                        nbytes: 2048 * w_bytes,
+                    },
+                ],
+                w_bytes,
+            )
+            .unwrap(),
+            Plane::single(1, 0, total_rows * s_bytes, s_bytes),
+        );
+        let shared = ResidentPlanes::new();
+        let mut readers: Vec<Reader> = (0..4)
+            .map(|_| {
+                Reader::from_files_sharing_mapped(
+                    &files,
+                    &planes,
+                    false,
+                    true,
+                    0,
+                    total_rows,
+                    Arc::new(Stats::default()),
+                    1,
+                    true,
+                    ThpAdvice::Default,
+                    None,
+                    &shared,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let weights_ref = &weights_data;
+        let scales_ref = &scales_data;
+        let planes_ref = &planes;
+        std::thread::scope(|scope| {
+            for (rank, reader) in readers.iter_mut().enumerate() {
+                scope.spawn(move || {
+                    let gather_rows = 3072usize;
+                    let ids: Vec<i64> = (0..gather_rows)
+                        .map(|i| {
+                            if (i + rank) % 23 == 0 {
+                                -1
+                            } else {
+                                ((i * 73 + rank * 19) % total_rows) as i64
+                            }
+                        })
+                        .collect();
+                    let out_bytes = gather_rows * (w_bytes + s_bytes);
+                    let aligned_raw = Aligned::new(out_bytes + 64).unwrap();
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut(aligned_raw.0 as *mut u8, out_bytes)
+                    };
+                    for _ in 0..20 {
+                        assert!(!reader.gather_into_output(planes_ref, &ids, out).unwrap());
+                    }
+                    let scale_base = gather_rows * w_bytes;
+                    for (pos, &id) in ids.iter().enumerate() {
+                        let w_got = &out[pos * w_bytes..(pos + 1) * w_bytes];
+                        let s_got =
+                            &out[scale_base + pos * s_bytes..scale_base + (pos + 1) * s_bytes];
+                        if id < 0 {
+                            assert!(w_got.iter().all(|&v| v == 0));
+                            assert!(s_got.iter().all(|&v| v == 0));
+                        } else {
+                            let row = id as usize;
+                            assert_eq!(w_got, &weights_ref[row * w_bytes..(row + 1) * w_bytes]);
+                            assert_eq!(s_got, &scales_ref[row * s_bytes..(row + 1) * s_bytes]);
+                        }
+                    }
+                });
+            }
+        });
+        drop(readers);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gather_pool_propagates_worker_panic_and_recovers_cleanly() {
+        let pool = GatherPool::new(
+            #[cfg(target_os = "linux")]
+            None,
+        );
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.parallel_for(2048, 256, |start, end| {
+                if (start..end).contains(&512) {
+                    panic!("synthetic gather panic");
+                }
+            });
+        }));
+        assert!(panicked.is_err());
+
+        // Subsequent jobs on the same pool must complete cleanly without deadlocking.
+        let sum = AtomicU64::new(0);
+        pool.parallel_for(2048, 256, |start, end| {
+            let local: u64 = (start..end).map(|i| i as u64).sum();
+            sum.fetch_add(local, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 2047 * 2048 / 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_planes_none_numa_target_does_not_inherit_caller_single_cpu_pin() {
+        let Some(baseline) = crate::engram::numa::allowed_cpus() else {
+            return;
+        };
+        if baseline.len() < 2 {
+            return;
+        }
+        // Construct `ResidentPlanes` on the unpinned process thread (multi-NUMA `None`).
+        let shared = ResidentPlanes::with_numa_target(None);
+        assert_eq!(shared.warm_cpus(), Some(baseline.as_slice()));
+        let pool = shared.gather_pool();
+        let single_cpu = vec![baseline[0]];
+        // Simulate a rank worker thread pinned to a single CPU lazily starting the shared pool.
+        let helper_masks = Mutex::new(Vec::<Vec<usize>>::new());
+        std::thread::scope(|scope| {
+            let pool_ref = &pool;
+            let masks_ref = &helper_masks;
+            let single_ref = &single_cpu;
+            scope.spawn(move || {
+                assert!(crate::engram::numa::pin_current_thread(single_ref));
+                let caller_tid = std::thread::current().id();
+                for _ in 0..8 {
+                    pool_ref.parallel_for(4096, 256, |_start, _end| {
+                        if std::thread::current().id() == caller_tid {
+                            std::thread::sleep(Duration::from_millis(2));
+                        } else if let Some(cpus) = crate::engram::numa::allowed_cpus() {
+                            masks_ref.lock().unwrap().push(cpus);
+                        }
+                    });
+                    if !masks_ref.lock().unwrap().is_empty() {
+                        break;
+                    }
+                }
+            });
+        });
+        let observed = helper_masks.into_inner().unwrap();
+        assert!(
+            !observed.is_empty(),
+            "expected at least one helper worker to participate in parallel gather"
+        );
+        for cpus in observed {
+            assert_eq!(
+                cpus, baseline,
+                "shared gather worker must restore process-baseline CPUs instead of inheriting caller pin"
+            );
+        }
     }
 }

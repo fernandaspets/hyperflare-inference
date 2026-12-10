@@ -1509,6 +1509,16 @@ impl NativeModel {
                     // Shard groups are independent. Load them concurrently, then join
                     // in group order so binding order and final state stay deterministic.
                     let mut bindings = Vec::new();
+                    #[cfg(target_os = "linux")]
+                    let shared_planes = {
+                        let device_nodes: Vec<Option<u32>> = devices
+                            .iter()
+                            .map(|&dev| crate::cuda::device_host_numa_id(dev))
+                            .collect();
+                        let common_numa = crate::engram::numa::resolve_common_target(&device_nodes);
+                        crate::engram::ResidentPlanes::with_numa_target(common_numa)
+                    };
+                    #[cfg(not(target_os = "linux"))]
                     let shared_planes = crate::engram::ResidentPlanes::new();
                     let shared_planes_ref = &shared_planes;
                     let groups: Vec<_> = std::mem::take(&mut engram)
@@ -1528,6 +1538,17 @@ impl NativeModel {
                                 thread::Builder::new()
                                     .name(format!("flare-engram-rank-{group}"))
                                     .spawn_scoped(scope, move || {
+                                        // Pin the rank loader thread to its GPU's local NUMA CPUs so
+                                        // resident scale planes, pinned host staging buffers, and
+                                        // spawned reader workers all allocate and run locally.
+                                        #[cfg(target_os = "linux")]
+                                        if let Some(target) =
+                                            crate::engram::numa::resolve_device_target(
+                                                crate::cuda::device_host_numa_id(device),
+                                            )
+                                        {
+                                            crate::engram::numa::pin_current_thread(&target.cpus);
+                                        }
                                         crate::engram::Shared::new_sharing(
                                             index,
                                             direct_files,
