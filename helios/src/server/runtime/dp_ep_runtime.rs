@@ -5253,20 +5253,14 @@ fn submit_staged_backend_with_grammar_readback<B: RankBackend>(
         return Err(err);
     }
     let result = {
-        let mut uploads = crate::model::Inputs::uploads(
-            worker
-                .inputs
-                .as_ref()
-                .expect("worker inputs initialized before submission"),
-        );
-        let graph_desc = &backend.manifest().graphs[graph_index];
-        let binds = |name: &str| {
-            graph_desc
-                .input_bindings
-                .iter()
-                .any(|binding| binding.buffer_name == name)
-        };
-        if worker.config.max_top_logprobs != 0 && binds("logprob_requested") {
+        let inputs = worker
+            .inputs
+            .as_ref()
+            .expect("worker inputs initialized before submission");
+        let mut uploads = crate::model::Inputs::uploads(inputs);
+        let (binds_requested, binds_counts, binds_token_ids) =
+            inputs.graph_logprob_bindings(graph_index);
+        if worker.config.max_top_logprobs != 0 && binds_requested {
             let bytes = if !flags_owned.is_empty() {
                 &flags_owned[..gate_bytes]
             } else {
@@ -5278,7 +5272,7 @@ fn submit_staged_backend_with_grammar_readback<B: RankBackend>(
                 bytes,
             });
         }
-        if worker.config.logprob_token_id_capacity != 0 && binds("logprob_token_id_counts") {
+        if worker.config.logprob_token_id_capacity != 0 && binds_counts {
             let bytes = if !counts_owned.is_empty() {
                 &counts_owned[..gate_bytes]
             } else {
@@ -5289,7 +5283,7 @@ fn submit_staged_backend_with_grammar_readback<B: RankBackend>(
                 offset: 0,
                 bytes,
             });
-            if binds("logprob_token_ids") {
+            if binds_token_ids {
                 for (slot, bytes) in &selections {
                     uploads.push(Upload {
                         buffer: "logprob_token_ids",
@@ -5449,20 +5443,14 @@ fn submit_staged_chained_split<B: RankBackend>(
         return Err(err);
     }
     let result = {
-        let mut uploads = crate::model::Inputs::uploads(
-            worker
-                .inputs
-                .as_ref()
-                .expect("worker inputs initialized before chained split submission"),
-        );
-        let graph_desc = &backend.manifest().graphs[graph_index];
-        let binds = |name: &str| {
-            graph_desc
-                .input_bindings
-                .iter()
-                .any(|binding| binding.buffer_name == name)
-        };
-        if worker.config.max_top_logprobs != 0 && binds("logprob_requested") {
+        let inputs = worker
+            .inputs
+            .as_ref()
+            .expect("worker inputs initialized before chained split submission");
+        let mut uploads = crate::model::Inputs::uploads(inputs);
+        let (binds_requested, binds_counts, binds_token_ids) =
+            inputs.graph_logprob_bindings(graph_index);
+        if worker.config.max_top_logprobs != 0 && binds_requested {
             let bytes = if !flags_owned.is_empty() {
                 &flags_owned[..gate_bytes]
             } else {
@@ -5474,7 +5462,7 @@ fn submit_staged_chained_split<B: RankBackend>(
                 bytes,
             });
         }
-        if worker.config.logprob_token_id_capacity != 0 && binds("logprob_token_id_counts") {
+        if worker.config.logprob_token_id_capacity != 0 && binds_counts {
             let bytes = if !counts_owned.is_empty() {
                 &counts_owned[..gate_bytes]
             } else {
@@ -5485,7 +5473,7 @@ fn submit_staged_chained_split<B: RankBackend>(
                 offset: 0,
                 bytes,
             });
-            if binds("logprob_token_ids") {
+            if binds_token_ids {
                 for (slot, bytes) in &selections {
                     uploads.push(Upload {
                         buffer: "logprob_token_ids",

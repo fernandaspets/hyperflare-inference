@@ -1573,10 +1573,14 @@ impl GraphExecutor {
                     }
                 }
             } else {
-                resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
-                    // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
-                    unsafe { resources.model.copy_batch(dst, src, sizes) }
-                })?;
+                resources.input_copies.submit(
+                    frame.input.address(),
+                    coalesced_uploads(resolved.copies()),
+                    |dst, src, sizes| {
+                        // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
+                        unsafe { resources.model.copy_batch(dst, src, sizes) }
+                    },
+                )?;
             }
             resources.model.record(&frame.started)?;
             if consumes_engram {
@@ -2279,35 +2283,40 @@ pub(super) fn decode_records(
             "completion extent mismatch",
         ));
     }
-    let mut records = CompletionRecords {
-        records: vec![CompletionRecord::default(); capacity],
-    };
-    for (record, bytes) in records.iter_mut().zip(bytes.chunks_exact(fields * 8)) {
-        let mut fields = vec![0i64; fields];
-        for (field, bytes) in fields.iter_mut().zip(bytes.chunks_exact(8)) {
-            *field = i64::from_le_bytes(bytes.try_into().unwrap());
+    let token_capacity = fields - COMPLETION_METADATA_FIELDS;
+    let mut records = Vec::with_capacity(capacity);
+    for row in bytes.chunks_exact(fields * 8) {
+        let read_i64 = |idx: usize| -> i64 {
+            let start = idx * 8;
+            i64::from_le_bytes(row[start..start + 8].try_into().unwrap())
+        };
+        let status = read_i64(5);
+        let reserved_vec = read_i64(14);
+        let mut tokens = Vec::with_capacity(token_capacity);
+        for chunk in row[COMPLETION_METADATA_FIELDS * 8..].chunks_exact(8) {
+            tokens.push(i64::from_le_bytes(chunk.try_into().unwrap()));
         }
-        *record = CompletionRecord {
-            generation: fields[0],
-            submission_sequence: fields[1],
-            consumed_tokens: fields[2],
-            generated_tokens: fields[3],
-            token_id: fields[4],
-            status: fields[5],
-            error_code: fields[6],
-            reserved: fields[7],
+        let record = CompletionRecord {
+            generation: read_i64(0),
+            submission_sequence: read_i64(1),
+            consumed_tokens: read_i64(2),
+            generated_tokens: read_i64(3),
+            token_id: read_i64(4),
+            status,
+            error_code: read_i64(6),
+            reserved: read_i64(7),
             vector: Some(TokenVector {
-                emitted_count: fields[8],
-                offered_drafts: fields[9],
-                accepted_drafts: fields[10],
-                copy_offered_mask: fields[11],
-                model_reserved: fields[12],
-                draft_cache_consumed: fields[13],
-                verification_width: fields[15],
-                tokens: fields[COMPLETION_METADATA_FIELDS..].to_vec(),
+                emitted_count: read_i64(8),
+                offered_drafts: read_i64(9),
+                accepted_drafts: read_i64(10),
+                copy_offered_mask: read_i64(11),
+                model_reserved: read_i64(12),
+                draft_cache_consumed: read_i64(13),
+                verification_width: read_i64(15),
+                tokens,
             }),
         };
-        if record.status != 0 && fields[14] != 0 {
+        if record.status != 0 && reserved_vec != 0 {
             return Err(Error::execution(
                 ExecutionError::Completion,
                 "reserved vector completion field must be zero",
@@ -2329,8 +2338,9 @@ pub(super) fn decode_records(
                 "invalid or stale device completion record",
             ));
         }
+        records.push(record);
     }
-    Ok(records)
+    Ok(CompletionRecords { records })
 }
 
 pub(super) fn decode_logprobs(
