@@ -1446,6 +1446,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
 ) -> Result<()> {
     worker.split_catalog = SplitCatalog::from_manifest(backend.manifest());
     let mut prefill_wait_waves = 0usize;
+    let mut prefill_bypass_waves = 0usize;
     let mut decode_wait_waves = 0usize;
     // Advisory local hint OR'd across all ranks inside `agree_narrow_cycle`; never branch on it
     // directly to enter an all-rank admission barrier.
@@ -1533,6 +1534,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     // leaving coordinated Narrow preemption before entering the Wide idle barrier.
                     let _ = worker.publish()?;
                     prefill_wait_waves = 0;
+                    prefill_bypass_waves = 0;
                     decode_wait_waves = 0;
                     narrow_want_retry_deferred = true;
                     let wide_items = dual.drain_wide_for_rank(rank, coordinator);
@@ -1788,14 +1790,15 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                 "prompt logprobs are not supported with data-parallel expert-parallel serving",
             ));
         }
-        let (proposal, cached_prefill_plan) = build_rank_proposal(
+        let (proposal, mut cached_prefill_plans) = build_rank_proposal(
             worker,
             coordinator.catalog(),
             summary,
             prefill_wait_waves,
+            prefill_bypass_waves,
             decode_wait_waves,
         );
-        let offered_prefill = proposal.prefill.is_some();
+        let offered_prefill = proposal.has_prefill();
         let offered_decode = proposal.split_decode.is_some() || proposal.decode.is_some();
         let offered_multi_token_decode = proposal.split_decode.is_some_and(|s| s.width > 1)
             || proposal
@@ -1817,11 +1820,12 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             worker.stop,
             || dual_ingress.is_some_and(|dual| dual.can_reenter_narrow(narrow_lanes)),
         )?;
-        let (did_prefill, did_decode, used_width_one_fallback) = match decision {
+        let (did_prefill, did_decode, used_width_one_fallback, wave_had_prefill) = match decision {
             DpEpWaveDecision::Stop => return Ok(()),
             DpEpWaveDecision::ReturnToNarrow => {
                 sync_scheduler_mode(worker, ExecutionMode::Narrow)?;
                 prefill_wait_waves = 0;
+                prefill_bypass_waves = 0;
                 decode_wait_waves = 0;
                 narrow_want_retry_deferred = true;
                 continue;
@@ -1831,27 +1835,63 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                 if worker.scheduler.plan_rank_local().is_none() {
                     coordinator.wait_idle(wake_epoch, worker.stop, Duration::from_millis(2))?;
                 }
-                (false, false, false)
+                (false, false, false, false)
             }
             DpEpWaveDecision::Hetero { actions, .. } => {
+                let wave_had_prefill = actions
+                    .iter()
+                    .any(|a| matches!(a, DpEpRankAction::Prefill { .. }));
                 let action = actions[rank];
-                let (p, d) =
-                    execute_hetero_action(worker, backend, coordinator, action, cached_prefill_plan)?;
+                let (p, d) = execute_hetero_action(
+                    worker,
+                    backend,
+                    coordinator,
+                    action,
+                    &mut cached_prefill_plans,
+                )?;
                 // `SpecWidthOne` runs a degraded width=1 fallback alongside peer prefill; do not
                 // treat it as satisfying a proposed multi-token speculative decode wave.
                 let fallback =
                     matches!(action, DpEpRankAction::SpecWidthOne { .. }) && offered_multi_token_decode;
-                (p, d, fallback)
+                (p, d, fallback, wave_had_prefill)
+            }
+            DpEpWaveDecision::HeteroSplit {
+                batch_capacity,
+                token_capacity,
+                draft_tokens,
+                proposal_graph,
+                actions,
+            } => {
+                let wave_had_prefill = actions
+                    .iter()
+                    .any(|a| matches!(a, DpEpRankAction::Prefill { .. }));
+                let action = actions[rank];
+                let (p, d) = execute_hetero_split_wave(
+                    rank,
+                    worker,
+                    backend,
+                    coordinator,
+                    batch_capacity,
+                    token_capacity,
+                    draft_tokens,
+                    proposal_graph,
+                    action,
+                    &mut cached_prefill_plans,
+                )?;
+                let fallback =
+                    matches!(action, DpEpRankAction::SpecWidthOne { .. }) && offered_multi_token_decode;
+                (p, d, fallback, wave_had_prefill)
             }
             DpEpWaveDecision::Homogeneous { graph_index } => {
+                let wave_had_prefill = coordinator.catalog().graph(graph_index).kind.is_prefill();
                 let (p, d) = execute_homogeneous_wave(
                     worker,
                     backend,
                     coordinator,
                     graph_index,
-                    cached_prefill_plan,
+                    &mut cached_prefill_plans,
                 )?;
-                (p, d, false)
+                (p, d, false, wave_had_prefill)
             }
             DpEpWaveDecision::SplitSpeculative {
                 batch_capacity,
@@ -1871,14 +1911,18 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                     proposal_graph,
                     active_ranks[rank],
                 )?;
-                (false, did, false)
+                (false, did, false, false)
             }
         };
 
         if offered_prefill && !did_prefill {
             prefill_wait_waves = prefill_wait_waves.saturating_add(1);
+            if wave_had_prefill {
+                prefill_bypass_waves = prefill_bypass_waves.saturating_add(1);
+            }
         } else {
             prefill_wait_waves = 0;
+            prefill_bypass_waves = 0;
         }
         if offered_decode && (!did_decode || used_width_one_fallback) {
             decode_wait_waves = decode_wait_waves.saturating_add(1);
@@ -2178,15 +2222,39 @@ fn best_decode_choice_family<'a>(
     }
 }
 
+#[derive(Default)]
+struct CachedPrefillPlans {
+    primary: Option<(usize, ScheduledPlan)>,
+    alt: Option<(usize, ScheduledPlan)>,
+}
+
+impl CachedPrefillPlans {
+    fn take_for_graph(&mut self, graph_index: usize) -> Option<ScheduledPlan> {
+        if self
+            .primary
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == graph_index)
+        {
+            return self.primary.take().map(|(_, plan)| plan);
+        }
+        if self.alt.as_ref().is_some_and(|(idx, _)| *idx == graph_index) {
+            return self.alt.take().map(|(_, plan)| plan);
+        }
+        None
+    }
+}
+
 fn build_rank_proposal(
     worker: &Worker<'_>,
     catalog: &DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
     prefill_wait_waves: usize,
+    prefill_bypass_waves: usize,
     decode_wait_waves: usize,
-) -> (DpEpRankProposal, Option<(usize, ScheduledPlan)>) {
+) -> (DpEpRankProposal, CachedPrefillPlans) {
     let mut proposal = DpEpRankProposal {
         prefill_wait_waves,
+        prefill_bypass_waves,
         decode_wait_waves,
         ..Default::default()
     };
@@ -2225,15 +2293,15 @@ fn build_rank_proposal(
         }
     }
 
-    let mut cached_prefill_plan = None;
-    if summary.ready_prefill_lanes > 0
-        && let Some((prefill, plan)) = select_best_prefill_proposal(worker, catalog, summary)
-    {
-        cached_prefill_plan = Some((prefill.graph_index, plan));
-        proposal.prefill = Some(prefill);
+    let mut cached_prefill_plans = CachedPrefillPlans::default();
+    if summary.ready_prefill_lanes > 0 {
+        let (primary, alt, cached) = select_wide_prefill_proposals(worker, catalog, summary);
+        proposal.prefill = primary;
+        proposal.alt_prefill = alt;
+        cached_prefill_plans = cached;
     }
 
-    (proposal, cached_prefill_plan)
+    (proposal, cached_prefill_plans)
 }
 
 /// Mirrors `RequestScheduler::speculative_graphs`: when `fixed_width` is pinned and a
@@ -2359,12 +2427,209 @@ fn best_speculative_graph_family(
         .map(|g| g.index)
 }
 
-fn select_best_prefill_proposal(
+fn select_wide_prefill_for_class(
     worker: &Worker<'_>,
     catalog: &DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
+    class: crate::execution::CollectiveClass,
 ) -> Option<(PrefillProposal, ScheduledPlan)> {
-    select_best_prefill_proposal_family(worker, catalog, summary, false)
+    // 1. Prefer multi-lane packed prefill of this collective class when >= 2 compatible
+    //    lanes fit a declared packed prefill graph.
+    let packed_indices = catalog.packed_prefill_indices_for_class(class);
+    if !packed_indices.is_empty() && summary.ready_prefill_lanes >= 2 {
+        let (ready_lanes, ready_tokens) = match class {
+            crate::execution::CollectiveClass::FullMainOnly => (
+                summary.ready_terminal_prefill_lanes + summary.ready_encoder_prefill_lanes,
+                summary.ready_terminal_prefill_tokens + summary.ready_encoder_prefill_tokens,
+            ),
+            crate::execution::CollectiveClass::EncoderOnly => (
+                summary.ready_encoder_prefill_lanes,
+                summary.ready_encoder_prefill_tokens,
+            ),
+            _ => (0, 0),
+        };
+        if ready_lanes >= 2 {
+            let candidates = || packed_indices.iter().map(|&idx| &catalog.graphs[idx]);
+            let chosen = candidates()
+                .filter(|g| {
+                    g.batch_capacity >= ready_lanes && g.packed_token_capacity >= ready_tokens
+                })
+                .min_by_key(|g| (g.packed_token_capacity, g.batch_capacity, g.index))
+                .or_else(|| {
+                    candidates()
+                        .filter(|g| {
+                            g.packed_token_capacity
+                                >= ready_tokens.min(worker.config.limits.prefill_chunk_size)
+                        })
+                        .max_by_key(|g| (g.batch_capacity, g.packed_token_capacity))
+                })
+                .or_else(|| {
+                    candidates().max_by_key(|g| (g.packed_token_capacity, g.batch_capacity))
+                });
+            if let Some(info) = chosen
+                && let Some(plan) = worker.scheduler.plan_packed_prefill(
+                    info.kind,
+                    info.batch_capacity,
+                    info.token_capacity,
+                    info.packed_token_capacity,
+                )
+                && plan.lanes.len() >= 2
+            {
+                let work_tokens: usize = plan.lanes.iter().map(|l| l.tokens).sum();
+                return Some((
+                    PrefillProposal {
+                        graph_index: info.index,
+                        lanes: plan.lanes.len(),
+                        work_tokens,
+                        packed: true,
+                    },
+                    plan,
+                ));
+            }
+        }
+    }
+
+    // 2. Single-lane prefill within this collective class.
+    let indices = catalog.single_prefill_indices_for_class(class);
+    if indices.is_empty() {
+        return None;
+    }
+    let class_target_tokens = match class {
+        crate::execution::CollectiveClass::FullMainOnly => {
+            summary.max_terminal_single_prefill_tokens
+        }
+        crate::execution::CollectiveClass::EncoderOnly => summary.max_encoder_single_prefill_tokens,
+        _ => 0,
+    };
+    let target_tokens = if class_target_tokens > 0 {
+        class_target_tokens
+    } else {
+        summary.max_single_prefill_tokens
+    };
+    let raw_pos =
+        indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < target_tokens);
+    let probe_pos = if raw_pos < indices.len() {
+        raw_pos
+    } else {
+        let max_cap = catalog.graphs[*indices.last().unwrap()].token_capacity;
+        indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < max_cap)
+    };
+    let probe_info = &catalog.graphs[indices[probe_pos]];
+    let mut best: Option<(usize, usize, usize, ScheduledPlan)> = None;
+    if let Some(plan) = worker
+        .scheduler
+        .plan_single_prefill(probe_info.kind, probe_info.token_capacity)
+    {
+        let work = plan.lanes[0].tokens;
+        if work >= target_tokens.min(probe_info.token_capacity) {
+            return Some((
+                PrefillProposal {
+                    graph_index: probe_info.index,
+                    lanes: 1,
+                    work_tokens: work,
+                    packed: false,
+                },
+                plan,
+            ));
+        }
+        best = Some((probe_pos, probe_info.index, work, plan));
+    }
+    for (pos, &idx) in indices.iter().enumerate() {
+        if pos == probe_pos {
+            continue;
+        }
+        let info = &catalog.graphs[idx];
+        if let Some(plan) = worker
+            .scheduler
+            .plan_single_prefill(info.kind, info.token_capacity)
+        {
+            let work = plan.lanes[0].tokens;
+            if best.as_ref().is_none_or(|&(best_pos, _, best_work, _)| {
+                work > best_work || (work == best_work && pos < best_pos)
+            }) {
+                best = Some((pos, info.index, work, plan));
+            }
+            if work >= target_tokens {
+                break;
+            }
+        }
+    }
+    best.map(|(_, graph_index, work_tokens, plan)| {
+        (
+            PrefillProposal {
+                graph_index,
+                lanes: 1,
+                work_tokens,
+                packed: false,
+            },
+            plan,
+        )
+    })
+}
+
+fn select_wide_prefill_proposals(
+    worker: &Worker<'_>,
+    catalog: &DpEpCatalog,
+    summary: crate::scheduler::DpEpReadySummary,
+) -> (
+    Option<PrefillProposal>,
+    Option<PrefillProposal>,
+    CachedPrefillPlans,
+) {
+    use crate::execution::CollectiveClass;
+    let mut cached = CachedPrefillPlans::default();
+    if summary.ready_terminal_prefill_lanes > 0 && summary.ready_encoder_prefill_lanes > 0 {
+        let full_main =
+            select_wide_prefill_for_class(worker, catalog, summary, CollectiveClass::FullMainOnly);
+        let encoder =
+            select_wide_prefill_for_class(worker, catalog, summary, CollectiveClass::EncoderOnly);
+        match (full_main, encoder) {
+            (Some((fm_prop, fm_plan)), Some((enc_prop, enc_plan))) => {
+                cached.primary = Some((fm_prop.graph_index, fm_plan));
+                cached.alt = Some((enc_prop.graph_index, enc_plan));
+                (Some(fm_prop), Some(enc_prop), cached)
+            }
+            (Some((prop, plan)), None) | (None, Some((prop, plan))) => {
+                cached.primary = Some((prop.graph_index, plan));
+                (Some(prop), None, cached)
+            }
+            (None, None) => (None, None, cached),
+        }
+    } else if summary.ready_encoder_prefill_lanes > 0 && summary.ready_terminal_prefill_lanes == 0 {
+        let chosen =
+            select_wide_prefill_for_class(worker, catalog, summary, CollectiveClass::EncoderOnly)
+                .or_else(|| {
+                    select_wide_prefill_for_class(
+                        worker,
+                        catalog,
+                        summary,
+                        CollectiveClass::FullMainOnly,
+                    )
+                });
+        if let Some((prop, plan)) = chosen {
+            cached.primary = Some((prop.graph_index, plan));
+            (Some(prop), None, cached)
+        } else {
+            (None, None, cached)
+        }
+    } else {
+        let chosen =
+            select_wide_prefill_for_class(worker, catalog, summary, CollectiveClass::FullMainOnly)
+                .or_else(|| {
+                    select_wide_prefill_for_class(
+                        worker,
+                        catalog,
+                        summary,
+                        CollectiveClass::EncoderOnly,
+                    )
+                });
+        if let Some((prop, plan)) = chosen {
+            cached.primary = Some((prop.graph_index, plan));
+            (Some(prop), None, cached)
+        } else {
+            (None, None, cached)
+        }
+    }
 }
 
 fn select_best_prefill_proposal_family(
@@ -2609,7 +2874,7 @@ fn execute_hetero_action<B: RankBackend>(
     backend: &mut B,
     coordinator: &DpEpCoordinator,
     action: DpEpRankAction,
-    cached_prefill_plan: Option<(usize, ScheduledPlan)>,
+    cached_prefill_plans: &mut CachedPrefillPlans,
 ) -> Result<(bool, bool)> {
     let catalog = coordinator.catalog();
     match action {
@@ -2617,9 +2882,9 @@ fn execute_hetero_action<B: RankBackend>(
             graph_index,
             packed,
         } => {
-            let plan = match cached_prefill_plan {
-                Some((cached_idx, plan)) if cached_idx == graph_index => Some(plan),
-                _ => {
+            let plan = cached_prefill_plans
+                .take_for_graph(graph_index)
+                .or_else(|| {
                     let info = catalog.graph(graph_index);
                     if packed {
                         worker.scheduler.plan_packed_prefill(
@@ -2633,11 +2898,20 @@ fn execute_hetero_action<B: RankBackend>(
                             .scheduler
                             .plan_single_prefill(info.kind, info.token_capacity)
                     }
-                }
-            };
+                });
             if let Some(plan) = plan {
                 execute_active_single_phase(worker, backend, coordinator, graph_index, &plan)?;
                 Ok((true, false))
+            } else {
+                execute_zero_live(worker, backend, coordinator, graph_index)?;
+                Ok((false, false))
+            }
+        }
+        DpEpRankAction::Decode { graph_index } => {
+            let info = catalog.graph(graph_index);
+            if let Some(plan) = worker.scheduler.plan_decode_shape(info.batch_capacity) {
+                execute_active_single_phase(worker, backend, coordinator, graph_index, &plan)?;
+                Ok((false, true))
             } else {
                 execute_zero_live(worker, backend, coordinator, graph_index)?;
                 Ok((false, false))
@@ -2658,9 +2932,236 @@ fn execute_hetero_action<B: RankBackend>(
                 Ok((false, false))
             }
         }
+        DpEpRankAction::SplitVerify { .. } => {
+            Err("SplitVerify action requires two-phase HeteroSplit wave execution".into())
+        }
         DpEpRankAction::ZeroLive { graph_index } => {
             execute_zero_live(worker, backend, coordinator, graph_index)?;
             Ok((false, false))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_hetero_split_wave<B: RankBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    batch_capacity: usize,
+    token_capacity: usize,
+    draft_tokens: usize,
+    proposal_graph: usize,
+    action: DpEpRankAction,
+    cached_prefill_plans: &mut CachedPrefillPlans,
+) -> Result<(bool, bool)> {
+    let ladder = coordinator
+        .catalog()
+        .split_ladder(false, batch_capacity, token_capacity, draft_tokens)
+        .ok_or("elected wide hetero-split speculative ladder is absent from catalog")?;
+    let max_packed = ladder.max_packed_token_capacity();
+
+    // Phase 1: Lockstep homogeneous `proposal_graph` (`DraftOnly` collective):
+    // `SplitVerify` riders draft live while prefill/decode/idle peers run zero-live.
+    let phase1 = (|| -> Result<Option<(ScheduledPlan, FrameCompletion, Vec<Vec<f32>>, DpEpVerifyEntry)>> {
+        if let DpEpRankAction::SplitVerify { verify_budget } = action {
+            worker
+                .scheduler
+                .advance_to(super::super::observation::monotonic_ns())?;
+            if let Some(mut plan) = worker.scheduler.plan_speculative_shape(
+                batch_capacity,
+                token_capacity,
+                draft_tokens,
+                max_packed,
+            ) {
+                validate_sampling_admissions(&plan, &worker.admissions)?;
+                worker.scheduler.prepare_step_pages(&mut plan)?;
+                let fence = backend.next_fence()?;
+                {
+                    let inputs = worker
+                        .inputs
+                        .as_mut()
+                        .expect("worker inputs initialized before submission");
+                    crate::model::pack_inputs_for_graph_with_packed_grammar(
+                        inputs,
+                        worker.config,
+                        &worker.scheduler,
+                        &plan,
+                        &worker.admissions,
+                        proposal_graph,
+                        &[],
+                    )?;
+                }
+                submit_staged_backend(
+                    worker,
+                    backend,
+                    coordinator,
+                    proposal_graph,
+                    Some(&plan),
+                    fence,
+                    true,
+                    true,
+                    false,
+                )?;
+                let prop_completion =
+                    poll_until_fence(backend, fence, coordinator, worker.metrics)?;
+                worker.check_async_transfers()?;
+                for lane in &plan.lanes {
+                    let record = &prop_completion.records[lane.request.slot as usize];
+                    if record.status == 3 {
+                        return Err(ExecutionError::Device {
+                            code: record.error_code,
+                        }
+                        .into());
+                    }
+                }
+                let confidence = prop_completion
+                    .proposal_confidence
+                    .clone()
+                    .ok_or("DP-EP hetero-split proposal completion lacks proposal_confidence")?;
+                let ceilings: Vec<usize> = plan.lanes.iter().map(|lane| lane.tokens).collect();
+                let chosen = if let Some(split_ladder) = worker.split_catalog.ladder(
+                    false,
+                    batch_capacity,
+                    token_capacity,
+                    draft_tokens,
+                ) {
+                    // Wave wall time is governed by sibling prefill compute, so select the
+                    // tightest useful-survival verifier within `verify_budget` instead of
+                    // truncating drafts against standalone decode timing.
+                    let entry = select_verify_entry(
+                        split_ladder,
+                        &confidence,
+                        &ceilings,
+                        verify_budget,
+                        |_| None,
+                    );
+                    if entry.packed_token_capacity >= plan.lanes.len()
+                        && entry.packed_token_capacity <= verify_budget
+                    {
+                        DpEpVerifyEntry {
+                            graph_index: entry.graph_index,
+                            packed_token_capacity: entry.packed_token_capacity,
+                            binds_packed_grammar_mask: entry.binds_packed_grammar_mask,
+                        }
+                    } else {
+                        let demand = demanded_verify_tokens(&confidence, &ceilings, draft_tokens)
+                            .max(plan.lanes.len());
+                        ladder
+                            .verifier_for_demand_capped(demand, verify_budget)
+                            .ok_or("DP-EP hetero-split verify budget cannot cover active lanes")?
+                    }
+                } else {
+                    let demand = demanded_verify_tokens(&confidence, &ceilings, draft_tokens)
+                        .max(plan.lanes.len());
+                    ladder
+                        .verifier_for_demand_capped(demand, verify_budget)
+                        .ok_or("DP-EP hetero-split verify budget cannot cover active lanes")?
+                };
+                return Ok(Some((plan, prop_completion, confidence, chosen)));
+            }
+        }
+        execute_zero_live(worker, backend, coordinator, proposal_graph)?;
+        Ok(None)
+    })();
+    let active_phase1 = match phase1 {
+        Ok(state) => state,
+        Err(err) => {
+            coordinator.abort(err.clone());
+            return Err(err);
+        }
+    };
+
+    // Abort-safe midpoint barrier before entering the Phase-2 `FullMainOnly` collective.
+    coordinator.agree_hetero_split_phase2(rank)?;
+
+    // Phase 2: One heterogeneous `FullMainOnly` collective across all W ranks pairing
+    // `SplitVerify` riders (capped to their pre-agreed `verify_budget`) with `Prefill`,
+    // `Decode`, `SpecWidthOne`, and `ZeroLive` siblings.
+    let phase2 = (|| -> Result<(bool, bool)> {
+        if matches!(action, DpEpRankAction::SplitVerify { .. }) {
+            if let Some((plan, prop_completion, confidence, agreed)) = active_phase1 {
+                let verify_plan = worker.scheduler.retarget_split_verify(
+                    &plan,
+                    batch_capacity,
+                    draft_tokens,
+                    agreed.packed_token_capacity,
+                )?;
+                let packed_buffers = build_packed_grammar_for_verify(
+                    worker,
+                    agreed.binds_packed_grammar_mask,
+                    &verify_plan,
+                    prop_completion.packed_grammar_drafts.as_deref(),
+                )?;
+                let verify_fence = backend.next_fence()?;
+                worker.scheduler.commit(&verify_plan, verify_fence)?;
+                {
+                    let inputs = worker
+                        .inputs
+                        .as_mut()
+                        .expect("worker inputs initialized before submission");
+                    let packed_rows = borrow_packed_grammar_rows(&packed_buffers);
+                    crate::model::pack_inputs_for_graph_with_packed_grammar(
+                        inputs,
+                        worker.config,
+                        &worker.scheduler,
+                        &verify_plan,
+                        &worker.admissions,
+                        agreed.graph_index,
+                        &packed_rows,
+                    )?;
+                }
+                let requires_empty_queue =
+                    worker.scheduler.plan_requires_empty_queue(&verify_plan);
+                let blocks_following =
+                    worker.scheduler.submitted_step(verify_fence)?.requires_feedback;
+                submit_staged_backend(
+                    worker,
+                    backend,
+                    coordinator,
+                    agreed.graph_index,
+                    Some(&verify_plan),
+                    verify_fence,
+                    requires_empty_queue,
+                    blocks_following,
+                    true,
+                )?;
+                observe_submission(
+                    worker.metrics,
+                    &worker.scheduler,
+                    &verify_plan,
+                    backend.outstanding(),
+                )?;
+                worker.metrics.scheduler_trace.submitted(
+                    super::super::observation::monotonic_ns(),
+                    agreed.graph_index,
+                    &verify_plan,
+                    blocks_following,
+                );
+                let mut verify_completion =
+                    poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
+                if verify_completion.proposal_confidence.is_none() {
+                    verify_completion.proposal_confidence = Some(confidence);
+                }
+                merge_phase_timing(&mut verify_completion.timing, prop_completion.timing);
+                let kind = backend.manifest().graphs[verify_completion.graph_index].kind;
+                worker.complete_with_metrics(kind, verify_completion, true)?;
+                return Ok((false, true));
+            }
+            let zero_graph = coordinator
+                .catalog()
+                .zero_live_full_main
+                .ok_or("DP-EP hetero-split missing zero_live_full_main anchor")?;
+            execute_zero_live(worker, backend, coordinator, zero_graph)?;
+            return Ok((false, false));
+        }
+        execute_hetero_action(worker, backend, coordinator, action, cached_prefill_plans)
+    })();
+    match phase2 {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            coordinator.abort(err.clone());
+            Err(err)
         }
     }
 }
@@ -2670,31 +3171,34 @@ fn execute_homogeneous_wave<B: RankBackend>(
     backend: &mut B,
     coordinator: &DpEpCoordinator,
     graph_index: usize,
-    cached_prefill_plan: Option<(usize, ScheduledPlan)>,
+    cached_prefill_plans: &mut CachedPrefillPlans,
 ) -> Result<(bool, bool)> {
     let info = coordinator.catalog().graph(graph_index);
-    let plan = match cached_prefill_plan {
-        Some((cached_idx, plan)) if cached_idx == graph_index => Some(plan),
-        _ if info.packed_prefill => worker.scheduler.plan_packed_prefill(
-            info.kind,
-            info.batch_capacity,
-            info.token_capacity,
-            info.packed_token_capacity,
-        ),
-        _ if info.kind.is_prefill() => worker
-            .scheduler
-            .plan_single_prefill(info.kind, info.token_capacity),
-        _ if info.kind == GraphKind::Speculative => worker.scheduler.plan_speculative_shape(
-            info.batch_capacity,
-            info.token_capacity,
-            info.draft_tokens,
-            info.packed_token_capacity,
-        ),
-        _ if info.kind == GraphKind::Decode => {
+    let plan = cached_prefill_plans.take_for_graph(graph_index).or_else(|| {
+        if info.packed_prefill {
+            worker.scheduler.plan_packed_prefill(
+                info.kind,
+                info.batch_capacity,
+                info.token_capacity,
+                info.packed_token_capacity,
+            )
+        } else if info.kind.is_prefill() {
+            worker
+                .scheduler
+                .plan_single_prefill(info.kind, info.token_capacity)
+        } else if info.kind == GraphKind::Speculative {
+            worker.scheduler.plan_speculative_shape(
+                info.batch_capacity,
+                info.token_capacity,
+                info.draft_tokens,
+                info.packed_token_capacity,
+            )
+        } else if info.kind == GraphKind::Decode {
             worker.scheduler.plan_decode_shape(info.batch_capacity)
+        } else {
+            None
         }
-        _ => None,
-    };
+    });
     if let Some(plan) = plan {
         let is_prefill = info.kind.is_prefill();
         execute_active_single_phase(worker, backend, coordinator, graph_index, &plan)?;
@@ -3894,6 +4398,29 @@ mod tests {
                 .or_else(|| read_i32s("admission_count").first().copied())
                 .unwrap_or(0)
                 .max(0) as usize;
+            let qlens = read_i32s("query_lengths");
+            let live_tokens = if live_rows == 0 {
+                0
+            } else if self.manifest.speculative_role(&graph) == Some(SpeculativeRole::SplitVerify) {
+                let sum: usize = qlens
+                    .iter()
+                    .take(live_rows)
+                    .map(|&q| q.max(0) as usize)
+                    .sum();
+                if sum > 0 {
+                    sum.min(graph.packed_tokens())
+                } else {
+                    graph.packed_tokens()
+                }
+            } else if !qlens.is_empty() {
+                qlens
+                    .iter()
+                    .take(live_rows)
+                    .map(|&q| q.max(0) as usize)
+                    .sum()
+            } else {
+                live_rows
+            };
 
             self.fabric.record_launch(
                 self.rank,
@@ -3907,14 +4434,13 @@ mod tests {
                     self.rank,
                     class,
                     graph_index,
-                    graph.packed_tokens(),
+                    live_tokens,
                     live_rows > 0,
                 )?;
             }
 
             let slots = read_i32s("row_slot_ids");
             let gens = read_i64s("row_generations");
-            let qlens = read_i32s("query_lengths");
             let prefix_limits = read_i32s("speculative_prefix_limits");
             let samples = read_i32s("sample_enabled");
             let cap = self.manifest.request_capacity();
@@ -4429,6 +4955,42 @@ mod tests {
                         if width > 1 {
                             speculative_survival = Some(surv);
                         }
+                    }
+                }
+                GraphKind::Decode => {
+                    for row in 0..live_rows {
+                        let slot = slots[row] as usize;
+                        let (generation_id, mut consumed, mut generated, max_new, eos, is_gram) =
+                            self.slots[slot];
+                        let smask = &self.slot_mask[slot * self.words..(slot + 1) * self.words];
+                        let tok = if is_gram {
+                            let want = self
+                                .grammar_target
+                                .get(generated as usize)
+                                .copied()
+                                .unwrap_or(eos);
+                            if Self::mask_allows(smask, want) {
+                                want
+                            } else {
+                                Self::first_allowed(smask, self.vocab).unwrap_or(eos)
+                            }
+                        } else {
+                            b'A' as u32 + (generated as u32 % 26)
+                        };
+                        consumed += 1;
+                        generated += 1;
+                        let finished = tok == eos || generated >= max_new;
+                        self.slots[slot] =
+                            (generation_id, consumed, generated, max_new, eos, is_gram);
+                        records[slot] = CompletionRecord {
+                            generation: generation_id,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: consumed,
+                            generated_tokens: generated,
+                            token_id: tok as i64,
+                            status: if finished { 2 } else { 1 },
+                            ..Default::default()
+                        };
                     }
                 }
                 _ => {}
@@ -6528,11 +7090,11 @@ mod tests {
 
         let summary = worker.scheduler.dp_ep_ready_summary();
         assert_eq!(summary.ready_prefill_lanes, 1);
-        let (proposal, cached) = build_rank_proposal(&worker, &catalog, summary, 0, 0);
+        let (proposal, mut cached) = build_rank_proposal(&worker, &catalog, summary, 0, 0, 0);
         let prefill = proposal.prefill.expect("expected prefill proposal");
-        let (cached_idx, cached_plan) =
-            cached.expect("expected cached prefill plan matching proposal");
-        assert_eq!(cached_idx, prefill.graph_index);
+        let cached_plan = cached
+            .take_for_graph(prefill.graph_index)
+            .expect("expected cached prefill plan matching proposal");
         assert_eq!(cached_plan.lanes.len(), prefill.lanes);
 
         // Concurrent fleet_metrics updates publish final consistent totals without losing updates.
@@ -6859,7 +7421,7 @@ mod tests {
             max_decode_width: 1,
             ..Default::default()
         };
-        let (proposal, _) = build_rank_proposal(&worker, &catalog, summary, 0, 0);
+        let (proposal, _) = build_rank_proposal(&worker, &catalog, summary, 0, 0, 0);
         let decode = proposal.decode.expect("expected speculative decode proposal");
         assert_eq!(
             catalog.graph(decode.graph_index).token_capacity,
@@ -7011,6 +7573,7 @@ mod tests {
             world_size: 4,
             ep_hetero_recv_tokens: 1024,
             ep_max_local_tokens: 1024,
+            effective_ep_max_local_tokens: 1024,
             dp_ep_narrow_max_fleet_concurrency: 0,
             graphs: vec![
                 make_spec(0, 1, 1),
@@ -7026,6 +7589,8 @@ mod tests {
             has_standalone_packed_prefill: false,
             single_full_main_prefill_indices: vec![],
             single_encoder_prefill_indices: vec![],
+            packed_full_main_prefill_indices: vec![],
+            packed_encoder_prefill_indices: vec![],
             packed_prefill_indices: vec![],
             packed_terminal_prefill_indices: vec![],
             decode_indices: vec![],
@@ -9330,6 +9895,7 @@ mod tests {
             world_size: 4,
             ep_hetero_recv_tokens: 1024,
             ep_max_local_tokens: 1024,
+            effective_ep_max_local_tokens: 1024,
             dp_ep_narrow_max_fleet_concurrency: 2,
             graphs: vec![
                 DpEpGraphInfo {
@@ -9375,6 +9941,8 @@ mod tests {
             has_standalone_packed_prefill: false,
             single_full_main_prefill_indices: vec![],
             single_encoder_prefill_indices: vec![],
+            packed_full_main_prefill_indices: vec![],
+            packed_encoder_prefill_indices: vec![],
             packed_prefill_indices: vec![],
             packed_terminal_prefill_indices: vec![],
             decode_indices: vec![],
@@ -11363,20 +11931,20 @@ mod tests {
         }
         assert_eq!(router.loads(), vec![0, 0, 0, 0]);
 
-        // Phase E: Homogeneous fail-closed Wide split verify (`ep_max_local_tokens = 0`)
+        // Phase E: Homogeneous fail-closed Wide split verify (`ep_hetero_recv_tokens = 0`)
         // forces idle ranks onto zero-live `packed-verify*` and proves zero-initialized
         // `packed_grammar_mask` neutralization works on idle peers too.
         {
             let (mut homo_cfg, homo_manifest, homo_fe) = dual_catalog_split_only_fixture(2);
             homo_cfg.parallelism = ParallelismContract::DpEp {
                 world_size: 4,
-                ep_hetero_recv_tokens: 1024,
+                ep_hetero_recv_tokens: 0,
                 ep_max_local_tokens: 0,
                 dp_ep_narrow_max_fleet_concurrency: 2,
             };
             let homo_cfg = Arc::new(homo_cfg);
             let homo_fe = Arc::new(homo_fe);
-            let homo_fabric = Arc::new(MockEpFabric::new(4, 1024));
+            let homo_fabric = Arc::new(MockEpFabric::new(4, 0));
             let (h_coord, h_router, h_ingress, h_metrics, h_stop, _h_senders, h_threads) =
                 spawn_dual_mode_cluster(
                     homo_cfg,
@@ -12146,5 +12714,447 @@ mod tests {
             h.join().unwrap().unwrap();
         }
         assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dp4_ep4_hetero_split_overlaps_prefill_and_full_width_verify_with_default_strip_cap() {
+        // Mirror a deployment that declares `ep_hetero_recv_tokens = 8192` while omitting
+        // `ep_max_local_tokens` (0), with split-only speculation and packed grammar masks.
+        let (mut config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+        manifest.graphs.retain(|g| !g.is_narrow());
+        config
+            .contract
+            .graphs
+            .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        assert!(catalog.hetero_enabled());
+        assert_eq!(
+            catalog.effective_ep_max_local_tokens,
+            crate::execution::dp_ep::DEFAULT_EP_MAX_LOCAL_TOKENS
+        );
+
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let fabric = Arc::new(MockEpFabric::new(4, 8192));
+        let grammar_target: Vec<u32> = b"{\"status\":\"ok\"}"
+            .iter()
+            .map(|&b| b as u32)
+            .chain(std::iter::once(256))
+            .collect();
+
+        let mut senders = Vec::new();
+        let mut threads = Vec::new();
+        for rank in 0..4usize {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+            senders.push(tx);
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            let r_target = grammar_target.clone();
+            threads.push(thread::spawn(move || {
+                let scheduler =
+                    configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
+                let mut worker = Worker::new(
+                    &r_cfg,
+                    &r_fe,
+                    &r_stop,
+                    &r_metrics,
+                    scheduler,
+                    rx,
+                    64,
+                );
+                worker.inputs = Some(inputs);
+                let mut backend =
+                    MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, r_target);
+                let result = run_dp_ep_rank(rank, &mut worker, &mut backend, &r_coord, &r_fleet);
+                if let Err(err) = &result {
+                    r_coord.abort(err.clone());
+                }
+                result
+            }));
+        }
+
+        let tok = byte_tokenizer();
+        let compiler =
+            GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "status": { "const": "ok" } },
+            "required": ["status"],
+            "additionalProperties": false
+        });
+
+        let send_to = |rank: usize, prompt: Prompt| {
+            let (inc, stream) = make_dual_incoming(prompt, metrics.clone());
+            senders[rank].send(vec![inc]).unwrap();
+            coordinator.wake_all();
+            stream
+        };
+
+        // Seed Ranks 1..3 with active multi-token decoders (including packed-grammar on Rank 1).
+        let mut gram_streams = vec![send_to(
+            1,
+            plain_prompt(
+                vec![70, 71, 72, 73, 74, 75],
+                32,
+                Some(compiler.compile_json_schema(&schema).unwrap()),
+            ),
+        )];
+        let mut plain_streams = vec![
+            (
+                80usize,
+                send_to(2, plain_prompt(vec![80, 81, 82, 83, 84, 85], 80, None)),
+            ),
+            (
+                80usize,
+                send_to(3, plain_prompt(vec![90, 91, 92, 93, 94, 95], 80, None)),
+            ),
+        ];
+
+        // Stagger fresh prefills onto Rank 0 (and another grammar request onto Rank 1) while
+        // Ranks 1..3 decode so HeteroSplit waves pair TerminalPrefill with SplitVerify.
+        for i in 0..8u32 {
+            thread::sleep(Duration::from_millis(2));
+            let prompt: Vec<u32> = (0..12).map(|k| 110 + i * 17 + k).collect();
+            if i % 3 == 0 {
+                gram_streams.push(send_to(
+                    0,
+                    plain_prompt(
+                        prompt,
+                        32,
+                        Some(compiler.compile_json_schema(&schema).unwrap()),
+                    ),
+                ));
+            } else {
+                plain_streams.push((12, send_to(0, plain_prompt(prompt, 12, None))));
+            }
+        }
+
+        for stream in gram_streams {
+            let (toks, _, reason, _) = drain_generation(stream);
+            assert_eq!(reason, "stop");
+            let out: String = toks
+                .iter()
+                .filter(|&&t| t < 256)
+                .map(|&t| t as u8 as char)
+                .collect();
+            assert_eq!(out, "{\"status\":\"ok\"}");
+            assert_eq!(toks.last().copied(), Some(256));
+        }
+        for (expected_len, stream) in plain_streams {
+            let (toks, _, _, _) = drain_generation(stream);
+            assert_eq!(toks.len(), expected_len);
+        }
+
+        // Confirm at least one FullMainOnly collective wave directly overlapped a live prefill
+        // on one rank with a live SplitVerify (`packed-verify*`) on a sibling rank.
+        let waves = fabric.observed_waves.lock().unwrap().clone();
+        let overlapped_split_verify = waves.iter().any(|wave| {
+            let has_live_prefill = wave.iter().any(|&(_, class, g_idx, live)| {
+                live && class == CollectiveClass::FullMainOnly
+                    && manifest.graphs[g_idx].kind.is_prefill()
+            });
+            let has_live_split_verify = wave.iter().any(|&(_, class, g_idx, live)| {
+                live && class == CollectiveClass::FullMainOnly
+                    && manifest.speculative_role(&manifest.graphs[g_idx])
+                        == Some(SpeculativeRole::SplitVerify)
+            });
+            has_live_prefill && has_live_split_verify
+        });
+        assert!(
+            overlapped_split_verify,
+            "expected at least one HeteroSplit FullMainOnly wave overlapping live prefill with live packed-verify*"
+        );
+        assert!(
+            fabric.multi_token_grammar_verifies.load(Ordering::Relaxed) >= 1,
+            "expected multi-token packed_grammar_mask verification across HeteroSplit / SplitSpeculative waves"
+        );
+
+        stop.store(true, Ordering::Release);
+        drop(senders);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn dp4_ep4_hetero_split_phase1_failure_aborts_prefill_peers_without_deadlock() {
+        let (mut config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+        manifest.graphs.retain(|g| !g.is_narrow());
+        config
+            .contract
+            .graphs
+            .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        // Fail Rank 1 on its wide SplitProposal so Rank 0 (running ZeroLive in Phase 1 while
+        // holding a Phase-2 Prefill) must abort cleanly at `agree_hetero_split_phase2`.
+        let fabric = Arc::new(MockEpFabric::new(4, 8192).with_proposal_failure(1, false));
+
+        let mut senders = Vec::new();
+        let mut threads = Vec::new();
+        for rank in 0..4usize {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(32);
+            senders.push(tx);
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            threads.push(thread::spawn(move || {
+                let scheduler =
+                    configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
+                let mut worker = Worker::new(
+                    &r_cfg,
+                    &r_fe,
+                    &r_stop,
+                    &r_metrics,
+                    scheduler,
+                    rx,
+                    32,
+                );
+                worker.inputs = Some(inputs);
+                let mut backend =
+                    MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, Vec::new());
+                let result = run_dp_ep_rank(rank, &mut worker, &mut backend, &r_coord, &r_fleet);
+                if let Err(err) = &result {
+                    r_coord.abort(err.clone());
+                }
+                result
+            }));
+        }
+
+        // Send a short prompt to Rank 1 (prefills to SplitDecode) and a 2-chunk prompt to Rank 0
+        // (or fresh prompt) so Phase 1 failure on Rank 1 triggers abort across all 4 peers cleanly.
+        let (inc1, mut stream1) =
+            make_dual_incoming(plain_prompt(vec![65, 66, 67, 68], 24, None), metrics.clone());
+        let (inc0, mut stream0) =
+            make_dual_incoming(plain_prompt(vec![70, 71, 72, 73], 24, None), metrics);
+        senders[1].send(vec![inc1]).unwrap();
+        coordinator.wake_all();
+        thread::sleep(Duration::from_millis(1));
+        let _ = senders[0].send(vec![inc0]);
+        coordinator.wake_all();
+
+        // Both streams must terminate (either completion or error) without hanging, and all 4
+        // rank threads must exit cleanly with the coordinator aborted.
+        let mut saw_err = false;
+        for stream in [&mut stream1, &mut stream0] {
+            while let Some(ev) = stream.events.blocking_recv() {
+                if matches!(ev, GenerationEvent::Error(_)) {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_err || coordinator.is_aborted().is_some(),
+            "expected Phase-1 SplitProposal device failure to abort the fleet"
+        );
+        stop.store(true, Ordering::Release);
+        drop(senders);
+        coordinator.wake_all();
+        let mut err_ranks = 0usize;
+        for h in threads {
+            if h.join().unwrap().is_err() {
+                err_ranks += 1;
+            }
+        }
+        assert!(err_ranks >= 1);
+        assert!(coordinator.is_aborted().is_some());
+    }
+
+    #[test]
+    fn dp4_ep4_dense_decode_overlaps_prefill_heterogeneously() {
+        let (mut config, mut manifest, frontend) = dp_ep_test_config_and_manifest();
+        // Convert speculative width=1 graphs into pure dense `GraphKind::Decode` graphs and drop
+        // speculative widths so the fleet serves dense decode only.
+        manifest
+            .graphs
+            .retain(|g| g.kind != GraphKind::Speculative || g.token_capacity == 1);
+        for g in &mut manifest.graphs {
+            if g.kind == GraphKind::Speculative {
+                let new_name = format!("decode{}", g.batch_capacity);
+                if let Some(sem) = config.contract.graphs.iter_mut().find(|gc| gc.graph == g.name) {
+                    sem.graph = new_name.clone();
+                    sem.kind = crate::model::contract::GraphOperation::Decode;
+                }
+                g.name = new_name;
+                g.kind = GraphKind::Decode;
+                g.draft_tokens = 0;
+                g.packed_token_capacity = 0;
+            }
+        }
+        config
+            .contract
+            .graphs
+            .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+        config.speculative_widths.clear();
+        config.speculative_fixed_width = None;
+        config.completion_token_capacity = 1;
+        manifest.completion_token_capacity = 1;
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let fabric = Arc::new(MockEpFabric::new(4, 8192));
+
+        let mut senders = Vec::new();
+        let mut threads = Vec::new();
+        for rank in 0..4usize {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(32);
+            senders.push(tx);
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            threads.push(thread::spawn(move || {
+                let scheduler =
+                    configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
+                let mut worker = Worker::new(
+                    &r_cfg,
+                    &r_fe,
+                    &r_stop,
+                    &r_metrics,
+                    scheduler,
+                    rx,
+                    32,
+                );
+                worker.inputs = Some(inputs);
+                let mut backend =
+                    MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, Vec::new());
+                let result = run_dp_ep_rank(rank, &mut worker, &mut backend, &r_coord, &r_fleet);
+                if let Err(err) = &result {
+                    r_coord.abort(err.clone());
+                }
+                result
+            }));
+        }
+
+        let send_to = |rank: usize, prompt: Vec<u32>, max_new: u32| {
+            let (inc, stream) =
+                make_dual_incoming(plain_prompt(prompt, max_new, None), metrics.clone());
+            senders[rank].send(vec![inc]).unwrap();
+            coordinator.wake_all();
+            stream
+        };
+
+        // Rank 1 decodes 2 lanes (`decode4`), Rank 2 decodes 1 lane (`decode1`), while Rank 0
+        // receives staggered fresh prefills.
+        let mut streams = vec![
+            (40usize, send_to(1, vec![10, 11, 12, 13], 40)),
+            (40usize, send_to(1, vec![20, 21, 22, 23], 40)),
+            (40usize, send_to(2, vec![30, 31, 32, 33], 40)),
+        ];
+        for i in 0..6u32 {
+            thread::sleep(Duration::from_millis(2));
+            let p: Vec<u32> = (0..10).map(|k| 100 + i * 13 + k).collect();
+            streams.push((8, send_to(0, p, 8)));
+        }
+        for (want, stream) in streams {
+            let (toks, _, _, _) = drain_generation(stream);
+            assert_eq!(toks.len(), want);
+        }
+
+        let waves = fabric.observed_waves.lock().unwrap().clone();
+        let saw_prefill_plus_dense_decode = waves.iter().any(|wave| {
+            let has_pf = wave
+                .iter()
+                .any(|&(_, _, g, live)| live && manifest.graphs[g].kind.is_prefill());
+            let has_dec = wave
+                .iter()
+                .any(|&(_, _, g, live)| live && manifest.graphs[g].kind == GraphKind::Decode);
+            has_pf && has_dec
+        });
+        let saw_hetero_dense_decode = waves.iter().any(|wave| {
+            let all_decode = wave
+                .iter()
+                .all(|&(_, _, g, _)| manifest.graphs[g].kind == GraphKind::Decode);
+            let distinct: std::collections::HashSet<usize> =
+                wave.iter().map(|&(_, _, g, _)| g).collect();
+            all_decode && distinct.len() > 1
+        });
+        assert!(
+            saw_prefill_plus_dense_decode,
+            "expected FullMainOnly wave overlapping live prefill with live dense Decode"
+        );
+        assert!(
+            saw_hetero_dense_decode,
+            "expected heterogeneous dense Decode wave mixing decode4 and decode1/ZeroLive"
+        );
+
+        stop.store(true, Ordering::Release);
+        drop(senders);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
     }
 }
