@@ -480,6 +480,7 @@ struct Pending {
     fence: Fence,
     graph_index: usize,
     blocks_following: bool,
+    chained_split_proposal: bool,
     read_grammar_drafts: bool,
     dispatched: Instant,
     queued: bool,
@@ -1104,7 +1105,7 @@ impl GraphExecutor {
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.blocks_following)
+                .any(|pending| pending.blocks_following || pending.chained_split_proposal)
             && (!grammar_constrained
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
@@ -1369,6 +1370,78 @@ impl GraphExecutor {
         blocks_following: bool,
         read_grammar_drafts: bool,
     ) -> Result<Option<Fence>> {
+        self.check_submission_ready()?;
+        let (must_be_empty, blocks_following) =
+            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
+        self.submit_step_inner(
+            graph_index,
+            uploads,
+            must_be_empty,
+            blocks_following,
+            false,
+            false,
+            read_grammar_drafts,
+        )
+    }
+
+    /// Submit a phase-1 unmasked `SplitProposal` into an empty double-buffered frame so its
+    /// paired phase-2 graph can be queued immediately behind it on `resources.model` via
+    /// [`Self::submit_chained_split_verify`] without a midpoint host synchronization.
+    ///
+    /// Suppresses single-buffered `packed_grammar_drafts` D2H while keeping double-buffered
+    /// `proposal_confidence` D2H asynchronous on `resources.copy`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn submit_chained_split_proposal(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+    ) -> Result<Option<Fence>> {
+        self.check_submission_ready()?;
+        let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
+            Error::execution(ExecutionError::State, "graph index out of range")
+        })?;
+        if !self.manifest.is_split_proposal(graph) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "chained split proposal requires a SplitProposal graph",
+            ));
+        }
+        self.submit_step_inner(graph_index, uploads, true, false, false, true, false)
+    }
+
+    /// Submit an unmasked phase-2 `SplitVerify` (or zero-live `FullMainOnly` collective partner
+    /// with `confidence_width == 0`) directly behind an in-flight chained `SplitProposal` on the
+    /// same model stream, blocking further submissions until both frames drain.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn submit_chained_split_verify(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+    ) -> Result<Option<Fence>> {
+        self.check_submission_ready()?;
+        let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
+            Error::execution(ExecutionError::State, "graph index out of range")
+        })?;
+        if !(self.manifest.is_split_verify(graph) || graph.token_capacity <= 1)
+            || self.manifest.is_split_proposal(graph)
+            || graph.confidence_width != 0
+            || !matches!(
+                graph.kind,
+                GraphKind::Speculative
+                    | GraphKind::Decode
+                    | GraphKind::Prefill
+                    | GraphKind::TerminalPrefill
+            )
+        {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "chained split verify requires a zero-confidence SplitVerify or zero-live partner graph",
+            ));
+        }
+        self.submit_step_inner(graph_index, uploads, false, true, true, false, false)
+    }
+
+    fn check_submission_ready(&mut self) -> Result<()> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
                 format!("executor failed: {error}"),
@@ -1386,8 +1459,20 @@ impl GraphExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        let (must_be_empty, blocks_following) =
-            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_step_inner(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        must_be_empty: bool,
+        blocks_following: bool,
+        allow_after_chained_proposal: bool,
+        chained_split_proposal: bool,
+        read_grammar_drafts: bool,
+    ) -> Result<Option<Fence>> {
         let resources = self
             .resources
             .as_mut()
@@ -1400,17 +1485,28 @@ impl GraphExecutor {
             uploads,
             &mut self.resolved_uploads,
         )?;
-        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
+        let index = self.next_sequence as usize % 2;
+        if resources.frames[index].pending.is_some() {
+            return Ok(None);
+        }
+        if allow_after_chained_proposal {
+            let prev_is_chained_proposal = resources.frames[1 - index]
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.chained_split_proposal && !pending.blocks_following);
+            if !prev_is_chained_proposal {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "chained split verify requires an immediately preceding chained split proposal",
+                ));
+            }
+        } else if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.blocks_following)
+                .any(|pending| pending.blocks_following || pending.chained_split_proposal)
         {
-            return Ok(None);
-        }
-        let index = self.next_sequence as usize % 2;
-        if resources.frames[index].pending.is_some() {
             return Ok(None);
         }
         if self.next_sequence > i64::MAX as u64 {
@@ -1454,6 +1550,7 @@ impl GraphExecutor {
             fence,
             graph_index,
             blocks_following,
+            chained_split_proposal,
             read_grammar_drafts,
             dispatched,
             queued,
