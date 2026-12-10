@@ -539,11 +539,17 @@ while synchronizing every cross-rank collective graph through
 [`helios/src/execution/dp_ep.rs`](../helios/src/execution/dp_ep.rs) and
 [`helios/src/server/runtime/dp_ep_runtime.rs`](../helios/src/server/runtime/dp_ep_runtime.rs):
 
-- **Prefix-affinity routing (`DpRouter`):** hashes up to
-  `ROUTER_PREFIX_HASH_TOKENS = 64` leading prompt tokens with FNV-1a to select
-  a preferred rank for KV reuse, overriding to the least-loaded rank whenever
-  `preferred_load > min_load + ROUTER_MAX_SKEW` (`ROUTER_MAX_SKEW = 2`) or the
-  preferred rank would exceed per-rank `max_active`. Multi-item groups (such as
+- **Prefix-affinity routing (`DpRouter`):** computes chained `XxHash3_64`
+  fingerprints at 64-token (`HASH_BLOCK_TOKENS`) boundaries plus the exact
+  prompt length into a bounded LRU prefix directory
+  (`ROUTER_MAX_DIRECTORY_ENTRIES = 65_536`). On routing, it scans deepest to
+  shallowest for the deepest cached prefix held by a strict subset of ranks
+  within `min_load + ROUTER_MAX_SKEW` (`ROUTER_MAX_SKEW = 2`) and per-rank
+  `max_active`; when every rank already holds the deepest matching prefix (for
+  example, a shared system prompt) or no warm rank is eligible, it selects a
+  least-loaded rank with zero skew tie-broken by the full-prompt hash.
+  Narrow-mode replicated admissions record fleet-wide residency in one pass via
+  `route_replicated` / `route_group_replicated`, and multi-item groups (such as
   `/v1/completions` `n > 1`) route atomically to one rank via `route_group`.
 - **Per-rank DP-EP planning (`helios/src/scheduler/policy.rs`):** rank-local
   steps (`Snapshot`, `Init`, `Restore`, `Vision`, `Resume`) run independently

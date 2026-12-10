@@ -8,6 +8,8 @@
 //! lockstep wave election, and cross-rank coordinator.
 
 use std::{
+    collections::HashMap,
+    hash::Hasher,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
@@ -15,14 +17,19 @@ use std::{
     time::Duration,
 };
 
+use twox_hash::XxHash3_64;
+
 use crate::{
     Error, Result,
     execution::{CollectiveClass, ExecutionManifest, GraphKind, SamplingMode},
     model::ParallelismContract,
 };
 
-/// Maximum number of leading prompt tokens hashed for prefix-affinity rank routing.
-const ROUTER_PREFIX_HASH_TOKENS: usize = 64;
+/// Token stride between prefix-directory fingerprints used by [`DpRouter`].
+const ROUTER_PREFIX_BLOCK_TOKENS: usize = crate::cache::HASH_BLOCK_TOKENS;
+/// Maximum number of `(prefix_len, fingerprint)` entries retained in [`DpRouter`]'s
+/// advisory prefix directory before evicting the least-recently-used quartile.
+const ROUTER_MAX_DIRECTORY_ENTRIES: usize = 65_536;
 /// Maximum allowed load skew (`preferred_load - min_load`) before affinity falls back
 /// to the least-loaded rank.
 const ROUTER_MAX_SKEW: usize = 2;
@@ -302,23 +309,187 @@ impl DpEpCatalog {
     }
 }
 
-/// Deterministic FNV-1a 64-bit hash over the leading prompt prefix tokens.
-fn prefix_hash(tokens: &[u32]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &token in tokens.iter().take(ROUTER_PREFIX_HASH_TOKENS) {
-        for byte in token.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// Compact rank membership set with zero heap allocation for `world_size <= 64`.
+#[derive(Clone, Debug)]
+enum RankMask {
+    Inline(u64),
+    Wide(Vec<u64>),
+}
+
+impl RankMask {
+    fn empty(world_size: usize) -> Self {
+        if world_size <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Wide(vec![0; world_size.div_ceil(64)])
         }
     }
-    hash
+
+    fn insert(&mut self, rank: usize) {
+        match self {
+            Self::Inline(bits) => *bits |= 1u64 << rank,
+            Self::Wide(words) => words[rank / 64] |= 1u64 << (rank % 64),
+        }
+    }
+
+    fn set_all(&mut self, world_size: usize) {
+        match self {
+            Self::Inline(bits) => {
+                *bits = if world_size == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << world_size) - 1
+                };
+            }
+            Self::Wide(words) => {
+                for word in words.iter_mut() {
+                    *word = u64::MAX;
+                }
+                let rem = world_size % 64;
+                if rem != 0
+                    && let Some(last) = words.last_mut()
+                {
+                    *last = (1u64 << rem) - 1;
+                }
+            }
+        }
+    }
+
+    fn contains(&self, rank: usize) -> bool {
+        match self {
+            Self::Inline(bits) => (*bits & (1u64 << rank)) != 0,
+            Self::Wide(words) => (words[rank / 64] & (1u64 << (rank % 64))) != 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(bits) => bits.count_ones() as usize,
+            Self::Wide(words) => words.iter().map(|w| w.count_ones() as usize).sum(),
+        }
+    }
+}
+
+/// Computes chained `XxHash3_64` fingerprints at every [`ROUTER_PREFIX_BLOCK_TOKENS`] boundary
+/// plus the exact prompt length, returning `(fingerprints, full_prompt_hash)`.
+fn prefix_fingerprints(tokens: &[u32]) -> (Vec<(usize, u64)>, u64) {
+    let full_blocks = tokens.len() / ROUTER_PREFIX_BLOCK_TOKENS;
+    let rem = tokens.len() % ROUTER_PREFIX_BLOCK_TOKENS;
+    let mut out = Vec::with_capacity(full_blocks + usize::from(rem > 0));
+    let mut prev = 0u64;
+    let mut block_bytes = [0u8; ROUTER_PREFIX_BLOCK_TOKENS * 4];
+    for (idx, chunk) in tokens.chunks_exact(ROUTER_PREFIX_BLOCK_TOKENS).enumerate() {
+        for (dst, &tok) in block_bytes.chunks_exact_mut(4).zip(chunk) {
+            dst.copy_from_slice(&tok.to_le_bytes());
+        }
+        let len = (idx + 1) * ROUTER_PREFIX_BLOCK_TOKENS;
+        let mut h = XxHash3_64::with_seed(prev);
+        h.write(&(len as u64).to_le_bytes());
+        h.write(&block_bytes);
+        prev = h.finish();
+        out.push((len, prev));
+    }
+    if rem > 0 {
+        let tail = &tokens[full_blocks * ROUTER_PREFIX_BLOCK_TOKENS..];
+        let mut h = XxHash3_64::with_seed(prev);
+        h.write(&(tokens.len() as u64).to_le_bytes());
+        let byte_len = rem * 4;
+        for (dst, &tok) in block_bytes[..byte_len].chunks_exact_mut(4).zip(tail) {
+            dst.copy_from_slice(&tok.to_le_bytes());
+        }
+        h.write(&block_bytes[..byte_len]);
+        let full_hash = h.finish();
+        out.push((tokens.len(), full_hash));
+        (out, full_hash)
+    } else if tokens.is_empty() {
+        let mut h = XxHash3_64::with_seed(0);
+        h.write(&0u64.to_le_bytes());
+        (out, h.finish())
+    } else {
+        (out, prev)
+    }
+}
+
+struct PrefixDirEntry {
+    ranks: RankMask,
+    last_used: u64,
+}
+
+struct RouterState {
+    loads: Vec<usize>,
+    clock: u64,
+    directory: HashMap<(usize, u64), PrefixDirEntry>,
+}
+
+impl RouterState {
+    fn maybe_evict(&mut self) {
+        if self.directory.len() <= ROUTER_MAX_DIRECTORY_ENTRIES {
+            return;
+        }
+        let mut timestamps: Vec<u64> = self.directory.values().map(|e| e.last_used).collect();
+        let target_keep = ROUTER_MAX_DIRECTORY_ENTRIES - ROUTER_MAX_DIRECTORY_ENTRIES / 4;
+        let drop_count = timestamps.len().saturating_sub(target_keep);
+        if drop_count == 0 {
+            return;
+        }
+        let (_, threshold, _) = timestamps.select_nth_unstable(drop_count);
+        let cutoff = *threshold;
+        self.directory.retain(|_, entry| entry.last_used >= cutoff);
+        if self.directory.len() > ROUTER_MAX_DIRECTORY_ENTRIES {
+            let excess = self.directory.len() - target_keep;
+            let to_remove: Vec<(usize, u64)> = self
+                .directory
+                .iter()
+                .filter(|(_, e)| e.last_used == cutoff)
+                .take(excess)
+                .map(|(&k, _)| k)
+                .collect();
+            for key in to_remove {
+                self.directory.remove(&key);
+            }
+        }
+    }
+
+    fn record_rank(&mut self, world_size: usize, fingerprints: &[(usize, u64)], rank: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        for &key in fingerprints {
+            let entry = self.directory.entry(key).or_insert_with(|| PrefixDirEntry {
+                ranks: RankMask::empty(world_size),
+                last_used: now,
+            });
+            entry.ranks.insert(rank);
+            entry.last_used = now;
+        }
+        self.maybe_evict();
+    }
+
+    fn record_all_ranks(&mut self, world_size: usize, fingerprints: &[(usize, u64)]) {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        for &key in fingerprints {
+            let entry = self.directory.entry(key).or_insert_with(|| PrefixDirEntry {
+                ranks: RankMask::empty(world_size),
+                last_used: now,
+            });
+            entry.ranks.set_all(world_size);
+            entry.last_used = now;
+        }
+        self.maybe_evict();
+    }
 }
 
 /// Prefix-affinity request router with bounded load-skew override for DP-EP fleets.
+///
+/// Tracks block-aligned prefix fingerprints per rank so multi-turn continuations and
+/// replayed prompts stick to the rank holding their deepest cached prefix (within
+/// [`ROUTER_MAX_SKEW`]), while requests that tie across all ranks (for example, fresh
+/// conversations sharing a common system prompt) spread with zero skew across the
+/// least-loaded ranks.
 pub(crate) struct DpRouter {
     world_size: usize,
     max_active_per_rank: usize,
-    loads: Mutex<Vec<usize>>,
+    state: Mutex<RouterState>,
 }
 
 /// RAII token tracking one admitted/queued request's occupancy on a DP-EP rank.
@@ -339,36 +510,84 @@ impl DpRouter {
         Self {
             world_size,
             max_active_per_rank,
-            loads: Mutex::new(vec![0; world_size]),
+            state: Mutex::new(RouterState {
+                loads: vec![0; world_size],
+                clock: 0,
+                directory: HashMap::new(),
+            }),
         }
     }
 
-    fn reserve_rank(&self, prompt_tokens: &[u32], count: usize) -> usize {
-        let preferred = (prefix_hash(prompt_tokens) as usize) % self.world_size;
-        let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
-        let min_load = *loads.iter().min().unwrap();
-        let chosen = if loads[preferred] <= min_load.saturating_add(ROUTER_MAX_SKEW)
-            && loads[preferred].saturating_add(count) <= self.max_active_per_rank
-        {
-            preferred
-        } else {
-            let mut best = preferred;
-            let mut best_load = loads[preferred];
-            for offset in 1..self.world_size {
-                let candidate = (preferred + offset) % self.world_size;
-                if loads[candidate] < best_load {
-                    best = candidate;
-                    best_load = loads[candidate];
+    fn reserve_rank(&self, prompt_tokens: &[u32], count: usize, record_all: bool) -> usize {
+        let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
+        let tie_rank = (full_hash as usize) % self.world_size;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let min_load = *state.loads.iter().min().unwrap();
+        let max_affinity_load = min_load.saturating_add(ROUTER_MAX_SKEW);
+
+        // Scan deepest -> shallowest for the deepest cached prefix held by a strict subset
+        // of ranks with at least one rank within load-skew and active-capacity bounds.
+        // When every rank already holds the deepest matching prefix, stop scanning and fall
+        // through to zero-skew least-loaded selection.
+        let mut chosen = None;
+        for &key in fingerprints.iter().rev() {
+            let Some(entry) = state.directory.get(&key) else {
+                continue;
+            };
+            if entry.ranks.len() >= self.world_size {
+                break;
+            }
+            let mut best: Option<(usize, usize)> = None;
+            for offset in 0..self.world_size {
+                let candidate = (tie_rank + offset) % self.world_size;
+                if !entry.ranks.contains(candidate) {
+                    continue;
+                }
+                let load = state.loads[candidate];
+                if load <= max_affinity_load
+                    && load.saturating_add(count) <= self.max_active_per_rank
+                    && best.is_none_or(|(_, best_load)| load < best_load)
+                {
+                    best = Some((candidate, load));
                 }
             }
-            best
-        };
-        loads[chosen] = loads[chosen].saturating_add(count);
+            if let Some((rank, _)) = best {
+                chosen = Some(rank);
+                break;
+            }
+        }
+
+        let chosen = chosen.unwrap_or_else(|| {
+            // Prefer least-loaded rank with capacity headroom; if every rank is saturated
+            // (ingress queueing above active slots), balance across globally least-loaded ranks.
+            let mut best_with_headroom: Option<(usize, usize)> = None;
+            let mut best_any: Option<(usize, usize)> = None;
+            for offset in 0..self.world_size {
+                let candidate = (tie_rank + offset) % self.world_size;
+                let load = state.loads[candidate];
+                if load.saturating_add(count) <= self.max_active_per_rank
+                    && best_with_headroom.is_none_or(|(_, best_load)| load < best_load)
+                {
+                    best_with_headroom = Some((candidate, load));
+                }
+                if best_any.is_none_or(|(_, best_load)| load < best_load) {
+                    best_any = Some((candidate, load));
+                }
+            }
+            best_with_headroom.or(best_any).unwrap().0
+        });
+
+        state.loads[chosen] = state.loads[chosen].saturating_add(count);
+        if record_all {
+            state.record_all_ranks(self.world_size, &fingerprints);
+        } else {
+            state.record_rank(self.world_size, &fingerprints, chosen);
+        }
         chosen
     }
 
     pub fn route(self: &Arc<Self>, prompt_tokens: &[u32]) -> (usize, RankLoadGuard) {
-        let chosen = self.reserve_rank(prompt_tokens, 1);
+        let chosen = self.reserve_rank(prompt_tokens, 1, false);
         (
             chosen,
             RankLoadGuard {
@@ -383,7 +602,39 @@ impl DpRouter {
         prompt_tokens: &[u32],
         count: usize,
     ) -> (usize, Vec<RankLoadGuard>) {
-        let chosen = self.reserve_rank(prompt_tokens, count);
+        let chosen = self.reserve_rank(prompt_tokens, count, false);
+        let guards = (0..count)
+            .map(|_| RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            })
+            .collect();
+        (chosen, guards)
+    }
+
+    /// Routes one request while recording fleet-wide residency across all `W` ranks
+    /// (for Narrow-mode replicated admission) in a single pass.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn route_replicated(self: &Arc<Self>, prompt_tokens: &[u32]) -> (usize, RankLoadGuard) {
+        let chosen = self.reserve_rank(prompt_tokens, 1, true);
+        (
+            chosen,
+            RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            },
+        )
+    }
+
+    /// Routes a multi-item group while recording fleet-wide residency across all `W` ranks
+    /// (for Narrow-mode replicated admission) in a single pass.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn route_group_replicated(
+        self: &Arc<Self>,
+        prompt_tokens: &[u32],
+        count: usize,
+    ) -> (usize, Vec<RankLoadGuard>) {
+        let chosen = self.reserve_rank(prompt_tokens, count, true);
         let guards = (0..count)
             .map(|_| RankLoadGuard {
                 router: Arc::clone(self),
@@ -394,15 +645,28 @@ impl DpRouter {
     }
 
     fn release(&self, rank: usize) {
-        let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = loads.get_mut(rank) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = state.loads.get_mut(rank) {
             *count = count.saturating_sub(1);
         }
     }
 
     #[cfg(test)]
     pub fn loads(&self) -> Vec<usize> {
-        self.loads.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .loads
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub fn directory_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .directory
+            .len()
     }
 }
 
@@ -1656,11 +1920,17 @@ mod tests {
         assert_ne!(r_spill_single, preferred);
         assert!(router.loads().iter().all(|&load| load <= cap));
         held.push(g_spill_single);
+        // Same-prefix group fits on warm `r_spill_single` (1 + 2 = 3 <= cap); a subsequent
+        // 2-item group exceeds both warm ranks' capacity and spills to a third idle peer.
         let (r_spill_group, g_spill_group) = router.route_group(&prefix, 2);
         assert_ne!(r_spill_group, preferred);
-        assert_ne!(r_spill_group, r_spill_single);
         assert!(router.loads().iter().all(|&load| load <= cap));
         held.extend(g_spill_group);
+        let (r_spill_third, g_spill_third) = router.route_group(&prefix, 2);
+        assert_ne!(r_spill_third, preferred);
+        assert_ne!(r_spill_third, r_spill_single);
+        assert!(router.loads().iter().all(|&load| load <= cap));
+        held.extend(g_spill_third);
         drop(held);
         assert_eq!(router.loads(), vec![0, 0, 0, 0]);
 
@@ -1692,6 +1962,124 @@ mod tests {
         sat.push(gb);
         drop(sat);
         assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn router_tracks_deep_multi_turn_prefix_and_balances_shared_system_prompt_without_skew() {
+        let router = Arc::new(DpRouter::new(4, 64));
+        let system_prompt: Vec<u32> = (1000u32..1256).collect(); // 256 shared leading tokens
+
+        // 1. After Narrow-mode warmup (`route_replicated`), 64 distinct Turn-0 prompts sharing
+        //    the identical 256-token system prompt must balance with ZERO skew ([16, 16, 16, 16])
+        //    instead of piling +ROUTER_MAX_SKEW onto one colliding rank.
+        let (_, warm_guard) = router.route_replicated(&system_prompt);
+        drop(warm_guard);
+        let mut turn0_prompts = Vec::new();
+        let mut turn0_ranks = Vec::new();
+        let mut turn0_guards = Vec::new();
+        for conv in 0u32..64 {
+            let mut prompt = system_prompt.clone();
+            prompt.extend((0u32..128).map(|i| 50_000 + conv * 1000 + i));
+            let (rank, guard) = router.route(&prompt);
+            turn0_prompts.push(prompt);
+            turn0_ranks.push(rank);
+            turn0_guards.push(guard);
+        }
+        assert_eq!(router.loads(), vec![16, 16, 16, 16]);
+        drop(turn0_guards);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // 2. Same check at C128 (32 per rank): zero skew across all 4 ranks.
+        let mut c128_guards = Vec::new();
+        for conv in 100u32..228 {
+            let mut prompt = system_prompt.clone();
+            prompt.extend((0u32..128).map(|i| 200_000 + conv * 1000 + i));
+            let (_, guard) = router.route(&prompt);
+            c128_guards.push(guard);
+        }
+        assert_eq!(router.loads(), vec![32, 32, 32, 32]);
+        drop(c128_guards);
+
+        // 3. Multi-turn continuations (Turn 1 extends each Turn-0 prompt beyond its unique
+        //    64-token block boundary) must route 100% back to the exact Turn-0 owner rank.
+        let mut turn1_hits = 0usize;
+        let mut turn1_guards = Vec::new();
+        for (conv, (base_prompt, &expected_rank)) in
+            turn0_prompts.iter().zip(&turn0_ranks).enumerate()
+        {
+            let mut turn1 = base_prompt.clone();
+            turn1.extend((0u32..128).map(|i| 900_000 + (conv as u32) * 1000 + i));
+            let (rank, guard) = router.route(&turn1);
+            if rank == expected_rank {
+                turn1_hits += 1;
+            }
+            turn1_guards.push(guard);
+        }
+        assert_eq!(turn1_hits, 64, "all 64 multi-turn continuations must hit their Turn-0 rank");
+        assert_eq!(router.loads(), vec![16, 16, 16, 16]);
+        drop(turn1_guards);
+
+        // 4. Cold-start (no replicated warmup) burst of 64 distinct prompts sharing a 256-token
+        //    system prompt still converges to exact [16, 16, 16, 16] balance once all ranks warm.
+        let cold_router = Arc::new(DpRouter::new(4, 64));
+        let mut cold_guards = Vec::new();
+        for conv in 0u32..64 {
+            let mut prompt = system_prompt.clone();
+            prompt.extend((0u32..128).map(|i| 500_000 + conv * 1000 + i));
+            let (_, guard) = cold_router.route(&prompt);
+            cold_guards.push(guard);
+        }
+        assert_eq!(cold_router.loads(), vec![16, 16, 16, 16]);
+        drop(cold_guards);
+
+        // 5. C512 (128 lanes/rank) shared-system-prompt burst balances [128, 128, 128, 128]
+        //    with zero skew and retains 512/512 Turn-1 multi-turn rank affinity.
+        let c512_router = Arc::new(DpRouter::new(4, 128));
+        let (_, c512_warm) = c512_router.route_group_replicated(&system_prompt, 2);
+        drop(c512_warm);
+        let mut c512_prompts = Vec::with_capacity(512);
+        let mut c512_ranks = Vec::with_capacity(512);
+        let mut c512_guards = Vec::with_capacity(512);
+        for conv in 0u32..512 {
+            let mut prompt = system_prompt.clone();
+            prompt.extend((0u32..128).map(|i| 1_500_000 + conv * 1000 + i));
+            let (rank, guard) = c512_router.route(&prompt);
+            c512_prompts.push(prompt);
+            c512_ranks.push(rank);
+            c512_guards.push(guard);
+        }
+        assert_eq!(c512_router.loads(), vec![128, 128, 128, 128]);
+        drop(c512_guards);
+        let mut c512_turn1_hits = 0usize;
+        let mut c512_turn1_guards = Vec::with_capacity(512);
+        for (conv, (base_prompt, &expected_rank)) in
+            c512_prompts.iter().zip(&c512_ranks).enumerate()
+        {
+            let mut turn1 = base_prompt.clone();
+            turn1.extend((0u32..128).map(|i| 2_500_000 + (conv as u32) * 1000 + i));
+            let (rank, guard) = c512_router.route(&turn1);
+            if rank == expected_rank {
+                c512_turn1_hits += 1;
+            }
+            c512_turn1_guards.push(guard);
+        }
+        assert_eq!(c512_turn1_hits, 512);
+        assert_eq!(c512_router.loads(), vec![128, 128, 128, 128]);
+        drop(c512_turn1_guards);
+
+        // 6. Directory stays strictly bounded under >72,000 distinct prefix blocks.
+        let bounded = Arc::new(DpRouter::new(4, 64));
+        for i in 0u32..18_500 {
+            let prompt: Vec<u32> = (0u32..256).map(|j| i * 1024 + j).collect();
+            let (_, g) = bounded.route(&prompt);
+            drop(g);
+        }
+        assert!(
+            bounded.directory_len() <= ROUTER_MAX_DIRECTORY_ENTRIES,
+            "directory_len={} exceeded cap {}",
+            bounded.directory_len(),
+            ROUTER_MAX_DIRECTORY_ENTRIES
+        );
     }
 
     #[test]
