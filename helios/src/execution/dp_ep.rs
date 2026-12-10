@@ -27,9 +27,9 @@ const ROUTER_PREFIX_HASH_TOKENS: usize = 64;
 /// to the least-loaded rank.
 const ROUTER_MAX_SKEW: usize = 2;
 /// Maximum consecutive waves a ready prefill may be deferred behind decode.
-const MAX_PREFILL_WAIT_WAVES: usize = 3;
+pub(crate) const MAX_PREFILL_WAIT_WAVES: usize = 2;
 /// Maximum consecutive waves ready decode may be deferred behind prefill.
-const MAX_DECODE_WAIT_WAVES: usize = 2;
+pub(crate) const MAX_DECODE_WAIT_WAVES: usize = 1;
 
 /// Per-graph collective metadata derived solely from [`ExecutionManifest`] and
 /// [`ParallelismContract`].
@@ -674,6 +674,18 @@ pub(crate) enum DpEpWaveDecision {
     Homogeneous { graph_index: usize },
 }
 
+/// Pure fairness rule for choosing between ready prefill and ready decode.
+///
+/// Prefers decode while waiting prefill is within [`MAX_PREFILL_WAIT_WAVES`]. Once
+/// prefill reaches [`MAX_PREFILL_WAIT_WAVES`], yields to prefill whenever decode is
+/// not itself at or above [`MAX_DECODE_WAIT_WAVES`]. Because every decoding rank
+/// advances in a single homogeneous decode wave (resetting `decode_wait_waves` to 0),
+/// this sustains 2 decode : 1 prefill under continuous load and bounded alternation
+/// without starvation even across incompatible prefill classes.
+pub(crate) fn should_choose_prefill(prefill_wait_waves: usize, decode_wait_waves: usize) -> bool {
+    prefill_wait_waves >= MAX_PREFILL_WAIT_WAVES && decode_wait_waves < MAX_DECODE_WAIT_WAVES
+}
+
 /// Pure, deterministic fleet wave election across all `W` rank proposals.
 pub(crate) fn decide_dp_ep_wave(
     catalog: &DpEpCatalog,
@@ -702,17 +714,8 @@ pub(crate) fn decide_dp_ep_wave(
         .max()
         .unwrap_or(0);
 
-    let prefill_starved = max_prefill_wait >= MAX_PREFILL_WAIT_WAVES;
-    let decode_starved = max_decode_wait >= MAX_DECODE_WAIT_WAVES;
-    // Prefer prefill while decode is within its wait bound. Once decode reaches
-    // MAX_DECODE_WAIT_WAVES, yield to decode unless a waiting prefill has strictly
-    // more excess wait beyond its own bound, guaranteeing bounded alternation.
-    let choose_prefill = any_prefill
-        && (!any_decode
-            || !decode_starved
-            || (prefill_starved
-                && max_prefill_wait - MAX_PREFILL_WAIT_WAVES
-                    > max_decode_wait - MAX_DECODE_WAIT_WAVES));
+    let choose_prefill =
+        any_prefill && (!any_decode || should_choose_prefill(max_prefill_wait, max_decode_wait));
 
     if choose_prefill {
         let (_win_rank, _win_wait, win_prefill) = proposals
@@ -726,8 +729,8 @@ pub(crate) fn decide_dp_ep_wave(
                     starved,
                     if starved { wait } else { 0 },
                     pf.packed && pf.lanes > 1,
-                    pf.work_tokens,
                     info.collective_class == CollectiveClass::FullMainOnly,
+                    pf.work_tokens,
                     std::cmp::Reverse(rank),
                 )
             })
@@ -1709,9 +1712,12 @@ mod tests {
         .unwrap();
 
         // Rank 0 offers terminal_prefill4096 (FullMainOnly, 4096), rank 1 offers width-one
-        // speculative4x1 (FullMainOnly, 4), rank 2 offers EncoderOnly prefill256 (different class ->
-        // ZeroLive FullMainOnly), rank 3 is idle (-> ZeroLive FullMainOnly). Total = 4102 <= 8192.
-        let proposals = vec![
+        // speculative4x1 (FullMainOnly, 4) alongside full speculative4x8, rank 2 offers
+        // EncoderOnly prefill256 (different class -> ZeroLive FullMainOnly), rank 3 is idle
+        // (-> ZeroLive FullMainOnly). Total = 4102 <= 8192.
+        // With decode-prioritized election, unstarved prefill yields to ready decode first,
+        // then mixes heterogeneously once prefill reaches MAX_PREFILL_WAIT_WAVES.
+        let mut proposals = vec![
             DpEpRankProposal {
                 prefill: Some(PrefillProposal {
                     graph_index: 4,
@@ -1743,6 +1749,11 @@ mod tests {
             },
             DpEpRankProposal::default(),
         ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 10 }
+        );
+        proposals[0].prefill_wait_waves = MAX_PREFILL_WAIT_WAVES;
         assert_eq!(
             decide_dp_ep_wave(&catalog, &proposals, false),
             DpEpWaveDecision::Hetero {
@@ -2105,10 +2116,12 @@ mod tests {
             ];
             let decision = decide_dp_ep_wave(&catalog, &props, false);
             for r in 0..3 {
-                let (did_pf, did_dec) = match &decision {
+                let (did_pf, did_full_dec) = match &decision {
                     DpEpWaveDecision::Hetero { actions, .. } => match actions[r] {
                         DpEpRankAction::Prefill { .. } => (true, false),
-                        DpEpRankAction::SpecWidthOne { .. } => (false, true),
+                        // SpecWidthOne is a degraded width=1 fallback when width=8 was proposed
+                        // and does not reset decode_wait_waves.
+                        DpEpRankAction::SpecWidthOne { .. } => (false, false),
                         DpEpRankAction::ZeroLive { .. } => (false, false),
                     },
                     DpEpWaveDecision::Homogeneous { graph_index } => match *graph_index {
@@ -2127,7 +2140,7 @@ mod tests {
                     pf_wait[r] += 1;
                     max_pf_wait = max_pf_wait.max(pf_wait[r]);
                 }
-                if did_dec {
+                if did_full_dec {
                     dec_runs[r] += 1;
                     dec_wait[r] = 0;
                 } else {
@@ -2136,14 +2149,14 @@ mod tests {
                 }
             }
         }
-        assert!(pf_runs[0] >= 10 && pf_runs[1] >= 10 && pf_runs[2] >= 10, "pf_runs={pf_runs:?}");
-        assert!(dec_runs[0] >= 10 && dec_runs[1] >= 10 && dec_runs[2] >= 10, "dec_runs={dec_runs:?}");
+        assert!(pf_runs[0] >= 9 && pf_runs[1] >= 9 && pf_runs[2] >= 9, "pf_runs={pf_runs:?}");
+        assert!(dec_runs[0] >= 30 && dec_runs[1] >= 30 && dec_runs[2] >= 30, "dec_runs={dec_runs:?}");
         assert!(max_pf_wait <= 6, "max_pf_wait={max_pf_wait}");
-        assert!(max_dec_wait <= 4, "max_dec_wait={max_dec_wait}");
+        assert!(max_dec_wait <= 1, "max_dec_wait={max_dec_wait}");
 
         // Exact width_one_decode = None case from review reproducer: when Rank 1 lacks
-        // width-one decode too, decode still wins when decode excess >= prefill excess,
-        // and Rank 1's starved multi-strip prefill wins when decode is unstarved.
+        // width-one decode too, decode still wins when both are starved, and Rank 1's
+        // starved multi-strip prefill wins once decode has run (decode_wait_waves = 0).
         let mut no_w1 = both_starved;
         no_w1[0].width_one_decode = None;
         no_w1[1].width_one_decode = None;
@@ -2157,6 +2170,126 @@ mod tests {
             decide_dp_ep_wave(&catalog, &no_w1, false),
             DpEpWaveDecision::Homogeneous { graph_index: 6 }
         );
+    }
+
+    #[test]
+    fn wave_election_sustains_decode_cadence_and_prefers_full_main_over_non_starved_encoder() {
+        let manifest = dp_ep_manifest();
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+
+        // 1. Continuous FullMainOnly prefill on Rank 0 + width=8 decode on Ranks 1..3:
+        //    must sustain 2 full-width decode waves per 1 hetero prefill wave (never
+        //    locking into consecutive SpecWidthOne waves).
+        let mut pf_wait = 0usize;
+        let mut dec_wait = 0usize;
+        let mut full_decode_waves = 0usize;
+        let mut hetero_prefill_waves = 0usize;
+        let mut consecutive_w1 = 0usize;
+        let mut max_consecutive_w1 = 0usize;
+        for _ in 0..30 {
+            let props = vec![
+                DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: 2, // terminal_prefill256 (FullMainOnly)
+                        lanes: 1,
+                        work_tokens: 256,
+                        packed: false,
+                    }),
+                    prefill_wait_waves: pf_wait,
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    decode: Some(DecodeProposal {
+                        graph_index: 10, // speculative4x8
+                        lanes: 4,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: 8, // speculative4x1
+                        lanes: 4,
+                    }),
+                    decode_wait_waves: dec_wait,
+                    ..Default::default()
+                },
+                DpEpRankProposal::default(),
+                DpEpRankProposal::default(),
+            ];
+            match decide_dp_ep_wave(&catalog, &props, false) {
+                DpEpWaveDecision::Homogeneous { graph_index: 10 } => {
+                    full_decode_waves += 1;
+                    pf_wait += 1;
+                    dec_wait = 0;
+                    consecutive_w1 = 0;
+                }
+                DpEpWaveDecision::Hetero {
+                    class: CollectiveClass::FullMainOnly,
+                    actions,
+                } => {
+                    assert!(matches!(actions[1], DpEpRankAction::SpecWidthOne { .. }));
+                    hetero_prefill_waves += 1;
+                    pf_wait = 0;
+                    dec_wait += 1;
+                    consecutive_w1 += 1;
+                    max_consecutive_w1 = max_consecutive_w1.max(consecutive_w1);
+                }
+                other => panic!("unexpected wave decision: {other:?}"),
+            }
+        }
+        assert_eq!(full_decode_waves, 20);
+        assert_eq!(hetero_prefill_waves, 10);
+        assert_eq!(max_consecutive_w1, 1);
+
+        // 2. Among equally ready prefill proposals, FullMainOnly (terminal_prefill256, 256 tok)
+        //    beats non-starved EncoderOnly (prefill4096, 4096 tok) so peers avoid ZeroLive,
+        //    while a strictly more starved EncoderOnly still wins its turn.
+        let equal_wait = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 3, // prefill4096 (EncoderOnly)
+                    lanes: 1,
+                    work_tokens: 4096,
+                    packed: false,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 2, // terminal_prefill256 (FullMainOnly)
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &equal_wait, false),
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::FullMainOnly,
+                ..
+            }
+        ));
+        let mut encoder_more_starved = equal_wait;
+        encoder_more_starved[0].prefill_wait_waves = MAX_PREFILL_WAIT_WAVES + 1;
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &encoder_more_starved, false),
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::EncoderOnly,
+                ..
+            }
+        ));
     }
 
     #[test]

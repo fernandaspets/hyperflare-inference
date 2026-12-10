@@ -1558,6 +1558,9 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
         );
         let offered_prefill = proposal.prefill.is_some();
         let offered_decode = proposal.decode.is_some();
+        let offered_multi_token_decode = proposal
+            .decode
+            .is_some_and(|d| coordinator.catalog().graph(d.graph_index).token_capacity > 1);
         if local_steps > 0 && (offered_prefill || offered_decode) {
             coordinator.wake_all();
         }
@@ -1574,7 +1577,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
             worker.stop,
             || dual_ingress.is_some_and(|dual| dual.can_reenter_narrow(narrow_lanes)),
         )?;
-        let (did_prefill, did_decode) = match decision {
+        let (did_prefill, did_decode, used_width_one_fallback) = match decision {
             DpEpWaveDecision::Stop => return Ok(()),
             DpEpWaveDecision::ReturnToNarrow => {
                 sync_scheduler_mode(worker, ExecutionMode::Narrow)?;
@@ -1588,19 +1591,28 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
                 if worker.scheduler.plan_rank_local().is_none() {
                     coordinator.wait_idle(wake_epoch, worker.stop, Duration::from_millis(2))?;
                 }
-                (false, false)
+                (false, false, false)
             }
             DpEpWaveDecision::Hetero { actions, .. } => {
                 let action = actions[rank];
-                execute_hetero_action(worker, backend, coordinator, action, cached_prefill_plan)?
+                let (p, d) =
+                    execute_hetero_action(worker, backend, coordinator, action, cached_prefill_plan)?;
+                // `SpecWidthOne` runs a degraded width=1 fallback alongside peer prefill; do not
+                // treat it as satisfying a proposed multi-token speculative decode wave.
+                let fallback =
+                    matches!(action, DpEpRankAction::SpecWidthOne { .. }) && offered_multi_token_decode;
+                (p, d, fallback)
             }
-            DpEpWaveDecision::Homogeneous { graph_index } => execute_homogeneous_wave(
-                worker,
-                backend,
-                coordinator,
-                graph_index,
-                cached_prefill_plan,
-            )?,
+            DpEpWaveDecision::Homogeneous { graph_index } => {
+                let (p, d) = execute_homogeneous_wave(
+                    worker,
+                    backend,
+                    coordinator,
+                    graph_index,
+                    cached_prefill_plan,
+                )?;
+                (p, d, false)
+            }
         };
 
         if offered_prefill && !did_prefill {
@@ -1608,7 +1620,7 @@ pub(super) fn run_dp_ep_rank_with_ingress<B: RankBackend>(
         } else {
             prefill_wait_waves = 0;
         }
-        if offered_decode && !did_decode {
+        if offered_decode && (!did_decode || used_width_one_fallback) {
             decode_wait_waves = decode_wait_waves.saturating_add(1);
         } else {
             decode_wait_waves = 0;
@@ -1688,8 +1700,7 @@ fn plan_narrow_step<B: RankBackend>(
         (None, Some(_)) => false,
         (None, None) => return Ok(NarrowStep::Idle),
         (Some(_), Some(_)) => {
-            decode_wait_waves < 2
-                || (prefill_wait_waves >= 3 && prefill_wait_waves - 3 > decode_wait_waves - 2)
+            crate::execution::dp_ep::should_choose_prefill(prefill_wait_waves, decode_wait_waves)
         }
     };
     if choose_prefill {
@@ -5730,6 +5741,154 @@ mod tests {
         // Adaptive mode (fixed_width = None) selects the tightest covering width.
         assert_eq!(best_speculative_graph(&catalog, 1, 1, 1, None), Some(0));
         assert_eq!(best_speculative_graph(&catalog, 1, 2, 2, None), Some(1));
+    }
+
+    #[test]
+    fn dp4_ep4_wave_fairness_sustains_wide_speculative_decode_under_prefill_stream() {
+        let (mut config, mut manifest, frontend) = dp_ep_test_config_and_manifest();
+        // Single-lane prefill catalog (no packed prefill) mirrors real single-lane serving so
+        // queued peer prefills execute one wave at a time alongside Rank 0's speculative decode.
+        manifest
+            .graphs
+            .retain(|g| !(g.kind.is_prefill() && g.batch_capacity > 1));
+        config
+            .contract
+            .graphs
+            .retain(|g| manifest.graphs.iter().any(|mg| mg.name == g.graph));
+        config.limits.request_slots = 4;
+        config.limits.max_active = 4;
+
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut senders = Vec::new();
+        let mut threads = Vec::new();
+        for rank in 0..4 {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+            senders.push(tx);
+            let cfg = config.clone();
+            let fe = frontend.clone();
+            let st = stop.clone();
+            let m = metrics.clone();
+            let fm = fleet_metrics.clone();
+            let coord = coordinator.clone();
+            let fab = fabric.clone();
+            let man = manifest.clone();
+            threads.push(thread::spawn(move || {
+                let scheduler =
+                    configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
+                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 64);
+                worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
+                let mut backend = MockRankBackend::new(rank, man, &cfg, fab, Vec::new());
+                let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
+                if let Err(err) = &res {
+                    coord.abort(err.clone());
+                }
+                res
+            }));
+        }
+
+        // Start a long-generating decoder directly on Rank 0 and wait for its first token so
+        // Rank 0 is stably proposing width=8 speculative decode.
+        let decode_prompt = plain_prompt(vec![65; 40], 48, None);
+        let (_, g_dec) = router.route(&decode_prompt.tokens);
+        let (inc_dec, mut gen_dec) = make_incoming(decode_prompt, metrics.clone(), g_dec);
+        senders[0].send(vec![inc_dec]).unwrap();
+        coordinator.wake_all();
+        loop {
+            match gen_dec.events.blocking_recv().expect("decode stream closed") {
+                GenerationEvent::Token(_) => break,
+                GenerationEvent::Error(e) | GenerationEvent::AdmissionRejected(e) => {
+                    panic!("unexpected decode error: {e}");
+                }
+                _ => {}
+            }
+        }
+        fabric.clear_launches();
+
+        // Enqueue 4 distinct 200-token prompts on each peer rank (1..4) so FullMainOnly
+        // terminal_prefill256 work is continuously queued while Rank 0 decodes.
+        let mut peer_gens = Vec::new();
+        for peer in 1..4 {
+            for seq in 0..4u32 {
+                let mut toks = vec![70 + (peer as u32) * 10 + seq; 200];
+                toks[0] = 10 + seq;
+                let p = plain_prompt(toks, 1, None);
+                let (_, g) = router.route(&p.tokens);
+                let (inc, gen_stream) = make_incoming(p, metrics.clone(), g);
+                senders[peer].send(vec![inc]).unwrap();
+                peer_gens.push(gen_stream);
+            }
+        }
+        coordinator.wake_all();
+
+        let mut decode_done = false;
+        while let Some(ev) = gen_dec.events.blocking_recv() {
+            if matches!(ev, GenerationEvent::Finished { .. }) {
+                decode_done = true;
+                break;
+            }
+        }
+        assert!(decode_done);
+        for mut gen_stream in peer_gens {
+            let mut finished = false;
+            while let Some(ev) = gen_stream.events.blocking_recv() {
+                if matches!(ev, GenerationEvent::Finished { .. }) {
+                    finished = true;
+                    break;
+                }
+            }
+            assert!(finished);
+        }
+
+        let r0_spec: Vec<String> = fabric
+            .launches()
+            .into_iter()
+            .filter(|(rank, _, kind, _, live)| *rank == 0 && *kind == GraphKind::Speculative && *live > 0)
+            .map(|(_, name, _, _, _)| name)
+            .collect();
+        let w8_waves = r0_spec.iter().filter(|n| n.ends_with("x8")).count();
+        let w1_waves = r0_spec.iter().filter(|n| n.ends_with("x1")).count();
+        let mut max_consec_w1 = 0usize;
+        let mut cur_w1 = 0usize;
+        for name in &r0_spec {
+            if name.ends_with("x1") {
+                cur_w1 += 1;
+                max_consec_w1 = max_consec_w1.max(cur_w1);
+            } else {
+                cur_w1 = 0;
+            }
+        }
+        // Without the SpecWidthOne wait-counter and decode-fairness fix, Rank 0 stays locked in
+        // SpecWidthOne for every peer prefill wave. With the fix, width=8 waves interleave cleanly
+        // and never suffer back-to-back SpecWidthOne lock-in.
+        assert!(
+            w8_waves >= 4,
+            "expected sustained width=8 speculative decode waves, got w8={w8_waves} w1={w1_waves} seq={r0_spec:?}"
+        );
+        assert!(
+            max_consec_w1 <= 1,
+            "SpecWidthOne must not run back-to-back while width=8 decode is proposed: max_consec_w1={max_consec_w1} seq={r0_spec:?}"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        drop(senders);
+        for handle in threads {
+            handle.join().unwrap().unwrap();
+        }
     }
 
     #[test]
