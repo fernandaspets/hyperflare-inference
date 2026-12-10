@@ -77,6 +77,7 @@ struct DescribeSections<'a> {
     preparation: Option<&'a wire::PreparationManifest>,
     rebuild: Option<&'a wire::RebuildManifest>,
     first_rank_max_active: Option<u64>,
+    first_rank_execution: Option<&'a wire::Execution>,
     world_size: usize,
     kv_page_bytes: u64,
     state_row_bytes: u64,
@@ -166,6 +167,12 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "embedding_tables": g.embedding_tables,
         })).collect::<Vec<_>>(),
     });
+    if let Some(split) = sections
+        .first_rank_execution
+        .and_then(split_speculative_summary)
+    {
+        value["speculation"]["split"] = split;
+    }
     if parallelism.is_dp_ep() {
         value["model"]["parallelism"] = serde_json::to_value(parallelism)
             .map_err(|error| invalid(format!("cannot serialize parallelism contract: {error}")))?;
@@ -221,6 +228,133 @@ fn accumulate_sizing(
         }
     }
     Ok(())
+}
+
+fn split_speculative_summary(execution: &wire::Execution) -> Option<Value> {
+    use crate::execution::{Dtype, GraphKind, is_narrow_graph_name, is_split_proposal_shape};
+
+    type SplitKey<'a> = (bool, &'a str, u64, u64, u32);
+    let mut proposals: std::collections::BTreeSet<SplitKey<'_>> = std::collections::BTreeSet::new();
+    let mut verifiers: std::collections::BTreeSet<SplitKey<'_>> = std::collections::BTreeSet::new();
+    let is_verifier = |graph: &wire::ExecutionGraph, kind: GraphKind, drafts: u32| {
+        kind == GraphKind::Speculative
+            && graph.token_capacity > 1
+            && graph.confidence_width == 0
+            && drafts > 0
+            && graph.packed_token_capacity > graph.batch_capacity
+    };
+    let is_proposal = |graph: &wire::ExecutionGraph, kind: GraphKind, drafts: u32| {
+        let (Ok(batch), Ok(tokens), Ok(packed)) = (
+            usize::try_from(graph.batch_capacity),
+            usize::try_from(graph.token_capacity),
+            usize::try_from(graph.packed_token_capacity),
+        ) else {
+            return false;
+        };
+        is_split_proposal_shape(
+            kind,
+            batch,
+            tokens,
+            packed,
+            drafts as usize,
+            graph.confidence_width as usize,
+        )
+    };
+    for graph in &execution.graphs {
+        if graph.draft_source == wire::DraftSource::CopyDraft as i32 {
+            continue;
+        }
+        let Ok(kind) = GraphKind::try_from(graph.kind.as_str()) else {
+            continue;
+        };
+        let Some(drafts) = graph.draft_tokens else {
+            continue;
+        };
+        let key = (
+            is_narrow_graph_name(&graph.name),
+            graph.sampling_mode.as_str(),
+            graph.batch_capacity,
+            graph.token_capacity,
+            drafts,
+        );
+        if is_proposal(graph, kind, drafts) {
+            proposals.insert(key);
+        } else if is_verifier(graph, kind, drafts) {
+            verifiers.insert(key);
+        }
+    }
+    let pairs: std::collections::BTreeSet<SplitKey<'_>> =
+        proposals.intersection(&verifiers).copied().collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut proposal_graphs = 0u64;
+    let mut verify_graphs = 0u64;
+    let mut has_fused = false;
+    let mut verifier_binds_packed_grammar = false;
+    for graph in &execution.graphs {
+        if graph.draft_source == wire::DraftSource::CopyDraft as i32 {
+            continue;
+        }
+        let Ok(kind) = GraphKind::try_from(graph.kind.as_str()) else {
+            continue;
+        };
+        if kind != GraphKind::Speculative || graph.token_capacity <= 1 {
+            continue;
+        }
+        let Some(drafts) = graph.draft_tokens else {
+            has_fused = true;
+            continue;
+        };
+        let key = (
+            is_narrow_graph_name(&graph.name),
+            graph.sampling_mode.as_str(),
+            graph.batch_capacity,
+            graph.token_capacity,
+            drafts,
+        );
+        if pairs.contains(&key) && is_proposal(graph, kind, drafts) {
+            proposal_graphs += 1;
+        } else if pairs.contains(&key) && is_verifier(graph, kind, drafts) {
+            verify_graphs += 1;
+            if graph
+                .input_bindings
+                .iter()
+                .any(|binding| binding.buffer_name == "packed_grammar_mask")
+            {
+                verifier_binds_packed_grammar = true;
+            }
+        } else if !is_proposal(graph, kind, drafts) {
+            has_fused = true;
+        }
+    }
+    let wide_ladders = pairs.iter().filter(|&&(narrow, ..)| !narrow).count() as u64;
+    let narrow_ladders = pairs.iter().filter(|&&(narrow, ..)| narrow).count() as u64;
+    let mut summary = json!({
+        "schedule": if has_fused { "both" } else { "split" },
+        "wide_ladders": wide_ladders,
+        "narrow_ladders": narrow_ladders,
+        "proposal_graphs": proposal_graphs,
+        "verify_graphs": verify_graphs,
+    });
+    if verifier_binds_packed_grammar
+        && let (Some(mask), Some(drafts)) = (
+            execution.buffers.iter().find(|b| b.name == "packed_grammar_mask"),
+            execution.buffers.iter().find(|b| b.name == "packed_grammar_drafts"),
+        )
+        && Dtype::try_from(mask.dtype.as_str()).ok() == Some(Dtype::Int32)
+        && Dtype::try_from(drafts.dtype.as_str()).ok() == Some(Dtype::Int32)
+        && mask.shape.len() == 3
+        && drafts.shape.len() == 2
+        && mask.shape[0] > 0
+        && mask.shape[0] == drafts.shape[0]
+        && mask.shape[1] > 1
+        && mask.shape[1] == drafts.shape[1].saturating_add(1)
+        && mask.shape[2] > 0
+    {
+        summary["packed_grammar_width"] = mask.shape[1].into();
+    }
+    Some(summary)
 }
 
 fn async_transfers_json(execution: Option<&wire::Execution>) -> Vec<Value> {
@@ -428,6 +562,7 @@ pub(super) fn describe_index(
                 .first()
                 .and_then(|r| r.execution.as_ref())
                 .map(|e| e.max_active),
+            first_rank_execution: index.ranks.first().and_then(|r| r.execution.as_ref()),
             world_size,
             kv_page_bytes,
             state_row_bytes,
@@ -535,6 +670,7 @@ pub(super) fn describe_payload(
                 .first()
                 .and_then(|c| c.execution.as_ref())
                 .map(|e| e.max_active),
+            first_rank_execution: cores.first().and_then(|c| c.execution.as_ref()),
             world_size,
             kv_page_bytes,
             state_row_bytes,
@@ -2121,6 +2257,107 @@ mod tests {
         };
         let tp = describe_index(&tp_index, InspectionOptions::default(), None).unwrap();
         assert!(tp["model"].get("parallelism").is_none());
+        assert!(tp["speculation"].get("split").is_none());
+    }
+
+    #[test]
+    fn describe_summarizes_paired_split_speculative_ladders_and_packed_grammar_width() {
+        let make_graph = |name: &str, batch: u64, packed: u64, conf: u32, bind_mask: bool| {
+            wire::ExecutionGraph {
+                name: name.into(),
+                kind: "speculative".into(),
+                sampling_mode: "general".into(),
+                batch_capacity: batch,
+                token_capacity: 8,
+                packed_token_capacity: packed,
+                draft_tokens: Some(7),
+                confidence_width: conf,
+                input_bindings: if bind_mask {
+                    vec![wire::InputBinding {
+                        buffer_name: "packed_grammar_mask".into(),
+                        host_offset: 0,
+                        nbytes: 64 * 8 * 4040 * 4,
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            }
+        };
+        let mut execution = wire::Execution {
+            max_active: 64,
+            buffers: vec![
+                wire::Buffer {
+                    name: "packed_grammar_mask".into(),
+                    dtype: "int32".into(),
+                    shape: vec![64, 8, 4040],
+                    ..Default::default()
+                },
+                wire::Buffer {
+                    name: "packed_grammar_drafts".into(),
+                    dtype: "int32".into(),
+                    shape: vec![64, 7],
+                    ..Default::default()
+                },
+            ],
+            graphs: vec![
+                make_graph("packed-proposal8x8-drafts7", 8, 8, 7, false),
+                make_graph("packed-verify8x8-drafts7-tokens16", 8, 16, 0, true),
+                make_graph("packed-verify8x8-drafts7-tokens64", 8, 64, 0, true),
+                make_graph("narrow-packed-proposal4x8-drafts7", 4, 4, 7, false),
+                make_graph("narrow-packed-verify4x8-drafts7-tokens32", 4, 32, 0, true),
+                // Orphan proposal without a paired verifier must not count as a ladder.
+                make_graph("packed-proposal16x8-drafts7", 16, 16, 7, false),
+            ],
+            ..Default::default()
+        };
+        let build_index = |exec: wire::Execution| wire::ModelIndex {
+            contract: Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract::default()),
+                speculative_widths: vec![1, 8],
+                speculative_token_capacity: 64,
+                ..Default::default()
+            }),
+            sampling_defaults: Some(wire::DefaultSamplingParameters::default()),
+            frontend: Some(wire::FrontendSettings::default()),
+            ranks: vec![wire::BundleIndex {
+                execution: Some(exec),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let split_only =
+            describe_index(&build_index(execution.clone()), InspectionOptions::default(), None)
+                .unwrap();
+        assert_eq!(
+            split_only["speculation"]["split"],
+            json!({
+                "schedule": "split",
+                "wide_ladders": 1,
+                "narrow_ladders": 1,
+                "proposal_graphs": 2,
+                "verify_graphs": 3,
+                "packed_grammar_width": 8,
+            })
+        );
+
+        // Adding a fused speculative graph reports schedule "both".
+        execution
+            .graphs
+            .push(make_graph("packed-speculative8x8-drafts7-tokens64", 8, 64, 7, false));
+        let mixed =
+            describe_index(&build_index(execution), InspectionOptions::default(), None).unwrap();
+        assert_eq!(mixed["speculation"]["split"]["schedule"], "both");
+
+        // Fused-only execution omits speculation.split completely.
+        let fused_exec = wire::Execution {
+            max_active: 64,
+            graphs: vec![make_graph("packed-speculative8x8-drafts7-tokens64", 8, 64, 7, false)],
+            ..Default::default()
+        };
+        let fused =
+            describe_index(&build_index(fused_exec), InspectionOptions::default(), None).unwrap();
+        assert!(fused["speculation"].get("split").is_none());
     }
 
     #[test]
