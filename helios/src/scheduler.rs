@@ -236,6 +236,11 @@ pub struct LiveRequest {
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
     pub preserve_message_anchor: bool,
+    /// Trailing sub-page interior anchor (`0 < prompt_tokens - raw_anchor < page_tokens`)
+    /// suppressed for this request by `trailing_anchor_gate` at admission so prefill runs in one
+    /// step and captures only the prompt endpoint instead of duplicate checkpoints a few tokens
+    /// apart.
+    suppressed_trailing_anchor: Option<usize>,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
     execution_limit: u64,
@@ -776,6 +781,7 @@ pub struct RequestScheduler {
     policy: PolicyConfig,
     candidates: std::cell::RefCell<Vec<policy::Candidate>>,
     checkpoint_selections: std::cell::RefCell<Option<checkpoints::SelectionCache>>,
+    trailing_anchor_gate: checkpoints::TrailingAnchorGate,
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
@@ -915,6 +921,7 @@ impl RequestScheduler {
             policy: PolicyConfig::default(),
             candidates: policy::scratch(),
             checkpoint_selections: Default::default(),
+            trailing_anchor_gate: Default::default(),
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
@@ -2650,6 +2657,18 @@ impl RequestScheduler {
                 self.cache.touch(id, demand_epoch)?;
             }
         }
+        let suppressed_trailing_anchor = self.decide_suppressed_trailing_anchor(
+            fresh_admission,
+            spec.prompt_logprobs,
+            spec.preserve_message_anchor,
+            inbound.is_some(),
+            &history,
+            &spec.message_boundaries,
+            spec.prompt.len(),
+            lookup.checkpoint,
+            lookup.consumed_tokens,
+            consumed,
+        );
         let message_boundaries = spec.message_boundaries;
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
@@ -2677,6 +2696,7 @@ impl RequestScheduler {
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
             preserve_message_anchor: spec.preserve_message_anchor,
+            suppressed_trailing_anchor,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,
@@ -4423,7 +4443,21 @@ impl RequestScheduler {
             ready_after: request.last_use,
         };
         let history = request.history.clone();
+        let suppressed_raw_anchor = request.suppressed_trailing_anchor;
+        let prompt_tokens = request.prompt_tokens as u64;
         let result = self.cache.publish_with_retention(&history, &proposal, capture.role, request.checkpoints.demand_epoch)?;
+        if capture.consumed_tokens == prompt_tokens
+            && let Some(raw_anchor) = suppressed_raw_anchor
+            && let Some(published_id) = match result {
+                PublishResult::Created { id, ready: true }
+                | PublishResult::Existing { id, ready: true } => Some(id),
+                _ => None,
+            }
+            && let Some(skipped_key) = history.key_at(raw_anchor as u64)
+        {
+            self.trailing_anchor_gate
+                .record_suppressed(published_id, skipped_key, prompt_tokens);
+        }
         if let PublishResult::Created { id, ready } = result {
             if !ready {
                 return Err("completed boundary copy was not GPU-ready".into());

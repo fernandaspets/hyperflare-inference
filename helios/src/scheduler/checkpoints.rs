@@ -34,6 +34,126 @@ impl Drop for PlanningScope<'_> {
     }
 }
 
+/// Adaptive per-scheduler gate for sub-page trailing open-reasoning interior anchors
+/// (`0 < prompt_tokens - raw_anchor < page_tokens`).
+///
+/// Workloads that strip an opening reasoning prefix between turns diverge right at `raw_anchor`
+/// and need the interior cut to preserve multi-turn reuse. Workloads that retain the opening
+/// reasoning prefix verbatim across turns (e.g. interleaved reasoning tool loops) instead match
+/// all the way through `prompt_tokens`; unconditionally splitting at `raw_anchor` on every turn
+/// doubles both prefill launches and aliased recurrent-state snapshot consumption for pairs of
+/// checkpoints separated by only a few tokens.
+///
+/// The gate keeps stride `1` (preserving every trailing interior anchor) until
+/// [`Self::BACKOFF_START`] strict continuations (`query_len > matched_tokens`) confirm the
+/// trailing suffix is retained, then backs off exponentially (`2, 4, 8, 16, 32, 64`). Any single
+/// continuation that diverges inside the trailing suffix — observed either against a probed
+/// `(Anchor, Endpoint)` pair or against a recorded skipped-anchor prefix key — resets the stride
+/// immediately to `1`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TrailingAnchorGate {
+    unstripped_continuations: u32,
+    deferred_since_probe: u32,
+    suppressed_endpoints: std::collections::HashSet<CheckpointId>,
+    suppressed_order: VecDeque<CheckpointId>,
+    skipped_anchors: HashMap<PrefixKey, u64>,
+    skipped_order: VecDeque<PrefixKey>,
+}
+
+impl TrailingAnchorGate {
+    /// Consecutive strict unstripped continuations required before backing off past stride `1`.
+    pub(super) const BACKOFF_START: u32 = 4;
+    /// Maximum doubling shift past `BACKOFF_START` (`1 << 6 = 64`).
+    const MAX_SHIFT: u32 = 6;
+    /// Upper bound on tracked suppressed endpoints and skipped-anchor prefix keys per scheduler.
+    const MAX_TRACKED: usize = 8_192;
+
+    #[inline]
+    pub(super) fn probe_stride(&self) -> u32 {
+        if self.unstripped_continuations < Self::BACKOFF_START {
+            1
+        } else {
+            let shift = (self.unstripped_continuations - Self::BACKOFF_START + 1)
+                .min(Self::MAX_SHIFT);
+            1u32 << shift
+        }
+    }
+
+    /// Decide whether a newly admitted open-reasoning prompt with a sub-page trailing interior
+    /// anchor should pay the extra split and snapshot to probe `raw_anchor`.
+    pub(super) fn should_preserve(&mut self) -> bool {
+        let stride = self.probe_stride();
+        if stride <= 1 {
+            self.deferred_since_probe = 0;
+            return true;
+        }
+        self.deferred_since_probe = self.deferred_since_probe.saturating_add(1);
+        if self.deferred_since_probe >= stride {
+            self.deferred_since_probe = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn note_unstripped(&mut self) {
+        let cap = Self::BACKOFF_START.saturating_add(Self::MAX_SHIFT);
+        self.unstripped_continuations = self.unstripped_continuations.saturating_add(1).min(cap);
+    }
+
+    pub(super) fn note_stripped(&mut self) {
+        self.unstripped_continuations = 0;
+        self.deferred_since_probe = 0;
+    }
+
+    pub(super) fn is_suppressed_endpoint(&self, id: CheckpointId) -> bool {
+        self.suppressed_endpoints.contains(&id)
+    }
+
+    pub(super) fn has_skipped_anchors(&self) -> bool {
+        !self.skipped_anchors.is_empty()
+    }
+
+    pub(super) fn skipped_anchor_missed(&self, key: &PrefixKey, query_len: u64) -> bool {
+        self.skipped_anchors
+            .get(key)
+            .is_some_and(|&endpoint| query_len >= endpoint)
+    }
+
+    pub(super) fn record_suppressed(
+        &mut self,
+        endpoint_id: CheckpointId,
+        skipped_anchor_key: PrefixKey,
+        prompt_tokens: u64,
+    ) {
+        if self.suppressed_endpoints.insert(endpoint_id) {
+            self.suppressed_order.push_back(endpoint_id);
+            while self.suppressed_order.len() > Self::MAX_TRACKED {
+                if let Some(oldest) = self.suppressed_order.pop_front() {
+                    self.suppressed_endpoints.remove(&oldest);
+                }
+            }
+        }
+        match self.skipped_anchors.entry(skipped_anchor_key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let current = *entry.get();
+                if prompt_tokens < current {
+                    entry.insert(prompt_tokens);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(prompt_tokens);
+                self.skipped_order.push_back(skipped_anchor_key);
+                while self.skipped_order.len() > Self::MAX_TRACKED {
+                    if let Some(oldest) = self.skipped_order.pop_front() {
+                        self.skipped_anchors.remove(&oldest);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckpointAccounting {
     pub demand_epoch: u64,
@@ -681,11 +801,108 @@ impl RequestScheduler {
             && self.sub_page_interior_anchor(request, raw_anchor))
     }
 
+    /// Whether this request's trailing sub-page interior anchor was suppressed at admission by
+    /// `trailing_anchor_gate` and has not since been satisfied by a cache restore/rebind.
+    #[inline]
+    fn suppress_trailing_interior_anchor(&self, request: &LiveRequest, raw_anchor: usize) -> bool {
+        request.suppressed_trailing_anchor == Some(raw_anchor)
+            && raw_anchor < request.prompt_tokens
+            && request.prefix_tokens < raw_anchor as u64
+    }
+
+    /// Update `trailing_anchor_gate` from a fresh open-reasoning admission lookup and decide
+    /// whether to suppress a trailing sub-page interior anchor (`0 < prompt_len - raw_anchor <
+    /// page_tokens`) for the new request.
+    pub(super) fn decide_suppressed_trailing_anchor(
+        &mut self,
+        fresh_admission: bool,
+        prompt_logprobs: bool,
+        preserve_message_anchor: bool,
+        inbound_present: bool,
+        history: &PrefixHistory,
+        message_boundaries: &[usize],
+        prompt_len: usize,
+        matched_checkpoint: Option<CheckpointId>,
+        matched_tokens: u64,
+        consumed: u64,
+    ) -> Option<usize> {
+        if !fresh_admission
+            || prompt_logprobs
+            || !preserve_message_anchor
+            || self.limits.snapshots == 0
+            || self.policy.checkpoint_extra_work_fraction == 0.0
+        {
+            return None;
+        }
+        let page_tokens = self.capabilities.page_tokens;
+        let query_len = prompt_len as u64;
+        let mut stripped = false;
+        if !inbound_present
+            && matched_tokens < query_len
+            && self.trailing_anchor_gate.has_skipped_anchors()
+        {
+            for &end in message_boundaries.iter().rev() {
+                let end_u64 = end as u64;
+                if end_u64 <= matched_tokens || end_u64 >= query_len {
+                    continue;
+                }
+                if let Some(key) = history.key_at(end_u64)
+                    && self
+                        .trailing_anchor_gate
+                        .skipped_anchor_missed(&key, query_len)
+                {
+                    self.trailing_anchor_gate.note_stripped();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped
+            && !inbound_present
+            && query_len > matched_tokens
+            && let Some(id) = matched_checkpoint
+            && let Ok(cp) = self.cache.checkpoint(id)
+        {
+            let role = cp.retention_rank().role;
+            let page_u64 = page_tokens as u64;
+            if role == RetentionRole::Anchor
+                && self
+                    .cache
+                    .has_ready_subpage_endpoint_child(id, page_u64, query_len)
+            {
+                self.trailing_anchor_gate.note_stripped();
+            } else if self.trailing_anchor_gate.is_suppressed_endpoint(id) {
+                self.trailing_anchor_gate.note_unstripped();
+            } else if role == RetentionRole::Endpoint
+                && let Some(parent_id) = cp.parent()
+                && let Ok(parent) = self.cache.checkpoint(parent_id)
+                && parent.retention_rank().role == RetentionRole::Anchor
+            {
+                let gap = matched_tokens.saturating_sub(parent.prefix().consumed_tokens);
+                if gap > 0 && gap < page_u64 {
+                    self.trailing_anchor_gate.note_unstripped();
+                }
+            }
+        }
+        let raw_anchor = message_boundaries.last().copied().unwrap_or(prompt_len);
+        let trailing_subpage = raw_anchor > consumed as usize
+            && raw_anchor < prompt_len
+            && prompt_len.saturating_sub(raw_anchor) < page_tokens;
+        if trailing_subpage && !self.trailing_anchor_gate.should_preserve() {
+            Some(raw_anchor)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
         if self.limits.snapshots == 0 {
             return None;
         }
         let raw_anchor = request.checkpoint_anchor();
+        if self.suppress_trailing_interior_anchor(request, raw_anchor) {
+            return Some(request.prompt_tokens);
+        }
         if raw_anchor >= request.prompt_tokens
             || request.prefix_tokens == raw_anchor as u64
             || !self.budget_interior_anchor(request)
@@ -832,7 +1049,10 @@ impl RequestScheduler {
         // advance the cached prefix by at least one KV page (or `fraction >= 1.0`)
         // and otherwise fall back to the zero-split prompt end.
         let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens {
-            if !self.budget_interior_anchor(request) {
+            if self.suppress_trailing_interior_anchor(request, raw_anchor) {
+                accounting.budgeted_anchor = None;
+                (request.prompt_tokens, 0)
+            } else if !self.budget_interior_anchor(request) {
                 accounting.budgeted_anchor = None;
                 (raw_anchor, 0)
             } else if raw_anchor > start {
@@ -6762,5 +6982,178 @@ mod tests {
         assert_eq!(scheduler.stats().snapshot_evictions, 0);
         scheduler.cancel(h1).unwrap();
         scheduler.cancel(h2).unwrap();
+    }
+
+    #[test]
+    fn trailing_anchor_gate_backoff_schedule_and_reset() {
+        let mut gate = TrailingAnchorGate::default();
+        for _ in 0..TrailingAnchorGate::BACKOFF_START {
+            assert_eq!(gate.probe_stride(), 1);
+            assert!(gate.should_preserve());
+            gate.note_unstripped();
+        }
+        assert_eq!(gate.probe_stride(), 2);
+        assert!(!gate.should_preserve());
+        assert!(gate.should_preserve());
+        for expected in [4, 8, 16, 32, 64, 64] {
+            gate.note_unstripped();
+            assert_eq!(gate.probe_stride(), expected);
+        }
+        for i in 1..64 {
+            assert!(!gate.should_preserve(), "call {i} must stay suppressed");
+        }
+        assert!(gate.should_preserve(), "64th call must probe");
+
+        gate.note_stripped();
+        assert_eq!(gate.probe_stride(), 1);
+        assert!(gate.should_preserve());
+    }
+
+    #[test]
+    fn adaptive_trailing_reasoning_anchor_suppresses_after_unstripped_and_resets_on_strip() {
+        let mut scheduler = super::super::tests::scheduler(2, 256, 64);
+        scheduler.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+        scheduler.policy.checkpoint_extra_work_fraction = 0.5;
+        // Record measured snapshot cost so probed turns emit both `raw_anchor` and `prompt_tokens`.
+        let mut fence = 1u64;
+        let run_to_decode = |scheduler: &mut RequestScheduler,
+                             prompt: &[u32],
+                             boundaries: &[usize],
+                             fence: &mut u64|
+         -> (usize, u64, u64, Option<usize>) {
+            let mut spec = super::super::tests::spec(prompt.len(), 3);
+            spec.prompt = prompt.to_vec();
+            spec.message_boundaries = boundaries.to_vec();
+            spec.preserve_message_anchor = true;
+            let h = scheduler.admit(spec).unwrap();
+            let req = scheduler.request(h).unwrap();
+            let suppressed = req.suppressed_trailing_anchor;
+            let reused = req.admission_reused_tokens;
+            let snaps_before = scheduler.stats().snapshot_publications;
+            let mut prefills = 0usize;
+            while scheduler.request(h).unwrap().phase != RequestPhase::Decode {
+                let step = scheduler.plan().unwrap();
+                if step.kind.is_prefill() {
+                    prefills += 1;
+                }
+                let dur = if step.kind == GraphKind::Snapshot { 10 } else { 1_000 };
+                scheduler.commit(&step, Fence(*fence)).unwrap();
+                complete_test_step(scheduler, &step, Fence(*fence), dur);
+                *fence += 1;
+            }
+            let snaps_added = scheduler.stats().snapshot_publications - snaps_before;
+            scheduler.cancel(h).unwrap();
+            (prefills, snaps_added, reused, suppressed)
+        };
+
+        // Prime snapshot and prefill duration predictors on an unrelated prompt.
+        let prime_tokens: Vec<u32> = (0..128).map(|i| 5000 + i).collect();
+        run_to_decode(&mut scheduler, &prime_tokens, &[126], &mut fence);
+        // Ensure a fresh gate state before driving the open-reasoning conversation.
+        scheduler.trailing_anchor_gate.note_stripped();
+
+        // Build 5 multi-turn steps that each add 256 tokens (well above page_tokens=64) and retain
+        // the 2-token trailing generation prefix verbatim across turns.
+        let mut prompt: Vec<u32> = Vec::new();
+        let mut boundaries: Vec<usize> = Vec::new();
+        let append_turn = |prompt: &mut Vec<u32>, boundaries: &mut Vec<usize>, tag: u32| {
+            let base = prompt.len();
+            prompt.extend((0..254).map(|i| tag * 1000 + i as u32));
+            boundaries.push(base + 254);
+            prompt.extend([9901, 9902]);
+        };
+
+        // Turn 0 (cold) + Turns 1..=4 (unstripped_continuations reaches 4 at Turn 4 admission).
+        for turn in 0..=4u32 {
+            append_turn(&mut prompt, &mut boundaries, turn + 1);
+            let prev_len = (prompt.len() - 256) as u64;
+            let (prefills, snaps, reused, suppressed) =
+                run_to_decode(&mut scheduler, &prompt, &boundaries, &mut fence);
+            assert_eq!(reused, prev_len, "turn {turn} must hit previous prompt end");
+            if turn < 4 {
+                assert_eq!(suppressed, None, "turn {turn} must stay in stride-1 warmup");
+                assert_eq!(prefills, 2, "turn {turn} probed split expects 2 prefill steps");
+                assert_eq!(snaps, 2, "turn {turn} probed split expects anchor + endpoint");
+            } else {
+                // At turn 4, `unstripped_continuations` reached BACKOFF_START (4) -> stride 2 ->
+                // first non-probe turn suppresses `raw_anchor` and stores only the prompt end.
+                assert_eq!(suppressed, Some(prompt.len() - 2));
+                assert_eq!(prefills, 1, "suppressed turn must complete in 1 prefill step");
+                assert_eq!(snaps, 1, "suppressed turn must publish only 1 snapshot");
+            }
+        }
+        let suppressed_end = prompt.len();
+        let suppressed_raw_anchor = suppressed_end - 2;
+
+        // Exact-prompt replay (query_len == matched_tokens) must neither increment backoff nor reset.
+        let unstripped_before_replay = scheduler.trailing_anchor_gate.unstripped_continuations;
+        let (_, snaps_replay, reused_replay, suppressed_replay) =
+            run_to_decode(&mut scheduler, &prompt, &boundaries, &mut fence);
+        assert_eq!(reused_replay, suppressed_end as u64);
+        assert_eq!(snaps_replay, 0);
+        assert_eq!(suppressed_replay, None);
+        assert_eq!(
+            scheduler.trailing_anchor_gate.unstripped_continuations,
+            unstripped_before_replay
+        );
+
+        // Turn 5 extends past the suppressed prompt endpoint -> advances unstripped_continuations
+        // (4 -> 5, stride 4), staying suppressed while `deferred_since_probe` moves 1 -> 2.
+        // Force the next admission onto a probe slot to capture a fresh `(Anchor, Endpoint)` pair
+        // for testing Branch B's reset path as well.
+        let mut unstripped_turn5 = prompt.clone();
+        let mut unstripped_bounds5 = boundaries.clone();
+        append_turn(&mut unstripped_turn5, &mut unstripped_bounds5, 6);
+        scheduler.trailing_anchor_gate.deferred_since_probe = 3;
+        let (_, _, reused_t5, suppressed_t5) = run_to_decode(
+            &mut scheduler,
+            &unstripped_turn5,
+            &unstripped_bounds5,
+            &mut fence,
+        );
+        assert_eq!(reused_t5, suppressed_end as u64);
+        assert_eq!(
+            scheduler.trailing_anchor_gate.unstripped_continuations,
+            TrailingAnchorGate::BACKOFF_START + 1
+        );
+        assert_eq!(suppressed_t5, None, "4th call under stride 4 must probe");
+        let probed_raw_anchor = unstripped_turn5.len() - 2;
+
+        // Branch A: stripped continuation diverging right at the *suppressed* raw_anchor resets to 1.
+        let mut stripped_suppressed = prompt[..suppressed_raw_anchor].to_vec();
+        stripped_suppressed.extend((0..256).map(|i| 77_000 + i));
+        let mut stripped_suppressed_bounds = boundaries.clone();
+        stripped_suppressed_bounds.push(stripped_suppressed.len() - 2);
+        let mut spec_a = super::super::tests::spec(stripped_suppressed.len(), 3);
+        spec_a.prompt = stripped_suppressed;
+        spec_a.message_boundaries = stripped_suppressed_bounds;
+        spec_a.preserve_message_anchor = true;
+        let ha = scheduler.admit(spec_a).unwrap();
+        assert_eq!(scheduler.trailing_anchor_gate.probe_stride(), 1);
+        assert_eq!(scheduler.request(ha).unwrap().suppressed_trailing_anchor, None);
+        scheduler.cancel(ha).unwrap();
+
+        // Re-arm backoff and verify Branch B: stripped continuation stopping at the *probed*
+        // raw_anchor (which owns a ready sub-page Endpoint child) also resets immediately to 1.
+        for _ in 0..=TrailingAnchorGate::BACKOFF_START {
+            scheduler.trailing_anchor_gate.note_unstripped();
+        }
+        assert!(scheduler.trailing_anchor_gate.probe_stride() > 1);
+        let mut stripped_probed = unstripped_turn5[..probed_raw_anchor].to_vec();
+        stripped_probed.extend((0..256).map(|i| 88_000 + i));
+        let mut stripped_probed_bounds = unstripped_bounds5;
+        stripped_probed_bounds.push(stripped_probed.len() - 2);
+        let mut spec_b = super::super::tests::spec(stripped_probed.len(), 3);
+        spec_b.prompt = stripped_probed;
+        spec_b.message_boundaries = stripped_probed_bounds;
+        spec_b.preserve_message_anchor = true;
+        let hb = scheduler.admit(spec_b).unwrap();
+        assert_eq!(
+            scheduler.request(hb).unwrap().admission_reused_tokens,
+            probed_raw_anchor as u64
+        );
+        assert_eq!(scheduler.trailing_anchor_gate.probe_stride(), 1);
+        assert_eq!(scheduler.request(hb).unwrap().suppressed_trailing_anchor, None);
+        scheduler.cancel(hb).unwrap();
     }
 }

@@ -525,6 +525,34 @@ impl PrefixCheckpointCache {
         self.nodes[&id].ready.then_some(id)
     }
 
+    /// Whether `id` has a GPU-ready `Endpoint` child advancing its prefix by strictly fewer than
+    /// `page_tokens` tokens and fitting within `max_query_tokens`. When longest-prefix lookup
+    /// stops at `id` for a query of length `max_query_tokens`, returning `true` proves the query
+    /// diverged inside that trailing sub-page suffix.
+    pub(crate) fn has_ready_subpage_endpoint_child(
+        &self,
+        id: CheckpointId,
+        page_tokens: u64,
+        max_query_tokens: u64,
+    ) -> bool {
+        let Some(parent) = self.nodes.get(&id) else {
+            return false;
+        };
+        let parent_tokens = parent.prefix.consumed_tokens;
+        self.children.get(&id).is_some_and(|children| {
+            children.iter().any(|child_id| {
+                self.nodes.get(child_id).is_some_and(|child| {
+                    let child_tokens = child.prefix.consumed_tokens;
+                    child.ready
+                        && child.role == RetentionRole::Endpoint
+                        && child_tokens > parent_tokens
+                        && child_tokens <= max_query_tokens
+                        && child_tokens.saturating_sub(parent_tokens) < page_tokens
+                })
+            })
+        })
+    }
+
     /// Checkpoints from the root to `id`, each with its parent.
     pub(crate) fn chain(&self, id: CheckpointId) -> Result<Vec<CheckpointId>> {
         let mut chain = Vec::new();
