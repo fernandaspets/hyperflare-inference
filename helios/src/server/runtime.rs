@@ -2994,10 +2994,12 @@ impl<'a> Worker<'a> {
                 } else {
                     incoming.record_cancelled();
                 }
+                progress = true;
                 continue;
             }
             if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
                 incoming.reject_admission("logprobs are not available in this model core".into());
+                progress = true;
                 continue;
             }
             let plan_refreshed = if let Some(store) =
@@ -3117,6 +3119,7 @@ impl<'a> Worker<'a> {
                 }
                 Err(error) => {
                     incoming.reject_admission(error);
+                    progress = true;
                     continue;
                 }
             };
@@ -3133,6 +3136,7 @@ impl<'a> Worker<'a> {
             {
                 self.scheduler.cancel(handle)?;
                 incoming.fail(error);
+                progress = true;
                 continue;
             }
             let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
@@ -3162,6 +3166,7 @@ impl<'a> Worker<'a> {
                     }
                 } else {
                     incoming.fail(error);
+                    progress = true;
                 }
                 continue;
             }

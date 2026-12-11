@@ -1889,13 +1889,14 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             continue;
         }
 
+        let mut progress = false;
         if let Some(dual) = dual_ingress {
             let wide_items = dual.drain_wide_for_rank(rank, coordinator);
             if !wide_items.is_empty() {
                 worker.enqueue(wide_items);
+                progress = true;
             }
         }
-        let mut progress = false;
         match worker.admit()? {
             std::ops::ControlFlow::Continue(admitted) => progress |= admitted,
             std::ops::ControlFlow::Break(()) => {
@@ -1989,7 +1990,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                 break;
             }
         }
-        if local_steps > 0 {
+        if progress || local_steps > 0 {
             fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
         }
 
@@ -2074,6 +2075,9 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                 {
                     chain.clear_settled();
                 }
+                // Flush Wide-mode gauges and cache counters before re-entering Narrow mode so
+                // idle ranks do not leave stale Wide slot counts in Prometheus metrics.
+                fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
                 sync_scheduler_mode(worker, ExecutionMode::Narrow)?;
                 prefill_wait_waves = 0;
                 prefill_bypass_waves = 0;
@@ -2242,7 +2246,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
         }
 
         let published = worker.publish()?;
-        if progress || did_prefill || did_decode || published {
+        if did_prefill || did_decode || published {
             fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
         }
     }
@@ -17850,5 +17854,281 @@ mod tests {
             Some(96_000_000),
             "disjoint CUDA gpu_ns intervals must still sum across Phase 1 and Phase 2"
         );
+    }
+
+    fn assert_prometheus_idle_slot_gauges(
+        metrics: &super::super::super::metrics::Metrics,
+        total_slots: u64,
+        context: &str,
+    ) {
+        let snap = metrics.snapshot(true);
+        let prom = metrics.render();
+        let relevant = || {
+            prom.lines()
+                .filter(|l| {
+                    l.contains("active_requests")
+                        || l.contains("request_slots")
+                        || l.contains("pending_requests")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(
+            snap.active, 0,
+            "{context}: flare_active_requests must be 0:\n{}",
+            relevant()
+        );
+        assert_eq!(
+            snap.pending, 0,
+            "{context}: flare_pending_requests must be 0:\n{}",
+            relevant()
+        );
+        assert!(
+            prom.contains("flare_active_requests 0\n"),
+            "{context}: rendered flare_active_requests must be 0:\n{}",
+            relevant()
+        );
+        assert!(
+            prom.contains(&format!("flare_free_request_slots {total_slots}\n")),
+            "{context}: flare_free_request_slots must recover to {total_slots}:\n{}",
+            relevant()
+        );
+        assert!(
+            prom.contains("flare_retiring_request_slots 0\n"),
+            "{context}: flare_retiring_request_slots must be 0:\n{}",
+            relevant()
+        );
+        assert!(
+            prom.contains("flare_pending_requests 0\n"),
+            "{context}: rendered flare_pending_requests must be 0:\n{}",
+            relevant()
+        );
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_wide_bulk_cancel_reentry_flushes_idle_slot_gauges() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 256;
+        let total_slots = (config.limits.max_active * 4) as u64;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, _split_chain, router, dual_ingress, metrics, stop, senders, threads) =
+            spawn_dual_mode_cluster_with_chain(config, manifest, frontend, fabric, Vec::new());
+
+        let wait_narrow_idle = |expected_cancelled: u64, context: &str| {
+            for _ in 0..400 {
+                if coordinator.mode() == ExecutionMode::Narrow
+                    && router.loads() == vec![0, 0, 0, 0]
+                    && metrics.cancelled.load(Ordering::Relaxed) == expected_cancelled
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(coordinator.mode(), ExecutionMode::Narrow, "{context}");
+            assert_eq!(router.loads(), vec![0, 0, 0, 0], "{context}");
+            assert_eq!(
+                metrics.cancelled.load(Ordering::Relaxed),
+                expected_cancelled,
+                "{context}"
+            );
+            // Allow idle Narrow iterations to run before inspecting gauges.
+            thread::sleep(Duration::from_millis(20));
+            assert_prometheus_idle_slot_gauges(&metrics, total_slots, context);
+        };
+
+        // Round 1: simultaneous Wide bulk cancellation across all 16 fleet slots -> ReturnToNarrow.
+        let wide_count = 16usize;
+        let mut streams = Vec::with_capacity(wide_count);
+        for i in 0..wide_count {
+            let prompt: Vec<u32> = (0..12).map(|k| 65 + ((i * 7 + k) % 26) as u32).collect();
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt, 800, None), metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            streams.push(s);
+        }
+        coordinator.wake_all();
+        for s in &mut streams {
+            let first = s.first_token.take().unwrap().blocking_recv().unwrap();
+            assert!(first.is_ok(), "unexpected stream failure before cancel: {first:?}");
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Wide);
+        for s in streams {
+            s.cancel();
+            drop(s);
+        }
+        wait_narrow_idle(wide_count as u64, "round 1 simultaneous Wide bulk cancel");
+
+        // Round 2: staggered Wide cancellation so intermediate waves update metrics before the
+        // final cancelled streams trigger ReturnToNarrow.
+        let mut staggered = Vec::with_capacity(wide_count);
+        for i in 0..wide_count {
+            let prompt: Vec<u32> = (0..12).map(|k| 70 + ((i * 5 + k) % 26) as u32).collect();
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt, 800, None), metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            staggered.push(s);
+        }
+        coordinator.wake_all();
+        for s in &mut staggered {
+            let first = s.first_token.take().unwrap().blocking_recv().unwrap();
+            assert!(first.is_ok(), "unexpected stream failure in round 2: {first:?}");
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Wide);
+        let tail = staggered.split_off(wide_count / 2);
+        for s in staggered {
+            s.cancel();
+            drop(s);
+        }
+        for _ in 0..2000 {
+            if metrics.cancelled.load(Ordering::Relaxed) >= (wide_count + wide_count / 2) as u64 {
+                break;
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+        for s in tail {
+            s.cancel();
+            drop(s);
+        }
+        wait_narrow_idle((wide_count * 2) as u64, "round 2 staggered Wide cancel");
+
+        // Round 3: Narrow-mode simultaneous cancellation flushes gauges identically.
+        let mut narrow_streams = Vec::with_capacity(2);
+        for i in 0..2usize {
+            let prompt: Vec<u32> = (0..12).map(|k| 80 + ((i * 3 + k) % 20) as u32).collect();
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt, 800, None), metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            narrow_streams.push(s);
+        }
+        coordinator.wake_all();
+        for s in &mut narrow_streams {
+            let first = s.first_token.take().unwrap().blocking_recv().unwrap();
+            assert!(first.is_ok(), "unexpected Narrow stream failure: {first:?}");
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+        for s in narrow_streams {
+            s.cancel();
+            drop(s);
+        }
+        wait_narrow_idle((wide_count * 2 + 2) as u64, "round 3 Narrow bulk cancel");
+
+        stop.store(true, Ordering::Release);
+        drop(senders);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_wide_oversubscribed_cancel_flushes_pending_and_active_gauges() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.limits.pages = 256;
+        let total_slots = (config.limits.max_active * 4) as u64;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, _split_chain, router, dual_ingress, metrics, stop, senders, threads) =
+            spawn_dual_mode_cluster_with_chain(config, manifest, frontend, fabric, Vec::new());
+
+        // Exceed the 16-slot fleet capacity so requests occupy both active slots and worker.pending.
+        let total_reqs = (total_slots as usize) + 8;
+        let mut streams = Vec::with_capacity(total_reqs);
+        for i in 0..total_reqs {
+            let prompt: Vec<u32> = (0..12).map(|k| 65 + ((i * 9 + k) % 26) as u32).collect();
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt, 800, None), metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            streams.push(s);
+        }
+        coordinator.wake_all();
+
+        for _ in 0..400 {
+            let snap = metrics.snapshot(true);
+            if coordinator.mode() == ExecutionMode::Wide && snap.active > 0 && snap.pending > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Wide);
+        assert!(
+            metrics.snapshot(true).pending > 0,
+            "oversubscribed Wide burst must publish non-zero flare_pending_requests"
+        );
+
+        for s in streams {
+            s.cancel();
+            drop(s);
+        }
+        for _ in 0..400 {
+            if coordinator.mode() == ExecutionMode::Narrow
+                && router.loads() == vec![0, 0, 0, 0]
+                && metrics.cancelled.load(Ordering::Relaxed) == total_reqs as u64
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+        assert_eq!(metrics.cancelled.load(Ordering::Relaxed), total_reqs as u64);
+        thread::sleep(Duration::from_millis(20));
+        assert_prometheus_idle_slot_gauges(
+            &metrics,
+            total_slots,
+            "oversubscribed Wide cancel -> ReturnToNarrow",
+        );
+
+        stop.store(true, Ordering::Release);
+        drop(senders);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn worker_admit_reports_progress_when_draining_rejected_pending_requests() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        config.max_top_logprobs = 0;
+        let (scheduler, _) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let stop = AtomicBool::new(false);
+        let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(8);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+
+        // 1. Unsupported logprobs rejection removes the pending item and reports progress.
+        let mut logprob_prompt = plain_prompt(vec![65; 8], 4, None);
+        logprob_prompt.logprobs = true;
+        let (inc_lp, mut stream_lp) = make_dual_incoming(logprob_prompt, metrics.clone());
+        worker.pending.push_back(inc_lp);
+        assert!(matches!(
+            worker.admit().unwrap(),
+            std::ops::ControlFlow::Continue(true)
+        ));
+        assert!(worker.pending.is_empty());
+        assert!(matches!(
+            stream_lp.events.blocking_recv(),
+            Some(GenerationEvent::AdmissionRejected(_))
+        ));
+
+        // 2. Context-length rejection from plan_admission removes the pending item and reports progress.
+        let oversized_len = config.limits.max_sequence_tokens + 4;
+        let (inc_ctx, mut stream_ctx) =
+            make_dual_incoming(plain_prompt(vec![65; oversized_len], 4, None), metrics.clone());
+        worker.pending.push_back(inc_ctx);
+        assert!(matches!(
+            worker.admit().unwrap(),
+            std::ops::ControlFlow::Continue(true)
+        ));
+        assert!(worker.pending.is_empty());
+        assert!(matches!(
+            stream_ctx.events.blocking_recv(),
+            Some(GenerationEvent::AdmissionRejected(_))
+        ));
     }
 }
