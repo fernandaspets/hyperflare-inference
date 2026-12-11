@@ -354,6 +354,10 @@ impl Source {
         output: &RankOutput,
     ) -> Result<protection::VerifiedCore> {
         let expected = expected_preparation(self)?;
+        let expected_parallelism = helios_core::runtime_core::parallelism_from_preparation(
+            Some(&expected),
+            request.world_size,
+        )?;
         let bodies = self.body_store()?;
         let shared = protection::verify_with_bodies(
             &self.envelope,
@@ -377,7 +381,15 @@ impl Source {
                 incompatible = true;
                 continue;
             };
-            if !helios_core::runtime_core::compatible_for_weight_reuse(previous.as_ref(), &expected)
+            let previous_parallelism = helios_core::runtime_core::parallelism_from_preparation(
+                Some(previous.as_ref()),
+                body.tensor_parallel as usize,
+            )?;
+            if previous_parallelism.is_dp_ep() != expected_parallelism.is_dp_ep()
+                || !helios_core::runtime_core::compatible_for_weight_reuse(
+                    previous.as_ref(),
+                    &expected,
+                )
             {
                 incompatible = true;
                 continue;
@@ -394,7 +406,7 @@ impl Source {
         }
         if incompatible {
             return Err(invalid(
-                "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, and weight conversion settings",
+                "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, parallelism layout, and weight conversion settings",
             ));
         }
         Err(invalid(

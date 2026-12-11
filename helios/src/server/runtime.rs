@@ -44,6 +44,8 @@ pub struct Prompt {
     pub grammar_reasoning: Option<crate::output::OutputConfig>,
     /// Lazy O(1) TMLv0 frame-protocol guard for unconstrained TMLv0 requests.
     pub(crate) tml_guard: Option<crate::output::tml::TmlFrameGuard>,
+    /// Lazy zero-DMA-outside-invoke DSML duplicate-parameter guard for unconstrained DSML requests.
+    pub(crate) dsml_guard: Option<crate::output::dsml::DsmlParameterGuard>,
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
     pub ignore_eos: bool,
     pub logprobs: bool,
@@ -66,6 +68,34 @@ pub struct ReasoningCut {
 }
 
 impl Prompt {
+    pub(super) fn clone_for_replica(&self) -> Self {
+        Self {
+            tokens: self.tokens.clone(),
+            message_boundaries: self.message_boundaries.clone(),
+            data: self.data.clone(),
+            conditioned_inputs: self.conditioned_inputs.clone(),
+            conditioning: self.conditioning.clone(),
+            sampling: self.sampling.clone(),
+            core_parameters: self.core_parameters.clone(),
+            max_new_tokens: self.max_new_tokens,
+            reasoning_cut: self.reasoning_cut.clone(),
+            stop_sequences: self.stop_sequences.clone(),
+            stop_strings: self.stop_strings.clone(),
+            grammar: self
+                .grammar
+                .as_ref()
+                .map(crate::grammar::RequestGrammar::deep_clone),
+            grammar_reasoning: self.grammar_reasoning.clone(),
+            tml_guard: self.tml_guard.clone(),
+            dsml_guard: self.dsml_guard.clone(),
+            ignore_eos: self.ignore_eos,
+            logprobs: self.logprobs,
+            logprob_token_ids: self.logprob_token_ids.clone(),
+            prompt_logprobs: self.prompt_logprobs,
+            preserve_message_anchor: self.preserve_message_anchor,
+        }
+    }
+
     fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
         // optional observation. A reasoning cut's forced tokens are part of `after`.
@@ -321,6 +351,7 @@ impl Drop for Generation {
 
 struct Incoming {
     _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    _rank_load: Option<crate::execution::dp_ep::RankLoadGuard>,
     arrival_ns: u64,
     publications: std::cell::Cell<u64>,
     prompt: Prompt,
@@ -362,6 +393,13 @@ struct Incoming {
     /// multi-token header/protocol violation. Consumed on the next generated token
     /// so the request immediately returns to unconstrained pipelined decoding.
     one_shot_mask: Option<Vec<i32>>,
+    /// True on non-owner ranks holding a lockstep Narrow-mode replica; suppresses all
+    /// HTTP channel writes, admission notifications, outcome counters, and client-side
+    /// cancellation side effects while keeping scheduler/KV/grammar state bit-identical.
+    shadow_replica: bool,
+    /// Monotonic identifier assigned identically to the owner and every shadow replica when a
+    /// request enters lockstep DP-EP narrow mode (`0` outside dual-mode ingress assignment).
+    pub(super) narrow_request_id: u64,
 }
 
 /// Reason an [`Incoming`] request is parked until admission can make progress.
@@ -372,14 +410,32 @@ enum AdmissionBlock {
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
+    /// Coalesced behind an active in-flight leader prefilling the same uncached prefix boundary;
+    /// wakes as soon as the leader publishes or passes `target_tokens`, exits prefill, or cancels.
+    InFlightPrefix {
+        leader: RequestHandle,
+        target_tokens: usize,
+    },
 }
 
 impl AdmissionBlock {
-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
+    fn is_blocked(
+        self,
+        resources: (crate::cache::Fence, usize, usize, usize),
+        scheduler: &RequestScheduler,
+    ) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
             Self::StoreInbound => true,
+            Self::InFlightPrefix {
+                leader,
+                target_tokens,
+            } => prefix_coalesce::leader_pending(scheduler, leader, target_tokens),
         }
+    }
+
+    fn waits_on_resources(self) -> bool {
+        matches!(self, Self::Capacity(_) | Self::StoreInbound)
     }
 }
 
@@ -503,6 +559,9 @@ impl RowRestoreLatency {
 }
 impl Drop for Incoming {
     fn drop(&mut self) {
+        if self.shadow_replica {
+            return;
+        }
         if let Some(outcome) = self.host_lookup_outcome {
             self.metrics.host_lookup_outcome(outcome);
         }
@@ -510,6 +569,40 @@ impl Drop for Incoming {
 }
 
 impl Incoming {
+    pub(super) fn clone_shadow_replica(&self) -> Self {
+        let (events, _unused_rx) = async_mpsc::channel(1);
+        Self {
+            _capacity: None,
+            _rank_load: None,
+            arrival_ns: self.arrival_ns,
+            publications: Default::default(),
+            prompt: self.prompt.clone_for_replica(),
+            events,
+            admission: Mutex::new(None),
+            first_token: std::cell::Cell::new(None),
+            cancelled: self.cancelled.clone(),
+            failure: Arc::new(Mutex::new(None)),
+            outcome: RequestOutcome::new(self.metrics.clone(), false),
+            metrics: self.metrics.clone(),
+            observation: self.observation,
+            host_lookup: false,
+            readmitted: self.readmitted,
+            prompt_score_end: self.prompt_score_end,
+            prompt_scored: self.prompt_scored,
+            blocked: None,
+            pool_lookup: None,
+            pool_lookup_started: None,
+            pool_lookup_reissued: false,
+            host_lookup_outcome: None,
+            pool_plan: None,
+            restore_wait: RestoreWait::default(),
+            grammar_reasoning_mode: self.grammar_reasoning_mode,
+            one_shot_mask: self.one_shot_mask.clone(),
+            shadow_replica: true,
+            narrow_request_id: self.narrow_request_id,
+        }
+    }
+
     fn speculative_grammar_reasoning(&self) -> bool {
         self.prompt.grammar.is_some()
             && self.grammar_reasoning_mode.unwrap_or_else(|| {
@@ -590,6 +683,9 @@ impl Incoming {
     }
 
     fn finish_cancelled(&self, carried: Carried) {
+        if self.shadow_replica {
+            return;
+        }
         self.outcome.record_cancelled();
         self.emit(GenerationEvent::Finished {
             prompt_tokens: carried.prompt_tokens.unwrap_or(self.prompt.tokens.len()),
@@ -602,6 +698,9 @@ impl Incoming {
     }
 
     fn notify_admission(&self, result: Result<()>) {
+        if self.shadow_replica {
+            return;
+        }
         if let Some(sender) = self
             .admission
             .lock()
@@ -612,15 +711,27 @@ impl Incoming {
         }
     }
     fn fail(&self, error: Error) {
+        if self.shadow_replica {
+            return;
+        }
         self.finish_error(error, GenerationEvent::Error);
     }
     fn reject_admission(&self, error: Error) {
+        if self.shadow_replica {
+            return;
+        }
         self.finish_error(error, GenerationEvent::AdmissionRejected);
     }
     fn record_cancelled(&self) {
+        if self.shadow_replica {
+            return;
+        }
         self.outcome.record_cancelled();
     }
     fn emit_finished(&self, event: GenerationEvent) {
+        if self.shadow_replica {
+            return;
+        }
         if self
             .failure
             .lock()
@@ -649,6 +760,9 @@ impl Incoming {
         }
     }
     fn event_budget_exceeded(&self) {
+        if self.shadow_replica {
+            return;
+        }
         // Admission budgets the complete response, so a full queue is a
         // producer invariant violation, not a slow or disconnected reader.
         self.fail(Error::execution(
@@ -658,6 +772,9 @@ impl Incoming {
         self.cancelled.store(true, Ordering::Release);
     }
     fn finish_error(&self, error: Error, event: fn(Error) -> GenerationEvent) {
+        if self.shadow_replica {
+            return;
+        }
         let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         if failure.is_some() {
             return;
@@ -682,6 +799,9 @@ impl Incoming {
         token: u32,
         reused_prompt_tokens: impl FnOnce() -> Result<u64>,
     ) -> Result<()> {
+        if self.shadow_replica {
+            return Ok(());
+        }
         if let Some(sender) = self.first_token.take() {
             let _ = sender.send(Ok(reused_prompt_tokens()?));
         }
@@ -699,6 +819,13 @@ impl Incoming {
             &event,
             GenerationEvent::Token(_) | GenerationEvent::LogprobToken(_) | GenerationEvent::Protocol(_)
         );
+        if self.shadow_replica {
+            if publishes {
+                self.publications
+                    .set(self.publications.get().saturating_add(1));
+            }
+            return;
+        }
         match self.events.try_send(event) {
             Ok(()) if publishes => {
                 self.publications
@@ -898,6 +1025,9 @@ impl Active<'_> {
         if let Some(guard) = &mut self.incoming.prompt.tml_guard {
             guard.advance_injected(close);
         }
+        if let Some(guard) = &mut self.incoming.prompt.dsml_guard {
+            guard.advance_injected(close);
+        }
         self.incoming.observe_token(close, reused_prompt_tokens);
         self.last_token = Some(close);
         self.carried.generated_tokens += 1;
@@ -941,6 +1071,75 @@ impl Active<'_> {
     }
 }
 
+enum RuntimeIngress {
+    Single(mpsc::SyncSender<Vec<Incoming>>),
+    DpEp {
+        senders: Vec<mpsc::SyncSender<Vec<Incoming>>>,
+        router: Arc<crate::execution::dp_ep::DpRouter>,
+        coordinator: Arc<crate::execution::dp_ep::DpEpCoordinator>,
+        dual_ingress: Option<Arc<dp_ep_runtime::DualModeIngress>>,
+    },
+}
+
+impl RuntimeIngress {
+    fn is_dp_ep(&self) -> bool {
+        matches!(self, Self::DpEp { .. })
+    }
+
+    fn wake_coordinator(&self) {
+        if let Self::DpEp { coordinator, .. } = self {
+            coordinator.wake_all();
+        }
+    }
+
+    fn send(&self, mut incoming_group: Vec<Incoming>) -> Result<()> {
+        match self {
+            Self::Single(sender) => send_incoming_group(
+                sender,
+                incoming_group,
+                "native request queue is full",
+                "native model worker disconnected",
+            ),
+            Self::DpEp {
+                senders,
+                router,
+                coordinator,
+                dual_ingress,
+            } => {
+                if let Some(dual) = dual_ingress {
+                    dual.try_enqueue(incoming_group)?;
+                    coordinator.wake_all();
+                    return Ok(());
+                }
+                // Multi-item groups (such as `/v1/completions` `n > 1` choices sharing one
+                // prompt, or multi-prompt batches) hash the leading prompt's prefix and route
+                // atomically to one rank so group admission is all-or-nothing and shared
+                // prompts reuse one rank's KV cache.
+                let chosen = if incoming_group.len() == 1 {
+                    let (chosen, guard) = router.route(&incoming_group[0].prompt.tokens);
+                    incoming_group[0]._rank_load = Some(guard);
+                    chosen
+                } else {
+                    let (chosen, guards) =
+                        router.route_group(&incoming_group[0].prompt.tokens, incoming_group.len());
+                    for (incoming, guard) in incoming_group.iter_mut().zip(guards) {
+                        incoming._rank_load = Some(guard);
+                    }
+                    chosen
+                };
+                send_incoming_group(
+                    &senders[chosen],
+                    incoming_group,
+                    "native DP-EP rank request queue is full",
+                    "native DP-EP rank worker disconnected",
+                )?;
+                coordinator.wake_all();
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Result of transitioning the runtime into GPU VMM sleep.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SleepReport {
@@ -969,14 +1168,14 @@ enum AdminCommand {
 }
 
 pub struct ModelRuntime {
-    sender: mpsc::SyncSender<Vec<Incoming>>,
+    ingress: RuntimeIngress,
     admin_tx: mpsc::SyncSender<AdminCommand>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     config: Arc<ModelConfig>,
     event_capacity: usize,
     capacity: Arc<tokio::sync::Semaphore>,
-    thread: Mutex<Option<JoinHandle<Shutdown>>>,
+    threads: Mutex<Vec<JoinHandle<Shutdown>>>,
     shutdown: Mutex<Option<Shutdown>>,
     finished: Arc<(Mutex<bool>, Condvar)>,
     metrics: Arc<super::metrics::Metrics>,
@@ -1107,6 +1306,107 @@ fn validate_rank_process_offload(
     Ok(())
 }
 
+/// Build and configure a [`RequestScheduler`] from `config`, `manifest`, and `policy`.
+/// Shared between single-rank/TP workers and per-rank wide DP-EP workers so graph-catalog
+/// wiring cannot drift across serving modes.
+///
+/// Dual-catalog manifests carry both wide and `narrow-*` graphs; the default scheduler tracks
+/// only the wide (`!is_narrow()`) family so graph shape keys remain unique.
+fn configure_scheduler(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    policy: crate::scheduler::PolicyConfig,
+) -> Result<RequestScheduler> {
+    let wide_graphs: Vec<_> = manifest
+        .graphs
+        .iter()
+        .filter(|graph| !graph.is_narrow())
+        .cloned()
+        .collect();
+    configure_scheduler_for_graphs(config, manifest, &wide_graphs, false, policy)
+}
+
+fn configure_scheduler_for_graphs(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    graphs: &[crate::execution::GraphDescriptor],
+    narrow: bool,
+    policy: crate::scheduler::PolicyConfig,
+) -> Result<RequestScheduler> {
+    let capabilities = crate::model::scheduler_capabilities_for_graphs(config, manifest, graphs)?;
+    let split_catalog =
+        super::split_speculative::SplitCatalog::from_manifest_family(manifest, narrow);
+    let mut scheduler = RequestScheduler::new(config.identity, config.limits, capabilities)?;
+    scheduler.graph_durations(graphs)?;
+    scheduler.configure_policy(policy)?;
+    if let Some(cache) = &manifest.cache
+        && !cache.snapshot_pages.is_empty()
+    {
+        scheduler.share_snapshot_pages(&cache.snapshot_pages)?;
+    }
+    scheduler.enable_speculation(&config.speculative_widths)?;
+    scheduler.fixed_speculative_width(config.speculative_fixed_width)?;
+    scheduler.set_packed_grammar_shapes(&split_catalog.packed_grammar_shapes())?;
+    scheduler.mixed_graphs(
+        &graphs
+            .iter()
+            .filter(|g| g.kind == GraphKind::Mixed)
+            .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
+            .collect::<Vec<_>>(),
+    )?;
+    let mut scored = Vec::new();
+    let mut terminal = Vec::new();
+    let mut prefill = Vec::new();
+    let mut packed = Vec::new();
+    for graph in graphs {
+        match (graph.kind, graph.batch_capacity) {
+            (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
+            (GraphKind::TerminalPrefill, 1) => terminal.push(graph.token_capacity),
+            (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
+            (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed.push((
+                graph.kind,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+            )),
+            _ => {}
+        }
+    }
+    scheduler.scored_prefill_graphs(&scored)?;
+    scheduler.terminal_prefill_graphs(&terminal)?;
+    scheduler.prefill_graphs(&prefill)?;
+    scheduler.packed_prefill_graphs(&packed)?;
+    scheduler.speculative_graphs(
+        &graphs
+            .iter()
+            .filter(|graph| {
+                graph.kind == GraphKind::Speculative && !manifest.is_split_proposal(graph)
+            })
+            .map(|graph| (graph.batch_capacity, graph.token_capacity))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
+    )?;
+    Ok(scheduler)
+}
+
+fn send_incoming_group(
+    sender: &mpsc::SyncSender<Vec<Incoming>>,
+    incoming_group: Vec<Incoming>,
+    full_message: &'static str,
+    disconnected_message: &'static str,
+) -> Result<()> {
+    sender.try_send(incoming_group).map_err(|error| match error {
+        mpsc::TrySendError::Full(_) => Error::admission(AdmissionError::Capacity, full_message),
+        mpsc::TrySendError::Disconnected(_) => {
+            Error::admission(AdmissionError::Unavailable, disconnected_message)
+        }
+    })
+}
+
+/// Upper bound matching `ignition/cli/serve.py` (`_server_options`: `4 * plan.concurrency`).
+const MAX_REQUEST_QUEUE_CAPACITY: usize = 4 * crate::execution::REQUEST_LANES;
+
 impl ModelRuntime {
     /// # Safety
     /// The caller retains every prepared graph/context/allocation until close
@@ -1141,12 +1441,31 @@ impl ModelRuntime {
     ) -> std::result::Result<Self, super::StartFailure> {
         crate::model::catalog::validate(&config, &manifest)?;
         super::observation::initialize_clock();
-        if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
+        if !(1..=MAX_REQUEST_QUEUE_CAPACITY).contains(&queue_capacity)
+            || !(2..=4096).contains(&event_capacity)
+        {
             return Err("invalid native request/event queue capacity".into());
         }
-        let capacity = Arc::new(tokio::sync::Semaphore::new(
-            queue_capacity + config.limits.max_active,
-        ));
+        config.parallelism.validate()?;
+        if config.parallelism.is_dp_ep() {
+            return unsafe {
+                dp_ep_runtime::start_dp_ep_runtime(
+                    manifest,
+                    config,
+                    queue_capacity,
+                    event_capacity,
+                    frontend,
+                    peers,
+                    policy,
+                )
+            };
+        }
+        let ingress_capacity = super::http_ingress_capacity(
+            queue_capacity,
+            config.limits.max_active,
+            config.parallelism,
+        )?;
+        let capacity = Arc::new(tokio::sync::Semaphore::new(ingress_capacity));
         let input_store = manifest
             .offload
             .as_ref()
@@ -1171,11 +1490,12 @@ impl ModelRuntime {
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_finished = finished.clone();
         let mut metrics =
-            super::metrics::Metrics::new(
+            super::metrics::Metrics::with_request_capacity(
                 config.limits.pages,
                 config.contract.cache.page_tokens,
                 config.decode_weight_bytes,
                 config.completion_token_capacity,
+                config.limits.request_capacity(),
             );
         metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
         metrics.async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
@@ -1248,11 +1568,7 @@ impl ModelRuntime {
                         return shutdown;
                     }
                 };
-                let mut scheduler = match crate::model::scheduler_capabilities_with_manifest(
-                    &worker_config, executor.manifest(),
-                ).and_then(|capabilities| RequestScheduler::new(
-                    worker_config.identity, worker_config.limits, capabilities,
-                )) {
+                let scheduler = match configure_scheduler(&worker_config, executor.manifest(), policy) {
                     Ok(scheduler) => scheduler,
                     Err(error) => {
                         let mut shutdown = executor.close();
@@ -1262,81 +1578,6 @@ impl ModelRuntime {
                         return shutdown;
                     }
                 };
-                if let Err(error) = scheduler
-                    .graph_durations(&executor.manifest().graphs)
-                    .and_then(|()| scheduler.configure_policy(policy))
-                    .and_then(|()| match &executor.manifest().cache {
-                        Some(cache) if !cache.snapshot_pages.is_empty() => {
-                            scheduler.share_snapshot_pages(&cache.snapshot_pages)
-                        }
-                        _ => Ok(()),
-                    })
-                    .and_then(|()| scheduler.enable_speculation(&worker_config.speculative_widths))
-                    .and_then(|()| {
-                        scheduler.fixed_speculative_width(worker_config.speculative_fixed_width)
-                    })
-                    .and_then(|()| {
-                        scheduler.mixed_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|g| g.kind == GraphKind::Mixed)
-                                .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .and_then(|()| {
-                        let mut scored = Vec::new();
-                        let mut terminal = Vec::new();
-                        let mut prefill = Vec::new();
-                        let mut packed = Vec::new();
-                        for graph in &executor.manifest().graphs {
-                            match (graph.kind, graph.batch_capacity) {
-                                (GraphKind::ScoredPrefill, 1) => scored.push(graph.token_capacity),
-                                (GraphKind::TerminalPrefill, 1) => {
-                                    terminal.push(graph.token_capacity)
-                                }
-                                (GraphKind::Prefill, 1) => prefill.push(graph.token_capacity),
-                                (GraphKind::Prefill | GraphKind::TerminalPrefill, 2..) => packed
-                                    .push((
-                                        graph.kind,
-                                        graph.batch_capacity,
-                                        graph.token_capacity,
-                                        graph.packed_token_capacity,
-                                    )),
-                                _ => {}
-                            }
-                        }
-                        scheduler.scored_prefill_graphs(&scored)?;
-                        scheduler.terminal_prefill_graphs(&terminal)?;
-                        scheduler.prefill_graphs(&prefill)?;
-                        scheduler.packed_prefill_graphs(&packed)
-                    })
-                    .and_then(|()| {
-                        scheduler.speculative_graphs(
-                            &executor
-                                .manifest()
-                                .graphs
-                                .iter()
-                                .filter(|graph| {
-                                    matches!(
-                                        graph.kind,
-                                        GraphKind::Speculative
-                                    )
-                                })
-                                .map(|graph| (graph.batch_capacity, graph.token_capacity))
-                                .collect::<std::collections::BTreeSet<_>>()
-                                .into_iter().collect::<Vec<_>>(),
-                        )
-                    })
-                {
-                    let mut shutdown = executor.close();
-                    close_store(store, &mut shutdown);
-                    shutdown.error.get_or_insert(error.clone());
-                    let _ = ready_tx.send(Err(error));
-                    return shutdown;
-                }
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -1396,7 +1637,7 @@ impl ModelRuntime {
             })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
-                sender,
+                ingress: RuntimeIngress::Single(sender),
                 admin_tx,
                 stop,
                 healthy,
@@ -1404,7 +1645,7 @@ impl ModelRuntime {
                 event_capacity,
                 input_store,
                 capacity,
-                thread: Mutex::new(Some(thread)),
+                threads: Mutex::new(vec![thread]),
                 shutdown: Mutex::new(None),
                 finished,
                 metrics,
@@ -1450,6 +1691,7 @@ impl ModelRuntime {
     }
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.ingress.wake_coordinator();
     }
     pub fn config(&self) -> &ModelConfig {
         &self.config
@@ -1491,6 +1733,12 @@ impl ModelRuntime {
                 "prepared model runtime is unavailable",
             ));
         }
+        if self.ingress.is_dp_ep() {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "VMM GPU sleep/wake and prefix cache reset are not supported for DP-EP runtimes",
+            ));
+        }
         let controller = self
             .sleep_controller
             .lock()
@@ -1522,6 +1770,12 @@ impl ModelRuntime {
             return Err(Error::admission(
                 AdmissionError::Unavailable,
                 "prepared model runtime is unavailable",
+            ));
+        }
+        if self.ingress.is_dp_ep() {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "VMM GPU sleep/wake and prefix cache reset are not supported for DP-EP runtimes",
             ));
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -1628,6 +1882,12 @@ impl ModelRuntime {
         let mut incoming_group = Vec::with_capacity(prompts.len());
         let mut generations = Vec::with_capacity(prompts.len());
         for prompt in prompts {
+            if self.ingress.is_dp_ep() && prompt.prompt_logprobs {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "prompt logprobs are not supported with data-parallel expert-parallel serving",
+                ));
+            }
             prompt
                 .sampling
                 .validate()
@@ -1653,6 +1913,7 @@ impl ModelRuntime {
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
+                _rank_load: None,
                 arrival_ns: super::observation::monotonic_ns(),
                 publications: Default::default(),
                 prompt_score_end: if prompt.prompt_logprobs { prompt.tokens.len() } else { 0 },
@@ -1677,6 +1938,8 @@ impl ModelRuntime {
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
+                shadow_replica: false,
+                narrow_request_id: 0,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -1693,22 +1956,12 @@ impl ModelRuntime {
                 enqueue_ns,
             });
         }
-        self.sender
-            .try_send(incoming_group)
-            .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => {
-                    Error::admission(AdmissionError::Capacity, "native request queue is full")
-                }
-                mpsc::TrySendError::Disconnected(_) => Error::admission(
-                    AdmissionError::Unavailable,
-                    "native model worker disconnected",
-                ),
-            })?;
+        self.ingress.send(incoming_group)?;
         Ok(generations)
     }
     pub fn close(&self) -> Shutdown {
         // Join serialization precedes the cached result lock; request callbacks never use either.
-        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(shutdown) = self
             .shutdown
             .lock()
@@ -1718,24 +1971,37 @@ impl ModelRuntime {
             return shutdown;
         }
         self.stop.store(true, Ordering::Release);
-        let shutdown = thread
-            .take()
-            .map(|thread| {
-                thread.join().unwrap_or_else(|_| Shutdown {
-                    drained: false,
-                    error: Some(Error::execution(
-                        ExecutionError::Worker,
-                        "model thread panicked outside its drain boundary",
-                    )),
-                })
-            })
-            .unwrap_or(Shutdown {
+        self.ingress.wake_coordinator();
+        let handles = std::mem::take(&mut *threads);
+        let shutdown = if handles.is_empty() {
+            Shutdown {
                 drained: false,
                 error: Some(Error::execution(
                     ExecutionError::Closed,
                     "missing model worker shutdown state",
                 )),
-            });
+            }
+        } else {
+            let mut all_drained = true;
+            let mut first_error = None;
+            for thread in handles {
+                let s = thread.join().unwrap_or_else(|_| Shutdown {
+                    drained: false,
+                    error: Some(Error::execution(
+                        ExecutionError::Worker,
+                        "model thread panicked outside its drain boundary",
+                    )),
+                });
+                all_drained &= s.drained;
+                if first_error.is_none() {
+                    first_error = s.error;
+                }
+            }
+            Shutdown {
+                drained: all_drained,
+                error: first_error,
+            }
+        };
         *self.shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(shutdown.clone());
         shutdown
     }
@@ -1820,6 +2086,12 @@ struct CopyoutResources {
     next: Option<(usize, u32, bool)>,
 }
 
+struct PendingSplitRound {
+    fence: crate::cache::Fence,
+    confidence: Vec<Vec<f32>>,
+    proposal_timing: crate::execution::ExecutionTiming,
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -1839,6 +2111,9 @@ struct Worker<'a> {
     active: Vec<Option<Active<'a>>>,
     admissions: Vec<Option<crate::model::Admission>>,
     inputs: Option<crate::model::Inputs>,
+    split_catalog: super::split_speculative::SplitCatalog,
+    split_depth: super::split_speculative::SplitDepthController,
+    pending_split: Option<PendingSplitRound>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
@@ -1853,12 +2128,22 @@ struct Worker<'a> {
     prefill_rate: f64,
     /// Separate latency tracker for row-only host restores (`pages == 0`).
     row_restore_latency: RowRestoreLatency,
+    /// Last completed compute graph (`Prefill`/`TerminalPrefill`/`Speculative`/`Decode`)
+    /// `(graph_index, duration_ns)` recorded by `complete_with_metrics` for fleet sharing.
+    last_completed_graph_duration: Option<(usize, u64)>,
     image_preparation: Option<ImagePreparation>,
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
+    dual_catalog: Option<(
+        crate::execution::dp_ep::ExecutionMode,
+        crate::scheduler::SchedulerCatalog,
+    )>,
+    /// When set, `complete_with_metrics` keeps Prometheus/trace GPU metrics intact while
+    /// withholding the peer-stretched timing sample from `scheduler.costs` and `prefill_rate`.
+    suppress_cost_observation: bool,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1881,6 +2166,20 @@ fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut S
             shutdown.error.get_or_insert(error.into());
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NarrowAdmitOutcome {
+    Admitted { owned_cache_delta: (u64, u64, u64) },
+    CapacityDeferred,
+    Rejected,
+    EscalateToWide { deepest_ranks: Vec<usize> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NarrowRetryOutcome {
+    Completed { hit_capacity: bool },
+    EscalateToWide { deepest_ranks: Vec<usize> },
 }
 
 impl<'a> Worker<'a> {
@@ -1922,8 +2221,12 @@ impl<'a> Worker<'a> {
             active: (0..config.limits.max_active).map(|_| None).collect(),
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
             inputs: None,
+            split_catalog: super::split_speculative::SplitCatalog::default(),
+            split_depth: super::split_speculative::SplitDepthController::default(),
+            pending_split: None,
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
+            last_completed_graph_duration: None,
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
@@ -1931,6 +2234,8 @@ impl<'a> Worker<'a> {
                 || sampling_graphs_bind_grammar_enabled(config),
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
+            dual_catalog: None,
+            suppress_cost_observation: false,
         }
     }
 
@@ -1943,8 +2248,14 @@ impl<'a> Worker<'a> {
             && self.scheduler.has_pinned_checkpoints()
             && (!self.deferred_copyouts.is_empty()
                 || self.scheduler.has_pinned_eviction_pressure()
-                || self.pending.iter().any(|r| r.blocked.is_some())
-                || self.parked.iter().any(|(r, _)| r.blocked.is_some()));
+                || self
+                    .pending
+                    .iter()
+                    .any(|r| r.blocked.is_some_and(AdmissionBlock::waits_on_resources))
+                || self
+                    .parked
+                    .iter()
+                    .any(|(r, _)| r.blocked.is_some_and(AdmissionBlock::waits_on_resources)));
         if urgent != self.offload_background_urgent {
             self.offload_background_urgent = urgent;
             executor.set_offload_background_urgent(urgent);
@@ -1980,6 +2291,8 @@ impl<'a> Worker<'a> {
     fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        self.split_catalog =
+            super::split_speculative::SplitCatalog::from_manifest(executor.manifest());
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 if self.sleep_step(executor)?.is_break() {
@@ -2021,21 +2334,23 @@ impl<'a> Worker<'a> {
                 SchedulerDetail {
                     at_ns: super::observation::monotonic_ns(),
                     outstanding: executor.outstanding(),
-                    requests: std::array::from_fn(|slot| {
-                        let active = self.active.get(slot)?.as_ref()?;
-                        let live = self.scheduler.request(active.request).ok()?;
-                        let accounting = live.accounting();
-                        Some(RequestDetail {
-                            handle: live.handle,
-                            phase: live.phase,
-                            consumed: live.consumed_tokens,
-                            prompt: live.prompt_tokens,
-                            generated: live.generated_tokens,
-                            last_progress_ns: accounting.last_progress_ns,
-                            last_output_ns: accounting.last_output_ns,
-                            published_deliveries: accounting.published_deliveries,
+                    requests: (0..self.active.len())
+                        .map(|slot| {
+                            let active = self.active.get(slot)?.as_ref()?;
+                            let live = self.scheduler.request(active.request).ok()?;
+                            let accounting = live.accounting();
+                            Some(RequestDetail {
+                                handle: live.handle,
+                                phase: live.phase,
+                                consumed: live.consumed_tokens,
+                                prompt: live.prompt_tokens,
+                                generated: live.generated_tokens,
+                                last_progress_ns: accounting.last_progress_ns,
+                                last_output_ns: accounting.last_output_ns,
+                                published_deliveries: accounting.published_deliveries,
+                            })
                         })
-                    }),
+                        .collect(),
                 }
             });
             if !progress {
@@ -2647,9 +2962,14 @@ impl<'a> Worker<'a> {
             );
             let now = std::time::Instant::now();
             let eligible = |incoming: &Incoming| {
-                !incoming
-                    .blocked
-                    .is_some_and(|block| block.is_blocked(resources))
+                let cancelled_coalesced = matches!(
+                    incoming.blocked,
+                    Some(AdmissionBlock::InFlightPrefix { .. })
+                ) && incoming.cancelled.load(Ordering::Acquire);
+                (cancelled_coalesced
+                    || !incoming
+                        .blocked
+                        .is_some_and(|block| block.is_blocked(resources, &self.scheduler)))
                     && !incoming.awaits_pool(now)
             };
             let parked = self
@@ -2731,13 +3051,45 @@ impl<'a> Worker<'a> {
                     &mut incoming.restore_wait,
                 )
             } else {
-                admit_with_checkpoint_accounting(
-                    &mut self.scheduler,
-                    spec,
-                    &incoming.prompt.core_parameters,
-                    checkpoint_accounting,
-                )
-                .map(|handle| HostAdmission::Admitted(handle, None))
+                match self
+                    .scheduler
+                    .plan_admission_with_core_parameters(&spec, &incoming.prompt.core_parameters)
+                {
+                    Ok(plan) => {
+                        let fresh_prompt = parked.as_ref().is_none_or(|p| {
+                            p.carried.generated_tokens == 0 && p.carried.prompt_tokens.is_none()
+                        });
+                        if fresh_prompt
+                            && let Some((leader, target_tokens)) = prefix_coalesce::find_leader(
+                                &self.active,
+                                &self.scheduler,
+                                self.config.contract.cache.page_tokens,
+                                &incoming.prompt,
+                                plan.resident_tokens() as usize,
+                                None,
+                            )
+                        {
+                            incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
+                                leader,
+                                target_tokens,
+                            });
+                            match parked {
+                                Some(parked) => self.parked.insert(position, (incoming, parked)),
+                                None => self.pending.insert(position, incoming),
+                            }
+                            continue;
+                        }
+                        self.scheduler
+                            .admit_planned_with_checkpoint_accounting(
+                                spec,
+                                plan,
+                                None,
+                                checkpoint_accounting,
+                            )
+                            .map(|admitted| HostAdmission::Admitted(admitted.handle, None))
+                    }
+                    Err(error) => Err(error),
+                }
             };
             let handle = match admission {
                 Ok(HostAdmission::Admitted(handle, outcome)) => {
@@ -2904,7 +3256,7 @@ impl<'a> Worker<'a> {
                 }
             };
             self.admissions[slot] = Some(request_admission);
-            if !incoming.readmitted {
+            if !incoming.readmitted && !incoming.shadow_replica {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
             }
             if !pending_pool_answer {
@@ -2973,16 +3325,893 @@ impl<'a> Worker<'a> {
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
+    fn active_count(&self) -> usize {
+        self.active.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    fn owned_active_count(&self) -> usize {
+        self.active
+            .iter()
+            .filter(|slot| slot.as_ref().is_some_and(|a| !a.incoming.shadow_replica))
+            .count()
+    }
+
+    fn owned_pending_count(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|inc| !inc.shadow_replica)
+            .count()
+    }
+
+    fn narrow_cancel_masks(&self) -> crate::execution::dp_ep::NarrowCancelMasks {
+        use crate::execution::dp_ep::NarrowCancelMasks;
+        let mut active = Vec::new();
+        for (slot, entry) in self.active.iter().enumerate() {
+            if entry
+                .as_ref()
+                .is_some_and(|a| a.incoming.cancelled.load(Ordering::Acquire))
+            {
+                NarrowCancelMasks::set_word_bit(&mut active, slot);
+            }
+        }
+        let mut parked = Vec::new();
+        for (idx, (inc, _)) in self.parked.iter().enumerate() {
+            if inc.cancelled.load(Ordering::Acquire) {
+                NarrowCancelMasks::set_word_bit(&mut parked, idx);
+            }
+        }
+        let mut pending = Vec::new();
+        for (idx, inc) in self.pending.iter().enumerate() {
+            if inc.cancelled.load(Ordering::Acquire) {
+                NarrowCancelMasks::set_word_bit(&mut pending, idx);
+            }
+        }
+        NarrowCancelMasks {
+            active,
+            parked,
+            pending,
+        }
+    }
+
+    /// Computes a deterministic order-sensitive FNV-1a digest across active Narrow slot
+    /// identities, lifecycle phases, and token positions followed by `parked` and `pending` FIFO
+    /// queues so cross-rank queue permutations fail closed at the cycle barrier.
+    fn narrow_queue_fingerprint(&self) -> Result<u64> {
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mix_bytes = |hash: &mut u64, bytes: &[u8]| {
+            for &byte in bytes {
+                *hash ^= u64::from(byte);
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let mix_incoming = |hash: &mut u64, inc: &Incoming| {
+            mix_bytes(hash, &inc.narrow_request_id.to_le_bytes());
+            mix_bytes(hash, &(inc.prompt.tokens.len() as u64).to_le_bytes());
+            mix_bytes(hash, &inc.prompt.max_new_tokens.to_le_bytes());
+            mix_bytes(hash, &inc.prompt.sampling.seed.to_le_bytes());
+            mix_bytes(
+                hash,
+                &inc.prompt.tokens.first().copied().unwrap_or(0).to_le_bytes(),
+            );
+            mix_bytes(
+                hash,
+                &inc.prompt.tokens.last().copied().unwrap_or(0).to_le_bytes(),
+            );
+        };
+        for (slot, entry) in self.active.iter().enumerate() {
+            let Some(active) = entry.as_ref() else {
+                continue;
+            };
+            let live = self.scheduler.request(active.request)?;
+            let phase_tag: u8 = match live.phase {
+                RequestPhase::Initialize => 1,
+                RequestPhase::Restore => 2,
+                RequestPhase::Vision => 3,
+                RequestPhase::Prefill => 4,
+                RequestPhase::Resume => 5,
+                RequestPhase::Decode => 6,
+                RequestPhase::Snapshot => 7,
+                RequestPhase::Finishing => 8,
+                RequestPhase::Inbound => 9,
+            };
+            mix_bytes(&mut hash, &[0x01, phase_tag]);
+            mix_bytes(&mut hash, &(slot as u64).to_le_bytes());
+            mix_incoming(&mut hash, &active.incoming);
+            mix_bytes(&mut hash, &live.consumed_tokens.to_le_bytes());
+            mix_bytes(&mut hash, &live.scheduled_consumed().to_le_bytes());
+            mix_bytes(
+                &mut hash,
+                &[
+                    u8::from(live.preempted()),
+                    u8::from(live.paused_for_park()),
+                    u8::from(active.pending_grammar_park.is_some()),
+                ],
+            );
+        }
+        for (incoming, _) in &self.parked {
+            mix_bytes(&mut hash, &[0x02]);
+            mix_incoming(&mut hash, incoming);
+        }
+        for incoming in &self.pending {
+            mix_bytes(&mut hash, &[0x03]);
+            mix_incoming(&mut hash, incoming);
+        }
+        Ok(hash)
+    }
+
+    /// Collects surviving owned (`!shadow_replica`) active Narrow requests that still carry
+    /// uncached prompt tokens needing prefill.
+    ///
+    /// Uses the already-captured `cancels` mask so cancelled requests are excluded atomically
+    /// with `NarrowSurvivingCounts`, and inspects only admitted active slots whose
+    /// `consumed_tokens` already reflects exact cross-rank prefix-cache consensus.
+    fn narrow_owned_prefill_work(
+        &self,
+        cancels: &crate::execution::dp_ep::NarrowCancelMasks,
+    ) -> Result<Vec<crate::execution::dp_ep::NarrowOwnedPrefillWork>> {
+        use crate::execution::dp_ep::{NarrowCancelMasks, NarrowOwnedPrefillWork};
+        let chunk_tokens = self.config.limits.prefill_chunk_size.max(1);
+        let mut work = Vec::new();
+        for (slot, entry) in self.active.iter().enumerate() {
+            let Some(active) = entry.as_ref() else {
+                continue;
+            };
+            if active.incoming.shadow_replica
+                || NarrowCancelMasks::has_word_bit(&cancels.active, slot)
+            {
+                continue;
+            }
+            let live = self.scheduler.request(active.request)?;
+            if live.preempted()
+                || live.paused_for_park()
+                || !matches!(
+                    live.phase,
+                    RequestPhase::Initialize
+                        | RequestPhase::Restore
+                        | RequestPhase::Inbound
+                        | RequestPhase::Prefill
+                )
+            {
+                continue;
+            }
+            let prompt = &active.incoming.prompt.tokens;
+            let consumed = (live.consumed_tokens as usize).min(prompt.len());
+            let uncached_tokens = live.prompt_tokens.saturating_sub(consumed);
+            if uncached_tokens == 0 {
+                continue;
+            }
+            let end = prompt.len().min(consumed.saturating_add(chunk_tokens));
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for byte in (consumed as u64).to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            for &token in &prompt[consumed..end] {
+                for byte in token.to_le_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            work.push(NarrowOwnedPrefillWork {
+                prefix_hash: hash,
+                uncached_tokens,
+            });
+        }
+        Ok(work)
+    }
+
+    fn cancel_narrow_queues(
+        &mut self,
+        cancels: crate::execution::dp_ep::NarrowCancelMasks,
+    ) -> Result<bool> {
+        use crate::execution::dp_ep::NarrowCancelMasks;
+        let mut cancelled_any = false;
+        for slot in 0..self.active.len() {
+            if !NarrowCancelMasks::has_word_bit(&cancels.active, slot) {
+                continue;
+            }
+            if let Some(active) = self.clear_active_slot(slot) {
+                let live = self.scheduler.request(active.request)?;
+                let generated = active
+                    .pending_grammar_park
+                    .as_ref()
+                    .map_or(live.generated_tokens, |park| park.emitted);
+                active.incoming.finish_cancelled(Carried {
+                    prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
+                    generated_tokens: active.carried.generated_tokens + generated,
+                    reused_prompt_tokens: Some(
+                        active
+                            .carried
+                            .reused_prompt_tokens
+                            .unwrap_or(live.reused_prompt_tokens()),
+                    ),
+                    ..active.carried
+                });
+                self.scheduler.cancel(active.request)?;
+                cancelled_any = true;
+            }
+        }
+        if !cancels.parked.is_empty() {
+            let mut idx = 0usize;
+            let old = std::mem::take(&mut self.parked);
+            for (incoming, parked) in old {
+                if NarrowCancelMasks::has_word_bit(&cancels.parked, idx) {
+                    incoming.finish_cancelled(parked.carried);
+                    cancelled_any = true;
+                } else {
+                    self.parked.push_back((incoming, parked));
+                }
+                idx += 1;
+            }
+        }
+        if !cancels.pending.is_empty() {
+            let mut idx = 0usize;
+            let old = std::mem::take(&mut self.pending);
+            for incoming in old {
+                if NarrowCancelMasks::has_word_bit(&cancels.pending, idx) {
+                    incoming.record_cancelled();
+                    cancelled_any = true;
+                } else {
+                    self.pending.push_back(incoming);
+                }
+                idx += 1;
+            }
+        }
+        Ok(cancelled_any)
+    }
+
+    /// Zero-copy Narrow -> Wide handoff helper: drops non-owned shadow-replica slots
+    /// silently without touching HTTP channels or published shared prefix snapshots, and
+    /// re-queues any surviving owned active Narrow request that has emitted zero tokens when
+    /// this rank's local prefix cache holds a strictly deeper ready checkpoint than its
+    /// current Narrow-agreed `consumed_tokens`.
+    fn drop_shadow_replica_slots(&mut self) -> Result<()> {
+        for slot in 0..self.active.len() {
+            if self.active[slot]
+                .as_ref()
+                .is_some_and(|a| a.incoming.shadow_replica)
+            {
+                let active = self.clear_active_slot(slot).unwrap();
+                self.scheduler.cancel(active.request)?;
+            }
+        }
+        self.parked.retain(|(incoming, _)| !incoming.shadow_replica);
+        self.pending.retain(|incoming| !incoming.shadow_replica);
+
+        let speculative = !self.config.speculative_widths.is_empty();
+        let mut recovered = Vec::new();
+        for slot in 0..self.active.len() {
+            let (handle, consumed_tokens, checkpoint_accounting, spec, core_parameters) = {
+                let Some(active) = self.active[slot].as_ref() else {
+                    continue;
+                };
+                let live = self.scheduler.request(active.request)?;
+                let recoverable = !active.incoming.shadow_replica
+                    && active.carried.generated_tokens == 0
+                    && active.carried.prompt_tokens.is_none()
+                    && active.carried.reused_prompt_tokens.is_none()
+                    && active.last_token.is_none()
+                    && active.pending_grammar_park.is_none()
+                    && active.incoming.prompt_scored == 0
+                    && active.incoming.prompt.conditioned_inputs.is_empty()
+                    && live.generated_tokens == 0
+                    && live.last_use() <= self.scheduler.completed()
+                    && matches!(
+                        live.phase,
+                        RequestPhase::Initialize | RequestPhase::Restore | RequestPhase::Prefill
+                    )
+                    && live.consumed_tokens < active.incoming.prompt.tokens.len() as u64;
+                if !recoverable {
+                    continue;
+                }
+                (
+                    active.request,
+                    live.consumed_tokens,
+                    live.checkpoint_accounting(),
+                    active.incoming.spec(speculative),
+                    active.incoming.prompt.core_parameters.clone(),
+                )
+            };
+            let deeper_local_hit = self
+                .scheduler
+                .plan_admission_with_core_parameters(&spec, &core_parameters)
+                .ok()
+                .is_some_and(|plan| plan.resident_tokens() > consumed_tokens);
+            if !deeper_local_hit {
+                continue;
+            }
+            let mut active = self.clear_active_slot(slot).unwrap();
+            self.scheduler.cancel(handle)?;
+            active.incoming.readmitted = true;
+            active.incoming.blocked = None;
+            active.incoming.clear_pool_lookup();
+            active.incoming.restore_wait = RestoreWait::default();
+            let parked = Parked {
+                last_token: active.last_token,
+                stops: active.stops,
+                text_stops: active.text_stops,
+                carried: active.carried,
+                checkpoint_accounting,
+                held_logprobs: active.held_logprobs,
+                reasoning: active.reasoning,
+            };
+            recovered.push((active.incoming, parked));
+        }
+        for item in recovered.into_iter().rev() {
+            self.parked.push_front(item);
+        }
+
+        // If multiple cold owned requests entered during Narrow mode before escalation to Wide
+        // and have not yet executed a single prefill chunk, coalesce duplicates behind their
+        // rank's active shared-prefix leader so only one leader prefills the shared prefix.
+        // Iterating slots in reverse keeps lower-slot FIFO leaders active while still letting
+        // any unstarted slot coalesce behind a higher slot that already started prefilling.
+        let mut coalesced = Vec::new();
+        for slot in (0..self.active.len()).rev() {
+            let candidate = {
+                let Some(active) = self.active[slot].as_ref() else {
+                    continue;
+                };
+                let live = self.scheduler.request(active.request)?;
+                let unstarted = !active.incoming.shadow_replica
+                    && active.carried.generated_tokens == 0
+                    && active.carried.prompt_tokens.is_none()
+                    && active.carried.reused_prompt_tokens.is_none()
+                    && active.last_token.is_none()
+                    && active.pending_grammar_park.is_none()
+                    && active.incoming.prompt_scored == 0
+                    && live.generated_tokens == 0
+                    && live.consumed_tokens == 0
+                    && live.last_use() <= self.scheduler.completed()
+                    && matches!(live.phase, RequestPhase::Initialize | RequestPhase::Prefill);
+                if !unstarted {
+                    continue;
+                }
+                prefix_coalesce::find_leader(
+                    &self.active,
+                    &self.scheduler,
+                    self.config.contract.cache.page_tokens,
+                    &active.incoming.prompt,
+                    0,
+                    Some(slot),
+                )
+                .map(|(leader, target_tokens)| {
+                    (
+                        active.request,
+                        live.checkpoint_accounting(),
+                        leader,
+                        target_tokens,
+                    )
+                })
+            };
+            let Some((handle, checkpoint_accounting, leader, target_tokens)) = candidate else {
+                continue;
+            };
+            let mut active = self.clear_active_slot(slot).unwrap();
+            self.scheduler.cancel(handle)?;
+            active.incoming.readmitted = true;
+            active.incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
+                leader,
+                target_tokens,
+            });
+            active.incoming.clear_pool_lookup();
+            active.incoming.restore_wait = RestoreWait::default();
+            let parked = Parked {
+                last_token: active.last_token,
+                stops: active.stops,
+                text_stops: active.text_stops,
+                carried: active.carried,
+                checkpoint_accounting,
+                held_logprobs: active.held_logprobs,
+                reasoning: active.reasoning,
+            };
+            coalesced.push((active.incoming, parked));
+        }
+        for item in coalesced {
+            self.parked.push_front(item);
+        }
+        Ok(())
+    }
+
+    /// Runs one bounded FIFO retry pass over `self.parked` and, once `self.parked` drains,
+    /// over `self.pending`. Stops at the first `CapacityDeferred` entry without spinning so
+    /// active requests can step and free KV pages, or immediately returns
+    /// [`NarrowRetryOutcome::EscalateToWide`] when a fresh pending request matches a
+    /// Wide-warmed per-rank checkpoint (leaving that request at the front of `self.pending`).
+    /// If a single request hits capacity while zero requests are active on the fleet, rejects
+    /// it explicitly instead of stalling forever.
+    fn retry_narrow_deferred_once(
+        &mut self,
+        rank: usize,
+        coordinator: &crate::execution::dp_ep::DpEpCoordinator,
+        fleet_metrics: &dp_ep_runtime::DpEpFleetMetrics,
+    ) -> Result<NarrowRetryOutcome> {
+        let mut hit_capacity = false;
+        let parked_len = self.parked.len();
+        for _ in 0..parked_len {
+            let Some((incoming, parked)) = self.parked.pop_front() else {
+                break;
+            };
+            match self.admit_narrow_item(rank, incoming, Some(parked), coordinator)? {
+                NarrowAdmitOutcome::Admitted { owned_cache_delta } => {
+                    fleet_metrics.record_owned_cache(owned_cache_delta);
+                }
+                NarrowAdmitOutcome::Rejected => {}
+                NarrowAdmitOutcome::EscalateToWide { deepest_ranks } => {
+                    return Ok(NarrowRetryOutcome::EscalateToWide { deepest_ranks });
+                }
+                NarrowAdmitOutcome::CapacityDeferred => {
+                    if self.active_count() == 0
+                        && let Some((inc, _)) = self.parked.pop_front()
+                    {
+                        inc.reject_admission(Error::admission(
+                            AdmissionError::Capacity,
+                            "request exceeds per-rank KV cache capacity when fleet is idle",
+                        ));
+                    } else {
+                        hit_capacity = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !hit_capacity && self.parked.is_empty() {
+            let pending_len = self.pending.len();
+            for _ in 0..pending_len {
+                let Some(incoming) = self.pending.pop_front() else {
+                    break;
+                };
+                match self.admit_narrow_item(rank, incoming, None, coordinator)? {
+                    NarrowAdmitOutcome::Admitted { owned_cache_delta } => {
+                        fleet_metrics.record_owned_cache(owned_cache_delta);
+                    }
+                    NarrowAdmitOutcome::Rejected => {}
+                    NarrowAdmitOutcome::EscalateToWide { deepest_ranks } => {
+                        return Ok(NarrowRetryOutcome::EscalateToWide { deepest_ranks });
+                    }
+                    NarrowAdmitOutcome::CapacityDeferred => {
+                        if self.active_count() == 0
+                            && let Some(inc) = self.pending.pop_front()
+                        {
+                            inc.reject_admission(Error::admission(
+                                AdmissionError::Capacity,
+                                "request exceeds per-rank KV cache capacity when fleet is idle",
+                            ));
+                        } else {
+                            hit_capacity = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(NarrowRetryOutcome::Completed { hit_capacity })
+    }
+
+    /// Lockstep Narrow-mode admission with unanimous cross-rank prefix-cache consensus.
+    ///
+    /// Every rank runs `plan_admission_with_core_parameters` independently and exchanges its
+    /// `Result<Option<u64>, Error>` across `agree_narrow_prefix`. Non-capacity rejections
+    /// propagate to the owner rank so no request is silently dropped; `Capacity` defers
+    /// unanimously on every rank; `Restore` runs only when all `W` ranks match an identical
+    /// nonzero consumed prefix length in Stage 1 and preserve the identical committed
+    /// `(slot, phase, consumed_tokens)` tuple in Stage 2 (`agree_narrow_commit`). If a subset of
+    /// ranks falls back to cold `Initialize` during Stage 2 reservation (for example, under
+    /// asymmetric snapshot-page aliasing), every rank cancels its tentative handle and retries
+    /// admission cold (`Lookup::default()`) together.
+    fn admit_narrow_item(
+        &mut self,
+        rank: usize,
+        mut incoming: Incoming,
+        parked: Option<Parked<'a>>,
+        coordinator: &crate::execution::dp_ep::DpEpCoordinator,
+    ) -> Result<NarrowAdmitOutcome> {
+        use crate::execution::dp_ep::{
+            NarrowCommitConsensus, NarrowCommittedAdmission, NarrowPrefixConsensus,
+        };
+        self.scheduler
+            .advance_to(super::observation::monotonic_ns())?;
+        let mut stats_before = self.scheduler.stats();
+        let speculative = !self.config.speculative_widths.is_empty();
+        let spec = incoming.spec(speculative);
+        let unmasked_reasoning = incoming.speculative_grammar_reasoning();
+        let grammar_mask_active = incoming.prompt.grammar.is_some() && !unmasked_reasoning;
+        let device_grammar_enabled =
+            incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
+        let plan_result = if incoming.prompt.prompt_logprobs {
+            Err(Error::admission(
+                AdmissionError::Feature,
+                "prompt logprobs are not supported with data-parallel expert-parallel serving",
+            ))
+        } else if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
+            Err(Error::admission(
+                AdmissionError::Invalid,
+                "logprobs are not available in this model core",
+            ))
+        } else {
+            self.scheduler
+                .plan_admission_with_core_parameters(&spec, &incoming.prompt.core_parameters)
+        };
+        let local_proposal = match &plan_result {
+            Ok(plan) => self.scheduler.matching_prefix_lengths_for_plan(plan),
+            Err(error) => Err(error.clone()),
+        };
+        let (common_prefix, deepest_prefix, deepest_ranks) =
+            match coordinator.agree_narrow_prefix(rank, local_proposal)? {
+                NarrowPrefixConsensus::Admit {
+                    common_prefix,
+                    deepest_prefix,
+                    deepest_ranks,
+                } => (common_prefix, deepest_prefix, deepest_ranks),
+                NarrowPrefixConsensus::Rejected(error) => {
+                    incoming.reject_admission(error);
+                    return Ok(NarrowAdmitOutcome::Rejected);
+                }
+                NarrowPrefixConsensus::CapacityDeferred => {
+                    match parked {
+                        Some(parked) => self.parked.push_front((incoming, parked)),
+                        None => self.pending.push_front(incoming),
+                    }
+                    return Ok(NarrowAdmitOutcome::CapacityDeferred);
+                }
+            };
+        if parked.is_none()
+            && !deepest_ranks.is_empty()
+            && crate::execution::dp_ep::should_escalate_narrow_prefix(
+                common_prefix,
+                deepest_prefix,
+                self.config.contract.cache.page_tokens as u64,
+                self.config.limits.prefill_chunk_size as u64,
+            )
+        {
+            self.pending.push_front(incoming);
+            return Ok(NarrowAdmitOutcome::EscalateToWide { deepest_ranks });
+        }
+        let mut plan = plan_result.expect("Admit consensus guarantees local plan succeeded");
+        if let Some(target_prefix) = common_prefix {
+            if plan.resident_tokens() != target_prefix
+                && let Err(err) = self
+                    .scheduler
+                    .retarget_admission_plan_prefix(&mut plan, target_prefix)
+            {
+                coordinator.abort(err.clone());
+                return Err(err);
+            }
+        } else {
+            plan.clear_lookup();
+        }
+        let use_prefix = common_prefix.is_some() && plan.has_prefix_hit();
+        let expected_prefix = plan.resident_tokens();
+        let mut cold_retry = if use_prefix {
+            let mut cold_plan = plan.clone();
+            cold_plan.clear_lookup();
+            Some((spec.clone(), cold_plan))
+        } else {
+            plan.clear_lookup();
+            None
+        };
+        let checkpoint_accounting = parked
+            .as_ref()
+            .map(|parked| parked.checkpoint_accounting.clone());
+        let describe_commit = |scheduler: &RequestScheduler,
+                               admitted: &Result<crate::scheduler::Admitted>|
+         -> std::result::Result<NarrowCommittedAdmission, Error> {
+            match admitted {
+                Ok(admitted) => {
+                    let live = scheduler.request(admitted.handle)?;
+                    let is_restore = match live.phase {
+                        RequestPhase::Restore => true,
+                        RequestPhase::Initialize => false,
+                        other => {
+                            return Err(Error::execution(
+                                ExecutionError::State,
+                                format!(
+                                    "unexpected narrow admission phase {other:?} on slot {}",
+                                    admitted.handle.slot
+                                ),
+                            ));
+                        }
+                    };
+                    Ok(NarrowCommittedAdmission {
+                        slot: admitted.handle.slot,
+                        is_restore,
+                        consumed_tokens: live.consumed_tokens,
+                    })
+                }
+                Err(error) => Err(error.clone()),
+            }
+        };
+        let abort_state = |scheduler: &mut RequestScheduler,
+                           admitted: Result<crate::scheduler::Admitted>,
+                           msg: String|
+         -> Error {
+            if let Ok(admitted) = admitted {
+                let _ = scheduler.cancel(admitted.handle);
+            }
+            let err = Error::execution(ExecutionError::State, msg);
+            coordinator.abort(err.clone());
+            err
+        };
+        let mut admitted = self.scheduler.admit_planned_with_checkpoint_accounting(
+            spec,
+            plan,
+            None,
+            checkpoint_accounting.clone(),
+        );
+        let mut retried_cold = false;
+        let handle = loop {
+            let local_commit = describe_commit(&self.scheduler, &admitted);
+            match coordinator.agree_narrow_commit(rank, local_commit)? {
+                NarrowCommitConsensus::Committed(committed) => {
+                    let restore_allowed = use_prefix && !retried_cold;
+                    let valid = if committed.is_restore {
+                        restore_allowed && committed.consumed_tokens == expected_prefix
+                    } else {
+                        committed.consumed_tokens == 0
+                    };
+                    if !valid {
+                        return Err(abort_state(
+                            &mut self.scheduler,
+                            admitted,
+                            format!(
+                                "narrow admission committed unexpected prefix state (is_restore={}, consumed_tokens={}, restore_allowed={restore_allowed}, expected_prefix={expected_prefix})",
+                                committed.is_restore, committed.consumed_tokens
+                            ),
+                        ));
+                    }
+                    break admitted
+                        .expect("Committed consensus guarantees handle")
+                        .handle;
+                }
+                NarrowCommitConsensus::RetryCold => {
+                    if let Ok(adm) = admitted
+                        && let Err(err) = self.scheduler.cancel(adm.handle)
+                    {
+                        coordinator.abort(err.clone());
+                        return Err(err);
+                    }
+                    let Some((cold_spec, cold_plan)) = cold_retry.take() else {
+                        let err = Error::execution(
+                            ExecutionError::State,
+                            "DP-EP narrow cold admission phase or prefix length diverged across ranks",
+                        );
+                        coordinator.abort(err.clone());
+                        return Err(err);
+                    };
+                    // Reset baseline so owned cache telemetry counts the committed cold admission
+                    // rather than the cancelled tentative prefix restore.
+                    stats_before = self.scheduler.stats();
+                    retried_cold = true;
+                    admitted = self.scheduler.admit_planned_with_checkpoint_accounting(
+                        cold_spec,
+                        cold_plan,
+                        None,
+                        checkpoint_accounting.clone(),
+                    );
+                }
+                NarrowCommitConsensus::Rejected(error) => {
+                    if let Ok(adm) = admitted {
+                        let _ = self.scheduler.cancel(adm.handle);
+                    }
+                    incoming.reject_admission(error);
+                    return Ok(NarrowAdmitOutcome::Rejected);
+                }
+                NarrowCommitConsensus::CapacityDeferred => {
+                    if let Ok(adm) = admitted {
+                        let _ = self.scheduler.cancel(adm.handle);
+                    }
+                    match parked {
+                        Some(parked) => self.parked.push_front((incoming, parked)),
+                        None => self.pending.push_front(incoming),
+                    }
+                    return Ok(NarrowAdmitOutcome::CapacityDeferred);
+                }
+                NarrowCommitConsensus::Diverged(msg) => {
+                    return Err(abort_state(&mut self.scheduler, admitted, msg));
+                }
+            }
+        };
+        incoming.blocked = None;
+        let setup: Result<(
+            Vec<crate::frontend::images::PreparedImageInput>,
+            crate::model::Admission,
+            Parked<'a>,
+        )> = (|| {
+            self.scheduler.set_arrival(
+                handle,
+                incoming.arrival_ns,
+                parked
+                    .as_ref()
+                    .and_then(|parked| parked.carried.last_output_ns),
+            )?;
+            self.scheduler
+                .set_prefill_spans(handle, &incoming.prompt.data.spans)?;
+            let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
+            for image in incoming
+                .prompt
+                .conditioned_inputs
+                .iter()
+                .filter(|image| image.token_span.end <= consumed)
+            {
+                image.release_decoded();
+            }
+            let selected_images: Vec<_> = incoming
+                .prompt
+                .conditioned_inputs
+                .iter()
+                .filter(|input| input.token_span.end > consumed)
+                .cloned()
+                .collect();
+            let inputs = conditioned_inputs_from_images(&selected_images);
+            self.scheduler.set_conditioned_inputs(handle, &inputs)?;
+            let initial_prompt_tokens = parked
+                .as_ref()
+                .and_then(|parked| parked.carried.prompt_tokens)
+                .unwrap_or(incoming.prompt.tokens.len());
+            let request_admission = crate::model::Admission::from_continuation_with_mask(
+                self.config,
+                handle,
+                &incoming.prompt,
+                initial_prompt_tokens,
+                incoming.prompt.ignore_eos,
+                grammar_mask_active,
+                device_grammar_enabled,
+                incoming.one_shot_mask.clone(),
+            )?;
+            let parked = match parked {
+                Some(parked) => parked,
+                None => {
+                    let stops = super::stops::TokenStops::new(
+                        incoming.prompt.stop_sequences.clone(),
+                        self.config.contract.vocabulary,
+                    )?;
+                    let text_stops = if incoming.prompt.stop_strings.is_empty() {
+                        None
+                    } else {
+                        let mut stops = super::stops::TextStops::new(
+                            self.frontend,
+                            incoming.prompt.stop_strings.clone(),
+                        )?;
+                        if incoming.prompt.logprobs {
+                            stops.track(self.frontend);
+                        }
+                        Some(stops)
+                    };
+                    Parked {
+                        stops,
+                        text_stops,
+                        last_token: None,
+                        carried: Carried::default(),
+                        checkpoint_accounting: Default::default(),
+                        reasoning: incoming
+                            .prompt
+                            .reasoning_cut
+                            .as_mut()
+                            .map(|cut| {
+                                super::output::Decoder::new(
+                                    self.frontend,
+                                    &self.config.eos_token_ids,
+                                    cut.output
+                                        .take()
+                                        .or_else(|| incoming.prompt.grammar_reasoning.clone()),
+                                )
+                            })
+                            .or_else(|| {
+                                incoming.prompt.grammar_reasoning.as_ref().map(|output| {
+                                    super::output::Decoder::new(
+                                        self.frontend,
+                                        &self.config.eos_token_ids,
+                                        Some(output.clone()),
+                                    )
+                                })
+                            }),
+                        held_logprobs: VecDeque::new(),
+                    }
+                }
+            };
+            Ok((selected_images, request_admission, parked))
+        })();
+        let local_setup = match &setup {
+            Ok(_) => Ok(Vec::new()),
+            Err(error) => Err(error.clone()),
+        };
+        match coordinator.agree_narrow_prefix(rank, local_setup)? {
+            NarrowPrefixConsensus::Admit { .. } => {}
+            NarrowPrefixConsensus::Rejected(error) => {
+                self.scheduler.cancel(handle)?;
+                incoming.fail(error);
+                return Ok(NarrowAdmitOutcome::Rejected);
+            }
+            NarrowPrefixConsensus::CapacityDeferred => {
+                self.scheduler.cancel(handle)?;
+                incoming.fail(Error::admission(
+                    AdmissionError::Capacity,
+                    "narrow admission setup failed due to capacity",
+                ));
+                return Ok(NarrowAdmitOutcome::Rejected);
+            }
+        }
+        let (selected_images, request_admission, parked) =
+            setup.expect("Admit consensus guarantees setup succeeded");
+        let slot = handle.slot as usize;
+        self.admissions[slot] = Some(request_admission);
+        let stats_after = self.scheduler.stats();
+        let owned_cache_delta = if !incoming.shadow_replica {
+            if !incoming.readmitted {
+                self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+            }
+            (
+                stats_after
+                    .cache_lookups
+                    .saturating_sub(stats_before.cache_lookups),
+                stats_after
+                    .cache_hits
+                    .saturating_sub(stats_before.cache_hits),
+                stats_after
+                    .reused_tokens
+                    .saturating_sub(stats_before.reused_tokens),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        incoming.clear_pool_lookup();
+        incoming.restore_wait = RestoreWait::default();
+        incoming.notify_admission(Ok(()));
+        self.active[slot] = Some(Active {
+            request: handle,
+            stops: parked.stops,
+            text_stops: parked.text_stops,
+            incoming,
+            last_token: parked.last_token,
+            next_image: 0,
+            selected_images,
+            prepared_image: None,
+            carried: parked.carried,
+            checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
+            held_logprobs: parked.held_logprobs,
+            reasoning: parked.reasoning,
+            pending_grammar_park: None,
+        });
+        Ok(NarrowAdmitOutcome::Admitted { owned_cache_delta })
+    }
+
     fn complete(
         &mut self,
         kind: GraphKind,
+        completion: crate::execution::FrameCompletion,
+    ) -> Result<()> {
+        self.complete_with_metrics(kind, completion, true)
+    }
+
+    fn take_last_completed_graph_duration(&mut self) -> Option<(usize, u64)> {
+        self.last_completed_graph_duration.take()
+    }
+
+    fn complete_with_metrics(
+        &mut self,
+        kind: GraphKind,
         mut completion: crate::execution::FrameCompletion,
+        record_step_metrics: bool,
     ) -> Result<()> {
         // Reject completions if an async weight-transfer channel faulted during or before replay
         // so outputs computed over stale or invalidated VRAM weights are never published.
         self.check_async_transfers()?;
         let completed_at_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(completed_at_ns)?;
+        if self
+            .pending_split
+            .as_ref()
+            .is_some_and(|pending| pending.fence == completion.fence)
+        {
+            let pending = self.pending_split.take().unwrap();
+            if completion.proposal_confidence.is_none() {
+                completion.proposal_confidence = Some(pending.confidence);
+            }
+            super::split_speculative::merge_phase_timing(
+                &mut completion.timing,
+                pending.proposal_timing,
+            );
+        }
         let measured_step = self.scheduler.submitted_step(completion.fence)?.clone();
         let selection = self.scheduler.submitted_timing(completion.fence)?;
         if measured_step.kind != kind {
@@ -2996,10 +4225,24 @@ impl<'a> Worker<'a> {
                     self.inputs
                         .as_ref()
                         .unwrap()
-                        .completion_contract(&measured_step)?,
+                        .completion_contract_for_graph(completion.graph_index, &measured_step)?,
                     measured_step.lane_kind(row),
                     record,
                 )?;
+            }
+        }
+        if kind.is_prefill() || matches!(kind, GraphKind::Speculative | GraphKind::Decode) {
+            let duration_ns = completion
+                .timing
+                .gpu_ns
+                .iter()
+                .flatten()
+                .copied()
+                .max()
+                .filter(|&ns| ns > 0)
+                .unwrap_or(completion.timing.wall_ns);
+            if duration_ns > 0 {
+                self.last_completed_graph_duration = Some((completion.graph_index, duration_ns));
             }
         }
         let mut prefill = 0;
@@ -3019,10 +4262,17 @@ impl<'a> Worker<'a> {
             let step = self.scheduler.submitted_step(completion.fence)?;
             for (row, lane) in step.lanes.iter().enumerate() {
                 let kind = step.lane_kind(row);
+                let slot = lane.request.slot as usize;
+                let is_shadow = self.active[slot]
+                    .as_ref()
+                    .is_some_and(|active| active.incoming.shadow_replica);
+                if is_shadow {
+                    continue;
+                }
                 let Ok(live) = self.scheduler.request(lane.request) else {
                     continue;
                 };
-                let record = &completion.records[lane.request.slot as usize];
+                let record = &completion.records[slot];
                 if !matches!(record.status, 1 | 2) {
                     continue;
                 }
@@ -3044,43 +4294,62 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let observe_cost = !std::mem::take(&mut self.suppress_cost_observation);
+        let scheduler_timing = if observe_cost {
+            completion.timing
+        } else {
+            crate::execution::ExecutionTiming::default()
+        };
         let generated = if let Some(confidence) = completion.proposal_confidence.as_ref() {
             self.scheduler.complete_packed_round_with_survival(
-                completion.fence, &completion.records, completion.timing,
+                completion.fence, &completion.records, scheduler_timing,
                 &confidence[..measured_step.batch_capacity],
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         } else {
             self.scheduler.complete_with_survival(
-                completion.fence, &completion.records, completion.timing,
+                completion.fence, &completion.records, scheduler_timing,
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
+        let owned_generated = generated
+            .iter()
+            .filter(|token| {
+                !self.active[token.request.slot as usize]
+                    .as_ref()
+                    .is_some_and(|active| active.incoming.shadow_replica)
+            })
+            .count();
         self.metrics
-            .progress(prefill, generated.len(), accepted, draft_rounds,
+            .progress(prefill, owned_generated, accepted, draft_rounds,
                 verification_drafts, verification_rounds);
-        self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
-        if prefill > 0 && self.store.is_some() {
+        if record_step_metrics {
+            self.metrics
+                .replay_completed_for_kind(kind, completed_at_ns, completion.timing, prefill);
+        }
+        if prefill > 0 && observe_cost && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
         }
-        self.metrics.scheduler_trace.completed(
-            super::observation::monotonic_ns(),
-            completion.fence,
-            completion.graph_index,
-            &measured_step,
-            completion.timing,
-            selection,
-            if matches!(selection.origin, crate::scheduler::TimingOrigin::Acceptance) {
-                self.scheduler.acceptance_credit_ns()
-            } else { self.scheduler.refresh_credit_ns() },
-        );
-        if kind == GraphKind::Speculative {
-            self.metrics.speculative_completed(
-                measured_step.batch_capacity, measured_step.token_capacity,
-                measured_step.draft_tokens,
-                completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
-                &completion.records,
+        if record_step_metrics {
+            self.metrics.scheduler_trace.completed(
+                super::observation::monotonic_ns(),
+                completion.fence,
+                completion.graph_index,
+                &measured_step,
+                completion.timing,
+                selection,
+                if matches!(selection.origin, crate::scheduler::TimingOrigin::Acceptance) {
+                    self.scheduler.acceptance_credit_ns()
+                } else { self.scheduler.refresh_credit_ns() },
             );
+            if kind == GraphKind::Speculative {
+                self.metrics.speculative_completed(
+                    measured_step.batch_capacity, measured_step.token_capacity,
+                    measured_step.draft_tokens,
+                    completion.timing.gpu_ns.into_iter().flatten().max().unwrap_or(0),
+                    &completion.records,
+                );
+            }
         }
         if kind == GraphKind::ScoredPrefill {
             let lane = &measured_step.lanes[0];
@@ -3112,7 +4381,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
+        let mut burst_counts = vec![0u32; self.active.len()];
         for token in &generated {
             burst_counts[token.request.slot as usize] += 1;
         }
@@ -3191,7 +4460,7 @@ impl<'a> Worker<'a> {
         let mut guard_transitions: Vec<GuardTransition> = Vec::new();
         let speculative = !self.config.speculative_widths.is_empty();
         let can_toggle_in_place = self.can_toggle_grammar_in_place;
-        let mut positions = [0usize; crate::execution::REQUEST_LANES];
+        let mut positions = vec![0usize; self.active.len()];
         for token in generated {
             let slot = token.request.slot as usize;
             let position = positions[slot];
@@ -3211,13 +4480,21 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 let was_one_shot_mask = request.incoming.one_shot_mask.take().is_some();
-                if let Some(decision) = request
+                let guard_decision = request
                     .incoming
                     .prompt
                     .tml_guard
                     .as_mut()
                     .map(|guard| guard.check(token.token))
-                {
+                    .or_else(|| {
+                        request
+                            .incoming
+                            .prompt
+                            .dsml_guard
+                            .as_mut()
+                            .map(|guard| guard.check(token.token))
+                    });
+                if let Some(decision) = guard_decision {
                     match decision {
                         crate::output::tml::TmlGuardDecision::Allow => {}
                         crate::output::tml::TmlGuardDecision::InjectToken(injected) => {
@@ -3843,6 +5120,17 @@ impl<'a> Worker<'a> {
     }
 
     fn publish(&mut self) -> Result<bool> {
+        self.publish_inner(true)
+    }
+
+    /// Publishes completions during lockstep Narrow mode without branching on raw
+    /// unsynchronized `incoming.cancelled` flags; cancellations are synchronized at the
+    /// next `agree_narrow_cycle` barrier across all ranks.
+    fn publish_narrow(&mut self) -> Result<bool> {
+        self.publish_inner(false)
+    }
+
+    fn publish_inner(&mut self, check_cancel: bool) -> Result<bool> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let mut progress = false;
@@ -3913,7 +5201,7 @@ impl<'a> Worker<'a> {
                         let mut budget_stop = false;
                         if request.incoming.prompt.reasoning_cut.is_some()
                             && generated == request.incoming.prompt.max_new_tokens
-                            && !request.incoming.cancelled.load(Ordering::Acquire)
+                            && (!check_cancel || !request.incoming.cancelled.load(Ordering::Acquire))
                             && (request.incoming.prompt.ignore_eos
                                 || !request.last_token.is_some_and(|token| {
                                     self.config.eos_token_ids.contains(&token)
@@ -3983,12 +5271,17 @@ impl<'a> Worker<'a> {
                                             .map_or(published_ns, |prev| prev.max(published_ns)),
                                     );
                                 }
-                                self.metrics
-                                    .reasoning_budget_cuts
-                                    .fetch_add(1, Ordering::Relaxed);
-                                self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+                                if !request.incoming.shadow_replica {
+                                    self.metrics
+                                        .reasoning_budget_cuts
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+                                }
                             }
-                            if !abandon && request.incoming.cancelled.load(Ordering::Acquire) {
+                            if !abandon
+                                && check_cancel
+                                && request.incoming.cancelled.load(Ordering::Acquire)
+                            {
                                 continue;
                             }
                             if abandon {
@@ -4253,7 +5546,17 @@ impl<'a> Worker<'a> {
         Ok((self.scheduler.plan(), false))
     }
 
+    #[cfg(test)]
     fn reserve_and_pack(&mut self, step: &ScheduledPlan, fence: crate::cache::Fence) -> Result<()> {
+        self.reserve_and_pack_graph(step, fence, None)
+    }
+
+    fn reserve_and_pack_graph(
+        &mut self,
+        step: &ScheduledPlan,
+        fence: crate::cache::Fence,
+        graph_index: Option<usize>,
+    ) -> Result<()> {
         self.scheduler.commit(step, fence)?;
         let inputs = self
             .inputs
@@ -4291,6 +5594,15 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if let Some(graph_index) = graph_index {
+            crate::model::pack_inputs_for_graph(
+                inputs,
+                self.config,
+                &self.scheduler,
+                step,
+                &self.admissions,
+                graph_index,
+            )?;
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -4307,6 +5619,20 @@ impl<'a> Worker<'a> {
         self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
+        if step.kind == GraphKind::Speculative
+            && step.token_capacity > 1
+            && let Some(ladder) = self
+                .split_catalog
+                .ladder(
+                    false,
+                    step.batch_capacity,
+                    step.token_capacity,
+                    step.draft_tokens,
+                )
+                .cloned()
+        {
+            return self.submit_split_round(executor, step, &ladder);
+        }
         let graph = crate::model::catalog::select_shape_with_drafts(
             self.config,
             executor.manifest(),
@@ -4329,7 +5655,7 @@ impl<'a> Worker<'a> {
         }
         validate_sampling_admissions(step, &self.admissions)?;
         let fence = executor.next_fence()?;
-        self.reserve_and_pack(step, fence)?;
+        self.reserve_and_pack_graph(step, fence, Some(graph))?;
         debug_assert_eq!(
             self.scheduler
                 .submitted_step(fence)
@@ -4337,69 +5663,309 @@ impl<'a> Worker<'a> {
                 .map(|submitted| submitted.requires_feedback),
             Some(feedback),
         );
-        let mut flags = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
-        let mut counts = [0u8; crate::execution::REQUEST_LANES * size_of::<i32>()];
-        let mut selections = Vec::new();
-        for lane in &step.lanes {
-            let slot = lane.request.slot as usize;
-            if let Some(active) = &self.active[slot] {
-                let start = slot * size_of::<i32>();
-                let end = start + size_of::<i32>();
-                if active.incoming.prompt.logprobs {
-                    flags[start..end].copy_from_slice(&1i32.to_ne_bytes());
-                }
-                let ids = &active.incoming.prompt.logprob_token_ids;
-                counts[start..end].copy_from_slice(&(ids.len() as i32).to_ne_bytes());
-                if !ids.is_empty() {
-                    selections.push((
-                        slot,
-                        ids.iter()
-                            .flat_map(|id| id.to_ne_bytes())
-                            .collect::<Vec<_>>(),
-                    ));
-                }
-            }
-        }
-        let mut uploads = crate::model::Inputs::uploads(
-            self.inputs
-                .as_ref()
-                .expect("worker inputs initialized before submission"),
-        );
-        if self.config.max_top_logprobs != 0 {
-            uploads.push(crate::execution::Upload {
-                buffer: "logprob_requested",
-                offset: 0,
-                bytes: &flags[..self.config.limits.request_capacity() * size_of::<i32>()],
-            });
-        }
-        if self.config.logprob_token_id_capacity != 0 {
-            uploads.push(crate::execution::Upload {
-                buffer: "logprob_token_id_counts",
-                offset: 0,
-                bytes: &counts[..self.config.limits.request_capacity() * size_of::<i32>()],
-            });
-            for (slot, bytes) in &selections {
-                uploads.push(crate::execution::Upload {
-                    buffer: "logprob_token_ids",
-                    offset: slot * crate::execution::MAX_LOGPROB_TOKEN_IDS * size_of::<i32>(),
-                    bytes,
-                });
-            }
-        }
-        if executor.submit_step(
-            graph,
-            &uploads,
-            empty_queue,
-            feedback,
-        )? != Some(fence)
-        {
-            return Err("executor refused a reserved scheduler submission".into());
-        }
+        self.submit_staged(executor, graph, step, fence, empty_queue, feedback, true)?;
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
         self.metrics
             .scheduler_trace
             .submitted(super::observation::monotonic_ns(), graph, step, feedback);
         Ok(true)
+    }
+
+    fn submit_split_round(
+        &mut self,
+        executor: &mut RankExecutor,
+        step: &ScheduledPlan,
+        ladder: &super::split_speculative::SplitLadder,
+    ) -> Result<bool> {
+        if !executor.can_submit_step(ladder.proposal_graph, true, true)
+            || !self
+                .scheduler
+                .submission_window_available(step.estimated_duration_ns())
+        {
+            return Ok(false);
+        }
+        validate_sampling_admissions(step, &self.admissions)?;
+        // Promote any reserved pages needed for the full draft/verify horizon before
+        // phase 1 packs its page tables.
+        let mut step = step.clone();
+        self.scheduler.prepare_step_pages(&mut step)?;
+        let proposal_fence = executor.next_fence()?;
+        {
+            let inputs = self
+                .inputs
+                .as_mut()
+                .expect("worker inputs initialized before submission");
+            crate::model::pack_inputs_for_graph_with_packed_grammar(
+                inputs,
+                self.config,
+                &self.scheduler,
+                &step,
+                &self.admissions,
+                ladder.proposal_graph,
+                &[],
+            )?;
+        }
+        self.submit_staged(
+            executor,
+            ladder.proposal_graph,
+            &step,
+            proposal_fence,
+            true,
+            true,
+            false,
+        )?;
+        let prop_completion = loop {
+            if let Some(completion) = executor.poll()? {
+                if completion.fence != proposal_fence {
+                    return Err("split proposal completion fence mismatch".into());
+                }
+                break completion;
+            }
+            self.check_async_transfers()?;
+            if !executor.park() {
+                std::hint::spin_loop();
+            }
+            thread::yield_now();
+        };
+        self.check_async_transfers()?;
+        for lane in &step.lanes {
+            let record = &prop_completion.records[lane.request.slot as usize];
+            if record.status == 3 {
+                return Err(ExecutionError::Device {
+                    code: record.error_code,
+                }
+                .into());
+            }
+        }
+        let confidence = prop_completion
+            .proposal_confidence
+            .ok_or("split proposal completion lacks proposal_confidence")?;
+        let lane_ceilings: Vec<usize> = step.lanes.iter().map(|lane| lane.tokens).collect();
+        let verify = super::split_speculative::select_verify_entry(
+            ladder,
+            &confidence,
+            &lane_ceilings,
+            usize::MAX,
+            |packed| {
+                self.scheduler.speculative_duration_ns(
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    ladder.draft_tokens,
+                    packed,
+                )
+            },
+        );
+        let verify_plan = self.scheduler.retarget_split_verify(
+            &step,
+            ladder.batch_capacity,
+            ladder.draft_tokens,
+            verify.packed_token_capacity,
+        )?;
+        let packed_buffers = if verify.binds_packed_grammar_mask {
+            let any_constrained = verify_plan.lanes.iter().any(|lane| {
+                self.admissions
+                    .get(lane.request.slot as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|admission| admission.grammar.mask().is_some())
+            });
+            if any_constrained {
+                let layout = self
+                    .split_catalog
+                    .packed_grammar_layout()
+                    .ok_or("split verifier binds packed_grammar_mask without a validated layout")?;
+                let drafts = prop_completion
+                    .packed_grammar_drafts
+                    .as_deref()
+                    .ok_or("split proposal completion lacks packed_grammar_drafts")?;
+                let active = &mut self.active;
+                let admissions = &self.admissions;
+                super::split_speculative::build_packed_grammar_buffers(
+                    layout,
+                    &verify_plan,
+                    drafts,
+                    admissions,
+                    |slot, draft_row, prefix_limit, out| {
+                        let grammar = active
+                            .get_mut(slot)
+                            .and_then(Option::as_mut)
+                            .and_then(|entry| entry.incoming.prompt.grammar.as_mut());
+                        let admission_mask = admissions
+                            .get(slot)
+                            .and_then(Option::as_ref)
+                            .and_then(|admission| admission.grammar.mask());
+                        super::split_speculative::fill_packed_grammar_for_lane(
+                            layout,
+                            grammar,
+                            admission_mask,
+                            draft_row,
+                            prefix_limit,
+                            out,
+                        )
+                    },
+                )?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let verify_fence = executor.next_fence()?;
+        self.scheduler.commit(&verify_plan, verify_fence)?;
+        {
+            let inputs = self
+                .inputs
+                .as_mut()
+                .expect("worker inputs initialized before submission");
+            let packed_rows =
+                super::split_speculative::borrow_packed_grammar_rows(&packed_buffers);
+            crate::model::pack_inputs_for_graph_with_packed_grammar(
+                inputs,
+                self.config,
+                &self.scheduler,
+                &verify_plan,
+                &self.admissions,
+                verify.graph_index,
+                &packed_rows,
+            )?;
+        }
+        let feedback = self.scheduler.submitted_step(verify_fence)?.requires_feedback;
+        self.submit_staged(
+            executor,
+            verify.graph_index,
+            &verify_plan,
+            verify_fence,
+            true,
+            feedback,
+            true,
+        )?;
+        self.pending_split = Some(PendingSplitRound {
+            fence: verify_fence,
+            confidence,
+            proposal_timing: prop_completion.timing,
+        });
+        observe_submission(
+            self.metrics,
+            &self.scheduler,
+            &verify_plan,
+            executor.outstanding(),
+        )?;
+        self.metrics.scheduler_trace.submitted(
+            super::observation::monotonic_ns(),
+            verify.graph_index,
+            &verify_plan,
+            feedback,
+        );
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_staged(
+        &mut self,
+        executor: &mut RankExecutor,
+        graph: usize,
+        step: &ScheduledStep,
+        fence: crate::cache::Fence,
+        empty_queue: bool,
+        feedback: bool,
+        include_logprobs: bool,
+    ) -> Result<()> {
+        let gate_bytes = self.config.limits.request_capacity() * size_of::<i32>();
+        let mut flags = if self.config.max_top_logprobs != 0 {
+            vec![0u8; gate_bytes]
+        } else {
+            Vec::new()
+        };
+        let mut counts = if self.config.logprob_token_id_capacity != 0 {
+            vec![0u8; gate_bytes]
+        } else {
+            Vec::new()
+        };
+        let mut selections = Vec::new();
+        if include_logprobs && (!flags.is_empty() || !counts.is_empty()) {
+            for lane in &step.lanes {
+                let slot = lane.request.slot as usize;
+                if let Some(active) = &self.active[slot] {
+                    let start = slot * size_of::<i32>();
+                    let end = start + size_of::<i32>();
+                    if !flags.is_empty() && active.incoming.prompt.logprobs {
+                        flags[start..end].copy_from_slice(&1i32.to_ne_bytes());
+                    }
+                    if !counts.is_empty() {
+                        let ids = &active.incoming.prompt.logprob_token_ids;
+                        counts[start..end].copy_from_slice(&(ids.len() as i32).to_ne_bytes());
+                        if !ids.is_empty() {
+                            selections.push((
+                                slot,
+                                ids.iter()
+                                    .flat_map(|id| id.to_ne_bytes())
+                                    .collect::<Vec<_>>(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Err(err) = self.check_async_transfers() {
+            if let Some(inputs) = self.inputs.as_mut() {
+                inputs.invalidate_mask_caches();
+            }
+            return Err(err);
+        }
+        let result = {
+            let mut uploads = crate::model::Inputs::uploads(
+                self.inputs
+                    .as_ref()
+                    .expect("worker inputs initialized before submission"),
+            );
+            let graph_desc = &executor.manifest().graphs[graph];
+            let binds = |name: &str| {
+                graph_desc
+                    .input_bindings
+                    .iter()
+                    .any(|binding| binding.buffer_name == name)
+            };
+            if self.config.max_top_logprobs != 0 && binds("logprob_requested") {
+                uploads.push(crate::execution::Upload {
+                    buffer: "logprob_requested",
+                    offset: 0,
+                    bytes: &flags[..self.config.limits.request_capacity() * size_of::<i32>()],
+                });
+            }
+            if self.config.logprob_token_id_capacity != 0 && binds("logprob_token_id_counts") {
+                uploads.push(crate::execution::Upload {
+                    buffer: "logprob_token_id_counts",
+                    offset: 0,
+                    bytes: &counts[..self.config.limits.request_capacity() * size_of::<i32>()],
+                });
+                if binds("logprob_token_ids") {
+                    for (slot, bytes) in &selections {
+                        uploads.push(crate::execution::Upload {
+                            buffer: "logprob_token_ids",
+                            offset: slot
+                                * crate::execution::MAX_LOGPROB_TOKEN_IDS
+                                * size_of::<i32>(),
+                            bytes,
+                        });
+                    }
+                }
+            }
+            executor.submit_step(graph, &uploads, empty_queue, feedback)
+        };
+        match result {
+            Ok(Some(submitted)) if submitted == fence => Ok(()),
+            Ok(_) => {
+                if let Some(inputs) = self.inputs.as_mut() {
+                    inputs.invalidate_mask_caches();
+                }
+                Err("executor refused a reserved scheduler submission".into())
+            }
+            Err(err) => {
+                if let Some(inputs) = self.inputs.as_mut() {
+                    inputs.invalidate_mask_caches();
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Copy newly ready checkpoints out and apply finished host transfers.
@@ -4503,7 +6069,7 @@ impl<'a> Worker<'a> {
                 let clear = match incoming.blocked {
                     Some(AdmissionBlock::Capacity(_)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
-                    None => false,
+                    Some(AdmissionBlock::InFlightPrefix { .. }) | None => false,
                 };
                 if clear {
                     incoming.blocked = None;
@@ -4858,7 +6424,7 @@ fn next_admission(
         .find(|incoming| {
             !incoming
                 .blocked
-                .is_some_and(|block| block.is_blocked(resources))
+                .is_some_and(|block| block.is_blocked(resources, scheduler))
         })
         .map(|incoming| crate::scheduler::NextAdmission {
             prompt_tokens: incoming.prompt.tokens.len(),
@@ -5525,6 +7091,7 @@ mod tests {
             SchedulerCapabilities {
                 completion_token_capacity: 16,
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 vocabulary: 248320,
                 page_tokens: 64,
                 vision: crate::model::VisionCapabilities {
@@ -5618,6 +7185,7 @@ mod tests {
         let outcome = RequestOutcome::new(metrics.clone(), false);
         let incoming = Incoming {
             _capacity: None,
+            _rank_load: None,
             arrival_ns: super::super::observation::monotonic_ns(),
             publications: Default::default(),
             prompt: Prompt {
@@ -5643,6 +7211,7 @@ mod tests {
                 grammar: None,
                 grammar_reasoning: None,
                 tml_guard: None,
+                dsml_guard: None,
                 preserve_message_anchor: false,
             },
             events,
@@ -5666,6 +7235,8 @@ mod tests {
             restore_wait: RestoreWait::default(),
             grammar_reasoning_mode: None,
             one_shot_mask: None,
+            shadow_replica: false,
+            narrow_request_id: 0,
         };
         (
             incoming,
@@ -5799,6 +7370,7 @@ mod tests {
             SchedulerCapabilities {
                 completion_token_capacity: 16,
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 vocabulary: 6,
                 page_tokens: 64,
                 vision: crate::model::testing::metadata().vision,
@@ -6494,6 +8066,7 @@ mod tests {
             SchedulerCapabilities {
                 completion_token_capacity: 16,
                 speculative_allocations: vec![],
+                packed_prefill_query_limits: vec![],
                 vocabulary: 248320,
                 page_tokens: 64,
                 vision: crate::model::VisionCapabilities {
@@ -7001,7 +8574,117 @@ mod tests {
                 .expect_err("unexpectedly stopped channel must fail step health check");
         assert!(stopped_err.to_string().contains("Stopped"));
     }
+
+    #[test]
+    fn start_retaining_drain_rejects_dp_ep_without_matching_peers() {
+        use sha2::{Digest, Sha256};
+        let config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 128,
+            contract: crate::model::testing::metadata(),
+            identity: [29; 32],
+            model_id: "dp-ep-reject".into(),
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 128,
+                prefill_chunk_size: 64,
+                pages: 16,
+                snapshots: 16,
+            },
+            eos_token_ids: vec![0],
+            sampling_defaults: Default::default(),
+            sampling_ranges: Default::default(),
+            max_new_tokens: 16,
+            speculative_widths: (1..=8).collect(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 32,
+            decode_weight_bytes: 0,
+            parallelism: crate::model::ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        };
+        let mut manifest = crate::model::testing::manifest(&config);
+        for (idx, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = idx + 1;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "helios-dpep-start-reject-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = [("<eos>", 0u32), ("a", 1u32)]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tok_path = dir.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let tpl_bytes = b"{% mark %}{{ messages[0].content }}";
+        let tpl_path = dir.join("chat.jinja");
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let frontend = Arc::new(
+            crate::frontend::Frontend::load(
+                crate::frontend::FrontendAssets {
+                    tokenizer: crate::frontend::Asset {
+                        range: None,
+                        path: tok_path,
+                        sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                    },
+                    tokens: Default::default(),
+                    chat_template: Some(crate::frontend::Asset {
+                        range: None,
+                        path: tpl_path,
+                        sha256: format!("{:x}", Sha256::digest(tpl_bytes)),
+                    }),
+                },
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = unsafe {
+            ModelRuntime::start_retaining_drain(
+                manifest,
+                config,
+                4,
+                8,
+                frontend,
+                None,
+                crate::scheduler::PolicyConfig::default(),
+                false,
+            )
+        }
+        .err()
+        .expect("DP-EP serving without matching peer manifests must be rejected");
+        assert!(err.drained);
+        assert!(
+            err.message
+                .to_string()
+                .contains("mismatched rank manifests"),
+            "{}",
+            err.message
+        );
+    }
 }
+
+#[path = "runtime/dp_ep_runtime.rs"]
+mod dp_ep_runtime;
+
+#[path = "runtime/prefix_coalesce.rs"]
+mod prefix_coalesce;
 
 #[cfg(test)]
 #[path = "runtime/phase_tests.rs"]

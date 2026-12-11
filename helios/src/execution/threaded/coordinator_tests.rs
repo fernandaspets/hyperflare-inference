@@ -115,6 +115,7 @@ fn make_completion(
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        packed_grammar_drafts: None,
     }
 }
 

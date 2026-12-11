@@ -83,8 +83,31 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             "speculative_fixed_width must belong to the prepared speculative_widths".into(),
         );
     }
+    config.parallelism.validate()?;
+    let dual_catalog = config.parallelism.is_dual_catalog();
+    let narrow_lanes = config.parallelism.dp_ep_narrow_max_fleet_concurrency();
+    if dual_catalog && narrow_lanes > config.limits.request_slots {
+        return Err("dp_ep_narrow_max_fleet_concurrency exceeds prepared request_slots".into());
+    }
     for graph in &manifest.graphs {
-        select_shape_with_drafts(
+        let is_narrow = graph.is_narrow();
+        if is_narrow && !dual_catalog {
+            return Err("narrow serving graphs require a dual-catalog DP-EP contract".into());
+        }
+        if is_narrow
+            && matches!(
+                graph.kind,
+                GraphKind::Init
+                    | GraphKind::Restore
+                    | GraphKind::Snapshot
+                    | GraphKind::Vision
+                    | GraphKind::ScoredPrefill
+                    | GraphKind::Mixed
+            )
+        {
+            return Err(format!("unsupported narrow serving graph kind {:?}", graph.kind).into());
+        }
+        select_family_shape_with_role(
             config,
             manifest,
             graph.kind,
@@ -93,17 +116,21 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             graph.prefill_capacity,
             graph.packed_token_capacity,
             graph.draft_tokens,
+            manifest.speculative_role(graph),
             graph.sampling_mode,
+            is_narrow,
         )?;
     }
     let lifecycle_batches: std::collections::BTreeSet<usize> = manifest
         .graphs
         .iter()
         .filter(|graph| {
-            matches!(
-                graph.kind,
-                GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Resume
-            ) && graph.token_capacity == 1
+            !graph.is_narrow()
+                && matches!(
+                    graph.kind,
+                    GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Resume
+                )
+                && graph.token_capacity == 1
                 && graph.prefill_capacity == 0
                 && graph.sampling_mode == SamplingMode::General
         })
@@ -116,14 +143,15 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         .graphs
         .iter()
         .filter(|graph| {
-            if config.speculative_widths.is_empty() {
-                graph.kind == GraphKind::Decode
-                    && graph.token_capacity == 1
-                    && graph.prefill_capacity == 0
-                    && graph.sampling_mode == SamplingMode::General
-            } else {
-                graph.kind == GraphKind::Speculative
-            }
+            !graph.is_narrow()
+                && if config.speculative_widths.is_empty() {
+                    graph.kind == GraphKind::Decode
+                        && graph.token_capacity == 1
+                        && graph.prefill_capacity == 0
+                        && graph.sampling_mode == SamplingMode::General
+                } else {
+                    graph.kind == GraphKind::Speculative
+                }
         })
         .map(|graph| graph.batch_capacity)
         .collect();
@@ -182,7 +210,8 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
         let has_wider_width = config.speculative_widths.iter().any(|&width| width > 1);
         for &batch in &required_batches {
             if !manifest.graphs.iter().any(|graph| {
-                graph.kind == GraphKind::Speculative
+                !graph.is_narrow()
+                    && graph.kind == GraphKind::Speculative
                     && graph.batch_capacity == batch
                     && graph.token_capacity == 1
             }) {
@@ -194,7 +223,8 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             if has_wider_width
                 && batch * 2 <= config.speculative_token_capacity
                 && !manifest.graphs.iter().any(|graph| {
-                    graph.kind == GraphKind::Speculative
+                    !graph.is_narrow()
+                        && graph.kind == GraphKind::Speculative
                         && graph.batch_capacity == batch
                         && graph.token_capacity > 1
                 })
@@ -203,6 +233,110 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
                     format!("prepared model lacks speculative graph for batch {batch}").into(),
                 );
             }
+        }
+    }
+    if dual_catalog {
+        select_family(
+            config,
+            manifest,
+            GraphKind::Prefill,
+            1,
+            config.limits.prefill_chunk_size,
+            0,
+            SamplingMode::General,
+            true,
+        )?;
+        let narrow_resume_batches: std::collections::BTreeSet<usize> = manifest
+            .graphs
+            .iter()
+            .filter(|graph| {
+                graph.is_narrow()
+                    && graph.kind == GraphKind::Resume
+                    && graph.token_capacity == 1
+                    && graph.prefill_capacity == 0
+                    && graph.sampling_mode == SamplingMode::General
+            })
+            .map(|graph| graph.batch_capacity)
+            .collect();
+        if narrow_resume_batches.is_empty() {
+            return Err("dual-catalog DP-EP model lacks narrow resume graphs".into());
+        }
+        let narrow_generation_batches: std::collections::BTreeSet<usize> = manifest
+            .graphs
+            .iter()
+            .filter(|graph| {
+                graph.is_narrow()
+                    && if config.speculative_widths.is_empty() {
+                        graph.kind == GraphKind::Decode
+                            && graph.token_capacity == 1
+                            && graph.prefill_capacity == 0
+                            && graph.sampling_mode == SamplingMode::General
+                    } else {
+                        graph.kind == GraphKind::Speculative
+                    }
+            })
+            .map(|graph| graph.batch_capacity)
+            .collect();
+        if narrow_generation_batches.is_empty() {
+            return Err("dual-catalog DP-EP model lacks narrow generation graphs".into());
+        }
+        let narrow_required: std::collections::BTreeSet<usize> = narrow_resume_batches
+            .union(&narrow_generation_batches)
+            .copied()
+            .collect();
+        let target_lanes = narrow_lanes.min(config.limits.max_active);
+        if !narrow_required.contains(&1)
+            || !narrow_required.iter().any(|&batch| batch >= target_lanes)
+        {
+            return Err(format!(
+                "dual-catalog DP-EP narrow catalog must cover batch 1 through at least {target_lanes}"
+            )
+            .into());
+        }
+        for &batch in &narrow_required {
+            select_family(
+                config,
+                manifest,
+                GraphKind::Resume,
+                batch,
+                1,
+                0,
+                SamplingMode::General,
+                true,
+            )?;
+            if config.speculative_widths.is_empty() {
+                select_family(
+                    config,
+                    manifest,
+                    GraphKind::Decode,
+                    batch,
+                    1,
+                    0,
+                    SamplingMode::General,
+                    true,
+                )?;
+            } else if !manifest.graphs.iter().any(|graph| {
+                graph.is_narrow()
+                    && graph.kind == GraphKind::Speculative
+                    && graph.batch_capacity == batch
+                    && graph.token_capacity == 1
+            }) {
+                return Err(format!(
+                    "dual-catalog DP-EP model lacks narrow width-one speculative graph for batch {batch}"
+                )
+                .into());
+            }
+        }
+        if !config.speculative_widths.is_empty()
+            && config.speculative_widths.iter().any(|&width| width > 1)
+            && config.speculative_token_capacity >= 2
+            && !manifest.graphs.iter().any(|graph| {
+                graph.is_narrow()
+                    && graph.kind == GraphKind::Speculative
+                    && graph.token_capacity > 1
+            })
+        {
+            return Err("dual-catalog DP-EP model lacks narrow speculative verification graphs".into());
         }
     }
     Ok(())
@@ -225,18 +359,41 @@ pub fn select(
     prefill: usize,
     mode: SamplingMode,
 ) -> Result<usize> {
+    select_family(config, manifest, kind, batch, tokens, prefill, mode, false)
+}
+
+pub fn select_family(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    kind: GraphKind,
+    batch: usize,
+    tokens: usize,
+    prefill: usize,
+    mode: SamplingMode,
+    narrow: bool,
+) -> Result<usize> {
     if kind == GraphKind::Speculative {
-        let mut matching = manifest.graphs.iter().enumerate().filter(|(_, graph)|
-            graph.kind == kind && graph.batch_capacity == batch && graph.token_capacity == tokens
-                && graph.prefill_capacity == prefill && graph.sampling_mode == mode);
-        let (index, _) = matching.next().ok_or_else(|| format!("prepared model lacks speculative graph for batch {batch}, width {tokens}"))?;
+        let mut matching = manifest.graphs.iter().enumerate().filter(|(_, graph)| {
+            graph.is_narrow() == narrow
+                && graph.kind == kind
+                && graph.batch_capacity == batch
+                && graph.token_capacity == tokens
+                && graph.prefill_capacity == prefill
+                && graph.sampling_mode == mode
+        });
+        let (index, _) = matching.next().ok_or_else(|| {
+            format!("prepared model lacks speculative graph for batch {batch}, width {tokens}")
+        })?;
         if matching.next().is_some() {
-            return Err("speculative graph selection requires explicit draft and target-row capacities".into());
+            return Err(
+                "speculative graph selection requires explicit draft and target-row capacities"
+                    .into(),
+            );
         }
         return Ok(index);
     }
 
-    select_shape(config, manifest, kind, batch, tokens, prefill, 0, mode)
+    select_family_shape_with_drafts(config, manifest, kind, batch, tokens, prefill, 0, 0, mode, narrow)
 }
 
 pub fn select_shape(
@@ -250,10 +407,55 @@ pub fn select_shape_with_drafts(
     config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
     batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize, mode: SamplingMode,
 ) -> Result<usize> {
+    select_family_shape_with_drafts(
+        config, manifest, kind, batch, tokens, prefill, packed, drafts, mode, false,
+    )
+}
+
+pub fn select_family_shape_with_drafts(
+    config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
+    batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize, mode: SamplingMode,
+    narrow: bool,
+) -> Result<usize> {
+    let role = if kind == GraphKind::Speculative {
+        if tokens == 1 {
+            Some(crate::execution::SpeculativeRole::WidthOne)
+        } else if manifest.graphs.iter().any(|graph| {
+            graph.is_narrow() == narrow
+                && graph.kind == kind
+                && graph.batch_capacity == batch
+                && graph.token_capacity == tokens
+                && graph.prefill_capacity == prefill
+                && graph.packed_token_capacity == packed
+                && graph.draft_tokens == drafts
+                && graph.sampling_mode == mode
+                && manifest.speculative_role(graph) == Some(crate::execution::SpeculativeRole::Fused)
+        }) {
+            Some(crate::execution::SpeculativeRole::Fused)
+        } else {
+            Some(crate::execution::SpeculativeRole::SplitVerify)
+        }
+    } else {
+        None
+    };
+    select_family_shape_with_role(
+        config, manifest, kind, batch, tokens, prefill, packed, drafts, role, mode, narrow,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn select_family_shape_with_role(
+    config: &ModelConfig, manifest: &ExecutionManifest, kind: GraphKind,
+    batch: usize, tokens: usize, prefill: usize, packed: usize, drafts: usize,
+    role: Option<crate::execution::SpeculativeRole>, mode: SamplingMode,
+    narrow: bool,
+) -> Result<usize> {
     let declared = (1..=config.limits.request_slots).contains(&batch)
+        && (!narrow || config.parallelism.is_dual_catalog())
         && match kind {
             GraphKind::Mixed => {
-                batch >= 2
+                !narrow
+                    && batch >= 2
                     && prefill > 0
                     && prefill.is_multiple_of(64)
                     && prefill <= config.limits.prefill_chunk_size
@@ -280,14 +482,15 @@ pub fn select_shape_with_drafts(
                 }
             }
             GraphKind::ScoredPrefill => {
-                batch == 1
+                !narrow
+                    && batch == 1
                     && packed == 0
                     && tokens > 0
                     && tokens <= config.limits.prefill_chunk_size
                     && tokens.is_multiple_of(64)
             }
             GraphKind::Vision => {
-                batch == 1 && config.contract.vision.patch_capacities.contains(&tokens)
+                !narrow && batch == 1 && config.contract.vision.patch_capacities.contains(&tokens)
             }
             GraphKind::Speculative => {
                 config.speculative_widths.contains(&tokens)
@@ -304,13 +507,15 @@ pub fn select_shape_with_drafts(
         .into());
     }
     let mut matches = manifest.graphs.iter().enumerate().filter(|(_, graph)| {
-        graph.kind == kind
+        graph.is_narrow() == narrow
+            && graph.kind == kind
             && graph.batch_capacity == batch
             && graph.token_capacity == tokens
             && graph.prefill_capacity == prefill
             && graph.packed_token_capacity == packed
             && graph.draft_tokens == drafts
             && graph.sampling_mode == mode
+            && (role.is_none() || manifest.speculative_role(graph) == role)
     });
     let (index, _) = matches.next().ok_or_else(|| {
         format!("prepared model lacks {kind:?}/{mode:?} graph with batch {batch}, tokens {tokens}")
@@ -319,4 +524,226 @@ pub fn select_shape_with_drafts(
         return Err("ambiguous prepared model graph capacity".into());
     }
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ParallelismContract, testing, tests::config as test_config};
+
+    #[test]
+    fn dual_catalog_validate_disambiguates_wide_and_narrow_and_rejects_misconfigured_narrow() {
+        let mut config = test_config();
+        config.speculative_widths = (1..=8).collect();
+        config.speculative_token_capacity = 32;
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 2,
+        };
+        let mut manifest = testing::manifest(&config);
+        // Mirror narrow prefill, narrow resume (b=1,2), and narrow speculative (b=1,2 width 1 + b=1 width 4).
+        let mut extra_graphs = Vec::new();
+        let mut extra_contracts = Vec::new();
+        for graph in &manifest.graphs {
+            let mirror = match graph.kind {
+                GraphKind::Prefill if graph.batch_capacity == 1 => true,
+                GraphKind::Resume if graph.batch_capacity <= 2 => true,
+                GraphKind::Speculative if graph.batch_capacity <= 2 => true,
+                _ => false,
+            };
+            if mirror {
+                let mut narrow = graph.clone();
+                narrow.name = format!("narrow-{}", graph.name);
+                extra_graphs.push(narrow);
+                let mut contract = config.contract.graph(&graph.name).unwrap().clone();
+                contract.graph = format!("narrow-{}", graph.name);
+                extra_contracts.push(contract);
+            }
+        }
+        manifest.graphs.extend(extra_graphs);
+        config.contract.graphs.extend(extra_contracts);
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+
+        // Valid dual-catalog manifest validates and resolves wide vs narrow independently.
+        validate(&config, &manifest).unwrap();
+        let wide_resume =
+            select(&config, &manifest, GraphKind::Resume, 1, 1, 0, SamplingMode::General).unwrap();
+        let narrow_resume = select_family(
+            &config,
+            &manifest,
+            GraphKind::Resume,
+            1,
+            1,
+            0,
+            SamplingMode::General,
+            true,
+        )
+        .unwrap();
+        assert!(!manifest.graphs[wide_resume].is_narrow());
+        assert!(manifest.graphs[narrow_resume].is_narrow());
+
+        // Non-dual-catalog TP config rejects narrow-* graphs.
+        let mut tp_config = config.clone();
+        tp_config.parallelism = ParallelismContract::Tp;
+        assert!(validate(&tp_config, &manifest).is_err());
+
+        // Missing narrow resume fails validation.
+        let mut missing_resume = manifest.clone();
+        missing_resume
+            .graphs
+            .retain(|g| !(g.is_narrow() && g.kind == GraphKind::Resume));
+        assert!(validate(&config, &missing_resume).is_err());
+
+        // Narrow Init graph is forbidden.
+        let mut bad_init = manifest.clone();
+        let mut init_graph = bad_init
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Init && g.batch_capacity == 1)
+            .unwrap()
+            .clone();
+        let orig_init_name = init_graph.name.clone();
+        init_graph.name = "narrow-init1".into();
+        let mut init_config = config.clone();
+        let mut init_contract = init_config.contract.graph(&orig_init_name).unwrap().clone();
+        init_contract.graph = "narrow-init1".into();
+        init_config.contract.graphs.push(init_contract);
+        bad_init.graphs.push(init_graph);
+        assert!(validate(&init_config, &bad_init).is_err());
+    }
+
+    #[test]
+    fn split_verify_allows_zero_confidence_only_when_paired_and_checks_vocab_words() {
+        use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+        use crate::model::contract::{InputIndexing, ValueSource};
+
+        let mut config = test_config();
+        config.speculative_widths = (1..=8).collect();
+        config.speculative_token_capacity = 32;
+        let mut manifest = testing::manifest(&config);
+        let words = config.contract.vocabulary.div_ceil(32);
+        let req_cap = manifest.request_capacity();
+        let conf_offset = manifest.input_frame_bytes;
+        let prefix_nbytes = req_cap * 4;
+        let mask_nbytes = 2 * 8 * words * 4;
+        manifest.buffers.push(BufferDescriptor {
+            name: "proposal_confidence".into(),
+            address: 0x3000_0000,
+            nbytes: 2 * req_cap * 7 * 4,
+            dtype: Dtype::Float32,
+            shape: vec![2, req_cap, 7],
+            strides: vec![req_cap * 7, 7, 1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "speculative_prefix_limits".into(),
+            address: 0x3100_0000,
+            nbytes: prefix_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![req_cap],
+            strides: vec![1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "packed_grammar_drafts".into(),
+            address: 0x3200_0000,
+            nbytes: 2 * 7 * 4,
+            dtype: Dtype::Int32,
+            shape: vec![2, 7],
+            strides: vec![7, 1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "packed_grammar_mask".into(),
+            address: 0x3300_0000,
+            nbytes: mask_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![2, 8, words],
+            strides: vec![8 * words, words, 1],
+        });
+        manifest.input_frame_bytes = conf_offset + prefix_nbytes + mask_nbytes;
+        let template_graph = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 1 && g.token_capacity == 1)
+            .unwrap()
+            .clone();
+        let template_contract = config.contract.graph(&template_graph.name).unwrap().clone();
+        let next_handle = manifest
+            .graphs
+            .iter()
+            .map(|g| g.handle)
+            .chain(manifest.tuning_graphs.iter().map(|g| g.handle))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut prop_graph = template_graph.clone();
+        prop_graph.name = "packed-proposal1x8-drafts7".into();
+        prop_graph.handle = next_handle;
+        prop_graph.token_capacity = 8;
+        prop_graph.packed_token_capacity = 1;
+        prop_graph.draft_tokens = 7;
+        prop_graph.confidence_width = 7;
+        prop_graph.input_bindings.push(InputBinding {
+            buffer_name: "speculative_prefix_limits".into(),
+            host_offset: conf_offset,
+            nbytes: prefix_nbytes,
+        });
+        let mut verify_graph = prop_graph.clone();
+        verify_graph.name = "packed-verify1x8-drafts7-tokens8".into();
+        verify_graph.handle = next_handle + 1;
+        verify_graph.packed_token_capacity = 8;
+        verify_graph.confidence_width = 0;
+        verify_graph.input_bindings.push(InputBinding {
+            buffer_name: "packed_grammar_mask".into(),
+            host_offset: conf_offset + prefix_nbytes,
+            nbytes: mask_nbytes,
+        });
+        let make_contract = |name: &str| {
+            let mut c = template_contract.clone();
+            c.graph = name.into();
+            c.inputs.retain(|i| i.source != ValueSource::QueryLength);
+            c.inputs.push(testing::binding(
+                "speculative_prefix_limits",
+                ValueSource::SpeculativePrefixLimit,
+                InputIndexing::SubmissionRow,
+                0,
+                0,
+            ));
+            c
+        };
+        manifest.graphs.retain(|g| {
+            !(g.kind == GraphKind::Speculative && g.batch_capacity == 1 && g.token_capacity == 8)
+        });
+        config.contract.graphs.retain(|c| manifest.graphs.iter().any(|g| g.name == c.graph));
+        manifest.graphs.push(prop_graph);
+        manifest.graphs.push(verify_graph);
+        config.contract.graphs.push(make_contract("packed-proposal1x8-drafts7"));
+        config.contract.graphs.push(make_contract("packed-verify1x8-drafts7-tokens8"));
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        validate(&config, &manifest).unwrap();
+
+        // Removing the proposal orphans verify (classified Fused), so confidence_width=0 fails closed.
+        let mut unpaired = manifest.clone();
+        unpaired.graphs.retain(|g| g.name != "packed-proposal1x8-drafts7");
+        unpaired.graphs.iter_mut().for_each(|g| g.input_bindings.retain(|b| b.buffer_name != "packed_grammar_mask"));
+        let err = validate(&config, &unpaired).unwrap_err();
+        assert!(
+            err.to_string().contains("device prefix allocation requires declared proposal confidence output"),
+            "{err}"
+        );
+
+        // Undersized packed_grammar_mask vocabulary words must fail PreparedContract::validate.
+        let mut short_vocab = config.clone();
+        short_vocab.contract.vocabulary = words * 32 + 1;
+        short_vocab.contract.input_vocabulary = short_vocab.contract.vocabulary;
+        let err = validate(&short_vocab, &manifest).unwrap_err();
+        assert!(
+            err.to_string().contains("packed_grammar_mask width does not cover the model vocabulary"),
+            "{err}"
+        );
+    }
 }

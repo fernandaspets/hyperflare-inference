@@ -756,6 +756,16 @@ fn publish_payload_with_fd_limits(
                     })
                 })
         });
+        let parallelism = helios_core::runtime_core::parallelism_from_preparation(
+            root_rank.preparation.as_ref(),
+            rank_count as usize,
+        )?;
+        let dp_ep = parallelism.is_dp_ep();
+        let layout_label = if dp_ep {
+            format!("dp{rank_count}ep{rank_count}")
+        } else {
+            format!("tp{rank_count}")
+        };
         let deployment_id = ranks[0]
             .deployment_id
             .clone()
@@ -768,9 +778,9 @@ fn publish_payload_with_fd_limits(
             })
             .unwrap_or_else(|| {
                 if has_dynamic_extents {
-                    format!("{hardware_identity}-tp{rank_count}-pool")
+                    format!("{hardware_identity}-{layout_label}-pool")
                 } else {
-                    format!("{hardware_identity}-tp{rank_count}")
+                    format!("{hardware_identity}-{layout_label}")
                 }
             });
         let mut core_payloads = Vec::new();
@@ -903,6 +913,7 @@ fn publish_payload_with_fd_limits(
                 rank,
                 position as u32,
                 rank_count,
+                dp_ep,
                 &peer_memory,
                 &staging,
                 &deployment_id,
@@ -999,12 +1010,14 @@ fn publish_payload_with_fd_limits(
             // The cache owns model-key encoding: an unusable identity is an
             // error, never a lossy rewrite that could merge two models.
             let model = helios_core::core::cache::model_key(&request.core.model_identity)?;
-            let candidate = helios_core::core::naming::deployment_candidate(
-                platform.as_deref(),
-                &[rank_count],
-                SystemTime::now(),
-            )
-            .ok_or_else(|| invalid("export naming requires a supported platform"))?;
+            use helios_core::core::naming;
+            let at = SystemTime::now();
+            let candidate = if dp_ep {
+                naming::dp_ep_candidate(platform.as_deref(), rank_count, at)
+            } else {
+                naming::deployment_candidate(platform.as_deref(), &[rank_count], at)
+            }
+            .ok_or_else(|| invalid("export naming requires a valid rank count"))?;
             let mut staging_entry = root.stage_named(&model, &candidate)?;
             let published = if reuse { payload_export::publish_reusing_cached_weights(
                 &request, publisher.signing_key(),
@@ -2137,9 +2150,9 @@ impl StateFile {
 /// Convert one captured rank into a core rank plan.
 ///
 /// Semantic weight groups keep their declared storage class: stable groups are
-/// canonical (`weights/<group>` at TP1), tensor-parallel-specific
-/// (`weights/tp<N>/rank-R/<group>` above TP1, so distinct exported sizes cannot
-/// share one relative path), tuned
+/// canonical (`weights/<group>` at TP1), layout-scoped above 1 rank
+/// (`weights/tp<N>/rank-R/<group>` for TP and `weights/dp<N>ep<N>/rank-R/<group>`
+/// for DP-EP, so distinct exported layouts cannot share one relative path), tuned
 /// groups are deployment/rank scoped. Every other retained byte — unclassified
 /// captures, residual state, module globals — is appended to one per-rank
 /// initial-state payload with signed slices.
@@ -2159,6 +2172,7 @@ fn rank_plan(
         rank,
         rank_index,
         tensor_parallel,
+        false,
         peers,
         staging,
         deployment_id,
@@ -2173,6 +2187,7 @@ fn rank_plan_with_atoms(
     rank: &RankOutput,
     rank_index: u32,
     tensor_parallel: u32,
+    dp_ep: bool,
     peers: &[wire::PeerMemory],
     staging: &Path,
     deployment_id: &str,
@@ -2203,6 +2218,11 @@ fn rank_plan_with_atoms(
     let mut rank_payload_ids: BTreeSet<helios_core::core::PayloadId> = BTreeSet::new();
     let mut state = StateFile::new(staging.join(format!("rank-{rank_index}-state.payload")))?;
     let canonical = tensor_parallel == 1;
+    let layout_dir = if dp_ep {
+        format!("dp{tensor_parallel}ep{tensor_parallel}")
+    } else {
+        format!("tp{tensor_parallel}")
+    };
     // A cached initial-state object and locally staged module globals are two payloads with the
     // same role; they need distinct canonical names or one would overwrite the other.
     let mut cached_state = false;
@@ -2266,7 +2286,7 @@ fn rank_plan_with_atoms(
                 } else if canonical {
                     format!("weights/{base}.safetensors")
                 } else {
-                    format!("weights/tp{tensor_parallel}/rank-{rank_index}/{base}.safetensors")
+                    format!("weights/{layout_dir}/rank-{rank_index}/{base}.safetensors")
                 };
                 if rank_payload_ids.insert(id) {
                     payloads.push(payload_export::PublishPayload {
@@ -2357,7 +2377,7 @@ fn rank_plan_with_atoms(
             } else if canonical {
                 format!("weights/{base}.safetensors")
             } else {
-                format!("weights/tp{tensor_parallel}/rank-{rank_index}/{base}.safetensors")
+                format!("weights/{layout_dir}/rank-{rank_index}/{base}.safetensors")
             };
             let role = if tuned {
                 pwire::PayloadRole::TunedWeights
@@ -2677,7 +2697,7 @@ fn rank_plan_with_atoms(
                 }
                 _ if canonical => format!("weights/extents-{safe_ch}-seg-{seg_idx}.safetensors"),
                 _ => format!(
-                    "weights/tp{tensor_parallel}/rank-{rank_index}/extents-{safe_ch}-seg-{seg_idx}.safetensors"
+                    "weights/{layout_dir}/rank-{rank_index}/extents-{safe_ch}-seg-{seg_idx}.safetensors"
                 ),
             };
             if rank_payload_ids.insert(seg_id) {
@@ -2725,7 +2745,7 @@ fn rank_plan_with_atoms(
                     if stem.contains('/') || canonical {
                         format!("weights/{stem}.safetensors")
                     } else {
-                        format!("weights/tp{tensor_parallel}/rank-{rank_index}/{stem}.safetensors")
+                        format!("weights/{layout_dir}/rank-{rank_index}/{stem}.safetensors")
                     }
                 }
                 _ => {
@@ -2733,7 +2753,7 @@ fn rank_plan_with_atoms(
                     if canonical {
                         format!("weights/{stem}.safetensors")
                     } else {
-                        format!("weights/tp{tensor_parallel}/rank-{rank_index}/{stem}.safetensors")
+                        format!("weights/{layout_dir}/rank-{rank_index}/{stem}.safetensors")
                     }
                 }
             };
@@ -3964,6 +3984,155 @@ mod payload_export_tests {
         assert!(super::super::capture::resolve_staged_weight_payload(&request, &mut rank).is_err());
         Ok(())
     }
+
+    #[test]
+    fn cache_export_names_four_rank_dp_ep_and_tp_layouts() -> Result<()> {
+        let sources = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        for (flag, build, layout_dir) in [
+            (Some(true), "gb202-dp4ep4", "dp4ep4"),
+            (Some(false), "gb202-tp4", "tp4"),
+            (None, "gb202-tp4", "tp4"),
+        ] {
+            let mut rank = staged_rank(sources.path());
+            rank.weight_payload = Some(crate::export::WeightPayloadSources {
+                cached: Vec::new(),
+                engram: None,
+                groups: vec![crate::export::WeightPayloadGroup {
+                    name: "layer-0".into(),
+                    storage: "stable".into(),
+                    nbytes: 64,
+                    spans: vec![crate::export::WeightPayloadSourceSpan {
+                        allocation: "device-0".into(),
+                        destination_offset: 0,
+                        source_offset: 0,
+                        nbytes: 64,
+                    }],
+                    payload_id: vec![],
+                }],
+                initial_state: crate::export::WeightPayloadGroup {
+                    name: "initial-state".into(),
+                    storage: "stable".into(),
+                    nbytes: 0,
+                    spans: vec![],
+                    payload_id: vec![],
+                },
+                views: vec![],
+                ..Default::default()
+            });
+            if let Some(enabled) = flag {
+                rank.index.preparation = Some(wire::PreparationManifest {
+                    version: 1,
+                    parameters: vec![wire::PreparationParameter {
+                        key: "dp_ep".into(),
+                        scope: wire::PreparationParameterScope::Deployment as i32,
+                        value: Some(wire::PreparationValue {
+                            value: Some(wire::preparation_value::Value::BoolValue(enabled)),
+                        }),
+                    }],
+                    ..Default::default()
+                });
+            }
+            let ranks = vec![rank; 4];
+            let result = publish_payload(
+                Path::new(""),
+                &ranks,
+                vec![],
+                None,
+                &publisher(),
+                Some(cache.path().into()),
+                false,
+                "directory",
+            )?;
+            let entry = result["entry"].as_str().unwrap();
+            assert_eq!(
+                helios_core::core::naming::parse_version(entry).unwrap().build,
+                build
+            );
+            let path = Path::new(result["entry_path"].as_str().unwrap());
+            assert_eq!(path.file_name().unwrap(), entry);
+            let metadata = Metadata::open(path)?;
+            let envelope = helios_core::core::protection::envelope(&metadata.envelope)?;
+            let deployment = helios_core::core::schema::wire::DeploymentBody::decode(
+                envelope.deployments[0].body.as_slice(),
+            )?;
+            assert_eq!(deployment.deployment_id, build);
+            assert_eq!(deployment.tensor_parallel, 4);
+            let expected_prefix = format!("weights/{layout_dir}/rank-0/");
+            assert!(
+                metadata
+                    .locations
+                    .locations
+                    .iter()
+                    .any(|loc| loc.file.starts_with(&expected_prefix)),
+                "expected weight archive path under {expected_prefix}; got {:?}",
+                metadata
+                    .locations
+                    .locations
+                    .iter()
+                    .map(|loc| loc.file.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Single-rank dp_ep = true must be rejected instead of publishing an unloadable dp1ep1 entry.
+        let mut single_dp_ep = staged_rank(sources.path());
+        single_dp_ep.index.preparation = Some(wire::PreparationManifest {
+            version: 1,
+            parameters: vec![wire::PreparationParameter {
+                key: "dp_ep".into(),
+                scope: wire::PreparationParameterScope::Deployment as i32,
+                value: Some(wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::BoolValue(true)),
+                }),
+            }],
+            ..Default::default()
+        });
+        assert!(
+            publish_payload(
+                Path::new(""),
+                &[single_dp_ep],
+                vec![],
+                None,
+                &publisher(),
+                Some(cache.path().into()),
+                false,
+                "directory",
+            )
+            .is_err(),
+            "1-rank dp_ep = true export must fail instead of naming *-dp1ep1-*"
+        );
+
+        // Malformed dp_ep parameter must fail instead of silently falling back to -tp4-.
+        let mut malformed_dp_ep = staged_rank(sources.path());
+        malformed_dp_ep.index.preparation = Some(wire::PreparationManifest {
+            version: 1,
+            parameters: vec![wire::PreparationParameter {
+                key: "dp_ep".into(),
+                scope: wire::PreparationParameterScope::Deployment as i32,
+                value: Some(wire::PreparationValue {
+                    value: Some(wire::preparation_value::Value::StringValue("true".into())),
+                }),
+            }],
+            ..Default::default()
+        });
+        assert!(
+            publish_payload(
+                Path::new(""),
+                &vec![malformed_dp_ep; 4],
+                vec![],
+                None,
+                &publisher(),
+                Some(cache.path().into()),
+                false,
+                "directory",
+            )
+            .is_err(),
+            "malformed dp_ep parameter must fail cache export instead of naming -tp4-"
+        );
+        Ok(())
+    }
+
     #[test]
     fn cache_only_export_commits_an_entry_and_no_weights_reuses_payloads() {
         use helios_core::core::cache::Root;

@@ -326,6 +326,62 @@ fn render_dynamic_rank_rows(canvas: &mut Canvas, rank: &Value, capitalized: bool
     }
 }
 
+fn dp_ep_info(value: &Value) -> Option<(u64, u64, u64)> {
+    if value["mode"].as_str() != Some("dp_ep") {
+        return None;
+    }
+    let world = value["world_size"].as_u64()?;
+    if world < 2 {
+        return None;
+    }
+    let hetero = value["ep_hetero_recv_tokens"].as_u64().unwrap_or(0);
+    let narrow = value["dp_ep_narrow_max_fleet_concurrency"]
+        .as_u64()
+        .unwrap_or(0);
+    Some((world, hetero, narrow))
+}
+
+fn format_split_speculative(split: &Value) -> String {
+    let prefix = if split["schedule"].as_str() == Some("both") {
+        "fused + split"
+    } else {
+        "split"
+    };
+    let wide = u64_of(&split["wide_ladders"]);
+    let narrow = u64_of(&split["narrow_ladders"]);
+    let ladders = if narrow > 0 {
+        format!("{wide} wide, {narrow} narrow ladders")
+    } else if wide == 1 {
+        "1 ladder".into()
+    } else {
+        format!("{wide} ladders")
+    };
+    let grammar_width = u64_of(&split["packed_grammar_width"]);
+    if grammar_width > 0 {
+        format!("{prefix} ({ladders}; packed grammar width {grammar_width})")
+    } else {
+        format!("{prefix} ({ladders})")
+    }
+}
+
+fn format_dp_ep_topology(world: u64, hetero: u64, narrow: u64) -> String {
+    if narrow > 0 {
+        return if hetero > 0 {
+            format!(
+                "DP{world}-EP{world} (hetero recv {}, narrow<={narrow} fleet) · {world} independent KV pools",
+                thousands(hetero),
+            )
+        } else {
+            format!("DP{world}-EP{world} (narrow<={narrow} fleet) · {world} independent KV pools")
+        };
+    }
+    let mut label = format!("DP{world}-EP{world}");
+    if hetero > 0 {
+        let _ = write!(label, " · hetero recv {}", thousands(hetero));
+    }
+    label
+}
+
 /// Deliberate plain rendering for payload-format metadata: per-deployment capacities and native
 /// per-rank graph/allocation sections, with no invented single-model values.
 fn render_payload(value: &Value, mut canvas: Canvas) -> String {
@@ -349,7 +405,11 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
     let number = |v: &Value| v.as_u64().map_or_else(|| "—".into(), thousands);
     for deployment in value["deployments"].as_array().into_iter().flatten() {
         canvas.heading(&format!("Deployment {}", text(&deployment["id"])));
-        canvas.row("Tensor parallel", &number(&deployment["tensor_parallel"]));
+        if let Some((world, hetero, narrow)) = dp_ep_info(&deployment["parallelism"]) {
+            canvas.row("Parallelism", &format_dp_ep_topology(world, hetero, narrow));
+        } else {
+            canvas.row("Tensor parallel", &number(&deployment["tensor_parallel"]));
+        }
         let has_pool = deployment["has_device_pool"].as_bool() == Some(true);
         let has_async = deployment["has_async_transfers"].as_bool() == Some(true);
         let has_extents = deployment["has_external_extents"].as_bool() == Some(true);
@@ -376,10 +436,23 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
             "Prefill",
             &format!("{} tokens", number(&deployment["prefill_chunk_size"])),
         );
-        canvas.row(
-            "Concurrency",
-            &format!("{} requests", number(&deployment["max_active"])),
-        );
+        if let Some((world, _, _)) = dp_ep_info(&deployment["parallelism"])
+            && let Some(per_rank) = deployment["max_active"].as_u64()
+        {
+            canvas.row(
+                "Concurrency",
+                &format!(
+                    "{} fleet requests ({} per rank)",
+                    thousands(per_rank.saturating_mul(world)),
+                    thousands(per_rank),
+                ),
+            );
+        } else {
+            canvas.row(
+                "Concurrency",
+                &format!("{} requests", number(&deployment["max_active"])),
+            );
+        }
         if !deployment["frontend"].is_null() {
             canvas.row("Frontend", &text(&deployment["frontend"]));
         }
@@ -927,16 +1000,29 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         "prefill chunk",
         &format!("{} tokens", thousands(u64_of(&model["prefill_chunk_size"]))),
     );
-    canvas.row(
-        "concurrency",
-        &format!(
-            "{} requests · {} ranks",
-            u64_of(&model["max_active"]),
-            core["cluster"]["world"]
-                .as_u64()
-                .unwrap_or(ranks.len() as u64)
-        ),
-    );
+    if let Some((world, _, _)) = dp_ep_info(&model["parallelism"]) {
+        let per_rank = u64_of(&model["max_active"]);
+        canvas.row(
+            "concurrency",
+            &format!(
+                "{} fleet requests ({} per rank × {} DP-EP ranks)",
+                thousands(per_rank.saturating_mul(world)),
+                thousands(per_rank),
+                world,
+            ),
+        );
+    } else {
+        canvas.row(
+            "concurrency",
+            &format!(
+                "{} requests · {} ranks",
+                u64_of(&model["max_active"]),
+                core["cluster"]["world"]
+                    .as_u64()
+                    .unwrap_or(ranks.len() as u64)
+            ),
+        );
+    }
     canvas.row(
         "default output limit",
         &model["max_new_tokens"].as_u64().map_or_else(
@@ -955,6 +1041,12 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
         "speculation",
         &if list(&speculation["widths"]).is_empty() {
             "disabled".into()
+        } else if let Some(split) = speculation.get("split").filter(|v| v.is_object()) {
+            format!(
+                "widths {} · {}",
+                list(&speculation["widths"]),
+                format_split_speculative(split),
+            )
         } else {
             format!("widths {}", list(&speculation["widths"]))
         },
@@ -1047,10 +1139,23 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                 );
                 canvas.row("export", &text(&cluster["export_id"]));
             }
-            None => canvas.row(
-                "ranks",
-                &format!("{} on one host (tensor parallel)", ranks.len()),
-            ),
+            None => {
+                if let Some((world, hetero, narrow)) = dp_ep_info(&model["parallelism"]) {
+                    canvas.row(
+                        "ranks",
+                        &format!(
+                            "{} on one host ({})",
+                            ranks.len(),
+                            format_dp_ep_topology(world, hetero, narrow),
+                        ),
+                    );
+                } else {
+                    canvas.row(
+                        "ranks",
+                        &format!("{} on one host (tensor parallel)", ranks.len()),
+                    );
+                }
+            }
         }
         canvas.row(
             "publisher",
@@ -1138,10 +1243,22 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
             "prefill chunk",
             &format!("{} tokens", thousands(u64_of(&model["prefill_chunk_size"]))),
         );
-        canvas.number(
-            "concurrency",
-            &format!("{} active requests", thousands(max_active)),
-        );
+        if let Some((world, _, _)) = dp_ep_info(&model["parallelism"]) {
+            canvas.number(
+                "concurrency",
+                &format!(
+                    "{} fleet active requests ({} per rank × {} ranks)",
+                    thousands(max_active.saturating_mul(world)),
+                    thousands(max_active),
+                    world,
+                ),
+            );
+        } else {
+            canvas.number(
+                "concurrency",
+                &format!("{} active requests", thousands(max_active)),
+            );
+        }
         canvas.number(
             "default max tokens",
             &match model["max_new_tokens"].as_u64() {
@@ -1277,6 +1394,9 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
                     thousands(u64_of(&speculation["token_capacity"]))
                 ),
             );
+            if let Some(split) = speculation.get("split").filter(|v| v.is_object()) {
+                canvas.row("schedule", &format_split_speculative(split));
+            }
         }
         canvas.close();
     }
@@ -2077,5 +2197,125 @@ mod tests {
                 assert!(visible(line) <= width, "{width}: {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn dp_ep_verified_and_unverified_inspection_renders_fleet_topology() {
+        let mut value = document();
+        value["core"]["ranks"] = json!(4);
+        value["model"]["max_active"] = json!(64);
+        value["model"]["parallelism"] = json!({
+            "mode": "dp_ep",
+            "world_size": 4,
+            "ep_hetero_recv_tokens": 8192,
+        });
+        value["contract"] = json!({});
+        for width in [MIN_WIDTH, 80, 100] {
+            let rendered = render(&value, width, false);
+            let normalized = rendered
+                .lines()
+                .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                normalized.contains("256 fleet requests (64 per rank × 4 DP-EP ranks)"),
+                "{rendered}"
+            );
+            assert!(
+                normalized.contains("DP4-EP4 · hetero recv 8,192"),
+                "{rendered}"
+            );
+            assert!(
+                normalized.contains("256 fleet active requests (64 per rank × 4 ranks)"),
+                "{rendered}"
+            );
+            assert!(!normalized.contains("(tensor parallel)"), "{rendered}");
+            for line in rendered.lines() {
+                assert!(visible(line) <= width, "{width}: {line:?}");
+            }
+        }
+
+        let payload = json!({
+            "core": {
+                "path": "/cores/model.safetensors",
+                "format": "payload",
+                "signatures_verified": false,
+            },
+            "model": {
+                "identity": "org/model",
+                "hardware": "sm_120",
+            },
+            "deployments": [{
+                "id": "gb202-tp4",
+                "tensor_parallel": 4,
+                "parallelism": {
+                    "mode": "dp_ep",
+                    "world_size": 4,
+                    "ep_hetero_recv_tokens": 8192,
+                },
+                "vocabulary": 129280,
+                "max_sequence_tokens": 1048576,
+                "prefill_chunk_size": 4096,
+                "max_active": 64,
+            }],
+            "ranks": [],
+            "assets": [],
+        });
+        let plain = render_payload(&payload, Canvas::sized(100, false));
+        assert!(plain.contains("Parallelism"), "{plain}");
+        assert!(plain.contains("DP4-EP4 · hetero recv 8,192"), "{plain}");
+        assert!(plain.contains("256 fleet requests (64 per rank)"), "{plain}");
+        assert!(!plain.contains("Tensor parallel"), "{plain}");
+
+        // Dual-catalog payload deployment reports narrow<=32 fleet and independent KV pools.
+        let mut dual_payload = payload;
+        dual_payload["deployments"][0]["parallelism"]["dp_ep_narrow_max_fleet_concurrency"] =
+            json!(32);
+        let dual_plain = render_payload(&dual_payload, Canvas::sized(120, false));
+        assert!(
+            dual_plain
+                .contains("DP4-EP4 (hetero recv 8,192, narrow<=32 fleet) · 4 independent KV pools"),
+            "{dual_plain}"
+        );
+    }
+
+    #[test]
+    fn speculation_panel_renders_split_schedule_and_omits_it_when_absent() {
+        let mut value = document();
+        let baseline = render(&value, 120, false);
+        assert!(!baseline.contains("packed grammar width"), "{baseline}");
+        assert!(!baseline.contains("ladders"), "{baseline}");
+
+        value["speculation"]["split"] = json!({
+            "schedule": "split",
+            "wide_ladders": 10,
+            "narrow_ladders": 9,
+            "proposal_graphs": 19,
+            "verify_graphs": 73,
+            "packed_grammar_width": 8,
+        });
+        let split_plain = render(&value, 120, false);
+        assert!(
+            split_plain.contains("widths 5, 3 · split (10 wide, 9 narrow ladders; packed grammar width 8)"),
+            "{split_plain}"
+        );
+        value["contract"] = json!({});
+        let contract_plain = render(&value, 120, false);
+        assert!(
+            contract_plain.contains("schedule")
+                && contract_plain.contains("split (10 wide, 9 narrow ladders; packed grammar width 8)"),
+            "{contract_plain}"
+        );
+
+        value["speculation"]["split"] = json!({
+            "schedule": "both",
+            "wide_ladders": 4,
+            "narrow_ladders": 0,
+            "proposal_graphs": 4,
+            "verify_graphs": 12,
+        });
+        let both_plain = render(&value, 120, false);
+        assert!(both_plain.contains("fused + split (4 ladders)"), "{both_plain}");
+        assert!(!both_plain.contains("packed grammar width"), "{both_plain}");
     }
 }

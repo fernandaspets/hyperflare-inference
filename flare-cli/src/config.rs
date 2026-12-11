@@ -189,31 +189,68 @@ impl Configuration {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn apply_model(
         &self,
         serving: &mut cli::ServingOptions,
         names: &[&str],
     ) -> Result<(), Failure> {
-        if serving.max_concurrency.is_some() {
+        self.apply_model_for_parallelism(serving, names, None)
+    }
+
+    pub(crate) fn apply_model_for_parallelism(
+        &self,
+        serving: &mut cli::ServingOptions,
+        names: &[&str],
+        parallelism: Option<flare_helios::model::ParallelismContract>,
+    ) -> Result<(), Failure> {
+        if serving.max_concurrency.is_some() || serving.max_concurrency_per_rank.is_some() {
             return Ok(());
         }
-        let mut selected = None;
-        for name in names {
-            if let Some(value) = self
-                .models
-                .get(*name)
-                .and_then(|model| model.max_concurrency)
-            {
-                if selected.is_some_and(|previous| previous != value) {
-                    return Err(
-                        "conflicting max_concurrency settings for the core's model ID and aliases"
-                            .into(),
-                    );
+        let select = |field: fn(&flare::configuration::Model) -> Option<std::num::NonZeroUsize>,
+                      key: &str|
+         -> Result<Option<std::num::NonZeroUsize>, Failure> {
+            let mut selected = None;
+            for name in names {
+                if let Some(value) = self.models.get(*name).and_then(field) {
+                    if selected.is_some_and(|previous| previous != value) {
+                        return Err(format!(
+                            "conflicting {key} settings for the core's model ID and aliases"
+                        )
+                        .into());
+                    }
+                    selected = Some(value);
                 }
-                selected = Some(value);
+            }
+            Ok(selected)
+        };
+        let model_tp = select(|model| model.max_concurrency, "max_concurrency")?;
+        let model_per_rank = select(
+            |model| model.max_concurrency_per_rank,
+            "max_concurrency_per_rank",
+        )?;
+        match parallelism {
+            Some(flare_helios::model::ParallelismContract::DpEp { .. }) => {
+                if let Some(value) = model_per_rank {
+                    serving.max_concurrency_per_rank = Some(value);
+                } else if let Some(value) = model_tp {
+                    serving.max_concurrency = Some(value);
+                } else if let Some(value) = self.defaults.max_concurrency_per_rank {
+                    serving.max_concurrency_per_rank = Some(value);
+                } else {
+                    serving.max_concurrency = self.defaults.max_concurrency;
+                }
+            }
+            Some(flare_helios::model::ParallelismContract::Tp) | None => {
+                if let Some(value) = model_tp {
+                    serving.max_concurrency = Some(value);
+                } else if let Some(value) = model_per_rank {
+                    serving.max_concurrency_per_rank = Some(value);
+                } else {
+                    serving.max_concurrency = self.defaults.max_concurrency;
+                }
             }
         }
-        serving.max_concurrency = selected.or(self.defaults.max_concurrency);
         Ok(())
     }
 }
@@ -1107,5 +1144,123 @@ namespace = "publisher"
             .err()
             .expect("invalid memory.reserve should fail");
         assert!(err.to_string().contains("memory.reserve"), "{err}");
+    }
+
+    #[test]
+    fn max_concurrency_per_rank_config_selects_by_parallelism_and_precedence() {
+        use flare_helios::model::ParallelismContract;
+        let dp_ep = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 0,
+            ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let new_run = || match cli::Cli::parse_from(["flare", "run", "model.safetensors"]).command {
+            cli::Command::Run(run) => *run,
+            _ => panic!("expected Run"),
+        };
+        let both_defaults =
+            Configuration::parse("[defaults]\nmax_concurrency = 16\nmax_concurrency_per_rank = 64\n")
+                .unwrap();
+        let mut tp_run = new_run();
+        both_defaults
+            .apply_model_for_parallelism(&mut tp_run.serving, &["m"], Some(ParallelismContract::Tp))
+            .unwrap();
+        assert_eq!(tp_run.serving.max_concurrency.map(NonZeroUsize::get), Some(16));
+        assert_eq!(tp_run.serving.max_concurrency_per_rank, None);
+
+        let mut dp_run = new_run();
+        both_defaults
+            .apply_model_for_parallelism(&mut dp_run.serving, &["m"], Some(dp_ep))
+            .unwrap();
+        assert_eq!(dp_run.serving.max_concurrency, None);
+        assert_eq!(
+            dp_run.serving.max_concurrency_per_rank.map(NonZeroUsize::get),
+            Some(64)
+        );
+
+        // Per-model max_concurrency_per_rank overrides global [defaults] max_concurrency on DP-EP.
+        let model_override = Configuration::parse(
+            "[defaults]\nmax_concurrency = 16\n[models.\"org/moe\"]\nmax_concurrency_per_rank = 32\n",
+        )
+        .unwrap();
+        let mut overridden = new_run();
+        model_override
+            .apply_model_for_parallelism(&mut overridden.serving, &["org/moe"], Some(dp_ep))
+            .unwrap();
+        assert_eq!(overridden.serving.max_concurrency, None);
+        assert_eq!(
+            overridden.serving.max_concurrency_per_rank.map(NonZeroUsize::get),
+            Some(32)
+        );
+
+        // Explicit per-model max_concurrency is not silently masked by [defaults] max_concurrency_per_rank on DP-EP.
+        let explicit_wrong = Configuration::parse(
+            "[defaults]\nmax_concurrency_per_rank = 64\n[models.\"org/moe\"]\nmax_concurrency = 16\n",
+        )
+        .unwrap();
+        let mut wrong_run = new_run();
+        explicit_wrong
+            .apply_model_for_parallelism(&mut wrong_run.serving, &["org/moe"], Some(dp_ep))
+            .unwrap();
+        assert_eq!(wrong_run.serving.max_concurrency.map(NonZeroUsize::get), Some(16));
+        assert_eq!(wrong_run.serving.max_concurrency_per_rank, None);
+
+        // Zero max_concurrency_per_rank and alias conflicts are rejected.
+        assert!(Configuration::parse("[defaults]\nmax_concurrency_per_rank = 0\n").is_err());
+        let conflict = Configuration::parse(
+            "[models.a]\nmax_concurrency_per_rank = 8\n[models.b]\nmax_concurrency_per_rank = 16\n",
+        )
+        .unwrap();
+        let mut conflict_run = new_run();
+        assert!(
+            conflict
+                .apply_model_for_parallelism(&mut conflict_run.serving, &["a", "b"], Some(dp_ep))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn defaults_max_concurrency_per_rank_alone_does_not_apply_to_tp() {
+        use flare_helios::model::ParallelismContract;
+        let new_run = || match cli::Cli::parse_from(["flare", "run", "model.safetensors"]).command {
+            cli::Command::Run(run) => *run,
+            _ => panic!("expected Run"),
+        };
+        let dp_default_only =
+            Configuration::parse("[defaults]\nmax_concurrency_per_rank = 64\n").unwrap();
+        for parallelism in [Some(ParallelismContract::Tp), None] {
+            let mut run = new_run();
+            dp_default_only
+                .apply_model_for_parallelism(&mut run.serving, &["m"], parallelism)
+                .unwrap();
+            assert_eq!(run.serving.max_concurrency, None);
+            assert_eq!(run.serving.max_concurrency_per_rank, None);
+        }
+        let dp_ep = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 0,
+            ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let mut dp_run = new_run();
+        dp_default_only
+            .apply_model_for_parallelism(&mut dp_run.serving, &["m"], Some(dp_ep))
+            .unwrap();
+        assert_eq!(
+            dp_run.serving.max_concurrency_per_rank.map(NonZeroUsize::get),
+            Some(64)
+        );
+        // Explicit per-model max_concurrency_per_rank still attaches on TP so validation rejects it fail-closed.
+        let model_wrong =
+            Configuration::parse("[models.m]\nmax_concurrency_per_rank = 64\n").unwrap();
+        let mut wrong_run = new_run();
+        model_wrong
+            .apply_model_for_parallelism(&mut wrong_run.serving, &["m"], Some(ParallelismContract::Tp))
+            .unwrap();
+        assert_eq!(
+            wrong_run.serving.max_concurrency_per_rank.map(NonZeroUsize::get),
+            Some(64)
+        );
     }
 }

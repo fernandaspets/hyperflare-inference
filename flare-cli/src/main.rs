@@ -58,13 +58,43 @@ extern "C" fn stop(_: libc::c_int) {
 compile_error!("the roce feature requires Linux");
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    let code = match run() {
         Ok(code) => code,
         Err(error) => {
             eprintln!("Error: {error}");
             std::process::ExitCode::FAILURE
         }
+    };
+    // Signal handlers only set STOP. Preserve the native drain and normal atexit flush path,
+    // arming an exit watchdog only when profiler-safe mode is enabled.
+    #[cfg(unix)]
+    if code == std::process::ExitCode::SUCCESS
+        && STOP.load(Ordering::Relaxed)
+        && let Some(bound) = flare_helios::profiler_safe_flush_bound()
+    {
+        arm_profiler_exit_watchdog(bound);
     }
+    code
+}
+
+#[cfg(unix)]
+fn arm_profiler_exit_watchdog(bound: Duration) {
+    let watchdog = std::thread::Builder::new()
+        .name("profiler-exit-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(bound);
+            // SAFETY: `_exit` terminates the process immediately without taking locks, flushing
+            // stdio, or re-entering a wedged CUPTI atexit handler after the configured flush bound.
+            unsafe { libc::_exit(124) }
+        });
+    if watchdog.is_err() {
+        // SAFETY: returning without a watchdog would leave profiler teardown unbounded.
+        unsafe { libc::_exit(1) }
+    }
+    eprintln!(
+        "[  STOP  ] Exit.  drained; profiler flush bound {} s",
+        bound.as_secs()
+    );
 }
 
 /// Target soft `RLIMIT_NOFILE` raised at CLI startup when the hard limit allows it.
@@ -233,17 +263,29 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Err("--hosts applies only to rank zero".into());
         }
         let received = distribution::peer(&mut args, &mut progress).map_err(|e| e.to_string())?;
+        let parallelism = flare_helios::runtime_core::core_parallelism(&received.authorized)?;
         configuration
-            .apply_model(&mut args.serving, &received.authorized.model_names()?)
+            .apply_model_for_parallelism(
+                &mut args.serving,
+                &received.authorized.model_names()?,
+                Some(parallelism),
+            )
             .map_err(|error| error.to_string())?;
+        validate_concurrency_for_parallelism(&args.serving, parallelism)?;
         _lease = received.lease;
         (received.authorized, Some(received.membership))
     } else {
         let (root, authorized, publisher, lease, rank0_capability) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        let parallelism = flare_helios::runtime_core::core_parallelism(&authorized)?;
         configuration
-            .apply_model(&mut args.serving, &authorized.model_names()?)
+            .apply_model_for_parallelism(
+                &mut args.serving,
+                &authorized.model_names()?,
+                Some(parallelism),
+            )
             .map_err(|error| error.to_string())?;
+        validate_concurrency_for_parallelism(&args.serving, parallelism)?;
         configure_core_devices(&mut args, &authorized, &mut progress)?;
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized)
@@ -307,9 +349,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     ) = {
         let (_, authorized, _, lease, _) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        let parallelism = flare_helios::runtime_core::core_parallelism(&authorized)?;
         configuration
-            .apply_model(&mut args.serving, &authorized.model_names()?)
+            .apply_model_for_parallelism(
+                &mut args.serving,
+                &authorized.model_names()?,
+                Some(parallelism),
+            )
             .map_err(|error| error.to_string())?;
+        validate_concurrency_for_parallelism(&args.serving, parallelism)?;
         configure_core_devices(&mut args, &authorized, &mut progress)?;
         (authorized, lease)
     };
@@ -531,25 +579,29 @@ fn load_core_with_config(
     Box<dyn std::error::Error>,
 > {
     let (root, origin, lease) = resolve_core_path(args, progress)?;
+    let tensor_parallel = trust::requested_tensor_parallel(args, args.deployment.as_deref())?;
     let review_options = flare::trust::ReviewOptions {
         publisher_keys: args.publisher_keys.clone(),
         profiles: Vec::new(),
         hub: (&args.hub).into(),
         trust_store: args.trust_store.clone(),
         rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
-        tensor_parallel: None,
+        tensor_parallel,
         deployment_id: args.deployment.clone(),
         capability_selection: None,
     };
-    if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let had_gpus = !args.gpus.is_empty();
-        configuration
-            .apply_model(&mut args.serving, &refs)
-            .map_err(|error| error.to_string())?;
-        if !had_gpus && !args.gpus.is_empty() {
-            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+    if let Ok(Some(parallelism)) = flare::trust::catalog_parallelism(&root, &review_options) {
+        if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let had_gpus = !args.gpus.is_empty();
+            configuration
+                .apply_model_for_parallelism(&mut args.serving, &refs, Some(parallelism))
+                .map_err(|error| error.to_string())?;
+            if !had_gpus && !args.gpus.is_empty() {
+                progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+            }
         }
+        validate_concurrency_for_parallelism(&args.serving, parallelism)?;
     }
     let (authorized, publisher, rank0_capability) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
@@ -752,6 +804,8 @@ fn serve(
     ));
     let phase = progress.phase("Start server", None);
     let context_tokens = bootstrap.model.limits.max_sequence_tokens;
+    let parallelism = bootstrap.model.parallelism;
+    let per_rank_max_active = bootstrap.model.limits.max_active;
     let server = match unsafe {
         Server::start(
             manifest,
@@ -775,9 +829,11 @@ fn serve(
             return Err(error.message.into());
         }
     };
-    phase.finish(format!(
-        "http://{} · {context_tokens} tokens/request",
-        server.address()
+    phase.finish(serve_ready_summary(
+        &server.address().to_string(),
+        context_tokens,
+        parallelism,
+        per_rank_max_active,
     ));
     progress.complete();
     #[cfg(unix)]
@@ -833,6 +889,66 @@ fn advertised(server: &Server, enabled: bool) -> Option<flare::mdns::Advertiseme
     })
 }
 
+pub(crate) fn validate_concurrency_for_parallelism(
+    serving: &cli::ServingOptions,
+    parallelism: flare_helios::model::ParallelismContract,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match parallelism {
+        flare_helios::model::ParallelismContract::DpEp { world_size, .. } => {
+            if serving.max_concurrency.is_some() {
+                return Err(format!(
+                    "--max-concurrency (or config max_concurrency) is ambiguous on DP{world_size}-EP{world_size} cores; pass --max-concurrency-per-rank N or configure max_concurrency_per_rank (fleet slots = N * {world_size})"
+                )
+                .into());
+            }
+        }
+        flare_helios::model::ParallelismContract::Tp => {
+            if serving.max_concurrency_per_rank.is_some() {
+                return Err(
+                    "--max-concurrency-per-rank (or config max_concurrency_per_rank) requires a DP-EP core; use --max-concurrency"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn serve_ready_summary(
+    address: &str,
+    context_tokens: usize,
+    parallelism: flare_helios::model::ParallelismContract,
+    per_rank_max_active: usize,
+) -> String {
+    if let flare_helios::model::ParallelismContract::DpEp {
+        world_size,
+        ep_hetero_recv_tokens,
+        dp_ep_narrow_max_fleet_concurrency,
+        ..
+    } = parallelism
+    {
+        let topology = if dp_ep_narrow_max_fleet_concurrency > 0 {
+            if ep_hetero_recv_tokens > 0 {
+                format!(
+                    "DP{world_size}-EP{world_size} (hetero recv {}, narrow<={dp_ep_narrow_max_fleet_concurrency} fleet)",
+                    inspect::thousands(ep_hetero_recv_tokens as u64),
+                )
+            } else {
+                format!(
+                    "DP{world_size}-EP{world_size} (narrow<={dp_ep_narrow_max_fleet_concurrency} fleet)"
+                )
+            }
+        } else {
+            format!("DP{world_size}-EP{world_size}")
+        };
+        return format!(
+            "http://{address} · {context_tokens} tokens/request · {topology} · {} fleet slots ({per_rank_max_active}/rank) · {world_size} independent KV pools",
+            per_rank_max_active.saturating_mul(world_size),
+        );
+    }
+    format!("http://{address} · {context_tokens} tokens/request")
+}
+
 /// Terminal lifecycle around the same owning server session used by native applications.
 fn serve_local(
     owner: NativeModel,
@@ -843,11 +959,19 @@ fn serve_local(
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
     loaded.server_config_mut().log_to_stderr = true;
+    let context_tokens = loaded.model_config().limits.max_sequence_tokens;
+    let parallelism = loaded.model_config().parallelism;
+    let per_rank_max_active = loaded.model_config().limits.max_active;
     phase.finish("tokenizer ready");
     let phase = progress.phase("Start server", None);
     let session = loaded.start().map_err(|failure| failure.message)?;
     let server = session.server();
-    phase.finish(format!("http://{}", server.address()));
+    phase.finish(serve_ready_summary(
+        &server.address().to_string(),
+        context_tokens,
+        parallelism,
+        per_rank_max_active,
+    ));
     progress.complete();
     #[cfg(unix)]
     unsafe {
@@ -1091,5 +1215,94 @@ mod tests {
         );
         // The failed load dropped its entry lease, so eviction is possible.
         store.evict(&key, &entry_id).unwrap();
+    }
+
+    #[test]
+    fn serve_ready_summary_formats_dp_ep_and_leaves_tp_unchanged() {
+        use flare_helios::model::ParallelismContract;
+        assert_eq!(
+            super::serve_ready_summary("127.0.0.1:8000", 131072, ParallelismContract::Tp, 64),
+            "http://127.0.0.1:8000 · 131072 tokens/request"
+        );
+        assert_eq!(
+            super::serve_ready_summary(
+                "127.0.0.1:8000",
+                131072,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 8192,
+                    ep_max_local_tokens: 4096,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
+                },
+                64,
+            ),
+            "http://127.0.0.1:8000 · 131072 tokens/request · DP4-EP4 · 256 fleet slots (64/rank) · 4 independent KV pools"
+        );
+        assert_eq!(
+            super::serve_ready_summary(
+                "127.0.0.1:8000",
+                131072,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 8192,
+                    ep_max_local_tokens: 4096,
+                    dp_ep_narrow_max_fleet_concurrency: 32,
+                },
+                64,
+            ),
+            "http://127.0.0.1:8000 · 131072 tokens/request · DP4-EP4 (hetero recv 8,192, narrow<=32 fleet) · 256 fleet slots (64/rank) · 4 independent KV pools"
+        );
+    }
+
+    #[test]
+    fn validate_concurrency_for_parallelism_enforces_dp_ep_and_tp_flag_semantics() {
+        use clap::Parser as _;
+        use flare_helios::model::ParallelismContract;
+        let dp_ep = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let parse_run = |extra: &[&str]| {
+            let mut argv = vec!["flare", "run", "model.safetensors"];
+            argv.extend_from_slice(extra);
+            match crate::cli::Cli::parse_from(argv).command {
+                crate::cli::Command::Run(run) => *run,
+                _ => panic!("expected Run"),
+            }
+        };
+
+        // Bare --max-concurrency is rejected on DP-EP, accepted on TP.
+        let bare = parse_run(&["--max-concurrency", "64"]);
+        let err = super::validate_concurrency_for_parallelism(&bare.serving, dp_ep)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--max-concurrency-per-rank"), "{err}");
+        assert!(err.contains("fleet slots = N * 4"), "{err}");
+        super::validate_concurrency_for_parallelism(&bare.serving, ParallelismContract::Tp)
+            .unwrap();
+
+        // --max-concurrency-per-rank is accepted on DP-EP (mapping into LoadOptions.max_concurrency)
+        // and rejected on TP.
+        let per_rank = parse_run(&["--max-concurrency-per-rank", "64"]);
+        super::validate_concurrency_for_parallelism(&per_rank.serving, dp_ep).unwrap();
+        assert_eq!(per_rank.load_options().max_concurrency, Some(64));
+        let tp_err =
+            super::validate_concurrency_for_parallelism(&per_rank.serving, ParallelismContract::Tp)
+                .unwrap_err()
+                .to_string();
+        assert!(tp_err.contains("use --max-concurrency"), "{tp_err}");
+
+        // Config-file max_concurrency is rejected on DP-EP unless --max-concurrency-per-rank overrides it.
+        let cfg = crate::config::Configuration::parse("[defaults]\nmax_concurrency = 16\n").unwrap();
+        let mut from_cfg = parse_run(&[]);
+        cfg.apply_model(&mut from_cfg.serving, &["m"]).unwrap();
+        assert!(super::validate_concurrency_for_parallelism(&from_cfg.serving, dp_ep).is_err());
+
+        let mut overridden = parse_run(&["--max-concurrency-per-rank", "32"]);
+        cfg.apply_model(&mut overridden.serving, &["m"]).unwrap();
+        super::validate_concurrency_for_parallelism(&overridden.serving, dp_ep).unwrap();
+        assert_eq!(overridden.load_options().max_concurrency, Some(32));
     }
 }

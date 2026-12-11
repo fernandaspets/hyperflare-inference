@@ -349,6 +349,7 @@ fn completed(status: i64) -> FrameCompletion {
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        packed_grammar_drafts: None,
         fence: Fence(3),
         graph_index: 2,
         timing: Default::default(),
@@ -806,7 +807,7 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
     let resolved =
         crate::execution::transport::validate_uploads(&manifest, 0, &borrowed, &mut storage)
             .unwrap();
-    assert_eq!(resolved.logprobs, 0b11);
+    assert_eq!(resolved.logprobs, crate::execution::LaneMask::from_u64(0b11));
     assert_eq!(
         resolved.logprob_token_ids[0].len(),
         crate::execution::MAX_LOGPROB_TOKEN_IDS
@@ -928,6 +929,7 @@ mod coordinator_tests {
             prompt_logprobs: None,
             proposal_confidence: None,
             speculative_survival: None,
+            packed_grammar_drafts: None,
             timing: Default::default(),
         }
     }

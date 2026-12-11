@@ -44,6 +44,7 @@ fn scheduler_with_resources(
             draft_pages_per_request: 1,
             completion_inputs: vec![],
             speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: Some(rows),
             core_parameters: vec![],
         },

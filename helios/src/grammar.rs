@@ -195,6 +195,11 @@ impl GrammarCompiler {
         &self.delimiters
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn tok_env(&self) -> TokEnv {
+        self.factory.tok_env().clone()
+    }
+
     /// Compile supported JSON-schema assertions strictly; external references and
     /// compiler option extensions are rejected before compilation.
     pub fn compile_json_schema(&self, schema: &Value) -> Result<RequestGrammar> {
@@ -678,6 +683,20 @@ pub struct RequestGrammar {
 }
 
 impl RequestGrammar {
+    /// Creates an independent clone of this grammar parser and its current mask state.
+    pub fn deep_clone(&self) -> Self {
+        Self {
+            matcher: self.matcher.deep_clone(),
+            mask: self.mask.clone(),
+            tokenizer_vocab: self.tokenizer_vocab,
+            eos_ids: Arc::clone(&self.eos_ids),
+            accepting: self.accepting,
+            stopped: self.stopped,
+            mask_dirty: self.mask_dirty,
+            error: self.error.clone(),
+        }
+    }
+
     /// Int32 words with token t stored in bit (t % 32) of word (t / 32).
     /// Padded model IDs and the mask of a stopped or failed parser are zero.
     pub fn mask(&self) -> &[i32] {
@@ -704,6 +723,100 @@ impl RequestGrammar {
     /// True after a permitted EOS token was consumed, not merely at a valid prefix.
     pub fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// Fill `out` (`width * words` int32 words, row-major `[position][word]`) with exact
+    /// per-position vocabulary bitmasks for a split verification row given phase-1 `drafts`
+    /// and the lane's `prefix_limit` (`1..=width`).
+    ///
+    /// Position `0` receives the current mask. For each subsequent position `j` (`1..prefix_limit`),
+    /// a cloned matcher consumes `drafts[j - 1]`. If a draft is forbidden by the preceding
+    /// position's mask, out of tokenizer range, or is a permitted EOS, position `j` and all
+    /// trailing positions `j..width` are filled with all-ones (`-1i32`) so target-score masking
+    /// never reads an all-zero tail row. `self` is left unmutated; `advance` runs only on
+    /// committed verified tokens.
+    pub fn fill_packed_masks(
+        &mut self,
+        drafts: &[i32],
+        prefix_limit: usize,
+        width: usize,
+        words: usize,
+        out: &mut [i32],
+    ) -> Result<usize> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.stopped {
+            return Err(Error::admission(
+                AdmissionError::Grammar,
+                "grammar already consumed EOS",
+            ));
+        }
+        if width == 0 || words < self.mask.len() || out.len() != width.saturating_mul(words) {
+            return Err(Error::admission(
+                AdmissionError::Grammar,
+                "packed grammar mask slice does not match vocabulary geometry",
+            ));
+        }
+        if self.mask_dirty {
+            self.sync_mask()?;
+        }
+        let mask_words = self.mask.len();
+        out[..mask_words].copy_from_slice(&self.mask);
+        out[mask_words..words].fill(0);
+
+        let limit = prefix_limit.min(width).max(1);
+        let max_drafts = limit.saturating_sub(1).min(drafts.len());
+        if max_drafts == 0 {
+            out[words..].fill(-1);
+            return Ok(1);
+        }
+
+        let mut probe = self.matcher.deep_clone();
+        let mut valid_positions = 1usize;
+        let tail_bits = self.tokenizer_vocab % 32;
+        let tail_mask = if tail_bits != 0 {
+            ((1_u32 << tail_bits) - 1) as i32
+        } else {
+            -1
+        };
+
+        for step in 0..max_drafts {
+            let raw = drafts[step];
+            if raw < 0 || (raw as usize) >= self.tokenizer_vocab {
+                break;
+            }
+            let token = raw as u32;
+            let prev_word = out[step * words + (token as usize / 32)] as u32;
+            if prev_word & (1_u32 << (token % 32)) == 0 {
+                break;
+            }
+            if self.eos_ids.contains(&token) {
+                break;
+            }
+            if probe.consume_token(token).is_err() || !probe.stop_reason().is_ok() {
+                break;
+            }
+            let Ok(allowed) = probe.compute_mask_or_eos() else {
+                break;
+            };
+            let dst = &mut out[(step + 1) * words..(step + 2) * words];
+            dst.fill(0);
+            for (destination, &word) in dst[..mask_words].iter_mut().zip(allowed.as_slice()) {
+                *destination = word as i32;
+            }
+            if tail_bits != 0 {
+                dst[self.tokenizer_vocab / 32] &= tail_mask;
+            }
+            if !dst[..mask_words].iter().any(|&w| w != 0) {
+                break;
+            }
+            valid_positions = step + 2;
+        }
+        if valid_positions < width {
+            out[valid_positions * words..].fill(-1);
+        }
+        Ok(valid_positions)
     }
 
     /// Recomputes the vocabulary mask when `try_advance_unmasked` deferred it.
@@ -1929,6 +2042,90 @@ pub(crate) mod tests {
         masked.advance(256).unwrap();
         assert!(unmasked.is_stopped());
         assert!(!unmasked.try_advance_unmasked(u32::from(b'a')).unwrap());
+    }
+
+    #[test]
+    fn fill_packed_masks_advances_valid_drafts_neutralizes_tail_and_leaves_matcher_unmutated() {
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tokenizer, 260, &[256], &[]).unwrap();
+        let mut grammar = compiler
+            .compile_json_schema(&json!({"const": {"ok": true}}))
+            .unwrap();
+        let mut reference = compiler
+            .compile_json_schema(&json!({"const": {"ok": true}}))
+            .unwrap();
+        let words = 260usize.div_ceil(32);
+        let width = 8usize;
+        let before_mask = grammar.mask().to_vec();
+
+        // Draft 0..=2 match `{"o`; draft 3 (`'x'`) is forbidden; drafts 4..=6 are tail noise.
+        let drafts = [
+            i32::from(b'{'),
+            i32::from(b'"'),
+            i32::from(b'o'),
+            i32::from(b'x'),
+            i32::from(b'k'),
+            i32::from(b'"'),
+            i32::from(b':'),
+        ];
+        let mut packed = vec![0i32; width * words];
+        let valid_positions = grammar
+            .fill_packed_masks(&drafts, width, width, words, &mut packed)
+            .unwrap();
+        assert_eq!(valid_positions, 4);
+        assert_eq!(grammar.mask(), before_mask.as_slice());
+
+        for pos in 0..4 {
+            assert_eq!(
+                &packed[pos * words..(pos + 1) * words],
+                reference.mask(),
+                "position {pos}"
+            );
+            if pos < 3 {
+                reference.advance(drafts[pos] as u32).unwrap();
+            }
+        }
+        let x = usize::from(b'x');
+        assert_eq!((packed[3 * words + x / 32] as u32) & (1u32 << (x % 32)), 0);
+        for pos in 4..width {
+            assert!(
+                packed[pos * words..(pos + 1) * words]
+                    .iter()
+                    .all(|&w| w == -1),
+                "position {pos} must be neutral all-ones"
+            );
+        }
+
+        // Prefix limit clamps advancement and neutralizes positions >= prefix_limit.
+        let mut clamped = vec![0i32; width * words];
+        let valid_clamped = grammar
+            .fill_packed_masks(&drafts, 2, width, words, &mut clamped)
+            .unwrap();
+        assert_eq!(valid_clamped, 2);
+        assert!(clamped[2 * words..].iter().all(|&w| w == -1));
+
+        // Out-of-vocab draft immediately stops advancement and neutralizes tail.
+        let oov_drafts = [i32::from(b'{'), 9999, i32::from(b'o')];
+        let mut oov_packed = vec![0i32; width * words];
+        let valid_oov = grammar
+            .fill_packed_masks(&oov_drafts, width, width, words, &mut oov_packed)
+            .unwrap();
+        assert_eq!(valid_oov, 2);
+        assert!(oov_packed[2 * words..].iter().all(|&w| w == -1));
+
+        // Advance past the entire JSON object and verify EOS draft terminates advancing.
+        for &byte in br#"{"ok":true}"# {
+            grammar.advance(u32::from(byte)).unwrap();
+        }
+        assert!(grammar.is_accepting());
+        let eos_drafts = [256i32, i32::from(b'a'), i32::from(b'b')];
+        let mut eos_packed = vec![0i32; width * words];
+        let valid_eos = grammar
+            .fill_packed_masks(&eos_drafts, width, width, words, &mut eos_packed)
+            .unwrap();
+        assert_eq!(valid_eos, 1);
+        assert_eq!(&eos_packed[..words], grammar.mask());
+        assert!(eos_packed[words..].iter().all(|&w| w == -1));
     }
 }
 

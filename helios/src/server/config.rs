@@ -316,6 +316,7 @@ impl Bootstrap {
             sampling_ranges,
             speculative_token_capacity: usize::try_from(integer("speculative_token_capacity", Some(0))?).map_err(|_| "speculative token capacity exceeds usize")?,
             decode_weight_bytes: integer("decode_weight_bytes", Some(0))?,
+            parallelism: parse_parallelism(object.get("parallelism"))?,
             speculative_fixed_width: object
                 .get("speculative_fixed_width")
                 .filter(|v| !v.is_null())
@@ -522,6 +523,29 @@ impl ServerConfig {
 
 pub(crate) fn image_limits(vision: &crate::model::VisionCapabilities, context_tokens: usize) -> Result<ImageLimits> {
     ImageLimits::for_vision(vision, context_tokens)
+}
+
+pub(super) fn parse_parallelism(
+    value: Option<&serde_json::Value>,
+) -> Result<crate::model::ParallelismContract> {
+    let parallelism = value
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            serde_json::from_value::<crate::model::ParallelismContract>(v.clone()).map_err(
+                |error| {
+                    crate::Error::from(crate::ExecutionError::Manifest(
+                        crate::Failure::caused_by(
+                            format!("invalid parallelism metadata: {error}"),
+                            error,
+                        ),
+                    ))
+                },
+            )
+        })
+        .transpose()?
+        .unwrap_or_default();
+    parallelism.validate()?;
+    Ok(parallelism)
 }
 
 #[cfg(test)]
@@ -989,7 +1013,7 @@ mod tests {
         let mut omitted = declared;
         omitted.as_object_mut().unwrap().remove("template_defaults");
         let preloaded = preload_frontend(&omitted).unwrap();
-        let mut with_null = omitted;
+        let mut with_null = omitted.clone();
         with_null["template_defaults"] = Value::Null;
         let uncached_err = Bootstrap::load(&with_null.to_string(), &manifest)
             .err()
@@ -1005,5 +1029,19 @@ mod tests {
             "{uncached_err}"
         );
         assert_eq!(cached_err, uncached_err);
+
+        // Bootstrap::load must reject an invalid DP-EP parallelism contract (world_size < 2)
+        // immediately rather than deferring rejection until runtime start.
+        let mut bad_parallelism = omitted;
+        bad_parallelism["parallelism"] = json!({
+            "mode": "dp_ep",
+            "world_size": 1,
+            "ep_hetero_recv_tokens": 0,
+        });
+        let err = Bootstrap::load(&bad_parallelism.to_string(), &manifest)
+            .err()
+            .expect("Bootstrap::load must validate ParallelismContract")
+            .to_string();
+        assert!(err.contains("at least two ranks"), "{err}");
     }
 }

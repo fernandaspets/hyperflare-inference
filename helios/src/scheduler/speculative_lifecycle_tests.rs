@@ -47,6 +47,7 @@ fn ready(geometry: Geometry, prompt: usize, budget: u32) -> (RequestScheduler, V
                 geometry.packed,
                 PrefixAllocation::Gpu,
             )],
+            packed_prefill_query_limits: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
         },

@@ -11,6 +11,164 @@ pub(crate) fn signed_payload_fixture(
     signed_payload_fixture_with(parent, "gb10-tp1", "sm120")
 }
 
+pub(crate) fn signed_dp_ep_payload_fixture(
+    parent: &std::path::Path,
+    world: u32,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    flare_helios::runtime_core::Publisher,
+    String,
+) {
+    use flare_helios::core::{PayloadId, container, export, schema::wire};
+    use flare_helios::runtime_core::{PREPARATION_MANIFEST_VERSION, Publisher, wire as rwire};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let core = parent.join("core-dp-ep");
+    std::fs::create_dir_all(&core).unwrap();
+    let weights = b"offline dp-ep weights".repeat(4);
+    let id = PayloadId::of(&weights);
+    let raw = parent.join("weights-dp-ep.bin");
+    std::fs::write(&raw, &weights).unwrap();
+    let graph = parent.join("graph-dp-ep.bin");
+    std::fs::write(&graph, b"graph-bytes").unwrap();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+    let publisher = Publisher {
+        name: "Offline DP-EP".into(),
+        namespace: "local-development".into(),
+        public_key,
+        development: true,
+    };
+    let deployment_id = format!("gb202-dp{world}ep{world}");
+    let contract = rwire::ServingContract {
+        model_id: "dp-ep-offline".into(),
+        identity: "dp-ep-offline-gb202".into(),
+        max_sequence_tokens: 8,
+        prefill_chunk_size: 1,
+        pages: 1,
+        state_rows: 1,
+        page_tokens: 1,
+        model_contract: Some(rwire::ModelContract {
+            vocabulary: 8,
+            graphs: vec![rwire::GraphContract {
+                graph: "decode".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let ranks = (0..world)
+        .map(|rank_index| export::PublishRank {
+            body: wire::RankBody {
+                rank: rank_index,
+                deployment_id: deployment_id.clone(),
+                context: Some(Default::default()),
+                execution: Some(rwire::Execution {
+                    max_active: 64,
+                    ..Default::default()
+                }),
+                allocations: vec![wire::Allocation {
+                    name: "device-0".into(),
+                    nbytes: weights.len() as u64,
+                    alignment: 4096,
+                    ..Default::default()
+                }],
+                initializers: vec![wire::Initializer {
+                    allocation: "device-0".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: weights.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            payloads: vec![export::PublishPayload {
+                role: wire::PayloadRole::Weights,
+                relative: format!("weights/dp{world}ep{world}/rank-{rank_index}/layer-000.safetensors"),
+                tensor: Some(container::COMPANION_TENSOR.into()),
+                source: container::Slice::new(
+                    std::sync::Arc::new(std::fs::File::open(&raw).unwrap()),
+                    0,
+                    weights.len() as u64,
+                )
+                .unwrap()
+                .into(),
+                id,
+            }],
+            resources: vec![export::PublishResource {
+                kind: wire::ExecutableKind::Graph,
+                path: graph.clone(),
+                nbytes: 11,
+            }],
+        })
+        .collect();
+    let request = export::PublishRequest {
+        core: wire::CoreBody {
+            model_identity: "owner/dp-ep-offline".into(),
+            hardware_identity: "gb202".into(),
+            frontend: Some(rwire::FrontendSettings::default()),
+            sampling_defaults: Some(rwire::DefaultSamplingParameters::default()),
+            publisher: Some(wire::PublisherMetadata {
+                namespace: "local-development".into(),
+                official_source: "local-development".into(),
+                development: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        payloads: vec![],
+        deployments: vec![export::PublishDeployment {
+            payloads: vec![],
+            body: wire::DeploymentBody {
+                deployment_id,
+                architecture: vec![12, 0],
+                tensor_parallel: world,
+                contract: Some(contract),
+                preparation: Some(rwire::PreparationManifest {
+                    version: PREPARATION_MANIFEST_VERSION,
+                    recipe: "moe".into(),
+                    parameters: vec![rwire::PreparationParameter {
+                        key: "dp_ep".into(),
+                        scope: rwire::PreparationParameterScope::Deployment as i32,
+                        value: Some(rwire::PreparationValue {
+                            value: Some(rwire::preparation_value::Value::BoolValue(true)),
+                        }),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ranks,
+        }],
+        core_id: [29u8; 32],
+        public_key,
+        accepted: "local-development".into(),
+        no_weights: false,
+    };
+    export::publish(&request, &key, export::Destination::Directory(&core)).unwrap();
+    let profile = parent.join("publisher-dp-ep.json");
+    std::fs::write(
+        &profile,
+        serde_json::to_vec(&vec![publisher.clone()]).unwrap(),
+    )
+    .unwrap();
+    (core.join("model.safetensors"), profile, publisher, "owner/dp-ep-offline".into())
+}
+
 fn signed_payload_fixture_with(
     parent: &std::path::Path,
     deployment_id: &str,

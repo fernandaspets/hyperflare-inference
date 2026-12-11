@@ -180,7 +180,14 @@ Cloned temporaries mutated by opaque operations retain an explicit
 materialization boundary whenever their source is offset, non-contiguous,
 sliced, shared, or persistent so views address zero-based clone storage; clones
 of single-use, contiguous, zero-offset full-storage temporaries and clones
-mutated only by deferred copies omit it.
+mutated only by deferred copies omit it. At `flare::storage_call`
+layout-constraint boundaries (`ignition/runtime_patches/operator_layouts.py`),
+unrealized pointwise operands wrapped in directly reinterpretable views realize
+their shared base when the view is non-shrinking or when sibling storage calls,
+live distinct aliases, `aten::as_strided` consumers, or mutation-observing
+ancestors require base-level aliasing; leaf-repeated or safely leaf-mutated
+shrinking views cache one compact buffer on the view while single-consumer
+shrinking views and read-only non-aliasing co-consumers leave the base fused.
 
 Constructors share declaration examples via
 [`ignition/preparation/examples.py`](../ignition/preparation/examples.py) keyed

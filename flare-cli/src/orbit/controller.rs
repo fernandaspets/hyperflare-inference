@@ -801,12 +801,7 @@ impl Controller {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
         }
-        deduplicate_option(&mut serving, "--deployment");
-        deduplicate_option_pair(
-            &mut serving,
-            "--mtp-verification-token-budget",
-            "--mtp-max-verification-token-budget",
-        );
+        deduplicate_serving_overrides(&mut serving);
         let verify_weights = options.verify_weights
             || options.run_args.serving.verify_weights
             || serving.iter().any(|arg| arg == "--verify-weights");
@@ -2493,6 +2488,18 @@ fn deduplicate_option_pair(args: &mut Vec<String>, first: &str, second: &str) {
         cleaned.extend([flag.to_owned(), value]);
     }
     *args = cleaned;
+}
+
+/// Deduplicate mutually exclusive or last-writer-wins serving overrides before merging saved
+/// Orbit group options with CLI launch arguments.
+fn deduplicate_serving_overrides(serving: &mut Vec<String>) {
+    deduplicate_option(serving, "--deployment");
+    deduplicate_option_pair(
+        serving,
+        "--mtp-verification-token-budget",
+        "--mtp-max-verification-token-budget",
+    );
+    deduplicate_option_pair(serving, "--max-concurrency", "--max-concurrency-per-rank");
 }
 
 /// Retain only the final `--tensor-parallel` occurrence in `args` and return its value.
@@ -7110,12 +7117,7 @@ mod tests {
         );
         let mut serving = saved_serving;
         serving.extend(cli_serving);
-        deduplicate_option(&mut serving, "--deployment");
-        deduplicate_option_pair(
-            &mut serving,
-            "--mtp-verification-token-budget",
-            "--mtp-max-verification-token-budget",
-        );
+        deduplicate_serving_overrides(&mut serving);
         let launch_serving = apply_config_memory_limit(serving.clone(), orbit_run.config_memory_limit);
         let mut run_args = orbit_run.run_args();
         run_args.serving.publisher_keys = vec![PathBuf::from("/tmp/pub.json")];
@@ -7142,6 +7144,37 @@ mod tests {
         assert_eq!(opts.mtp_verification_token_budget, None);
         assert_eq!(opts.mtp_max_verification_token_budget, Some(64));
         assert_eq!(run_args.deployment.as_deref(), Some("dep-override"));
+
+        let mut to_per_rank: Vec<String> = [
+            "--max-concurrency",
+            "16",
+            "--max-concurrency-per-rank",
+            "32",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        deduplicate_serving_overrides(&mut to_per_rank);
+        let mut dp_run_args = orbit_run.run_args();
+        merge_launch_serving_into_run_args(&mut dp_run_args, &to_per_rank).unwrap();
+        assert_eq!(dp_run_args.serving.max_concurrency, None);
+        assert_eq!(
+            dp_run_args.serving.max_concurrency_per_rank.map(|n| n.get()),
+            Some(32)
+        );
+
+        let mut to_total: Vec<String> = [
+            "--max-concurrency-per-rank=32",
+            "--max-concurrency=16",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        deduplicate_serving_overrides(&mut to_total);
+        let mut tp_run_args = orbit_run.run_args();
+        merge_launch_serving_into_run_args(&mut tp_run_args, &to_total).unwrap();
+        assert_eq!(tp_run_args.serving.max_concurrency.map(|n| n.get()), Some(16));
+        assert_eq!(tp_run_args.serving.max_concurrency_per_rank, None);
         assert_eq!(
             run_args.serving.publisher_keys,
             vec![PathBuf::from("/tmp/pub.json")]

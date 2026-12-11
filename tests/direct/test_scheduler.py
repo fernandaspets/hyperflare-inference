@@ -377,8 +377,11 @@ def test_layout_selects_the_serving_variant_of_each_graph(prefill_only):
 
     class Model:
         max_active = 3
-        signatures = {"prefill128": Signature("prefill", 1, 128, True),
+        signatures = {"narrow-prefill128": Signature("prefill", 1, 128, True),
+                      "prefill128": Signature("prefill", 1, 128, True),
                       "prefill128-no-mtp": Signature("prefill", 1, 128, False),
+                      "narrow-resume1": Signature("resume", 1, 1, True),
+                      "resume1": Signature("resume", 1, 1, True),
                       "decode4": Signature("decode", 4, 1, False), "init4": Signature("init", 4, 1, True),
                       "speculative4x2": Signature("speculative", 4, 2, True)}
         buffers = {"row_slot_ids": Tensor(4), "page_tables": Tensor(4, 32), "draft_page_tables": Tensor(4, 32),
@@ -393,18 +396,29 @@ def test_layout_selects_the_serving_variant_of_each_graph(prefill_only):
     fixture = layout(context=8192, table_width=32, graphs={
         (v.kind, v.batch_capacity, v.token_capacity): name for name, v in Model.signatures.items()
         if v.speculation_enabled in (None, True)})
+    # Ensure every narrow/wide graph signature has bindings in model_contract.
+    from ignition.preparation import contract as c
+    all_bindings = dict(fixture.bindings)
+    for name, sig in Model.signatures.items():
+        if sig.speculation_enabled in (None, True) and name not in all_bindings:
+            all_bindings[name] = list(c.text_inputs(sig.kind).values())
     Model.server_config["model_contract"].update(cache={"page_tokens": 256,
         "page_tables": [{"buffer": name, "page_offset": shift} for name, shift in fixture.page_views.items()]},
-        graphs=[{"graph": name, "inputs": fields, "state_rows_per_request": 1} for name, fields in fixture.bindings.items()])
+        graphs=[{"graph": name, "inputs": fields, "state_rows_per_request": 1} for name, fields in all_bindings.items()])
     for name, (dtype, shape) in fixture.buffer_specs.items():
         tensor = Tensor(*shape)
         tensor.dtype = dtype
         Model.buffers[name] = tensor
     result = Layout.of(Model())
-    expected = {("prefill", 1, 128): "prefill128", ("init", 4, 1): "init4"}
+    expected = {
+        ("prefill", 1, 128): "narrow-prefill128",
+        ("resume", 1, 1): "narrow-resume1",
+        ("init", 4, 1): "init4",
+    }
     if not prefill_only:
         expected[("speculative", 4, 2, 8, 1)] = "speculative4x2"
     assert result.graphs == expected
+    assert result.graph("resume", 1) == ("narrow-resume1", 1, 1)
     assert (result.capacity, result.max_active, result.table_width, result.draft_pages) == (4, 3, 32, 1)
     assert (result.execution_width, result.state_row(2), result.snapshot_row(1)) == (2, 3, 5)
 

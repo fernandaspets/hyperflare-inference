@@ -12,7 +12,7 @@ use crate::{
     cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
 };
 
-use super::{ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
+use super::{ExecutionManifest, GraphKind, LaneMask, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
 
 /// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
 /// Discrete GPUs keep the lowest-latency spin-yield loop without parking. On Linux integrated
@@ -258,6 +258,17 @@ pub struct CompletionRecord {
 }
 
 impl CompletionRecord {
+    pub(crate) fn idle(token_capacity: usize) -> Self {
+        Self {
+            token_id: -1,
+            vector: Some(TokenVector {
+                tokens: vec![-1; token_capacity],
+                ..TokenVector::default()
+            }),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn validate_vector(&self) -> Result<()> {
         if self.status != 0 {
             if let Some(v) = &self.vector {
@@ -326,6 +337,29 @@ pub struct CompletionRecords {
     records: Vec<CompletionRecord>,
 }
 
+impl CompletionRecords {
+    pub(crate) fn idle(capacity: usize, token_capacity: usize) -> Self {
+        assert!(capacity <= REQUEST_LANES);
+        Self {
+            records: vec![CompletionRecord::idle(token_capacity); capacity],
+        }
+    }
+}
+
+pub(crate) fn decode_frame_records(
+    is_split_proposal: bool,
+    bytes: &[u8],
+    fence: Fence,
+    capacity: usize,
+    fields: usize,
+    token_capacity: usize,
+) -> Result<CompletionRecords> {
+    if is_split_proposal {
+        return Ok(CompletionRecords::idle(capacity, token_capacity));
+    }
+    decode_records(bytes, fence, capacity, fields)
+}
+
 impl std::ops::Deref for CompletionRecords {
     type Target = [CompletionRecord];
     fn deref(&self) -> &Self::Target {
@@ -376,6 +410,9 @@ pub struct FrameCompletion {
     pub proposal_confidence: Option<Vec<Vec<f32>>>,
     /// Verification prefix survival by physical slot; -1 marks an unobserved prefix.
     pub speculative_survival: Option<Vec<Vec<f32>>>,
+    /// Published phase-1 draft token IDs by proposal batch row when a split proposal
+    /// writes `packed_grammar_drafts`.
+    pub packed_grammar_drafts: Option<Vec<Vec<i32>>>,
 }
 
 pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[CompletionRecord]) -> Result<()> {
@@ -405,8 +442,10 @@ pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[Comple
     Ok(())
 }
 
-fn reads_speculative_survival(graph: &super::GraphDescriptor) -> bool {
-    graph.token_capacity > 1 && matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
+fn reads_speculative_survival(manifest: &ExecutionManifest, graph: &super::GraphDescriptor) -> bool {
+    graph.token_capacity > 1
+        && matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
+        && !manifest.is_split_proposal(graph)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -434,13 +473,15 @@ impl ExecutionTiming {
 }
 
 struct Pending {
-    logprobs: u64,
+    logprobs: LaneMask,
     logprob_width: usize,
     logprob_token_ids: Vec<Vec<u32>>,
     prompt_rows: usize,
     fence: Fence,
     graph_index: usize,
     blocks_following: bool,
+    chained_split_proposal: bool,
+    read_grammar_drafts: bool,
     dispatched: Instant,
     queued: bool,
 }
@@ -451,6 +492,7 @@ struct Frame {
     output: Readback,
     confidence: Option<Readback>,
     survival: Option<Readback>,
+    packed_grammar_drafts: Option<Readback>,
     readiness: Option<Readback>,
     logprobs: Option<Readback>,
     prompt_logprobs: Option<Readback>,
@@ -657,9 +699,97 @@ struct Resources {
     park_mode: ParkMode,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PreResolvedBinding {
+    index: usize,
+    host_offset: usize,
+    device_address: usize,
+    binding_nbytes: usize,
+    dtype_size: usize,
+}
+
+struct GraphUploadIndex {
+    frame_index: Option<ResolvedUpload>,
+    submission_sequence: Option<ResolvedUpload>,
+    bindings: std::collections::HashMap<String, PreResolvedBinding>,
+    is_scored_prefill: bool,
+    token_capacity: usize,
+    samples_output: bool,
+    default_logprob_width: usize,
+}
+
+impl GraphUploadIndex {
+    fn for_graph(
+        manifest: &ExecutionManifest,
+        graph: &super::GraphDescriptor,
+        default_logprob_width: usize,
+    ) -> Self {
+        let mut frame_index = None;
+        let mut submission_sequence = None;
+        let mut bindings = std::collections::HashMap::with_capacity(graph.input_bindings.len());
+        for (idx, binding) in graph.input_bindings.iter().enumerate() {
+            let Ok(buffer) = manifest.buffer(&binding.buffer_name) else {
+                continue;
+            };
+            if binding.buffer_name == "frame_index" {
+                frame_index = Some(ResolvedUpload {
+                    host_offset: binding.host_offset,
+                    device_address: buffer.address,
+                    nbytes: buffer.nbytes,
+                });
+            } else if binding.buffer_name == "submission_sequence" {
+                submission_sequence = Some(ResolvedUpload {
+                    host_offset: binding.host_offset,
+                    device_address: buffer.address,
+                    nbytes: buffer.nbytes,
+                });
+            } else {
+                bindings.insert(
+                    binding.buffer_name.clone(),
+                    PreResolvedBinding {
+                        index: idx,
+                        host_offset: binding.host_offset,
+                        device_address: buffer.address,
+                        binding_nbytes: binding.nbytes,
+                        dtype_size: buffer.dtype.size(),
+                    },
+                );
+            }
+        }
+        let samples_output = graph.kind.samples() && !manifest.is_split_proposal(graph);
+        Self {
+            frame_index,
+            submission_sequence,
+            bindings,
+            is_scored_prefill: graph.kind == GraphKind::ScoredPrefill,
+            token_capacity: graph.token_capacity,
+            samples_output,
+            default_logprob_width,
+        }
+    }
+
+    fn default_logprob_width(manifest: &ExecutionManifest) -> usize {
+        manifest
+            .buffer("completion_logprobs")
+            .ok()
+            .filter(|b| b.shape.len() > 3 && b.shape[3] >= 2)
+            .map_or(0, |b| (b.shape[3] / 2 - 1).min(super::MAX_TOP_LOGPROBS))
+    }
+
+    fn from_manifest(manifest: &ExecutionManifest) -> Vec<Self> {
+        let default_logprob_width = Self::default_logprob_width(manifest);
+        manifest
+            .graphs
+            .iter()
+            .map(|graph| Self::for_graph(manifest, graph, default_logprob_width))
+            .collect()
+    }
+}
+
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
 pub struct GraphExecutor {
     manifest: ExecutionManifest,
+    upload_indices: Vec<GraphUploadIndex>,
     pub(super) copy_logprobs: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
@@ -692,7 +822,7 @@ impl GraphExecutor {
     }
 
     /// Construct rank-local streams without launching any collective graphs.
-    pub(super) unsafe fn new_unstarted(manifest: ExecutionManifest) -> Result<Self> {
+    pub(crate) unsafe fn new_unstarted(manifest: ExecutionManifest) -> Result<Self> {
         manifest.validate()?;
         let upload_capacity = manifest
             .graphs
@@ -767,6 +897,9 @@ impl GraphExecutor {
                 survival: manifest.buffers.iter().find(|buffer| buffer.name == "completion_speculative_survival")
                     .map(|buffer| Readback::new(&model, buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2))
                     .transpose()?,
+                packed_grammar_drafts: manifest.buffers.iter().find(|buffer| buffer.name == "packed_grammar_drafts")
+                    .map(|buffer| Readback::new(&model, buffer.address, buffer.nbytes))
+                    .transpose()?,
                 readiness: manifest.buffers.iter().find(|buffer| buffer.name == "readiness_timestamps")
                     .map(|buffer| Readback::new(&model, buffer.address + index * buffer.nbytes / 2, buffer.nbytes / 2))
                     .transpose()?,
@@ -822,8 +955,10 @@ impl GraphExecutor {
             .clone()
             .map(|binding| crate::engram::Transfers::new(binding, &manifest, queued_sm_uploads))
             .transpose()?;
+        let upload_indices = GraphUploadIndex::from_manifest(&manifest);
         Ok(Self {
             manifest,
+            upload_indices,
             copy_logprobs: true,
             resources: Some(Resources {
                 model,
@@ -847,7 +982,7 @@ impl GraphExecutor {
         })
     }
 
-    pub(super) fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
+    pub(crate) fn run_tuning_graph(&mut self, index: usize) -> Result<()> {
         let order = self.manifest.referenced_tuning_graphs();
         if self.startup_ready || order.get(self.startup_next) != Some(&index) {
             return Err("startup tuning graph order differs from the manifest".into());
@@ -905,7 +1040,7 @@ impl GraphExecutor {
         Ok(())
     }
 
-    pub(super) fn finish_startup(&mut self) -> Result<()> {
+    pub(crate) fn finish_startup(&mut self) -> Result<()> {
         if self.startup_next != self.manifest.referenced_tuning_graphs().len() {
             return Err("startup tuning graphs have not completed".into());
         }
@@ -970,10 +1105,17 @@ impl GraphExecutor {
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.blocks_following)
+                .any(|pending| pending.blocks_following || pending.chained_split_proposal)
             && (!grammar_constrained
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
+    /// True when this executor is configured for discrete-GPU spin-yield polling (`ParkMode::Spin`).
+    pub fn prefers_spin(&self) -> bool {
+        self.resources
+            .as_ref()
+            .is_some_and(|resources| matches!(resources.park_mode, ParkMode::Spin))
+    }
+
     /// On integrated Linux SoCs, wait briefly for the oldest pending frame so the CPU does not
     /// burn shared SoC power in a `sched_yield` spin loop. Discrete GPUs and non-Linux hosts
     /// return `false` immediately to preserve minimum-latency spin-yield polling.
@@ -1093,13 +1235,15 @@ impl GraphExecutor {
         let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
             Error::execution(ExecutionError::State, "graph index out of range")
         })?;
-        let blocks_following = blocks_following || !graph.kind.pipelines();
-        let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
-            graph.kind,
-            requires_empty_queue,
-            blocks_following,
-            self.pending_all_non_feedback_prefill(),
-        );
+        let is_split_proposal = self.manifest.is_split_proposal(graph);
+        let blocks_following = blocks_following || !graph.kind.pipelines() || is_split_proposal;
+        let must_be_empty = is_split_proposal
+            || super::threaded::protocol::step_requires_empty_queue(
+                graph.kind,
+                requires_empty_queue,
+                blocks_following,
+                self.pending_all_non_feedback_prefill(),
+            );
         Ok((must_be_empty, blocks_following))
     }
 
@@ -1149,14 +1293,19 @@ impl GraphExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
+        validate_uploads_indexed(
+            &self.manifest,
+            &self.upload_indices,
+            graph,
+            uploads,
+            &mut self.resolved_uploads,
+        )?;
         let (must_be_empty, _) =
             self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
         if !self.can_submit(must_be_empty) {
             return Ok(None);
         }
-        let kind = self.manifest.graphs[graph].kind;
-        if crate::engram::consumes(kind) {
+        if self.manifest.graph_consumes_engram(&self.manifest.graphs[graph]) {
             if let Some(engram) = self.resources.as_ref().and_then(|resources| resources.engram.as_ref()) {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
@@ -1165,7 +1314,7 @@ impl GraphExecutor {
     }
 
     /// Retain allocations after a peer failure that may strand a GPU collective.
-    pub(super) fn abandon(&mut self, error: Error) -> Shutdown {
+    pub(crate) fn abandon(&mut self, error: Error) -> Shutdown {
         if let Some(resources) = self.resources.take() {
             std::mem::forget(resources);
         }
@@ -1202,6 +1351,97 @@ impl GraphExecutor {
         requires_empty_queue: bool,
         blocks_following: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_step_with_options(
+            graph_index,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+            true,
+        )
+    }
+
+    /// Submit a graph with explicit queue/blocking constraints and optional suppression of
+    /// `packed_grammar_drafts` readback on unmasked split proposals.
+    pub(crate) fn submit_step_with_options(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        read_grammar_drafts: bool,
+    ) -> Result<Option<Fence>> {
+        self.check_submission_ready()?;
+        let (must_be_empty, blocks_following) =
+            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
+        self.submit_step_inner(
+            graph_index,
+            uploads,
+            must_be_empty,
+            blocks_following,
+            false,
+            false,
+            read_grammar_drafts,
+        )
+    }
+
+    /// Submit a phase-1 unmasked `SplitProposal` into an empty double-buffered frame so its
+    /// paired phase-2 graph can be queued immediately behind it on `resources.model` via
+    /// [`Self::submit_chained_split_verify`] without a midpoint host synchronization.
+    ///
+    /// Suppresses single-buffered `packed_grammar_drafts` D2H while keeping double-buffered
+    /// `proposal_confidence` D2H asynchronous on `resources.copy`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn submit_chained_split_proposal(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+    ) -> Result<Option<Fence>> {
+        self.check_submission_ready()?;
+        let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
+            Error::execution(ExecutionError::State, "graph index out of range")
+        })?;
+        if !self.manifest.is_split_proposal(graph) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "chained split proposal requires a SplitProposal graph",
+            ));
+        }
+        self.submit_step_inner(graph_index, uploads, true, false, false, true, false)
+    }
+
+    /// Submit an unmasked phase-2 `SplitVerify` (or zero-live `FullMainOnly` collective partner
+    /// with `confidence_width == 0`) directly behind an in-flight chained `SplitProposal` on the
+    /// same model stream, blocking further submissions until both frames drain.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn submit_chained_split_verify(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+    ) -> Result<Option<Fence>> {
+        self.check_submission_ready()?;
+        let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
+            Error::execution(ExecutionError::State, "graph index out of range")
+        })?;
+        if !(self.manifest.is_split_verify(graph) || graph.token_capacity <= 1)
+            || self.manifest.is_split_proposal(graph)
+            || graph.confidence_width != 0
+            || !matches!(
+                graph.kind,
+                GraphKind::Speculative
+                    | GraphKind::Decode
+                    | GraphKind::Prefill
+                    | GraphKind::TerminalPrefill
+            )
+        {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "chained split verify requires a zero-confidence SplitVerify or zero-live partner graph",
+            ));
+        }
+        self.submit_step_inner(graph_index, uploads, false, true, true, false, false)
+    }
+
+    fn check_submission_ready(&mut self) -> Result<()> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
                 format!("executor failed: {error}"),
@@ -1219,30 +1459,54 @@ impl GraphExecutor {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        let (must_be_empty, blocks_following) =
-            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_step_inner(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        must_be_empty: bool,
+        blocks_following: bool,
+        allow_after_chained_proposal: bool,
+        chained_split_proposal: bool,
+        read_grammar_drafts: bool,
+    ) -> Result<Option<Fence>> {
         let resources = self
             .resources
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         let graph = &self.manifest.graphs[graph_index];
-        let mut resolved = validate_uploads(
+        let mut resolved = validate_uploads_indexed(
             &self.manifest,
+            &self.upload_indices,
             graph_index,
             uploads,
             &mut self.resolved_uploads,
         )?;
-        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
+        let index = self.next_sequence as usize % 2;
+        if resources.frames[index].pending.is_some() {
+            return Ok(None);
+        }
+        if allow_after_chained_proposal {
+            let prev_is_chained_proposal = resources.frames[1 - index]
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.chained_split_proposal && !pending.blocks_following);
+            if !prev_is_chained_proposal {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "chained split verify requires an immediately preceding chained split proposal",
+                ));
+            }
+        } else if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.blocks_following)
+                .any(|pending| pending.blocks_following || pending.chained_split_proposal)
         {
-            return Ok(None);
-        }
-        let index = self.next_sequence as usize % 2;
-        if resources.frames[index].pending.is_some() {
             return Ok(None);
         }
         if self.next_sequence > i64::MAX as u64 {
@@ -1251,7 +1515,9 @@ impl GraphExecutor {
                 "submission sequence exhausted",
             ));
         }
-        if crate::engram::consumes(graph.kind) {
+        let is_split_proposal = self.manifest.is_split_proposal(graph);
+        let consumes_engram = self.manifest.graph_consumes_engram(graph);
+        if consumes_engram {
             if let Some(engram) = &resources.engram {
                 engram.validate(self.next_sequence, graph.packed_tokens(), uploads)?;
             }
@@ -1261,14 +1527,14 @@ impl GraphExecutor {
         let frame = &mut resources.frames[index];
         let dispatched = Instant::now();
         resolved.stage(frame.input.bytes_mut(), index as i32, fence.0 as i64);
-        let logprobs = if self.copy_logprobs { resolved.logprobs } else { 0 };
+        let logprobs = if self.copy_logprobs && !is_split_proposal { resolved.logprobs } else { LaneMask::EMPTY };
         let logprob_width = resolved.logprob_width;
-        let logprob_token_ids = if self.copy_logprobs {
+        let logprob_token_ids = if self.copy_logprobs && !is_split_proposal {
             std::mem::take(&mut resolved.logprob_token_ids)
         } else {
             Vec::new()
         };
-        let prompt_rows = if self.copy_logprobs && graph.kind == GraphKind::ScoredPrefill {
+        let prompt_rows = if self.copy_logprobs && !is_split_proposal && graph.kind == GraphKind::ScoredPrefill {
             let bytes = uploads.iter().filter(|u| u.buffer == "prompt_target_tokens")
                 .map(|u| u.offset + u.bytes.len()).max().unwrap_or(0);
             if bytes == 0 || bytes % 4 != 0 || bytes / 4 > graph.token_capacity {
@@ -1284,6 +1550,8 @@ impl GraphExecutor {
             fence,
             graph_index,
             blocks_following,
+            chained_split_proposal,
+            read_grammar_drafts,
             dispatched,
             queued,
         });
@@ -1305,13 +1573,17 @@ impl GraphExecutor {
                     }
                 }
             } else {
-                resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
-                    // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
-                    unsafe { resources.model.copy_batch(dst, src, sizes) }
-                })?;
+                resources.input_copies.submit(
+                    frame.input.address(),
+                    coalesced_uploads(resolved.copies()),
+                    |dst, src, sizes| {
+                        // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
+                        unsafe { resources.model.copy_batch(dst, src, sizes) }
+                    },
+                )?;
             }
             resources.model.record(&frame.started)?;
-            if crate::engram::consumes(graph.kind) {
+            if consumes_engram {
                 if let Some(engram) = &resources.engram {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
@@ -1319,12 +1591,15 @@ impl GraphExecutor {
             resources.model.launch(graph.handle)?;
             resources.model.record(&frame.produced)?;
             resources.copy.wait(&frame.produced)?;
-            let address = self.manifest.buffer("completion_records")?.address
-                + index * self.manifest.completion_bytes();
+            // Phase-1 split proposals write `proposal_confidence` and optional
+            // `packed_grammar_drafts`, never `completion_records`; skipping the
+            // completion download avoids reading stale prior-frame rows.
             // SAFETY: The manifest bounds all completion/sidecar rows; index selects one
-            // row in each retained allocation. The copy stream waits for the model event,
-            // and pinned destinations are not read or reused before `transferred` completes.
-            // Shutdown drains both streams before releasing any owner.
+            // row in each retained double-buffered allocation, while `packed_grammar_drafts`
+            // is single-buffered and guarded by non-pipelined split proposal execution.
+            // The copy stream waits for the model event, and pinned destinations are not
+            // read or reused before `transferred` completes. Shutdown drains both streams
+            // before releasing any owner.
             // Coalesce all linear DtoH telemetry readbacks into one `cuMemcpyBatchAsync_v2`
             // submission on the copy stream.
             unsafe {
@@ -1332,12 +1607,16 @@ impl GraphExecutor {
                 let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
                     resources.copy.copy_batch(dst, src, sizes)
                 };
-                downloads.push_readback(
-                    &frame.output,
-                    address,
-                    self.manifest.completion_bytes(),
-                    &mut submit_downloads,
-                )?;
+                if !is_split_proposal {
+                    let address = self.manifest.buffer("completion_records")?.address
+                        + index * self.manifest.completion_bytes();
+                    downloads.push_readback(
+                        &frame.output,
+                        address,
+                        self.manifest.completion_bytes(),
+                        &mut submit_downloads,
+                    )?;
+                }
                 if prompt_rows != 0 {
                     let b = self.manifest.buffer("prompt_logprobs")?;
                     downloads.push_readback(
@@ -1356,7 +1635,7 @@ impl GraphExecutor {
                         &mut submit_downloads,
                     )?;
                 }
-                if reads_speculative_survival(graph) {
+                if reads_speculative_survival(&self.manifest, graph) {
                     if let Some(readback) = &frame.survival {
                         let buffer = self.manifest.buffer("completion_speculative_survival")?;
                         downloads.push_readback(
@@ -1367,7 +1646,18 @@ impl GraphExecutor {
                         )?;
                     }
                 }
-                if crate::engram::consumes(graph.kind) {
+                if is_split_proposal && read_grammar_drafts {
+                    if let Some(readback) = &frame.packed_grammar_drafts {
+                        let buffer = self.manifest.buffer("packed_grammar_drafts")?;
+                        downloads.push_readback(
+                            readback,
+                            buffer.address,
+                            buffer.nbytes,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
+                if consumes_engram {
                     if let Some(readback) = &frame.readiness {
                         let buffer = self.manifest.buffer("readiness_timestamps")?;
                         downloads.push_readback(
@@ -1379,7 +1669,7 @@ impl GraphExecutor {
                     }
                 }
                 downloads.flush(&mut submit_downloads)?;
-                if logprobs != 0 {
+                if !logprobs.is_empty() {
                     let b = self.manifest.buffer("completion_logprobs")?;
                     frame.logprobs.as_ref().unwrap().enqueue_pitched_copy(
                         &resources.copy, b.address + index * b.nbytes / 2,
@@ -1441,7 +1731,10 @@ impl GraphExecutor {
             return Err(error);
         }
         let pending = frame.pending.take().unwrap();
-        if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
+        let completed_graph = &self.manifest.graphs[pending.graph_index];
+        let is_split_proposal = self.manifest.is_split_proposal(completed_graph);
+        let consumes_engram = self.manifest.graph_consumes_engram(completed_graph);
+        if consumes_engram {
             if let Some(engram) = &resources.engram {
                 if let Err(error) = engram.finish(pending.fence.0) {
                     self.poison = Some(error.clone());
@@ -1452,11 +1745,13 @@ impl GraphExecutor {
         self.completed = pending.fence;
         // SAFETY: The transfer event covers this frame's records. Its slot cannot
         // be submitted again until poll returns the decoded completion.
-        let records = match decode_records(
+        let records = match decode_frame_records(
+            is_split_proposal,
             unsafe { frame.output.bytes() },
             pending.fence,
             self.manifest.request_capacity(),
             self.manifest.completion_fields(),
+            self.manifest.completion_token_capacity,
         ) {
             Ok(records) => records,
             Err(error) => {
@@ -1464,7 +1759,7 @@ impl GraphExecutor {
                 return Err(error);
             }
         };
-        let logprobs = if pending.logprobs != 0 {
+        let logprobs = if !pending.logprobs.is_empty() {
             // SAFETY: This frame's transfer event covers its sidecar; the source
             // and pinned destination remain owned until decoding completes.
             let readback = frame.logprobs.as_ref().unwrap();
@@ -1511,7 +1806,7 @@ impl GraphExecutor {
             self.last_completion_at = Some(Instant::now());
             *slot = update_duration_estimate(*slot, elapsed_ns);
         }
-        let readiness = if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
+        let readiness = if consumes_engram {
             frame.readiness.as_ref().map(|readback| {
                 // SAFETY: The frame's transfer event completed before decoding its retained readback.
                 ReadinessIntervals::decode(unsafe { readback.bytes() })
@@ -1526,7 +1821,7 @@ impl GraphExecutor {
                 return Err(error);
             }
         };
-        let speculative_survival = if reads_speculative_survival(&self.manifest.graphs[pending.graph_index]) {
+        let speculative_survival = if reads_speculative_survival(&self.manifest, &self.manifest.graphs[pending.graph_index]) {
             frame.survival.as_ref().map(|readback| {
                 let mut rows = vec![vec![-1.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
                 // SAFETY: The completion transfer protects this frame's retained feedback bytes.
@@ -1544,6 +1839,37 @@ impl GraphExecutor {
                 return Err(error);
             }
         }
+        let packed_grammar_drafts = if is_split_proposal && pending.read_grammar_drafts {
+            if let Some(readback) = &frame.packed_grammar_drafts {
+                let Some(layout) = self.manifest.packed_grammar_layout() else {
+                    let error = Error::execution(
+                        ExecutionError::Manifest,
+                        "packed_grammar_drafts buffer lacks a validated layout",
+                    );
+                    self.poison = Some(error.clone());
+                    return Err(error);
+                };
+                let graph = &self.manifest.graphs[pending.graph_index];
+                let row_bytes = layout.draft_depth * size_of::<i32>();
+                let rows = graph.batch_capacity.min(layout.batch_capacity);
+                let mut drafts = vec![vec![-1i32; layout.draft_depth]; rows];
+                // SAFETY: The transfer event follows the producing split proposal graph;
+                // split proposals execute non-pipelined so no later launch overwrites this buffer.
+                for (row, src) in drafts
+                    .iter_mut()
+                    .zip(unsafe { readback.bytes() }.chunks_exact(row_bytes))
+                {
+                    for (dst, bytes) in row.iter_mut().zip(src.chunks_exact(4)) {
+                        *dst = i32::from_ne_bytes(bytes.try_into().unwrap());
+                    }
+                }
+                Some(drafts)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(Some(FrameCompletion {
             fence: pending.fence,
             graph_index: pending.graph_index,
@@ -1578,6 +1904,7 @@ impl GraphExecutor {
             logprobs,
             prompt_logprobs,
             speculative_survival,
+            packed_grammar_drafts,
             proposal_confidence: if self.manifest.graphs[pending.graph_index].confidence_width > 0
             {
                 let mut confidence = vec![vec![0.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
@@ -1703,7 +2030,7 @@ pub(super) struct ResolvedUploads<'uploads, 'bytes, 'storage> {
     bindings: &'storage [ResolvedUpload],
     frame_index: ResolvedUpload,
     submission_sequence: ResolvedUpload,
-    pub(super) logprobs: u64,
+    pub(super) logprobs: LaneMask,
     logprob_width: usize,
     pub(super) logprob_token_ids: Vec<Vec<u32>>,
 }
@@ -1730,26 +2057,36 @@ impl ResolvedUploads<'_, '_, '_> {
     }
 }
 
-/// Resolve one command against an already validated, immutable manifest.
-/// Omitted inputs and disjoint partial uploads preserve resident device ranges.
-/// Storage grows only to the fragment-count high-water; valid nonempty disjoint
-/// fragments are bounded by input_frame_bytes. The executor reserves four uploads
-/// per binding for physical request lanes before accepting any submissions.
-pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
+/// Fast-path upload validation using pre-indexed manifest graph bindings and an O(1)
+/// disjoint-binding bitset when each buffer is uploaded at most once per step.
+fn validate_uploads_indexed<'uploads, 'bytes, 'storage>(
     manifest: &ExecutionManifest,
+    indices: &[GraphUploadIndex],
     graph_index: usize,
     uploads: &'uploads [Upload<'bytes>],
     storage: &'storage mut Vec<ResolvedUpload>,
 ) -> Result<ResolvedUploads<'uploads, 'bytes, 'storage>> {
-    storage.clear();
-    let graph = manifest
-        .graphs
+    let index = indices
         .get(graph_index)
         .ok_or_else(|| Error::execution(ExecutionError::Upload, "graph index out of range"))?;
-    if graph.kind == GraphKind::ScoredPrefill {
-        let bytes = uploads.iter().filter(|upload| upload.buffer == "prompt_target_tokens")
-            .map(|upload| upload.offset.saturating_add(upload.bytes.len())).max().unwrap_or(0);
-        if bytes == 0 || bytes % 4 != 0 || bytes / 4 > graph.token_capacity {
+    validate_uploads_with_index(manifest, index, uploads, storage)
+}
+
+fn validate_uploads_with_index<'uploads, 'bytes, 'storage>(
+    manifest: &ExecutionManifest,
+    index: &GraphUploadIndex,
+    uploads: &'uploads [Upload<'bytes>],
+    storage: &'storage mut Vec<ResolvedUpload>,
+) -> Result<ResolvedUploads<'uploads, 'bytes, 'storage>> {
+    storage.clear();
+    if index.is_scored_prefill {
+        let bytes = uploads
+            .iter()
+            .filter(|upload| upload.buffer == "prompt_target_tokens")
+            .map(|upload| upload.offset.saturating_add(upload.bytes.len()))
+            .max()
+            .unwrap_or(0);
+        if bytes == 0 || bytes % 4 != 0 || bytes / 4 > index.token_capacity {
             return Err("scored prefill requires one target per live prompt row".into());
         }
     }
@@ -1759,48 +2096,36 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
             "upload count exceeds the nonempty input-fragment bound",
         ));
     }
-    let reserved = |name: &str| -> Result<ResolvedUpload> {
-        let binding = graph
-            .input_bindings
-            .iter()
-            .find(|binding| binding.buffer_name == name)
-            .ok_or_else(|| {
-                Error::execution(
-                    ExecutionError::Upload,
-                    "graph lacks a reserved input binding",
-                )
-            })?;
-        let buffer = manifest.buffer(name)?;
-        Ok(ResolvedUpload {
-            host_offset: binding.host_offset,
-            device_address: buffer.address,
-            nbytes: buffer.nbytes,
-        })
-    };
-    let frame_index = reserved("frame_index")?;
-    let submission_sequence = reserved("submission_sequence")?;
+    let frame_index = index.frame_index.ok_or_else(|| {
+        Error::execution(
+            ExecutionError::Upload,
+            "graph lacks a reserved input binding",
+        )
+    })?;
+    let submission_sequence = index.submission_sequence.ok_or_else(|| {
+        Error::execution(
+            ExecutionError::Upload,
+            "graph lacks a reserved input binding",
+        )
+    })?;
+    let mut seen_mask = 0u64;
     for upload in uploads {
-        if ["frame_index", "submission_sequence"].contains(&upload.buffer) {
+        if upload.buffer == "frame_index" || upload.buffer == "submission_sequence" {
             return Err(Error::execution(
                 ExecutionError::Upload,
                 "reserved executor inputs cannot be overridden",
             ));
         }
-        let binding = graph
-            .input_bindings
-            .iter()
-            .find(|binding| binding.buffer_name == upload.buffer)
-            .ok_or_else(|| {
-                Error::execution(ExecutionError::Upload, "upload is not bound by this graph")
-            })?;
-        let buffer = manifest.buffer(upload.buffer)?;
+        let binding = index.bindings.get(upload.buffer).ok_or_else(|| {
+            Error::execution(ExecutionError::Upload, "upload is not bound by this graph")
+        })?;
         if upload.bytes.is_empty()
-            || upload.offset % buffer.dtype.size() != 0
-            || upload.bytes.len() % buffer.dtype.size() != 0
+            || upload.offset % binding.dtype_size != 0
+            || upload.bytes.len() % binding.dtype_size != 0
             || upload
                 .offset
                 .checked_add(upload.bytes.len())
-                .is_none_or(|end| end > binding.nbytes)
+                .is_none_or(|end| end > binding.binding_nbytes)
         {
             return Err(Error::execution(
                 ExecutionError::Upload,
@@ -1809,14 +2134,26 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
         }
         let resolved = ResolvedUpload {
             host_offset: binding.host_offset + upload.offset,
-            device_address: buffer.address + upload.offset,
+            device_address: binding.device_address + upload.offset,
             nbytes: upload.bytes.len(),
         };
-        // Manifest validation makes different buffers' host spans disjoint.
-        if storage.iter().any(|prior| {
-            prior.host_offset < resolved.host_offset + resolved.nbytes
-                && resolved.host_offset < prior.host_offset + prior.nbytes
-        }) {
+        // Manifest validation guarantees distinct bindings occupy disjoint host spans; only
+        // scan prior resolved uploads for overlap when the same binding appears more than once
+        // or its index exceeds the 64-bit fast-path bitset.
+        let need_overlap_scan = if binding.index < 64 {
+            let bit = 1u64 << binding.index;
+            let already = (seen_mask & bit) != 0;
+            seen_mask |= bit;
+            already
+        } else {
+            true
+        };
+        if need_overlap_scan
+            && storage.iter().any(|prior| {
+                prior.host_offset < resolved.host_offset + resolved.nbytes
+                    && resolved.host_offset < prior.host_offset + prior.nbytes
+            })
+        {
             return Err(Error::execution(
                 ExecutionError::Upload,
                 "uploads overlap within one input buffer",
@@ -1824,23 +2161,27 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
         }
         storage.push(resolved);
     }
-    let mut logprobs = 0u64;
-    if graph.kind.samples() {
+    let mut logprobs = LaneMask::EMPTY;
+    if index.samples_output {
         for upload in uploads.iter().filter(|u| u.buffer == "logprob_requested") {
             for (i, bytes) in upload.bytes.chunks_exact(size_of::<i32>()).enumerate() {
                 if i32::from_ne_bytes(bytes.try_into().unwrap()) != 0 {
-                    logprobs |= 1 << (upload.offset / size_of::<i32>() + i);
+                    logprobs.insert(upload.offset / size_of::<i32>() + i);
                 }
             }
         }
     }
-    let mut logprob_width = if logprobs != 0 {
-        (manifest.buffer("completion_logprobs")?.shape[3] / 2 - 1).min(super::MAX_TOP_LOGPROBS)
+    let mut logprob_width = if !logprobs.is_empty() {
+        if index.default_logprob_width > 0 {
+            index.default_logprob_width
+        } else {
+            (manifest.buffer("completion_logprobs")?.shape[3] / 2 - 1).min(super::MAX_TOP_LOGPROBS)
+        }
     } else {
         0
     };
     let mut logprob_token_ids = Vec::new();
-    if graph.kind.samples() && manifest.logprob_token_id_capacity() != 0 {
+    if index.samples_output && manifest.logprob_token_id_capacity() != 0 {
         let capacity = manifest.request_capacity();
         if !uploads.iter().any(|u| {
             u.buffer == "logprob_requested" && u.offset == 0 && u.bytes.len() == capacity * 4
@@ -1860,7 +2201,7 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
         for (slot, count) in counts.bytes.chunks_exact(4).enumerate() {
             let count = i32::from_ne_bytes(count.try_into().unwrap());
             if !(0..=super::MAX_LOGPROB_TOKEN_IDS as i32).contains(&count)
-                || (count != 0 && logprobs & (1 << slot) == 0)
+                || (count != 0 && !logprobs.contains(slot))
             {
                 return Err("invalid logprob token ID count or request gate".into());
             }
@@ -1903,6 +2244,30 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
     })
 }
 
+/// Resolve one command against an already validated, immutable manifest.
+/// Omitted inputs and disjoint partial uploads preserve resident device ranges.
+/// Storage grows only to the fragment-count high-water; valid nonempty disjoint
+/// fragments are bounded by input_frame_bytes. The executor reserves four uploads
+/// per binding for physical request lanes before accepting any submissions.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
+    manifest: &ExecutionManifest,
+    graph_index: usize,
+    uploads: &'uploads [Upload<'bytes>],
+    storage: &'storage mut Vec<ResolvedUpload>,
+) -> Result<ResolvedUploads<'uploads, 'bytes, 'storage>> {
+    let graph = manifest
+        .graphs
+        .get(graph_index)
+        .ok_or_else(|| Error::execution(ExecutionError::Upload, "graph index out of range"))?;
+    let index = GraphUploadIndex::for_graph(
+        manifest,
+        graph,
+        GraphUploadIndex::default_logprob_width(manifest),
+    );
+    validate_uploads_with_index(manifest, &index, uploads, storage)
+}
+
 pub(super) fn decode_records(
     bytes: &[u8],
     fence: Fence,
@@ -1918,35 +2283,40 @@ pub(super) fn decode_records(
             "completion extent mismatch",
         ));
     }
-    let mut records = CompletionRecords {
-        records: vec![CompletionRecord::default(); capacity],
-    };
-    for (record, bytes) in records.iter_mut().zip(bytes.chunks_exact(fields * 8)) {
-        let mut fields = vec![0i64; fields];
-        for (field, bytes) in fields.iter_mut().zip(bytes.chunks_exact(8)) {
-            *field = i64::from_le_bytes(bytes.try_into().unwrap());
+    let token_capacity = fields - COMPLETION_METADATA_FIELDS;
+    let mut records = Vec::with_capacity(capacity);
+    for row in bytes.chunks_exact(fields * 8) {
+        let read_i64 = |idx: usize| -> i64 {
+            let start = idx * 8;
+            i64::from_le_bytes(row[start..start + 8].try_into().unwrap())
+        };
+        let status = read_i64(5);
+        let reserved_vec = read_i64(14);
+        let mut tokens = Vec::with_capacity(token_capacity);
+        for chunk in row[COMPLETION_METADATA_FIELDS * 8..].chunks_exact(8) {
+            tokens.push(i64::from_le_bytes(chunk.try_into().unwrap()));
         }
-        *record = CompletionRecord {
-            generation: fields[0],
-            submission_sequence: fields[1],
-            consumed_tokens: fields[2],
-            generated_tokens: fields[3],
-            token_id: fields[4],
-            status: fields[5],
-            error_code: fields[6],
-            reserved: fields[7],
+        let record = CompletionRecord {
+            generation: read_i64(0),
+            submission_sequence: read_i64(1),
+            consumed_tokens: read_i64(2),
+            generated_tokens: read_i64(3),
+            token_id: read_i64(4),
+            status,
+            error_code: read_i64(6),
+            reserved: read_i64(7),
             vector: Some(TokenVector {
-                emitted_count: fields[8],
-                offered_drafts: fields[9],
-                accepted_drafts: fields[10],
-                copy_offered_mask: fields[11],
-                model_reserved: fields[12],
-                draft_cache_consumed: fields[13],
-                verification_width: fields[15],
-                tokens: fields[COMPLETION_METADATA_FIELDS..].to_vec(),
+                emitted_count: read_i64(8),
+                offered_drafts: read_i64(9),
+                accepted_drafts: read_i64(10),
+                copy_offered_mask: read_i64(11),
+                model_reserved: read_i64(12),
+                draft_cache_consumed: read_i64(13),
+                verification_width: read_i64(15),
+                tokens,
             }),
         };
-        if record.status != 0 && fields[14] != 0 {
+        if record.status != 0 && reserved_vec != 0 {
             return Err(Error::execution(
                 ExecutionError::Completion,
                 "reserved vector completion field must be zero",
@@ -1968,8 +2338,9 @@ pub(super) fn decode_records(
                 "invalid or stale device completion record",
             ));
         }
+        records.push(record);
     }
-    Ok(records)
+    Ok(CompletionRecords { records })
 }
 
 pub(super) fn decode_logprobs(
@@ -1977,7 +2348,7 @@ pub(super) fn decode_logprobs(
     records: &[CompletionRecord],
     k: usize,
     fields: usize,
-    requested: u64,
+    requested: LaneMask,
     selections: &[Vec<u32>],
 ) -> Result<Vec<Vec<Option<TokenLogprobs>>>> {
     let token_capacity = records.first().and_then(|r| r.vector.as_ref()).map_or(DEFAULT_COMPLETION_TOKEN_CAPACITY, |v| v.tokens.len());
@@ -1998,7 +2369,7 @@ pub(super) fn decode_logprobs(
     for (slot, record) in records
         .iter()
         .enumerate()
-        .filter(|(slot, r)| matches!(r.status, 1 | 2) && requested & (1 << slot) != 0)
+        .filter(|(slot, r)| matches!(r.status, 1 | 2) && requested.contains(*slot))
     {
         let count = record
             .vector.as_ref()
@@ -2411,5 +2782,130 @@ mod confidence_tests {
             decide_park(121_001, 120_000),
             ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US))
         );
+    }
+
+    #[test]
+    fn validate_uploads_indexed_matches_unindexed_and_detects_overlaps() {
+        use crate::execution::{
+            BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode,
+        };
+        let manifest = ExecutionManifest {
+            abi_version: 6,
+            context: 1,
+            device: 0,
+            max_active: 1,
+            graphs: vec![GraphDescriptor {
+                name: "decode1".into(),
+                kind: GraphKind::Decode,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: 1,
+                prefill_capacity: 0,
+                packed_token_capacity: 1,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 1_000,
+                input_bindings: vec![
+                    InputBinding {
+                        buffer_name: "frame_index".into(),
+                        host_offset: 0,
+                        nbytes: 4,
+                    },
+                    InputBinding {
+                        buffer_name: "submission_sequence".into(),
+                        host_offset: 8,
+                        nbytes: 8,
+                    },
+                    InputBinding {
+                        buffer_name: "tokens".into(),
+                        host_offset: 16,
+                        nbytes: 16,
+                    },
+                ],
+                tuned_bindings: Vec::new(),
+            }],
+            peer_copy_graphs: Vec::new(),
+            tuning_graphs: Vec::new(),
+            buffers: vec![
+                BufferDescriptor {
+                    name: "frame_index".into(),
+                    address: 0x1000,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "submission_sequence".into(),
+                    address: 0x2000,
+                    nbytes: 8,
+                    dtype: Dtype::Int64,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "tokens".into(),
+                    address: 0x3000,
+                    nbytes: 16,
+                    dtype: Dtype::Int32,
+                    shape: vec![4],
+                    strides: vec![1],
+                },
+            ],
+            input_frame_bytes: 32,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            completion_token_capacity: 1,
+            cache: None,
+            collectives: None,
+            async_transfers: None,
+            engram: None,
+            offload: None,
+            persistent_workers: Vec::new(),
+        };
+        let indices = GraphUploadIndex::from_manifest(&manifest);
+        let mut s_idx = Vec::new();
+        let mut s_ref = Vec::new();
+        let bytes = [1u8, 0, 0, 0, 2, 0, 0, 0];
+        let disjoint = [
+            Upload {
+                buffer: "tokens",
+                offset: 0,
+                bytes: &bytes[0..4],
+            },
+            Upload {
+                buffer: "tokens",
+                offset: 4,
+                bytes: &bytes[4..8],
+            },
+        ];
+        validate_uploads_indexed(&manifest, &indices, 0, &disjoint, &mut s_idx).unwrap();
+        validate_uploads(&manifest, 0, &disjoint, &mut s_ref).unwrap();
+        assert_eq!(s_idx, s_ref);
+
+        let overlapping = [
+            Upload {
+                buffer: "tokens",
+                offset: 0,
+                bytes: &bytes[0..8],
+            },
+            Upload {
+                buffer: "tokens",
+                offset: 4,
+                bytes: &bytes[0..4],
+            },
+        ];
+        let err = validate_uploads_indexed(&manifest, &indices, 0, &overlapping, &mut s_idx)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("overlap"), "{err}");
+
+        let reserved = [Upload {
+            buffer: "frame_index",
+            offset: 0,
+            bytes: &bytes[0..4],
+        }];
+        assert!(validate_uploads_indexed(&manifest, &indices, 0, &reserved, &mut s_idx).is_err());
     }
 }

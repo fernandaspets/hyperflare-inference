@@ -164,7 +164,7 @@ def _replace_gpu_preparation():
             state = bound.artifact._artifacts
             self.forwards[id(bound)] = state.compiled_fn, state.compiler_graph, {}
 
-        def freeze(self, bound):
+        def freeze(self, bound, *, update_serialized=True):
             self.forwards[id(bound)][0]._tuning_frozen = True
 
     inductor_tuning.InductorSelections = Selections

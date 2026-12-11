@@ -48,23 +48,24 @@ fn planning_scheduler(active: usize, allocation: PrefixAllocation) -> RequestSch
     scheduler
 }
 
-fn greedy_lengths(scheduler: &RequestScheduler, mask: u64, batch: usize, drafts: usize,
-    width: usize, packed: usize, preserve: bool, values: &[utility::LaneValue; REQUEST_LANES],
-    optimistic: bool) -> [usize; REQUEST_LANES] {
-    let ceilings: [_; REQUEST_LANES] = std::array::from_fn(|slot| {
-        if mask & (1 << slot) == 0 { 0 }
+fn greedy_lengths(scheduler: &RequestScheduler, mask: LaneMask, batch: usize, drafts: usize,
+    width: usize, packed: usize, preserve: bool, values: &[utility::LaneValue],
+    optimistic: bool) -> Vec<usize> {
+    let lanes = scheduler.slots.len();
+    let ceilings: Vec<_> = (0..lanes).map(|slot| {
+        if !mask.contains(slot) { 0 }
         else { scheduler.speculative_tokens(scheduler.slots[slot].request.as_ref().unwrap(), width.min(drafts + 1)) }
-    });
+    }).collect();
     let gpu = scheduler.gpu_prefix_allocation(batch, drafts, width, packed);
     if (gpu && preserve) || (!gpu && scheduler.speculative_fixed_width.is_some())
         || ceilings.iter().sum::<usize>() <= packed { return ceilings; }
-    let probabilities: [Vec<f64>; REQUEST_LANES] = std::array::from_fn(|slot| {
+    let probabilities: Vec<Vec<f64>> = (0..lanes).map(|slot| {
         let Some(request) = scheduler.slots.get(slot).and_then(|slot| slot.request.as_ref()) else { return Vec::new(); };
         if gpu { scheduler.speculative_curve(request, optimistic) }
         else { request.acceptance.curve(request.generated_tokens, optimistic)
             .into_iter().map(|p| p.powf(scheduler.policy.adaptive_verification_alpha) * values[slot].output_token).collect() }
-    });
-    let mut lengths = [0; REQUEST_LANES];
+    }).collect();
+    let mut lengths = vec![0; lanes];
     for slot in policy::bits(mask) { lengths[slot] = 1; }
     for _ in 0..packed.saturating_sub(mask.count_ones() as usize) {
         let Some(slot) = policy::bits(mask).filter(|&slot| lengths[slot] < ceilings[slot])
@@ -99,11 +100,11 @@ fn ranked_prefix_allocation_matches_greedy_frontiers() {
             scheduler.observe_packed_forecasts(&round, &records, &confidence, &[]);
             for seed in 0..4 {
                 scheduler.policy.adaptive_verification_alpha = [0.5, 1.0, 2.0, 4.0][seed];
-                let mut mask = 0u64;
-                let mut values = [utility::LaneValue::default(); REQUEST_LANES];
+                let mut mask = LaneMask::EMPTY;
+                let mut values = vec![utility::LaneValue::default(); active];
                 for (slot, entry) in scheduler.slots.iter_mut().enumerate() {
                     let Some(request) = entry.request.as_mut() else { continue; };
-                    if (slot + seed) % 3 != 1 { mask |= 1 << slot; }
+                    if (slot + seed) % 3 != 1 { mask.insert(slot); }
                     request.max_new_tokens = request.generated_tokens + 1 + ((slot + seed) % 8) as u32;
                     request.grammar_constrained = seed == 3 && slot % 11 == 0;
                     if seed == 0 { request.acceptance = Default::default(); }
@@ -141,18 +142,18 @@ fn ranked_prefix_allocation_matches_greedy_frontiers() {
 
 #[test]
 fn host_cohort_ranking_matches_greedy_reallocation() {
-    for active in [3, 8, 32, 64] {
+    for active in [3, 8, 32, 64, 128] {
         let scheduler = planning_scheduler(active, PrefixAllocation::Host);
         let (values, _, _) = scheduler.lane_values(scheduler.window_remaining().unwrap());
         let available: Vec<_> = (0..active).rev().collect();
         for optimistic in [false, true] {
             let ranking = scheduler.host_prefix_ranking(&available, 7, 8, &values, optimistic);
             for packed in [active, active * 2, active * 4] {
-                let mut lengths = [0; REQUEST_LANES];
+                let mut lengths = vec![0; active];
                 let mut frontier = std::collections::BinaryHeap::new();
-                let mut mask = 0;
+                let mut mask = LaneMask::EMPTY;
                 for (count, &slot) in available.iter().enumerate() {
-                    mask |= 1 << slot;
+                    mask.insert(slot);
                     ranking.extend_cohort(slot, &mut lengths, &mut frontier, packed - count - 1);
                     assert_eq!(lengths, greedy_lengths(&scheduler, mask, active.next_power_of_two(),
                         7, 8, packed, false, &values, optimistic));

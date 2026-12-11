@@ -211,7 +211,7 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 
 - `decode`, `speculative`, `resume`, and state-maintenance graphs enumerate
   available batch capacities directly from the manifest in `1..=request_slots`
-  (at most 64); `decode` processes one token per lane.
+  (at most 512; per-slot device buffers scale with `request_slots` under execution ABI version 6); `decode` processes one token per lane.
 - `speculative` executes complete proposal, optional confidence/allocation,
   verification, and commit, declaring explicit extents `B` (`batch_capacity`),
   `D` (`draft_tokens`), `W` (`token_capacity` / `verify_tokens` in `1..=T`), and
@@ -228,7 +228,12 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   64-aligned `max(64, B) <= P <= B * W`, `P <= prefill_chunk_size`);
   single-request `prefill`, `terminal_prefill`, and `scored_prefill` use
   `batch_capacity = 1`, `packed_token_capacity = 0`, and token capacities `1`,
-  `16`, or a positive multiple of `64`.
+  `16`, or a positive multiple of `64`. For data-parallel / expert-parallel
+  collective coordination (`ExecutionManifest::collective_class`), a `prefill`
+  graph with a `terminal_prefill` sibling matching `(batch_capacity,
+  token_capacity, packed_token_capacity)` is classified as encoder-only
+  (`EncoderOnly`); an unpaired `prefill` graph without that sibling is
+  classified alongside `terminal_prefill` as full-main-only (`FullMainOnly`).
 - `vision` uses `batch_capacity = 1` and positive patch capacities listed in
   increasing order in `vision.patch_capacities`, each a multiple of
   `patches_per_feature`.

@@ -8,7 +8,7 @@
 
 mod cost;
 mod checkpoints;
-pub use checkpoints::CheckpointAccounting;
+pub use checkpoints::{CheckpointAccounting, PlanningScope};
 mod learning;
 mod policy;
 mod refresh;
@@ -17,7 +17,7 @@ mod sharing;
 mod utility;
 #[cfg(feature = "server")]
 pub(crate) use cost::observed_duration_ns;
-pub use policy::{PolicyConfig, RequestAccounting};
+pub use policy::{DpEpReadySummary, PolicyConfig, PrefillProposalPlan, RequestAccounting};
 use refresh::PlanOrigin;
 pub use sharing::{EvictedCheckpoint, NextAdmission};
 pub mod speculation;
@@ -33,7 +33,7 @@ use crate::cache::{
     Lookup, PageId, PrefixCheckpointCache, PrefixHistory, PrefixKey, Publication, PublishResult,
     Reclaimable, SnapshotId, StateSnapshot, RetentionRole, RetentionRank,
 };
-use crate::execution::{CompletionRecord, GraphKind, REQUEST_LANES};
+use crate::execution::{CompletionRecord, GraphKind, LaneMask, REQUEST_LANES};
 use flare_selene::{InboundTicket, PublishedCheckpoint};
 use crate::{Result, Shutdown};
 
@@ -104,6 +104,11 @@ pub struct SchedulerCapabilities {
     /// Graphs requiring these values drain before another generation round.
     pub completion_inputs: Vec<((GraphKind, usize, usize, usize, usize, usize), Vec<String>)>,
     pub speculative_allocations: Vec<(usize, usize, usize, usize, crate::execution::PrefixAllocation)>,
+    /// Effective per-request query-length ceilings stricter than declared `token_capacity` for
+    /// packed prefill graphs declaring `token_capacity == packed_token_capacity` alongside neutral
+    /// vision metadata bindings, keyed by
+    /// `(kind, batch_capacity, token_capacity, packed_token_capacity)`.
+    pub packed_prefill_query_limits: Vec<((GraphKind, usize, usize, usize), usize)>,
     /// Execution state rows each active request holds; None, the widest speculative graph's width.
     pub state_rows_per_request: Option<usize>,
     /// Core-declared FP32 forward parameters validated and hashed into every admission plan.
@@ -268,6 +273,8 @@ pub struct LiveRequest {
     /// Waiting for an in-flight frame to drain before transitioning to a checkpoint-preserving park.
     paused_for_park: bool,
     admission_order: u64,
+    /// True when this live request was admitted fresh rather than readmitted after parking.
+    fresh_admission: bool,
     core_parameters: crate::model::CoreParameters,
 }
 
@@ -278,6 +285,11 @@ impl LiveRequest {
 
     pub fn pending(&self) -> usize {
         self.pending
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn scheduled_consumed(&self) -> u64 {
+        self.scheduled_consumed
     }
 
     pub fn deferred_prefill(&self) -> bool {
@@ -580,9 +592,53 @@ pub struct ScheduledPlan {
     cold_seed_prefill: bool,
 }
 
+/// Single lane inside a rank-0-authoritative lockstep DP-EP Narrow step plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LockedStepLane {
+    pub slot: u32,
+    pub start_position: u64,
+    pub tokens: usize,
+}
+
+/// Rank-independent snapshot of a rank-0 [`ScheduledPlan`] broadcast across all DP-EP ranks
+/// during Narrow mode so peers execute identical lanes, token counts, and checkpoint cuts
+/// instead of re-running local cost- or clock-dependent planners.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LockedStepPlan {
+    pub kind: GraphKind,
+    pub batch_capacity: usize,
+    pub token_capacity: usize,
+    pub packed_token_capacity: usize,
+    pub draft_tokens: usize,
+    pub lanes: Vec<LockedStepLane>,
+    pub captures: Vec<checkpoints::LockedCapture>,
+}
+
+/// Swappable per-family graph catalog and measured [`cost::ActionCosts`] for dual-catalog
+/// DP-EP serving so Wide and Narrow modes share one KV pool without cross-family shape or
+/// timing pollution.
+#[cfg(feature = "server")]
+pub(crate) struct SchedulerCatalog {
+    capabilities: SchedulerCapabilities,
+    speculative_widths: Vec<usize>,
+    speculative_fixed_width: Option<usize>,
+    packed_grammar_shapes: Vec<(usize, usize, usize, usize, usize)>,
+    speculative_catalog: Vec<(usize, Vec<usize>)>,
+    prefill_catalog: Vec<usize>,
+    terminal_prefill_catalog: Vec<usize>,
+    terminal_prefill_window: usize,
+    scored_prefill_catalog: Vec<usize>,
+    packed_prefill_catalog: Vec<(GraphKind, usize, usize, usize)>,
+    mixed_catalog: Vec<(usize, usize, usize)>,
+    costs: cost::ActionCosts,
+}
+
 impl ScheduledPlan {
     pub fn estimated_duration_ns(&self) -> u64 {
         self.estimated_duration_ns
+    }
+    pub fn cost_freshness(&self) -> CostFreshness {
+        self.selected_cost.freshness
     }
     pub fn selection_value_rate(&self) -> f64 {
         self.selection_value_rate
@@ -596,8 +652,8 @@ struct Submission {
     step: ScheduledStep,
     expected_finish_ns: u64,
     estimated_duration_ns: u64,
-    participants: [Option<service::ServiceParticipant>; REQUEST_LANES],
-    expected_tokens: [f64; REQUEST_LANES],
+    participants: Vec<Option<service::ServiceParticipant>>,
+    expected_tokens: Vec<f64>,
     origin: PlanOrigin,
     timing: SubmittedTiming,
     cold_seed_prefill: bool,
@@ -655,6 +711,16 @@ impl AdmissionPlan {
     pub fn resident_tokens(&self) -> u64 {
         self.lookup.consumed_tokens
     }
+    /// True when the GPU prefix lookup matched a resident checkpoint.
+    #[cfg(feature = "server")]
+    pub(crate) fn has_prefix_hit(&self) -> bool {
+        self.lookup.checkpoint.is_some()
+    }
+    /// Discards the local GPU prefix lookup so admission runs cold (`Init` + prefill).
+    #[cfg(feature = "server")]
+    pub(crate) fn clear_lookup(&mut self) {
+        self.lookup = Lookup::default();
+    }
 }
 
 /// A host record chain the worker chose to restore above the plan's GPU hit.
@@ -698,6 +764,7 @@ pub struct RequestScheduler {
     free_image_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
+    snapshot_alias_index: cache_memory::SnapshotAliasIndex,
     page_snapshot_refs: Vec<u32>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
     projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
@@ -712,6 +779,7 @@ pub struct RequestScheduler {
     stats: SchedulerStats,
     speculative_widths: Vec<usize>,
     speculative_fixed_width: Option<usize>,
+    packed_grammar_shapes: Vec<(usize, usize, usize, usize, usize)>,
     speculative_catalog: Vec<(usize, Vec<usize>)>,
     prefill_catalog: Vec<usize>,
     terminal_prefill_catalog: Vec<usize>,
@@ -743,6 +811,19 @@ pub struct RequestScheduler {
     /// writeback to promote to the urgent gate cadence until checkpoints unpin.
     pinned_eviction_pressure: bool,
     admissions: u64,
+    /// When true (lockstep DP-EP narrow mode), `refill_reservations` still refills free and
+    /// reclaimable unpinned pages but leaves `finish_early` and `preempt_newest` to the
+    /// fleet-wide cycle barrier.
+    coordinated_preemption: bool,
+}
+
+/// Deferred growable-decode reservation pressure reported while coordinated cross-rank
+/// preemption is enabled.
+#[cfg(feature = "server")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReservationPressure {
+    pub finish_early_mask: LaneMask,
+    pub starved: bool,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -768,6 +849,20 @@ impl RequestScheduler {
             || capabilities.draft_pages_per_request > limits.pages as usize
             || capabilities.vocabulary == 0
             || capabilities.vocabulary > i32::MAX as usize
+            || capabilities.packed_prefill_query_limits.iter().any(
+                |&((kind, batch, width, packed), limit)| {
+                    !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                        || !crate::execution::valid_packed_prefill_geometry(
+                            batch,
+                            width,
+                            packed,
+                            REQUEST_LANES,
+                            None,
+                        )
+                        || limit == 0
+                        || limit > width
+                },
+            )
         {
             return Err("invalid model scheduling capabilities".into());
         }
@@ -788,7 +883,7 @@ impl RequestScheduler {
             limits.snapshots,
             capabilities.page_tokens,
         )?;
-        let forecasts = rounds::Forecasts::new(capabilities.completion_token_capacity);
+        let forecasts = rounds::Forecasts::with_slots(capabilities.completion_token_capacity, limits.max_active);
         Ok(Self {
             plan_owner: Arc::new(()),
             limits,
@@ -806,6 +901,7 @@ impl RequestScheduler {
             free_pages: (0..limits.pages).map(PageId).collect(),
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
+            snapshot_alias_index: cache_memory::SnapshotAliasIndex::default(),
             page_snapshot_refs: vec![0; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(
@@ -822,6 +918,7 @@ impl RequestScheduler {
             stats: SchedulerStats::default(),
             speculative_widths: Vec::new(),
             speculative_fixed_width: None,
+            packed_grammar_shapes: Vec::new(),
             speculative_catalog: Default::default(),
             prefill_catalog: prefill_capacities(limits.prefill_chunk_size).collect(),
             terminal_prefill_catalog: Vec::new(),
@@ -845,6 +942,7 @@ impl RequestScheduler {
             compacted_ancestors: HashMap::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
+            coordinated_preemption: false,
         })
     }
 
@@ -948,6 +1046,96 @@ impl RequestScheduler {
         }
         self.packed_prefill_catalog = catalog;
         Ok(())
+    }
+
+    pub(super) fn packed_prefill_query_limit(
+        &self,
+        kind: GraphKind,
+        batch: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        self.capabilities
+            .packed_prefill_query_limits
+            .iter()
+            .filter(|&&(shape, _)| shape == (kind, batch, width, packed))
+            .map(|&(_, limit)| limit)
+            .min()
+            .map_or(width, |limit| limit.min(width))
+    }
+
+    /// O(1) read-only probe for a declared packed prefill shape returning `(duration_ns,
+    /// lane_limit, non_terminal, packed_non_terminal)` without scanning waiting requests or
+    /// prefix checkpoints. Returns `None` when submissions are in flight or the shape is not
+    /// registered in `ActionCosts`.
+    pub fn packed_prefill_shape_probe(
+        &self,
+        kind: GraphKind,
+        batch_capacity: usize,
+        token_capacity: usize,
+        packed_token_capacity: usize,
+    ) -> Option<(u64, usize, bool, bool)> {
+        if !self.submissions.is_empty()
+            || !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            || !crate::execution::valid_packed_prefill_geometry(
+                batch_capacity,
+                token_capacity,
+                packed_token_capacity,
+                self.limits.request_slots,
+                Some(self.limits.prefill_chunk_size),
+            )
+        {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: 0,
+            kind,
+            batch: batch_capacity,
+            tokens: token_capacity,
+            prefill: 0,
+            packed: packed_token_capacity,
+        };
+        let duration_ns = self.costs.duration_key(key)?;
+        let lane_limit = self.packed_prefill_query_limit(
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        let non_terminal = self.is_non_terminal_prefill_step(
+            kind,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        let packed_non_terminal = self.is_non_terminal_prefill_step(
+            GraphKind::Prefill,
+            batch_capacity,
+            token_capacity,
+            packed_token_capacity,
+        );
+        Some((duration_ns, lane_limit, non_terminal, packed_non_terminal))
+    }
+
+    /// Returns true if any active request slot declares atomic `prefill_spans`.
+    pub fn has_any_prefill_spans(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|entry| entry.request.as_ref().is_some_and(|r| !r.prefill_spans.is_empty()))
+    }
+
+    /// O(1) lookup of a single-lane prefill graph's current measured duration in nanoseconds
+    /// (`None` if not registered or still unmeasured).
+    pub fn single_prefill_duration_ns(&self, kind: GraphKind, token_capacity: usize) -> Option<u64> {
+        let key = cost::Key {
+            drafts: 0,
+            kind,
+            batch: 1,
+            tokens: token_capacity,
+            prefill: 0,
+            packed: 0,
+        };
+        self.costs.duration_key(key).filter(|&ns| ns > 0)
     }
 
     fn recompute_terminal_prefill_window(&mut self) {
@@ -1216,6 +1404,76 @@ impl RequestScheduler {
         self.refresh_speculative_catalog();
         Ok(())
     }
+
+    /// Configures the per-shape per-position verification widths backed by `packed_grammar_mask`
+    /// (`(batch, drafts, width, packed, grammar_width)`). Speculative shapes absent from this list
+    /// restrict grammar-constrained lanes to width 1.
+    pub fn set_packed_grammar_shapes(
+        &mut self,
+        shapes: &[(usize, usize, usize, usize, usize)],
+    ) -> Result<()> {
+        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+            return Err("packed grammar shapes must be configured before admission".into());
+        }
+        let mut normalized: Vec<(usize, usize, usize, usize, usize)> =
+            Vec::with_capacity(shapes.len());
+        for &(batch, drafts, width, packed, grammar_width) in shapes {
+            if batch == 0
+                || batch > self.limits.request_slots
+                || width <= 1
+                || width > self.capabilities.completion_token_capacity
+                || packed < batch
+                || grammar_width == 0
+                || grammar_width > self.capabilities.completion_token_capacity
+            {
+                return Err("packed grammar shape exceeds runtime capacity".into());
+            }
+            let key = (batch, drafts, width, packed);
+            if let Some(&(_, _, _, _, existing)) = normalized
+                .iter()
+                .find(|&&(b, d, w, p, _)| (b, d, w, p) == key)
+            {
+                if existing != grammar_width {
+                    return Err("conflicting packed grammar widths for identical shape".into());
+                }
+                continue;
+            }
+            normalized.push((batch, drafts, width, packed, grammar_width));
+        }
+        self.packed_grammar_shapes = normalized;
+        Ok(())
+    }
+
+    pub(crate) fn packed_grammar_width_for_shape(
+        &self,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        self.packed_grammar_shapes
+            .iter()
+            .find_map(|&(b, d, w, p, gw)| {
+                ((b, d, w, p) == (batch, drafts, width, packed)).then_some(gw)
+            })
+            .unwrap_or(0)
+    }
+
+    pub(super) fn packed_grammar_width_for_batch_width(&self, batch: usize, width: usize) -> usize {
+        self.packed_grammar_shapes
+            .iter()
+            .filter_map(|&(b, _, w, _, gw)| (b == batch && w == width).then_some(gw))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn packed_grammar_width_for_batch(&self, batch: usize, max_width: usize) -> usize {
+        self.packed_grammar_shapes
+            .iter()
+            .filter_map(|&(b, _, w, _, gw)| (b == batch && w <= max_width).then_some(gw.min(w)))
+            .max()
+            .unwrap_or(0)
+    }
     pub(super) fn speculative_widths_for(&self, batch: usize) -> &[usize] {
         self.speculative_catalog
             .binary_search_by_key(&batch, |&(b, _)| b)
@@ -1271,15 +1529,335 @@ impl RequestScheduler {
         self.costs
             .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
         // Each graph contributes at most one candidate per request slot.
-        self.candidates = std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * REQUEST_LANES));
+        self.candidates = std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * self.slots.len()));
         if !self.speculative_widths.is_empty() && self.speculative_catalog.is_empty() {
             self.refresh_speculative_catalog();
         }
         Ok(())
     }
 
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn capabilities(&self) -> &SchedulerCapabilities {
+        &self.capabilities
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn into_catalog(self) -> SchedulerCatalog {
+        SchedulerCatalog {
+            capabilities: self.capabilities,
+            speculative_widths: self.speculative_widths,
+            speculative_fixed_width: self.speculative_fixed_width,
+            packed_grammar_shapes: self.packed_grammar_shapes,
+            speculative_catalog: self.speculative_catalog,
+            prefill_catalog: self.prefill_catalog,
+            terminal_prefill_catalog: self.terminal_prefill_catalog,
+            terminal_prefill_window: self.terminal_prefill_window,
+            scored_prefill_catalog: self.scored_prefill_catalog,
+            packed_prefill_catalog: self.packed_prefill_catalog,
+            mixed_catalog: self.mixed_catalog,
+            costs: self.costs,
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn swap_catalog(&mut self, other: &mut SchedulerCatalog) -> Result<()> {
+        if !self.submissions.is_empty() {
+            return Err("cannot switch scheduler graph catalog with in-flight submissions".into());
+        }
+        std::mem::swap(&mut self.capabilities, &mut other.capabilities);
+        std::mem::swap(&mut self.speculative_widths, &mut other.speculative_widths);
+        std::mem::swap(
+            &mut self.speculative_fixed_width,
+            &mut other.speculative_fixed_width,
+        );
+        std::mem::swap(
+            &mut self.packed_grammar_shapes,
+            &mut other.packed_grammar_shapes,
+        );
+        std::mem::swap(&mut self.speculative_catalog, &mut other.speculative_catalog);
+        std::mem::swap(&mut self.prefill_catalog, &mut other.prefill_catalog);
+        std::mem::swap(
+            &mut self.terminal_prefill_catalog,
+            &mut other.terminal_prefill_catalog,
+        );
+        std::mem::swap(
+            &mut self.terminal_prefill_window,
+            &mut other.terminal_prefill_window,
+        );
+        std::mem::swap(
+            &mut self.scored_prefill_catalog,
+            &mut other.scored_prefill_catalog,
+        );
+        std::mem::swap(
+            &mut self.packed_prefill_catalog,
+            &mut other.packed_prefill_catalog,
+        );
+        std::mem::swap(&mut self.mixed_catalog, &mut other.mixed_catalog);
+        other.costs.copy_missing_maintenance_from(&self.costs);
+        std::mem::swap(&mut self.costs, &mut other.costs);
+        self.costs
+            .advance_to(self.now_ns, self.policy.estimate_ttl_ns);
+        self.candidates =
+            std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * self.slots.len()));
+        *self.checkpoint_selections.borrow_mut() = None;
+        Ok(())
+    }
+
+    /// Defers unilateral early finishes and preemptions inside `refill_reservations` while ranks
+    /// execute lockstep DP-EP narrow cycles. Disabling coordinated preemption immediately runs
+    /// `refill_reservations` so any locally starved request transitions in Wide mode rather than
+    /// remaining ineligible without further completions.
+    #[cfg(feature = "server")]
+    pub(crate) fn set_coordinated_preemption(&mut self, enabled: bool) -> Result<()> {
+        let was_enabled = self.coordinated_preemption;
+        self.coordinated_preemption = enabled;
+        if was_enabled && !enabled {
+            self.refill_reservations()?;
+        }
+        Ok(())
+    }
+
+    /// Reclaims evictable unpinned snapshots into active growable decode reservations and reports
+    /// remaining shortfall that requires unanimous cross-rank early finish or preemption.
+    #[cfg(feature = "server")]
+    pub(crate) fn inspect_reservation_pressure(&mut self) -> Result<ReservationPressure> {
+        self.refill_reservations()?;
+        let mut pressure = ReservationPressure::default();
+        for slot in 0..self.slots.len() {
+            let Some(request) = self.slots[slot].request.as_ref() else {
+                continue;
+            };
+            if !request.growable_output
+                || request.preempted
+                || request.paused_for_park
+                || request.phase != RequestPhase::Decode
+                || self.fits_next_rounds(request)
+            {
+                continue;
+            }
+            let held = request.shared_pages.len()
+                + request.private_pages.len()
+                + request.reserved_pages.len();
+            let missing = self
+                .pages_through(request, request.scheduled_consumed + self.decode_horizon())
+                .saturating_sub(request.reserved_pages.len());
+            if held + missing <= self.limits.pages as usize {
+                if self.submissions.is_empty() || self.pending_page_count() < missing {
+                    pressure.starved = true;
+                }
+            } else if request.pending == 0 {
+                if slot >= REQUEST_LANES {
+                    return Err(crate::Error::execution(
+                        crate::ExecutionError::State,
+                        format!(
+                            "coordinated early finish slot {slot} exceeds {REQUEST_LANES}-slot narrow control mask"
+                        ),
+                    ));
+                }
+                pressure.finish_early_mask.insert(slot);
+            }
+        }
+        Ok(pressure)
+    }
+
+    /// Applies a fleet-agreed reservation-pressure action across identical DP-EP narrow slots.
+    /// Nonzero `finish_early_mask` bits finish those decoding slots without preemption; otherwise
+    /// `preempt_slot` records one preemption and parks the targeted slot via `finish_early`.
+    #[cfg(feature = "server")]
+    pub(crate) fn apply_coordinated_pressure(
+        &mut self,
+        finish_early_mask: LaneMask,
+        preempt_slot: Option<u32>,
+    ) -> Result<()> {
+        let decode_handle = |slots: &[Slot], slot: usize, action: &str| -> Result<RequestHandle> {
+            slots
+                .get(slot)
+                .and_then(|entry| entry.request.as_ref())
+                .filter(|request| {
+                    request.growable_output
+                        && !request.preempted
+                        && !request.paused_for_park
+                        && request.phase == RequestPhase::Decode
+                        && request.pending == 0
+                })
+                .map(|request| request.handle)
+                .ok_or_else(|| {
+                    crate::Error::execution(
+                        crate::ExecutionError::State,
+                        format!("coordinated {action} targeted non-decoding slot {slot}"),
+                    )
+                })
+        };
+        if !finish_early_mask.is_empty() {
+            for slot in finish_early_mask.iter() {
+                let handle = decode_handle(&self.slots, slot, "early finish")?;
+                self.finish_early(handle, false)?;
+            }
+            return Ok(());
+        }
+        if let Some(slot) = preempt_slot {
+            let handle = decode_handle(&self.slots, slot as usize, "preemption")?;
+            self.stats.preemptions += 1;
+            self.finish_early(handle, true)?;
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn export_locked_plan(&self, plan: &ScheduledPlan) -> LockedStepPlan {
+        LockedStepPlan {
+            kind: plan.step.kind,
+            batch_capacity: plan.step.batch_capacity,
+            token_capacity: plan.step.token_capacity,
+            packed_token_capacity: plan.step.packed_token_capacity,
+            draft_tokens: plan.step.draft_tokens,
+            lanes: plan
+                .step
+                .lanes
+                .iter()
+                .map(|lane| LockedStepLane {
+                    slot: lane.request.slot,
+                    start_position: lane.start_position,
+                    tokens: lane.tokens,
+                })
+                .collect(),
+            captures: plan
+                .checkpoint_plans
+                .iter()
+                .map(checkpoints::CapturePlan::to_locked)
+                .collect(),
+        }
+    }
+
+    /// Materializes a rank-0-authoritative [`LockedStepPlan`] against this rank's local live
+    /// request handles, epochs, and snapshot pool without re-running local cut/cost selection.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn materialize_locked_plan(&self, locked: &LockedStepPlan) -> Result<ScheduledPlan> {
+        if !self.submissions.is_empty() {
+            return Err("cannot materialize lockstep narrow plan with in-flight submissions".into());
+        }
+        if locked.lanes.is_empty() || locked.lanes.len() > locked.batch_capacity {
+            return Err("lockstep narrow plan has invalid lane count".into());
+        }
+        let key = cost::Key {
+            drafts: locked.draft_tokens,
+            kind: locked.kind,
+            batch: locked.batch_capacity,
+            tokens: locked.token_capacity,
+            prefill: 0,
+            packed: locked.packed_token_capacity,
+        };
+        let duration_ns = self
+            .costs
+            .duration_key(key)
+            .ok_or("lockstep narrow plan shape missing from active scheduler catalog")?;
+        let expected_kind = match locked.kind {
+            GraphKind::TerminalPrefill => GraphKind::Prefill,
+            other => other,
+        };
+        let mut lanes = Vec::with_capacity(locked.lanes.len());
+        let mut epochs = Vec::with_capacity(locked.lanes.len());
+        for entry in &locked.lanes {
+            let r = self
+                .slots
+                .get(entry.slot as usize)
+                .and_then(|s| s.request.as_ref())
+                .ok_or("dual-catalog narrow plan slot is not active on peer rank")?;
+            if !self.eligible(r) || self.request_kind(r) != Some(expected_kind) {
+                return Err(format!(
+                    "dual-catalog narrow plan diverged on slot {}: expected {expected_kind:?}, got {:?}",
+                    entry.slot,
+                    self.request_kind(r)
+                )
+                .into());
+            }
+            if r.scheduled_consumed != entry.start_position {
+                return Err(format!(
+                    "dual-catalog narrow plan position diverged on slot {}: expected {}, got {}",
+                    entry.slot, entry.start_position, r.scheduled_consumed
+                )
+                .into());
+            }
+            let through = entry
+                .start_position
+                .checked_add(entry.tokens as u64)
+                .ok_or("lockstep narrow plan token overflow")?;
+            if through > self.limits.max_sequence_tokens as u64
+                || self.pages_through(r, through) > r.reserved_pages.len()
+            {
+                return Err(format!(
+                    "dual-catalog narrow plan exceeds reserved bounds on slot {}",
+                    entry.slot
+                )
+                .into());
+            }
+            epochs.push(r.epoch);
+            lanes.push(ScheduledLane {
+                request: r.handle,
+                start_position: entry.start_position,
+                tokens: entry.tokens,
+            });
+        }
+        let step = ScheduledStep {
+            draft_tokens: locked.draft_tokens,
+            kind: locked.kind,
+            batch_capacity: locked.batch_capacity,
+            token_capacity: locked.token_capacity,
+            packed_token_capacity: locked.packed_token_capacity,
+            mixed: None,
+            lanes,
+            requires_feedback: true,
+        };
+        step.validate_mixed()?;
+        if matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && step.batch_capacity >= 2
+        {
+            let lane_limit = self.packed_prefill_query_limit(
+                step.kind,
+                step.batch_capacity,
+                step.token_capacity,
+                step.packed_token_capacity,
+            );
+            if step.lanes.iter().any(|lane| lane.tokens > lane_limit) {
+                return Err("lockstep narrow packed prefill lane exceeds per-request query limit".into());
+            }
+        }
+        let checkpoint_plans = self.requote_locked_captures(&step, &locked.captures)?;
+        let mut plan = ScheduledPlan {
+            owner: self.plan_owner.clone(),
+            step,
+            epochs,
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: self.selected_cost(key),
+            checkpoint_plans,
+        };
+        plan.step.requires_feedback = self.plan_requires_feedback(&plan);
+        Ok(plan)
+    }
+
     pub fn estimated_duration_ns(&self, step: &ScheduledStep) -> Option<u64> {
         self.costs.get(step)
+    }
+
+    pub fn speculative_duration_ns(
+        &self,
+        batch_capacity: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+    ) -> Option<u64> {
+        self.costs.duration_key(cost::Key {
+            drafts: draft_tokens,
+            kind: GraphKind::Speculative,
+            batch: batch_capacity,
+            tokens: token_capacity,
+            prefill: 0,
+            packed: packed_token_capacity,
+        })
     }
 
     pub fn observe_execution(
@@ -1672,7 +2250,7 @@ impl RequestScheduler {
             pages.append(&mut request.reserved_pages);
             request.reserved_pages = pages;
             let request = self.slots[slot].request.as_ref().unwrap();
-            if self.fits_next_rounds(request) {
+            if self.fits_next_rounds(request) || self.coordinated_preemption {
                 continue;
             }
             let held = request.shared_pages.len()
@@ -1697,12 +2275,9 @@ impl RequestScheduler {
         Ok(())
     }
 
-    /// Finishes the newest growable decoder without work in flight through its terminal
-    /// checkpoint, when backing allows one, so its pages return to the cache or the free
-    /// list. The runtime readmits the request's history instead of completing it.
-    fn preempt_newest(&mut self) -> Result<()> {
-        let victim = self
-            .slots
+    /// Slot index of the newest growable decoder without work in flight eligible for preemption.
+    pub(crate) fn newest_preemptable_decode_slot(&self) -> Option<u32> {
+        self.slots
             .iter()
             .filter_map(|slot| slot.request.as_ref())
             .filter(|request| {
@@ -1713,10 +2288,17 @@ impl RequestScheduler {
                     && request.pending == 0
             })
             .max_by_key(|request| request.admission_order)
-            .map(|request| request.handle);
-        let Some(handle) = victim else {
+            .map(|request| request.handle.slot)
+    }
+
+    /// Finishes the newest growable decoder without work in flight through its terminal
+    /// checkpoint, when backing allows one, so its pages return to the cache or the free
+    /// list. The runtime readmits the request's history instead of completing it.
+    fn preempt_newest(&mut self) -> Result<()> {
+        let Some(slot) = self.newest_preemptable_decode_slot() else {
             return Ok(());
         };
+        let handle = self.slots[slot as usize].request.as_ref().unwrap().handle;
         self.stats.preemptions += 1;
         self.finish_early(handle, true)
     }
@@ -1853,6 +2435,28 @@ impl RequestScheduler {
     #[cfg(feature = "server")]
     pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
         plan.lookup = self.cache.lookup(&plan.history)?;
+        Ok(())
+    }
+
+    /// Returns all ready GPU checkpoint consumed-token lengths matching `plan`'s history,
+    /// sorted ascending with no duplicates.
+    #[cfg(feature = "server")]
+    pub(crate) fn matching_prefix_lengths_for_plan(&self, plan: &AdmissionPlan) -> Result<Vec<u64>> {
+        if !plan.has_prefix_hit() {
+            return Ok(Vec::new());
+        }
+        self.cache.matching_prefix_lengths(&plan.history)
+    }
+
+    /// Retargets `plan`'s GPU lookup to an exact agreed resident checkpoint length, or clears
+    /// the lookup when `consumed_tokens == 0` or no ready checkpoint exists at that length.
+    #[cfg(feature = "server")]
+    pub(crate) fn retarget_admission_plan_prefix(
+        &self,
+        plan: &mut AdmissionPlan,
+        consumed_tokens: u64,
+    ) -> Result<()> {
+        plan.lookup = self.cache.lookup_at(&plan.history, consumed_tokens)?;
         Ok(())
     }
 
@@ -2106,6 +2710,7 @@ impl RequestScheduler {
             preempted: false,
             paused_for_park: false,
             admission_order: self.admissions,
+            fresh_admission,
             core_parameters,
         });
         self.admissions += 1;
@@ -2222,6 +2827,9 @@ impl RequestScheduler {
             self.stats.host_hits += 1;
             self.stats.host_reused_tokens += reused;
         }
+        if self.rebind_waiting_prefills_to_checkpoint(id)? > 0 {
+            self.refill_reservations()?;
+        }
         Ok(Vec::new())
     }
 
@@ -2336,16 +2944,178 @@ impl RequestScheduler {
         self.publications.push(id);
     }
 
-    fn apply_completion(&mut self, update: CompletionUpdate) {
+    fn apply_completion(&mut self, update: CompletionUpdate) -> Vec<CheckpointId> {
         self.stats.snapshot_publications += update.published.len() as u64;
         // Boundary and terminal captures publish already ready, so deferral is decided there.
-        for id in update.published {
+        for &id in &update.published {
             self.record_publication(id);
         }
         self.free_pages.extend(update.reusable.pages);
         for snapshot in update.reusable.snapshots {
             self.release_snapshot(snapshot);
         }
+        update.published
+    }
+
+    /// Rebinds already-admitted, unstarted waiting requests in `self.slots` whose
+    /// prompt prefix matches a newly GPU-ready checkpoint `id` deeper than their
+    /// current prefix.
+    ///
+    /// When a cold burst of sessions sharing a common prefix (for example a shared
+    /// system prompt or tool schema) is admitted before the first session publishes
+    /// its prefix checkpoint, every follower would otherwise sit in `self.slots`
+    /// with `prefix = None` and recompute the full shared prefix from token 0.
+    /// Rebinding unstarted followers (`consumed_tokens == prefix_tokens`,
+    /// `scheduled_consumed == prefix_tokens`, `private_pages.is_empty()`, `pending == 0`)
+    /// immediately transitions them to `RequestPhase::Restore`, releases their excess
+    /// reserved KV pages back to `self.free_pages`, and preserves exact
+    /// `prefill + cached == prompt` accounting with zero wasted GPU work.
+    ///
+    /// Disabled while `coordinated_preemption` (Narrow DP-EP lockstep mode) is active
+    /// because rank-local snapshot retention can legitimately differ across ranks after
+    /// Wide-to-Narrow transitions and must not diverge slot phases across peers.
+    fn rebind_waiting_prefills_to_checkpoint(&mut self, id: CheckpointId) -> Result<usize> {
+        if self.coordinated_preemption {
+            return Ok(0);
+        }
+        let checkpoint = match self.cache.checkpoint(id) {
+            Ok(cp) => cp,
+            Err(_) => return Ok(0),
+        };
+        if !checkpoint.ready() {
+            return Ok(0);
+        }
+        let key = checkpoint.prefix();
+        let new_consumed = key.consumed_tokens;
+        if new_consumed == 0 {
+            return Ok(0);
+        }
+        let snapshot = checkpoint.snapshot();
+        let page_tokens = self.capabilities.page_tokens as u64;
+
+        let mut matching_slots: Vec<usize> = Vec::new();
+        for (slot_idx, entry) in self.slots.iter().enumerate() {
+            let Some(request) = entry.request.as_ref() else {
+                continue;
+            };
+            if !request.fresh_admission
+                || !matches!(
+                    request.phase,
+                    RequestPhase::Initialize | RequestPhase::Prefill | RequestPhase::Restore
+                )
+            {
+                continue;
+            }
+            if request.pending > 0
+                || request.last_use > self.completed
+                || request.prompt_logprobs
+                || request.error_code.is_some()
+                || request.preempted
+                || request.paused_for_park
+                || request.deferred_prefill
+                || request.window_restore
+                || request.window_snapshot.is_some()
+                || request.terminal_snapshot.is_some()
+                || request.message_snapshot.is_some()
+                || request.prompt_snapshot.is_some()
+                || request.boundary_capture.is_some()
+                || request.checkpoint_capture.is_some()
+                || request.anchor_guard.is_some()
+                || request.conditioned_features.is_some()
+                || !request.conditioned_windows.is_empty()
+                || request.image_slot.is_some()
+                || !request.vision_patches.is_empty()
+                || !request.private_pages.is_empty()
+                || request.consumed_tokens != request.prefix_tokens
+                || request.scheduled_consumed != request.prefix_tokens
+            {
+                continue;
+            }
+            // Only rebind strict prefixes (`new_consumed < prompt_tokens`) that save at least
+            // one full KV page (`page_tokens`), so we never pay a GPU state-restore copy for
+            // sub-page crumbs or turn a single-chunk full-prompt prefill into Restore + Resume.
+            if new_consumed <= request.prefix_tokens
+                || new_consumed >= request.prompt_tokens as u64
+                || new_consumed / page_tokens <= request.prefix_tokens / page_tokens
+            {
+                continue;
+            }
+            if request.prefill_spans.iter().any(|span| {
+                span.start < new_consumed as usize && (new_consumed as usize) < span.end
+            }) {
+                continue;
+            }
+            if request.history.key_at(new_consumed) != Some(key) {
+                continue;
+            }
+            let new_reserved = self.admission_pages(
+                request.prompt_tokens,
+                request.max_new_tokens,
+                request.growable_output,
+                new_consumed,
+            );
+            if new_reserved > request.reserved_pages.len()
+                || new_reserved + (new_consumed / page_tokens) as usize > self.limits.pages as usize
+            {
+                continue;
+            }
+            matching_slots.push(slot_idx);
+        }
+        if matching_slots.is_empty() {
+            return Ok(0);
+        }
+        let shared_pages = self.cache.page_chain(id)?;
+        let mut rebound = 0usize;
+        for slot_idx in matching_slots {
+            let Some(request) = self.slots[slot_idx].request.as_ref() else {
+                continue;
+            };
+            let old_prefix = request.prefix;
+            let old_consumed = request.prefix_tokens;
+            let old_inbound = request.inbound_reused_tokens;
+            let demand_epoch = request.checkpoints.demand_epoch;
+            let prompt_tokens = request.prompt_tokens;
+            let new_reserved = self.admission_pages(
+                request.prompt_tokens,
+                request.max_new_tokens,
+                request.growable_output,
+                new_consumed,
+            );
+            self.cache.pin(id)?;
+            if let Some(old_id) = old_prefix {
+                self.cache.unpin(old_id)?;
+            }
+            self.cache.touch_hit(id, demand_epoch)?;
+
+            let request = self.slots[slot_idx].request.as_mut().unwrap();
+            let excess = request.reserved_pages.len().saturating_sub(new_reserved);
+            for _ in 0..excess {
+                if let Some(page) = request.reserved_pages.pop() {
+                    self.free_pages.insert(page);
+                }
+            }
+            request.phase = RequestPhase::Restore;
+            request.prefix = Some(id);
+            request.prefix_tokens = new_consumed;
+            request.prefix_snapshot = Some(snapshot);
+            request.shared_pages = shared_pages.clone();
+            request.consumed_tokens = new_consumed;
+            request.scheduled_consumed = new_consumed;
+            request.admission_reused_tokens = new_consumed;
+            request.checkpoints = CheckpointAccounting::for_epoch(
+                demand_epoch,
+                new_consumed as usize,
+                prompt_tokens,
+            );
+            request.epoch = request.epoch.wrapping_add(1);
+
+            let newly_hit = old_prefix.is_none() && old_inbound == 0;
+            let reused_delta = new_consumed.saturating_sub(old_consumed);
+            self.stats.cache_hits += u64::from(newly_hit);
+            self.stats.reused_tokens += reused_delta;
+            rebound += 1;
+        }
+        Ok(rebound)
     }
 
     /// Pins a GPU-ready checkpoint for the worker's copy-out; eviction and
@@ -2691,11 +3461,270 @@ impl RequestScheduler {
     }
 
     fn speculative_tokens(&self, request: &LiveRequest, width: usize) -> usize {
+        self.speculative_tokens_with_grammar(request, width, 0)
+    }
+
+    pub(super) fn speculative_tokens_with_grammar(
+        &self,
+        request: &LiveRequest,
+        width: usize,
+        grammar_width: usize,
+    ) -> usize {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.grammar_constrained { 1 } else { width };
+        let proposal = if request.grammar_constrained {
+            grammar_width.max(1)
+        } else {
+            width
+        };
         width.min(context).min(output).min(proposal)
+    }
+
+    pub(super) fn speculative_tokens_for_shape(
+        &self,
+        request: &LiveRequest,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        let grammar_width = self.packed_grammar_width_for_shape(batch, drafts, width, packed);
+        self.speculative_tokens_with_grammar(
+            request,
+            width.min(drafts.saturating_add(1)),
+            grammar_width,
+        )
+    }
+
+    fn grammar_token_cap_for_shape(
+        &self,
+        request: &LiveRequest,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+        packed: usize,
+    ) -> usize {
+        if request.grammar_constrained {
+            self.packed_grammar_width_for_shape(batch, drafts, width, packed)
+                .max(1)
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Promotes any reserved KV pages required for `plan`'s token horizon into each
+    /// active request's live page table before a non-committing split proposal phase runs.
+    /// Updates `plan`'s frozen epochs for lanes whose reservations were promoted so the
+    /// subsequent [`Self::commit`] for the paired verification phase succeeds with zero
+    /// remaining unpromoted pages.
+    pub fn prepare_step_pages(&mut self, plan: &mut ScheduledPlan) -> Result<()> {
+        if !Arc::ptr_eq(&plan.owner, &self.plan_owner) {
+            return Err("execution plan belongs to another scheduler".into());
+        }
+        let mut needed = Vec::with_capacity(plan.step.lanes.len());
+        for (row, (lane, epoch)) in plan.step.lanes.iter().zip(&plan.epochs).enumerate() {
+            let request = self.request(lane.request)?;
+            if request.epoch != *epoch {
+                return Err("execution plan has stale request state".into());
+            }
+            let through = lane
+                .start_position
+                .checked_add(lane.tokens as u64)
+                .ok_or("consumed token overflow")?;
+            if through > self.limits.max_sequence_tokens as u64 {
+                return Err("scheduled request exceeds sequence capacity".into());
+            }
+            let pages = self.pages_through(request, through);
+            if pages > request.reserved_pages.len() {
+                return Err("scheduled step exceeds the request's reserved page budget".into());
+            }
+            if pages > 0 {
+                needed.push((row, lane.request, pages));
+            }
+        }
+        for (row, handle, pages) in needed {
+            let request = self.request_mut(handle)?;
+            for _ in 0..pages {
+                let page = request.reserved_pages.pop().unwrap();
+                request.private_pages.push(page);
+            }
+            plan.epochs[row] = request.epoch;
+        }
+        Ok(())
+    }
+
+    /// Retargets a planned speculative step to a phase-2 split verification graph shape
+    /// chosen after inspecting phase-1 proposal confidence.
+    pub fn retarget_split_verify(
+        &self,
+        plan: &ScheduledPlan,
+        batch_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+    ) -> Result<ScheduledPlan> {
+        self.retarget_split_verify_inner(
+            plan,
+            batch_capacity,
+            draft_tokens,
+            packed_token_capacity,
+            None,
+        )
+    }
+
+    /// Retargets a planned speculative step to a phase-2 split verification graph shape using
+    /// fleet-agreed per-lane token lengths broadcast across lockstep Narrow DP-EP ranks,
+    /// avoiding rank-local timing/cost recomputation under host prefix allocation.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn retarget_split_verify_locked(
+        &self,
+        plan: &ScheduledPlan,
+        batch_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+        agreed_lane_tokens: &[usize],
+    ) -> Result<ScheduledPlan> {
+        self.retarget_split_verify_inner(
+            plan,
+            batch_capacity,
+            draft_tokens,
+            packed_token_capacity,
+            Some(agreed_lane_tokens),
+        )
+    }
+
+    fn retarget_split_verify_inner(
+        &self,
+        plan: &ScheduledPlan,
+        batch_capacity: usize,
+        draft_tokens: usize,
+        packed_token_capacity: usize,
+        agreed_lane_tokens: Option<&[usize]>,
+    ) -> Result<ScheduledPlan> {
+        if !Arc::ptr_eq(&plan.owner, &self.plan_owner) {
+            return Err("execution plan belongs to another scheduler".into());
+        }
+        if plan.step.kind != GraphKind::Speculative || plan.step.token_capacity <= 1 {
+            return Err("split verification retarget requires a speculative step".into());
+        }
+        if plan.step.lanes.is_empty() || plan.step.lanes.len() > batch_capacity {
+            return Err("split verification batch capacity does not cover planned lanes".into());
+        }
+        let mut step = plan.step.clone();
+        step.batch_capacity = batch_capacity;
+        step.draft_tokens = draft_tokens;
+        step.packed_token_capacity = packed_token_capacity;
+        step.requires_feedback = true;
+        let max_lane_tokens = step.token_capacity.min(draft_tokens.saturating_add(1));
+        let gpu_alloc = self.gpu_prefix_allocation(
+            batch_capacity,
+            draft_tokens,
+            step.token_capacity,
+            packed_token_capacity,
+        );
+        if let Some(agreed_lengths) = agreed_lane_tokens {
+            if agreed_lengths.len() != step.lanes.len() {
+                return Err(
+                    "agreed split verification lane length count differs from planned lanes".into(),
+                );
+            }
+            for (lane, &agreed) in step.lanes.iter_mut().zip(agreed_lengths) {
+                let request = self.request(lane.request)?;
+                let grammar_cap = self.grammar_token_cap_for_shape(
+                    request,
+                    batch_capacity,
+                    draft_tokens,
+                    step.token_capacity,
+                    packed_token_capacity,
+                );
+                let ceiling = lane.tokens.min(max_lane_tokens).min(grammar_cap);
+                if agreed == 0 || agreed > ceiling {
+                    return Err(
+                        "agreed split verification lane length exceeds planned bounds".into(),
+                    );
+                }
+                lane.tokens = agreed;
+            }
+            if !gpu_alloc {
+                let total = step
+                    .lanes
+                    .iter()
+                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))
+                    .ok_or("agreed split verification lane length sum overflow")?;
+                if total > packed_token_capacity {
+                    return Err(
+                        "agreed split verification lane lengths exceed packed token capacity"
+                            .into(),
+                    );
+                }
+            }
+        } else {
+            for lane in &mut step.lanes {
+                let request = self.request(lane.request)?;
+                let grammar_cap = self.grammar_token_cap_for_shape(
+                    request,
+                    batch_capacity,
+                    draft_tokens,
+                    step.token_capacity,
+                    packed_token_capacity,
+                );
+                lane.tokens = lane.tokens.min(max_lane_tokens).min(grammar_cap).max(1);
+            }
+            if !gpu_alloc {
+                let mut mask = LaneMask::EMPTY;
+                for lane in &step.lanes {
+                    mask.insert(lane.request.slot as usize);
+                }
+                let lengths = self.round_lengths_optimistic(
+                    mask,
+                    batch_capacity,
+                    draft_tokens,
+                    step.token_capacity,
+                    packed_token_capacity,
+                    false,
+                );
+                for lane in &mut step.lanes {
+                    let request = self.request(lane.request)?;
+                    let grammar_cap = self.grammar_token_cap_for_shape(
+                        request,
+                        batch_capacity,
+                        draft_tokens,
+                        step.token_capacity,
+                        packed_token_capacity,
+                    );
+                    lane.tokens = lane
+                        .tokens
+                        .min(lengths[lane.request.slot as usize])
+                        .min(max_lane_tokens)
+                        .min(grammar_cap)
+                        .max(1);
+                }
+            }
+        }
+        step.validate_mixed()?;
+        let old_key = cost::Key::from_step(&plan.step);
+        let new_key = cost::Key::from_step(&step);
+        let duration_ns = self
+            .costs
+            .duration_key(new_key)
+            .ok_or("split verification shape is absent from the prepared graph catalog")?;
+        let origin = if new_key == old_key {
+            plan.origin
+        } else {
+            PlanOrigin::Ordinary
+        };
+        Ok(ScheduledPlan {
+            owner: plan.owner.clone(),
+            step,
+            epochs: plan.epochs.clone(),
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: plan.selection_value_rate,
+            selection_log_scale: plan.selection_log_scale,
+            origin,
+            selected_cost: self.selected_cost(new_key),
+            checkpoint_plans: plan.checkpoint_plans.clone(),
+            cold_seed_prefill: plan.cold_seed_prefill,
+        })
     }
 
     /// Records resource use before enqueueing the matching GPU operation.
@@ -2706,6 +3735,19 @@ impl RequestScheduler {
         }
         let step = &plan.step;
         step.validate_mixed()?;
+        if matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && step.batch_capacity >= 2
+        {
+            let lane_limit = self.packed_prefill_query_limit(
+                step.kind,
+                step.batch_capacity,
+                step.token_capacity,
+                step.packed_token_capacity,
+            );
+            if step.lanes.iter().any(|lane| lane.tokens > lane_limit) {
+                return Err("packed prefill lane exceeds per-request query limit".into());
+            }
+        }
         if fence <= self.submitted || fence.0 > i64::MAX as u64 {
             return Err("submission fences must increase within int64 range".into());
         }
@@ -2769,16 +3811,17 @@ impl RequestScheduler {
         }
         let expected_lengths = (step.kind == GraphKind::Speculative && self.gpu_prefix_allocation(step.batch_capacity,
             step.draft_tokens, step.token_capacity, step.packed_token_capacity)).then(|| {
-            let mask = step.lanes.iter().fold(0, |mask, lane| mask | 1 << lane.request.slot);
+            let mask: LaneMask = step.lanes.iter().map(|lane| lane.request.slot as usize).collect();
             self.estimated_round_lengths(mask, step.batch_capacity, step.draft_tokens, step.token_capacity, step.packed_token_capacity, false)
         });
-        let expected_tokens = std::array::from_fn(|slot| step.lanes.iter().enumerate()
-            .find(|(_, lane)| lane.request.slot as usize == slot).map_or(0.0, |(row, lane)| {
-                if step.lane_kind(row) == GraphKind::Speculative {
-                    self.expected_speculative_tokens(self.request(lane.request).unwrap(), expected_lengths.as_ref().map_or(lane.tokens, |lengths| lengths[slot]))
-                } else if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume) { 1.0 }
-                else if step.lane_kind(row).is_prefill() { lane.tokens as f64 } else { 0.0 }
-            }));
+        let mut expected_tokens = vec![0.0; self.slots.len()];
+        for (row, lane) in step.lanes.iter().enumerate() {
+            let slot = lane.request.slot as usize;
+            expected_tokens[slot] = if step.lane_kind(row) == GraphKind::Speculative {
+                self.expected_speculative_tokens(self.request(lane.request).unwrap(), expected_lengths.as_ref().map_or(lane.tokens, |lengths| lengths[slot]))
+            } else if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume) { 1.0 }
+            else if step.lane_kind(row).is_prefill() { lane.tokens as f64 } else { 0.0 };
+        }
         let participants = self.service_participants();
         let submitted_timing = SubmittedTiming {
             retained_ns: plan.selected_cost.retained_ns,
@@ -3069,7 +4112,7 @@ impl RequestScheduler {
         let collect_calibration = confidence.is_some() && gpu_confidence;
         let mut population = Vec::new();
         let mut calibration = Vec::new();
-        let mut useful_tokens = [0u64; REQUEST_LANES];
+        let mut useful_tokens = vec![0u64; self.slots.len()];
         let mut generated = Vec::new();
         let mut boundaries = Vec::new();
         let mut captures = Vec::new();
@@ -3215,6 +4258,8 @@ impl RequestScheduler {
                 if request.consumed_tokens > request.prefix_tokens
                     && request.error_code.is_none()
                     && !request.deferred_prefill
+                    && !(request.preserve_message_anchor
+                        && request.consumed_tokens > request.prompt_tokens as u64)
                 {
                     RequestPhase::Snapshot
                 } else {
@@ -3437,12 +4482,17 @@ impl RequestScheduler {
         } else {
             capture.resume
         };
+        if let PublishResult::Created { id, ready: true } | PublishResult::Existing { id, ready: true } =
+            result
+        {
+            let _ = self.rebind_waiting_prefills_to_checkpoint(id)?;
+        }
         Ok(())
     }
 
     fn advance_retirement(&mut self, fence: Fence) -> Result<()> {
         let update = self.cache.advance_completed(fence)?;
-        self.apply_completion(update);
+        let became_ready = self.apply_completion(update);
         self.completed = fence;
         let mut waiting = Vec::new();
         for retired in std::mem::take(&mut self.retired) {
@@ -3460,6 +4510,9 @@ impl RequestScheduler {
             }
         }
         self.retired = waiting;
+        for id in became_ready {
+            let _ = self.rebind_waiting_prefills_to_checkpoint(id)?;
+        }
         Ok(())
     }
 
@@ -3665,6 +4718,13 @@ impl RequestScheduler {
             through: request.last_use,
         });
         self.advance_retirement(self.completed)?;
+        if let Some(
+            PublishResult::Created { id, ready: true }
+            | PublishResult::Existing { id, ready: true },
+        ) = result
+        {
+            let _ = self.rebind_waiting_prefills_to_checkpoint(id)?;
+        }
         self.refill_reservations()?;
         Ok(result.map(PublishResult::id).or(request.prefix))
     }
@@ -3676,6 +4736,8 @@ mod cache_memory;
 mod boundary_tests;
 #[cfg(test)]
 mod checkpoint_lifecycle_tests;
+#[cfg(test)]
+mod dp_ep_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
