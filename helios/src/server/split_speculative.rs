@@ -38,8 +38,14 @@ const SLOT_CAL_DECAY: f64 = 31.0 / 32.0;
 const LOCAL_RATE_DECAY: f64 = 63.0 / 64.0;
 const TIME_WINDOW_CAP: f64 = 64.0;
 const CAL_FACTOR_MIN: f64 = 0.10;
-const CAL_FACTOR_MAX: f64 = 1.50;
-const SLOT_PRIOR_WEIGHT: f64 = 2.0;
+/// Upper bound on cumulative per-depth survival calibration (`actual / predicted`).
+/// Must allow correcting deep-draft (`d = 3..6`) independent confidence products on
+/// deterministic agent tool-call/code tokens where actual survival exceeds `1.5x` raw
+/// `prod(conf_i)`; every calibrated probability stays monotonically clamped in `[0.0, 1.0]`.
+const CAL_FACTOR_MAX: f64 = 4.00;
+/// Prior weight anchoring a cold slot's depth estimate 100% to `pop_factor` (with
+/// `SlotCalibration::depths` initialized to `DecayedRatio::ZERO` instead of `(1.0, 1.0)`).
+const SLOT_PRIOR_WEIGHT: f64 = 3.0;
 const CONF_PRIOR_INIT: f64 = 0.65;
 const CONF_PRIOR_MIN: f64 = 0.05;
 const CONF_PRIOR_MAX: f64 = 0.99;
@@ -49,6 +55,15 @@ const COND_CONF_BINS: usize = 4;
 /// Prior weight anchoring a cold `(depth, prev_bin)` conditional transition cell toward the
 /// unconditional depth mean `conf_prior[depth]`.
 const COND_PRIOR_WEIGHT: f64 = 4.0;
+/// Steady scheduled exploitation rounds per ladder between strictly causal stalest-rung
+/// timing/survival refreshes.
+const LOCAL_SPLIT_REFRESH_INTERVAL_STEPS: u64 = 64;
+/// Maximum exponential refresh backoff shift (`1 << 3 = 8x`, up to `512` steady rounds
+/// for heavily dominated rungs).
+const LOCAL_SPLIT_MAX_REFRESH_BACKOFF_SHIFT: u8 = 3;
+/// A rung whose steady realized throughput (`tokens / us`) stays below this fraction of the
+/// ladder's best calibrated rung rate backs off its periodic refresh interval exponentially.
+const LOCAL_SPLIT_DOMINATED_RUNG_RATE_RATIO: f64 = 0.85;
 
 #[inline]
 fn conf_bin(conf: f64) -> usize {
@@ -102,6 +117,12 @@ impl Default for DecayedRatio {
 }
 
 impl DecayedRatio {
+    const ZERO: Self = Self {
+        actual: 0.0,
+        predicted: 0.0,
+        weight: 0.0,
+    };
+
     fn observe(&mut self, actual: f64, predicted: f64, decay: f64) {
         self.actual = self.actual * decay + actual;
         self.predicted = self.predicted * decay + predicted;
@@ -290,6 +311,21 @@ pub(crate) struct SplitDepthController {
     slots: Vec<Option<SlotCalibration>>,
     round_us: BTreeMap<(bool, usize, usize, usize, usize), RunningTime>,
     rates: BTreeMap<(bool, usize, usize, usize), LocalRateEstimate>,
+    /// EWMA of active submitted lanes on steady rounds per ladder, used to scale `lambda`
+    /// proportionally on partial cohorts sharing a padded verify graph.
+    avg_lanes: BTreeMap<(bool, usize, usize, usize), RunningTime>,
+    /// Total steady observed rounds per ladder for causal rung refresh age.
+    ladder_steps: BTreeMap<(bool, usize, usize, usize), u64>,
+    /// Steady scheduled exploitation choices since the last refresh tick per ladder.
+    steps_since_refresh: BTreeMap<(bool, usize, usize, usize), u64>,
+    /// Most recently issued periodic refresh packed capacity waiting for a steady outcome.
+    pending_refresh: BTreeMap<(bool, usize, usize, usize), usize>,
+    /// Last steady `ladder_steps` index at which `(ladder, packed)` was observed.
+    rung_last_step: BTreeMap<(bool, usize, usize, usize, usize), u64>,
+    /// Per-rung steady realized throughput (`tokens / us`) for dominated-rung backoff.
+    rung_rates: BTreeMap<(bool, usize, usize, usize, usize), LocalRateEstimate>,
+    /// Per-rung exponential refresh backoff shift (`0..=3`).
+    rung_backoff: BTreeMap<(bool, usize, usize, usize, usize), u8>,
 }
 
 impl Default for SplitDepthController {
@@ -303,6 +339,13 @@ impl Default for SplitDepthController {
             slots: Vec::new(),
             round_us: BTreeMap::new(),
             rates: BTreeMap::new(),
+            avg_lanes: BTreeMap::new(),
+            ladder_steps: BTreeMap::new(),
+            steps_since_refresh: BTreeMap::new(),
+            pending_refresh: BTreeMap::new(),
+            rung_last_step: BTreeMap::new(),
+            rung_rates: BTreeMap::new(),
+            rung_backoff: BTreeMap::new(),
         }
     }
 }
@@ -457,15 +500,70 @@ impl SplitDepthController {
         draft_tokens: usize,
         lane_count: usize,
     ) -> f64 {
-        if let Some(rate) = self
-            .rates
-            .get(&(is_narrow, batch, token_capacity, draft_tokens))
-        {
-            return rate.rate();
+        let key = (is_narrow, batch, token_capacity, draft_tokens);
+        if let Some(rate) = self.rates.get(&key) {
+            let base = rate.rate();
+            if lane_count > 0
+                && let Some(avg) = self.avg_lanes.get(&key).filter(|t| t.samples > 0)
+            {
+                let scale = (lane_count as f64 / avg.mean_us.max(1.0)).clamp(0.25, 4.0);
+                return (base * scale).max(1e-6);
+            }
+            return base;
         }
         let approx_tok = (lane_count.max(1) as f64) * 3.5;
         let approx_us = 4_500.0 + 1_200.0 * (lane_count.max(1) as f64);
         approx_tok / approx_us
+    }
+
+    fn best_rung_rate(
+        &self,
+        is_narrow: bool,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        candidates: &[&SplitVerifyEntry],
+    ) -> f64 {
+        candidates
+            .iter()
+            .filter_map(|c| {
+                self.rung_rates.get(&(
+                    is_narrow,
+                    batch,
+                    token_capacity,
+                    draft_tokens,
+                    c.packed_token_capacity,
+                ))
+            })
+            .filter(|r| r.micros > 1.0)
+            .map(|r| r.rate())
+            .fold(0.0f64, f64::max)
+    }
+
+    fn effective_backoff_shift(
+        &self,
+        is_narrow: bool,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        packed: usize,
+        best_rate: f64,
+    ) -> u8 {
+        let key = (is_narrow, batch, token_capacity, draft_tokens, packed);
+        let shift = self.rung_backoff.get(&key).copied().unwrap_or(0);
+        if shift == 0 || best_rate <= 0.0 {
+            return 0;
+        }
+        if self
+            .rung_rates
+            .get(&key)
+            .filter(|r| r.micros > 1.0)
+            .is_some_and(|r| r.rate() < LOCAL_SPLIT_DOMINATED_RUNG_RATE_RATIO * best_rate)
+        {
+            shift.min(LOCAL_SPLIT_MAX_REFRESH_BACKOFF_SHIFT)
+        } else {
+            0
+        }
     }
 
     /// Computes this rank's strictly causal expected-token vector `expected_at[u]` and
@@ -763,7 +861,7 @@ impl SplitDepthController {
         }
         // World election skips non-final rungs below `max_r(first_draft_floor)`, so skipping
         // lookahead below this rank's `first_draft_floor` preserves bit-exact fleet decisions.
-        let (_, delta_e) =
+        let (expected_at, delta_e) =
             self.causal_rung_matrix_with_floor(lanes, packeds_slice, first_draft_floor);
         let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
         let rung_count = packeds_slice.len();
@@ -779,8 +877,136 @@ impl SplitDepthController {
             first_draft_floor,
             rung_count,
             packeds,
+            expected_at,
             delta_e,
         }
+    }
+
+    /// Stateful wrapper around [`Self::choose_verify_entry_causal`] for live Narrow / single-rank
+    /// split execution that periodically refreshes the stalest due eligible rung BEFORE
+    /// inspecting round `t`'s draft confidences (strictly `\mathcal{F}_{t-1}`-measurable,
+    /// matching `DpEpSplitWorldController`).
+    pub(crate) fn choose_verify_entry_causal_scheduled<'a>(
+        &mut self,
+        ladder: &'a SplitLadder,
+        lanes: &[SplitLaneInput<'_>],
+        max_budget: usize,
+    ) -> &'a SplitVerifyEntry {
+        debug_assert!(!ladder.verifiers.is_empty());
+        let eligible: Vec<&SplitVerifyEntry> = ladder
+            .verifiers
+            .iter()
+            .filter(|entry| entry.packed_token_capacity <= max_budget)
+            .collect();
+        let mut candidates = if eligible.is_empty() {
+            vec![&ladder.verifiers[0]]
+        } else {
+            eligible
+        };
+        candidates.truncate(MAX_DP_EP_SPLIT_RUNGS);
+        let live = lanes.len();
+        if candidates.len() > 1 && live > 0 {
+            let total_ceiling: usize = lanes
+                .iter()
+                .fold(0usize, |acc, l| acc.saturating_add(l.ceiling.max(1)));
+            let all_measured = candidates.iter().enumerate().all(|(index, cand)| {
+                let prev_covers =
+                    index > 0 && candidates[index - 1].packed_token_capacity >= total_ceiling;
+                prev_covers
+                    || self
+                        .round_us
+                        .get(&(
+                            ladder.is_narrow,
+                            ladder.batch_capacity,
+                            ladder.token_capacity,
+                            ladder.draft_tokens,
+                            cand.packed_token_capacity,
+                        ))
+                        .is_some_and(|t| t.samples >= SPLIT_COST_PROBE_SAMPLES)
+            });
+            if all_measured && total_ceiling > candidates[0].packed_token_capacity {
+                let ladder_key = (
+                    ladder.is_narrow,
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    ladder.draft_tokens,
+                );
+                let counter = self.steps_since_refresh.entry(ladder_key).or_insert(0);
+                *counter = counter.saturating_add(1);
+                if *counter >= LOCAL_SPLIT_REFRESH_INTERVAL_STEPS {
+                    *counter = 0;
+                    let step_key = self.ladder_steps.get(&ladder_key).copied().unwrap_or(0);
+                    let best_rate = self.best_rung_rate(
+                        ladder.is_narrow,
+                        ladder.batch_capacity,
+                        ladder.token_capacity,
+                        ladder.draft_tokens,
+                        &candidates,
+                    );
+                    let mut stalest_overall: Option<(usize, u64, usize, u8, u64)> = None;
+                    let mut stalest_due: Option<(usize, u64, usize)> = None;
+                    for (index, cand) in candidates.iter().enumerate() {
+                        let prev_covers = index > 0
+                            && candidates[index - 1].packed_token_capacity >= total_ceiling;
+                        if prev_covers {
+                            continue;
+                        }
+                        let p = cand.packed_token_capacity;
+                        let rkey = (
+                            ladder.is_narrow,
+                            ladder.batch_capacity,
+                            ladder.token_capacity,
+                            ladder.draft_tokens,
+                            p,
+                        );
+                        let last = self.rung_last_step.get(&rkey).copied().unwrap_or(0);
+                        let shift = self.effective_backoff_shift(
+                            ladder.is_narrow,
+                            ladder.batch_capacity,
+                            ladder.token_capacity,
+                            ladder.draft_tokens,
+                            p,
+                            best_rate,
+                        );
+                        if shift == 0
+                            && self.rung_backoff.get(&rkey).copied().unwrap_or(0) != 0
+                        {
+                            self.rung_backoff.insert(rkey, 0);
+                        }
+                        let age = step_key.saturating_sub(last);
+                        let interval = LOCAL_SPLIT_REFRESH_INTERVAL_STEPS << shift;
+                        if stalest_overall.is_none_or(|(_, bl, bp, _, _)| {
+                            (last, std::cmp::Reverse(p)) < (bl, std::cmp::Reverse(bp))
+                        }) {
+                            stalest_overall = Some((index, last, p, shift, age));
+                        }
+                        if age >= interval
+                            && stalest_due.is_none_or(|(_, bl, bp)| {
+                                (last, std::cmp::Reverse(p)) < (bl, std::cmp::Reverse(bp))
+                            })
+                        {
+                            stalest_due = Some((index, last, p));
+                        }
+                    }
+                    let probe_idx = match stalest_overall {
+                        Some((idx, _, _, 0, _)) => Some(idx),
+                        Some((idx, _, _, shift, age))
+                            if age >= (LOCAL_SPLIT_REFRESH_INTERVAL_STEPS << shift) =>
+                        {
+                            Some(idx)
+                        }
+                        _ => stalest_due.map(|(idx, _, _)| idx),
+                    };
+                    if let Some(idx) = probe_idx {
+                        let cand = candidates[idx];
+                        self.pending_refresh
+                            .insert(ladder_key, cand.packed_token_capacity);
+                        return cand;
+                    }
+                }
+            }
+        }
+        self.choose_verify_entry_causal(ladder, lanes, max_budget)
     }
 
     /// Single-rank / Narrow causal verifier election with demand-gated widest-to-narrowest
@@ -944,18 +1170,78 @@ impl SplitDepthController {
         outcomes: &[SplitLaneOutcome<'_>],
     ) {
         let total_us = total_us.max(1);
+        let ladder_key = (is_narrow, batch, token_capacity, draft_tokens);
+        let was_refresh =
+            batch > 0 && packed > 0 && self.pending_refresh.get(&ladder_key) == Some(&packed);
+        if was_refresh {
+            // Clear pending_refresh even on non-steady rounds so a later ordinary steady
+            // round at the same packed width is never misclassified as a refresh probe.
+            self.pending_refresh.remove(&ladder_key);
+        }
         if steady && batch > 0 && packed > 0 {
-            self.round_us
-                .entry((is_narrow, batch, token_capacity, draft_tokens, packed))
-                .or_default()
-                .observe(total_us);
+            let rung_key = (is_narrow, batch, token_capacity, draft_tokens, packed);
+            let rt = self.round_us.entry(rung_key).or_default();
+            if was_refresh {
+                // A periodic refresh arrives after >= 64 steps; decay stale sample weight so
+                // a fresh measurement immediately reflects timing drift (80% fresh, 20% prior).
+                rt.weight = rt.weight.min(0.25);
+            }
+            rt.observe(total_us);
             self.rates
-                .entry((is_narrow, batch, token_capacity, draft_tokens))
+                .entry(ladder_key)
                 .or_insert(LocalRateEstimate {
                     tokens: emitted as f64 * 4.0,
                     micros: total_us as f64 * 4.0,
                 })
                 .observe(emitted, total_us);
+            if !outcomes.is_empty() {
+                self.avg_lanes
+                    .entry(ladder_key)
+                    .or_default()
+                    .observe(outcomes.len() as u64);
+            }
+            let step_entry = self.ladder_steps.entry(ladder_key).or_insert(0);
+            *step_entry = step_entry.saturating_add(1);
+            let now_step = *step_entry;
+            self.rung_last_step.insert(rung_key, now_step);
+            let rung_rate = self
+                .rung_rates
+                .entry(rung_key)
+                .or_insert(LocalRateEstimate {
+                    tokens: 0.0,
+                    micros: 0.0,
+                });
+            if was_refresh {
+                // On a periodic refresh after >= 64 steps, evaluate dominance on the fresh
+                // sample so a slow prior regime's large `micros` cannot outweigh a faster
+                // current regime in the ratio `tokens / micros`.
+                rung_rate.tokens = emitted as f64;
+                rung_rate.micros = total_us as f64;
+            } else {
+                rung_rate.tokens = rung_rate.tokens * 0.5 + emitted as f64;
+                rung_rate.micros = rung_rate.micros * 0.5 + total_us as f64;
+            }
+            let measured_rate = rung_rate.rate();
+            if was_refresh {
+                let best_rate = self
+                    .rung_rates
+                    .iter()
+                    .filter(|((n, b, w, d, _), r)| {
+                        (*n, *b, *w, *d) == ladder_key && r.micros > 1.0
+                    })
+                    .map(|(_, r)| r.rate())
+                    .fold(0.0f64, f64::max);
+                let shift = self.rung_backoff.entry(rung_key).or_insert(0);
+                if best_rate > 0.0
+                    && measured_rate < LOCAL_SPLIT_DOMINATED_RUNG_RATE_RATIO * best_rate
+                {
+                    *shift = shift
+                        .saturating_add(1)
+                        .min(LOCAL_SPLIT_MAX_REFRESH_BACKOFF_SHIFT);
+                } else {
+                    *shift = 0;
+                }
+            }
         }
         let max_conf_d = outcomes
             .iter()
@@ -1036,13 +1322,13 @@ impl SplitDepthController {
                 slot_opt => {
                     *slot_opt = Some(SlotCalibration {
                         generation: outcome.generation,
-                        depths: vec![DecayedRatio::default(); verified],
+                        depths: vec![DecayedRatio::ZERO; verified],
                     });
                     slot_opt.as_mut().unwrap()
                 }
             };
             if slot_entry.depths.len() < verified {
-                slot_entry.depths.resize(verified, DecayedRatio::default());
+                slot_entry.depths.resize(verified, DecayedRatio::ZERO);
             }
             let mut raw = 1.0f64;
             for d in 0..verified {
@@ -2539,5 +2825,947 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn deep_draft_calibration_exceeds_old_ceiling_and_slot_prior_has_no_unit_pull() {
+        let mut ctrl = SplitDepthController::default();
+        // Raw confidence 0.70 per depth -> depth 4 raw cumulative product = 0.70^5 = 0.16807.
+        // Realized acceptance = 7/7 (survival 1.0 at depth 4) -> true ratio ~ 5.95, so population
+        // factor must climb well above the old 1.50 ceiling toward CAL_FACTOR_MAX (4.00).
+        let conf = [0.70f32; 7];
+        for _ in 0..40 {
+            let outcome = SplitLaneOutcome {
+                slot: 0,
+                generation: 1,
+                offered: 7,
+                accepted: 7,
+                confidence: &conf,
+                survival: None,
+            };
+            ctrl.observe_round(false, 64, 8, 7, 512, 100_000, true, 8, &[outcome]);
+        }
+        let pop_d4 = ctrl.cached_pop_factors[4];
+        assert!(
+            pop_d4 > 2.5,
+            "deep-draft pop calibration must exceed old 1.50 cap (got {pop_d4})"
+        );
+
+        // Observe ONE matching sample on a brand-new slot (slot 1, gen 1) with actual=1.0,
+        // pred=0.16807. With DecayedRatio::ZERO (no double-counted unit prior `(1.0, 1.0)`),
+        // the slot factor must stay >= pop_d4 rather than being pulled down toward 1.0.
+        let fresh_outcome = SplitLaneOutcome {
+            slot: 1,
+            generation: 1,
+            offered: 7,
+            accepted: 7,
+            confidence: &conf,
+            survival: None,
+        };
+        ctrl.observe_round(false, 64, 8, 7, 512, 100_000, true, 8, &[fresh_outcome]);
+        let slot1_d4 = ctrl.calibration_factor(1, 1, 4);
+        assert!(
+            slot1_d4 >= pop_d4,
+            "fresh slot with agreeing high acceptance must not be pulled toward 1.0: slot={slot1_d4}, pop={pop_d4}"
+        );
+
+        // Verify build_dp_ep_bid populates `expected_at` matching causal_rung_matrix.
+        let packeds = [128usize, 256, 512];
+        let lanes = [SplitLaneInput {
+            slot: 1,
+            generation: 1,
+            ceiling: 8,
+            confidence: &conf,
+        }];
+        let (full_exp, _) = ctrl.causal_rung_matrix(&lanes, &packeds);
+        let bid = ctrl.build_dp_ep_bid(64, 8, 7, 512, &lanes, &packeds);
+        for u in 0..packeds.len() {
+            assert_eq!(bid.expected_at[u].to_bits(), full_exp[u].to_bits());
+        }
+    }
+
+    #[test]
+    fn scheduled_narrow_choice_refreshes_stalest_rung_and_scales_partial_cohort_lambda() {
+        let mut ctrl = SplitDepthController::default();
+        let ladder = SplitLadder {
+            is_narrow: true,
+            batch_capacity: 8,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                verify_entry(1, 16, false),
+                verify_entry(2, 32, false),
+                verify_entry(3, 64, false),
+            ],
+        };
+        let conf_hi = [0.95f32; 7];
+        let lanes: Vec<SplitLaneInput<'_>> = (0..8)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 1,
+                ceiling: 8,
+                confidence: &conf_hi,
+            })
+            .collect();
+        let outcomes: Vec<SplitLaneOutcome<'_>> = (0..8)
+            .map(|slot| SplitLaneOutcome {
+                slot,
+                generation: 1,
+                offered: 7,
+                accepted: 6,
+                confidence: &conf_hi,
+                survival: None,
+            })
+            .collect();
+
+        // Calibrate all 3 rungs: 64 is fast/high-rate (56 tok / 20ms), 16 is heavily dominated
+        // (16 tok / 18ms -> 0.89 vs 2.80 tok/ms < 0.85 * best).
+        for _ in 0..(3 * SPLIT_COST_PROBE_SAMPLES) {
+            let entry = ctrl.choose_verify_entry_causal_scheduled(&ladder, &lanes, usize::MAX);
+            let (emitted, wall_us) = match entry.packed_token_capacity {
+                64 => (56, 20_000),
+                32 => (30, 19_000),
+                16 => (16, 18_000),
+                _ => unreachable!(),
+            };
+            ctrl.observe_round(true, 8, 8, 7, entry.packed_token_capacity, wall_us, true, emitted, &outcomes);
+        }
+
+        // Proportional partial-cohort lambda_for: 2 active lanes on a batch-8 ladder calibrated
+        // at 8 avg lanes should scale lambda to ~0.25x of full-cohort lambda.
+        let full_lambda = ctrl.lambda_for(true, 8, 8, 7, 8);
+        let quarter_lambda = ctrl.lambda_for(true, 8, 8, 7, 2);
+        assert!(
+            (quarter_lambda / full_lambda - 0.25).abs() < 0.05,
+            "partial cohort lambda must scale proportionally: full={full_lambda}, quarter={quarter_lambda}"
+        );
+
+        // Run LOCAL_SPLIT_REFRESH_INTERVAL_STEPS steady exploitation calls; the 64th call must
+        // trigger a strictly causal refresh of the stalest rung (not 64) before inspecting conf.
+        let mut saw_refresh = None;
+        for step in 1..=LOCAL_SPLIT_REFRESH_INTERVAL_STEPS {
+            let entry = ctrl.choose_verify_entry_causal_scheduled(&ladder, &lanes, usize::MAX);
+            if step == LOCAL_SPLIT_REFRESH_INTERVAL_STEPS {
+                saw_refresh = Some(entry.packed_token_capacity);
+            }
+            let (emitted, wall_us) = match entry.packed_token_capacity {
+                64 => (56, 20_000),
+                32 => (30, 19_000),
+                16 => (16, 18_000),
+                _ => unreachable!(),
+            };
+            ctrl.observe_round(true, 8, 8, 7, entry.packed_token_capacity, wall_us, true, emitted, &outcomes);
+        }
+        assert!(
+            matches!(saw_refresh, Some(16 | 32)),
+            "64th steady step must refresh a stale non-dominant rung, got {saw_refresh:?}"
+        );
+        // After observing that dominated refresh outcome, its backoff shift must have incremented.
+        let refreshed_p = saw_refresh.unwrap();
+        assert!(
+            ctrl.rung_backoff
+                .get(&(true, 8, 8, 7, refreshed_p))
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+            "dominated refreshed rung {refreshed_p} must increment backoff shift"
+        );
+    }
+
+    /// 64-seed deterministic Monte Carlo validation of the production `SplitDepthController`,
+    /// `DpEpSplitWorldController`, and `choose_verify_entry_causal_scheduled` policies across
+    /// four split-speculative regimes not modeled by `scripts/scheduling_sim/`:
+    /// 1. B=128 3-rung (512/768/1024) under under-confident proposals (`c_k = p^2.8`, needing
+    ///    `cal_factor > 1.50`, sensitive to `CAL_FACTOR_MAX = 4.00`),
+    /// 2. B=128 3-rung with mid-chain EOS censoring (matching `dp_ep_runtime.rs` `offered = accepted`
+    ///    censoring on EOS, sensitive to `DpEpSplitWorldController` per-rung `yield_scale`),
+    /// 3a/3b. Narrow 2-rung drift: dominated-rung refresh overhead bound and stale-rung escape,
+    /// 4a/4b. Partial-cohort heterogeneous active lanes (downward and upward `lambda_for` scaling).
+    #[test]
+    fn split_depth_controller_64_seed_monte_carlo_validation() {
+        use crate::execution::dp_ep::{DpEpSplitRankOutcome, DpEpSplitWorldController};
+
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn next_f64(&mut self) -> f64 {
+                ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+            }
+        }
+
+        // Sample true acceptance chain given per-position survival probabilities `true_p` and
+        // per-lane allocated draft depth `offered` (1..=7). Returns `(accepted, emitted)`.
+        fn sample_lane(rng: &mut SplitMix64, true_p: f64, offered: usize) -> (usize, usize) {
+            let mut acc = 0usize;
+            for _ in 0..offered {
+                if rng.next_f64() < true_p {
+                    acc += 1;
+                } else {
+                    break;
+                }
+            }
+            (acc, 1 + acc)
+        }
+
+        const SEEDS: u64 = 64;
+
+        // --- Regime 1: B=128 3-rung (512/768/1024), UNDER-CONFIDENT proposals ---
+        // Proposal confidence is systematically under-confident (`c_k = p^2.8`, e.g. true_p ~0.88,
+        // c_k ~0.70 -> cumulative survival at depth 5 is 0.53 vs raw 0.17, needing factor ~3.1 > 1.50).
+        // With rung times 512=115ms, 768=132ms, 1024=145ms: P=1024 (5.34 tok/lane -> 683/145ms = 4.71
+        // tok/ms/rank) clearly beats P=512 (3.34 -> 427/115ms = 3.71) and P=768 (4.55 -> 582/132ms = 4.41).
+        // Under the old CAL_FACTOR_MAX=1.50 clamp, deep survival is clipped at 1.50 * 0.17 = 0.25,
+        // starving P=1024 and trapping the controller on P=512/P=768.
+        let packeds_128 = [512usize, 768, 1024];
+        let wall_r1 = |p: usize| -> u64 {
+            match p {
+                512 => 115_000,
+                768 => 132_000,
+                1024 => 145_000,
+                _ => unreachable!(),
+            }
+        };
+        let mut r1_cand_tps = Vec::with_capacity(SEEDS as usize);
+        let mut r1_oracle_tps = Vec::with_capacity(SEEDS as usize);
+        let mut r1_fixed512_tps = Vec::with_capacity(SEEDS as usize);
+        for seed in 0..SEEDS {
+            let mut rng = SplitMix64(0x1000 + seed);
+            let true_p = 0.85 + 0.05 * rng.next_f64();
+            let reported_c = true_p.powf(2.8) as f32;
+            let conf = [reported_c; 7];
+            let mut rank_ctrls: Vec<SplitDepthController> =
+                (0..4).map(|_| SplitDepthController::default()).collect();
+            let mut world = DpEpSplitWorldController::new(4);
+            let mut cand_tok = 0u64;
+            let mut cand_us = 0u64;
+            let mut oracle_tok = 0u64;
+            let mut oracle_us = 0u64;
+            let mut fixed_tok = 0u64;
+            let mut fixed_us = 0u64;
+
+            for step in 1..=120u64 {
+                let lanes: Vec<SplitLaneInput<'_>> = (0..128)
+                    .map(|slot| SplitLaneInput {
+                        slot,
+                        generation: 1,
+                        ceiling: 8,
+                        confidence: &conf,
+                    })
+                    .collect();
+                let bids: Vec<DpEpSplitMidpointBid> = (0..4)
+                    .map(|r| {
+                        rank_ctrls[r].build_dp_ep_bid(128, 8, 7, 1024, &lanes, &packeds_128)
+                    })
+                    .collect();
+                let chosen = world.elect(&bids, step);
+                let offered_per_lane = ((chosen / 128).saturating_sub(1)).min(7);
+                let step_wall = wall_r1(chosen);
+
+                // Paired common-random-numbers draw for candidate, oracle (P=1024), fixed P=512.
+                let mut rank_emitted = [0usize; 4];
+                for r in 0..4 {
+                    let mut outcomes = Vec::with_capacity(128);
+                    for slot in 0..128 {
+                        let (full_acc, _) = sample_lane(&mut rng, true_p, 7);
+                        let c_acc = full_acc.min(offered_per_lane);
+                        let o_acc = full_acc.min(7); // P=1024 -> 7 drafts/lane
+                        let f_acc = full_acc.min(3); // P=512 -> 3 drafts/lane
+                        rank_emitted[r] += 1 + c_acc;
+                        oracle_tok += (1 + o_acc) as u64;
+                        fixed_tok += (1 + f_acc) as u64;
+                        outcomes.push(SplitLaneOutcome {
+                            slot,
+                            generation: 1,
+                            offered: offered_per_lane,
+                            accepted: c_acc,
+                            confidence: &conf,
+                            survival: None,
+                        });
+                    }
+                    rank_ctrls[r].observe_round(
+                        false,
+                        128,
+                        8,
+                        7,
+                        chosen,
+                        step_wall,
+                        true,
+                        rank_emitted[r],
+                        &outcomes,
+                    );
+                    world.record_outcome(
+                        r,
+                        DpEpSplitRankOutcome {
+                            wave_step: step,
+                            batch: 128,
+                            token_capacity: 8,
+                            draft_tokens: 7,
+                            packed: chosen,
+                            submitted_lanes: 128,
+                            emitted_tokens: rank_emitted[r],
+                            wall_us: step_wall,
+                            steady: true,
+                        },
+                    );
+                    cand_tok += rank_emitted[r] as u64;
+                }
+                cand_us += step_wall;
+                oracle_us += wall_r1(1024);
+                fixed_us += wall_r1(512);
+            }
+            r1_cand_tps.push(cand_tok as f64 * 1e6 / cand_us as f64);
+            r1_oracle_tps.push(oracle_tok as f64 * 1e6 / oracle_us as f64);
+            r1_fixed512_tps.push(fixed_tok as f64 * 1e6 / fixed_us as f64);
+        }
+        let r1_mean_oracle_ratio: f64 = r1_cand_tps
+            .iter()
+            .zip(&r1_oracle_tps)
+            .map(|(c, o)| c / o)
+            .sum::<f64>()
+            / SEEDS as f64;
+        let r1_min_oracle_ratio = r1_cand_tps
+            .iter()
+            .zip(&r1_oracle_tps)
+            .map(|(c, o)| c / o)
+            .fold(f64::INFINITY, f64::min);
+        let r1_mean_vs_fixed: f64 = r1_cand_tps
+            .iter()
+            .zip(&r1_fixed512_tps)
+            .map(|(c, f)| c / f)
+            .sum::<f64>()
+            / SEEDS as f64;
+
+        // --- Regime 1b: Narrow B=32 under-confident proposals (isolates CAL_FACTOR_MAX = 4.00) ---
+        // Narrow mode invokes `SplitDepthController` directly without `DpEpSplitWorldController`
+        // `yield_scale`, so it isolates `CAL_FACTOR_MAX = 4.00` vs old `1.50`.
+        // At `true_p = 0.92`, `reported_c = 0.72`, `0.72^4 = 0.269 > 0.25` so P=256 is probed,
+        // while depth-4..7 true survival (`0.716..0.558`) needs factors `2.67..5.56` (> 1.50).
+        // With P=128 @ 12ms (9.47 tok/ms) and P=256 @ 15.5ms (12.57 tok/ms, break-even ~38.5 tok):
+        // `CAL_FACTOR_MAX = 4.00` predicts >48 tok and upgrades to P=256 (~0.99 oracle), while
+        // `1.50` clips to ~33.7 tok and stays trapped on P=128 (~0.76 oracle).
+        let r1b_ladder = SplitLadder {
+            is_narrow: true,
+            batch_capacity: 32,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![verify_entry(1, 128, false), verify_entry(2, 256, false)],
+        };
+        let mut r1b_oracle_ratios = Vec::with_capacity(SEEDS as usize);
+        for seed in 0..SEEDS {
+            let mut rng = SplitMix64(0x1800 + seed);
+            let mut ctrl = SplitDepthController::default();
+            let mut c_tok = 0u64;
+            let mut c_us = 0u64;
+            let mut o_tok = 0u64;
+            let mut o_us = 0u64;
+            let true_p = 0.92f64;
+            let conf = [0.72f32; 7];
+            for _step in 1..=80u64 {
+                let lanes: Vec<SplitLaneInput<'_>> = (0..32)
+                    .map(|slot| SplitLaneInput {
+                        slot,
+                        generation: 1,
+                        ceiling: 8,
+                        confidence: &conf,
+                    })
+                    .collect();
+                let entry = ctrl.choose_verify_entry_causal_scheduled(&r1b_ladder, &lanes, usize::MAX);
+                let off = ((entry.packed_token_capacity / 32).saturating_sub(1)).min(7);
+                let wall = if entry.packed_token_capacity == 128 { 12_000 } else { 15_500 };
+                let mut emitted = 0usize;
+                let mut outcomes = Vec::with_capacity(32);
+                for slot in 0..32 {
+                    let (full_acc, _) = sample_lane(&mut rng, true_p, 7);
+                    let acc = full_acc.min(off);
+                    emitted += 1 + acc;
+                    o_tok += (1 + full_acc) as u64;
+                    outcomes.push(SplitLaneOutcome {
+                        slot,
+                        generation: 1,
+                        offered: off,
+                        accepted: acc,
+                        confidence: &conf,
+                        survival: None,
+                    });
+                }
+                ctrl.observe_round(true, 32, 8, 7, entry.packed_token_capacity, wall, true, emitted, &outcomes);
+                c_tok += emitted as u64;
+                c_us += wall;
+                o_us += 15_500;
+            }
+            r1b_oracle_ratios.push((c_tok as f64 / c_us as f64) / (o_tok as f64 / o_us as f64));
+        }
+        let r1b_mean = r1b_oracle_ratios.iter().sum::<f64>() / SEEDS as f64;
+        let r1b_min = r1b_oracle_ratios.iter().copied().fold(f64::INFINITY, f64::min);
+
+        // --- Regime 2: B=128 3-rung with mid-chain EOS censoring (tests per-rung yield_scale) ---
+        // Mirrors production `observe_split_round` (`dp_ep_runtime.rs`): when a lane hits EOS
+        // mid-chain (here capped at 4 emitted tokens = 3 accepted drafts on 85% of lanes),
+        // `offered` is censored to `accepted` so per-depth `SplitDepthController` calibration
+        // still predicts full high-acceptance survival (`p=0.90`) on depths 4..7. Without
+        // `DpEpSplitWorldController` per-rung `yield_scale`, the controller believes P=1024
+        // yields ~6.0 tok/lane and wastes wall time on P=1024 (160ms); with `yield_scale`,
+        // realized/predicted yield on P=768 and P=1024 drops below 1.0 and stops at P=512 (115ms).
+        let wall_r2 = |p: usize| -> u64 {
+            match p {
+                512 => 115_000,
+                768 => 136_000,
+                1024 => 156_000,
+                _ => unreachable!(),
+            }
+        };
+        let mut r2_oracle_ratios = Vec::with_capacity(SEEDS as usize);
+        for seed in 0..SEEDS {
+            let mut rng = SplitMix64(0x2000 + seed);
+            let mut rank_ctrls: Vec<SplitDepthController> =
+                (0..4).map(|_| SplitDepthController::default()).collect();
+            let mut world = DpEpSplitWorldController::new(4);
+            let mut cand_tok = 0u64;
+            let mut cand_us = 0u64;
+            let mut oracle_tok = 0u64;
+            let mut oracle_us = 0u64;
+            let true_p = 0.90f64;
+            let conf = [0.90f32; 7];
+            for step in 1..=120u64 {
+                let lanes: Vec<SplitLaneInput<'_>> = (0..128)
+                    .map(|slot| SplitLaneInput {
+                        slot,
+                        generation: 1,
+                        ceiling: 8,
+                        confidence: &conf,
+                    })
+                    .collect();
+                let bids: Vec<DpEpSplitMidpointBid> = (0..4)
+                    .map(|r| {
+                        rank_ctrls[r].build_dp_ep_bid(128, 8, 7, 1024, &lanes, &packeds_128)
+                    })
+                    .collect();
+                let chosen = world.elect(&bids, step);
+                let offered_per_lane = ((chosen / 128).saturating_sub(1)).min(7);
+                let step_wall = wall_r2(chosen);
+                // True oracle across {512, 768, 1024} under 85% EOS-at-3-drafts censoring is P=512.
+                for r in 0..4 {
+                    let mut emitted = 0usize;
+                    let mut outcomes = Vec::with_capacity(128);
+                    for slot in 0..128 {
+                        let (full_acc, _) = sample_lane(&mut rng, true_p, 7);
+                        let eos_capped = rng.next_f64() < 0.85;
+                        let effective_cap = if eos_capped { 3 } else { 7 };
+                        let c_acc = full_acc.min(offered_per_lane).min(effective_cap);
+                        let o_acc = full_acc.min(3).min(effective_cap);
+                        // Production EOS censoring: when EOS truncates mid-chain (`c_acc < offered_per_lane`
+                        // due to `effective_cap`), `offered` is censored to `c_acc`.
+                        let reported_offered = if eos_capped && offered_per_lane > effective_cap {
+                            c_acc
+                        } else {
+                            offered_per_lane
+                        };
+                        emitted += 1 + c_acc;
+                        oracle_tok += (1 + o_acc) as u64;
+                        outcomes.push(SplitLaneOutcome {
+                            slot,
+                            generation: 1,
+                            offered: reported_offered,
+                            accepted: c_acc,
+                            confidence: &conf,
+                            survival: None,
+                        });
+                    }
+                    rank_ctrls[r].observe_round(
+                        false,
+                        128,
+                        8,
+                        7,
+                        chosen,
+                        step_wall,
+                        true,
+                        emitted,
+                        &outcomes,
+                    );
+                    world.record_outcome(
+                        r,
+                        DpEpSplitRankOutcome {
+                            wave_step: step,
+                            batch: 128,
+                            token_capacity: 8,
+                            draft_tokens: 7,
+                            packed: chosen,
+                            submitted_lanes: 128,
+                            emitted_tokens: emitted,
+                            wall_us: step_wall,
+                            steady: true,
+                        },
+                    );
+                    cand_tok += emitted as u64;
+                }
+                cand_us += step_wall;
+                oracle_us += wall_r2(512);
+            }
+            r2_oracle_ratios.push(
+                (cand_tok as f64 / cand_us as f64) / (oracle_tok as f64 / oracle_us as f64),
+            );
+        }
+        let r2_mean = r2_oracle_ratios.iter().sum::<f64>() / SEEDS as f64;
+        let r2_min = r2_oracle_ratios
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+
+        // --- Regime 3a: Stationary/downward Narrow drift (refresh overhead bound) ---
+        // Both controllers switch to P=128 on their own; verify dominated-rung backoff bounds
+        // periodic refresh overhead on the non-running P=256 rung to < 2.5%.
+        let narrow_ladder = SplitLadder {
+            is_narrow: true,
+            batch_capacity: 32,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![verify_entry(1, 128, false), verify_entry(2, 256, false)],
+        };
+        let mut r3a_overhead_ratios = Vec::with_capacity(SEEDS as usize);
+        for seed in 0..SEEDS {
+            let mut rng = SplitMix64(0x3000 + seed);
+            let mut sched = SplitDepthController::default();
+            let mut unsched = SplitDepthController::default();
+            let mut s_tok = 0u64;
+            let mut s_us = 0u64;
+            let mut u_tok = 0u64;
+            let mut u_us = 0u64;
+            for step in 1..=350u64 {
+                let shifted = step > 80;
+                let true_p = if shifted { 0.45 } else { 0.88 };
+                let conf = [if shifted { 0.60f32 } else { 0.88f32 }; 7];
+                let wall_for = |p: usize| -> u64 {
+                    if shifted {
+                        if p == 128 { 11_000 } else { 25_000 }
+                    } else if p == 128 {
+                        18_000
+                    } else {
+                        20_000
+                    }
+                };
+                let lanes: Vec<SplitLaneInput<'_>> = (0..32)
+                    .map(|slot| SplitLaneInput {
+                        slot,
+                        generation: 1,
+                        ceiling: 8,
+                        confidence: &conf,
+                    })
+                    .collect();
+                let s_entry = sched.choose_verify_entry_causal_scheduled(
+                    &narrow_ladder,
+                    &lanes,
+                    usize::MAX,
+                );
+                let u_entry = unsched.choose_verify_entry_causal(
+                    &narrow_ladder,
+                    &lanes,
+                    usize::MAX,
+                );
+                let s_off = ((s_entry.packed_token_capacity / 32).saturating_sub(1)).min(7);
+                let u_off = ((u_entry.packed_token_capacity / 32).saturating_sub(1)).min(7);
+                let mut s_emit = 0usize;
+                let mut u_emit = 0usize;
+                let mut s_out = Vec::with_capacity(32);
+                let mut u_out = Vec::with_capacity(32);
+                for slot in 0..32 {
+                    let (full_acc, _) = sample_lane(&mut rng, true_p, 7);
+                    let sa = full_acc.min(s_off);
+                    let ua = full_acc.min(u_off);
+                    s_emit += 1 + sa;
+                    u_emit += 1 + ua;
+                    s_out.push(SplitLaneOutcome {
+                        slot,
+                        generation: 1,
+                        offered: s_off,
+                        accepted: sa,
+                        confidence: &conf,
+                        survival: None,
+                    });
+                    u_out.push(SplitLaneOutcome {
+                        slot,
+                        generation: 1,
+                        offered: u_off,
+                        accepted: ua,
+                        confidence: &conf,
+                        survival: None,
+                    });
+                }
+                let sw = wall_for(s_entry.packed_token_capacity);
+                let uw = wall_for(u_entry.packed_token_capacity);
+                sched.observe_round(
+                    true,
+                    32,
+                    8,
+                    7,
+                    s_entry.packed_token_capacity,
+                    sw,
+                    true,
+                    s_emit,
+                    &s_out,
+                );
+                unsched.observe_round(
+                    true,
+                    32,
+                    8,
+                    7,
+                    u_entry.packed_token_capacity,
+                    uw,
+                    true,
+                    u_emit,
+                    &u_out,
+                );
+                if shifted {
+                    s_tok += s_emit as u64;
+                    s_us += sw;
+                    u_tok += u_emit as u64;
+                    u_us += uw;
+                }
+            }
+            r3a_overhead_ratios.push((s_tok as f64 / s_us as f64) / (u_tok as f64 / u_us as f64));
+        }
+        let r3a_mean = r3a_overhead_ratios.iter().sum::<f64>() / SEEDS as f64;
+        let r3a_min = r3a_overhead_ratios
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            r3a_mean >= 0.975 && r3a_min >= 0.97,
+            "Regime 3a (Narrow backoff overhead bound) failed: mean={r3a_mean:.4} min={r3a_min:.4}"
+        );
+
+        // --- Regime 3b: Non-running Narrow rung recovers (stale-timing escape) ---
+        // Initially P=256 is slow (34ms vs 12ms) so both lock on P=128. At step 80, P=256
+        // speeds up to 14ms (e.g. thermal/contention clears) while P=128 stays 12ms at high
+        // acceptance (p=0.88). Without scheduled refresh `unsched` never re-measures P=256
+        // and stays trapped on P=128; `sched` refreshes P=256 and recovers full throughput.
+        let mut r3b_escape_ratios = Vec::with_capacity(SEEDS as usize);
+        for seed in 0..SEEDS {
+            let mut rng = SplitMix64(0x4000 + seed);
+            let mut sched = SplitDepthController::default();
+            let mut unsched = SplitDepthController::default();
+            let mut s_tok = 0u64;
+            let mut s_us = 0u64;
+            let mut u_tok = 0u64;
+            let mut u_us = 0u64;
+            let true_p = 0.88f64;
+            let conf = [0.88f32; 7];
+            for step in 1..=480u64 {
+                let shifted = step > 80;
+                let wall_for = |p: usize| -> u64 {
+                    if p == 128 {
+                        12_000
+                    } else if shifted {
+                        14_000
+                    } else {
+                        34_000
+                    }
+                };
+                let lanes: Vec<SplitLaneInput<'_>> = (0..32)
+                    .map(|slot| SplitLaneInput {
+                        slot,
+                        generation: 1,
+                        ceiling: 8,
+                        confidence: &conf,
+                    })
+                    .collect();
+                let s_entry = sched.choose_verify_entry_causal_scheduled(
+                    &narrow_ladder,
+                    &lanes,
+                    usize::MAX,
+                );
+                let u_entry = unsched.choose_verify_entry_causal(
+                    &narrow_ladder,
+                    &lanes,
+                    usize::MAX,
+                );
+                let s_off = ((s_entry.packed_token_capacity / 32).saturating_sub(1)).min(7);
+                let u_off = ((u_entry.packed_token_capacity / 32).saturating_sub(1)).min(7);
+                let mut s_emit = 0usize;
+                let mut u_emit = 0usize;
+                let mut s_out = Vec::with_capacity(32);
+                let mut u_out = Vec::with_capacity(32);
+                for slot in 0..32 {
+                    let (full_acc, _) = sample_lane(&mut rng, true_p, 7);
+                    let sa = full_acc.min(s_off);
+                    let ua = full_acc.min(u_off);
+                    s_emit += 1 + sa;
+                    u_emit += 1 + ua;
+                    s_out.push(SplitLaneOutcome {
+                        slot,
+                        generation: 1,
+                        offered: s_off,
+                        accepted: sa,
+                        confidence: &conf,
+                        survival: None,
+                    });
+                    u_out.push(SplitLaneOutcome {
+                        slot,
+                        generation: 1,
+                        offered: u_off,
+                        accepted: ua,
+                        confidence: &conf,
+                        survival: None,
+                    });
+                }
+                let sw = wall_for(s_entry.packed_token_capacity);
+                let uw = wall_for(u_entry.packed_token_capacity);
+                sched.observe_round(
+                    true,
+                    32,
+                    8,
+                    7,
+                    s_entry.packed_token_capacity,
+                    sw,
+                    true,
+                    s_emit,
+                    &s_out,
+                );
+                unsched.observe_round(
+                    true,
+                    32,
+                    8,
+                    7,
+                    u_entry.packed_token_capacity,
+                    uw,
+                    true,
+                    u_emit,
+                    &u_out,
+                );
+                if shifted {
+                    s_tok += s_emit as u64;
+                    s_us += sw;
+                    u_tok += u_emit as u64;
+                    u_us += uw;
+                }
+            }
+            r3b_escape_ratios.push((s_tok as f64 / s_us as f64) / (u_tok as f64 / u_us as f64));
+        }
+        let r3b_mean = r3b_escape_ratios.iter().sum::<f64>() / SEEDS as f64;
+        let r3b_min = r3b_escape_ratios
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            r3b_mean >= 1.18 && r3b_min >= 1.12,
+            "Regime 3b (Narrow stale-rung escape) failed: mean={r3b_mean:.4} min={r3b_min:.4}"
+        );
+
+        // --- Regime 4: Partial-cohort heterogeneous active lanes (`lambda_for` scaling) ---
+        // Exercises BOTH `live < avg_lanes` (downward scaling toward 0.25x) and
+        // `live > avg_lanes` (upward scaling toward 4.0x) across 64 deterministic seeds on a
+        // 3-rung B=32 ladder (P=64 @ 10ms, P=128 @ 11.5ms, P=256 @ 21ms).
+        // - Phase A (warm at 32 lanes, then test 12-lane partial cohorts): unscaled 32-lane
+        //   `lambda` (~9-10 tok/ms) prices +1.5ms at ~14-15 tok and blocks upgrading 12 lanes
+        //   from P=64 to P=128 (4.45 -> 5.06 tok/ms, +13.7%).
+        // - Phase B (warm at 8 lanes, then test 32-lane full cohorts): unscaled 8-lane
+        //   `lambda` (~4.5 tok/ms) prices +9.5ms (P=128 -> P=256) at ~43 tok < +52 tok and
+        //   wrongly upgrades 32 lanes into slower P=256 (8.96 -> 7.38 tok/ms).
+        // Compare production proportional `lambda_for` against an identical controller with
+        // `avg_lanes` cleared (forcing unscaled `base` lambda on every step).
+        let cohort_ladder = SplitLadder {
+            is_narrow: true,
+            batch_capacity: 32,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                verify_entry(1, 64, false),
+                verify_entry(2, 128, false),
+                verify_entry(3, 256, false),
+            ],
+        };
+        let cohort_wall = |p: usize| -> u64 {
+            match p {
+                64 => 10_000,
+                128 => 11_500,
+                256 => 21_000,
+                _ => unreachable!(),
+            }
+        };
+        let mut r4_down_ratios = Vec::with_capacity(SEEDS as usize);
+        let mut r4_up_ratios = Vec::with_capacity(SEEDS as usize);
+        for seed in 0..SEEDS {
+            let mut rng = SplitMix64(0x5000 + seed);
+            let true_p = 0.85f64;
+            let conf = [0.85f32; 7];
+
+            // Phase A: warm at 32 lanes (24 steps), then evaluate 12-lane partial cohorts (36 steps).
+            let mut prop_ctrl = SplitDepthController::default();
+            let mut unscaled_ctrl = SplitDepthController::default();
+            let mut p_tok = 0u64;
+            let mut p_us = 0u64;
+            let mut u_tok = 0u64;
+            let mut u_us = 0u64;
+            for step in 1..=60u64 {
+                let live = if step <= 24 { 32 } else { 12 };
+                let lanes: Vec<SplitLaneInput<'_>> = (0..live)
+                    .map(|slot| SplitLaneInput {
+                        slot,
+                        generation: 1,
+                        ceiling: 8,
+                        confidence: &conf,
+                    })
+                    .collect();
+                let pe = prop_ctrl.choose_verify_entry_causal(&cohort_ladder, &lanes, usize::MAX);
+                unscaled_ctrl.avg_lanes.clear();
+                let ue = unscaled_ctrl.choose_verify_entry_causal(&cohort_ladder, &lanes, usize::MAX);
+                let p_off = ((pe.packed_token_capacity / live).saturating_sub(1)).min(7);
+                let u_off = ((ue.packed_token_capacity / live).saturating_sub(1)).min(7);
+                let mut pe_emit = 0usize;
+                let mut ue_emit = 0usize;
+                let mut p_out = Vec::with_capacity(live);
+                let mut u_out = Vec::with_capacity(live);
+                for slot in 0..live {
+                    let (full_acc, _) = sample_lane(&mut rng, true_p, 7);
+                    let pa = full_acc.min(p_off);
+                    let ua = full_acc.min(u_off);
+                    pe_emit += 1 + pa;
+                    ue_emit += 1 + ua;
+                    p_out.push(SplitLaneOutcome {
+                        slot,
+                        generation: 1,
+                        offered: p_off,
+                        accepted: pa,
+                        confidence: &conf,
+                        survival: None,
+                    });
+                    u_out.push(SplitLaneOutcome {
+                        slot,
+                        generation: 1,
+                        offered: u_off,
+                        accepted: ua,
+                        confidence: &conf,
+                        survival: None,
+                    });
+                }
+                let pw = cohort_wall(pe.packed_token_capacity);
+                let uw = cohort_wall(ue.packed_token_capacity);
+                prop_ctrl.observe_round(true, 32, 8, 7, pe.packed_token_capacity, pw, true, pe_emit, &p_out);
+                unscaled_ctrl.observe_round(true, 32, 8, 7, ue.packed_token_capacity, uw, true, ue_emit, &u_out);
+                if step > 24 {
+                    p_tok += pe_emit as u64;
+                    p_us += pw;
+                    u_tok += ue_emit as u64;
+                    u_us += uw;
+                }
+            }
+            r4_down_ratios.push((p_tok as f64 / p_us as f64) / (u_tok as f64 / u_us as f64));
+
+            // Phase B: warm at 8 lanes (24 steps, after probing all rungs at 32), then evaluate
+            // 32-lane full cohorts (36 steps) -> tests upward `lambda_for` scaling (> 1.0x).
+            let mut prop_up = SplitDepthController::default();
+            let mut unscaled_up = SplitDepthController::default();
+            let mut pu_tok = 0u64;
+            let mut pu_us = 0u64;
+            let mut uu_tok = 0u64;
+            let mut uu_us = 0u64;
+            for step in 1..=66u64 {
+                let live = if step <= 6 {
+                    32 // initial 2-sample probe of all 3 rungs
+                } else if step <= 30 {
+                    8 // establish small-cohort avg_lanes & base rate
+                } else {
+                    32 // full-cohort burst testing upward scaling
+                };
+                let lanes: Vec<SplitLaneInput<'_>> = (0..live)
+                    .map(|slot| SplitLaneInput {
+                        slot,
+                        generation: 1,
+                        ceiling: 8,
+                        confidence: &conf,
+                    })
+                    .collect();
+                let pe = prop_up.choose_verify_entry_causal(&cohort_ladder, &lanes, usize::MAX);
+                unscaled_up.avg_lanes.clear();
+                let ue = unscaled_up.choose_verify_entry_causal(&cohort_ladder, &lanes, usize::MAX);
+                let p_off = ((pe.packed_token_capacity / live).saturating_sub(1)).min(7);
+                let u_off = ((ue.packed_token_capacity / live).saturating_sub(1)).min(7);
+                let mut pe_emit = 0usize;
+                let mut ue_emit = 0usize;
+                let mut p_out = Vec::with_capacity(live);
+                let mut u_out = Vec::with_capacity(live);
+                for slot in 0..live {
+                    let (full_acc, _) = sample_lane(&mut rng, true_p, 7);
+                    let pa = full_acc.min(p_off);
+                    let ua = full_acc.min(u_off);
+                    pe_emit += 1 + pa;
+                    ue_emit += 1 + ua;
+                    p_out.push(SplitLaneOutcome {
+                        slot,
+                        generation: 1,
+                        offered: p_off,
+                        accepted: pa,
+                        confidence: &conf,
+                        survival: None,
+                    });
+                    u_out.push(SplitLaneOutcome {
+                        slot,
+                        generation: 1,
+                        offered: u_off,
+                        accepted: ua,
+                        confidence: &conf,
+                        survival: None,
+                    });
+                }
+                let pw = cohort_wall(pe.packed_token_capacity);
+                let uw = cohort_wall(ue.packed_token_capacity);
+                prop_up.observe_round(true, 32, 8, 7, pe.packed_token_capacity, pw, true, pe_emit, &p_out);
+                unscaled_up.observe_round(true, 32, 8, 7, ue.packed_token_capacity, uw, true, ue_emit, &u_out);
+                if step > 30 {
+                    pu_tok += pe_emit as u64;
+                    pu_us += pw;
+                    uu_tok += ue_emit as u64;
+                    uu_us += uw;
+                }
+            }
+            r4_up_ratios.push((pu_tok as f64 / pu_us as f64) / (uu_tok as f64 / uu_us as f64));
+        }
+        let r4_down_mean = r4_down_ratios.iter().sum::<f64>() / SEEDS as f64;
+        let r4_down_min = r4_down_ratios.iter().copied().fold(f64::INFINITY, f64::min);
+        let r4_up_mean = r4_up_ratios.iter().sum::<f64>() / SEEDS as f64;
+        let r4_up_min = r4_up_ratios.iter().copied().fold(f64::INFINITY, f64::min);
+        eprintln!(
+            "64-seed deterministic Monte Carlo split-speculative summary: \
+             R1a(B128-underconf) mean/oracle={r1_mean_oracle_ratio:.4} min/oracle={r1_min_oracle_ratio:.4} vs_fixed512={r1_mean_vs_fixed:.4} | \
+             R1b(Narrow-CAL4) mean/oracle={r1b_mean:.4} min/oracle={r1b_min:.4} | \
+             R2(B128-EOS-yield) mean/oracle={r2_mean:.4} min/oracle={r2_min:.4} | \
+             R3a(Narrow-overhead) mean={r3a_mean:.4} min={r3a_min:.4} | \
+             R3b(Narrow-escape) mean={r3b_mean:.4} min={r3b_min:.4} | \
+             R4a(Cohort-down) mean={r4_down_mean:.4} min={r4_down_min:.4} | \
+             R4b(Cohort-up) mean={r4_up_mean:.4} min={r4_up_min:.4}"
+        );
+        assert!(
+            r1_mean_oracle_ratio >= 0.96 && r1_min_oracle_ratio >= 0.95,
+            "Regime 1a (B=128 under-confident proposals) failed: mean/oracle={r1_mean_oracle_ratio:.4} min/oracle={r1_min_oracle_ratio:.4}"
+        );
+        assert!(
+            r1_mean_vs_fixed >= 1.20,
+            "Regime 1a must beat fixed narrow rung P=512: mean_vs_fixed={r1_mean_vs_fixed:.4}"
+        );
+        assert!(
+            r1b_mean >= 0.95 && r1b_min >= 0.94,
+            "Regime 1b (Narrow CAL_FACTOR_MAX=4.00) failed: mean/oracle={r1b_mean:.4} min/oracle={r1b_min:.4}"
+        );
+        assert!(
+            r2_mean >= 0.94 && r2_min >= 0.92,
+            "Regime 2 (B=128 EOS-censored yield_scale) failed: mean/oracle={r2_mean:.4} min/oracle={r2_min:.4}"
+        );
+        assert!(
+            r4_down_mean >= 1.01 && r4_down_min >= 1.00,
+            "Regime 4a (partial-cohort downward lambda scaling) failed: mean={r4_down_mean:.4} min={r4_down_min:.4}"
+        );
+        assert!(
+            r4_up_mean >= 1.03 && r4_up_min >= 1.00,
+            "Regime 4b (partial-cohort upward lambda scaling) failed: mean={r4_up_mean:.4} min={r4_up_min:.4}"
+        );
     }
 }

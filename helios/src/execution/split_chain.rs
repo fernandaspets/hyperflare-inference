@@ -647,6 +647,7 @@ mod tests {
                 arr[1] = 305;
                 arr
             },
+            expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
             delta_e,
         }
     }
