@@ -117,5 +117,6 @@ pub fn model_config(contract: crate::model::PreparedContract) -> crate::model::M
         speculative_fixed_width: None,
         speculative_token_capacity: 512,
         decode_weight_bytes: 0,
+        parallelism: Default::default(),
     }
 }

@@ -58,8 +58,8 @@ impl ServiceAccounting {
 impl RequestScheduler {
     pub(super) fn delivery_references(
         &self,
-        rates: &[Option<f64>; REQUEST_LANES],
-    ) -> [Option<DeliveryReference>; REQUEST_LANES] {
+        rates: &[Option<f64>],
+    ) -> Vec<Option<DeliveryReference>> {
         self.delivery_references_and_decode_batch(rates).0
     }
 
@@ -68,15 +68,20 @@ impl RequestScheduler {
     /// `b_served * T_dec` (in stream-ms, or `0.0` when no measured decoder is active).
     pub(super) fn delivery_references_and_decode_batch(
         &self,
-        rates: &[Option<f64>; REQUEST_LANES],
-    ) -> ([Option<DeliveryReference>; REQUEST_LANES], f64) {
+        rates: &[Option<f64>],
+    ) -> (Vec<Option<DeliveryReference>>, f64) {
+        let lanes = self.slots.len();
         let count = rates.iter().flatten().count() as f64;
-        let mut references = rates.map(|r| {
-            r.map(|r| DeliveryReference {
-                excluded_wait_ms: (count - 1.0).max(0.0) / r,
-                served_share: (1.0 / count).min(1.0),
+        let mut references: Vec<_> = rates
+            .iter()
+            .copied()
+            .map(|r| {
+                r.map(|r| DeliveryReference {
+                    excluded_wait_ms: (count - 1.0).max(0.0) / r,
+                    served_share: (1.0 / count).min(1.0),
+                })
             })
-        });
+            .collect();
         let mut best_decode = (f64::INFINITY, 0.0f64, 0u64);
         let family = |r: &LiveRequest| match r.phase {
             RequestPhase::Decode if self.speculative_widths.is_empty() => Some(GraphKind::Decode),
@@ -91,7 +96,7 @@ impl RequestScheduler {
             GraphKind::Resume,
             GraphKind::Snapshot,
         ] {
-            let mask = self
+            let mask: LaneMask = self
                 .slots
                 .iter()
                 .enumerate()
@@ -100,15 +105,15 @@ impl RequestScheduler {
                         .request
                         .as_ref()
                         .filter(|r| rates[slot].is_some() && family(r) == Some(kind))
-                        .map(|_| 1u64 << slot)
+                        .map(|_| slot)
                 })
-                .fold(0, |a, b| a | b);
+                .collect();
             let streams = mask.count_ones() as usize;
             if streams == 0 {
                 continue;
             }
-            let mut best = [(f64::INFINITY, 0.0f64); REQUEST_LANES];
-            let update_slot = |best: &mut [(f64, f64); REQUEST_LANES],
+            let mut best = vec![(f64::INFINITY, 0.0f64); lanes];
+            let update_slot = |best: &mut [(f64, f64)],
                                slot: usize,
                                nanos: u64,
                                served: usize| {
@@ -134,10 +139,10 @@ impl RequestScheduler {
                     best_decode = (cost, served, nanos);
                 }
             };
-            let consider = |best: &mut [(f64, f64); REQUEST_LANES],
+            let consider = |best: &mut [(f64, f64)],
                             nanos: u64,
                             batch: usize,
-                            eligible: u64| {
+                            eligible: LaneMask| {
                 let served = batch.min(eligible.count_ones() as usize);
                 if nanos == 0 || served == 0 {
                     return;
@@ -148,8 +153,8 @@ impl RequestScheduler {
             };
             if matches!(kind, GraphKind::Speculative) {
                 if self.speculative_fixed_width.is_some() {
-                    let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
-                    let mut sorted_lengths = [0usize; REQUEST_LANES];
+                    let mut eligible_lanes = vec![(0usize, 0usize); streams];
+                    let mut sorted_lengths = vec![0usize; streams];
                     for shape in self.costs.packed_round_shapes() {
                         if shape.nanos == 0 {
                             continue;
@@ -158,9 +163,12 @@ impl RequestScheduler {
                         let mut n = 0usize;
                         let mut total_tokens = 0usize;
                         for slot in policy::bits(mask) {
-                            let length = self.speculative_tokens(
+                            let length = self.speculative_tokens_for_shape(
                                 self.slots[slot].request.as_ref().unwrap(),
+                                shape.batch,
+                                shape.drafts,
                                 shape.width,
+                                shape.tokens,
                             );
                             if shape.drafts + 1 >= length && shape.tokens >= length {
                                 eligible_lanes[n] = (slot, length);
@@ -239,9 +247,9 @@ impl RequestScheduler {
                     }
                 }
             }
-            for (slot, reference) in references.iter_mut().enumerate() {
+            for (slot, reference) in references.iter_mut().enumerate().take(lanes) {
                 let (per_delivery_ms, served) = best[slot];
-                if mask & (1 << slot) != 0 && per_delivery_ms.is_finite() {
+                if mask.contains(slot) && per_delivery_ms.is_finite() {
                     *reference = Some(DeliveryReference {
                         excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
                         served_share: (served / count).min(1.0),
@@ -332,7 +340,13 @@ impl RequestScheduler {
                 } else {
                     for &(batch, ref widths) in &self.speculative_catalog {
                         for &width in widths {
-                            let tokens = self.speculative_tokens(request, width);
+                            let grammar_width =
+                                self.packed_grammar_width_for_batch_width(batch, width);
+                            let tokens = self.speculative_tokens_with_grammar(
+                                request,
+                                width,
+                                grammar_width,
+                            );
                             if tokens > 0 {
                                 let curve = curve.get_or_insert_with(|| self.powered_curve(request, false));
                                 consider(
@@ -437,8 +451,8 @@ impl RequestScheduler {
         service
     }
 
-    pub(super) fn service_participants(&mut self) -> [Option<ServiceParticipant>; REQUEST_LANES] {
-        let mut participants = [None; REQUEST_LANES];
+    pub(super) fn service_participants(&mut self) -> Vec<Option<ServiceParticipant>> {
+        let mut participants = vec![None; self.slots.len()];
         let mut count = 0;
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(request) = entry
@@ -456,8 +470,11 @@ impl RequestScheduler {
                 delivery_rate,
             });
         }
-        let references = self
-            .delivery_references(&participants.map(|p| p.and_then(|p| p.delivery_rate)));
+        let delivery_rates: Vec<_> = participants
+            .iter()
+            .map(|p| p.and_then(|p| p.delivery_rate))
+            .collect();
+        let references = self.delivery_references(&delivery_rates);
         for (slot, participant) in participants
             .iter()
             .enumerate()
@@ -496,8 +513,8 @@ impl RequestScheduler {
     pub(super) fn observe_service(
         &mut self,
         fence: Fence,
-        participants: &[Option<ServiceParticipant>; REQUEST_LANES],
-        useful_tokens: &[u64; REQUEST_LANES],
+        participants: &[Option<ServiceParticipant>],
+        useful_tokens: &[u64],
         timing: ExecutionTiming,
     ) {
         for request in self.slots.iter_mut().filter_map(|s| s.request.as_mut()) {

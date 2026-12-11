@@ -12,8 +12,11 @@ use crate::{Result, os::ThpAdvice, startup::Phase};
 use io_uring::{EnterFlags, IoUring, opcode, types};
 use std::{
     fs::File,
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -32,7 +35,18 @@ const LOAD_CHUNK: usize = 4 << 20;
 const LOAD_READERS: usize = 4;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 const MAX_GATHER_THREADS: usize = 16;
-const PREFETCH_DISTANCE: usize = 8;
+const GATHER_POOL_SLOTS: usize = 16;
+const GATHER_POOL_MIN_PARALLEL_ROWS: usize = 512;
+const GATHER_POOL_MIN_CHUNK_ROWS: usize = 256;
+const GATHER_POOL_MAX_WORKERS: usize = 12;
+const GATHER_POOL_SPIN_MICROS: u64 = 100;
+const PREFETCH_DISTANCE: usize = 16;
+#[cfg(target_os = "linux")]
+const MAPPED_WARM_CHUNK_BYTES: usize = 4 << 20;
+#[cfg(target_os = "linux")]
+const MAPPED_WARM_STRIPE_BYTES: usize = 64 << 20;
+#[cfg(target_os = "linux")]
+const MAPPED_WARM_MAX_WORKERS: usize = 8;
 
 /// Returns `(active_lanes, reads_per_lane)` when a read batch exceeds one lane's queue depth.
 /// Each worker owns `DEPTH / lanes` slots, so fanning out once `reads > lane_depth` preserves
@@ -49,18 +63,1091 @@ fn lane_fanout(reads: usize, lanes: usize) -> Option<(usize, usize)> {
     Some((active_lanes, reads.div_ceil(active_lanes)))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PlaneSegment {
     pub file: usize,
     pub offset: u64,
     pub nbytes: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Plane {
     pub segments: Vec<PlaneSegment>,
     pub nbytes: usize,
     pub row_bytes: usize,
+}
+
+enum PlaneEntry {
+    Loading,
+    Loaded(Arc<Resident>),
+    Failed(String),
+}
+
+#[cfg(target_os = "linux")]
+enum MappedPlaneEntry {
+    Loading,
+    Loaded(Arc<MappedPlane>),
+    Failed(String),
+}
+
+/// Read-only `MAP_PRIVATE` file-backed embedding weight plane with asynchronous
+/// background page-table population (`MADV_POPULATE_READ`) and best-effort `mlock`.
+///
+/// Shared once across all DP-EP ranks through [`ResidentPlanes`] so multi-rank
+/// deployments hold a single physical copy in host RAM without blocking startup.
+#[cfg(target_os = "linux")]
+const MLOCK_MIN_HEADROOM_RESERVE_BYTES: u64 = 16 << 30;
+#[cfg(target_os = "linux")]
+static MLOCK_RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static MLOCK_ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "linux")]
+fn parse_proc_status_vm_lck_and_cap_ipc_lock(status: &str) -> (u64, bool) {
+    let mut vm_lck_bytes = 0u64;
+    let mut has_cap_ipc_lock = false;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmLck:") {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                vm_lck_bytes = kb.saturating_mul(1024);
+            }
+        } else if let Some(rest) = line.strip_prefix("CapEff:") {
+            if let Ok(mask) = u64::from_str_radix(rest.trim(), 16) {
+                // CAP_IPC_LOCK is capability bit 14 on Linux.
+                has_cap_ipc_lock = (mask & (1u64 << 14)) != 0;
+            }
+        }
+    }
+    (vm_lck_bytes, has_cap_ipc_lock)
+}
+
+#[cfg(target_os = "linux")]
+fn mlock_admission_allowed(
+    bytes: u64,
+    rlim_cur: u64,
+    rlim_unlimited: bool,
+    vm_lck_bytes: u64,
+    reserved_bytes: u64,
+    has_cap_ipc_lock: bool,
+    live_available_bytes: Option<u64>,
+) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    if !has_cap_ipc_lock && !rlim_unlimited {
+        let already_locked = vm_lck_bytes.max(reserved_bytes);
+        if already_locked.checked_add(bytes).is_none_or(|total| total > rlim_cur) {
+            return false;
+        }
+    }
+    let Some(available) = live_available_bytes else {
+        return false;
+    };
+    let reserve = (available / 8).max(MLOCK_MIN_HEADROOM_RESERVE_BYTES);
+    // Account for in-flight reservations that may not have faulted into VmLck yet.
+    let inflight = reserved_bytes.saturating_sub(vm_lck_bytes);
+    bytes
+        .checked_add(inflight)
+        .and_then(|total| total.checked_add(reserve))
+        .is_some_and(|needed| available >= needed)
+}
+
+#[cfg(target_os = "linux")]
+struct MappedSegment {
+    address: usize,
+    map_len: usize,
+    skip: usize,
+    nbytes: usize,
+    start_row: usize,
+    rows: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for MappedSegment {
+    fn drop(&mut self) {
+        if self.map_len > 0 {
+            // SAFETY: Every `MappedSegment` exclusively owns `[address, address + map_len)`.
+            unsafe { libc::munmap(self.address as *mut libc::c_void, self.map_len) };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct MappedPlane {
+    segments: Vec<MappedSegment>,
+    row_bytes: usize,
+    total_rows: usize,
+    mlock_reserved: u64,
+    warm_stop: Arc<AtomicBool>,
+    warm_threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for MappedPlane {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for MappedPlane {}
+
+#[cfg(target_os = "linux")]
+impl MappedPlane {
+    fn map_plane(
+        files: &[Arc<File>],
+        plane: &Plane,
+        numa: Option<&super::numa::NumaTarget>,
+        warm_cpus: Option<&[usize]>,
+    ) -> Result<Self> {
+        if plane.row_bytes == 0 || !plane.nbytes.is_multiple_of(plane.row_bytes) {
+            return Err("invalid mapped embedding plane geometry".into());
+        }
+        let page = crate::os::page_size().max(BLOCK);
+        let mut segments: Vec<MappedSegment> = Vec::with_capacity(plane.segments.len());
+        let mut rehome_files: Vec<Arc<File>> = Vec::new();
+        let mut file_map: Vec<(usize, usize)> = Vec::new();
+        let mut rehome_extents: Vec<(usize, u64, u64)> = Vec::with_capacity(plane.segments.len());
+        let mut start_row = 0usize;
+        let mut total_nbytes = 0usize;
+        let mut total_map_bytes = 0usize;
+        for seg in &plane.segments {
+            if seg.nbytes == 0 || !seg.nbytes.is_multiple_of(plane.row_bytes) {
+                return Err("mapped embedding segment size is not aligned to row width".into());
+            }
+            let file = files
+                .get(seg.file)
+                .ok_or("embedding plane references an unknown file")?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| format!("stat embedding plane file: {e}"))?
+                .len();
+            let seg_end = seg
+                .offset
+                .checked_add(seg.nbytes as u64)
+                .ok_or("mapped embedding segment offset overflow")?;
+            if seg_end > file_len {
+                return Err(format!(
+                    "mapped embedding segment ({seg_end} B) exceeds backing file size ({file_len} B)"
+                )
+                .into());
+            }
+            let skip = (seg.offset % page as u64) as usize;
+            let aligned_offset = seg.offset - skip as u64;
+            let raw_len = skip
+                .checked_add(seg.nbytes)
+                .ok_or("mapped embedding segment exceeds host range")?;
+            let map_len = raw_len
+                .checked_add(page - 1)
+                .map(|n| (n / page) * page)
+                .filter(|&n| n > 0)
+                .ok_or("mapped embedding segment alignment overflow")?;
+            let off = libc::off_t::try_from(aligned_offset)
+                .map_err(|_| "mapped embedding offset exceeds off_t")?;
+            // SAFETY: Mapping read-only private view of an immutable weight segment.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    off,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("mmap resident embedding plane: {err}").into());
+            }
+            let address = ptr as usize;
+            let local_file_idx = match file_map.iter().find(|&&(orig, _)| orig == seg.file) {
+                Some(&(_, mapped_idx)) => mapped_idx,
+                None => {
+                    let mapped_idx = rehome_files.len();
+                    rehome_files.push(Arc::clone(file));
+                    file_map.push((seg.file, mapped_idx));
+                    mapped_idx
+                }
+            };
+            rehome_extents.push((local_file_idx, aligned_offset, map_len as u64));
+            let rows = seg.nbytes / plane.row_bytes;
+            segments.push(MappedSegment {
+                address,
+                map_len,
+                skip,
+                nbytes: seg.nbytes,
+                start_row,
+                rows,
+            });
+            start_row = start_row.saturating_add(rows);
+            total_nbytes = total_nbytes
+                .checked_add(seg.nbytes)
+                .ok_or("mapped embedding plane size overflow")?;
+            total_map_bytes = total_map_bytes.saturating_add(map_len);
+        }
+        if total_nbytes != plane.nbytes {
+            return Err("mapped embedding segment lengths do not match plane size".into());
+        }
+        let mlock_reserved = Self::try_reserve_mlock_bytes(total_map_bytes as u64);
+        let warm_stop = Arc::new(AtomicBool::new(false));
+        let warm_threads = Self::spawn_background_warm(
+            &segments,
+            total_map_bytes,
+            mlock_reserved > 0,
+            &warm_stop,
+            rehome_files,
+            rehome_extents,
+            numa.cloned(),
+            warm_cpus.map(|cpus| cpus.to_vec()),
+        );
+        Ok(Self {
+            segments,
+            row_bytes: plane.row_bytes,
+            total_rows: start_row,
+            mlock_reserved,
+            warm_stop,
+            warm_threads: std::sync::Mutex::new(warm_threads),
+        })
+    }
+
+    fn try_reserve_mlock_bytes(bytes: u64) -> u64 {
+        if bytes == 0 {
+            return 0;
+        }
+        let _guard = MLOCK_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
+            return 0;
+        }
+        let (vm_lck_bytes, has_cap_ipc_lock) = std::fs::read_to_string("/proc/self/status")
+            .map(|status| parse_proc_status_vm_lck_and_cap_ipc_lock(&status))
+            .unwrap_or((0, false));
+        let live_available =
+            flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)
+                .ok()
+                .map(|(free, _)| free);
+        let reserved = MLOCK_RESERVED_BYTES.load(Ordering::Acquire);
+        if mlock_admission_allowed(
+            bytes,
+            limit.rlim_cur as u64,
+            limit.rlim_cur == libc::RLIM_INFINITY,
+            vm_lck_bytes,
+            reserved,
+            has_cap_ipc_lock,
+            live_available,
+        ) {
+            MLOCK_RESERVED_BYTES.fetch_add(bytes, Ordering::AcqRel);
+            bytes
+        } else {
+            0
+        }
+    }
+
+    fn spawn_background_warm(
+        segments: &[MappedSegment],
+        total_map_bytes: usize,
+        try_mlock: bool,
+        stop: &Arc<AtomicBool>,
+        rehome_files: Vec<Arc<File>>,
+        rehome_extents: Vec<(usize, u64, u64)>,
+        numa: Option<super::numa::NumaTarget>,
+        warm_cpus: Option<Vec<usize>>,
+    ) -> Vec<std::thread::JoinHandle<()>> {
+        if total_map_bytes == 0 {
+            return Vec::new();
+        }
+        let effective_cpus = numa
+            .as_ref()
+            .map(|target| target.cpus.clone())
+            .filter(|cpus| !cpus.is_empty())
+            .or_else(|| warm_cpus.filter(|cpus| !cpus.is_empty()));
+        let stripe_count = total_map_bytes.div_ceil(MAPPED_WARM_STRIPE_BYTES);
+        let available_cpus = effective_cpus
+            .as_ref()
+            .map(Vec::len)
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+            });
+        let workers = available_cpus
+            .clamp(1, MAPPED_WARM_MAX_WORKERS)
+            .min(stripe_count.max(1));
+        let ranges: Arc<Vec<(usize, usize)>> = Arc::new(
+            segments
+                .iter()
+                .map(|seg| (seg.address, seg.map_len))
+                .collect(),
+        );
+        let mut handles = Vec::with_capacity(1);
+        let stop_coord = Arc::clone(stop);
+        let ranges_coord = Arc::clone(&ranges);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("flare-engram-warm".to_owned())
+            .spawn(move || {
+                // Pin coordinator before spawning scoped warm workers so every worker
+                // runs on the shared GPU NUMA node when uniform, or restores the
+                // process-baseline allowed CPU mask on multi-NUMA topologies rather
+                // than inheriting whichever single rank thread won the spawn race.
+                if let Some(cpus) = &effective_cpus {
+                    super::numa::pin_current_thread(cpus);
+                }
+                if let Some(target) = &numa {
+                    // Drop any clean remote-NUMA page-cache windows before MADV_POPULATE_READ
+                    // installs page-table entries so the pinned walk brings them onto the
+                    // GPUs' local node.
+                    let _ = super::numa::rehome_file_extents(
+                        &rehome_files,
+                        &rehome_extents,
+                        target.node,
+                        &stop_coord,
+                    );
+                }
+                drop(rehome_files);
+                if stop_coord.load(Ordering::Acquire) {
+                    return;
+                }
+                // Phase 1: 8-way interleaved 64 MiB stripes with 4 MiB MADV_POPULATE_READ chunks
+                // (read-only mmap_lock) to saturate NVMe read-ahead and parallel PTE installation.
+                std::thread::scope(|scope| {
+                    for worker_id in 0..workers {
+                        let stop = &stop_coord;
+                        let ranges = &ranges_coord;
+                        let _ = std::thread::Builder::new()
+                            .name(format!("flare-engram-warm-{worker_id}"))
+                            .spawn_scoped(scope, move || {
+                                for &(base, map_len) in ranges.iter() {
+                                    let mut stripe_offset = worker_id * MAPPED_WARM_STRIPE_BYTES;
+                                    while stripe_offset < map_len {
+                                        let stripe_end =
+                                            (stripe_offset + MAPPED_WARM_STRIPE_BYTES).min(map_len);
+                                        let mut off = stripe_offset;
+                                        while off < stripe_end {
+                                            if stop.load(Ordering::Acquire) {
+                                                return;
+                                            }
+                                            let chunk =
+                                                (stripe_end - off).min(MAPPED_WARM_CHUNK_BYTES);
+                                            let ptr = (base + off) as *mut libc::c_void;
+                                            // SAFETY: `[base .. base + map_len]` stays mapped
+                                            // until `Drop` joins the coordinator thread.
+                                            unsafe {
+                                                libc::madvise(
+                                                    ptr,
+                                                    chunk,
+                                                    libc::MADV_POPULATE_READ,
+                                                );
+                                            }
+                                            off += chunk;
+                                        }
+                                        stripe_offset = stripe_offset
+                                            .saturating_add(workers * MAPPED_WARM_STRIPE_BYTES);
+                                    }
+                                }
+                            });
+                    }
+                });
+                // Phase 2: Best-effort single-threaded sequential mlock in 256 MiB batches so
+                // resident pages stay pinned without cross-thread mmap_lock write contention
+                // or VMA fragmentation.
+                if try_mlock && !stop_coord.load(Ordering::Acquire) {
+                    const MLOCK_BATCH_BYTES: usize = 256 * 1024 * 1024;
+                    'mlock: for &(base, map_len) in ranges_coord.iter() {
+                        let mut off = 0usize;
+                        while off < map_len {
+                            if stop_coord.load(Ordering::Acquire) {
+                                break 'mlock;
+                            }
+                            let chunk = (map_len - off).min(MLOCK_BATCH_BYTES);
+                            let ptr = (base + off) as *const libc::c_void;
+                            if unsafe { libc::mlock(ptr, chunk) } != 0 {
+                                break 'mlock;
+                            }
+                            off += chunk;
+                        }
+                    }
+                }
+            })
+        {
+            handles.push(handle);
+        }
+        handles
+    }
+
+    #[inline]
+    fn contiguous_bytes(&self) -> Option<&[u8]> {
+        let [seg] = self.segments.as_slice() else {
+            return None;
+        };
+        // SAFETY: `seg.address + seg.skip .. + seg.nbytes` is mapped read-only for `self`'s lifetime.
+        Some(unsafe {
+            std::slice::from_raw_parts((seg.address + seg.skip) as *const u8, seg.nbytes)
+        })
+    }
+
+    #[inline(always)]
+    fn row_ptr(&self, id: usize) -> *const u8 {
+        if let Some(first) = self.segments.first()
+            && id < first.rows
+        {
+            return (first.address + first.skip + id * self.row_bytes) as *const u8;
+        }
+        for seg in self.segments.iter().skip(1) {
+            if id < seg.start_row + seg.rows {
+                let local = id - seg.start_row;
+                return (seg.address + seg.skip + local * self.row_bytes) as *const u8;
+            }
+        }
+        unreachable!("validated Engram row ID exceeded mapped segments")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for MappedPlane {
+    fn drop(&mut self) {
+        self.warm_stop.store(true, Ordering::Release);
+        let handles: Vec<_> = self
+            .warm_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+        // Explicitly drop mapped segments (calling `munmap`) before releasing the
+        // process-wide `mlock` reservation so concurrent admissions never see freed
+        // budget while pages are still pinned.
+        self.segments.clear();
+        if self.mlock_reserved > 0 {
+            MLOCK_RESERVED_BYTES.fetch_sub(self.mlock_reserved, Ordering::AcqRel);
+        }
+    }
+}
+
+#[repr(align(64))]
+struct GatherPoolSlot {
+    /// Bit 0 = active job callable; bits 1.. = count of helper workers inside the slot.
+    state: AtomicUsize,
+    claimed: AtomicBool,
+    work: AtomicUsize,
+    ctx: AtomicUsize,
+    total_chunks: AtomicUsize,
+    next_chunk: AtomicUsize,
+    panicked: AtomicBool,
+}
+
+impl GatherPoolSlot {
+    fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(0),
+            claimed: AtomicBool::new(false),
+            work: AtomicUsize::new(0),
+            ctx: AtomicUsize::new(0),
+            total_chunks: AtomicUsize::new(0),
+            next_chunk: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
+        }
+    }
+}
+
+struct GatherPoolState {
+    slots: [GatherPoolSlot; GATHER_POOL_SLOTS],
+    epoch: AtomicU64,
+    parked: AtomicUsize,
+    stop: AtomicBool,
+    wake_lock: Mutex<()>,
+    wake_cv: Condvar,
+}
+
+/// Persistent shared worker pool for resident and mapped embedding gathers.
+///
+/// Workers are spawned lazily on the first parallel gather, optionally pinned
+/// to the GPUs' shared host NUMA node, spin briefly between waves for
+/// microsecond wakeups, and sleep cleanly on a condvar when idle.
+pub(crate) struct GatherPool {
+    state: Arc<GatherPoolState>,
+    started: AtomicBool,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    worker_count: usize,
+    #[cfg(target_os = "linux")]
+    pin_cpus: Option<Vec<usize>>,
+}
+
+impl GatherPool {
+    #[cfg(unix)]
+    pub(super) fn for_current_process() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::new(super::numa::allowed_cpus().filter(|cpus| !cpus.is_empty()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::new()
+        }
+    }
+
+    fn new(#[cfg(target_os = "linux")] pin_cpus: Option<Vec<usize>>) -> Self {
+        #[cfg(target_os = "linux")]
+        let avail = pin_cpus
+            .as_ref()
+            .map(|cpus| cpus.len())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+            });
+        #[cfg(not(target_os = "linux"))]
+        let avail = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let worker_count = avail.saturating_sub(1).min(GATHER_POOL_MAX_WORKERS);
+        Self {
+            state: Arc::new(GatherPoolState {
+                slots: std::array::from_fn(|_| GatherPoolSlot::new()),
+                epoch: AtomicU64::new(0),
+                parked: AtomicUsize::new(0),
+                stop: AtomicBool::new(false),
+                wake_lock: Mutex::new(()),
+                wake_cv: Condvar::new(),
+            }),
+            started: AtomicBool::new(false),
+            workers: Mutex::new(Vec::new()),
+            worker_count,
+            #[cfg(target_os = "linux")]
+            pin_cpus,
+        }
+    }
+
+    fn ensure_started(&self) {
+        if self.worker_count == 0 || self.started.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if self.started.load(Ordering::Acquire) {
+            return;
+        }
+        for worker_id in 0..self.worker_count {
+            let state = Arc::clone(&self.state);
+            #[cfg(target_os = "linux")]
+            let cpus = self.pin_cpus.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("flare-engram-gather-{worker_id}"))
+                .spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    if let Some(cpus) = &cpus {
+                        super::numa::pin_current_thread(cpus);
+                    }
+                    Self::worker_loop(worker_id, state);
+                })
+            {
+                guard.push(handle);
+            }
+        }
+        self.started.store(true, Ordering::Release);
+    }
+
+    fn worker_loop(worker_id: usize, state: Arc<GatherPoolState>) {
+        struct HelperGuard<'a>(&'a GatherPoolSlot);
+        impl Drop for HelperGuard<'_> {
+            fn drop(&mut self) {
+                self.0.state.fetch_sub(2, Ordering::Release);
+            }
+        }
+
+        let spin_budget = Duration::from_micros(GATHER_POOL_SPIN_MICROS);
+        let mut last_epoch = state.epoch.load(Ordering::Acquire);
+        let mut idle_since: Option<Instant> = None;
+        loop {
+            let mut did_work = false;
+            for offset in 0..GATHER_POOL_SLOTS {
+                let slot = &state.slots[(worker_id + offset) % GATHER_POOL_SLOTS];
+                let mut cur = slot.state.load(Ordering::Relaxed);
+                if cur & 1 == 0
+                    || slot.next_chunk.load(Ordering::Relaxed)
+                        >= slot.total_chunks.load(Ordering::Relaxed)
+                {
+                    continue;
+                }
+                let entered = loop {
+                    if cur & 1 == 0
+                        || slot.next_chunk.load(Ordering::Relaxed)
+                            >= slot.total_chunks.load(Ordering::Relaxed)
+                    {
+                        break false;
+                    }
+                    match slot.state.compare_exchange_weak(
+                        cur,
+                        cur + 2,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break true,
+                        Err(actual) => cur = actual,
+                    }
+                };
+                if !entered {
+                    continue;
+                }
+                let _guard = HelperGuard(slot);
+                let total = slot.total_chunks.load(Ordering::Relaxed);
+                let work_addr = slot.work.load(Ordering::Relaxed);
+                let ctx = slot.ctx.load(Ordering::Relaxed) as *const ();
+                // SAFETY: `work_addr` was written as `fn(*const (), usize)` before
+                // setting bit 0 of `slot.state` with Release ordering.
+                let work: fn(*const (), usize) = unsafe { std::mem::transmute(work_addr) };
+                loop {
+                    let idx = slot.next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
+                        break;
+                    }
+                    did_work = true;
+                    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || {
+                            work(ctx, idx);
+                        },
+                    )) {
+                        slot.panicked.store(true, Ordering::Release);
+                        drop(payload);
+                    }
+                }
+            }
+            if did_work {
+                idle_since = None;
+                last_epoch = state.epoch.load(Ordering::Acquire);
+                continue;
+            }
+            if state.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let current_epoch = state.epoch.load(Ordering::Acquire);
+            if current_epoch != last_epoch {
+                last_epoch = current_epoch;
+                idle_since = None;
+                continue;
+            }
+            let start = *idle_since.get_or_insert_with(Instant::now);
+            if start.elapsed() < spin_budget {
+                std::hint::spin_loop();
+                continue;
+            }
+            let mut guard = state.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.parked.fetch_add(1, Ordering::SeqCst);
+            while !state.stop.load(Ordering::Acquire)
+                && state.epoch.load(Ordering::SeqCst) == last_epoch
+            {
+                guard = state.wake_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            state.parked.fetch_sub(1, Ordering::Release);
+            last_epoch = state.epoch.load(Ordering::Acquire);
+            idle_since = None;
+        }
+    }
+
+    fn parallel_for<F>(&self, total_items: usize, min_chunk: usize, f: F)
+    where
+        F: Fn(usize, usize) + Sync,
+    {
+        if total_items < GATHER_POOL_MIN_PARALLEL_ROWS || self.worker_count == 0 {
+            f(0, total_items);
+            return;
+        }
+        let min_chunk = min_chunk.max(1);
+        let max_chunks = (total_items / min_chunk).max(1);
+        if max_chunks <= 1 {
+            f(0, total_items);
+            return;
+        }
+        let total_chunks = max_chunks.min((self.worker_count + 1).saturating_mul(2));
+        let chunk_size = total_items.div_ceil(total_chunks);
+        let total_chunks = total_items.div_ceil(chunk_size);
+        if total_chunks <= 1 {
+            f(0, total_items);
+            return;
+        }
+        self.ensure_started();
+
+        let slot_idx = (0..GATHER_POOL_SLOTS).find(|&i| {
+            self.state.slots[i]
+                .claimed
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        });
+        let Some(slot_idx) = slot_idx else {
+            f(0, total_items);
+            return;
+        };
+
+        struct Dispatch<'a, F: Fn(usize, usize) + Sync> {
+            f: &'a F,
+            total_items: usize,
+            chunk_size: usize,
+        }
+        fn run_chunk<F: Fn(usize, usize) + Sync>(ctx: *const (), chunk_idx: usize) {
+            // SAFETY: Caller's `SlotGuard` blocks until `slot.state == 0`, so `ctx`
+            // remains valid for the entire duration any helper holds the slot.
+            let dispatch = unsafe { &*(ctx as *const Dispatch<'_, F>) };
+            let start = chunk_idx * dispatch.chunk_size;
+            if start < dispatch.total_items {
+                let end = start
+                    .saturating_add(dispatch.chunk_size)
+                    .min(dispatch.total_items);
+                (dispatch.f)(start, end);
+            }
+        }
+
+        struct OwnerGuard<'a> {
+            slot: &'a GatherPoolSlot,
+            panicked: &'a mut bool,
+        }
+        impl Drop for OwnerGuard<'_> {
+            fn drop(&mut self) {
+                self.slot.state.fetch_and(!1usize, Ordering::AcqRel);
+                while self.slot.state.load(Ordering::Acquire) != 0 {
+                    std::hint::spin_loop();
+                }
+                *self.panicked = self.slot.panicked.load(Ordering::Acquire);
+                self.slot.claimed.store(false, Ordering::Release);
+            }
+        }
+
+        let dispatch = Dispatch {
+            f: &f,
+            total_items,
+            chunk_size,
+        };
+        let slot = &self.state.slots[slot_idx];
+        let work_fn: fn(*const (), usize) = run_chunk::<F>;
+        slot.work.store(work_fn as usize, Ordering::Relaxed);
+        slot.ctx
+            .store(&dispatch as *const Dispatch<'_, F> as usize, Ordering::Relaxed);
+        slot.total_chunks.store(total_chunks, Ordering::Relaxed);
+        slot.next_chunk.store(0, Ordering::Relaxed);
+        slot.panicked.store(false, Ordering::Relaxed);
+        slot.state.store(1, Ordering::Release);
+
+        let mut worker_panicked = false;
+        {
+            let _guard = OwnerGuard {
+                slot,
+                panicked: &mut worker_panicked,
+            };
+            self.state.epoch.fetch_add(1, Ordering::SeqCst);
+            if self.state.parked.load(Ordering::SeqCst) > 0 {
+                let _lock = self
+                    .state
+                    .wake_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.state.wake_cv.notify_all();
+            }
+            let ctx = &dispatch as *const Dispatch<'_, F> as *const ();
+            loop {
+                let idx = slot.next_chunk.fetch_add(1, Ordering::Relaxed);
+                if idx >= total_chunks {
+                    break;
+                }
+                run_chunk::<F>(ctx, idx);
+            }
+        }
+        if worker_panicked {
+            panic!("Engram gather worker panicked");
+        }
+    }
+}
+
+impl Drop for GatherPool {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::Release);
+        {
+            let _lock = self
+                .state
+                .wake_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.state.wake_cv.notify_all();
+        }
+        let handles: Vec<_> = self
+            .workers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Thread-safe single-flight cache deduplicating identical read-only resident
+/// embedding planes while allowing distinct shard planes to load concurrently.
+pub(crate) struct ResidentPlanes {
+    entries: std::sync::Mutex<std::collections::HashMap<Plane, PlaneEntry>>,
+    ready: std::sync::Condvar,
+    #[cfg(target_os = "linux")]
+    mapped: std::sync::Mutex<std::collections::HashMap<Plane, MappedPlaneEntry>>,
+    #[cfg(target_os = "linux")]
+    mapped_ready: std::sync::Condvar,
+    #[cfg(target_os = "linux")]
+    numa_target: Option<super::numa::NumaTarget>,
+    #[cfg(target_os = "linux")]
+    baseline_cpus: Option<Vec<usize>>,
+    gather_pool: Arc<GatherPool>,
+}
+
+impl Default for ResidentPlanes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResidentPlanes {
+    pub(crate) fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::with_numa_target(None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+                ready: std::sync::Condvar::new(),
+                gather_pool: Arc::new(GatherPool::new()),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_numa_target(numa_target: Option<super::numa::NumaTarget>) -> Self {
+        let baseline_cpus = super::numa::allowed_cpus().filter(|cpus| !cpus.is_empty());
+        let pin_cpus = numa_target
+            .as_ref()
+            .map(|target| target.cpus.clone())
+            .filter(|cpus| !cpus.is_empty())
+            .or_else(|| baseline_cpus.clone());
+        Self {
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ready: std::sync::Condvar::new(),
+            mapped: std::sync::Mutex::new(std::collections::HashMap::new()),
+            mapped_ready: std::sync::Condvar::new(),
+            numa_target,
+            baseline_cpus,
+            gather_pool: Arc::new(GatherPool::new(pin_cpus)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn numa_target(&self) -> Option<&super::numa::NumaTarget> {
+        self.numa_target.as_ref()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn warm_cpus(&self) -> Option<&[usize]> {
+        self.numa_target
+            .as_ref()
+            .map(|target| target.cpus.as_slice())
+            .filter(|cpus| !cpus.is_empty())
+            .or(self.baseline_cpus.as_deref())
+    }
+
+    pub(crate) fn gather_pool(&self) -> Arc<GatherPool> {
+        Arc::clone(&self.gather_pool)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| matches!(entry, PlaneEntry::Loaded(_)))
+            .count()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.mapped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| matches!(entry, MappedPlaneEntry::Loaded(_)))
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn map_or_share(
+        &self,
+        plane: &Plane,
+        map: impl FnOnce() -> Result<MappedPlane>,
+    ) -> Result<(Arc<MappedPlane>, bool)> {
+        {
+            let mut entries = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match entries.get(plane) {
+                    Some(MappedPlaneEntry::Loaded(existing)) => {
+                        return Ok((Arc::clone(existing), false));
+                    }
+                    Some(MappedPlaneEntry::Failed(message)) => {
+                        return Err(message.clone().into());
+                    }
+                    Some(MappedPlaneEntry::Loading) => {
+                        entries = self
+                            .mapped_ready
+                            .wait(entries)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    None => {
+                        entries.insert(plane.clone(), MappedPlaneEntry::Loading);
+                        break;
+                    }
+                }
+            }
+        }
+        struct PanicGuard<'a> {
+            planes: &'a ResidentPlanes,
+            plane: Plane,
+            armed: bool,
+        }
+        impl Drop for PanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut entries = self
+                        .planes
+                        .mapped
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    entries.insert(
+                        self.plane.clone(),
+                        MappedPlaneEntry::Failed("mapped embedding plane loader panicked".into()),
+                    );
+                    drop(entries);
+                    self.planes.mapped_ready.notify_all();
+                }
+            }
+        }
+        let mut guard = PanicGuard {
+            planes: self,
+            plane: plane.clone(),
+            armed: true,
+        };
+        let result = map();
+        let mut entries = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(mapped) => {
+                let loaded = Arc::new(mapped);
+                entries.insert(plane.clone(), MappedPlaneEntry::Loaded(Arc::clone(&loaded)));
+                guard.armed = false;
+                drop(entries);
+                self.mapped_ready.notify_all();
+                Ok((loaded, true))
+            }
+            Err(error) => {
+                entries.insert(plane.clone(), MappedPlaneEntry::Failed(error.to_string()));
+                guard.armed = false;
+                drop(entries);
+                self.mapped_ready.notify_all();
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn load_or_share(
+        &self,
+        plane: &Plane,
+        load: impl FnOnce() -> Result<Resident>,
+    ) -> Result<(Arc<Resident>, bool)> {
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match entries.get(plane) {
+                    Some(PlaneEntry::Loaded(existing)) => {
+                        return Ok((Arc::clone(existing), false));
+                    }
+                    Some(PlaneEntry::Failed(message)) => {
+                        return Err(message.clone().into());
+                    }
+                    Some(PlaneEntry::Loading) => {
+                        entries = self.ready.wait(entries).unwrap_or_else(|e| e.into_inner());
+                    }
+                    None => {
+                        entries.insert(plane.clone(), PlaneEntry::Loading);
+                        break;
+                    }
+                }
+            }
+        }
+        struct PanicGuard<'a> {
+            planes: &'a ResidentPlanes,
+            plane: Plane,
+            armed: bool,
+        }
+        impl Drop for PanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut entries = self
+                        .planes
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    entries.insert(
+                        self.plane.clone(),
+                        PlaneEntry::Failed("resident embedding plane loader panicked".into()),
+                    );
+                    drop(entries);
+                    self.planes.ready.notify_all();
+                }
+            }
+        }
+        let mut guard = PanicGuard {
+            planes: self,
+            plane: plane.clone(),
+            armed: true,
+        };
+        let result = load();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(resident) => {
+                let loaded = Arc::new(resident);
+                entries.insert(plane.clone(), PlaneEntry::Loaded(Arc::clone(&loaded)));
+                guard.armed = false;
+                drop(entries);
+                self.ready.notify_all();
+                Ok((loaded, true))
+            }
+            Err(error) => {
+                entries.insert(plane.clone(), PlaneEntry::Failed(error.to_string()));
+                guard.armed = false;
+                drop(entries);
+                self.ready.notify_all();
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Loads or shares a resident scale plane for a disk-backed Engram reader,
+/// charging `stats.resident_scale_bytes` only on the first loader.
+fn load_resident_scale_plane(
+    files: &[Arc<File>],
+    scale_plane: &Plane,
+    thp: ThpAdvice,
+    progress: Option<&Phase>,
+    shared_planes: &ResidentPlanes,
+    stats: &Stats,
+) -> Result<Arc<Resident>> {
+    let (scales, fresh) = shared_planes
+        .load_or_share(scale_plane, || Resident::load_plane(files, scale_plane, thp, progress))?;
+    if fresh {
+        stats.resident_scale_bytes.fetch_add(
+            scale_plane.resident_bytes()? as u64,
+            Ordering::Relaxed,
+        );
+    }
+    Ok(scales)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -969,7 +2056,7 @@ pub(crate) struct DiskReader {
     _files: Vec<Arc<File>>,
     fragments: Vec<Fragment>,
     reads: Vec<Read>,
-    resident_scales: Option<Resident>,
+    resident_scales: Option<Arc<Resident>>,
     stats: Arc<Stats>,
 }
 
@@ -1511,16 +2598,86 @@ impl CachedReader {
 enum Data {
     Disk(DiskReader),
     Ram(Arc<Resident>, Option<Arc<Resident>>),
+    #[cfg(target_os = "linux")]
+    Mapped(Arc<MappedPlane>, Option<Arc<Resident>>),
     Cached(Box<CachedReader>),
 }
 
+#[inline]
+fn prefetch_row_lines(ptr: *const u8, row_bytes: usize) {
+    let limit = row_bytes.min(256);
+    let mut off = 0usize;
+    while off < limit {
+        // SAFETY: Caller verified `ptr..ptr + row_bytes` lies within the mapped plane.
+        prefetch_read(unsafe { ptr.add(off) });
+        off += 64;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_copy_row_avx2(src: *const u8, dst: *mut u8, row_bytes: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+    let mut off = 0usize;
+    while off < row_bytes {
+        let v = unsafe { _mm256_loadu_si256(src.add(off).cast::<__m256i>()) };
+        unsafe { _mm256_stream_si256(dst.add(off).cast::<__m256i>(), v) };
+        off += 32;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn stream_zero_row_avx2(dst: *mut u8, row_bytes: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_setzero_si256, _mm256_stream_si256};
+    let zero = _mm256_setzero_si256();
+    let mut off = 0usize;
+    while off < row_bytes {
+        unsafe { _mm256_stream_si256(dst.add(off).cast::<__m256i>(), zero) };
+        off += 32;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gather_bytes_slice_avx2(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+    let base = data.as_ptr();
+    let out_base = output.as_mut_ptr();
+    for (row, &id) in ids.iter().enumerate() {
+        if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE)
+            && next_id >= 0
+        {
+            prefetch_row_lines(unsafe { base.add(next_id as usize * row_bytes) }, row_bytes);
+        }
+        let dst = unsafe { out_base.add(row * row_bytes) };
+        if id < 0 {
+            unsafe { stream_zero_row_avx2(dst, row_bytes) };
+        } else {
+            let src = unsafe { base.add(id as usize * row_bytes) };
+            unsafe { stream_copy_row_avx2(src, dst, row_bytes) };
+        }
+    }
+    std::arch::x86_64::_mm_sfence();
+}
+
 fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if row_bytes >= 32
+        && row_bytes.is_multiple_of(32)
+        && (output.as_ptr() as usize).is_multiple_of(32)
+        && std::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: `avx2` feature checked, `output` and `row_bytes` are 32-byte aligned,
+        // and all `ids` were validated in-bounds before entering gather.
+        unsafe { gather_bytes_slice_avx2(data, row_bytes, ids, output) };
+        return;
+    }
     let base = data.as_ptr();
     for (row, &id) in ids.iter().enumerate() {
         if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE) {
             if next_id >= 0 {
                 // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
-                prefetch_read(unsafe { base.add(next_id as usize * row_bytes) });
+                prefetch_row_lines(unsafe { base.add(next_id as usize * row_bytes) }, row_bytes);
             }
         }
         let target = &mut output[row * row_bytes..(row + 1) * row_bytes];
@@ -1533,11 +2690,34 @@ fn gather_resident_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mu
     }
 }
 
-fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut [u8]) {
-    let data = data.bytes();
+fn gather_scales_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+    if row_bytes == 8 {
+        let base = data.as_ptr();
+        let out_base = output.as_mut_ptr();
+        for (row, &id) in ids.iter().enumerate() {
+            if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE)
+                && next_id >= 0
+            {
+                prefetch_read(unsafe { base.add(next_id as usize * 8) });
+            }
+            let val = if id < 0 {
+                0u64
+            } else {
+                // SAFETY: `id` was validated against the scale plane row count.
+                unsafe { (base.add(id as usize * 8) as *const u64).read_unaligned() }
+            };
+            // SAFETY: `output.len() == ids.len() * 8`.
+            unsafe { (out_base.add(row * 8) as *mut u64).write_unaligned(val) };
+        }
+        return;
+    }
+    gather_resident_slice(data, row_bytes, ids, output);
+}
+
+fn gather_bytes(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
     let threads = gather_thread_count(ids.len());
     if threads <= 1 {
-        gather_resident_slice(data, row_bytes, ids, output);
+        gather_scales_slice(data, row_bytes, ids, output);
         return;
     }
     let chunk_rows = ids.len().div_ceil(threads);
@@ -1547,14 +2727,153 @@ fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut 
         let first_ids = id_chunks.next().unwrap_or(&[]);
         let first_out = out_chunks.next().unwrap_or(&mut []);
         for (id_chunk, out_chunk) in id_chunks.zip(out_chunks) {
-            scope.spawn(move || gather_resident_slice(data, row_bytes, id_chunk, out_chunk));
+            scope.spawn(move || gather_scales_slice(data, row_bytes, id_chunk, out_chunk));
         }
-        gather_resident_slice(data, row_bytes, first_ids, first_out);
+        gather_scales_slice(data, row_bytes, first_ids, first_out);
     });
 }
+
+fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+    gather_bytes(data.bytes(), row_bytes, ids, output);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn gather_mapped_segments_slice_avx2(
+    plane: &MappedPlane,
+    ids: &[i64],
+    output: &mut [u8],
+) {
+    let row_bytes = plane.row_bytes;
+    let out_base = output.as_mut_ptr();
+    for (row, &id) in ids.iter().enumerate() {
+        if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE)
+            && next_id >= 0
+        {
+            prefetch_row_lines(plane.row_ptr(next_id as usize), row_bytes);
+        }
+        let dst = unsafe { out_base.add(row * row_bytes) };
+        if id < 0 {
+            unsafe { stream_zero_row_avx2(dst, row_bytes) };
+        } else {
+            let src = plane.row_ptr(id as usize);
+            unsafe { stream_copy_row_avx2(src, dst, row_bytes) };
+        }
+    }
+    std::arch::x86_64::_mm_sfence();
+}
+
+#[cfg(target_os = "linux")]
+fn gather_mapped_segments_slice(plane: &MappedPlane, ids: &[i64], output: &mut [u8]) {
+    let row_bytes = plane.row_bytes;
+    #[cfg(target_arch = "x86_64")]
+    if row_bytes >= 32
+        && row_bytes.is_multiple_of(32)
+        && (output.as_ptr() as usize).is_multiple_of(32)
+        && std::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: `avx2` feature checked, `output` and `row_bytes` are 32-byte aligned,
+        // and all `ids` were validated in-bounds against `plane.total_rows` before gather.
+        unsafe { gather_mapped_segments_slice_avx2(plane, ids, output) };
+        return;
+    }
+    for (row, &id) in ids.iter().enumerate() {
+        if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE)
+            && next_id >= 0
+        {
+            prefetch_row_lines(plane.row_ptr(next_id as usize), row_bytes);
+        }
+        let target = &mut output[row * row_bytes..(row + 1) * row_bytes];
+        if id < 0 {
+            target.fill(0);
+        } else {
+            let src = plane.row_ptr(id as usize);
+            // SAFETY: `src..src + row_bytes` lies within a mapped read-only segment.
+            let slice = unsafe { std::slice::from_raw_parts(src, row_bytes) };
+            target.copy_from_slice(slice);
+        }
+    }
+}
+
+fn gather_resident_fused(
+    pool: &GatherPool,
+    weights: &Resident,
+    weight_row: usize,
+    scales: Option<(&Resident, usize)>,
+    ids: &[i64],
+    output: &mut [u8],
+) {
+    let weight_bytes = weights.bytes();
+    let scale_bytes = scales.map(|(s, r)| (s.bytes(), r));
+    let scale_base = ids.len() * weight_row;
+    let out_addr = output.as_mut_ptr() as usize;
+    pool.parallel_for(ids.len(), GATHER_POOL_MIN_CHUNK_ROWS, |start, end| {
+        let count = end - start;
+        let id_chunk = &ids[start..end];
+        // SAFETY: Chunks `[start..end)` partition `0..ids.len()` disjointly.
+        let w_out = unsafe {
+            std::slice::from_raw_parts_mut(
+                (out_addr + start * weight_row) as *mut u8,
+                count * weight_row,
+            )
+        };
+        gather_resident_slice(weight_bytes, weight_row, id_chunk, w_out);
+        if let Some((s_bytes, s_row)) = scale_bytes {
+            let s_out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (out_addr + scale_base + start * s_row) as *mut u8,
+                    count * s_row,
+                )
+            };
+            gather_scales_slice(s_bytes, s_row, id_chunk, s_out);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn gather_mapped_fused(
+    pool: &GatherPool,
+    weights: &MappedPlane,
+    scales: Option<(&Resident, usize)>,
+    ids: &[i64],
+    output: &mut [u8],
+) {
+    let weight_row = weights.row_bytes;
+    let contiguous = weights.contiguous_bytes();
+    let scale_bytes = scales.map(|(s, r)| (s.bytes(), r));
+    let scale_base = ids.len() * weight_row;
+    let out_addr = output.as_mut_ptr() as usize;
+    pool.parallel_for(ids.len(), GATHER_POOL_MIN_CHUNK_ROWS, |start, end| {
+        let count = end - start;
+        let id_chunk = &ids[start..end];
+        // SAFETY: Chunks `[start..end)` partition `0..ids.len()` disjointly.
+        let w_out = unsafe {
+            std::slice::from_raw_parts_mut(
+                (out_addr + start * weight_row) as *mut u8,
+                count * weight_row,
+            )
+        };
+        if let Some(bytes) = contiguous {
+            gather_resident_slice(bytes, weight_row, id_chunk, w_out);
+        } else {
+            gather_mapped_segments_slice(weights, id_chunk, w_out);
+        }
+        if let Some((s_bytes, s_row)) = scale_bytes {
+            let s_out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (out_addr + scale_base + start * s_row) as *mut u8,
+                    count * s_row,
+                )
+            };
+            gather_scales_slice(s_bytes, s_row, id_chunk, s_out);
+        }
+    });
+}
+
 pub(crate) struct Reader {
     data: Data,
     stats: Arc<Stats>,
+    gather_pool: Arc<GatherPool>,
 }
 impl Reader {
     #[cfg(test)]
@@ -1588,10 +2907,12 @@ impl Reader {
         workers: usize,
         resident_scales: bool,
     ) -> Result<Self> {
+        let shared_planes = ResidentPlanes::new();
         Self::from_files_impl(
             files,
             planes,
             resident,
+            false,
             cache_bytes,
             max_rows,
             stats,
@@ -1600,6 +2921,70 @@ impl Reader {
             DEPTH,
             ThpAdvice::Default,
             None,
+            &shared_planes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn from_files_sharing(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
+        shared_planes: &ResidentPlanes,
+    ) -> Result<Self> {
+        Self::from_files_sharing_mapped(
+            files,
+            planes,
+            resident,
+            false,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            thp,
+            progress,
+            shared_planes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_files_sharing_mapped(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        map_weights: bool,
+        cache_bytes: usize,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
+        shared_planes: &ResidentPlanes,
+    ) -> Result<Self> {
+        Self::from_files_impl(
+            files,
+            planes,
+            resident,
+            map_weights,
+            cache_bytes,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            DEPTH,
+            thp,
+            progress,
+            shared_planes,
         )
     }
 
@@ -1616,10 +3001,12 @@ impl Reader {
         resident_scales: bool,
         total_depth: usize,
     ) -> Result<Self> {
+        let shared_planes = ResidentPlanes::new();
         Self::from_files_impl(
             files,
             planes,
             resident,
+            false,
             cache_bytes,
             max_rows,
             stats,
@@ -1628,34 +3015,7 @@ impl Reader {
             total_depth,
             ThpAdvice::Default,
             None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn from_files_with_progress(
-        files: &[Arc<File>],
-        planes: &Planes,
-        resident: bool,
-        cache_bytes: usize,
-        max_rows: usize,
-        stats: Arc<Stats>,
-        workers: usize,
-        resident_scales: bool,
-        thp: ThpAdvice,
-        progress: Option<&Phase>,
-    ) -> Result<Self> {
-        Self::from_files_impl(
-            files,
-            planes,
-            resident,
-            cache_bytes,
-            max_rows,
-            stats,
-            workers,
-            resident_scales,
-            DEPTH,
-            thp,
-            progress,
+            &shared_planes,
         )
     }
 
@@ -1664,6 +3024,7 @@ impl Reader {
         files: &[Arc<File>],
         planes: &Planes,
         resident: bool,
+        map_weights: bool,
         cache_bytes: usize,
         max_rows: usize,
         stats: Arc<Stats>,
@@ -1672,8 +3033,11 @@ impl Reader {
         total_depth: usize,
         thp: ThpAdvice,
         progress: Option<&Phase>,
+        shared_planes: &ResidentPlanes,
     ) -> Result<Self> {
-        if resident && cache_bytes != 0 {
+        #[cfg(not(target_os = "linux"))]
+        let _ = map_weights;
+        if (resident || map_weights) && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
         if planes
@@ -1683,26 +3047,59 @@ impl Reader {
         {
             return Err("embedding plane references an unknown file".into());
         }
+        let load_shared = |plane: &Plane| -> Result<(Arc<Resident>, bool)> {
+            shared_planes.load_or_share(plane, || Resident::load_plane(files, plane, thp, progress))
+        };
+        let gather_pool = shared_planes.gather_pool();
         let data = if resident {
-            Data::Ram(
-                Arc::new(Resident::load_plane(files, &planes.weights, thp, progress)?),
-                planes
-                    .scales
-                    .as_ref()
-                    .map(|plane| Resident::load_plane(files, plane, thp, progress).map(Arc::new))
-                    .transpose()?,
-            )
+            let (weights, _) = load_shared(&planes.weights)?;
+            let scales = planes
+                .scales
+                .as_ref()
+                .map(|plane| load_shared(plane).map(|(r, _)| r))
+                .transpose()?;
+            Data::Ram(weights, scales)
         } else {
+            #[cfg(target_os = "linux")]
+            if map_weights {
+                if planes.scales.is_some() && !resident_scales {
+                    return Err("mapped embedding weight planes require resident scale planes".into());
+                }
+                let numa = shared_planes.numa_target();
+                let warm_cpus = shared_planes.warm_cpus();
+                let (weights, _) = shared_planes.map_or_share(&planes.weights, || {
+                    MappedPlane::map_plane(files, &planes.weights, numa, warm_cpus)
+                })?;
+                let scales = if let Some(scale_plane) = &planes.scales {
+                    Some(load_resident_scale_plane(
+                        files,
+                        scale_plane,
+                        thp,
+                        progress,
+                        shared_planes,
+                        &stats,
+                    )?)
+                } else {
+                    None
+                };
+                return Ok(Self {
+                    data: Data::Mapped(weights, scales),
+                    stats,
+                    gather_pool,
+                });
+            }
             let mut disk =
                 DiskReader::from_files_with_depth(files, stats.clone(), workers, total_depth)?;
             if resident_scales {
                 if let Some(scale_plane) = &planes.scales {
-                    disk.resident_scales =
-                        Some(Resident::load_plane(files, scale_plane, thp, progress)?);
-                    stats.resident_scale_bytes.fetch_add(
-                        scale_plane.resident_bytes()? as u64,
-                        Ordering::Relaxed,
-                    );
+                    disk.resident_scales = Some(load_resident_scale_plane(
+                        files,
+                        scale_plane,
+                        thp,
+                        progress,
+                        shared_planes,
+                        &stats,
+                    )?);
                 }
             }
             if cache_bytes != 0 {
@@ -1716,18 +3113,38 @@ impl Reader {
                 Data::Disk(disk)
             }
         };
-        Ok(Self { data, stats })
+        Ok(Self {
+            data,
+            stats,
+            gather_pool,
+        })
     }
     #[cfg(unix)]
+    pub(super) fn resident_with_pool(
+        weights: Arc<Resident>,
+        scales: Option<Arc<Resident>>,
+        stats: Arc<Stats>,
+        gather_pool: Arc<GatherPool>,
+    ) -> Self {
+        Self {
+            data: Data::Ram(weights, scales),
+            stats,
+            gather_pool,
+        }
+    }
+
+    #[cfg(all(unix, test))]
     pub(super) fn resident(
         weights: Arc<Resident>,
         scales: Option<Arc<Resident>>,
         stats: Arc<Stats>,
     ) -> Self {
-        Self {
-            data: Data::Ram(weights, scales),
+        Self::resident_with_pool(
+            weights,
+            scales,
             stats,
-        }
+            Arc::new(GatherPool::for_current_process()),
+        )
     }
     #[cfg(test)]
     pub fn gather(&mut self, planes: &Planes, ids: &[i64], output: &mut [u8]) -> Result<()> {
@@ -1751,12 +3168,20 @@ impl Reader {
             return Err("Engram staging size differs from row count".into());
         }
         for plane in planes.iter() {
-            if ids
-                .iter()
-                .any(|id| *id < -1 || (*id >= 0 && *id as usize >= plane.nbytes / plane.row_bytes))
-            {
-                return Err("Engram row exceeds its table".into());
+            if plane.row_bytes == 0 {
+                return Err("Engram plane has zero row width".into());
             }
+        }
+        let max_rows = planes
+            .iter()
+            .map(|plane| plane.nbytes / plane.row_bytes)
+            .min()
+            .unwrap_or(0);
+        if ids
+            .iter()
+            .any(|&id| id < -1 || (id >= 0 && id as usize >= max_rows))
+        {
+            return Err("Engram row exceeds its table".into());
         }
         let begin = Instant::now();
         let result = match &mut self.data {
@@ -1766,11 +3191,48 @@ impl Reader {
                 if planes.scales.is_some() != scales.is_some() {
                     return Err("Engram scale plane differs from resident storage".into());
                 }
-                let base = ids.len() * planes.weights.row_bytes;
-                gather_resident(weights, planes.weights.row_bytes, ids, &mut output[..base]);
-                if let (Some(plane), Some(data)) = (&planes.scales, scales) {
-                    gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
+                if weights.bytes().len() < planes.weights.nbytes {
+                    return Err("Engram resident weight buffer is smaller than its plane".into());
                 }
+                if let (Some(plane), Some(data)) = (&planes.scales, scales.as_deref())
+                    && data.bytes().len() < plane.nbytes
+                {
+                    return Err("Engram resident scale buffer is smaller than its plane".into());
+                }
+                let scale_arg = match (&planes.scales, scales.as_deref()) {
+                    (Some(plane), Some(data)) => Some((data, plane.row_bytes)),
+                    _ => None,
+                };
+                gather_resident_fused(
+                    &self.gather_pool,
+                    weights,
+                    planes.weights.row_bytes,
+                    scale_arg,
+                    ids,
+                    output,
+                );
+                Ok(false)
+            }
+            #[cfg(target_os = "linux")]
+            Data::Mapped(weights, scales) => {
+                if planes.scales.is_some() != scales.is_some() {
+                    return Err("Engram scale plane differs from resident storage".into());
+                }
+                if weights.row_bytes != planes.weights.row_bytes
+                    || weights.total_rows < planes.weights.nbytes / planes.weights.row_bytes
+                {
+                    return Err("Engram mapped weight plane differs from request geometry".into());
+                }
+                if let (Some(plane), Some(data)) = (&planes.scales, scales.as_deref())
+                    && data.bytes().len() < plane.nbytes
+                {
+                    return Err("Engram resident scale buffer is smaller than its plane".into());
+                }
+                let scale_arg = match (&planes.scales, scales.as_deref()) {
+                    (Some(plane), Some(data)) => Some((data, plane.row_bytes)),
+                    _ => None,
+                };
+                gather_mapped_fused(&self.gather_pool, weights, scale_arg, ids, output);
                 Ok(false)
             }
         };
@@ -2966,5 +4428,808 @@ mod tests {
         assert_eq!(single_plane.locate_row(8), None);
         assert_eq!(single_plane.locate_row(u64::MAX), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn from_files_sharing_deduplicates_resident_ram_planes() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-shared-ram-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = vec![0u8; 4096 * 3];
+        for (idx, b) in bytes[4096..8192].iter_mut().enumerate() {
+            *b = (idx % 251) as u8;
+        }
+        for (idx, b) in bytes[8192..12288].iter_mut().enumerate() {
+            *b = ((idx * 7) % 251) as u8;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let files = [Arc::new(open_file(&path).unwrap())];
+        let planes = Planes::two(
+            Plane::single(0, 4096, 16 * 256, 256),
+            Plane::single(0, 8192, 16 * 8, 8),
+        );
+
+        let shared_ram = ResidentPlanes::new();
+        let r0 = Reader::from_files_sharing(
+            &files,
+            &planes,
+            true,
+            0,
+            4,
+            Arc::default(),
+            1,
+            false,
+            ThpAdvice::Default,
+            None,
+            &shared_ram,
+        )
+        .unwrap();
+        let r1 = Reader::from_files_sharing(
+            &files,
+            &planes,
+            true,
+            0,
+            4,
+            Arc::default(),
+            1,
+            false,
+            ThpAdvice::Default,
+            None,
+            &shared_ram,
+        )
+        .unwrap();
+        assert_eq!(shared_ram.len(), 2);
+        match (&r0.data, &r1.data) {
+            (Data::Ram(w0, Some(s0)), Data::Ram(w1, Some(s1))) => {
+                assert!(Arc::ptr_eq(w0, w1));
+                assert!(Arc::ptr_eq(s0, s1));
+            }
+            _ => panic!("expected Data::Ram readers"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resident_planes_single_flight_loads_once_and_propagates_errors_and_panics() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-shared-concurrent-{}.bin",
+            std::process::id()
+        ));
+        let bytes = vec![0xA5u8; 4096 * 2];
+        std::fs::write(&path, &bytes).unwrap();
+        let files = [Arc::new(open_file(&path).unwrap())];
+        let plane = Plane::single(0, 4096, 16 * 256, 256);
+
+        let shared = Arc::new(ResidentPlanes::new());
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let shared = Arc::clone(&shared);
+                let start = Arc::clone(&start);
+                let loads = Arc::clone(&loads);
+                let files = &files;
+                let plane = &plane;
+                handles.push(scope.spawn(move || {
+                    start.wait();
+                    shared
+                        .load_or_share(plane, || {
+                            loads.fetch_add(1, Ordering::AcqRel);
+                            Resident::load_plane(files, plane, ThpAdvice::Default, None)
+                        })
+                        .unwrap()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(loads.load(Ordering::Acquire), 1);
+        assert_eq!(results.iter().filter(|(_, fresh)| *fresh).count(), 1);
+        for (resident, _) in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0].0, resident));
+        }
+
+        // Error from the single-flight loader wakes all waiting peers without re-reading.
+        let failing = Arc::new(ResidentPlanes::new());
+        let err_loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let f0 = Arc::clone(&failing);
+            let e0 = Arc::clone(&entered);
+            let c0 = Arc::clone(&err_loads);
+            let p = &plane;
+            let h0 = scope.spawn(move || {
+                f0.load_or_share(p, || {
+                    c0.fetch_add(1, Ordering::AcqRel);
+                    e0.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    Err("injected plane read failure".into())
+                })
+            });
+            entered.wait();
+            let r1 = failing.load_or_share(p, || {
+                err_loads.fetch_add(1, Ordering::AcqRel);
+                Err("unexpected retry".into())
+            });
+            assert!(h0.join().unwrap().is_err());
+            assert!(r1.is_err());
+        });
+        assert_eq!(err_loads.load(Ordering::Acquire), 1);
+
+        // Panic in the loader releases waiting peers via PanicGuard instead of deadlocking.
+        let panicking = Arc::new(ResidentPlanes::new());
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            let p0 = Arc::clone(&panicking);
+            let e0 = Arc::clone(&entered);
+            let plane_ref = &plane;
+            let h0 = scope.spawn(move || {
+                let _ = p0.load_or_share(plane_ref, || {
+                    e0.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    panic!("injected loader panic");
+                });
+            });
+            entered.wait();
+            let waiter = panicking.load_or_share(plane_ref, || unreachable!());
+            assert!(h0.join().is_err());
+            assert!(waiter.is_err());
+        });
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn from_files_sharing_deduplicates_resident_scale_planes_on_disk_reader() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-shared-scales-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = vec![0u8; 4096 * 3];
+        for (idx, b) in bytes[4096..8192].iter_mut().enumerate() {
+            *b = (idx % 251) as u8;
+        }
+        for (idx, b) in bytes[8192..12288].iter_mut().enumerate() {
+            *b = ((idx * 7) % 251) as u8;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let files = [Arc::new(open_file(&path).unwrap())];
+        let planes = Planes::two(
+            Plane::single(0, 4096, 16 * 256, 256),
+            Plane::single(0, 8192, 16 * 8, 8),
+        );
+
+        let shared_scales = ResidentPlanes::new();
+        let stats0 = Arc::new(Stats::default());
+        let stats1 = Arc::new(Stats::default());
+        let d0 = Reader::from_files_sharing(
+            &files,
+            &planes,
+            false,
+            0,
+            4,
+            stats0.clone(),
+            1,
+            true,
+            ThpAdvice::Default,
+            None,
+            &shared_scales,
+        )
+        .unwrap();
+        let d1 = Reader::from_files_sharing(
+            &files,
+            &planes,
+            false,
+            0,
+            4,
+            stats1.clone(),
+            1,
+            true,
+            ThpAdvice::Default,
+            None,
+            &shared_scales,
+        )
+        .unwrap();
+        assert_eq!(shared_scales.len(), 1);
+        match (&d0.data, &d1.data) {
+            (Data::Disk(a), Data::Disk(b)) => {
+                assert!(Arc::ptr_eq(
+                    a.resident_scales.as_ref().unwrap(),
+                    b.resident_scales.as_ref().unwrap(),
+                ));
+            }
+            _ => panic!("expected Data::Disk readers"),
+        }
+        assert_eq!(
+            stats0.resident_scale_bytes.load(Ordering::Relaxed),
+            planes.scales.as_ref().unwrap().resident_bytes().unwrap() as u64
+        );
+        assert_eq!(stats1.resident_scale_bytes.load(Ordering::Relaxed), 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_resident_scale_plane_deduplicates_and_charges_stats_once() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-scale-helper-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = vec![0u8; 4096 * 2];
+        for (idx, b) in bytes[4096..8192].iter_mut().enumerate() {
+            *b = ((idx * 11) % 251) as u8;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let files = [Arc::new(open_file(&path).unwrap())];
+        let scale_plane = Plane::single(0, 4096, 16 * 8, 8);
+
+        let shared_scales = ResidentPlanes::new();
+        let stats0 = Stats::default();
+        let stats1 = Stats::default();
+        let s0 = load_resident_scale_plane(
+            &files,
+            &scale_plane,
+            ThpAdvice::Default,
+            None,
+            &shared_scales,
+            &stats0,
+        )
+        .unwrap();
+        let s1 = load_resident_scale_plane(
+            &files,
+            &scale_plane,
+            ThpAdvice::Default,
+            None,
+            &shared_scales,
+            &stats1,
+        )
+        .unwrap();
+        assert_eq!(shared_scales.len(), 1);
+        assert!(Arc::ptr_eq(&s0, &s1));
+        assert_eq!(
+            stats0.resident_scale_bytes.load(Ordering::Relaxed),
+            scale_plane.resident_bytes().unwrap() as u64
+        );
+        assert_eq!(stats1.resident_scale_bytes.load(Ordering::Relaxed), 0);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn from_files_sharing_mapped_deduplicates_and_gathers_single_and_multi_segment() {
+        let dir = std::env::temp_dir().join(format!(
+            "helios-engram-mapped-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w_bytes = 256usize;
+        let s_bytes = 8usize;
+        let rows_a = 1200usize;
+        let rows_b = 1100usize;
+        let total_rows = rows_a + rows_b; // 2300 >= PARALLEL_GATHER_MIN_ROWS (2048)
+        let pad_off = 4096 + 128; // intentionally non-page-aligned offset
+
+        let mut file0_data = vec![0u8; pad_off + total_rows * w_bytes + 4096];
+        for row in 0..total_rows {
+            let start = pad_off + row * w_bytes;
+            for b in 0..w_bytes {
+                file0_data[start + b] = ((row * 31 + b * 7) % 251) as u8;
+            }
+        }
+        let mut file1_data = vec![0u8; 4096 + total_rows * s_bytes + 4096];
+        for row in 0..total_rows {
+            let start = 4096 + row * s_bytes;
+            for b in 0..s_bytes {
+                file1_data[start + b] = ((row * 17 + b * 13 + 5) % 241) as u8;
+            }
+        }
+        let p0 = dir.join("weights.bin");
+        let p1 = dir.join("scales.bin");
+        std::fs::write(&p0, &file0_data).unwrap();
+        std::fs::write(&p1, &file1_data).unwrap();
+
+        // Open with O_DIRECT (matching production Model::load handles) to confirm Linux mmap
+        // serves page-cached reads cleanly over O_DIRECT descriptors.
+        let files = [
+            Arc::new(open_file(&p0).unwrap()),
+            Arc::new(open_file(&p1).unwrap()),
+        ];
+
+        // 1. Single-segment mapped weights + resident scales deduplicated across 4 ranks.
+        let single_planes = Planes::two(
+            Plane::single(0, pad_off as u64, total_rows * w_bytes, w_bytes),
+            Plane::single(1, 4096, total_rows * s_bytes, s_bytes),
+        );
+        let shared = ResidentPlanes::new();
+        let mut readers = Vec::new();
+        let mut stats_list = Vec::new();
+        for _ in 0..4 {
+            let stats = Arc::new(Stats::default());
+            let r = Reader::from_files_sharing_mapped(
+                &files,
+                &single_planes,
+                false,
+                true,
+                0,
+                total_rows,
+                stats.clone(),
+                1,
+                true,
+                ThpAdvice::Default,
+                None,
+                &shared,
+            )
+            .unwrap();
+            readers.push(r);
+            stats_list.push(stats);
+        }
+        assert_eq!(shared.mapped_len(), 1);
+        assert_eq!(shared.len(), 1);
+        assert_eq!(
+            stats_list[0].resident_scale_bytes.load(Ordering::Relaxed),
+            single_planes.scales.as_ref().unwrap().resident_bytes().unwrap() as u64
+        );
+        for s in &stats_list[1..] {
+            assert_eq!(s.resident_scale_bytes.load(Ordering::Relaxed), 0);
+        }
+
+        // Gather 2300 rows (triggers parallel + AVX2 streaming on 32B-aligned buffer) with -1 sentinels.
+        let ids: Vec<i64> = (0..total_rows)
+            .map(|i| if i % 19 == 0 { -1 } else { ((i * 997) % total_rows) as i64 })
+            .collect();
+        let out_bytes = ids.len() * (w_bytes + s_bytes);
+        let aligned_raw = Aligned::new(out_bytes + 64).unwrap();
+        let aligned_out = unsafe { std::slice::from_raw_parts_mut(aligned_raw.0 as *mut u8, out_bytes) };
+        let pending = readers[0]
+            .gather_into_output(&single_planes, &ids, aligned_out)
+            .unwrap();
+        assert!(!pending);
+        assert_eq!(stats_list[0].disk_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(stats_list[0].cache_bytes.load(Ordering::Relaxed), 0);
+
+        let scale_base = ids.len() * w_bytes;
+        for (pos, &id) in ids.iter().enumerate() {
+            let w_got = &aligned_out[pos * w_bytes..(pos + 1) * w_bytes];
+            let s_got = &aligned_out[scale_base + pos * s_bytes..scale_base + (pos + 1) * s_bytes];
+            if id < 0 {
+                assert!(w_got.iter().all(|&v| v == 0));
+                assert!(s_got.iter().all(|&v| v == 0));
+            } else {
+                let row = id as usize;
+                assert_eq!(w_got, &file0_data[pad_off + row * w_bytes..pad_off + (row + 1) * w_bytes]);
+                assert_eq!(s_got, &file1_data[4096 + row * s_bytes..4096 + (row + 1) * s_bytes]);
+            }
+        }
+
+        // 2. Multi-segment mapped weights parity check (including unaligned output slice).
+        let multi_planes = Planes::two(
+            Plane::from_segments(
+                vec![
+                    PlaneSegment {
+                        file: 0,
+                        offset: pad_off as u64,
+                        nbytes: rows_a * w_bytes,
+                    },
+                    PlaneSegment {
+                        file: 0,
+                        offset: (pad_off + rows_a * w_bytes) as u64,
+                        nbytes: rows_b * w_bytes,
+                    },
+                ],
+                w_bytes,
+            )
+            .unwrap(),
+            Plane::single(1, 4096, total_rows * s_bytes, s_bytes),
+        );
+        let mut multi_reader = Reader::from_files_sharing_mapped(
+            &files,
+            &multi_planes,
+            false,
+            true,
+            0,
+            total_rows,
+            Arc::new(Stats::default()),
+            1,
+            true,
+            ThpAdvice::Default,
+            None,
+            &shared,
+        )
+        .unwrap();
+        let mut unaligned_buf = vec![0u8; out_bytes + 7];
+        multi_reader
+            .gather_into_output(&multi_planes, &ids, &mut unaligned_buf[3..3 + out_bytes])
+            .unwrap();
+        assert_eq!(&unaligned_buf[3..3 + out_bytes], aligned_out);
+
+        drop(readers);
+        drop(multi_reader);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mapped_plane_rejects_truncated_file_disabled_scales_and_mismatched_geometry() {
+        let dir = std::env::temp_dir().join(format!(
+            "helios-engram-mapped-checks-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w_bytes = 256usize;
+        let s_bytes = 8usize;
+        let rows = 64usize;
+        let p0 = dir.join("weights.bin");
+        let p1 = dir.join("scales.bin");
+        // Write weights file short by one row to exercise truncation check.
+        std::fs::write(&p0, vec![0x5Au8; (rows - 1) * w_bytes]).unwrap();
+        std::fs::write(&p1, vec![0xA5u8; rows * s_bytes]).unwrap();
+        let files = [
+            Arc::new(open_file(&p0).unwrap()),
+            Arc::new(open_file(&p1).unwrap()),
+        ];
+
+        // 1. Truncated backing file is rejected before mmap (preventing SIGBUS).
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * w_bytes, w_bytes),
+            Plane::single(1, 0, rows * s_bytes, s_bytes),
+        );
+        let err = MappedPlane::map_plane(&files, &planes.weights, None, None)
+            .err()
+            .expect("truncated file must be rejected");
+        assert!(
+            err.to_string().contains("exceeds backing file size"),
+            "unexpected truncation error: {err}"
+        );
+
+        // Extend weights file to full length and re-open.
+        std::fs::write(&p0, vec![0x5Au8; rows * w_bytes]).unwrap();
+        let files = [
+            Arc::new(open_file(&p0).unwrap()),
+            Arc::new(open_file(&p1).unwrap()),
+        ];
+
+        // 2. Mapped weights with scale plane reject `resident_scales = false`.
+        let shared = ResidentPlanes::new();
+        let err = Reader::from_files_sharing_mapped(
+            &files,
+            &planes,
+            false,
+            true,
+            0,
+            rows,
+            Arc::new(Stats::default()),
+            1,
+            false,
+            ThpAdvice::Default,
+            None,
+            &shared,
+        )
+        .err()
+        .expect("map_weights with scales and resident_scales=false must be rejected");
+        assert!(
+            err.to_string().contains("resident scale"),
+            "unexpected resident_scales error: {err}"
+        );
+
+        // 3. Mapped weights without scale plane still allow `resident_scales = false`.
+        let no_scale_planes = Planes::single(Plane::single(0, 0, rows * w_bytes, w_bytes));
+        let mut reader = Reader::from_files_sharing_mapped(
+            &files,
+            &no_scale_planes,
+            false,
+            true,
+            0,
+            rows,
+            Arc::new(Stats::default()),
+            1,
+            false,
+            ThpAdvice::Default,
+            None,
+            &shared,
+        )
+        .unwrap();
+
+        // 4. Local precondition checks reject mismatched row width or oversized plane geometry.
+        let wrong_width = Planes::single(Plane::single(0, 0, rows * 128, 128));
+        let mut out = vec![0u8; 128];
+        assert!(reader.gather_into_output(&wrong_width, &[0], &mut out).is_err());
+
+        let too_many_rows = Planes::single(Plane::single(0, 0, (rows + 1) * w_bytes, w_bytes));
+        let mut out = vec![0u8; w_bytes];
+        assert!(reader.gather_into_output(&too_many_rows, &[0], &mut out).is_err());
+
+        drop(reader);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mlock_admission_enforces_rlimit_vmlck_cumulative_reservation_cap_and_headroom() {
+        let status_no_cap = "\
+Name:\tflare-cli
+VmSize:\t  102400 kB
+VmLck:\t  524288 kB
+CapEff:\t0000000000000000
+";
+        assert_eq!(
+            parse_proc_status_vm_lck_and_cap_ipc_lock(status_no_cap),
+            (512 << 20, false)
+        );
+
+        let status_with_cap = "\
+VmLck:\t   1024 kB
+CapEff:\t0000000000004000
+";
+        assert_eq!(
+            parse_proc_status_vm_lck_and_cap_ipc_lock(status_with_cap),
+            (1 << 20, true)
+        );
+
+        const GIB: u64 = 1 << 30;
+        // Missing live headroom always refuses mlock.
+        assert!(!mlock_admission_allowed(
+            10 * GIB,
+            u64::MAX,
+            true,
+            0,
+            0,
+            true,
+            None,
+        ));
+        // Finite RLIMIT_MEMLOCK respects both VmLck and cumulative in-flight reservations.
+        assert!(mlock_admission_allowed(
+            4 * GIB,
+            10 * GIB,
+            false,
+            2 * GIB,
+            4 * GIB,
+            false,
+            Some(64 * GIB),
+        ));
+        assert!(!mlock_admission_allowed(
+            7 * GIB,
+            10 * GIB,
+            false,
+            2 * GIB,
+            4 * GIB,
+            false,
+            Some(64 * GIB),
+        ));
+        // CAP_IPC_LOCK bypasses finite RLIMIT_MEMLOCK, but still enforces live headroom reserve.
+        assert!(mlock_admission_allowed(
+            10 * GIB,
+            64 << 10,
+            false,
+            0,
+            0,
+            true,
+            Some(64 * GIB),
+        ));
+        // Live headroom reserve = max(available / 8, 16 GiB). With 100 GiB available and
+        // 80 GiB in-flight reservation (0 VmLck yet), 10 GiB more leaves < 16 GiB reserve.
+        assert!(!mlock_admission_allowed(
+            10 * GIB,
+            u64::MAX,
+            true,
+            0,
+            80 * GIB,
+            true,
+            Some(100 * GIB),
+        ));
+        // With 256 GiB available (reserve = 32 GiB), 183 GiB + 0 in-flight + 32 GiB = 215 GiB <= 256 GiB.
+        assert!(mlock_admission_allowed(
+            183 * GIB,
+            u64::MAX,
+            true,
+            0,
+            0,
+            false,
+            Some(256 * GIB),
+        ));
+        // Second 183 GiB plane cannot also lock on 256 GiB host once first 183 GiB is reserved.
+        assert!(!mlock_admission_allowed(
+            183 * GIB,
+            u64::MAX,
+            true,
+            0,
+            183 * GIB,
+            false,
+            Some(256 * GIB),
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gather_pool_handles_concurrent_multirank_fused_gathers_and_reuses_workers() {
+        let dir = std::env::temp_dir().join(format!(
+            "helios-engram-pool-concurrent-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w_bytes = 256usize;
+        let s_bytes = 8usize;
+        let total_rows = 4096usize;
+        let mut weights_data = vec![0u8; total_rows * w_bytes];
+        for row in 0..total_rows {
+            for b in 0..w_bytes {
+                weights_data[row * w_bytes + b] = ((row * 37 + b * 11) % 251) as u8;
+            }
+        }
+        let mut scales_data = vec![0u8; total_rows * s_bytes];
+        for row in 0..total_rows {
+            for b in 0..s_bytes {
+                scales_data[row * s_bytes + b] = ((row * 19 + b * 3 + 7) % 241) as u8;
+            }
+        }
+        let pw = dir.join("weights.bin");
+        let ps = dir.join("scales.bin");
+        std::fs::write(&pw, &weights_data).unwrap();
+        std::fs::write(&ps, &scales_data).unwrap();
+        let files = [
+            Arc::new(open_file(&pw).unwrap()),
+            Arc::new(open_file(&ps).unwrap()),
+        ];
+        let planes = Planes::two(
+            Plane::from_segments(
+                vec![
+                    PlaneSegment {
+                        file: 0,
+                        offset: 0,
+                        nbytes: 2048 * w_bytes,
+                    },
+                    PlaneSegment {
+                        file: 0,
+                        offset: (2048 * w_bytes) as u64,
+                        nbytes: 2048 * w_bytes,
+                    },
+                ],
+                w_bytes,
+            )
+            .unwrap(),
+            Plane::single(1, 0, total_rows * s_bytes, s_bytes),
+        );
+        let shared = ResidentPlanes::new();
+        let mut readers: Vec<Reader> = (0..4)
+            .map(|_| {
+                Reader::from_files_sharing_mapped(
+                    &files,
+                    &planes,
+                    false,
+                    true,
+                    0,
+                    total_rows,
+                    Arc::new(Stats::default()),
+                    1,
+                    true,
+                    ThpAdvice::Default,
+                    None,
+                    &shared,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let weights_ref = &weights_data;
+        let scales_ref = &scales_data;
+        let planes_ref = &planes;
+        std::thread::scope(|scope| {
+            for (rank, reader) in readers.iter_mut().enumerate() {
+                scope.spawn(move || {
+                    let gather_rows = 3072usize;
+                    let ids: Vec<i64> = (0..gather_rows)
+                        .map(|i| {
+                            if (i + rank) % 23 == 0 {
+                                -1
+                            } else {
+                                ((i * 73 + rank * 19) % total_rows) as i64
+                            }
+                        })
+                        .collect();
+                    let out_bytes = gather_rows * (w_bytes + s_bytes);
+                    let aligned_raw = Aligned::new(out_bytes + 64).unwrap();
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut(aligned_raw.0 as *mut u8, out_bytes)
+                    };
+                    for _ in 0..20 {
+                        assert!(!reader.gather_into_output(planes_ref, &ids, out).unwrap());
+                    }
+                    let scale_base = gather_rows * w_bytes;
+                    for (pos, &id) in ids.iter().enumerate() {
+                        let w_got = &out[pos * w_bytes..(pos + 1) * w_bytes];
+                        let s_got =
+                            &out[scale_base + pos * s_bytes..scale_base + (pos + 1) * s_bytes];
+                        if id < 0 {
+                            assert!(w_got.iter().all(|&v| v == 0));
+                            assert!(s_got.iter().all(|&v| v == 0));
+                        } else {
+                            let row = id as usize;
+                            assert_eq!(w_got, &weights_ref[row * w_bytes..(row + 1) * w_bytes]);
+                            assert_eq!(s_got, &scales_ref[row * s_bytes..(row + 1) * s_bytes]);
+                        }
+                    }
+                });
+            }
+        });
+        drop(readers);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gather_pool_propagates_worker_panic_and_recovers_cleanly() {
+        let pool = GatherPool::new(
+            #[cfg(target_os = "linux")]
+            None,
+        );
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.parallel_for(2048, 256, |start, end| {
+                if (start..end).contains(&512) {
+                    panic!("synthetic gather panic");
+                }
+            });
+        }));
+        assert!(panicked.is_err());
+
+        // Subsequent jobs on the same pool must complete cleanly without deadlocking.
+        let sum = AtomicU64::new(0);
+        pool.parallel_for(2048, 256, |start, end| {
+            let local: u64 = (start..end).map(|i| i as u64).sum();
+            sum.fetch_add(local, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 2047 * 2048 / 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_planes_none_numa_target_does_not_inherit_caller_single_cpu_pin() {
+        let Some(baseline) = crate::engram::numa::allowed_cpus() else {
+            return;
+        };
+        if baseline.len() < 2 {
+            return;
+        }
+        // Construct `ResidentPlanes` on the unpinned process thread (multi-NUMA `None`).
+        let shared = ResidentPlanes::with_numa_target(None);
+        assert_eq!(shared.warm_cpus(), Some(baseline.as_slice()));
+        let pool = shared.gather_pool();
+        let single_cpu = vec![baseline[0]];
+        // Simulate a rank worker thread pinned to a single CPU lazily starting the shared pool.
+        let helper_masks = Mutex::new(Vec::<Vec<usize>>::new());
+        std::thread::scope(|scope| {
+            let pool_ref = &pool;
+            let masks_ref = &helper_masks;
+            let single_ref = &single_cpu;
+            scope.spawn(move || {
+                assert!(crate::engram::numa::pin_current_thread(single_ref));
+                let caller_tid = std::thread::current().id();
+                for _ in 0..8 {
+                    pool_ref.parallel_for(4096, 256, |_start, _end| {
+                        if std::thread::current().id() == caller_tid {
+                            std::thread::sleep(Duration::from_millis(2));
+                        } else if let Some(cpus) = crate::engram::numa::allowed_cpus() {
+                            masks_ref.lock().unwrap().push(cpus);
+                        }
+                    });
+                    if !masks_ref.lock().unwrap().is_empty() {
+                        break;
+                    }
+                }
+            });
+        });
+        let observed = helper_masks.into_inner().unwrap();
+        assert!(
+            !observed.is_empty(),
+            "expected at least one helper worker to participate in parallel gather"
+        );
+        for cpus in observed {
+            assert_eq!(
+                cpus, baseline,
+                "shared gather worker must restore process-baseline CPUs instead of inheriting caller pin"
+            );
+        }
     }
 }

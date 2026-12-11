@@ -936,9 +936,14 @@ pub(super) fn min_cache_requirement(
     })
 }
 
+/// Minimum host RAM headroom preserved when automatically promoting embedding weights
+/// to shared `MAP_PRIVATE` file-backed host RAM on discrete-GPU Linux hosts.
+const AUTO_MAPPED_ENGRAM_MIN_RESERVE_BYTES: u64 = 16 << 30;
+
 /// Host memory breakdown planned for a deployment's Engram embedding tables on one host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct EngramHostPlan {
+    pub(super) auto_mapped_weights: bool,
     pub(super) resident_scales: bool,
     pub(super) resident_bytes: u64,
     pub(super) staging_bytes: u64,
@@ -946,9 +951,63 @@ pub(super) struct EngramHostPlan {
     pub(super) prefetch_enabled: bool,
     pub(super) prefetch_queue_bytes: u64,
     pub(super) total_bytes: u64,
+    /// File-backed weight bytes scheduled for asynchronous background population when
+    /// `auto_mapped_weights` is active; deducted from subsequent discrete host-pool sizing
+    /// so competing host pools do not double-spend pre-warm `MemAvailable`.
+    pub(super) pending_mapped_weight_bytes: u64,
+}
+
+/// Returns effective available host RAM in bytes on Linux, clamped to cgroup v1/v2 limits
+/// (accounting for reclaimable `inactive_file`) via [`host_ram_bytes`], or `None` on
+/// unsupported platforms.
+pub(super) fn available_host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        host_ram_bytes().map(|snapshot| snapshot.free)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Decides whether default (unspecified) embedding-table storage should promote weight
+/// planes to shared `MAP_PRIVATE` host mappings with background `MADV_POPULATE_READ`
+/// warming instead of `O_DIRECT` disk reads through a bounded row cache.
+pub(super) fn should_auto_map_engram(
+    has_tables: bool,
+    weight_bytes: u64,
+    scale_bytes: u64,
+    other_host_bytes: u64,
+    integrated: bool,
+    available_host_bytes: Option<u64>,
+    options: &LoadOptions,
+) -> bool {
+    if !cfg!(target_os = "linux")
+        || !has_tables
+        || weight_bytes == 0
+        || integrated
+        || options.embedding_table_storage.is_some()
+        || options.embedding_table_resident_scales.is_some()
+        || options.embedding_table_cache_bytes.is_some()
+        || options.embedding_table_workers.is_some()
+        || options.memory_limit.is_some()
+    {
+        return false;
+    }
+    let Some(available) = available_host_bytes else {
+        return false;
+    };
+    let reserve = (available / 8).max(AUTO_MAPPED_ENGRAM_MIN_RESERVE_BYTES);
+    weight_bytes
+        .checked_add(scale_bytes)
+        .and_then(|tables| tables.checked_add(other_host_bytes))
+        .and_then(|total| total.checked_add(reserve))
+        .is_some_and(|needed| available >= needed)
 }
 
 /// Compute total host memory required by Engram embedding tables on one host under `options`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_engram_host_memory(
     has_tables: bool,
@@ -960,11 +1019,55 @@ pub(super) fn plan_engram_host_memory(
     integrated: bool,
     options: &LoadOptions,
 ) -> Result<EngramHostPlan> {
+    plan_engram_host_memory_for_host(
+        has_tables,
+        has_scale_planes,
+        weight_bytes,
+        scale_bytes,
+        staging_bytes,
+        prefetch_queue_bytes,
+        0,
+        integrated,
+        None,
+        options,
+    )
+}
+
+/// Compute total host memory required by Engram embedding tables on one host under `options`,
+/// optionally promoting default disk tables to shared mapped host RAM when `available_host_bytes`
+/// holds the unique weight, scale, staging, and mapped-host allocations with reserve headroom.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_engram_host_memory_for_host(
+    has_tables: bool,
+    has_scale_planes: bool,
+    weight_bytes: u64,
+    scale_bytes: u64,
+    staging_bytes: u64,
+    prefetch_queue_bytes: u64,
+    mapped_host_bytes: u64,
+    integrated: bool,
+    available_host_bytes: Option<u64>,
+    options: &LoadOptions,
+) -> Result<EngramHostPlan> {
     if !has_tables {
         return Ok(EngramHostPlan::default());
     }
+    let other_host_bytes = mapped_host_bytes.saturating_add(staging_bytes);
+    let auto_mapped_weights = should_auto_map_engram(
+        has_tables,
+        weight_bytes,
+        scale_bytes,
+        other_host_bytes,
+        integrated,
+        available_host_bytes,
+        options,
+    );
     let ram = options.embedding_table_storage == Some(crate::engram::Storage::Ram);
-    let resident_scales = options.embedding_resident_scales(has_scale_planes, integrated);
+    let resident_scales = if auto_mapped_weights {
+        has_scale_planes
+    } else {
+        options.embedding_resident_scales(has_scale_planes, integrated)
+    };
     let resident_bytes = if ram {
         weight_bytes
             .checked_add(scale_bytes)
@@ -974,8 +1077,16 @@ pub(super) fn plan_engram_host_memory(
     } else {
         0
     };
-    let cache_bytes = options.embedding_cache_bytes(true, integrated);
-    let prefetch_enabled = options.embedding_prefetch(cache_bytes);
+    let cache_bytes = if auto_mapped_weights {
+        0
+    } else {
+        options.embedding_cache_bytes(true, integrated)
+    };
+    let prefetch_enabled = if auto_mapped_weights {
+        false
+    } else {
+        options.embedding_prefetch(cache_bytes)
+    };
     let prefetch_queue_bytes = if prefetch_enabled {
         prefetch_queue_bytes
     } else {
@@ -988,7 +1099,9 @@ pub(super) fn plan_engram_host_memory(
         .ok_or_else(|| {
             invalid("embedding tables, staging, and row cache exceed the memory budget")
         })?;
+    let pending_mapped_weight_bytes = if auto_mapped_weights { weight_bytes } else { 0 };
     Ok(EngramHostPlan {
+        auto_mapped_weights,
         resident_scales,
         resident_bytes,
         staging_bytes,
@@ -996,6 +1109,7 @@ pub(super) fn plan_engram_host_memory(
         prefetch_enabled,
         prefetch_queue_bytes,
         total_bytes,
+        pending_mapped_weight_bytes,
     })
 }
 
@@ -1301,7 +1415,7 @@ pub(super) fn capacities(
 ) -> Result<(u64, u64, u64)> {
     if cores.len() != available.len()
         || cores.is_empty()
-        || !(1..=64).contains(&active)
+        || !(1..=crate::execution::REQUEST_LANES as u64).contains(&active)
         || width == 0
         || page_tokens == 0
     {
@@ -1501,6 +1615,7 @@ impl NativeModel {
         options: &LoadOptions,
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
+        pending_engram_weight_bytes: u64,
     ) -> Result<CacheSizing> {
         let probe = matches!(mode, CacheSizingMode::Probe { .. });
         let automatic = options.max_concurrency.is_none() && active > 1;
@@ -1599,7 +1714,9 @@ impl NativeModel {
                     options.memory_limit,
                     future,
                 )),
-                None => Ok(flare_selene::offload::host_pool_budget(future)?),
+                None => Ok(flare_selene::offload::host_pool_budget(
+                    future.saturating_add(pending_engram_weight_bytes),
+                )?),
             }
         };
         let input_window = crate::offload::input_staging_bytes(&contract, |name| {
@@ -1935,8 +2052,9 @@ impl NativeModel {
         let async_transfer_host_caps = if has_async_transfers {
             let total_host_ram = crate::async_transfer::worker::total_host_ram_bytes();
             let discrete_ranks = self.ranks.iter().filter(|r| !r.integrated).count();
+            let discrete_future = host_future.saturating_add(pending_engram_weight_bytes);
             let (discrete_avail, discrete_total) = if discrete_ranks > 0 {
-                async_transfer_host_ram(host_future, options.pool_ram_limit.is_none())
+                async_transfer_host_ram(discrete_future, options.pool_ram_limit.is_none())
             } else {
                 (0, total_host_ram)
             };
@@ -1958,7 +2076,7 @@ impl NativeModel {
                         .as_ref()
                         .and_then(|adapter| adapter.non_local_memory());
                     if options.pool_ram_limit.is_none() {
-                        available = wddm_host_budget(available, host_future, non_local);
+                        available = wddm_host_budget(available, discrete_future, non_local);
                     }
                     let mib = |v: Option<u64>| {
                         v.map_or_else(|| "unavailable".into(), |b| format!("{} MiB", b >> 20))
@@ -3509,6 +3627,63 @@ mod tests {
     }
 
     #[test]
+    fn capacities_accepts_request_lanes_up_to_512_and_rejects_out_of_range() {
+        let single = [core(100 << 20, 2 << 20, 100_000)];
+        for active in [64u64, 65, 128] {
+            let (rows, pages, snapshots) =
+                capacities(&single, &[80 << 30], active, 1, 64, None, |_, _| Some(0))
+                    .unwrap_or_else(|err| panic!("expected active={active} to fit 80 GiB: {err}"));
+            assert_eq!(rows - snapshots, active + 1);
+            assert!(pages >= active * 128);
+        }
+        for active in [256u64, 512] {
+            let err = capacities(&single, &[80 << 30], active, 1, 64, None, |_, _| Some(0))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err.contains("invalid cache planning geometry"),
+                "active={active} must pass geometry validation: {err}"
+            );
+        }
+        for active in [64u64, 65, 128, 256, 512] {
+            let (rows, pages, snapshots) =
+                capacities(&single, &[256 << 30], active, 1, 64, None, |_, _| Some(0))
+                    .unwrap_or_else(|err| panic!("expected active={active} to fit 256 GiB: {err}"));
+            assert_eq!(rows - snapshots, active + 1);
+            assert!(pages >= active * 128);
+        }
+        let make_wide_rank = || {
+            let mut rank = core(8 << 20, 1 << 20, 100_000);
+            rank.allocations[0].sizing.as_mut().unwrap().maximum = 8192;
+            rank
+        };
+        let tp_ranks = [make_wide_rank(), make_wide_rank()];
+        for active in [65u64, 128, 256, 512] {
+            let (rows, pages, snapshots) = capacities(
+                &tp_ranks,
+                &[256 << 30, 256 << 30],
+                active,
+                6,
+                64,
+                None,
+                |_, _| Some(0),
+            )
+            .unwrap_or_else(|err| panic!("expected TP active={active} width=6 to succeed: {err}"));
+            assert_eq!(rows - snapshots, 1 + active * 6);
+            assert!(pages >= active * 128);
+        }
+        for invalid_active in [0u64, crate::execution::REQUEST_LANES as u64 + 1] {
+            let err = capacities(&single, &[256 << 30], invalid_active, 1, 64, None, |_, _| Some(0))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("invalid cache planning geometry"),
+                "expected invalid geometry for active={invalid_active}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU"]
     fn cuda_memory_limits_account_for_context_and_allocations() {
         use super::super::driver::Driver;
@@ -4175,5 +4350,134 @@ SwapTotal:              0 kB
             }),
         });
         assert_eq!(min_device_pool_bytes(&p).unwrap(), 340 << 20);
+    }
+
+    #[test]
+    fn should_auto_map_engram_and_plan_respect_headroom_and_explicit_overrides() {
+        let weights = 183u64 << 30;
+        let scales = 6u64 << 30;
+        let staging = 128u64 << 20;
+        let prefetch_q = 16u64 << 20;
+        let ample_host = Some(256u64 << 30); // reserve = 32 GiB; needed = 221 GiB <= 256 GiB
+        let tight_host = Some(210u64 << 30); // reserve = 26.25 GiB; needed = 215.25 GiB > 210 GiB
+
+        let defaults = LoadOptions::default();
+        assert_eq!(
+            should_auto_map_engram(true, weights, scales, staging, false, ample_host, &defaults),
+            cfg!(target_os = "linux")
+        );
+        assert!(!should_auto_map_engram(true, weights, scales, staging, false, tight_host, &defaults));
+        // Competing mapped-host allocations + staging are included in admission accounting.
+        assert!(!should_auto_map_engram(
+            true,
+            weights,
+            scales,
+            40u64 << 30,
+            false,
+            ample_host,
+            &defaults
+        ));
+        assert!(!should_auto_map_engram(true, weights, scales, staging, true, ample_host, &defaults));
+        assert!(!should_auto_map_engram(true, weights, scales, staging, false, None, &defaults));
+        assert!(!should_auto_map_engram(false, weights, scales, staging, false, ample_host, &defaults));
+
+        let explicit_disk = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Disk),
+            ..Default::default()
+        };
+        assert!(!should_auto_map_engram(true, weights, scales, staging, false, ample_host, &explicit_disk));
+
+        let explicit_ram = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Ram),
+            ..Default::default()
+        };
+        assert!(!should_auto_map_engram(true, weights, scales, staging, false, ample_host, &explicit_ram));
+
+        let explicit_no_scales = LoadOptions {
+            embedding_table_resident_scales: Some(false),
+            ..Default::default()
+        };
+        assert!(!should_auto_map_engram(
+            true,
+            weights,
+            scales,
+            staging,
+            false,
+            ample_host,
+            &explicit_no_scales
+        ));
+        let no_scales_plan = plan_engram_host_memory_for_host(
+            true,
+            true,
+            weights,
+            scales,
+            staging,
+            prefetch_q,
+            0,
+            false,
+            ample_host,
+            &explicit_no_scales,
+        )
+        .unwrap();
+        assert!(!no_scales_plan.auto_mapped_weights);
+        assert!(!no_scales_plan.resident_scales);
+        assert_eq!(no_scales_plan.resident_bytes, 0);
+        assert_eq!(no_scales_plan.pending_mapped_weight_bytes, 0);
+
+        let explicit_yes_scales = LoadOptions {
+            embedding_table_resident_scales: Some(true),
+            ..Default::default()
+        };
+        assert!(!should_auto_map_engram(
+            true,
+            weights,
+            scales,
+            staging,
+            false,
+            ample_host,
+            &explicit_yes_scales
+        ));
+
+        let explicit_cache = LoadOptions {
+            embedding_table_cache_bytes: Some(8 << 30),
+            ..Default::default()
+        };
+        assert!(!should_auto_map_engram(true, weights, scales, staging, false, ample_host, &explicit_cache));
+
+        let explicit_workers = LoadOptions {
+            embedding_table_workers: Some(4),
+            ..Default::default()
+        };
+        assert!(!should_auto_map_engram(true, weights, scales, staging, false, ample_host, &explicit_workers));
+
+        let explicit_mem_limit = LoadOptions {
+            memory_limit: Some(MemoryLimit::Bytes(128 << 30)),
+            ..Default::default()
+        };
+        assert!(!should_auto_map_engram(true, weights, scales, staging, false, ample_host, &explicit_mem_limit));
+
+        let plan = plan_engram_host_memory_for_host(
+            true,
+            true,
+            weights,
+            scales,
+            staging,
+            prefetch_q,
+            0,
+            false,
+            ample_host,
+            &defaults,
+        )
+        .unwrap();
+        if cfg!(target_os = "linux") {
+            assert!(plan.auto_mapped_weights);
+            assert!(plan.resident_scales);
+            assert_eq!(plan.resident_bytes, scales);
+            assert_eq!(plan.cache_bytes, 0);
+            assert!(!plan.prefetch_enabled);
+            assert_eq!(plan.prefetch_queue_bytes, 0);
+            assert_eq!(plan.total_bytes, scales + staging);
+            assert_eq!(plan.pending_mapped_weight_bytes, weights);
+        }
     }
 }

@@ -928,14 +928,14 @@ fn logprob_readback_uses_only_emitted_positions_and_validates_chosen_ids() {
             row[3] = (-2f32).to_bits() as i32;
         }
         let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_ne_bytes()).collect();
-        let decoded = transport::decode_logprobs(&bytes, &records, k, fields, 1 << 2, &[]).unwrap();
+        let decoded = transport::decode_logprobs(&bytes, &records, k, fields, LaneMask::bit(2), &[]).unwrap();
         assert!(decoded[0].iter().all(Option::is_none));
         assert_eq!(decoded[2][0].as_ref().unwrap().token, 7);
         assert_eq!(decoded[2][1].as_ref().unwrap().logprob, -3.);
         assert_eq!(decoded[2][0].as_ref().unwrap().top.len(), 1);
         assert!(decoded[2][2..].iter().all(Option::is_none));
         records[2].vector.as_mut().unwrap().tokens[0] = 4;
-        assert!(transport::decode_logprobs(&bytes, &records, k, fields, 1 << 2, &[]).is_err());
+        assert!(transport::decode_logprobs(&bytes, &records, k, fields, LaneMask::bit(2), &[]).is_err());
         records[2].vector.as_mut().unwrap().tokens[0] = 7;
     }
 }
@@ -1027,7 +1027,7 @@ fn packed_combined_peer_agreement_checks_the_complete_committed_vector() {
     vector.offered_drafts = 1;
     let record = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(vector), ..Default::default() };
-    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
+    let completion = || FrameCompletion { speculative_survival: None, packed_grammar_drafts: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![record.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     for mutation in 0..5 {
         let root = completion(); let mut peer = completion();
@@ -1049,7 +1049,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
     let active = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(TokenVector { verification_width: 6, tokens: vec![-1; 16], ..Default::default() }),
         ..Default::default() };
-    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
+    let mut root = FrameCompletion { speculative_survival: None, packed_grammar_drafts: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![active.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     root.records[3].status = 0;
     let mut peer_records = root.records.clone();
@@ -1063,7 +1063,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
         let bytes: Vec<_> = records.iter().flat_map(|r| r.fields()).flat_map(i64::to_le_bytes).collect();
         transport::decode_records(&bytes, crate::cache::Fence(1), 4, VECTOR_RECORD_FIELDS).unwrap();
     }
-    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, records: peer_records, fence: root.fence, graph_index: root.graph_index,
+    let mut peer = FrameCompletion { speculative_survival: None, packed_grammar_drafts: None, prompt_logprobs: None, records: peer_records, fence: root.fence, graph_index: root.graph_index,
         timing: Default::default(), logprobs: None, proposal_confidence: None };
     parallel::agree_speculative(&root, &peer).unwrap();
     peer.records[3].generation += 1;
@@ -1096,7 +1096,7 @@ fn explicit_logprob_decoding_preserves_order_appends_sample_and_honors_pitch() {
                     records,
                     MAX_TOP_LOGPROBS,
                     fields,
-                    2,
+                    LaneMask::from_u64(2),
                     &selections,
                 )
             };
@@ -1297,7 +1297,7 @@ fn core_sized_logprobs_and_survival_decode_active_and_padding_rows() {
         let start = capacity * fields;
         words[start..start + 4].copy_from_slice(&[42, (-0.5f32).to_bits() as i32, 42, (-0.5f32).to_bits() as i32]);
         let bytes: Vec<_> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
-        let decoded = transport::decode_logprobs(&bytes, &records, 1, fields, 2, &[vec![], vec![]]).unwrap();
+        let decoded = transport::decode_logprobs(&bytes, &records, 1, fields, LaneMask::from_u64(2), &[vec![], vec![]]).unwrap();
         assert_eq!(decoded[1].len(), capacity);
         assert_eq!(decoded[1][0].as_ref().unwrap().token, 42);
         assert!(decoded[0].iter().all(Option::is_none));
@@ -1508,5 +1508,434 @@ fn packed_prefill_manifest_validation_enforces_geometry_and_excludes_scored_pref
             value.validate().is_err(),
             "expected invalid packed prefill ({kind:?}, B={batch}, W={width}, P={packed}, D={drafts}) to fail"
         );
+    }
+}
+
+#[test]
+fn collective_class_classifies_validated_mixed_and_speculative_graphs() {
+    let mut value = manifest();
+    value.input_frame_bytes = 64;
+    value.buffers.push(BufferDescriptor {
+        name: "prefill_row".into(),
+        address: 0x5000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    let base_bindings = value.graphs[0].input_bindings.clone();
+    let mut mixed_bindings = base_bindings.clone();
+    mixed_bindings.push(InputBinding {
+        buffer_name: "prefill_row".into(),
+        host_offset: 48,
+        nbytes: 4,
+    });
+    let make = |idx: usize,
+                name: &str,
+                kind: GraphKind,
+                batch: usize,
+                tokens: usize,
+                packed: usize,
+                drafts: usize,
+                prefill: usize,
+                bindings: Vec<InputBinding>| GraphDescriptor {
+        name: name.into(),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 0x6000 + idx,
+        batch_capacity: batch,
+        token_capacity: tokens,
+        packed_token_capacity: packed,
+        draft_tokens: drafts,
+        confidence_width: 0,
+        prefill_capacity: prefill,
+        estimated_duration_ns: 1_000,
+        input_bindings: bindings,
+        tuned_bindings: vec![],
+    };
+    value.graphs = vec![
+        make(0, "init", GraphKind::Init, 1, 1, 0, 0, 0, base_bindings.clone()),
+        make(1, "restore", GraphKind::Restore, 1, 1, 0, 0, 0, base_bindings.clone()),
+        make(2, "snapshot", GraphKind::Snapshot, 1, 1, 0, 0, 0, base_bindings.clone()),
+        make(3, "resume", GraphKind::Resume, 1, 1, 0, 0, 0, base_bindings.clone()),
+        make(4, "vision", GraphKind::Vision, 1, 16, 0, 0, 0, base_bindings.clone()),
+        make(5, "prefill_paired", GraphKind::Prefill, 1, 128, 0, 0, 0, base_bindings.clone()),
+        make(6, "terminal_paired", GraphKind::TerminalPrefill, 1, 128, 0, 0, 0, base_bindings.clone()),
+        make(7, "prefill_unpaired", GraphKind::Prefill, 1, 256, 0, 0, 0, base_bindings.clone()),
+        make(8, "decode", GraphKind::Decode, 4, 1, 0, 0, 0, base_bindings.clone()),
+        make(9, "mixed_main_only", GraphKind::Mixed, 2, 1, 0, 0, 64, mixed_bindings.clone()),
+        make(10, "mixed_speculative", GraphKind::Mixed, 2, 4, 0, 0, 64, mixed_bindings),
+        make(11, "spec_w1", GraphKind::Speculative, 4, 1, 4, 0, 0, base_bindings.clone()),
+        make(12, "spec_copy_draft_only", GraphKind::Speculative, 4, 4, 16, 0, 0, base_bindings.clone()),
+        make(13, "spec_learned_draft", GraphKind::Speculative, 4, 4, 16, 3, 0, base_bindings.clone()),
+    ];
+    value.validate().unwrap();
+
+    let expected = [
+        ("init", CollectiveClass::RankLocal),
+        ("restore", CollectiveClass::RankLocal),
+        ("snapshot", CollectiveClass::RankLocal),
+        ("resume", CollectiveClass::RankLocal),
+        ("vision", CollectiveClass::RankLocal),
+        ("prefill_paired", CollectiveClass::EncoderOnly),
+        ("terminal_paired", CollectiveClass::FullMainOnly),
+        ("prefill_unpaired", CollectiveClass::FullMainOnly),
+        ("decode", CollectiveClass::FullMainOnly),
+        ("mixed_main_only", CollectiveClass::FullMainOnly),
+        ("mixed_speculative", CollectiveClass::DraftAndMain),
+        ("spec_w1", CollectiveClass::FullMainOnly),
+        ("spec_copy_draft_only", CollectiveClass::FullMainOnly),
+        ("spec_learned_draft", CollectiveClass::DraftAndMain),
+    ];
+    for (graph, (name, class)) in value.graphs.iter().zip(expected) {
+        assert_eq!(graph.name, name);
+        assert_eq!(
+            value.collective_class(graph),
+            class,
+            "unexpected CollectiveClass for {name}"
+        );
+    }
+
+    // Validated ScoredPrefill manifest classifies as FullMainOnly.
+    let mut scored_manifest = with_logprobs(MAX_TOP_LOGPROBS);
+    scored_manifest.input_frame_bytes = 640;
+    scored_manifest.buffers.extend([
+        BufferDescriptor {
+            name: "prompt_target_tokens".into(),
+            address: 0x200000,
+            nbytes: 128 * 4,
+            dtype: Dtype::Int32,
+            shape: vec![128],
+            strides: vec![1],
+        },
+        BufferDescriptor {
+            name: "prompt_logprobs".into(),
+            address: 0x300000,
+            nbytes: 2 * 128 * PROMPT_FIELDS * 4,
+            dtype: Dtype::Int32,
+            shape: vec![2, 128, PROMPT_FIELDS],
+            strides: vec![128 * PROMPT_FIELDS, PROMPT_FIELDS, 1],
+        },
+    ]);
+    let mut scored_bindings = scored_manifest.graphs[0].input_bindings.clone();
+    scored_bindings.push(InputBinding {
+        buffer_name: "prompt_target_tokens".into(),
+        host_offset: 64,
+        nbytes: 128 * 4,
+    });
+    scored_manifest.graphs = vec![make(
+        20,
+        "scored_prefill",
+        GraphKind::ScoredPrefill,
+        1,
+        128,
+        0,
+        0,
+        0,
+        scored_bindings,
+    )];
+    scored_manifest.validate().unwrap();
+    assert_eq!(
+        scored_manifest.collective_class(&scored_manifest.graphs[0]),
+        CollectiveClass::FullMainOnly
+    );
+}
+
+#[test]
+fn split_speculative_roles_partition_by_narrow_and_validate_packed_grammar() {
+    let mut value = manifest();
+    let base_offset = value.input_frame_bytes;
+    value.completion_token_capacity = 8;
+    value.max_active = 4;
+    let completion = value.buffers.iter_mut().find(|b| b.name == "completion_records").unwrap();
+    completion.shape = vec![2, 4, COMPLETION_METADATA_FIELDS + 8];
+    completion.strides = vec![4 * (COMPLETION_METADATA_FIELDS + 8), COMPLETION_METADATA_FIELDS + 8, 1];
+    completion.nbytes = 2 * 4 * (COMPLETION_METADATA_FIELDS + 8) * 8;
+    value.buffers.push(BufferDescriptor {
+        name: "proposal_confidence".into(),
+        address: 0x4000_0000,
+        nbytes: 2 * 4 * 7 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![2, 4, 7],
+        strides: vec![28, 7, 1],
+    });
+    value.buffers.push(BufferDescriptor {
+        name: "packed_grammar_drafts".into(),
+        address: 0x5000_0000,
+        nbytes: 4 * 7 * 4,
+        dtype: Dtype::Int32,
+        shape: vec![4, 7],
+        strides: vec![7, 1],
+    });
+    let mask_nbytes = 4 * 8 * 2 * 4;
+    value.buffers.push(BufferDescriptor {
+        name: "packed_grammar_mask".into(),
+        address: 0x6000_0000,
+        nbytes: mask_nbytes,
+        dtype: Dtype::Int32,
+        shape: vec![4, 8, 2],
+        strides: vec![16, 2, 1],
+    });
+    value.input_frame_bytes = base_offset + mask_nbytes;
+    let base_inputs = value.graphs[0].input_bindings.clone();
+    let mut next_handle = 1usize;
+    let mut make = |name: &str, batch: usize, tokens: usize, packed: usize, drafts: usize, conf: usize, bind_mask: bool| {
+        let mut inputs = base_inputs.clone();
+        if bind_mask {
+            inputs.push(InputBinding {
+                buffer_name: "packed_grammar_mask".into(),
+                host_offset: base_offset,
+                nbytes: mask_nbytes,
+            });
+        }
+        let handle = next_handle;
+        next_handle += 1;
+        GraphDescriptor {
+            name: name.into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            handle,
+            batch_capacity: batch,
+            token_capacity: tokens,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            draft_tokens: drafts,
+            confidence_width: conf,
+            estimated_duration_ns: 0,
+            input_bindings: inputs,
+            tuned_bindings: vec![],
+        }
+    };
+    value.graphs = vec![
+        make("speculative1x1", 1, 1, 1, 0, 0, false),
+        make("packed-proposal2x8-drafts7", 2, 8, 2, 7, 7, false),
+        make("packed-verify2x8-drafts7-tokens8", 2, 8, 8, 7, 0, true),
+        make("packed-speculative2x8-drafts7-tokens8", 2, 8, 8, 7, 7, false),
+        // Wide-only proposal at B=4 must not pair with narrow-only verifier at B=4.
+        make("packed-proposal4x8-drafts7", 4, 8, 4, 7, 7, false),
+        make("narrow-packed-verify4x8-drafts7-tokens8", 4, 8, 8, 7, 0, false),
+    ];
+    value.validate().unwrap();
+    assert_eq!(value.speculative_role(&value.graphs[0]), Some(SpeculativeRole::WidthOne));
+    assert_eq!(value.speculative_role(&value.graphs[1]), Some(SpeculativeRole::SplitProposal));
+    assert_eq!(value.speculative_role(&value.graphs[2]), Some(SpeculativeRole::SplitVerify));
+    assert_eq!(value.speculative_role(&value.graphs[3]), Some(SpeculativeRole::Fused));
+    assert_eq!(value.speculative_role(&value.graphs[4]), Some(SpeculativeRole::Fused));
+    assert_eq!(value.speculative_role(&value.graphs[5]), Some(SpeculativeRole::Fused));
+    assert_eq!(value.collective_class(&value.graphs[1]), CollectiveClass::DraftOnly);
+    assert_eq!(value.collective_class(&value.graphs[2]), CollectiveClass::FullMainOnly);
+    assert!(!value.graph_consumes_engram(&value.graphs[1]));
+    assert!(value.graph_consumes_engram(&value.graphs[2]));
+    assert_eq!(
+        value.packed_grammar_layout(),
+        Some(PackedGrammarLayout { batch_capacity: 4, width: 8, draft_depth: 7, mask_words: 2 })
+    );
+
+    // Binding packed_grammar_mask on the unpaired narrow verifier must fail.
+    let mut bad_unpaired = value.clone();
+    bad_unpaired.graphs[5].input_bindings.push(InputBinding {
+        buffer_name: "packed_grammar_mask".into(),
+        host_offset: base_offset,
+        nbytes: mask_nbytes,
+    });
+    assert!(bad_unpaired.validate().is_err());
+
+    // Binding packed_grammar_drafts as a graph input must fail.
+    let mut bad_input = value.clone();
+    bad_input.input_frame_bytes += 4 * 7 * 4;
+    bad_input.graphs[1].input_bindings.push(InputBinding {
+        buffer_name: "packed_grammar_drafts".into(),
+        host_offset: base_offset + mask_nbytes,
+        nbytes: 4 * 7 * 4,
+    });
+    assert!(bad_input.validate().is_err());
+
+    // Non-contiguous packed_grammar_mask strides must fail.
+    let mut bad_stride = value.clone();
+    bad_stride.buffers.iter_mut().find(|b| b.name == "packed_grammar_mask").unwrap().strides = vec![32, 2, 1];
+    assert!(bad_stride.packed_grammar_layout().is_none());
+    assert!(bad_stride.validate().is_err());
+}
+
+#[test]
+fn split_proposal_skips_stale_completion_records_while_non_proposal_rejects_them() {
+    let capacity = 4usize;
+    let token_capacity = 8usize;
+    let fields = COMPLETION_METADATA_FIELDS + token_capacity;
+    let mut stale = vec![CompletionRecord::idle(token_capacity); capacity];
+    stale[0] = CompletionRecord {
+        generation: 1,
+        submission_sequence: 1,
+        consumed_tokens: 0,
+        generated_tokens: 0,
+        token_id: -1,
+        status: 1,
+        vector: Some(TokenVector {
+            emitted_count: 0,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            model_reserved: -1,
+            draft_cache_consumed: 0,
+            verification_width: 1,
+            tokens: vec![-1; token_capacity],
+        }),
+        ..Default::default()
+    };
+    let mut bytes = Vec::with_capacity(capacity * fields * 8);
+    for record in &stale {
+        for field in record.fields() {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    let err = decode_frame_records(false, &bytes, crate::cache::Fence(3), capacity, fields, token_capacity)
+        .expect_err("non-proposal must reject stale prior-frame completion record");
+    assert!(err.to_string().contains("invalid or stale device completion record"), "{err}");
+
+    let records = decode_frame_records(true, &bytes, crate::cache::Fence(3), capacity, fields, token_capacity)
+        .expect("split proposal must synthesize idle completion records");
+    assert_eq!(records.len(), capacity);
+    assert!(records.iter().all(|r| r.status == 0 && r.token_id == -1));
+}
+
+#[test]
+fn manifest_and_transport_accept_128_256_and_512_lanes_and_reject_513() {
+    let fields = VECTOR_RECORD_FIELDS;
+    for max_active in [128usize, 256, 512] {
+        let mut value = manifest();
+        value.max_active = max_active;
+        let capacity = value.request_capacity();
+        value.buffers[2].shape = vec![2, capacity, fields];
+        value.buffers[2].strides = vec![capacity * fields, fields, 1];
+        value.buffers[2].nbytes = 2 * capacity * fields * 8;
+        let mut cursor = 0x10000usize;
+        for buf in &mut value.buffers {
+            buf.address = cursor;
+            cursor += (buf.nbytes + 255) & !255;
+        }
+        value.graphs[0].batch_capacity = capacity;
+        value.validate().unwrap_or_else(|err| {
+            panic!("manifest with max_active={max_active} should validate: {err}")
+        });
+        let raw = vec![0u8; capacity * fields * 8];
+        let decoded = transport::decode_records(&raw, crate::cache::Fence(1), capacity, fields)
+            .unwrap_or_else(|err| panic!("decode_records failed for capacity={capacity}: {err}"));
+        assert_eq!(decoded.len(), capacity);
+        let survival = vec![vec![-1.0f32; MAX_DRAFT_TOKENS]; capacity];
+        validate_speculative_survival(&survival, &decoded).unwrap_or_else(|err| {
+            panic!("validate_speculative_survival failed for capacity={capacity}: {err}")
+        });
+    }
+    let mut oversized = manifest();
+    oversized.max_active = 513;
+    let capacity = oversized.request_capacity();
+    oversized.buffers[2].shape = vec![2, capacity, fields];
+    oversized.buffers[2].strides = vec![capacity * fields, fields, 1];
+    oversized.buffers[2].nbytes = 2 * capacity * fields * 8;
+    let mut cursor = 0x10000usize;
+    for buf in &mut oversized.buffers {
+        buf.address = cursor;
+        cursor += (buf.nbytes + 255) & !255;
+    }
+    let err = oversized.validate().unwrap_err();
+    assert!(err.to_string().contains("max_active must be 1 through 512"), "{err}");
+}
+
+#[test]
+fn lane_mask_ordering_and_logprob_resolution_cover_slots_above_64() {
+    assert!(LaneMask::bit(64) > LaneMask::bit(63));
+    assert!(LaneMask::bit(511) > LaneMask::bit(256));
+    let combined = LaneMask::bit(3).with(64).with(129).with(511);
+    assert_eq!(combined.count_ones(), 4);
+    assert_eq!(combined.count_before(129), 2);
+    assert_eq!(combined.count_before(511), 3);
+    assert_eq!(combined.iter().collect::<Vec<_>>(), vec![3, 64, 129, 511]);
+
+    let token_capacity = 8;
+    let fields = 4;
+    for capacity in [128usize, 256, 512] {
+        let target_slot = capacity - 1;
+        let mut m = manifest();
+        m.completion_token_capacity = token_capacity;
+        m.max_active = capacity;
+        let comp_fields = COMPLETION_METADATA_FIELDS + token_capacity;
+        m.buffers[2].shape = vec![2, capacity, comp_fields];
+        m.buffers[2].strides = vec![capacity * comp_fields, comp_fields, 1];
+        m.buffers[2].nbytes = 2 * capacity * comp_fields * 8;
+        let mut cursor = 0x10000usize;
+        for buf in &mut m.buffers {
+            buf.address = cursor;
+            cursor += (buf.nbytes + 255) & !255;
+        }
+        let next_addr = cursor;
+        let logprob_bytes = 2 * capacity * token_capacity * fields * size_of::<i32>();
+        let gate_bytes = capacity * size_of::<i32>();
+        m.buffers.push(BufferDescriptor {
+            name: "completion_logprobs".into(),
+            address: next_addr,
+            nbytes: logprob_bytes,
+            dtype: Dtype::Int32,
+            shape: vec![2, capacity, token_capacity, fields],
+            strides: vec![
+                capacity * token_capacity * fields,
+                token_capacity * fields,
+                fields,
+                1,
+            ],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "logprob_requested".into(),
+            address: next_addr + ((logprob_bytes + 255) & !255),
+            nbytes: gate_bytes,
+            dtype: Dtype::Int32,
+            shape: vec![capacity],
+            strides: vec![1],
+        });
+        let gate_offset = m.input_frame_bytes;
+        m.input_frame_bytes += (gate_bytes + 7) & !7;
+        m.graphs[0].kind = GraphKind::Decode;
+        m.graphs[0].batch_capacity = capacity;
+        m.graphs[0].input_bindings.push(InputBinding {
+            buffer_name: "logprob_requested".into(),
+            host_offset: gate_offset,
+            nbytes: gate_bytes,
+        });
+        m.validate().unwrap();
+
+        let mut flags = vec![0i32; capacity];
+        flags[target_slot] = 1;
+        let flag_bytes: Vec<u8> = flags.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let uploads = [
+            Upload {
+                buffer: "logprob_requested",
+                offset: 0,
+                bytes: &flag_bytes,
+            },
+        ];
+        let mut storage = Vec::new();
+        let resolved = transport::validate_uploads(&m, 0, &uploads, &mut storage).unwrap();
+        assert_eq!(resolved.logprobs, LaneMask::bit(target_slot));
+
+        let mut records = vec![CompletionRecord::idle(token_capacity); capacity];
+        records[target_slot].status = 1;
+        records[target_slot].generation = 1;
+        records[target_slot].submission_sequence = 1;
+        records[target_slot].token_id = 42;
+        let vector = records[target_slot].vector.as_mut().unwrap();
+        vector.emitted_count = 1;
+        vector.tokens[0] = 42;
+        let mut words = vec![0i32; capacity * token_capacity * fields];
+        let start = target_slot * token_capacity * fields;
+        words[start..start + 4].copy_from_slice(&[
+            42,
+            (-0.25f32).to_bits() as i32,
+            42,
+            (-0.25f32).to_bits() as i32,
+        ]);
+        let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let decoded =
+            transport::decode_logprobs(&bytes, &records, 1, fields, resolved.logprobs, &[]).unwrap();
+        assert_eq!(decoded[target_slot][0].as_ref().unwrap().token, 42);
+        assert!(decoded[0][0].is_none());
     }
 }

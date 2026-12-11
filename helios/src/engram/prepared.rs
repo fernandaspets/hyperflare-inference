@@ -304,11 +304,17 @@ impl PreparedTables {
             }
         }
         let stats = Arc::new(super::Stats::default());
+        let gather_pool = Arc::new(reader::GatherPool::for_current_process());
         let readers = self
             .data
             .iter()
             .map(|(weights, scales)| {
-                reader::Reader::resident(weights.clone(), scales.clone(), stats.clone())
+                reader::Reader::resident_with_pool(
+                    weights.clone(),
+                    scales.clone(),
+                    stats.clone(),
+                    Arc::clone(&gather_pool),
+                )
             })
             .collect();
         Ok(Binding {

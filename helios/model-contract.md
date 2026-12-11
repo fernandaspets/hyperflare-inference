@@ -31,6 +31,40 @@ mapped allocations, and workspaces through confirmed drain, with no Python
 calls, CUDA allocation, compilation, or capture during serving. Missing variants
 or inconsistent contracts fail startup; out-of-capacity requests fail admission.
 
+Signed deployment preparation metadata may declare `dp_ep = true` (and optional
+`ep_hetero_recv_tokens`, `ep_max_local_tokens`, `ep_ping_pong`, and
+`dp_ep_narrow_max_fleet_concurrency`) on a single-host multi-rank core
+(`world_size >= 2`). For compatibility with earlier dual-catalog cores,
+`parallelism_from_preparation` also accepts the `dp_ep_narrow_lanes` deployment
+parameter when `dp_ep_narrow_max_fleet_concurrency` is absent or carries an
+identical value, and rejects manifests where the two keys disagree or either is
+malformed. `NativeModel::load` parses these into `ParallelismContract::DpEp`
+(normalizing serialized output to `dp_ep_narrow_max_fleet_concurrency`), rejects
+multi-host `dp_ep`, host prefix-cache offload with `dp_ep`, and a positive
+narrow concurrency bound or `ep_ping_pong = true` without `dp_ep`, allocates an
+independent per-rank Engram delivery queue backed by per-process deduplicated
+read-only host weight and scale planes (`ResidentPlanes`), and
+`ExecutionManifest::collective_class` classifies each graph structurally
+(`RankLocal`, `EncoderOnly`, `FullMainOnly`, `DraftAndMain`). Single-strip
+heterogeneous collective wave eligibility requires `ep_hetero_recv_tokens > 0`
+(failing closed to homogeneous waves when `ep_hetero_recv_tokens == 0`) and uses
+the declared `ep_max_local_tokens` strip cap when positive, `2047` when
+`ep_ping_pong = true` omits `ep_max_local_tokens`, and the exporter default
+`4096` otherwise.
+Multi-rank DP-EP serving also rejects host-hashed Engram tables (tables lacking
+a device request mailbox), non-empty `persistent_workers`, and mismatched
+per-rank graph or tuning-graph catalogs at startup, and rejects
+`prompt_logprobs` (`ScoredPrefill`) requests at admission. When
+`dp_ep_narrow_max_fleet_concurrency > 0`, the deployment carries a `narrow-*`
+compute graph family (`Prefill`, optional `TerminalPrefill` / packed prefill,
+`Resume`, and `Speculative` or `Decode` up to
+`dp_ep_narrow_max_fleet_concurrency` fleet-wide simultaneous requests) alongside
+the wide catalog while sharing `Init`, `Restore`, `Snapshot`, and `Vision`;
+load-time selection and catalog validation partition the wide and narrow
+families independently, reject `narrow-*` graphs on non-dual-catalog cores, and
+classify `narrow-resume*` as `FullMainOnly` because narrow resume runs
+collective sharded-head sampling across all ranks.
+
 Execution ABI, prepared model contract, and container payload format are
 independent version domains. ABI labels do not gate loading; Helios validates
 declared layouts and operations so engine upgrades load supported cores without
@@ -45,9 +79,12 @@ speculative widths, and serving defaults. Load-time selection may narrow
 concurrency and speculative width, ignores any `COPY_DRAFT` graphs, and packs
 inactive sentinels into bound `COPY_TOKEN_*` or `COPY_GRAMMAR_*` inputs.
 Physical cache capacities replace preparation counts after graph load. Core
-defaults fill missing settings while explicit startup options win. Optional
-preparation metadata and weight catalogs do not affect serving even when absent
-or using unfamiliar versions.
+defaults fill missing settings while explicit startup options win. Except for
+the signed DP-EP topology parameters (`dp_ep`, `ep_hetero_recv_tokens`,
+`ep_max_local_tokens`, `ep_ping_pong`, `dp_ep_narrow_max_fleet_concurrency`)
+described above, optional preparation metadata and weight
+catalogs do not affect serving even when absent or using unfamiliar versions
+(and cores omitting `dp_ep` default to tensor parallelism).
 
 `ModelContract` (`proto/runtime_core.proto`) carries semantic version 1, 2, or 3
 (exporters write 3), `vocabulary`, `input_vocabulary`, `vision`, `cache`,
@@ -132,12 +169,21 @@ Under contract version 3, a prepared model may additionally declare multi-reques
 `1 <= W <= P`, 64-aligned `max(64, B) <= P <= B * W`,
 `P <= prefill_chunk_size`, `draft_tokens == 0`). Single-request prefill (`B == 1`)
 retains `packed_token_capacity == 0`, and `SCORED_PREFILL` stays `B == 1`.
-Packed prefill is text-only: shared validation forbids `IMAGE_FEATURE_SLOT`,
+Packed prefill is text-only: Ignition exports omit `IMAGE_FEATURE_SLOT`,
 `IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, and `IMAGE_RIGHT_CONTEXT` when
-`B >= 2`. `PACKED_TOKEN` spans `P` rows; shared packing sets per-lane
-`QUERY_LENGTH` and `SAMPLE_ENABLED` (enabling sampling independently per
-completing lane), packs active tokens contiguously within `P`, and rejects
-image-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
+`B >= 2` and declare the per-request query ceiling directly in `token_capacity`
+(`W`). For permanent core compatibility
+([core-principles.md](../docs/core-principles.md#6-permanent-model-core-compatibility))
+with packed prefill cores exported before separate per-request `token_capacity`
+declarations, Helios accepts optional neutral vision metadata bindings (never
+`IMAGE_TENSOR`) on `B >= 2` prefill graphs, unconditionally stages `-1` for
+slot/index and `0` for context metadata while rejecting image-conditioned lanes,
+and clamps per-lane scheduled and packed query length to `min(W, 1024)` when
+`W == P` alongside neutral vision metadata bindings. `PACKED_TOKEN` spans `P`
+rows; shared packing sets per-lane `QUERY_LENGTH` and `SAMPLE_ENABLED`
+(enabling sampling independently per completing lane), packs active tokens
+contiguously within `P`, and rejects image-conditioned lanes or sums exceeding
+`P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
 
 ### Complete speculative generation
 

@@ -1,0 +1,10955 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+//! Native data-parallel / expert-parallel (DP-EP) catalog, prefix-affinity router,
+//! lockstep wave election, and cross-rank coordinator.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    hash::Hasher,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use twox_hash::XxHash3_64;
+
+use crate::{
+    Error, Result,
+    execution::{CollectiveClass, ExecutionManifest, GraphKind, LaneMask, SamplingMode, SpeculativeRole},
+    model::ParallelismContract,
+};
+
+/// Token stride between prefix-directory fingerprints.
+const ROUTER_PREFIX_BLOCK_TOKENS: usize = crate::cache::HASH_BLOCK_TOKENS;
+/// Maximum number of `(prefix_len, fingerprint)` entries retained in [`DpRouter`]'s
+/// advisory prefix directory before evicting the least-recently-used quartile.
+/// Sized to hold >1,600 completely disjoint 20k-token conversations at full 64-token
+/// block granularity without evicting live sessions.
+const ROUTER_MAX_DIRECTORY_ENTRIES: usize = 524_288;
+/// Baseline maximum load skew (`preferred_load - min_load`) at low occupancy or Narrow mode.
+const ROUTER_MAX_SKEW: usize = 2;
+/// Upper bound on load-proportional affinity skew at high Wide concurrency so normal
+/// turn-completion jitter does not evict deep KV prefixes onto cold ranks.
+const ROUTER_HIGH_LOAD_MAX_SKEW: usize = 16;
+/// Minimum unique cached prefix token gain (above the deepest prefix held by a peer that
+/// avoids crossing a decode bucket cliff or active-slot ceiling) required to allow bounded
+/// over-subscription queue slack on a saturated warm owner rank.
+const ROUTER_DEEP_PREFIX_MIN_GAIN_TOKENS: usize = 512;
+/// Scaling factor (`tokens * bucket_slots`) governing the unique cached token gain needed
+/// to cross a decode batch bucket cliff (`fleet_bucket -> next_bucket`), proportional to
+/// `(next_bucket - fleet_bucket) / fleet_bucket^2` (fractional bucket jump times expected
+/// dwell waves `~1 / fleet_bucket`).
+const ROUTER_CLIFF_BYPASS_TOKEN_SCALE: usize = 131_072;
+/// Maximum per-rank over-subscription queue slack permitted on a warm owner rank when
+/// preserving a deep unique prefix at active-slot saturation (`max_active_per_rank`),
+/// scaled as `(max_active_per_rank / 16).min(ROUTER_DEEP_PREFIX_MAX_QUEUE_SLACK)`.
+const ROUTER_DEEP_PREFIX_MAX_QUEUE_SLACK: usize = 8;
+/// Maximum consecutive waves a ready prefill may be deferred behind decode.
+pub(crate) const MAX_PREFILL_WAIT_WAVES: usize = 2;
+/// Maximum consecutive waves ready decode may be deferred behind prefill.
+pub(crate) const MAX_DECODE_WAIT_WAVES: usize = 1;
+/// Maximum consecutive sibling prefill waves that may bypass a waiting prefill
+/// rank (for example, an `EncoderOnly` chunk waiting behind `FullMainOnly`
+/// overlap) before that bypassed prefill receives priority.
+pub(crate) const MAX_PREFILL_BYPASS_WAVES: usize = 2;
+/// Maximum consecutive decode waves an under-filled short prefill (fewer lanes
+/// than the smallest declared packed prefill shape and at most half its token
+/// capacity, on ranks already actively decoding at least that many lanes) may
+/// wait to coalesce additional short suffixes into a packed prefill wave.
+pub(crate) const MAX_UNDERFILLED_PREFILL_WAIT_WAVES: usize = 4;
+/// Default single-strip local token cap for non-ping-pong DP-EP deployments
+/// that declare `ep_hetero_recv_tokens > 0` without explicit
+/// `ep_max_local_tokens` metadata (matching the exporter's 4096-token
+/// non-stripped EP collective limit).
+pub(crate) const DEFAULT_EP_MAX_LOCAL_TOKENS: usize = 4096;
+
+/// One phase-2 verification entry inside a DP-EP split speculative ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DpEpVerifyEntry {
+    pub graph_index: usize,
+    pub packed_token_capacity: usize,
+    pub binds_packed_grammar_mask: bool,
+}
+
+/// Per-rank phase-2 Wide split verification assignment agreed at the midpoint barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DpEpSplitVerifyAction {
+    /// Active rank verifies its buffered proposal using `entry` from the active ladder.
+    Verify(DpEpVerifyEntry),
+    /// Idle rank executes `graph_index` with zero live rows (`zero_live_full_main` in
+    /// heterogeneous waves, or the fleet-wide verifier graph in homogeneous waves).
+    ZeroLive { graph_index: usize },
+}
+
+/// Authoritative Narrow-mode phase-2 split verification bundle broadcast by rank 0 at the
+/// midpoint barrier so every rank consumes identical verifier geometry, per-lane token lengths,
+/// confidence, and draft token IDs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NarrowSplitVerifyAgreement {
+    pub entry: DpEpVerifyEntry,
+    pub lane_tokens: Vec<usize>,
+    pub confidence: Vec<Vec<f32>>,
+    pub packed_grammar_drafts: Option<Vec<Vec<i32>>>,
+}
+
+/// Maximum number of candidate phase-2 `packed-verify` rungs supported inline for causal
+/// fleet-joint midpoint election.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) const MAX_DP_EP_SPLIT_RUNGS: usize = 12;
+/// Number of strictly ordered `(u, v)` pairs with `0 <= u < v < MAX_DP_EP_SPLIT_RUNGS`.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) const MAX_DP_EP_SPLIT_PAIRS: usize =
+    MAX_DP_EP_SPLIT_RUNGS * (MAX_DP_EP_SPLIT_RUNGS - 1) / 2;
+/// Steady wall-time samples collected per `(batch, packed, load_bucket)` before exiting
+/// active cost-calibration probing.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) const SPLIT_COST_PROBE_SAMPLES: usize = 2;
+const SPLIT_WALL_RING_CAPACITY: usize = 5;
+const SPLIT_MAX_PROBE_ATTEMPTS: u64 = 6;
+const SPLIT_REFRESH_INTERVAL_STEPS: u64 = 64;
+/// Maximum exponential refresh backoff shift (`1 << 3 = 8x`, up to `512` steady steps between
+/// periodic refreshes for heavily dominated rungs).
+const SPLIT_MAX_REFRESH_BACKOFF_SHIFT: u8 = 3;
+/// A rung whose steady realized throughput (`tokens / us`) stays below this fraction of the
+/// active `(batch, load_bucket)` best calibrated rung rate backs off its periodic refresh
+/// interval exponentially when confirmed by a periodic refresh, resetting immediately if rates
+/// shift.
+const SPLIT_DOMINATED_RUNG_RATE_RATIO: f64 = 0.85;
+const SPLIT_RATE_DECAY: f64 = 63.0 / 64.0;
+/// EWMA decay for per-rung strictly-causal actual/predicted token yield ratio.
+const SPLIT_YIELD_CAL_DECAY: f64 = 7.0 / 8.0;
+/// Conjugate token-volume prior anchoring a cold or low-concurrency rung's yield
+/// ratio toward `1.0` so small-batch binomial noise cannot cause thrash while wide
+/// cohorts converge within 1–2 calibration probes.
+const SPLIT_YIELD_CAL_PRIOR_TOKENS: f64 = 400.0;
+/// Bounds on per-rung causal yield ratio calibration (`actual / predicted`).
+const SPLIT_YIELD_CAL_MIN: f64 = 0.50;
+const SPLIT_YIELD_CAL_MAX: f64 = 2.00;
+
+#[inline]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) const fn dp_ep_split_pair_index(u: usize, v: usize) -> usize {
+    debug_assert!(u < v && v < MAX_DP_EP_SPLIT_RUNGS);
+    u * (2 * MAX_DP_EP_SPLIT_RUNGS - u - 1) / 2 + (v - u - 1)
+}
+
+/// Quartile load bucket (`1..=4`) of active fleet lanes relative to lockstep fleet capacity
+/// (`batch * world_size`), separating light vs saturated waves for wall-time modeling.
+#[inline]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) fn spec_load_bucket(fleet_lanes: usize, batch: usize, world_size: usize) -> usize {
+    let cap = batch.saturating_mul(world_size);
+    if fleet_lanes == 0 || cap == 0 {
+        return 0;
+    }
+    let ratio = ((fleet_lanes.min(cap) as u128) * 4).div_ceil(cap as u128) as usize;
+    ratio.clamp(1, 4)
+}
+
+/// Per-rank causal midpoint bid submitted to [`DpEpCoordinator::agree_split_verify_causal`].
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) struct DpEpSplitMidpointBid {
+    pub eligible: bool,
+    pub batch: usize,
+    pub token_capacity: usize,
+    pub draft_tokens: usize,
+    pub max_packed: usize,
+    pub submitted_lanes: usize,
+    pub total_ceiling: usize,
+    /// Base pending rows plus one first-draft row per lane legally able to draft.
+    pub first_draft_floor: usize,
+    pub rung_count: usize,
+    pub packeds: [usize; MAX_DP_EP_SPLIT_RUNGS],
+    /// Strictly causal expected emitted tokens at each rung `u` (`expected_at[u]`), used
+    /// strictly at rung `u` (`\mathcal{F}_{P_u}`-measurable) and to record the elected
+    /// rung's predicted emission for post-verify per-rung yield calibration.
+    pub expected_at: [f64; MAX_DP_EP_SPLIT_RUNGS],
+    /// Upper-triangular marginal token-gain matrix `delta_e[dp_ep_split_pair_index(u, v)]`.
+    /// Entries with `packeds[u] < first_draft_floor` are intentionally left at `0.0` because
+    /// fleet election skips non-final rungs below `max_r(first_draft_floor)`.
+    pub delta_e: [f64; MAX_DP_EP_SPLIT_PAIRS],
+}
+
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+impl DpEpSplitMidpointBid {
+    pub fn idle(
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        max_packed: usize,
+    ) -> Self {
+        Self {
+            eligible: true,
+            batch,
+            token_capacity,
+            draft_tokens,
+            max_packed,
+            submitted_lanes: 0,
+            total_ceiling: 0,
+            first_draft_floor: 0,
+            rung_count: 0,
+            packeds: [0; MAX_DP_EP_SPLIT_RUNGS],
+            expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
+            delta_e: [0.0; MAX_DP_EP_SPLIT_PAIRS],
+        }
+    }
+
+    pub fn fallback(
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        max_packed: usize,
+        submitted_lanes: usize,
+    ) -> Self {
+        let mut bid = Self::idle(batch, token_capacity, draft_tokens, max_packed);
+        bid.eligible = false;
+        bid.submitted_lanes = submitted_lanes;
+        bid
+    }
+}
+
+/// Post-verify per-rank telemetry folded into [`DpEpSplitWorldController`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) struct DpEpSplitRankOutcome {
+    pub wave_step: u64,
+    pub batch: usize,
+    pub token_capacity: usize,
+    pub draft_tokens: usize,
+    pub packed: usize,
+    pub submitted_lanes: usize,
+    pub emitted_tokens: usize,
+    pub wall_us: u64,
+    pub steady: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SplitRungTiming {
+    wall_ring: [u64; SPLIT_WALL_RING_CAPACITY],
+    wall_len: usize,
+    wall_next: usize,
+    wall_median: u64,
+    steady_samples: u64,
+    total_attempts: u64,
+    last_used_step: u64,
+    /// Fast EWMA of realized steady throughput (`rate_tokens / rate_micros`) observed strictly
+    /// from completed prior rounds.
+    rate_tokens: f64,
+    rate_micros: f64,
+    /// Exponential refresh backoff exponent (`0..=SPLIT_MAX_REFRESH_BACKOFF_SHIFT`), increased
+    /// only when post-calibration periodic refreshes confirm heavy rate dominance.
+    refresh_backoff_shift: u8,
+    /// True only while a periodic refresh elected for this rung is in flight so Dinkelbach
+    /// exploitation rounds (which carry round-`t` confidence selection bias) never increment
+    /// backoff.
+    pending_refresh_probe: bool,
+    /// Decayed sum of clamped realized fleet tokens emitted on this rung.
+    yield_actual_tokens: f64,
+    /// Decayed sum of predicted fleet tokens accompanying `yield_actual_tokens`.
+    yield_predicted_tokens: f64,
+}
+
+impl SplitRungTiming {
+    fn push_wall(&mut self, wall_us: u64) {
+        self.wall_ring[self.wall_next] = wall_us;
+        self.wall_next = (self.wall_next + 1) % SPLIT_WALL_RING_CAPACITY;
+        if self.wall_len < SPLIT_WALL_RING_CAPACITY {
+            self.wall_len += 1;
+        }
+        let mut sorted = self.wall_ring;
+        sorted[..self.wall_len].sort_unstable();
+        self.wall_median = sorted[self.wall_len / 2];
+        self.steady_samples = self.steady_samples.saturating_add(1);
+    }
+
+    fn median_wall_us(&self) -> Option<u64> {
+        (self.wall_len != 0).then_some(self.wall_median)
+    }
+
+    fn realized_rate(&self) -> Option<f64> {
+        (self.rate_micros > 1.0).then(|| self.rate_tokens / self.rate_micros)
+    }
+
+    fn observe_yield(&mut self, actual: f64, predicted: f64) {
+        if predicted <= 1.0 || actual <= 0.0 || !predicted.is_finite() {
+            return;
+        }
+        let clamped_actual = actual.clamp(
+            predicted * SPLIT_YIELD_CAL_MIN,
+            predicted * SPLIT_YIELD_CAL_MAX,
+        );
+        self.yield_actual_tokens = self.yield_actual_tokens * SPLIT_YIELD_CAL_DECAY + clamped_actual;
+        self.yield_predicted_tokens =
+            self.yield_predicted_tokens * SPLIT_YIELD_CAL_DECAY + predicted;
+    }
+
+    fn yield_scale(&self) -> f64 {
+        if self.yield_predicted_tokens <= 0.0 {
+            return 1.0;
+        }
+        let num = self.yield_actual_tokens + SPLIT_YIELD_CAL_PRIOR_TOKENS;
+        let den = self.yield_predicted_tokens + SPLIT_YIELD_CAL_PRIOR_TOKENS;
+        (num / den).clamp(SPLIT_YIELD_CAL_MIN, SPLIT_YIELD_CAL_MAX)
+    }
+
+    fn effective_backoff_shift(&self, reference_rate: f64) -> u8 {
+        if self.refresh_backoff_shift == 0 || reference_rate <= 0.0 {
+            return 0;
+        }
+        if self
+            .realized_rate()
+            .is_some_and(|r| r < SPLIT_DOMINATED_RUNG_RATE_RATIO * reference_rate)
+        {
+            self.refresh_backoff_shift
+                .min(SPLIT_MAX_REFRESH_BACKOFF_SHIFT)
+        } else {
+            0
+        }
+    }
+
+    fn needs_probe(&self) -> bool {
+        self.steady_samples < SPLIT_COST_PROBE_SAMPLES as u64
+            && self.total_attempts < SPLIT_MAX_PROBE_ATTEMPTS
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SplitWorldRate {
+    tokens: f64,
+    micros: f64,
+}
+
+impl SplitWorldRate {
+    fn observe(&mut self, emitted: usize, wall_us: u64) {
+        self.tokens = self.tokens * SPLIT_RATE_DECAY + emitted as f64;
+        self.micros = self.micros * SPLIT_RATE_DECAY + wall_us.max(1) as f64;
+    }
+
+    fn rate(self) -> f64 {
+        if self.micros > 1.0 {
+            (self.tokens / self.micros).max(1e-6)
+        } else {
+            0.0005
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingSplitOutcome {
+    batch: usize,
+    token_capacity: usize,
+    draft_tokens: usize,
+    packed: usize,
+    reported_ranks: Vec<bool>,
+    count: usize,
+    fleet_lanes: usize,
+    fleet_emitted: usize,
+    max_wall_us: u64,
+    all_steady: bool,
+}
+
+/// World-shared load-bucketed timing and causal joint-filtration Dinkelbach controller
+/// for lockstep wide DP-EP split verification.
+#[derive(Debug)]
+pub(crate) struct DpEpSplitWorldController {
+    world_size: usize,
+    rungs: BTreeMap<(usize, usize, usize, usize, usize), SplitRungTiming>,
+    rates: BTreeMap<(usize, usize, usize, usize), SplitWorldRate>,
+    steps_since_refresh: BTreeMap<(usize, usize, usize, usize), u64>,
+    /// `(step_key, packed, raw_expected_emitted)` from the most recent `elect()` in each
+    /// `(batch, token_capacity, draft_tokens, load_bucket)`, consumed only when the exact
+    /// matching non-chained `(wave_step == step_key, packed)` steady outcome commits.
+    last_elected_prediction: BTreeMap<(usize, usize, usize, usize), (u64, usize, f64)>,
+    pending_outcomes: BTreeMap<u64, PendingSplitOutcome>,
+}
+
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+impl DpEpSplitWorldController {
+    pub fn new(world_size: usize) -> Self {
+        Self {
+            world_size: world_size.max(1),
+            rungs: BTreeMap::new(),
+            rates: BTreeMap::new(),
+            steps_since_refresh: BTreeMap::new(),
+            last_elected_prediction: BTreeMap::new(),
+            pending_outcomes: BTreeMap::new(),
+        }
+    }
+
+    pub fn record_outcome(&mut self, rank: usize, outcome: DpEpSplitRankOutcome) {
+        if rank >= self.world_size || outcome.batch == 0 || outcome.packed == 0 {
+            return;
+        }
+        const CHAINED_TAG_BIT: u64 = 1u64 << 63;
+        let tag = outcome.wave_step & CHAINED_TAG_BIT;
+        let seq = outcome.wave_step & !CHAINED_TAG_BIT;
+        let floor = seq.saturating_sub(4);
+        // Prune only within the same wave-step tag space so bit-63 chained wave outcomes
+        // never evict in-flight non-chained midpoint outcomes.
+        self.pending_outcomes
+            .retain(|&step, _| (step & CHAINED_TAG_BIT) != tag || (step & !CHAINED_TAG_BIT) >= floor);
+
+        let world_size = self.world_size;
+        let entry = self
+            .pending_outcomes
+            .entry(outcome.wave_step)
+            .or_insert_with(|| PendingSplitOutcome {
+                batch: outcome.batch,
+                token_capacity: outcome.token_capacity,
+                draft_tokens: outcome.draft_tokens,
+                packed: outcome.packed,
+                reported_ranks: vec![false; world_size],
+                count: 0,
+                fleet_lanes: 0,
+                fleet_emitted: 0,
+                max_wall_us: 0,
+                all_steady: true,
+            });
+        if entry.batch != outcome.batch
+            || entry.token_capacity != outcome.token_capacity
+            || entry.draft_tokens != outcome.draft_tokens
+            || entry.packed != outcome.packed
+        {
+            return;
+        }
+        if entry.reported_ranks[rank] {
+            return;
+        }
+        entry.reported_ranks[rank] = true;
+        entry.count += 1;
+        entry.fleet_lanes = entry.fleet_lanes.saturating_add(outcome.submitted_lanes);
+        entry.fleet_emitted = entry.fleet_emitted.saturating_add(outcome.emitted_tokens);
+        entry.max_wall_us = entry.max_wall_us.max(outcome.wall_us);
+        entry.all_steady &= outcome.steady;
+
+        if entry.count == self.world_size {
+            let done = self.pending_outcomes.remove(&outcome.wave_step).unwrap();
+            self.commit_fleet_outcome(outcome.wave_step, done);
+        }
+    }
+
+    fn best_rung_rate(
+        &self,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        load_bucket: usize,
+    ) -> f64 {
+        let mut best = 0.0f64;
+        for (&(_, _, _, _, lb), stats) in self.rungs.range(
+            (batch, token_capacity, draft_tokens, 0, 0)
+                ..=(batch, token_capacity, draft_tokens, usize::MAX, usize::MAX),
+        ) {
+            if lb == load_bucket
+                && stats.steady_samples >= SPLIT_COST_PROBE_SAMPLES as u64
+                && let Some(rate) = stats.realized_rate()
+                && rate > best
+            {
+                best = rate;
+            }
+        }
+        best
+    }
+
+    fn commit_fleet_outcome(&mut self, wave_step: u64, done: PendingSplitOutcome) {
+        let lb = spec_load_bucket(done.fleet_lanes, done.batch, self.world_size);
+        if lb == 0 || done.batch == 0 || done.packed == 0 {
+            return;
+        }
+        let bucket_key = (done.batch, done.token_capacity, done.draft_tokens, lb);
+        // Chained wide waves carry bit 63 set (`CHAINED_SPLIT_WAVE_STEP_TAG`) and never call
+        // `elect()`; leave any midpoint prediction untouched and require exact `wave_step` +
+        // `packed` equality before consuming a midpoint prediction.
+        let pred_emitted = if (wave_step & (1u64 << 63)) != 0 {
+            None
+        } else {
+            self.last_elected_prediction
+                .remove(&bucket_key)
+                .filter(|&(step, p, _)| step == wave_step && p == done.packed)
+                .map(|(_, _, pred)| pred)
+        };
+        let rung_key = (
+            done.batch,
+            done.token_capacity,
+            done.draft_tokens,
+            done.packed,
+            lb,
+        );
+        let was_refresh_probe;
+        let check_backoff;
+        {
+            let stats = self.rungs.entry(rung_key).or_default();
+            stats.total_attempts = stats.total_attempts.saturating_add(1);
+            was_refresh_probe = stats.pending_refresh_probe;
+            stats.pending_refresh_probe = false;
+            if done.all_steady && done.max_wall_us > 0 {
+                stats.push_wall(done.max_wall_us);
+                stats.rate_tokens = stats.rate_tokens * 0.5 + done.fleet_emitted as f64;
+                stats.rate_micros = stats.rate_micros * 0.5 + done.max_wall_us as f64;
+                if let Some(pred) = pred_emitted {
+                    stats.observe_yield(done.fleet_emitted as f64, pred);
+                }
+                self.rates
+                    .entry(bucket_key)
+                    .or_insert(SplitWorldRate {
+                        tokens: done.fleet_emitted as f64 * 4.0,
+                        micros: done.max_wall_us as f64 * 4.0,
+                    })
+                    .observe(done.fleet_emitted, done.max_wall_us);
+                check_backoff = stats.steady_samples > SPLIT_COST_PROBE_SAMPLES as u64
+                    && (was_refresh_probe || stats.refresh_backoff_shift > 0);
+            } else {
+                check_backoff = false;
+            }
+        }
+        if check_backoff {
+            let best_rate =
+                self.best_rung_rate(done.batch, done.token_capacity, done.draft_tokens, lb);
+            if let Some(stats) = self.rungs.get_mut(&rung_key) {
+                let dominated = best_rate > 0.0
+                    && stats
+                        .realized_rate()
+                        .is_some_and(|r| r < SPLIT_DOMINATED_RUNG_RATE_RATIO * best_rate);
+                if !dominated {
+                    stats.refresh_backoff_shift = 0;
+                } else if was_refresh_probe {
+                    stats.refresh_backoff_shift = stats
+                        .refresh_backoff_shift
+                        .saturating_add(1)
+                        .min(SPLIT_MAX_REFRESH_BACKOFF_SHIFT);
+                }
+            }
+        }
+    }
+
+    fn estimated_total_us(
+        &self,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        packed: usize,
+        load_bucket: usize,
+    ) -> f64 {
+        if let Some(med) = self
+            .rungs
+            .get(&(batch, token_capacity, draft_tokens, packed, load_bucket))
+            .and_then(SplitRungTiming::median_wall_us)
+        {
+            return med.max(1) as f64;
+        }
+        let mut count = 0usize;
+        let mut sum_x = 0.0f64;
+        let mut sum_y = 0.0f64;
+        let mut last = (0usize, 0.0f64);
+        for (&(b, w, d, p, lb), stats) in &self.rungs {
+            if b == batch
+                && w == token_capacity
+                && d == draft_tokens
+                && lb == load_bucket
+                && let Some(med) = stats.median_wall_us()
+            {
+                count += 1;
+                sum_x += p as f64;
+                sum_y += med as f64;
+                last = (p, med as f64);
+            }
+        }
+        if count >= 2 {
+            let mx = sum_x / count as f64;
+            let my = sum_y / count as f64;
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (&(b, w, d, p, lb), stats) in &self.rungs {
+                if b == batch
+                    && w == token_capacity
+                    && d == draft_tokens
+                    && lb == load_bucket
+                    && let Some(med) = stats.median_wall_us()
+                {
+                    let dx = p as f64 - mx;
+                    num += dx * (med as f64 - my);
+                    den += dx * dx;
+                }
+            }
+            if den > 1e-9 {
+                let slope = (num / den).max(1.0);
+                let intercept = my - slope * mx;
+                return (intercept + slope * packed as f64).max(100.0);
+            }
+        }
+        if count == 1 && last.0 > 0 {
+            let scale = 0.6 + 0.4 * (packed as f64 / last.0 as f64);
+            return (last.1 * scale).max(100.0);
+        }
+        12_000.0 + 300.0 * packed as f64
+    }
+
+    fn lambda_for(
+        &self,
+        batch: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        load_bucket: usize,
+        fleet_lanes: usize,
+    ) -> f64 {
+        if let Some(rate) = self
+            .rates
+            .get(&(batch, token_capacity, draft_tokens, load_bucket))
+        {
+            return rate.rate();
+        }
+        let approx_tok = (fleet_lanes.max(1) as f64) * 3.5;
+        let approx_us = 12_000.0 + 1_500.0 * (fleet_lanes.max(1) as f64);
+        approx_tok / approx_us
+    }
+
+    /// Elects the fleet-optimal Phase-2 `packed_token_capacity` across all `W` ranks using
+    /// active 2-sample rung calibration, 64-step causal refresh, and exact joint-filtration
+    /// causal Dinkelbach stopping.
+    pub fn elect(&mut self, bids: &[DpEpSplitMidpointBid], step_key: u64) -> usize {
+        let Some(first) = bids.first() else {
+            return 1;
+        };
+        let batch = first.batch;
+        let token_capacity = first.token_capacity;
+        let draft_tokens = first.draft_tokens;
+        let max_packed = first.max_packed;
+        if batch == 0
+            || max_packed == 0
+            || bids.iter().any(|b| {
+                !b.eligible
+                    || b.batch != batch
+                    || b.token_capacity != token_capacity
+                    || b.draft_tokens != draft_tokens
+                    || b.max_packed != max_packed
+            })
+        {
+            return max_packed.max(1);
+        }
+
+        let mut shared_rungs: Option<(usize, [usize; MAX_DP_EP_SPLIT_RUNGS])> = None;
+        let mut fleet_lanes = 0usize;
+        let mut max_rank_lanes = 0usize;
+        let mut max_rank_ceiling = 0usize;
+        let mut min_packed = 0usize;
+        for b in bids {
+            if b.submitted_lanes == 0 {
+                continue;
+            }
+            fleet_lanes = fleet_lanes.saturating_add(b.submitted_lanes);
+            max_rank_lanes = max_rank_lanes.max(b.submitted_lanes);
+            max_rank_ceiling = max_rank_ceiling.max(b.total_ceiling);
+            min_packed = min_packed.max(b.first_draft_floor);
+            if b.rung_count == 0 || b.rung_count > MAX_DP_EP_SPLIT_RUNGS {
+                return max_packed;
+            }
+            match shared_rungs {
+                None => shared_rungs = Some((b.rung_count, b.packeds)),
+                Some((n, p)) if n == b.rung_count && p[..n] == b.packeds[..n] => {}
+                Some(_) => return max_packed,
+            }
+        }
+        let Some((rung_count, packeds)) = shared_rungs else {
+            return max_packed;
+        };
+        if fleet_lanes == 0 || max_rank_lanes == 0 {
+            return max_packed;
+        }
+        let load_bucket = spec_load_bucket(fleet_lanes, batch, bids.len());
+        if load_bucket == 0 {
+            return max_packed;
+        }
+
+        let mut kept = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        let mut kept_len = 0usize;
+        for (u, &p) in packeds.iter().enumerate().take(rung_count) {
+            if p < max_rank_lanes || p > max_packed {
+                continue;
+            }
+            if p != max_packed && p < min_packed {
+                continue;
+            }
+            if kept_len > 0 && packeds[kept[kept_len - 1]] >= max_rank_ceiling {
+                break;
+            }
+            kept[kept_len] = u;
+            kept_len += 1;
+        }
+        if kept_len == 0 {
+            return max_packed;
+        }
+
+        let fleet_expected = |u: usize| -> f64 {
+            bids.iter()
+                .filter(|b| b.submitted_lanes > 0)
+                .map(|b| b.expected_at[u])
+                .sum()
+        };
+        let finish = |this: &mut Self, u: usize, periodic_refresh: bool| -> usize {
+            let p = packeds[u];
+            let raw_expected = fleet_expected(u);
+            let entry = this
+                .rungs
+                .entry((batch, token_capacity, draft_tokens, p, load_bucket))
+                .or_default();
+            entry.last_used_step = entry.last_used_step.max(step_key);
+            entry.pending_refresh_probe = periodic_refresh;
+            this.last_elected_prediction.insert(
+                (batch, token_capacity, draft_tokens, load_bucket),
+                (step_key, p, raw_expected),
+            );
+            p
+        };
+
+        if kept_len == 1 {
+            return finish(self, kept[0], false);
+        }
+
+        // 1. Causal active probing widest -> narrowest so lambda anchors on the widest rung
+        //    immediately and every eligible rung collects 2 steady samples without trapping.
+        for &u in kept[..kept_len].iter().rev() {
+            let key = (batch, token_capacity, draft_tokens, packeds[u], load_bucket);
+            if self.rungs.get(&key).is_none_or(SplitRungTiming::needs_probe) {
+                return finish(self, u, false);
+            }
+        }
+
+        // 2. Strictly causal periodic refresh every `SPLIT_REFRESH_INTERVAL_STEPS` steady steps,
+        //    checked before inspecting round `t`'s `delta_e`. Resets the counter unconditionally
+        //    on each 64-step tick so backed-off buckets never rescan rungs on every `elect()`.
+        //    Heavily dominated rungs (`rung_rate < 0.85 * best_rung_rate`, confirmed by a periodic
+        //    refresh) back off exponentially (`64 -> 128 -> 256 -> 512` steps) using only
+        //    completed prior outcomes, resetting immediately if `best_rung_rate` drops into range.
+        let counter = self
+            .steps_since_refresh
+            .entry((batch, token_capacity, draft_tokens, load_bucket))
+            .or_insert(0);
+        *counter = counter.saturating_add(1);
+        if *counter >= SPLIT_REFRESH_INTERVAL_STEPS {
+            *counter = 0;
+            // Scope reference best rate to active `kept[..kept_len]` rungs so an excluded rung's
+            // frozen rate never backs off currently eligible rungs.
+            let mut best_rate = 0.0f64;
+            for &u in &kept[..kept_len] {
+                if let Some(st) = self.rungs.get(&(
+                    batch,
+                    token_capacity,
+                    draft_tokens,
+                    packeds[u],
+                    load_bucket,
+                )) && st.steady_samples >= SPLIT_COST_PROBE_SAMPLES as u64
+                    && let Some(rate) = st.realized_rate()
+                    && rate > best_rate
+                {
+                    best_rate = rate;
+                }
+            }
+            let mut stalest_overall: Option<(usize, u64, usize, u8, u64)> = None;
+            let mut stalest_due: Option<(usize, u64, usize)> = None;
+            for &u in &kept[..kept_len] {
+                let p = packeds[u];
+                let key = (batch, token_capacity, draft_tokens, p, load_bucket);
+                let (last, shift) = if let Some(st) = self.rungs.get_mut(&key) {
+                    let eff = st.effective_backoff_shift(best_rate);
+                    if eff == 0 && st.refresh_backoff_shift != 0 {
+                        st.refresh_backoff_shift = 0;
+                    }
+                    (st.last_used_step, eff)
+                } else {
+                    (0, 0)
+                };
+                let age = step_key.saturating_sub(last);
+                let interval = SPLIT_REFRESH_INTERVAL_STEPS << shift;
+                if stalest_overall.is_none_or(|(_, bl, bp, _, _)| {
+                    (last, std::cmp::Reverse(p)) < (bl, std::cmp::Reverse(bp))
+                }) {
+                    stalest_overall = Some((u, last, p, shift, age));
+                }
+                if age >= interval
+                    && stalest_due.is_none_or(|(_, bl, bp)| {
+                        (last, std::cmp::Reverse(p)) < (bl, std::cmp::Reverse(bp))
+                    })
+                {
+                    stalest_due = Some((u, last, p));
+                }
+            }
+            let probe_u = match stalest_overall {
+                Some((u, _, _, 0, _)) => Some(u),
+                Some((u, _, _, shift, age))
+                    if age >= (SPLIT_REFRESH_INTERVAL_STEPS << shift) =>
+                {
+                    Some(u)
+                }
+                _ => stalest_due.map(|(u, _, _)| u),
+            };
+            if let Some(u) = probe_u {
+                return finish(self, u, true);
+            }
+        }
+
+        // 3. Exact joint-filtration causal Dinkelbach stopping rule across all ranks,
+        //    calibrated by each rung's strictly `\mathcal{F}_{t-1}`-measurable
+        //    `actual / predicted` yield ratio (anchored strictly on the
+        //    `\mathcal{F}_{P_u}`-measurable forecast `exp_u + raw_delta` so un-admitted
+        //    future confidences in `expected_at[v]` are never inspected).
+        let lambda = self.lambda_for(batch, token_capacity, draft_tokens, load_bucket, fleet_lanes);
+        let mut rung_us = [0.0f64; MAX_DP_EP_SPLIT_RUNGS];
+        let mut yield_scales = [1.0f64; MAX_DP_EP_SPLIT_RUNGS];
+        for (k, &u) in kept.iter().enumerate().take(kept_len) {
+            rung_us[k] = self.estimated_total_us(
+                batch,
+                token_capacity,
+                draft_tokens,
+                packeds[u],
+                load_bucket,
+            );
+            if let Some(stats) = self.rungs.get(&(
+                batch,
+                token_capacity,
+                draft_tokens,
+                packeds[u],
+                load_bucket,
+            )) {
+                yield_scales[k] = stats.yield_scale();
+            }
+        }
+        let mut chosen_k = 0usize;
+        for k in 0..kept_len {
+            chosen_k = k;
+            if k + 1 >= kept_len {
+                break;
+            }
+            let u = kept[k];
+            let p_u = packeds[u];
+            if p_u >= max_rank_ceiling {
+                break;
+            }
+            let t_u = rung_us[k];
+            let exp_u = fleet_expected(u);
+            let bias_u = exp_u * (yield_scales[k] - 1.0);
+            let mut upgrade = false;
+            for (v_idx, &v) in kept.iter().enumerate().take(kept_len).skip(k + 1) {
+                let t_v = rung_us[v_idx];
+                let idx = dp_ep_split_pair_index(u, v);
+                let raw_delta: f64 = bids
+                    .iter()
+                    .filter(|b| b.submitted_lanes > 0)
+                    .map(|b| b.delta_e[idx])
+                    .sum();
+                let bias_v = (exp_u + raw_delta) * (yield_scales[v_idx] - 1.0);
+                let delta_e = (raw_delta + (bias_v - bias_u)).max(0.0);
+                if delta_e - lambda * (t_v - t_u) > 0.0 {
+                    upgrade = true;
+                    break;
+                }
+            }
+            if !upgrade {
+                break;
+            }
+        }
+        finish(self, kept[chosen_k], false)
+    }
+}
+
+/// Paired phase-1 proposal and sorted phase-2 verifiers discovered from the manifest
+/// within one graph family (`is_narrow = false` for wide, `is_narrow = true` for narrow).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DpEpSplitLadder {
+    pub is_narrow: bool,
+    pub batch_capacity: usize,
+    pub token_capacity: usize,
+    pub draft_tokens: usize,
+    pub proposal_graph: usize,
+    /// Sorted strictly ascending by `packed_token_capacity`.
+    pub verifiers: Vec<DpEpVerifyEntry>,
+}
+
+impl DpEpSplitLadder {
+    /// Returns the verifier entry whose `packed_token_capacity` is the tightest
+    /// cover for `target_tokens` (clamped to the ladder's maximum verifier capacity).
+    pub fn verifier_for_demand(&self, target_tokens: usize) -> DpEpVerifyEntry {
+        self.verifiers
+            .iter()
+            .copied()
+            .find(|entry| entry.packed_token_capacity >= target_tokens)
+            .unwrap_or_else(|| *self.verifiers.last().unwrap())
+    }
+
+    /// Returns the tightest verifier entry covering `target_tokens` whose
+    /// `packed_token_capacity <= max_budget`, or the largest verifier
+    /// `<= max_budget` when `target_tokens` exceeds `max_budget`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn verifier_for_demand_capped(
+        &self,
+        target_tokens: usize,
+        max_budget: usize,
+    ) -> Option<DpEpVerifyEntry> {
+        let mut largest_within: Option<DpEpVerifyEntry> = None;
+        for &entry in &self.verifiers {
+            if entry.packed_token_capacity > max_budget {
+                break;
+            }
+            if entry.packed_token_capacity >= target_tokens {
+                return Some(entry);
+            }
+            largest_within = Some(entry);
+        }
+        largest_within
+    }
+
+    /// Smallest single-strip `FullMainOnly` verifier capacity in this ladder
+    /// that can cover at least `min_tokens`.
+    pub fn min_single_strip_verify_budget(
+        &self,
+        catalog: &DpEpCatalog,
+        min_tokens: usize,
+    ) -> Option<usize> {
+        self.verifiers
+            .iter()
+            .find(|entry| {
+                entry.packed_token_capacity >= min_tokens && {
+                    let info = catalog.graph(entry.graph_index);
+                    info.collective_class == CollectiveClass::FullMainOnly && info.single_strip
+                }
+            })
+            .map(|entry| entry.packed_token_capacity)
+    }
+
+    /// Largest single-strip `FullMainOnly` verifier capacity in this ladder
+    /// within `min_tokens..=max_budget`.
+    pub fn max_single_strip_verify_budget(
+        &self,
+        catalog: &DpEpCatalog,
+        min_tokens: usize,
+        max_budget: usize,
+    ) -> Option<usize> {
+        self.verifiers
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.packed_token_capacity >= min_tokens
+                    && entry.packed_token_capacity <= max_budget
+                    && {
+                        let info = catalog.graph(entry.graph_index);
+                        info.collective_class == CollectiveClass::FullMainOnly && info.single_strip
+                    }
+            })
+            .map(|entry| entry.packed_token_capacity)
+    }
+
+    pub fn max_packed_token_capacity(&self) -> usize {
+        self.verifiers.last().unwrap().packed_token_capacity
+    }
+}
+
+/// Per-graph collective metadata derived solely from [`ExecutionManifest`] and
+/// [`ParallelismContract`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DpEpGraphInfo {
+    pub index: usize,
+    pub kind: GraphKind,
+    pub collective_class: CollectiveClass,
+    pub role: Option<SpeculativeRole>,
+    pub binds_packed_grammar_mask: bool,
+    pub batch_capacity: usize,
+    pub token_capacity: usize,
+    pub packed_token_capacity: usize,
+    pub prefill_capacity: usize,
+    pub confidence_width: usize,
+    pub draft_tokens: usize,
+    pub effective_tokens: usize,
+    pub single_strip: bool,
+    pub packed_prefill: bool,
+    pub is_narrow: bool,
+}
+
+/// Manifest-derived DP-EP graph catalog shared by every rank thread.
+#[derive(Clone, Debug)]
+pub(crate) struct DpEpCatalog {
+    pub world_size: usize,
+    pub ep_hetero_recv_tokens: usize,
+    #[allow(dead_code)]
+    pub ep_max_local_tokens: usize,
+    /// Resolved single-strip token cap used for heterogeneous eligibility:
+    /// `0` when `ep_hetero_recv_tokens == 0`, otherwise `ep_max_local_tokens`
+    /// if positive or [`DEFAULT_EP_MAX_LOCAL_TOKENS`] when omitted.
+    pub effective_ep_max_local_tokens: usize,
+    pub dp_ep_narrow_max_fleet_concurrency: usize,
+    pub graphs: Vec<DpEpGraphInfo>,
+    pub wide_indices: Vec<usize>,
+    pub narrow_indices: Vec<usize>,
+    pub split_ladders: Vec<DpEpSplitLadder>,
+    pub zero_live_full_main: Option<usize>,
+    pub zero_live_encoder: Option<usize>,
+    /// True when the wide catalog contains at least one packed `Prefill` graph with no
+    /// matching wide packed `TerminalPrefill` twin of the same `(B, W, P)` geometry.
+    pub has_standalone_packed_prefill: bool,
+    /// Pre-sorted wide single-lane `FullMainOnly` prefill graph indices (`TerminalPrefill`
+    /// and standalone `Prefill` with no terminal twin) ascending by `(token_capacity, index)`.
+    pub single_full_main_prefill_indices: Vec<usize>,
+    /// Pre-sorted wide single-lane `EncoderOnly` prefill graph indices (`Prefill` with a
+    /// matching `TerminalPrefill` twin) ascending by `(token_capacity, index)`.
+    pub single_encoder_prefill_indices: Vec<usize>,
+    /// Wide packed `FullMainOnly` prefill graph indices (`TerminalPrefill` and standalone
+    /// packed `Prefill` with no terminal twin).
+    pub packed_full_main_prefill_indices: Vec<usize>,
+    /// Wide packed `EncoderOnly` prefill graph indices (`Prefill` with a matching
+    /// `TerminalPrefill` twin).
+    pub packed_encoder_prefill_indices: Vec<usize>,
+    /// Wide packed `Prefill` graph indices (`batch_capacity >= 2`).
+    pub packed_prefill_indices: Vec<usize>,
+    /// Wide packed `TerminalPrefill` graph indices (`batch_capacity >= 2`).
+    pub packed_terminal_prefill_indices: Vec<usize>,
+    /// Wide `Decode` graph indices.
+    pub decode_indices: Vec<usize>,
+    /// Wide `Speculative` graph indices.
+    pub speculative_indices: Vec<usize>,
+    /// Wide width-one `Speculative` graph indices sorted ascending by `(batch_capacity, index)`.
+    pub width_one_speculative_indices: Vec<usize>,
+}
+
+impl DpEpCatalog {
+    pub fn from_manifest(
+        manifest: &ExecutionManifest,
+        parallelism: ParallelismContract,
+    ) -> Result<Self> {
+        let ParallelismContract::DpEp {
+            world_size,
+            ep_hetero_recv_tokens,
+            ep_max_local_tokens,
+            dp_ep_narrow_max_fleet_concurrency,
+        } = parallelism
+        else {
+            return Err("DP-EP catalog requires a DP-EP parallelism contract".into());
+        };
+        parallelism.validate()?;
+        let effective_ep_max_local_tokens = if ep_hetero_recv_tokens == 0 {
+            0
+        } else if ep_max_local_tokens > 0 {
+            ep_max_local_tokens
+        } else {
+            DEFAULT_EP_MAX_LOCAL_TOKENS
+        };
+        let mut graphs = Vec::with_capacity(manifest.graphs.len());
+        let mut wide_indices = Vec::new();
+        let mut narrow_indices = Vec::new();
+        let mut split_proposals: BTreeMap<(bool, usize, usize, usize), usize> = BTreeMap::new();
+        let mut split_verifiers: BTreeMap<(bool, usize, usize, usize), Vec<DpEpVerifyEntry>> =
+            BTreeMap::new();
+        for (index, graph) in manifest.graphs.iter().enumerate() {
+            // Compile-time guard: DP-EP wave election assumes general sampling graphs.
+            // Any future non-General variant must be explicitly handled or rejected here.
+            match graph.sampling_mode {
+                SamplingMode::General => {}
+            }
+            let collective_class = manifest.collective_class(graph);
+            let role = manifest.speculative_role(graph);
+            let binds_packed_grammar_mask = graph
+                .input_bindings
+                .iter()
+                .any(|binding| binding.buffer_name == "packed_grammar_mask");
+            let packed_prefill =
+                matches!(graph.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                    && graph.batch_capacity >= 2
+                    && graph.packed_token_capacity > 0;
+            let effective_tokens = if role == Some(SpeculativeRole::SplitProposal) {
+                graph.batch_capacity.saturating_mul(graph.token_capacity)
+            } else {
+                graph.packed_tokens()
+            };
+            // Single-strip eligibility fails closed when `ep_hetero_recv_tokens == 0`,
+            // honors explicit `ep_max_local_tokens` when declared (including 2047 for
+            // `ep_ping_pong = true`), and otherwise uses the exporter default (4096).
+            let single_strip = effective_ep_max_local_tokens > 0
+                && effective_tokens <= effective_ep_max_local_tokens;
+            let is_narrow = graph.is_narrow();
+            if is_narrow {
+                narrow_indices.push(index);
+            } else {
+                wide_indices.push(index);
+            }
+            let split_key = (
+                is_narrow,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.draft_tokens,
+            );
+            match role {
+                Some(SpeculativeRole::SplitProposal) => {
+                    split_proposals.entry(split_key).or_insert(index);
+                }
+                Some(SpeculativeRole::SplitVerify) => {
+                    split_verifiers
+                        .entry(split_key)
+                        .or_default()
+                        .push(DpEpVerifyEntry {
+                            graph_index: index,
+                            packed_token_capacity: graph.packed_token_capacity,
+                            binds_packed_grammar_mask,
+                        });
+                }
+                _ => {}
+            }
+            graphs.push(DpEpGraphInfo {
+                index,
+                kind: graph.kind,
+                collective_class,
+                role,
+                binds_packed_grammar_mask,
+                batch_capacity: graph.batch_capacity,
+                token_capacity: graph.token_capacity,
+                packed_token_capacity: graph.packed_token_capacity,
+                prefill_capacity: graph.prefill_capacity,
+                confidence_width: graph.confidence_width,
+                draft_tokens: graph.draft_tokens,
+                effective_tokens,
+                single_strip,
+                packed_prefill,
+                is_narrow,
+            });
+        }
+        if dp_ep_narrow_max_fleet_concurrency > 0 && narrow_indices.is_empty() {
+            return Err("dual-catalog DP-EP deployment declares dp_ep_narrow_max_fleet_concurrency > 0 but has no narrow-* graphs".into());
+        }
+        if dp_ep_narrow_max_fleet_concurrency == 0 && !narrow_indices.is_empty() {
+            return Err("pure DP-EP deployment contains narrow-* graphs without dp_ep_narrow_max_fleet_concurrency > 0".into());
+        }
+        let mut split_ladders = Vec::new();
+        for (key, proposal_graph) in split_proposals {
+            let Some(mut entries) = split_verifiers.remove(&key) else {
+                continue;
+            };
+            entries.sort_by_key(|entry| (entry.packed_token_capacity, entry.graph_index));
+            entries.dedup_by_key(|entry| entry.packed_token_capacity);
+            if !entries.is_empty() {
+                split_ladders.push(DpEpSplitLadder {
+                    is_narrow: key.0,
+                    batch_capacity: key.1,
+                    token_capacity: key.2,
+                    draft_tokens: key.3,
+                    proposal_graph,
+                    verifiers: entries,
+                });
+            }
+        }
+        let zero_live_full_main = graphs
+            .iter()
+            .filter(|g| {
+                !g.is_narrow
+                    && g.kind != GraphKind::ScoredPrefill
+                    && !matches!(
+                        g.role,
+                        Some(SpeculativeRole::SplitProposal | SpeculativeRole::SplitVerify)
+                    )
+                    && g.collective_class == CollectiveClass::FullMainOnly
+                    && g.single_strip
+            })
+            .min_by_key(|g| (g.effective_tokens, g.batch_capacity, g.index))
+            .map(|g| g.index);
+        let zero_live_encoder = graphs
+            .iter()
+            .filter(|g| {
+                !g.is_narrow
+                    && g.kind != GraphKind::ScoredPrefill
+                    && !matches!(
+                        g.role,
+                        Some(SpeculativeRole::SplitProposal | SpeculativeRole::SplitVerify)
+                    )
+                    && g.collective_class == CollectiveClass::EncoderOnly
+                    && g.single_strip
+            })
+            .min_by_key(|g| (g.effective_tokens, g.batch_capacity, g.index))
+            .map(|g| g.index);
+
+        let mut single_full_main_prefill_indices = Vec::new();
+        let mut single_encoder_prefill_indices = Vec::new();
+        let mut packed_full_main_prefill_indices = Vec::new();
+        let mut packed_encoder_prefill_indices = Vec::new();
+        let mut packed_prefill_indices = Vec::new();
+        let mut packed_terminal_prefill_indices = Vec::new();
+        let mut decode_indices = Vec::new();
+        let mut speculative_indices = Vec::new();
+        let mut width_one_speculative_indices = Vec::new();
+        for g in &graphs {
+            if g.is_narrow {
+                continue;
+            }
+            match g.kind {
+                GraphKind::Prefill if g.packed_prefill => {
+                    packed_prefill_indices.push(g.index);
+                    match g.collective_class {
+                        CollectiveClass::FullMainOnly => {
+                            packed_full_main_prefill_indices.push(g.index);
+                        }
+                        CollectiveClass::EncoderOnly => {
+                            packed_encoder_prefill_indices.push(g.index);
+                        }
+                        _ => {}
+                    }
+                }
+                GraphKind::TerminalPrefill if g.packed_prefill => {
+                    packed_terminal_prefill_indices.push(g.index);
+                    if g.collective_class == CollectiveClass::FullMainOnly {
+                        packed_full_main_prefill_indices.push(g.index);
+                    }
+                }
+                GraphKind::Prefill | GraphKind::TerminalPrefill if g.batch_capacity == 1 => {
+                    match g.collective_class {
+                        CollectiveClass::FullMainOnly => {
+                            single_full_main_prefill_indices.push(g.index);
+                        }
+                        CollectiveClass::EncoderOnly => {
+                            single_encoder_prefill_indices.push(g.index);
+                        }
+                        _ => {}
+                    }
+                }
+                GraphKind::Decode => decode_indices.push(g.index),
+                GraphKind::Speculative => {
+                    speculative_indices.push(g.index);
+                    if g.token_capacity == 1 {
+                        width_one_speculative_indices.push(g.index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        single_full_main_prefill_indices.sort_by_key(|&idx| (graphs[idx].token_capacity, idx));
+        single_encoder_prefill_indices.sort_by_key(|&idx| (graphs[idx].token_capacity, idx));
+        width_one_speculative_indices.sort_by_key(|&idx| (graphs[idx].batch_capacity, idx));
+
+        let has_standalone_packed_prefill = packed_prefill_indices.iter().any(|&idx| {
+            let g = &graphs[idx];
+            !packed_terminal_prefill_indices.iter().any(|&twin_idx| {
+                let twin = &graphs[twin_idx];
+                twin.batch_capacity == g.batch_capacity
+                    && twin.token_capacity == g.token_capacity
+                    && twin.packed_token_capacity == g.packed_token_capacity
+            })
+        });
+
+        Ok(Self {
+            world_size,
+            ep_hetero_recv_tokens,
+            ep_max_local_tokens,
+            effective_ep_max_local_tokens,
+            dp_ep_narrow_max_fleet_concurrency,
+            graphs,
+            wide_indices,
+            narrow_indices,
+            split_ladders,
+            zero_live_full_main,
+            zero_live_encoder,
+            has_standalone_packed_prefill,
+            single_full_main_prefill_indices,
+            single_encoder_prefill_indices,
+            packed_full_main_prefill_indices,
+            packed_encoder_prefill_indices,
+            packed_prefill_indices,
+            packed_terminal_prefill_indices,
+            decode_indices,
+            speculative_indices,
+            width_one_speculative_indices,
+        })
+    }
+
+    pub fn hetero_enabled(&self) -> bool {
+        self.ep_hetero_recv_tokens > 0 && self.effective_ep_max_local_tokens > 0
+    }
+
+    pub fn is_dual_catalog(&self) -> bool {
+        self.dp_ep_narrow_max_fleet_concurrency > 0
+    }
+
+    pub fn graph(&self, index: usize) -> &DpEpGraphInfo {
+        &self.graphs[index]
+    }
+
+    pub fn single_prefill_indices_for_class(&self, class: CollectiveClass) -> &[usize] {
+        match class {
+            CollectiveClass::FullMainOnly => &self.single_full_main_prefill_indices,
+            CollectiveClass::EncoderOnly => &self.single_encoder_prefill_indices,
+            _ => &[],
+        }
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn packed_prefill_indices_for_class(&self, class: CollectiveClass) -> &[usize] {
+        match class {
+            CollectiveClass::FullMainOnly => &self.packed_full_main_prefill_indices,
+            CollectiveClass::EncoderOnly => &self.packed_encoder_prefill_indices,
+            _ => &[],
+        }
+    }
+
+    /// Smallest declared wide packed prefill `(batch_capacity, packed_token_capacity)`
+    /// for `class`, used to identify under-filled short suffix prefills that benefit
+    /// from bounded coalescing before pulling actively decoding ranks out of decode.
+    pub(crate) fn min_packed_prefill_shape(&self, class: CollectiveClass) -> Option<(usize, usize)> {
+        self.packed_prefill_indices_for_class(class)
+            .iter()
+            .map(|&idx| &self.graphs[idx])
+            .map(|g| (g.batch_capacity, g.packed_token_capacity))
+            .min()
+    }
+
+    pub fn packed_prefill_indices_for(&self, kind: GraphKind) -> &[usize] {
+        match kind {
+            GraphKind::Prefill => &self.packed_prefill_indices,
+            GraphKind::TerminalPrefill => &self.packed_terminal_prefill_indices,
+            _ => &[],
+        }
+    }
+
+    pub fn zero_live_for_class(&self, class: CollectiveClass) -> Option<usize> {
+        match class {
+            CollectiveClass::FullMainOnly => self.zero_live_full_main,
+            CollectiveClass::EncoderOnly => self.zero_live_encoder,
+            _ => None,
+        }
+    }
+
+    pub fn smallest_width_one_for(&self, lanes: usize) -> Option<usize> {
+        if lanes == 0 {
+            return None;
+        }
+        self.width_one_speculative_indices
+            .iter()
+            .copied()
+            .find(|&idx| self.graphs[idx].batch_capacity >= lanes)
+            .or_else(|| self.width_one_speculative_indices.last().copied())
+    }
+
+    #[allow(dead_code)]
+    pub fn narrow_resume_for(&self, lanes: usize) -> Option<usize> {
+        if lanes == 0 || !self.is_dual_catalog() {
+            return None;
+        }
+        self.narrow_indices
+            .iter()
+            .map(|&idx| &self.graphs[idx])
+            .filter(|g| g.kind == GraphKind::Resume && g.batch_capacity >= lanes)
+            .min_by_key(|g| (g.batch_capacity, g.index))
+            .map(|g| g.index)
+    }
+
+    #[allow(dead_code)]
+    pub fn narrow_speculative_width_one_for(&self, lanes: usize) -> Option<usize> {
+        if lanes == 0 || !self.is_dual_catalog() {
+            return None;
+        }
+        self.narrow_indices
+            .iter()
+            .map(|&idx| &self.graphs[idx])
+            .filter(|g| {
+                g.kind == GraphKind::Speculative
+                    && g.token_capacity == 1
+                    && g.batch_capacity >= lanes
+            })
+            .min_by_key(|g| (g.batch_capacity, g.index))
+            .map(|g| g.index)
+    }
+
+    pub fn split_ladder(
+        &self,
+        is_narrow: bool,
+        batch_capacity: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+    ) -> Option<&DpEpSplitLadder> {
+        self.split_ladders.iter().find(|ladder| {
+            ladder.is_narrow == is_narrow
+                && ladder.batch_capacity == batch_capacity
+                && ladder.token_capacity == token_capacity
+                && ladder.draft_tokens == draft_tokens
+        })
+    }
+
+    pub fn split_ladder_covering(
+        &self,
+        is_narrow: bool,
+        min_lanes: usize,
+        want_width: usize,
+    ) -> Option<&DpEpSplitLadder> {
+        self.split_ladders
+            .iter()
+            .filter(|ladder| {
+                ladder.is_narrow == is_narrow
+                    && ladder.batch_capacity >= min_lanes
+                    && ladder.token_capacity >= want_width
+            })
+            .min_by_key(|ladder| {
+                (
+                    ladder.batch_capacity,
+                    ladder.token_capacity,
+                    std::cmp::Reverse(ladder.draft_tokens),
+                    ladder.proposal_graph,
+                )
+            })
+            .or_else(|| {
+                self.split_ladders
+                    .iter()
+                    .filter(|ladder| {
+                        ladder.is_narrow == is_narrow && ladder.batch_capacity >= min_lanes
+                    })
+                    .max_by_key(|ladder| {
+                        (
+                            ladder.token_capacity,
+                            ladder.draft_tokens,
+                            std::cmp::Reverse(ladder.batch_capacity),
+                            std::cmp::Reverse(ladder.proposal_graph),
+                        )
+                    })
+            })
+            .or_else(|| {
+                self.split_ladders
+                    .iter()
+                    .filter(|ladder| {
+                        ladder.is_narrow == is_narrow && ladder.token_capacity >= want_width
+                    })
+                    .max_by_key(|ladder| {
+                        (
+                            ladder.batch_capacity,
+                            std::cmp::Reverse(ladder.token_capacity),
+                            ladder.draft_tokens,
+                            std::cmp::Reverse(ladder.proposal_graph),
+                        )
+                    })
+            })
+            .or_else(|| {
+                self.split_ladders
+                    .iter()
+                    .filter(|ladder| ladder.is_narrow == is_narrow)
+                    .max_by_key(|ladder| {
+                        (
+                            ladder.batch_capacity,
+                            ladder.token_capacity,
+                            ladder.draft_tokens,
+                            std::cmp::Reverse(ladder.proposal_graph),
+                        )
+                    })
+            })
+    }
+
+    /// Sorted unique wide decode / speculative batch capacities enumerated from the manifest.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn wide_decode_batch_capacities(&self) -> Vec<usize> {
+        let mut caps: Vec<usize> = self
+            .decode_indices
+            .iter()
+            .chain(&self.speculative_indices)
+            .map(|&idx| self.graphs[idx].batch_capacity)
+            .filter(|&cap| cap > 0)
+            .collect();
+        caps.sort_unstable();
+        caps.dedup();
+        caps
+    }
+}
+
+/// Compact rank membership set with zero heap allocation for `world_size <= 64`.
+#[derive(Clone, Debug)]
+enum RankMask {
+    Inline(u64),
+    Wide(Vec<u64>),
+}
+
+impl RankMask {
+    fn empty(world_size: usize) -> Self {
+        if world_size <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Wide(vec![0; world_size.div_ceil(64)])
+        }
+    }
+
+    fn insert(&mut self, rank: usize) {
+        match self {
+            Self::Inline(bits) => *bits |= 1u64 << rank,
+            Self::Wide(words) => words[rank / 64] |= 1u64 << (rank % 64),
+        }
+    }
+
+    fn set_all(&mut self, world_size: usize) {
+        match self {
+            Self::Inline(bits) => {
+                *bits = if world_size == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << world_size) - 1
+                };
+            }
+            Self::Wide(words) => {
+                for word in words.iter_mut() {
+                    *word = u64::MAX;
+                }
+                let rem = world_size % 64;
+                if rem != 0
+                    && let Some(last) = words.last_mut()
+                {
+                    *last = (1u64 << rem) - 1;
+                }
+            }
+        }
+    }
+
+    fn contains(&self, rank: usize) -> bool {
+        match self {
+            Self::Inline(bits) => (*bits & (1u64 << rank)) != 0,
+            Self::Wide(words) => (words[rank / 64] & (1u64 << (rank % 64))) != 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(bits) => bits.count_ones() as usize,
+            Self::Wide(words) => words.iter().map(|w| w.count_ones() as usize).sum(),
+        }
+    }
+}
+
+/// Computes chained `XxHash3_64` fingerprints at every [`ROUTER_PREFIX_BLOCK_TOKENS`] boundary
+/// up to [`ROUTER_DEEP_STRIDE_THRESHOLD_TOKENS`], every second block (`2 * HASH_BLOCK_TOKENS`)
+/// above that threshold, plus the exact prompt length, returning `(fingerprints, full_prompt_hash)`.
+fn prefix_fingerprints(tokens: &[u32]) -> (Vec<(usize, u64)>, u64) {
+    let full_blocks = tokens.len() / ROUTER_PREFIX_BLOCK_TOKENS;
+    let rem = tokens.len() % ROUTER_PREFIX_BLOCK_TOKENS;
+    let mut out = Vec::with_capacity(full_blocks + usize::from(rem > 0));
+    let mut prev = 0u64;
+    let mut block_bytes = [0u8; ROUTER_PREFIX_BLOCK_TOKENS * 4];
+    for (idx, chunk) in tokens.chunks_exact(ROUTER_PREFIX_BLOCK_TOKENS).enumerate() {
+        for (dst, &tok) in block_bytes.chunks_exact_mut(4).zip(chunk) {
+            dst.copy_from_slice(&tok.to_le_bytes());
+        }
+        let len = (idx + 1) * ROUTER_PREFIX_BLOCK_TOKENS;
+        let mut h = XxHash3_64::with_seed(prev);
+        h.write(&(len as u64).to_le_bytes());
+        h.write(&block_bytes);
+        prev = h.finish();
+        out.push((len, prev));
+    }
+    if rem > 0 {
+        let tail = &tokens[full_blocks * ROUTER_PREFIX_BLOCK_TOKENS..];
+        let mut h = XxHash3_64::with_seed(prev);
+        h.write(&(tokens.len() as u64).to_le_bytes());
+        let byte_len = rem * 4;
+        for (dst, &tok) in block_bytes[..byte_len].chunks_exact_mut(4).zip(tail) {
+            dst.copy_from_slice(&tok.to_le_bytes());
+        }
+        h.write(&block_bytes[..byte_len]);
+        let full_hash = h.finish();
+        out.push((tokens.len(), full_hash));
+        (out, full_hash)
+    } else if tokens.is_empty() {
+        let mut h = XxHash3_64::with_seed(0);
+        h.write(&0u64.to_le_bytes());
+        (out, h.finish())
+    } else {
+        (out, prev)
+    }
+}
+
+struct PrefixDirEntry {
+    ranks: RankMask,
+    last_used: u64,
+}
+
+struct RouterState {
+    loads: Vec<usize>,
+    /// Count of fresh (unowned) conversations assigned to each rank, used to break equal-load
+    /// ties evenly across ranks instead of letting hash collisions skew long-lived KV ownership.
+    assigned_fresh: Vec<u64>,
+    clock: u64,
+    max_directory_entries: usize,
+    directory: HashMap<(usize, u64), PrefixDirEntry>,
+}
+
+impl RouterState {
+    fn maybe_evict(&mut self) {
+        let max_entries = self.max_directory_entries;
+        if self.directory.len() <= max_entries {
+            return;
+        }
+        let mut timestamps: Vec<u64> = self.directory.values().map(|e| e.last_used).collect();
+        let target_keep = max_entries - max_entries / 4;
+        let drop_count = timestamps.len().saturating_sub(target_keep);
+        if drop_count == 0 {
+            return;
+        }
+        let (_, threshold, _) = timestamps.select_nth_unstable(drop_count);
+        let cutoff = *threshold;
+        self.directory.retain(|_, entry| entry.last_used >= cutoff);
+        if self.directory.len() > max_entries {
+            let excess = self.directory.len() - target_keep;
+            let to_remove: Vec<(usize, u64)> = self
+                .directory
+                .iter()
+                .filter(|(_, e)| e.last_used == cutoff)
+                .take(excess)
+                .map(|(&k, _)| k)
+                .collect();
+            for key in to_remove {
+                self.directory.remove(&key);
+            }
+        }
+    }
+
+    fn record_rank(&mut self, world_size: usize, fingerprints: &[(usize, u64)], rank: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        for &key in fingerprints {
+            let entry = self.directory.entry(key).or_insert_with(|| PrefixDirEntry {
+                ranks: RankMask::empty(world_size),
+                last_used: now,
+            });
+            entry.ranks.insert(rank);
+            entry.last_used = now;
+        }
+        self.maybe_evict();
+    }
+
+    fn record_all_ranks(&mut self, world_size: usize, fingerprints: &[(usize, u64)]) {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        for &key in fingerprints {
+            let entry = self.directory.entry(key).or_insert_with(|| PrefixDirEntry {
+                ranks: RankMask::empty(world_size),
+                last_used: now,
+            });
+            entry.ranks.set_all(world_size);
+            entry.last_used = now;
+        }
+        self.maybe_evict();
+    }
+}
+
+/// Prefix-affinity request router with occupancy-scaled load-skew bounds and decode
+/// bucket-cliff protection for DP-EP fleets.
+///
+/// Tracks 64-token block-aligned prefix fingerprints per rank so multi-turn continuations
+/// and replayed prompts stick to the rank holding their deepest cached prefix (within
+/// `ROUTER_MAX_SKEW..=ROUTER_HIGH_LOAD_MAX_SKEW` unless spilling avoids crossing a wide
+/// decode bucket ceiling), while requests that tie across all ranks (for example, fresh
+/// conversations sharing a common system prompt) spread with zero skew across the
+/// least-loaded ranks.
+pub(crate) struct DpRouter {
+    world_size: usize,
+    max_active_per_rank: usize,
+    /// Sorted unique manifest-derived wide decode batch capacities (empty if unspecified).
+    decode_batch_capacities: Vec<usize>,
+    state: Mutex<RouterState>,
+}
+
+/// RAII token tracking one admitted/queued request's occupancy on a DP-EP rank.
+pub(crate) struct RankLoadGuard {
+    router: Arc<DpRouter>,
+    rank: usize,
+}
+
+impl Drop for RankLoadGuard {
+    fn drop(&mut self) {
+        self.router.release(self.rank);
+    }
+}
+
+impl DpRouter {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn new(world_size: usize, max_active_per_rank: usize) -> Self {
+        Self::with_batch_capacities(world_size, max_active_per_rank, Vec::new())
+    }
+
+    pub fn with_batch_capacities(
+        world_size: usize,
+        max_active_per_rank: usize,
+        mut decode_batch_capacities: Vec<usize>,
+    ) -> Self {
+        assert!(world_size >= 2);
+        decode_batch_capacities.retain(|&cap| cap > 0);
+        decode_batch_capacities.sort_unstable();
+        decode_batch_capacities.dedup();
+        Self {
+            world_size,
+            max_active_per_rank,
+            decode_batch_capacities,
+            state: Mutex::new(RouterState {
+                loads: vec![0; world_size],
+                assigned_fresh: vec![0; world_size],
+                clock: 0,
+                max_directory_entries: ROUTER_MAX_DIRECTORY_ENTRIES,
+                directory: HashMap::new(),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_directory_cap(
+        world_size: usize,
+        max_active_per_rank: usize,
+        decode_batch_capacities: Vec<usize>,
+        max_directory_entries: usize,
+    ) -> Self {
+        let router =
+            Self::with_batch_capacities(world_size, max_active_per_rank, decode_batch_capacities);
+        router.state.lock().unwrap().max_directory_entries = max_directory_entries;
+        router
+    }
+
+    #[inline]
+    fn affinity_max_skew(&self, min_load: usize, record_all: bool) -> usize {
+        if record_all {
+            return ROUTER_MAX_SKEW;
+        }
+        let cap = (self.max_active_per_rank / 8).clamp(ROUTER_MAX_SKEW, ROUTER_HIGH_LOAD_MAX_SKEW);
+        (min_load / 4).clamp(ROUTER_MAX_SKEW, cap)
+    }
+
+    #[inline]
+    fn decode_bucket(&self, load: usize) -> usize {
+        if load == 0 || self.decode_batch_capacities.is_empty() {
+            return 0;
+        }
+        self.decode_batch_capacities
+            .iter()
+            .copied()
+            .find(|&cap| cap >= load)
+            .unwrap_or(usize::MAX)
+    }
+
+    #[inline]
+    fn deep_prefix_queue_slack(&self, record_all: bool) -> usize {
+        if record_all {
+            return 0;
+        }
+        (self.max_active_per_rank / 16).min(ROUTER_DEEP_PREFIX_MAX_QUEUE_SLACK)
+    }
+
+    #[inline]
+    fn deep_prefix_required_gain(
+        &self,
+        fleet_bucket: usize,
+        new_load: usize,
+        guard_bucket_cliff: bool,
+    ) -> usize {
+        let next_bucket = self.decode_bucket(new_load);
+        let effective_next = if next_bucket == usize::MAX {
+            self.decode_batch_capacities.last().copied().unwrap_or(0)
+        } else {
+            next_bucket
+        };
+        if !guard_bucket_cliff || effective_next <= fleet_bucket {
+            return ROUTER_DEEP_PREFIX_MIN_GAIN_TOKENS;
+        }
+        let jump = effective_next.saturating_sub(fleet_bucket) as u128;
+        let denom = (fleet_bucket as u128)
+            .saturating_mul(fleet_bucket as u128)
+            .max(1);
+        let scaled = (jump.saturating_mul(ROUTER_CLIFF_BYPASS_TOKEN_SCALE as u128) / denom)
+            .min(usize::MAX as u128) as usize;
+        scaled.max(ROUTER_DEEP_PREFIX_MIN_GAIN_TOKENS)
+    }
+
+    fn reserve_rank(&self, prompt_tokens: &[u32], count: usize, record_all: bool) -> usize {
+        let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
+        let tie_rank = (full_hash as usize) % self.world_size;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let min_load = *state.loads.iter().min().unwrap();
+        let max_affinity_load =
+            min_load.saturating_add(self.affinity_max_skew(min_load, record_all));
+        // Protect decode batch bucket cliffs at C64+ (`fleet_bucket >= min(max_active / 4, 16)`)
+        // when another rank can absorb the request without widening the fleet's lockstep batch
+        // graph (e.g. preventing C64 B=16 -> B=24 spills on 128-slot/rank packages). Below that
+        // threshold, prefix reuse outweighs small decode bucket transitions.
+        let fleet_bucket = state
+            .loads
+            .iter()
+            .map(|&l| self.decode_bucket(l))
+            .max()
+            .unwrap_or(0);
+        let bucket_guard_threshold = (self.max_active_per_rank / 4).clamp(1, 16);
+        let guard_bucket_cliff = !self.decode_batch_capacities.is_empty()
+            && fleet_bucket >= bucket_guard_threshold
+            && fleet_bucket < usize::MAX
+            && self.decode_bucket(min_load.saturating_add(count)) <= fleet_bucket;
+        let queue_slack = self.deep_prefix_queue_slack(record_all);
+        let relaxed_load_cap = self.max_active_per_rank.saturating_add(queue_slack);
+
+        // Scan deepest -> shallowest for the deepest cached prefix held by a strict subset
+        // of ranks. On the fast path (a warm rank is within load-skew, bucket-cliff, and
+        // active-capacity bounds), select it immediately. When the deepest unique prefix is
+        // blocked only by a decode bucket cliff or saturated active-slot ceiling, continue
+        // scanning to measure the exact cached-token loss (`deep_len - alt_len`) against the
+        // best strictly eligible alternative and keep the warm owner when the saved prefill
+        // outweighs the bucket-widening or brief queueing cost.
+        let mut chosen = None;
+        let mut deep_relaxed: Option<(usize, usize, usize)> = None;
+        let mut strict_match: Option<(usize, usize)> = None;
+        let mut alt_len = 0usize;
+        for &key in fingerprints.iter().rev() {
+            let Some(entry) = state.directory.get(&key) else {
+                continue;
+            };
+            if entry.ranks.len() >= self.world_size {
+                alt_len = key.0;
+                break;
+            }
+            let mut strict_best: Option<(usize, (usize, u64))> = None;
+            let mut relax_best: Option<(usize, (usize, usize, u64))> = None;
+            for offset in 0..self.world_size {
+                let candidate = (tie_rank + offset) % self.world_size;
+                if !entry.ranks.contains(candidate) {
+                    continue;
+                }
+                let load = state.loads[candidate];
+                if load > max_affinity_load {
+                    continue;
+                }
+                let fresh = state.assigned_fresh[candidate];
+                let new_load = load.saturating_add(count);
+                let cliff_blocked = guard_bucket_cliff && self.decode_bucket(new_load) > fleet_bucket;
+                let cap_blocked = new_load > self.max_active_per_rank;
+                if !cliff_blocked && !cap_blocked {
+                    let key = (load, fresh);
+                    if strict_best.is_none_or(|(_, best_key)| key < best_key) {
+                        strict_best = Some((candidate, key));
+                    }
+                } else if !record_all && new_load <= relaxed_load_cap {
+                    let req_gain =
+                        self.deep_prefix_required_gain(fleet_bucket, new_load, guard_bucket_cliff);
+                    let key = (req_gain, load, fresh);
+                    if relax_best.is_none_or(|(_, best_key)| key < best_key) {
+                        relax_best = Some((candidate, key));
+                    }
+                }
+            }
+            if let Some((rank, _)) = strict_best {
+                if deep_relaxed.is_none() {
+                    chosen = Some(rank);
+                } else {
+                    strict_match = Some((key.0, rank));
+                    alt_len = key.0;
+                }
+                break;
+            }
+            if deep_relaxed.is_none()
+                && let Some((rank, (req_gain, _, _))) = relax_best
+            {
+                deep_relaxed = Some((key.0, rank, req_gain));
+            }
+        }
+
+        if chosen.is_none() {
+            if let Some((deep_len, deep_rank, req_gain)) = deep_relaxed
+                && deep_len.saturating_sub(alt_len) >= req_gain
+            {
+                chosen = Some(deep_rank);
+            } else if let Some((_, strict_rank)) = strict_match {
+                chosen = Some(strict_rank);
+            }
+        }
+
+        let is_fresh_assignment = chosen.is_none() && deep_relaxed.is_none();
+        let chosen = chosen.unwrap_or_else(|| {
+            // Prefer least-loaded rank with capacity headroom; if every rank is saturated
+            // (ingress queueing above active slots), balance across globally least-loaded ranks.
+            // Break equal-load ties by fewest assigned fresh conversations so long-lived KV
+            // ownership stays evenly distributed across ranks instead of hash-skewing.
+            let mut best_with_headroom: Option<(usize, (usize, u64))> = None;
+            let mut best_any: Option<(usize, (usize, u64))> = None;
+            for offset in 0..self.world_size {
+                let candidate = (tie_rank + offset) % self.world_size;
+                let load = state.loads[candidate];
+                let rank_key = (load, state.assigned_fresh[candidate]);
+                if load.saturating_add(count) <= self.max_active_per_rank
+                    && best_with_headroom.is_none_or(|(_, best_key)| rank_key < best_key)
+                {
+                    best_with_headroom = Some((candidate, rank_key));
+                }
+                if best_any.is_none_or(|(_, best_key)| rank_key < best_key) {
+                    best_any = Some((candidate, rank_key));
+                }
+            }
+            best_with_headroom.or(best_any).unwrap().0
+        });
+
+        state.loads[chosen] = state.loads[chosen].saturating_add(count);
+        if is_fresh_assignment && !record_all {
+            state.assigned_fresh[chosen] = state.assigned_fresh[chosen].saturating_add(1);
+        }
+        if record_all {
+            state.record_all_ranks(self.world_size, &fingerprints);
+        } else {
+            state.record_rank(self.world_size, &fingerprints, chosen);
+        }
+        chosen
+    }
+
+    pub fn route(self: &Arc<Self>, prompt_tokens: &[u32]) -> (usize, RankLoadGuard) {
+        let chosen = self.reserve_rank(prompt_tokens, 1, false);
+        (
+            chosen,
+            RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            },
+        )
+    }
+
+    pub fn route_group(
+        self: &Arc<Self>,
+        prompt_tokens: &[u32],
+        count: usize,
+    ) -> (usize, Vec<RankLoadGuard>) {
+        let chosen = self.reserve_rank(prompt_tokens, count, false);
+        let guards = (0..count)
+            .map(|_| RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            })
+            .collect();
+        (chosen, guards)
+    }
+
+    /// Routes one request while recording fleet-wide residency across all `W` ranks
+    /// (for Narrow-mode replicated admission) in a single pass.
+    #[allow(dead_code)]
+    pub fn route_replicated(self: &Arc<Self>, prompt_tokens: &[u32]) -> (usize, RankLoadGuard) {
+        let chosen = self.reserve_rank(prompt_tokens, 1, true);
+        (
+            chosen,
+            RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            },
+        )
+    }
+
+    /// Routes a multi-item group while recording fleet-wide residency across all `W` ranks
+    /// (for Narrow-mode replicated admission) in a single pass.
+    #[allow(dead_code)]
+    pub fn route_group_replicated(
+        self: &Arc<Self>,
+        prompt_tokens: &[u32],
+        count: usize,
+    ) -> (usize, Vec<RankLoadGuard>) {
+        let chosen = self.reserve_rank(prompt_tokens, count, true);
+        let guards = (0..count)
+            .map(|_| RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            })
+            .collect();
+        (chosen, guards)
+    }
+
+    /// Selects a Narrow-mode owner rank and reserves its load count without mutating the
+    /// prefix directory. Replicated residency is recorded only after Narrow checkpoints
+    /// actually publish, preventing aborted/escalated Narrow admissions or dropped shadow
+    /// replicas from poisoning Wide prefix affinity.
+    fn reserve_narrow_owner_only(&self, prompt_tokens: &[u32], count: usize) -> usize {
+        let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
+        let tie_rank = (full_hash as usize) % self.world_size;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let min_load = *state.loads.iter().min().unwrap();
+        let max_affinity_load = min_load.saturating_add(ROUTER_MAX_SKEW);
+
+        let mut chosen = None;
+        for &key in fingerprints.iter().rev() {
+            let Some(entry) = state.directory.get(&key) else {
+                continue;
+            };
+            if entry.ranks.len() >= self.world_size {
+                break;
+            }
+            let mut best: Option<(usize, usize)> = None;
+            for offset in 0..self.world_size {
+                let candidate = (tie_rank + offset) % self.world_size;
+                if !entry.ranks.contains(candidate) {
+                    continue;
+                }
+                let load = state.loads[candidate];
+                if load <= max_affinity_load
+                    && load.saturating_add(count) <= self.max_active_per_rank
+                    && best.is_none_or(|(_, best_load)| load < best_load)
+                {
+                    best = Some((candidate, load));
+                }
+            }
+            if let Some((rank, _)) = best {
+                chosen = Some(rank);
+                break;
+            }
+        }
+
+        let chosen = chosen.unwrap_or_else(|| {
+            let mut best_with_headroom: Option<(usize, usize)> = None;
+            let mut best_any: Option<(usize, usize)> = None;
+            for offset in 0..self.world_size {
+                let candidate = (tie_rank + offset) % self.world_size;
+                let load = state.loads[candidate];
+                if load.saturating_add(count) <= self.max_active_per_rank
+                    && best_with_headroom.is_none_or(|(_, best_load)| load < best_load)
+                {
+                    best_with_headroom = Some((candidate, load));
+                }
+                if best_any.is_none_or(|(_, best_load)| load < best_load) {
+                    best_any = Some((candidate, load));
+                }
+            }
+            best_with_headroom.or(best_any).unwrap().0
+        });
+
+        state.loads[chosen] = state.loads[chosen].saturating_add(count);
+        chosen
+    }
+
+    /// Routes one request for tentative Narrow admission without recording phantom
+    /// fleet-wide residency before Narrow execution publishes checkpoints.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn route_narrow(self: &Arc<Self>, prompt_tokens: &[u32]) -> (usize, RankLoadGuard) {
+        let chosen = self.reserve_narrow_owner_only(prompt_tokens, 1);
+        (
+            chosen,
+            RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            },
+        )
+    }
+
+    /// Routes a multi-item group for tentative Narrow admission without recording phantom
+    /// fleet-wide residency before Narrow execution publishes checkpoints.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn route_group_narrow(
+        self: &Arc<Self>,
+        prompt_tokens: &[u32],
+        count: usize,
+    ) -> (usize, Vec<RankLoadGuard>) {
+        let chosen = self.reserve_narrow_owner_only(prompt_tokens, count);
+        let guards = (0..count)
+            .map(|_| RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            })
+            .collect();
+        (chosen, guards)
+    }
+
+    /// Reserves one slot on the least-loaded rank among `candidate_ranks` (typically the
+    /// exact rank(s) holding a verified Wide-warmed checkpoint) and records residency on
+    /// that chosen rank. Falls back to [`Self::route`] if `candidate_ranks` has no valid rank.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn reserve_among(
+        self: &Arc<Self>,
+        candidate_ranks: &[usize],
+        prompt_tokens: &[u32],
+    ) -> (usize, RankLoadGuard) {
+        let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
+        let tie_rank = (full_hash as usize) % self.world_size;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best_with_headroom: Option<(usize, usize, usize)> = None;
+        let mut best_any: Option<(usize, usize, usize)> = None;
+        for &candidate in candidate_ranks {
+            if candidate >= self.world_size {
+                continue;
+            }
+            let load = state.loads[candidate];
+            let tie_dist = (candidate + self.world_size - tie_rank) % self.world_size;
+            let key = (load, tie_dist);
+            if load.saturating_add(1) <= self.max_active_per_rank
+                && best_with_headroom.is_none_or(|(_, bl, bt)| key < (bl, bt))
+            {
+                best_with_headroom = Some((candidate, load, tie_dist));
+            }
+            if best_any.is_none_or(|(_, bl, bt)| key < (bl, bt)) {
+                best_any = Some((candidate, load, tie_dist));
+            }
+        }
+        let Some((chosen, _, _)) = best_with_headroom.or(best_any) else {
+            drop(state);
+            return self.route(prompt_tokens);
+        };
+        state.loads[chosen] = state.loads[chosen].saturating_add(1);
+        state.record_rank(self.world_size, &fingerprints, chosen);
+        (
+            chosen,
+            RankLoadGuard {
+                router: Arc::clone(self),
+                rank: chosen,
+            },
+        )
+    }
+
+    /// Records verified single-rank prefix residency in the advisory directory.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn record_rank_prefix(&self, rank: usize, prompt_tokens: &[u32]) {
+        if rank >= self.world_size || prompt_tokens.is_empty() {
+            return;
+        }
+        let (fingerprints, _) = prefix_fingerprints(prompt_tokens);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.record_rank(self.world_size, &fingerprints, rank);
+    }
+
+    /// Records verified fleet-wide prefix residency across all `W` ranks in the advisory
+    /// directory (after Narrow checkpoint publication completes across the fleet).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn record_replicated_prefix(&self, prompt_tokens: &[u32]) {
+        if prompt_tokens.is_empty() {
+            return;
+        }
+        let (fingerprints, _) = prefix_fingerprints(prompt_tokens);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.record_all_ranks(self.world_size, &fingerprints);
+    }
+
+    fn release(&self, rank: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = state.loads.get_mut(rank) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn loads(&self) -> Vec<usize> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .loads
+            .clone()
+    }
+
+    #[cfg(test)]
+    pub fn directory_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .directory
+            .len()
+    }
+}
+
+/// A rank's candidate decode or fused speculative graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodeProposal {
+    pub graph_index: usize,
+    pub lanes: usize,
+}
+
+/// A rank's candidate two-phase split speculative decode proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SplitDecodeProposal {
+    pub lanes: usize,
+    pub width: usize,
+    pub drafts: usize,
+}
+
+/// A rank's candidate prefill (single-lane or packed multi-request) graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefillProposal {
+    pub graph_index: usize,
+    pub lanes: usize,
+    pub work_tokens: usize,
+    pub packed: bool,
+}
+
+/// Collective work offered by one rank entering a DP-EP wave barrier.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DpEpRankProposal {
+    pub decode: Option<DecodeProposal>,
+    pub split_decode: Option<SplitDecodeProposal>,
+    pub width_one_decode: Option<DecodeProposal>,
+    pub prefill: Option<PrefillProposal>,
+    /// Optional secondary prefill proposal in the opposite collective class
+    /// (`FullMainOnly` vs `EncoderOnly`) so a rank holding both classes ready
+    /// can participate in whichever class wins the wave.
+    pub alt_prefill: Option<PrefillProposal>,
+    pub prefill_wait_waves: usize,
+    pub prefill_bypass_waves: usize,
+    /// Consecutive sibling-class prefill waves that bypassed `alt_prefill` while this rank
+    /// held ready work in `alt_prefill`'s collective class (even when `prefill` ran).
+    pub alt_prefill_bypass_waves: usize,
+    pub decode_wait_waves: usize,
+}
+
+impl DpEpRankProposal {
+    pub fn has_prefill(&self) -> bool {
+        self.prefill.is_some() || self.alt_prefill.is_some()
+    }
+
+    pub fn prefills(&self) -> impl Iterator<Item = PrefillProposal> {
+        self.prefill.into_iter().chain(self.alt_prefill)
+    }
+
+    pub fn prefills_with_bypass(&self) -> impl Iterator<Item = (PrefillProposal, usize)> {
+        self.prefill
+            .map(|pf| (pf, self.prefill_bypass_waves))
+            .into_iter()
+            .chain(
+                self.alt_prefill
+                    .map(|pf| (pf, self.alt_prefill_bypass_waves.max(self.prefill_bypass_waves))),
+            )
+    }
+
+    pub fn prefill_for_graph(&self, graph_index: usize) -> Option<PrefillProposal> {
+        self.prefills().find(|pf| pf.graph_index == graph_index)
+    }
+}
+
+/// Per-rank graph assignment within a heterogeneous same-class collective wave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DpEpRankAction {
+    Prefill { graph_index: usize, packed: bool },
+    Decode { graph_index: usize },
+    SpecWidthOne { graph_index: usize },
+    /// Active two-phase split speculative rider within [`DpEpWaveDecision::HeteroSplit`]:
+    /// runs live `proposal_graph` in Phase 1 and a single-strip `FullMainOnly` verifier
+    /// from the wave's ladder with `packed_token_capacity <= verify_budget` in Phase 2.
+    SplitVerify { verify_budget: usize },
+    ZeroLive { graph_index: usize },
+}
+
+impl DpEpRankAction {
+    #[cfg(test)]
+    pub fn static_graph_index(self) -> Option<usize> {
+        match self {
+            Self::Prefill { graph_index, .. }
+            | Self::Decode { graph_index }
+            | Self::SpecWidthOne { graph_index }
+            | Self::ZeroLive { graph_index } => Some(graph_index),
+            Self::SplitVerify { .. } => None,
+        }
+    }
+}
+
+/// Active cross-rank serving mode for a DP-EP fleet.
+///
+/// Pure DP-EP deployments remain permanently in [`ExecutionMode::Wide`]. Dual-catalog
+/// deployments (`dp_ep_narrow_max_fleet_concurrency > 0`) start in [`ExecutionMode::Narrow`], transition
+/// zero-copy to [`ExecutionMode::Wide`] at a wave boundary when fleet demand exceeds
+/// `dp_ep_narrow_max_fleet_concurrency`, and re-enter [`ExecutionMode::Narrow`] cleanly when all ranks
+/// drain to zero active requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutionMode {
+    Wide = 0,
+    Narrow = 1,
+}
+
+impl ExecutionMode {
+    fn from_u8(raw: u8) -> Self {
+        if raw == Self::Narrow as u8 {
+            Self::Narrow
+        } else {
+            Self::Wide
+        }
+    }
+}
+
+/// Exact lockstep step broadcast from rank 0 to all `W` ranks during [`ExecutionMode::Narrow`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) enum NarrowStep {
+    Idle,
+    /// Shared maintenance graph (`Snapshot`, `Init`, `Restore`) executed identically
+    /// across all `W` ranks so every rank keeps identical KV and prefix-cache state.
+    Maintenance {
+        graph_index: usize,
+        plan: crate::scheduler::LockedStepPlan,
+    },
+    /// Lockstep narrow exact-prompt resume (`narrow-resume*`) executed across all `W` ranks.
+    Resume {
+        graph_index: usize,
+        plan: crate::scheduler::LockedStepPlan,
+    },
+    /// Lockstep narrow compute graph (`narrow-prefill*`, `narrow-terminal_prefill*`,
+    /// `narrow-packed-*`, `narrow-speculative*`, `narrow-decode*`).
+    Compute {
+        graph_index: usize,
+        packed_prefill: bool,
+        plan: crate::scheduler::LockedStepPlan,
+    },
+    /// Lockstep two-phase narrow split speculative round (`narrow-packed-proposal*` ->
+    /// rank-0 verifier midpoint broadcast -> `narrow-packed-verify*`).
+    SplitSpeculative {
+        batch_capacity: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        proposal_graph: usize,
+        plan: crate::scheduler::LockedStepPlan,
+    },
+}
+
+/// Unanimous cross-rank cancellation bitsets across active slots and deferred FIFO queues.
+///
+/// Backed by lazily grown 64-bit word vectors so common cycles with zero cancellations perform
+/// no heap allocation while arbitrarily wide active cohorts and deferred queues never truncate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NarrowCancelMasks {
+    pub active: Vec<u64>,
+    pub parked: Vec<u64>,
+    pub pending: Vec<u64>,
+}
+
+impl NarrowCancelMasks {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn set_word_bit(words: &mut Vec<u64>, index: usize) {
+        let word = index / 64;
+        if words.len() <= word {
+            words.resize(word + 1, 0);
+        }
+        words[word] |= 1u64 << (index % 64);
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn has_word_bit(words: &[u64], index: usize) -> bool {
+        words
+            .get(index / 64)
+            .is_some_and(|word| (*word & (1u64 << (index % 64))) != 0)
+    }
+
+    fn count_words(words: &[u64]) -> usize {
+        words.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    fn or_words(left: &[u64], right: &[u64]) -> Vec<u64> {
+        let len = left.len().max(right.len());
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push(left.get(i).copied().unwrap_or(0) | right.get(i).copied().unwrap_or(0));
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn from_u64(active: u64, parked: u64, pending: u64) -> Self {
+        let wrap = |word: u64| if word == 0 { Vec::new() } else { vec![word] };
+        Self {
+            active: wrap(active),
+            parked: wrap(parked),
+            pending: wrap(pending),
+        }
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn any(&self) -> bool {
+        self.active.iter().any(|&w| w != 0)
+            || self.parked.iter().any(|&w| w != 0)
+            || self.pending.iter().any(|&w| w != 0)
+    }
+
+    fn bit_or(&self, other: &Self) -> Self {
+        Self {
+            active: Self::or_words(&self.active, &other.active),
+            parked: Self::or_words(&self.parked, &other.parked),
+            pending: Self::or_words(&self.pending, &other.pending),
+        }
+    }
+}
+
+/// Per-rank deferred growable-decode reservation pressure reported into the Narrow cycle barrier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NarrowReservationPressure {
+    /// Active growable decode slots whose next decode horizon exceeds `limits.pages`.
+    pub finish_early_mask: LaneMask,
+    /// True when at least one active growable decode slot fits within `limits.pages` but still
+    /// lacks enough free or reclaimable unpinned pages for its next decode horizon.
+    pub starved: bool,
+}
+
+impl NarrowReservationPressure {
+    fn bit_or(self, other: Self) -> Self {
+        Self {
+            finish_early_mask: self.finish_early_mask | other.finish_early_mask,
+            starved: self.starved || other.starved,
+        }
+    }
+}
+
+/// Fleet-agreed action relieving growable-decode reservation pressure across all Narrow ranks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) enum NarrowPressureAction {
+    /// Finish the masked decoding slots early without preemption because they exceed `limits.pages`.
+    FinishEarly(LaneMask),
+    /// Preempt and park the agreed newest preemptable decode slot so its backing pages release.
+    PreemptSlot(u32),
+}
+
+/// One surviving owned Narrow request with uncached prompt tokens still needing prefill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NarrowOwnedPrefillWork {
+    /// Deterministic hash of the leading uncached prompt chunk (`consumed..min(len, consumed + chunk)`),
+    /// used to deduplicate identical-prefix cold stampedes so they warm once in Narrow lockstep.
+    pub prefix_hash: u64,
+    /// Remaining uncached prompt tokens still needing prefill on this request.
+    pub uncached_tokens: usize,
+}
+
+/// Per-rank status reported into the dual-catalog narrow-cycle barrier.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NarrowRankStatus {
+    pub active_count: usize,
+    pub parked_count: usize,
+    pub pending_count: usize,
+    /// Order-sensitive digest of active Narrow slots (identity, phase, position) and deferred queues.
+    pub queue_fingerprint: u64,
+    /// Slot index of the newest preemptable growable decoder without work in flight, if any.
+    pub newest_decode_slot: Option<u32>,
+    /// Deferred local decode reservation pressure remaining after reclaiming unpinned cache.
+    pub pressure: NarrowReservationPressure,
+    pub cancels: NarrowCancelMasks,
+    /// True when this rank holds deferred Narrow work (`parked` or `pending`) and observed local
+    /// progress (or zero active slots) warranting a unanimous FIFO deferred-retry pass.
+    pub retry_deferred: bool,
+    /// Model prefill chunk size in tokens (`0` disables prefill-volume burst escalation).
+    pub prefill_chunk_size: usize,
+    /// Surviving owned (`!shadow_replica`) active requests on this rank with uncached prefill work.
+    pub owned_prefill_work: Vec<NarrowOwnedPrefillWork>,
+    pub proposed_step: Option<NarrowStep>,
+}
+
+/// World-agreed surviving queue counts passed to the Narrow cycle barrier leader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NarrowSurvivingCounts {
+    pub active: usize,
+    pub parked: usize,
+    pub pending: usize,
+    /// True when surviving owned uncached Narrow prefill spans multiple distinct owning ranks
+    /// with enough distinct-prefix parallelizable volume to justify zero-copy escalation to Wide.
+    pub heavy_prefill_burst: bool,
+}
+
+impl NarrowSurvivingCounts {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn total(self) -> usize {
+        self.active
+            .saturating_add(self.parked)
+            .saturating_add(self.pending)
+    }
+}
+
+/// World-agreed decision returned by [`DpEpCoordinator::agree_narrow_cycle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NarrowCycleDecision {
+    Stop,
+    TransitionToWide {
+        cancels: NarrowCancelMasks,
+    },
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    RelievePressure {
+        action: NarrowPressureAction,
+    },
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    RetryDeferred {
+        cancels: NarrowCancelMasks,
+    },
+    Admit {
+        cancels: NarrowCancelMasks,
+        count: usize,
+    },
+    Step {
+        cancels: NarrowCancelMasks,
+        step: NarrowStep,
+    },
+}
+
+/// Per-rank committed slot and prefix state reported after reservation during Narrow admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) struct NarrowCommittedAdmission {
+    pub slot: u32,
+    pub is_restore: bool,
+    pub consumed_tokens: u64,
+}
+
+/// World-agreed Stage 2 Narrow admission-commit outcome returned by
+/// [`DpEpCoordinator::agree_narrow_commit`].
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) enum NarrowCommitConsensus {
+    /// Every rank committed the identical request slot, initial phase (`Initialize` or `Restore`),
+    /// and consumed prefix token length.
+    Committed(NarrowCommittedAdmission),
+    /// Every rank committed the same slot without error, but initial phase or consumed prefix
+    /// token length differed (for example, a rank-local cold fallback under snapshot-page
+    /// aliasing); callers cancel their tentative handles and re-admit cold together.
+    RetryCold,
+    /// No rank hit a fatal error, and at least one rank returned `AdmissionError::Capacity`.
+    CapacityDeferred,
+    /// At least one rank returned a non-capacity admission error (lowest rank wins).
+    Rejected(crate::Error),
+    /// Ranks committed different request slots and cannot proceed in lockstep.
+    Diverged(String),
+}
+
+/// World-agreed prefix-cache and admission consensus returned by
+/// [`DpEpCoordinator::agree_narrow_prefix`].
+#[derive(Clone, Debug)]
+pub(crate) enum NarrowPrefixConsensus {
+    /// Every rank succeeded; `common_prefix` is the greatest nonzero consumed token length
+    /// resident on every rank, or `None` when ranks share no common resident checkpoint.
+    /// `deepest_prefix` is the greatest nonzero consumed token length resident on any rank
+    /// (`0` when no rank matches), paired with the sorted rank indices holding `deepest_prefix`.
+    Admit {
+        common_prefix: Option<u64>,
+        deepest_prefix: u64,
+        deepest_ranks: Vec<usize>,
+    },
+    /// No rank hit a fatal error, and at least one rank returned `AdmissionError::Capacity`.
+    CapacityDeferred,
+    /// At least one rank returned a non-capacity admission/setup error (lowest rank wins).
+    Rejected(crate::Error),
+}
+
+/// Returns true when admitting a fresh request in Narrow mode would discard enough
+/// Wide-warmed per-rank KV cache to justify zero-copy escalation to Wide mode:
+/// - Either Narrow shares less than one full KV page (`common < page_tokens`) while at
+///   least one Wide rank holds at least one full KV page beyond `common` (preventing a
+///   Narrow cold miss), or
+/// - At least one Wide rank holds at least one full `prefill_chunk_size` beyond `common`
+///   (preventing multi-chunk re-prefill of Wide-warmed history).
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) fn should_escalate_narrow_prefix(
+    common_prefix: Option<u64>,
+    deepest_prefix: u64,
+    page_tokens: u64,
+    prefill_chunk_size: u64,
+) -> bool {
+    let common = common_prefix.unwrap_or(0);
+    let missed = deepest_prefix.saturating_sub(common);
+    if missed == 0 {
+        return false;
+    }
+    let page_floor = page_tokens.max(1);
+    let chunk_floor = prefill_chunk_size.max(page_floor);
+    (common < page_floor && missed >= page_floor) || missed >= chunk_floor
+}
+
+/// Minimum multiple of `world_size * prefill_chunk_size` in serialized prefill tokens saved by
+/// parallel Wide DP-EP execution before escalating a multi-owner Narrow prefill burst zero-copy.
+///
+/// For `world_size = 4` and `prefill_chunk_size = 4096`, this threshold is `32,768` serialized
+/// tokens (`8` full Narrow prefill chunks saved across `>= 2` distinct owning ranks).
+pub(crate) const NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK: usize = 2;
+
+/// Returns true when surviving owned uncached Narrow prefill work spans at least two distinct
+/// owning ranks and carries enough distinct-prefix volume that parallel Wide DP-EP prefill saves
+/// at least `NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK * world_size * prefill_chunk_size`
+/// serialized tokens relative to lockstep Narrow TP prefill.
+///
+/// Deduplicates requests sharing an identical leading uncached chunk (`prefix_hash`) across the
+/// fleet—keeping only the largest remaining uncached token count per distinct leading prefix
+/// (lowest rank breaks ties deterministically)—so identical-prefix cold stampedes stay in Narrow
+/// to warm the shared prefix once across all ranks, while distinct multi-owner cold bursts
+/// escalate zero-copy to Wide before running lockstep Narrow TP prefill waves.
+pub(crate) fn should_escalate_narrow_prefill_burst(
+    per_rank_work: &[&[NarrowOwnedPrefillWork]],
+    prefill_chunk_size: usize,
+) -> bool {
+    let world_size = per_rank_work.len();
+    if world_size < 2 || prefill_chunk_size == 0 {
+        return false;
+    }
+    let threshold = world_size
+        .saturating_mul(prefill_chunk_size)
+        .saturating_mul(NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK);
+    let mut unique_prefixes: Vec<(u64, usize, usize)> = Vec::new();
+    for (rank, items) in per_rank_work.iter().enumerate() {
+        for item in *items {
+            if item.uncached_tokens == 0 {
+                continue;
+            }
+            if let Some(existing) = unique_prefixes
+                .iter_mut()
+                .find(|(hash, _, _)| *hash == item.prefix_hash)
+            {
+                if item.uncached_tokens > existing.2 {
+                    existing.1 = rank;
+                    existing.2 = item.uncached_tokens;
+                }
+            } else {
+                unique_prefixes.push((item.prefix_hash, rank, item.uncached_tokens));
+            }
+        }
+    }
+    if unique_prefixes.len() < 2 {
+        return false;
+    }
+    let mut per_owner_tokens = vec![0usize; world_size];
+    for (_, owner_rank, tokens) in unique_prefixes {
+        per_owner_tokens[owner_rank] = per_owner_tokens[owner_rank].saturating_add(tokens);
+    }
+    let active_owners = per_owner_tokens.iter().filter(|&&t| t > 0).count();
+    if active_owners < 2 {
+        return false;
+    }
+    let total_tokens: usize = per_owner_tokens
+        .iter()
+        .copied()
+        .fold(0usize, usize::saturating_add);
+    let max_owner_tokens = per_owner_tokens.iter().copied().max().unwrap_or(0);
+    let parallelizable_tokens = total_tokens.saturating_sub(max_owner_tokens);
+    parallelizable_tokens >= threshold
+}
+
+/// World-agreed collective wave decision broadcast identically to all `W` ranks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DpEpWaveDecision {
+    /// Clean fleet shutdown at a wave boundary with zero stranded collectives.
+    Stop,
+    /// No rank has collective work ready; wait cooperatively on the coordinator condvar.
+    Idle,
+    /// Fleet drained to zero active requests in Wide mode and re-entered Narrow mode.
+    ReturnToNarrow,
+    /// Deadlock-free single-phase heterogeneous wave where every rank launches a
+    /// single-strip graph of identical `class` (`FullMainOnly` or `EncoderOnly`) and
+    /// live fleet tokens fit within `ep_hetero_recv_tokens`.
+    Hetero {
+        class: CollectiveClass,
+        actions: Vec<DpEpRankAction>,
+    },
+    /// Two-phase heterogeneous overlap wave pairing `FullMainOnly` single-strip prefills
+    /// with full-width split speculative decoding in one main EP collective:
+    /// - Phase 1: lockstep `proposal_graph` (`SplitVerify` ranks active, others zero-live).
+    /// - Midpoint: abort-safe barrier (`agree_hetero_split_phase2`).
+    /// - Phase 2: heterogeneous `FullMainOnly` wave where `SplitVerify` ranks run a ladder
+    ///   verifier `<= verify_budget` alongside `Prefill`, `Decode`, `SpecWidthOne`, and
+    ///   `ZeroLive` ranks within `ep_hetero_recv_tokens`.
+    HeteroSplit {
+        batch_capacity: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        proposal_graph: usize,
+        actions: Vec<DpEpRankAction>,
+    },
+    /// Two-phase wide split speculative wave (`packed-proposal*` -> midpoint token-budget
+    /// agreement -> `packed-verify*`).
+    SplitSpeculative {
+        batch_capacity: usize,
+        token_capacity: usize,
+        draft_tokens: usize,
+        proposal_graph: usize,
+        active_ranks: Vec<bool>,
+    },
+    /// Homogeneous collective wave where every rank launches `graph_index` (active ranks
+    /// pack live lanes, idle ranks pack zero-live).
+    Homogeneous { graph_index: usize },
+}
+
+/// Pure fairness rule for choosing between ready prefill and ready decode.
+///
+/// Prefers decode while waiting prefill is within [`MAX_PREFILL_WAIT_WAVES`]. Once
+/// prefill reaches [`MAX_PREFILL_WAIT_WAVES`], yields to prefill whenever decode is
+/// not itself at or above [`MAX_DECODE_WAIT_WAVES`]. Because every decoding rank
+/// advances in a single homogeneous decode wave (resetting `decode_wait_waves` to 0),
+/// this sustains 2 decode : 1 prefill under continuous load and bounded alternation
+/// without starvation even across incompatible prefill classes.
+pub(crate) fn should_choose_prefill(prefill_wait_waves: usize, decode_wait_waves: usize) -> bool {
+    prefill_wait_waves >= MAX_PREFILL_WAIT_WAVES && decode_wait_waves < MAX_DECODE_WAIT_WAVES
+}
+
+fn elect_prefill_winner(
+    catalog: &DpEpCatalog,
+    proposals: &[DpEpRankProposal],
+    decode_active: bool,
+) -> Option<(usize, PrefillProposal)> {
+    let mut full_main_bypass_starved = false;
+    let mut encoder_bypass_starved = false;
+    for prop in proposals {
+        for (pf, bypass) in prop.prefills_with_bypass() {
+            if bypass >= MAX_PREFILL_BYPASS_WAVES {
+                match catalog.graph(pf.graph_index).collective_class {
+                    CollectiveClass::FullMainOnly => full_main_bypass_starved = true,
+                    CollectiveClass::EncoderOnly => encoder_bypass_starved = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    proposals
+        .iter()
+        .enumerate()
+        .flat_map(|(r, p)| {
+            p.prefills_with_bypass()
+                .map(move |(pf, bypass)| (r, p.prefill_wait_waves, bypass, pf))
+        })
+        .max_by_key(|&(rank, wait, bypass, pf)| {
+            let info = catalog.graph(pf.graph_index);
+            let starved = wait >= MAX_PREFILL_WAIT_WAVES;
+            let bypass_starved = bypass >= MAX_PREFILL_BYPASS_WAVES;
+            let class_bypass_starved = match info.collective_class {
+                CollectiveClass::FullMainOnly => full_main_bypass_starved,
+                CollectiveClass::EncoderOnly => encoder_bypass_starved,
+                _ => false,
+            };
+            let can_overlap_decode = decode_active
+                && catalog.hetero_enabled()
+                && info.collective_class == CollectiveClass::FullMainOnly
+                && info.single_strip;
+            (
+                starved,
+                if starved { wait } else { 0 },
+                bypass_starved,
+                if bypass_starved { bypass } else { 0 },
+                class_bypass_starved,
+                can_overlap_decode,
+                pf.packed && pf.lanes > 1,
+                info.collective_class == CollectiveClass::FullMainOnly,
+                pf.work_tokens,
+                std::cmp::Reverse(rank),
+            )
+        })
+        .map(|(rank, _, _, pf)| (rank, pf))
+}
+
+fn should_homogenize_full_fleet_packed_prefill(
+    catalog: &DpEpCatalog,
+    win_prefill: PrefillProposal,
+    prefill_candidates: &[(usize, PrefillProposal)],
+    actions: &[Option<DpEpRankAction>],
+) -> bool {
+    if !win_prefill.packed || win_prefill.lanes <= 1 || prefill_candidates.len() != actions.len() {
+        return false;
+    }
+    let win_info = catalog.graph(win_prefill.graph_index);
+    if !win_info.packed_prefill {
+        return false;
+    }
+    let mut should_promote = false;
+    for &(r, pf) in prefill_candidates {
+        if !pf.packed {
+            return false;
+        }
+        let info = catalog.graph(pf.graph_index);
+        if !info.packed_prefill
+            || info.kind != win_info.kind
+            || info.batch_capacity > win_info.batch_capacity
+            || info.packed_token_capacity > win_info.packed_token_capacity
+            || info.token_capacity > win_info.token_capacity
+            || u128::from(win_info.packed_token_capacity as u64)
+                * u128::from(info.batch_capacity as u64)
+                < u128::from(info.packed_token_capacity as u64)
+                    * u128::from(win_info.batch_capacity as u64)
+        {
+            return false;
+        }
+        if pf.graph_index != win_prefill.graph_index {
+            let strictly_smaller = info.batch_capacity < win_info.batch_capacity
+                || info.packed_token_capacity < win_info.packed_token_capacity;
+            let saturated =
+                pf.lanes >= info.batch_capacity || pf.work_tokens >= info.packed_token_capacity;
+            if actions[r].is_none() || (strictly_smaller && saturated) {
+                should_promote = true;
+            }
+        }
+    }
+    should_promote
+}
+
+fn try_decide_hetero_prefill_wave(
+    catalog: &DpEpCatalog,
+    proposals: &[DpEpRankProposal],
+    win_rank: usize,
+    win_prefill: PrefillProposal,
+) -> Option<DpEpWaveDecision> {
+    if !catalog.hetero_enabled() {
+        return None;
+    }
+    let win_info = catalog.graph(win_prefill.graph_index);
+    let win_class = win_info.collective_class;
+    if !win_info.single_strip
+        || !matches!(
+            win_class,
+            CollectiveClass::FullMainOnly | CollectiveClass::EncoderOnly
+        )
+    {
+        return None;
+    }
+    let zero_graph = catalog.zero_live_for_class(win_class)?;
+    let win_live_tokens = win_prefill.work_tokens.max(1);
+    if win_live_tokens > catalog.ep_hetero_recv_tokens {
+        return None;
+    }
+
+    let world = proposals.len();
+    let mut actions: Vec<Option<DpEpRankAction>> = vec![None; world];
+    let mut remaining = catalog.ep_hetero_recv_tokens;
+
+    // Pass 1: admit same-class single-strip prefills (winner first, then largest
+    // live work_tokens descending) using actual live token counts rather than padded
+    // graph capacities.
+    let mut prefill_candidates: Vec<(usize, PrefillProposal)> = proposals
+        .iter()
+        .enumerate()
+        .filter_map(|(r, p)| {
+            if r == win_rank {
+                return Some((r, win_prefill));
+            }
+            p.prefills()
+                .filter(|pf| {
+                    let info = catalog.graph(pf.graph_index);
+                    info.collective_class == win_class && info.single_strip
+                })
+                .max_by_key(|pf| (pf.packed && pf.lanes > 1, pf.work_tokens, std::cmp::Reverse(pf.graph_index)))
+                .map(|pf| (r, pf))
+        })
+        .collect();
+    prefill_candidates.sort_by_key(|&(r, pf)| {
+        (
+            r != win_rank,
+            std::cmp::Reverse(pf.work_tokens),
+            r,
+        )
+    });
+    let mut hetero_prefill_tokens = 0usize;
+    for &(r, pf) in &prefill_candidates {
+        let toks = pf.work_tokens.max(1);
+        if toks <= remaining {
+            actions[r] = Some(DpEpRankAction::Prefill {
+                graph_index: pf.graph_index,
+                packed: pf.packed,
+            });
+            remaining -= toks;
+            hetero_prefill_tokens = hetero_prefill_tokens.saturating_add(toks);
+        }
+    }
+
+    // Homogeneous rescue: a homogeneous launch on `win_prefill.graph_index` has a
+    // `W * chunk` EP receive buffer (not capped to `ep_hetero_recv_tokens`). If
+    // same-graph prefill owners were parked by `ep_hetero_recv_tokens` and a
+    // homogeneous wave clears strictly more prefill tokens in one step, fall back
+    // to `Homogeneous` rather than splitting parallel DP attention across two waves.
+    let parked_same_graph_owner = proposals.iter().enumerate().any(|(r, p)| {
+        actions[r].is_none() && p.prefill_for_graph(win_prefill.graph_index).is_some()
+    });
+    if parked_same_graph_owner {
+        let homog_prefill_tokens: usize = proposals
+            .iter()
+            .filter_map(|p| p.prefill_for_graph(win_prefill.graph_index))
+            .map(|pf| pf.work_tokens.max(1))
+            .fold(0usize, usize::saturating_add);
+        if homog_prefill_tokens > hetero_prefill_tokens {
+            return None;
+        }
+    }
+
+    // Full-fleet packed homogenization: when every rank offers a same-kind packed
+    // prefill within `win_prefill`'s shape and at least one peer is capacity-saturated
+    // on a narrower shape (or parked by `ep_hetero_recv_tokens`), running mixed packed
+    // graphs in `Hetero` makes every rank pay `win_prefill`'s full collective MoE wave
+    // duration while retiring fewer lanes on the narrower peers. Promote to `Homogeneous`
+    // so every rank upgrades to `win_prefill`'s wider packed shape in lockstep.
+    if should_homogenize_full_fleet_packed_prefill(
+        catalog,
+        win_prefill,
+        &prefill_candidates,
+        &actions,
+    ) {
+        return None;
+    }
+
+    // Pass 2 (`FullMainOnly` only): overlap decode riders on unassigned sibling ranks.
+    let mut hetero_split_ladder: Option<&DpEpSplitLadder> = None;
+    if win_class == CollectiveClass::FullMainOnly && remaining > 0 {
+        // Sub-pass 2a: full-width `SplitVerify` riders sharing one wide split ladder.
+        let mut split_candidates: Vec<(usize, SplitDecodeProposal)> = proposals
+            .iter()
+            .enumerate()
+            .filter_map(|(r, p)| {
+                if actions[r].is_some() {
+                    return None;
+                }
+                p.split_decode
+                    .filter(|sd| sd.lanes > 0 && sd.lanes <= remaining)
+                    .map(|sd| (r, sd))
+            })
+            .collect();
+        split_candidates.sort_by_key(|&(r, sd)| {
+            (
+                std::cmp::Reverse(proposals[r].decode_wait_waves),
+                std::cmp::Reverse(sd.lanes),
+                r,
+            )
+        });
+
+        struct SplitRider {
+            rank: usize,
+            lanes: usize,
+            budget: usize,
+            max_rung: usize,
+        }
+
+        while !split_candidates.is_empty() {
+            let max_lanes = split_candidates
+                .iter()
+                .map(|&(_, sd)| sd.lanes)
+                .max()
+                .unwrap();
+            let want_width = split_candidates
+                .iter()
+                .map(|&(_, sd)| sd.width)
+                .max()
+                .unwrap();
+            let Some(ladder) = catalog.split_ladder_covering(false, max_lanes, want_width) else {
+                split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
+                continue;
+            };
+            let Some(min_max_lane_rung) = ladder.min_single_strip_verify_budget(catalog, max_lanes)
+            else {
+                split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
+                continue;
+            };
+            if min_max_lane_rung > remaining {
+                split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
+                continue;
+            }
+            let mut admitted_raw: Vec<(usize, SplitDecodeProposal)> = Vec::new();
+            let mut min_used = 0usize;
+            for &(r, sd) in &split_candidates {
+                if let Some(min_r) = ladder.min_single_strip_verify_budget(catalog, sd.lanes)
+                    && min_used.saturating_add(min_r) <= remaining
+                {
+                    min_used += min_r;
+                    admitted_raw.push((r, sd));
+                }
+            }
+            if admitted_raw.is_empty() {
+                split_candidates.retain(|&(_, sd)| sd.lanes < max_lanes);
+                continue;
+            }
+            // Tighten the proposal ladder to the admitted riders' actual max lanes.
+            let admitted_max_lanes = admitted_raw.iter().map(|&(_, sd)| sd.lanes).max().unwrap();
+            let admitted_width = admitted_raw.iter().map(|&(_, sd)| sd.width).max().unwrap();
+            let active_ladder = catalog
+                .split_ladder_covering(false, admitted_max_lanes, admitted_width)
+                .unwrap_or(ladder);
+            let mut riders: Vec<SplitRider> = Vec::with_capacity(admitted_raw.len());
+            let mut base_used = 0usize;
+            for (r, sd) in admitted_raw {
+                if let Some(min_r) = active_ladder.min_single_strip_verify_budget(catalog, sd.lanes)
+                    && base_used.saturating_add(min_r) <= remaining
+                {
+                    let demand_cap = sd.lanes.saturating_mul(active_ladder.token_capacity);
+                    let wanted_cap = active_ladder
+                        .verifier_for_demand(demand_cap)
+                        .packed_token_capacity;
+                    let max_rung = active_ladder
+                        .max_single_strip_verify_budget(catalog, min_r, wanted_cap)
+                        .unwrap_or(min_r);
+                    base_used += min_r;
+                    riders.push(SplitRider {
+                        rank: r,
+                        lanes: sd.lanes,
+                        budget: min_r,
+                        max_rung,
+                    });
+                }
+            }
+            if !riders.is_empty() {
+                remaining -= base_used;
+                // Fair rung-by-rung water-filling up to each rider's useful max rung.
+                loop {
+                    let mut progressed = false;
+                    for rider in &mut riders {
+                        let next_rung = active_ladder.verifiers.iter().find(|v| {
+                            v.packed_token_capacity > rider.budget
+                                && v.packed_token_capacity <= rider.max_rung
+                                && {
+                                    let info = catalog.graph(v.graph_index);
+                                    info.collective_class == CollectiveClass::FullMainOnly
+                                        && info.single_strip
+                                }
+                        });
+                        if let Some(next_v) = next_rung {
+                            let delta = next_v.packed_token_capacity - rider.budget;
+                            if delta <= remaining {
+                                rider.budget = next_v.packed_token_capacity;
+                                remaining -= delta;
+                                progressed = true;
+                            }
+                        }
+                    }
+                    if !progressed {
+                        break;
+                    }
+                }
+                for rider in &riders {
+                    debug_assert!(rider.budget >= rider.lanes);
+                    actions[rider.rank] = Some(DpEpRankAction::SplitVerify {
+                        verify_budget: rider.budget,
+                    });
+                }
+                hetero_split_ladder = Some(active_ladder);
+            }
+            break;
+        }
+
+        // Sub-pass 2b: dense `Decode` and `SpecWidthOne` riders on remaining ranks.
+        let mut fallback_ranks: Vec<usize> = (0..world)
+            .filter(|&r| actions[r].is_none())
+            .collect();
+        fallback_ranks.sort_by_key(|&r| (std::cmp::Reverse(proposals[r].decode_wait_waves), r));
+        for r in fallback_ranks {
+            let prop = &proposals[r];
+            if let Some(dec) = prop.decode {
+                let info = catalog.graph(dec.graph_index);
+                let toks = dec.lanes.max(1);
+                if info.kind == GraphKind::Decode
+                    && info.collective_class == CollectiveClass::FullMainOnly
+                    && info.single_strip
+                    && toks <= remaining
+                {
+                    actions[r] = Some(DpEpRankAction::Decode {
+                        graph_index: dec.graph_index,
+                    });
+                    remaining -= toks;
+                    continue;
+                }
+            }
+            if let Some(w1) = prop.width_one_decode {
+                let info = catalog.graph(w1.graph_index);
+                let toks = w1.lanes.max(1);
+                if info.collective_class == CollectiveClass::FullMainOnly
+                    && info.single_strip
+                    && toks <= remaining
+                {
+                    actions[r] = Some(DpEpRankAction::SpecWidthOne {
+                        graph_index: w1.graph_index,
+                    });
+                    remaining -= toks;
+                }
+            }
+        }
+    }
+
+    // Pass 3: idle fill (`ZeroLive` contributes 0 live tokens to the EP wire budget).
+    let final_actions: Vec<DpEpRankAction> = actions
+        .into_iter()
+        .map(|opt| opt.unwrap_or(DpEpRankAction::ZeroLive { graph_index: zero_graph }))
+        .collect();
+
+    if let Some(ladder) = hetero_split_ladder {
+        return Some(DpEpWaveDecision::HeteroSplit {
+            batch_capacity: ladder.batch_capacity,
+            token_capacity: ladder.token_capacity,
+            draft_tokens: ladder.draft_tokens,
+            proposal_graph: ladder.proposal_graph,
+            actions: final_actions,
+        });
+    }
+
+    // If every rank ended on `win_prefill.graph_index` with no decode riders, stay on
+    // standard `Homogeneous` for cleaner execution and telemetry.
+    let all_same_prefill_graph = final_actions.iter().all(|a| {
+        matches!(
+            a,
+            DpEpRankAction::Prefill { graph_index, .. }
+                | DpEpRankAction::ZeroLive { graph_index }
+                if *graph_index == win_prefill.graph_index
+        )
+    });
+    if all_same_prefill_graph {
+        return None;
+    }
+
+    Some(DpEpWaveDecision::Hetero {
+        class: win_class,
+        actions: final_actions,
+    })
+}
+
+fn try_decide_hetero_decode(
+    catalog: &DpEpCatalog,
+    proposals: &[DpEpRankProposal],
+) -> Option<DpEpWaveDecision> {
+    if !catalog.hetero_enabled() {
+        return None;
+    }
+    let zero_graph = catalog.zero_live_for_class(CollectiveClass::FullMainOnly)?;
+    let mut actions = Vec::with_capacity(proposals.len());
+    let mut total_tokens = 0usize;
+    let mut first_graph: Option<usize> = None;
+    let mut has_distinct_graphs = false;
+    for prop in proposals {
+        let action = if let Some(dec) = prop.decode {
+            let info = catalog.graph(dec.graph_index);
+            if info.kind != GraphKind::Decode
+                || info.collective_class != CollectiveClass::FullMainOnly
+                || !info.single_strip
+            {
+                return None;
+            }
+            total_tokens = total_tokens.saturating_add(dec.lanes.max(1));
+            DpEpRankAction::Decode {
+                graph_index: dec.graph_index,
+            }
+        } else {
+            DpEpRankAction::ZeroLive {
+                graph_index: zero_graph,
+            }
+        };
+        let g = match action {
+            DpEpRankAction::Decode { graph_index } | DpEpRankAction::ZeroLive { graph_index } => {
+                graph_index
+            }
+            _ => unreachable!(),
+        };
+        if let Some(first) = first_graph {
+            if first != g {
+                has_distinct_graphs = true;
+            }
+        } else {
+            first_graph = Some(g);
+        }
+        actions.push(action);
+    }
+    if has_distinct_graphs && total_tokens <= catalog.ep_hetero_recv_tokens {
+        Some(DpEpWaveDecision::Hetero {
+            class: CollectiveClass::FullMainOnly,
+            actions,
+        })
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when every rank offering prefill is also actively decoding at or above
+/// the smallest declared packed-prefill batch for its collective class, is not bypass-starved,
+/// and holds only under-filled short prefill work (`lanes < min_batch` and
+/// `work_tokens * 2 <= min_tokens`). Deferring such micro-waves up to
+/// [`MAX_UNDERFILLED_PREFILL_WAIT_WAVES`] lets short cached-prefix suffixes accumulate into
+/// packed prefill batches without interrupting full-fleet decode on every single arrival.
+fn all_waiting_prefills_underfilled(
+    catalog: &DpEpCatalog,
+    proposals: &[DpEpRankProposal],
+) -> bool {
+    let mut saw_prefill = false;
+    for prop in proposals {
+        if !prop.has_prefill() {
+            continue;
+        }
+        saw_prefill = true;
+        if prop
+            .prefills_with_bypass()
+            .any(|(_, bypass)| bypass >= MAX_PREFILL_BYPASS_WAVES)
+        {
+            return false;
+        }
+        let decode_lanes = prop
+            .split_decode
+            .map(|s| s.lanes)
+            .or_else(|| prop.decode.map(|d| d.lanes))
+            .unwrap_or(0);
+        for pf in prop.prefills() {
+            let info = catalog.graph(pf.graph_index);
+            if !info.single_strip || info.kind == GraphKind::ScoredPrefill {
+                return false;
+            }
+            let Some((min_batch, min_tokens)) =
+                catalog.min_packed_prefill_shape(info.collective_class)
+            else {
+                return false;
+            };
+            if decode_lanes < min_batch
+                || pf.lanes >= min_batch
+                || pf.work_tokens.saturating_mul(2) > min_tokens
+            {
+                return false;
+            }
+        }
+    }
+    saw_prefill
+}
+
+/// Returns `true` when `decision` keeps every rank in the fleet busy with live prefill
+/// work (zero `ZeroLive` GPUs and zero degraded `SpecWidthOne` decoders).
+fn is_full_fleet_prefill(
+    catalog: &DpEpCatalog,
+    proposals: &[DpEpRankProposal],
+    decision: &DpEpWaveDecision,
+) -> bool {
+    if proposals.is_empty() {
+        return false;
+    }
+    match decision {
+        DpEpWaveDecision::Hetero { actions, .. } => {
+            actions.len() == proposals.len()
+                && actions
+                    .iter()
+                    .all(|a| matches!(a, DpEpRankAction::Prefill { .. }))
+        }
+        DpEpWaveDecision::Homogeneous { graph_index } => {
+            let info = catalog.graph(*graph_index);
+            info.kind.is_prefill()
+                && matches!(
+                    info.collective_class,
+                    CollectiveClass::FullMainOnly | CollectiveClass::EncoderOnly
+                )
+                && proposals.iter().all(|p| {
+                    p.prefills().any(|pf| {
+                        pf.graph_index == *graph_index
+                            || (info.packed_prefill
+                                && catalog.graph(pf.graph_index).collective_class
+                                    == info.collective_class)
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Pure, deterministic fleet wave election across all `W` rank proposals.
+pub(crate) fn decide_dp_ep_wave(
+    catalog: &DpEpCatalog,
+    proposals: &[DpEpRankProposal],
+    stop: bool,
+) -> DpEpWaveDecision {
+    if stop {
+        return DpEpWaveDecision::Stop;
+    }
+    let any_prefill = proposals.iter().any(DpEpRankProposal::has_prefill);
+    let any_split = proposals.iter().any(|p| p.split_decode.is_some());
+    let any_decode = any_split || proposals.iter().any(|p| p.decode.is_some());
+    if !any_prefill && !any_decode {
+        return DpEpWaveDecision::Idle;
+    }
+
+    let max_prefill_wait = proposals
+        .iter()
+        .filter(|p| p.has_prefill())
+        .map(|p| p.prefill_wait_waves)
+        .max()
+        .unwrap_or(0);
+    let max_decode_wait = proposals
+        .iter()
+        .filter(|p| p.split_decode.is_some() || p.decode.is_some())
+        .map(|p| p.decode_wait_waves)
+        .max()
+        .unwrap_or(0);
+
+    if any_prefill {
+        let (win_rank, win_prefill) = elect_prefill_winner(catalog, proposals, any_decode).unwrap();
+        let candidate_prefill_decision =
+            try_decide_hetero_prefill_wave(catalog, proposals, win_rank, win_prefill).unwrap_or(
+                DpEpWaveDecision::Homogeneous {
+                    graph_index: win_prefill.graph_index,
+                },
+            );
+
+        let choose_prefill = if !any_decode {
+            true
+        } else {
+            let underfilled_short = all_waiting_prefills_underfilled(catalog, proposals);
+            // Waves that keep every rank productive without degrading sibling decoders to
+            // width-1 — either overlapping live full-speed decode (`HeteroSplit` with
+            // `SplitVerify` or `Hetero` with dense `Decode`) or running live prefill on
+            // every rank (`is_full_fleet_prefill`) — may launch after 1 wait wave (1:1
+            // alternation) or immediately when an active prefill owner has no decode work
+            // of its own, while strictly honoring `MAX_DECODE_WAIT_WAVES`. Under-filled
+            // short suffix waves on busy decoding ranks coalesce up to
+            // `MAX_UNDERFILLED_PREFILL_WAIT_WAVES` unless a full packed batch or longer
+            // prompt arrives earlier. Partial-fleet prefill-only (`ZeroLive`) or
+            // `SpecWidthOne`-only waves retain the 2:1 decode-prioritized fairness gate
+            // (`should_choose_prefill`).
+            let full_speed_overlap_actions = match &candidate_prefill_decision {
+                DpEpWaveDecision::HeteroSplit { actions, .. } => Some(actions.as_slice()),
+                DpEpWaveDecision::Hetero { actions, .. }
+                    if actions
+                        .iter()
+                        .any(|a| matches!(a, DpEpRankAction::Decode { .. })) =>
+                {
+                    Some(actions.as_slice())
+                }
+                _ => None,
+            };
+            let full_fleet_prefill = full_speed_overlap_actions.is_none()
+                && is_full_fleet_prefill(catalog, proposals, &candidate_prefill_decision);
+            if full_speed_overlap_actions.is_some() || full_fleet_prefill {
+                let any_active_prefill_owner_lacks_decode =
+                    if let Some(actions) = full_speed_overlap_actions {
+                        actions.iter().enumerate().any(|(r, action)| {
+                            matches!(action, DpEpRankAction::Prefill { .. })
+                                && proposals[r].split_decode.is_none()
+                                && proposals[r].decode.is_none()
+                        })
+                    } else {
+                        proposals
+                            .iter()
+                            .any(|p| p.split_decode.is_none() && p.decode.is_none())
+                    };
+                let required_wait = if underfilled_short {
+                    MAX_UNDERFILLED_PREFILL_WAIT_WAVES
+                } else {
+                    1
+                };
+                max_decode_wait < MAX_DECODE_WAIT_WAVES
+                    && (max_prefill_wait >= required_wait || any_active_prefill_owner_lacks_decode)
+            } else if underfilled_short {
+                max_prefill_wait >= MAX_UNDERFILLED_PREFILL_WAIT_WAVES
+                    && max_decode_wait < MAX_DECODE_WAIT_WAVES
+            } else {
+                should_choose_prefill(max_prefill_wait, max_decode_wait)
+            }
+        };
+
+        if choose_prefill {
+            return candidate_prefill_decision;
+        }
+    }
+
+    if any_split {
+        let max_lanes = proposals
+            .iter()
+            .filter_map(|p| {
+                p.split_decode
+                    .map(|s| s.lanes)
+                    .or_else(|| p.decode.map(|d| d.lanes))
+            })
+            .max()
+            .unwrap_or(1);
+        let want_width = proposals
+            .iter()
+            .filter_map(|p| p.split_decode.map(|s| s.width))
+            .max()
+            .unwrap_or(1);
+        if let Some(ladder) = catalog.split_ladder_covering(false, max_lanes, want_width) {
+            let active_ranks = proposals
+                .iter()
+                .map(|p| p.split_decode.is_some() || p.decode.is_some())
+                .collect();
+            return DpEpWaveDecision::SplitSpeculative {
+                batch_capacity: ladder.batch_capacity,
+                token_capacity: ladder.token_capacity,
+                draft_tokens: ladder.draft_tokens,
+                proposal_graph: ladder.proposal_graph,
+                active_ranks,
+            };
+        }
+    }
+
+    if let Some(hetero_decode) = try_decide_hetero_decode(catalog, proposals) {
+        return hetero_decode;
+    }
+
+    let win_decode = proposals
+        .iter()
+        .enumerate()
+        .filter_map(|(r, p)| p.decode.map(|d| (r, p.decode_wait_waves, d)))
+        .max_by_key(|&(rank, wait, d)| {
+            let info = catalog.graph(d.graph_index);
+            let starved = wait >= MAX_DECODE_WAIT_WAVES;
+            (
+                starved,
+                if starved { wait } else { 0 },
+                info.batch_capacity,
+                info.token_capacity,
+                info.packed_token_capacity,
+                std::cmp::Reverse(rank),
+            )
+        })
+        .map(|(_, _, d)| d.graph_index)
+        .unwrap();
+    DpEpWaveDecision::Homogeneous {
+        graph_index: win_decode,
+    }
+}
+
+/// Per-graph fleet duration tracker separating unskewed homogeneous / split-speculative
+/// observations (smoothed via 3/4 EMA) from heterogeneous observations (running minimum,
+/// since sibling waits can only inflate execution time).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GraphDurationSample {
+    homog_ns: u64,
+    hetero_min_ns: u64,
+}
+
+impl GraphDurationSample {
+    fn record(&mut self, duration_ns: u64, homogeneous: bool) {
+        if duration_ns == 0 {
+            return;
+        }
+        if homogeneous {
+            self.homog_ns = if self.homog_ns == 0 {
+                duration_ns
+            } else {
+                (self.homog_ns.saturating_mul(3).saturating_add(duration_ns) / 4).max(1)
+            };
+        } else if self.hetero_min_ns == 0 || duration_ns < self.hetero_min_ns {
+            self.hetero_min_ns = duration_ns;
+        }
+    }
+
+    fn estimated_ns(self) -> Option<u64> {
+        if self.homog_ns > 0 {
+            Some(self.homog_ns)
+        } else if self.hetero_min_ns > 0 {
+            Some(self.hetero_min_ns)
+        } else {
+            None
+        }
+    }
+}
+
+fn compute_hetero_split_prefill_floor_ns(
+    graph_durations: &[GraphDurationSample],
+    actions: &[DpEpRankAction],
+) -> u64 {
+    let mut saw_prefill = false;
+    let mut max_prefill_ns = 0u64;
+    for action in actions {
+        if let DpEpRankAction::Prefill { graph_index, .. } = *action {
+            saw_prefill = true;
+            let Some(ns) = graph_durations
+                .get(graph_index)
+                .and_then(|sample| sample.estimated_ns())
+            else {
+                // Any unmeasured sibling prefill keeps the wave on cold useful-survival fallback.
+                return 0;
+            };
+            max_prefill_ns = max_prefill_ns.max(ns);
+        }
+    }
+    if saw_prefill { max_prefill_ns } else { 0 }
+}
+
+struct CoordState {
+    aborted: Option<Error>,
+    graph_durations: Vec<GraphDurationSample>,
+    last_wave_homogeneous: bool,
+    hetero_split_prefill_floor_ns: u64,
+    wake_epoch: u64,
+    startup_generation: u64,
+    startup_arrived: usize,
+    startup_arrived_ranks: Vec<bool>,
+    wave_generation: u64,
+    wave_arrived: usize,
+    wave_proposals: Vec<Option<DpEpRankProposal>>,
+    wave_rank_idle: Vec<bool>,
+    wave_decision: Option<(u64, DpEpWaveDecision)>,
+    narrow_generation: u64,
+    narrow_arrived: usize,
+    narrow_statuses: Vec<Option<NarrowRankStatus>>,
+    narrow_decision: Option<(u64, NarrowCycleDecision)>,
+    prefix_generation: u64,
+    prefix_arrived: usize,
+    prefix_entries: Vec<Option<std::result::Result<Vec<u64>, crate::Error>>>,
+    prefix_consensus: Option<NarrowPrefixConsensus>,
+    commit_generation: u64,
+    commit_arrived: usize,
+    commit_entries: Vec<Option<std::result::Result<NarrowCommittedAdmission, crate::Error>>>,
+    commit_consensus: Option<NarrowCommitConsensus>,
+    prepare_generation: u64,
+    prepare_arrived: usize,
+    prepare_arrived_ranks: Vec<bool>,
+    midpoint_generation: u64,
+    midpoint_arrived: usize,
+    midpoint_arrived_ranks: Vec<bool>,
+    #[allow(dead_code)]
+    midpoint_verify_choices: Vec<Option<DpEpVerifyEntry>>,
+    midpoint_causal_bids: Vec<Option<DpEpSplitMidpointBid>>,
+    midpoint_wide_actions: Option<(u64, usize, Vec<DpEpSplitVerifyAction>)>,
+    midpoint_narrow_choice: Option<NarrowSplitVerifyAgreement>,
+    midpoint_narrow_agreed: Option<NarrowSplitVerifyAgreement>,
+}
+
+/// Bounded spin duration before falling back to futex `Condvar::wait` on hot DP-EP barriers.
+const BARRIER_SPIN_LIMIT: Duration = Duration::from_micros(150);
+
+/// Lockstep cross-rank barrier and cooperative wake coordinator for in-process DP-EP ranks.
+pub(crate) struct DpEpCoordinator {
+    catalog: DpEpCatalog,
+    mode: AtomicU8,
+    state: Mutex<CoordState>,
+    split_controller: Mutex<DpEpSplitWorldController>,
+    condvar: Condvar,
+    aborted: AtomicBool,
+    wave_waiters: AtomicUsize,
+    wave_gen_atomic: AtomicU64,
+    narrow_gen_atomic: AtomicU64,
+    prepare_gen_atomic: AtomicU64,
+    midpoint_gen_atomic: AtomicU64,
+}
+
+impl DpEpCoordinator {
+    pub fn new(catalog: DpEpCatalog) -> Self {
+        let w = catalog.world_size;
+        let graph_count = catalog.graphs.len();
+        let initial_mode = if catalog.is_dual_catalog() {
+            ExecutionMode::Narrow
+        } else {
+            ExecutionMode::Wide
+        };
+        Self {
+            catalog,
+            mode: AtomicU8::new(initial_mode as u8),
+            state: Mutex::new(CoordState {
+                aborted: None,
+                graph_durations: vec![GraphDurationSample::default(); graph_count],
+                last_wave_homogeneous: false,
+                hetero_split_prefill_floor_ns: 0,
+                wake_epoch: 0,
+                startup_generation: 0,
+                startup_arrived: 0,
+                startup_arrived_ranks: vec![false; w],
+                wave_generation: 0,
+                wave_arrived: 0,
+                wave_proposals: vec![None; w],
+                wave_rank_idle: vec![false; w],
+                wave_decision: None,
+                narrow_generation: 0,
+                narrow_arrived: 0,
+                narrow_statuses: vec![None; w],
+                narrow_decision: None,
+                prefix_generation: 0,
+                prefix_arrived: 0,
+                prefix_entries: vec![None; w],
+                prefix_consensus: None,
+                commit_generation: 0,
+                commit_arrived: 0,
+                commit_entries: vec![None; w],
+                commit_consensus: None,
+                prepare_generation: 0,
+                prepare_arrived: 0,
+                prepare_arrived_ranks: vec![false; w],
+                midpoint_generation: 0,
+                midpoint_arrived: 0,
+                midpoint_arrived_ranks: vec![false; w],
+                midpoint_verify_choices: vec![None; w],
+                midpoint_causal_bids: vec![None; w],
+                midpoint_wide_actions: None,
+                midpoint_narrow_choice: None,
+                midpoint_narrow_agreed: None,
+            }),
+            split_controller: Mutex::new(DpEpSplitWorldController::new(w)),
+            condvar: Condvar::new(),
+            aborted: AtomicBool::new(false),
+            wave_waiters: AtomicUsize::new(0),
+            wave_gen_atomic: AtomicU64::new(0),
+            narrow_gen_atomic: AtomicU64::new(0),
+            prepare_gen_atomic: AtomicU64::new(0),
+            midpoint_gen_atomic: AtomicU64::new(0),
+        }
+    }
+
+    /// Adaptive barrier wait: spins briefly on the lock-free generation atomic to avoid
+    /// futex sleep/wake jitter across lockstep GPU ranks, then falls back to `Condvar::wait`.
+    fn wait_for_generation<'a>(
+        &'a self,
+        state: MutexGuard<'a, CoordState>,
+        gen_atomic: &AtomicU64,
+        generation: u64,
+        read_gen: impl Fn(&CoordState) -> u64,
+    ) -> MutexGuard<'a, CoordState> {
+        if read_gen(&state) != generation || state.aborted.is_some() {
+            return state;
+        }
+        drop(state);
+        let spin_start = Instant::now();
+        while gen_atomic.load(Ordering::Acquire) == generation
+            && !self.aborted.load(Ordering::Acquire)
+            && spin_start.elapsed() < BARRIER_SPIN_LIMIT
+        {
+            std::hint::spin_loop();
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while read_gen(&state) == generation && state.aborted.is_none() {
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state
+    }
+
+    pub fn catalog(&self) -> &DpEpCatalog {
+        &self.catalog
+    }
+
+    pub fn mode(&self) -> ExecutionMode {
+        ExecutionMode::from_u8(self.mode.load(Ordering::Acquire))
+    }
+
+    pub fn any_waiting_at_wave(&self) -> bool {
+        self.wave_waiters.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn wake_all(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.wake_epoch = state.wake_epoch.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    pub fn abort(&self, error: Error) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.aborted.is_none() {
+            state.aborted = Some(error);
+        }
+        self.aborted.store(true, Ordering::Release);
+        state.wake_epoch = state.wake_epoch.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    pub fn is_aborted(&self) -> Option<Error> {
+        if !self.aborted.load(Ordering::Acquire) {
+            return None;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .aborted
+            .clone()
+    }
+
+    /// Records a completed Wide collective wave graph duration into the fleet-shared
+    /// duration table using the just-completed wave's homogeneity classification.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn record_wave_graph_duration_ns(&self, graph_index: usize, duration_ns: u64) {
+        if duration_ns == 0 {
+            return;
+        }
+        if self
+            .catalog
+            .graphs
+            .get(graph_index)
+            .is_none_or(|g| g.is_narrow)
+        {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let homogeneous = state.last_wave_homogeneous;
+        if let Some(cell) = state.graph_durations.get_mut(graph_index) {
+            cell.record(duration_ns, homogeneous);
+        }
+    }
+
+    /// Returns the fleet-shared estimated duration for Wide `graph_index` (preferring
+    /// unskewed homogeneous / split-speculative EMA over heterogeneous running minimum).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn graph_duration_ns(&self, graph_index: usize) -> Option<u64> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .graph_durations
+            .get(graph_index)
+            .and_then(|cell| cell.estimated_ns())
+    }
+
+    /// Returns the active `HeteroSplit` wave's sibling prefill duration floor (`None` when
+    /// any active sibling prefill graph in the wave has not been measured yet).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn hetero_split_prefill_floor_ns(&self) -> Option<u64> {
+        let ns = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hetero_split_prefill_floor_ns;
+        (ns > 0).then_some(ns)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_graph_duration_for_test(
+        &self,
+        graph_index: usize,
+        duration_ns: u64,
+        homogeneous: bool,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cell) = state.graph_durations.get_mut(graph_index) {
+            cell.record(duration_ns, homogeneous);
+        }
+    }
+
+    pub fn startup_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .startup_generation
+    }
+
+    /// Synchronizes all `W` ranks during startup tuning-graph execution.
+    pub fn startup_barrier(&self, rank: usize) -> Result<()> {
+        self.startup_barrier_with_release(rank, || {})
+    }
+
+    /// Synchronizes all `W` ranks at a startup barrier and invokes `on_release`
+    /// exactly once on the last-arriving rank under the coordinator lock before
+    /// any rank is released into the next phase.
+    pub fn startup_barrier_with_release(
+        &self,
+        rank: usize,
+        on_release: impl FnOnce(),
+    ) -> Result<()> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.startup_arrived_ranks[rank] {
+            return Err("DP-EP rank entered startup barrier twice in one generation".into());
+        }
+        let generation = state.startup_generation;
+        state.startup_arrived_ranks[rank] = true;
+        state.startup_arrived += 1;
+        if state.startup_arrived == self.catalog.world_size {
+            on_release();
+            state.startup_arrived_ranks.fill(false);
+            state.startup_arrived = 0;
+            state.startup_generation = generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Ok(());
+        }
+        while state.startup_generation == generation {
+            if let Some(err) = &state.aborted {
+                return Err(err.clone());
+            }
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    /// Exchanges collective wave proposals across all `W` ranks and returns the identical
+    /// `(wake_epoch, DpEpWaveDecision)` to every rank.
+    #[cfg(test)]
+    pub fn agree_wave(
+        &self,
+        rank: usize,
+        proposal: DpEpRankProposal,
+        stop: &AtomicBool,
+    ) -> Result<(u64, DpEpWaveDecision)> {
+        self.agree_wave_with_reentry(rank, proposal, false, stop, || false)
+    }
+
+    /// Exchanges Wide-mode collective wave proposals across all `W` ranks, optionally
+    /// re-entering [`ExecutionMode::Narrow`] at a clean idle boundary when every rank has
+    /// zero active/parked/pending requests and `can_reenter_narrow` confirms fleet ingress
+    /// fits within `dp_ep_narrow_max_fleet_concurrency`.
+    pub fn agree_wave_with_reentry(
+        &self,
+        rank: usize,
+        proposal: DpEpRankProposal,
+        rank_idle: bool,
+        stop: &AtomicBool,
+        can_reenter_narrow: impl FnOnce() -> bool,
+    ) -> Result<(u64, DpEpWaveDecision)> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.wave_proposals[rank].is_some() {
+            return Err("DP-EP rank submitted duplicate wave proposal in one generation".into());
+        }
+        let generation = state.wave_generation;
+        state.wave_proposals[rank] = Some(proposal);
+        state.wave_rank_idle[rank] = rank_idle;
+        state.wave_arrived += 1;
+        if state.wave_arrived == self.catalog.world_size {
+            let proposals: Vec<DpEpRankProposal> = state
+                .wave_proposals
+                .iter_mut()
+                .map(|slot| slot.take().unwrap())
+                .collect();
+            let all_idle = state.wave_rank_idle.iter().all(|&idle| idle);
+            state.wave_rank_idle.fill(false);
+            let stopped = stop.load(Ordering::Acquire);
+            let mut decision = decide_dp_ep_wave(&self.catalog, &proposals, stopped);
+            state.last_wave_homogeneous = matches!(
+                decision,
+                DpEpWaveDecision::Homogeneous { .. } | DpEpWaveDecision::SplitSpeculative { .. }
+            );
+            state.hetero_split_prefill_floor_ns = match &decision {
+                DpEpWaveDecision::HeteroSplit { actions, .. } => {
+                    compute_hetero_split_prefill_floor_ns(&state.graph_durations, actions)
+                }
+                _ => 0,
+            };
+            if !stopped
+                && decision == DpEpWaveDecision::Idle
+                && self.catalog.is_dual_catalog()
+                && all_idle
+            {
+                let reenter =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(can_reenter_narrow));
+                match reenter {
+                    Ok(true) => {
+                        self.mode
+                            .store(ExecutionMode::Narrow as u8, Ordering::Release);
+                        decision = DpEpWaveDecision::ReturnToNarrow;
+                    }
+                    Ok(false) => {}
+                    Err(payload) => {
+                        let err = crate::Error::execution(
+                            crate::ExecutionError::Worker,
+                            "DP-EP coordinator Wide -> Narrow re-entry callback panicked",
+                        );
+                        state.aborted.get_or_insert(err);
+                        self.aborted.store(true, Ordering::Release);
+                        state.wave_arrived = 0;
+                        state.wave_decision = None;
+                        state.wave_generation = generation.wrapping_add(1);
+                        self.wave_gen_atomic
+                            .store(state.wave_generation, Ordering::Release);
+                        self.condvar.notify_all();
+                        drop(state);
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            }
+            let epoch = state.wake_epoch;
+            state.wave_decision = Some((epoch, decision.clone()));
+            state.wave_arrived = 0;
+            state.wave_generation = generation.wrapping_add(1);
+            self.wave_gen_atomic
+                .store(state.wave_generation, Ordering::Release);
+            self.condvar.notify_all();
+            return Ok((epoch, decision));
+        }
+        self.wave_waiters.fetch_add(1, Ordering::Relaxed);
+        let state = self.wait_for_generation(state, &self.wave_gen_atomic, generation, |s| {
+            s.wave_generation
+        });
+        let result = if let Some(err) = &state.aborted {
+            Err(err.clone())
+        } else {
+            Ok(state.wave_decision.clone().unwrap())
+        };
+        drop(state);
+        self.wave_waiters.fetch_sub(1, Ordering::Relaxed);
+        result
+    }
+
+    fn fail_narrow_cycle(&self, state: &mut CoordState, generation: u64, message: String) -> Error {
+        let err = crate::Error::execution(crate::ExecutionError::State, message);
+        state.aborted.get_or_insert_with(|| err.clone());
+        self.aborted.store(true, Ordering::Release);
+        state.narrow_arrived = 0;
+        state.narrow_decision = None;
+        state.narrow_generation = generation.wrapping_add(1);
+        self.narrow_gen_atomic
+            .store(state.narrow_generation, Ordering::Release);
+        self.condvar.notify_all();
+        err
+    }
+
+    /// Synchronizes all `W` ranks at a dual-catalog Narrow-mode cycle boundary.
+    ///
+    /// Rejects duplicate arrivals within one generation, aborts if ranks disagree on
+    /// `(active_count, parked_count, pending_count)`, `queue_fingerprint`, or `newest_decode_slot`,
+    /// ORs per-rank `cancels`, `pressure`, and `retry_deferred` fields, and aborts waiting peers
+    /// if `on_leader` panics. The leader rank executes
+    /// `on_leader(surviving, cancels, pressure_action, retry_deferred, rank0_step)` while all `W`
+    /// ranks are paused at the barrier, returning one identical [`NarrowCycleDecision`].
+    pub fn agree_narrow_cycle(
+        &self,
+        rank: usize,
+        status: NarrowRankStatus,
+        stop: &AtomicBool,
+        on_leader: impl FnOnce(
+            NarrowSurvivingCounts,
+            NarrowCancelMasks,
+            Option<NarrowPressureAction>,
+            bool,
+            NarrowStep,
+        ) -> NarrowCycleDecision,
+    ) -> Result<(u64, NarrowCycleDecision)> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.narrow_statuses[rank].is_some() {
+            return Err(
+                "DP-EP rank submitted duplicate narrow cycle status in one generation".into(),
+            );
+        }
+        let generation = state.narrow_generation;
+        state.narrow_statuses[rank] = Some(status);
+        state.narrow_arrived += 1;
+        if state.narrow_arrived == self.catalog.world_size {
+            let mut statuses: Vec<NarrowRankStatus> = state
+                .narrow_statuses
+                .iter_mut()
+                .map(|slot| slot.take().unwrap())
+                .collect();
+            let expected_counts = (
+                statuses[0].active_count,
+                statuses[0].parked_count,
+                statuses[0].pending_count,
+            );
+            if let Some((bad_rank, bad)) = statuses.iter().enumerate().find(|(_, s)| {
+                (s.active_count, s.parked_count, s.pending_count) != expected_counts
+            }) {
+                return Err(self.fail_narrow_cycle(
+                    &mut state,
+                    generation,
+                    format!(
+                        "DP-EP narrow rank {bad_rank} queue counts {:?} diverged from rank 0 {:?}",
+                        (bad.active_count, bad.parked_count, bad.pending_count),
+                        expected_counts
+                    ),
+                ));
+            }
+            let expected_fingerprint = statuses[0].queue_fingerprint;
+            if let Some((bad_rank, bad)) = statuses
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.queue_fingerprint != expected_fingerprint)
+            {
+                return Err(self.fail_narrow_cycle(
+                    &mut state,
+                    generation,
+                    format!(
+                        "DP-EP narrow rank {bad_rank} queue fingerprint {:#018x} diverged from rank 0 {:#018x}",
+                        bad.queue_fingerprint, expected_fingerprint
+                    ),
+                ));
+            }
+            let expected_newest_decode = statuses[0].newest_decode_slot;
+            if let Some((bad_rank, bad)) = statuses
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.newest_decode_slot != expected_newest_decode)
+            {
+                return Err(self.fail_narrow_cycle(
+                    &mut state,
+                    generation,
+                    format!(
+                        "DP-EP narrow rank {bad_rank} newest preemptable decode slot {:?} diverged from rank 0 {:?}",
+                        bad.newest_decode_slot, expected_newest_decode
+                    ),
+                ));
+            }
+            let cancels = statuses
+                .iter()
+                .fold(NarrowCancelMasks::default(), |acc, s| acc.bit_or(&s.cancels));
+            let pressure = statuses
+                .iter()
+                .fold(NarrowReservationPressure::default(), |acc, s| {
+                    acc.bit_or(s.pressure)
+                });
+            let pressure_action = if !pressure.finish_early_mask.is_empty() {
+                Some(NarrowPressureAction::FinishEarly(pressure.finish_early_mask))
+            } else if pressure.starved {
+                let Some(slot) = expected_newest_decode else {
+                    return Err(self.fail_narrow_cycle(
+                        &mut state,
+                        generation,
+                        "DP-EP narrow rank reported decode reservation starvation without a preemptable decode slot".into(),
+                    ));
+                };
+                Some(NarrowPressureAction::PreemptSlot(slot))
+            } else {
+                None
+            };
+            let retry_deferred = statuses.iter().any(|s| s.retry_deferred);
+            let prefill_chunk_size = statuses
+                .iter()
+                .map(|s| s.prefill_chunk_size)
+                .min()
+                .unwrap_or(0);
+            let heavy_prefill_burst = prefill_chunk_size > 0
+                && statuses.iter().any(|s| !s.owned_prefill_work.is_empty())
+                && {
+                    let per_rank_work: Vec<&[NarrowOwnedPrefillWork]> = statuses
+                        .iter()
+                        .map(|s| s.owned_prefill_work.as_slice())
+                        .collect();
+                    should_escalate_narrow_prefill_burst(&per_rank_work, prefill_chunk_size)
+                };
+            let surviving = NarrowSurvivingCounts {
+                active: expected_counts
+                    .0
+                    .saturating_sub(NarrowCancelMasks::count_words(&cancels.active)),
+                parked: expected_counts
+                    .1
+                    .saturating_sub(NarrowCancelMasks::count_words(&cancels.parked)),
+                pending: expected_counts
+                    .2
+                    .saturating_sub(NarrowCancelMasks::count_words(&cancels.pending)),
+                heavy_prefill_burst,
+            };
+            let rank0_step = statuses[0].proposed_step.take().unwrap_or(NarrowStep::Idle);
+            let decision = if stop.load(Ordering::Acquire) {
+                NarrowCycleDecision::Stop
+            } else {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    on_leader(surviving, cancels, pressure_action, retry_deferred, rank0_step)
+                })) {
+                    Ok(decision) => decision,
+                    Err(payload) => {
+                        let err = crate::Error::execution(
+                            crate::ExecutionError::Worker,
+                            "DP-EP coordinator narrow cycle leader callback panicked",
+                        );
+                        state.aborted.get_or_insert(err);
+                        self.aborted.store(true, Ordering::Release);
+                        state.narrow_arrived = 0;
+                        state.narrow_decision = None;
+                        state.narrow_generation = generation.wrapping_add(1);
+                        self.narrow_gen_atomic
+                            .store(state.narrow_generation, Ordering::Release);
+                        self.condvar.notify_all();
+                        drop(state);
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            };
+            if matches!(decision, NarrowCycleDecision::TransitionToWide { .. }) {
+                self.mode
+                    .store(ExecutionMode::Wide as u8, Ordering::Release);
+            }
+            let epoch = state.wake_epoch;
+            state.narrow_decision = Some((epoch, decision.clone()));
+            state.narrow_arrived = 0;
+            state.narrow_generation = generation.wrapping_add(1);
+            self.narrow_gen_atomic
+                .store(state.narrow_generation, Ordering::Release);
+            self.condvar.notify_all();
+            return Ok((epoch, decision));
+        }
+        self.wave_waiters.fetch_add(1, Ordering::Relaxed);
+        let state = self.wait_for_generation(state, &self.narrow_gen_atomic, generation, |s| {
+            s.narrow_generation
+        });
+        let result = if let Some(err) = &state.aborted {
+            Err(err.clone())
+        } else {
+            Ok(state.narrow_decision.clone().unwrap())
+        };
+        drop(state);
+        self.wave_waiters.fetch_sub(1, Ordering::Relaxed);
+        result
+    }
+
+    /// Reaches unanimous cross-rank admission and prefix-cache consensus during Narrow mode.
+    ///
+    /// Rejects duplicate rank arrivals within one generation. Non-capacity errors take
+    /// precedence over `AdmissionError::Capacity` (lowest rank wins) so the owning rank always
+    /// emits a deterministic rejection even when only a shadow rank fails. When every rank
+    /// succeeds, intersects their resident matching prefix lengths to select the greatest
+    /// common nonzero prefix length resident on every rank (`common_prefix`), or `None` when
+    /// no common resident prefix exists.
+    pub fn agree_narrow_prefix(
+        &self,
+        rank: usize,
+        local: std::result::Result<Vec<u64>, crate::Error>,
+    ) -> Result<NarrowPrefixConsensus> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.prefix_entries[rank].is_some() {
+            return Err(
+                "DP-EP rank submitted duplicate narrow prefix proposal in one generation".into(),
+            );
+        }
+        let generation = state.prefix_generation;
+        state.prefix_entries[rank] = Some(local);
+        state.prefix_arrived += 1;
+        if state.prefix_arrived == self.catalog.world_size {
+            let entries: Vec<std::result::Result<Vec<u64>, crate::Error>> = state
+                .prefix_entries
+                .iter_mut()
+                .map(|slot| slot.take().unwrap())
+                .collect();
+            let fatal = entries.iter().find_map(|entry| match entry {
+                Err(err) if !matches!(err, crate::Error::Admission(crate::AdmissionError::Capacity(_))) => {
+                    Some(err.clone())
+                }
+                _ => None,
+            });
+            let consensus = if let Some(err) = fatal {
+                NarrowPrefixConsensus::Rejected(err)
+            } else if entries.iter().any(Result::is_err) {
+                NarrowPrefixConsensus::CapacityDeferred
+            } else {
+                let mut lists: Vec<Vec<u64>> = entries
+                    .into_iter()
+                    .map(|e| {
+                        let mut v = e.expect("fatal and capacity errors already handled");
+                        v.retain(|&len| len > 0);
+                        v.sort_unstable();
+                        v.dedup();
+                        v
+                    })
+                    .collect();
+                let mut deepest_prefix = 0u64;
+                let mut deepest_ranks = Vec::new();
+                for (r, list) in lists.iter().enumerate() {
+                    if let Some(&max_len) = list.last() {
+                        if max_len > deepest_prefix {
+                            deepest_prefix = max_len;
+                            deepest_ranks.clear();
+                            deepest_ranks.push(r);
+                        } else if max_len == deepest_prefix && max_len > 0 {
+                            deepest_ranks.push(r);
+                        }
+                    }
+                }
+                let common_prefix = if lists.iter().any(Vec::is_empty) {
+                    None
+                } else {
+                    let first = lists.swap_remove(0);
+                    first
+                        .into_iter()
+                        .rev()
+                        .find(|len| lists.iter().all(|other| other.binary_search(len).is_ok()))
+                };
+                NarrowPrefixConsensus::Admit {
+                    common_prefix,
+                    deepest_prefix,
+                    deepest_ranks,
+                }
+            };
+            state.prefix_consensus = Some(consensus.clone());
+            state.prefix_arrived = 0;
+            state.prefix_generation = generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Ok(consensus);
+        }
+        loop {
+            if let Some(err) = &state.aborted {
+                return Err(err.clone());
+            }
+            if state.prefix_generation != generation {
+                return Ok(state.prefix_consensus.clone().unwrap());
+            }
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Reaches unanimous cross-rank agreement on committed `(slot, is_restore, consumed_tokens)`
+    /// after local scheduler reservation during Narrow admission.
+    ///
+    /// Rejects duplicate rank arrivals within one generation. Non-capacity errors take precedence
+    /// over `AdmissionError::Capacity` (lowest rank wins). When every rank succeeds on the same
+    /// slot but differs on initial phase or consumed prefix length, returns
+    /// [`NarrowCommitConsensus::RetryCold`] so every rank cancels its reservation and retries cold
+    /// in lockstep. Slot disagreement returns [`NarrowCommitConsensus::Diverged`].
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn agree_narrow_commit(
+        &self,
+        rank: usize,
+        local: std::result::Result<NarrowCommittedAdmission, crate::Error>,
+    ) -> Result<NarrowCommitConsensus> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.commit_entries[rank].is_some() {
+            return Err(
+                "DP-EP rank submitted duplicate narrow commit status in one generation".into(),
+            );
+        }
+        let generation = state.commit_generation;
+        state.commit_entries[rank] = Some(local);
+        state.commit_arrived += 1;
+        if state.commit_arrived == self.catalog.world_size {
+            let entries: Vec<std::result::Result<NarrowCommittedAdmission, crate::Error>> = state
+                .commit_entries
+                .iter_mut()
+                .map(|slot| slot.take().unwrap())
+                .collect();
+            let fatal = entries.iter().find_map(|entry| match entry {
+                Err(err)
+                    if !matches!(err, crate::Error::Admission(crate::AdmissionError::Capacity(_))) =>
+                {
+                    Some(err.clone())
+                }
+                _ => None,
+            });
+            let consensus = if let Some(err) = fatal {
+                NarrowCommitConsensus::Rejected(err)
+            } else if entries.iter().any(Result::is_err) {
+                NarrowCommitConsensus::CapacityDeferred
+            } else {
+                let first = *entries[0].as_ref().unwrap();
+                if let Some((bad_rank, bad)) = entries
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find_map(|(r, e)| {
+                        e.as_ref()
+                            .ok()
+                            .filter(|c| c.slot != first.slot)
+                            .map(|c| (r, *c))
+                    })
+                {
+                    NarrowCommitConsensus::Diverged(format!(
+                        "DP-EP narrow rank {bad_rank} committed slot {} instead of rank 0 slot {}",
+                        bad.slot, first.slot
+                    ))
+                } else if entries.iter().skip(1).any(|e| {
+                    let c = e.as_ref().unwrap();
+                    c.is_restore != first.is_restore || c.consumed_tokens != first.consumed_tokens
+                }) {
+                    NarrowCommitConsensus::RetryCold
+                } else {
+                    NarrowCommitConsensus::Committed(first)
+                }
+            };
+            state.commit_consensus = Some(consensus.clone());
+            state.commit_arrived = 0;
+            state.commit_generation = generation.wrapping_add(1);
+            self.condvar.notify_all();
+            return Ok(consensus);
+        }
+        loop {
+            if let Some(err) = &state.aborted {
+                return Err(err.clone());
+            }
+            if state.commit_generation != generation {
+                return Ok(state.commit_consensus.clone().unwrap());
+            }
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Confirms all `W` ranks completed pre-submit staging for a lockstep Narrow step before any
+    /// rank submits to its backend.
+    ///
+    /// Rejects duplicate rank arrivals within one generation. On the first local error, aborts the
+    /// coordinator immediately and wakes all waiting peers with that error so no rank enters a
+    /// blocking collective alone.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn agree_narrow_prepare(&self, rank: usize, local: Result<()>) -> Result<()> {
+        self.agree_narrow_prepare_inner(rank, local, false)
+    }
+
+    /// Synchronizes all `W` ranks at a Narrow-to-Wide escalation boundary after every rank has
+    /// placed escalated and remaining non-shadow requests into Wide ingress queues and swapped
+    /// local scheduler state. Atomically switches [`Self::mode`] to [`ExecutionMode::Wide`] once
+    /// all `W` ranks report `Ok(())`, guaranteeing happens-before visibility before any rank
+    /// drains its Wide queue.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn agree_narrow_to_wide(&self, rank: usize, local: Result<()>) -> Result<()> {
+        self.agree_narrow_prepare_inner(rank, local, true)
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    fn agree_narrow_prepare_inner(
+        &self,
+        rank: usize,
+        local: Result<()>,
+        transition_to_wide: bool,
+    ) -> Result<()> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.prepare_arrived_ranks[rank] {
+            return Err(
+                "DP-EP rank submitted duplicate narrow prepare status in one generation".into(),
+            );
+        }
+        let generation = state.prepare_generation;
+        if let Err(err) = local {
+            state.aborted.get_or_insert_with(|| err.clone());
+            self.aborted.store(true, Ordering::Release);
+            state.prepare_arrived = 0;
+            state.prepare_arrived_ranks.fill(false);
+            state.prepare_generation = generation.wrapping_add(1);
+            self.prepare_gen_atomic
+                .store(state.prepare_generation, Ordering::Release);
+            self.condvar.notify_all();
+            return Err(err);
+        }
+        state.prepare_arrived_ranks[rank] = true;
+        state.prepare_arrived += 1;
+        if state.prepare_arrived == self.catalog.world_size {
+            if transition_to_wide {
+                self.mode
+                    .store(ExecutionMode::Wide as u8, Ordering::Release);
+            }
+            state.prepare_arrived = 0;
+            state.prepare_arrived_ranks.fill(false);
+            state.prepare_generation = generation.wrapping_add(1);
+            self.prepare_gen_atomic
+                .store(state.prepare_generation, Ordering::Release);
+            self.condvar.notify_all();
+            return Ok(());
+        }
+        let state = self.wait_for_generation(state, &self.prepare_gen_atomic, generation, |s| {
+            s.prepare_generation
+        });
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    /// Cooperatively waits after an `Idle` wave until either `wake_epoch` advances
+    /// (new request arrival or shutdown), the coordinator aborts, or `timeout` elapses.
+    pub fn wait_idle(&self, seen_epoch: u64, stop: &AtomicBool, timeout: Duration) -> Result<()> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.wake_epoch != seen_epoch || stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (state, _) = self
+            .condvar
+            .wait_timeout(state, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    /// Exchanges round-`t` Wide-mode phase-2 split verification choices across all `W` ranks
+    /// after phase 1 (`SplitProposal`) completes and returns this rank's agreed action.
+    ///
+    /// Permits heterogeneous per-rank verification from `ladder` plus `zero_live_full_main`
+    /// on idle ranks strictly when `catalog.hetero_enabled()`, `zero_live_full_main` is
+    /// declared, every active rank's chosen verifier is single-strip `FullMainOnly`, and
+    /// total live cross-rank tokens (`ZeroLive` contributes 0) fit within
+    /// `ep_hetero_recv_tokens`. Otherwise fails closed to homogeneous verification using
+    /// the largest active verifier.
+    #[allow(dead_code)]
+    pub fn agree_split_verify(
+        &self,
+        rank: usize,
+        ladder: &DpEpSplitLadder,
+        rank_choice: Option<DpEpVerifyEntry>,
+    ) -> Result<DpEpSplitVerifyAction> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        if ladder.is_narrow || ladder.verifiers.is_empty() {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP wide split verify barrier requires a non-empty wide split ladder",
+            );
+            self.abort(err.clone());
+            return Err(err);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.midpoint_arrived_ranks[rank] {
+            return Err("DP-EP rank entered split verify barrier twice in one generation".into());
+        }
+        if let Some(choice) = rank_choice
+            && !ladder.verifiers.contains(&choice)
+        {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP wide split verify choice is not a member of the active wide ladder",
+            );
+            state.aborted.get_or_insert_with(|| err.clone());
+            self.aborted.store(true, Ordering::Release);
+            state.midpoint_arrived_ranks.fill(false);
+            state.midpoint_arrived = 0;
+            state.midpoint_verify_choices.fill(None);
+            state.midpoint_wide_actions = None;
+            state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
+            self.condvar.notify_all();
+            return Err(err);
+        }
+        let generation = state.midpoint_generation;
+        state.midpoint_arrived_ranks[rank] = true;
+        state.midpoint_verify_choices[rank] = rank_choice;
+        state.midpoint_arrived += 1;
+        if state.midpoint_arrived == self.catalog.world_size {
+            let choices: Vec<Option<DpEpVerifyEntry>> = state
+                .midpoint_verify_choices
+                .iter_mut()
+                .map(Option::take)
+                .collect();
+            let can_hetero = self.catalog.hetero_enabled()
+                && self.catalog.zero_live_full_main.is_some()
+                && choices.iter().flatten().all(|entry| {
+                    let info = self.catalog.graph(entry.graph_index);
+                    info.collective_class == CollectiveClass::FullMainOnly && info.single_strip
+                });
+            let hetero_actions = if can_hetero {
+                let zero_graph = self.catalog.zero_live_full_main.unwrap();
+                // Zero-live idle ranks contribute 0 live tokens to the EP all-to-all wire budget;
+                // each active SplitVerify rank sends at most its verifier `packed_token_capacity`.
+                let total_tokens: usize = choices
+                    .iter()
+                    .flatten()
+                    .map(|entry| entry.packed_token_capacity)
+                    .fold(0usize, usize::saturating_add);
+                (total_tokens <= self.catalog.ep_hetero_recv_tokens).then(|| {
+                    choices
+                        .iter()
+                        .map(|choice| match choice {
+                            Some(entry) => DpEpSplitVerifyAction::Verify(*entry),
+                            None => DpEpSplitVerifyAction::ZeroLive {
+                                graph_index: zero_graph,
+                            },
+                        })
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                None
+            };
+            let actions: Vec<DpEpSplitVerifyAction> = hetero_actions.unwrap_or_else(|| {
+                let max_demand = choices
+                    .iter()
+                    .flatten()
+                    .map(|e| e.packed_token_capacity)
+                    .max()
+                    .unwrap_or(0);
+                let agreed = ladder.verifier_for_demand(max_demand);
+                choices
+                    .iter()
+                    .map(|choice| match choice {
+                        Some(_) => DpEpSplitVerifyAction::Verify(agreed),
+                        None => DpEpSplitVerifyAction::ZeroLive {
+                            graph_index: agreed.graph_index,
+                        },
+                    })
+                    .collect()
+            });
+            let mine = actions[rank];
+            state.midpoint_arrived_ranks.fill(false);
+            state.midpoint_arrived = 0;
+            state.midpoint_wide_actions = Some((generation, 0, actions));
+            state.midpoint_generation = generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
+            self.condvar.notify_all();
+            return Ok(mine);
+        }
+        let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
+            s.midpoint_generation
+        });
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        Ok(state.midpoint_wide_actions.as_ref().unwrap().2[rank])
+    }
+
+    /// Synchronizes all `W` ranks at the Wide split speculative midpoint using per-rank causal
+    /// marginal token-gain bids and elects a single lockstep verifier capacity via
+    /// [`DpEpSplitWorldController`], assigning `ZeroLive` on idle ranks (using
+    /// `zero_live_full_main` when heterogeneous receive budget permits, else zero-live on the
+    /// agreed verifier graph).
+    ///
+    /// Returns `(wave_step, agreed_packed, action)` where `wave_step` and `agreed_packed`
+    /// correlate subsequent [`Self::record_split_outcome`] reports across ranks without an extra
+    /// barrier.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn agree_split_verify_causal(
+        &self,
+        rank: usize,
+        ladder: &DpEpSplitLadder,
+        bid: DpEpSplitMidpointBid,
+    ) -> Result<(u64, usize, DpEpSplitVerifyAction)> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        if ladder.is_narrow || ladder.verifiers.is_empty() {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP wide split verify barrier requires a non-empty wide split ladder",
+            );
+            self.abort(err.clone());
+            return Err(err);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.midpoint_arrived_ranks[rank] {
+            return Err("DP-EP rank entered split verify barrier twice in one generation".into());
+        }
+        let generation = state.midpoint_generation;
+        state.midpoint_arrived_ranks[rank] = true;
+        state.midpoint_causal_bids[rank] = Some(bid);
+        state.midpoint_arrived += 1;
+        if state.midpoint_arrived == self.catalog.world_size {
+            let bids: Vec<DpEpSplitMidpointBid> = state
+                .midpoint_causal_bids
+                .iter_mut()
+                .map(|slot| slot.take().unwrap())
+                .collect();
+            let elected_packed = {
+                let mut ctrl = self
+                    .split_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                ctrl.elect(&bids, generation)
+            };
+            let agreed = ladder.verifier_for_demand(elected_packed);
+            let active_count = bids.iter().filter(|b| b.submitted_lanes > 0).count();
+            let agreed_info = self.catalog.graph(agreed.graph_index);
+            let idle_graph = if active_count < self.catalog.world_size
+                && self.catalog.hetero_enabled()
+                && agreed_info.collective_class == CollectiveClass::FullMainOnly
+                && agreed_info.single_strip
+                && let Some(zero_graph) = self.catalog.zero_live_full_main
+                && active_count.saturating_mul(agreed_info.effective_tokens)
+                    <= self.catalog.ep_hetero_recv_tokens
+            {
+                zero_graph
+            } else {
+                agreed.graph_index
+            };
+            let actions: Vec<DpEpSplitVerifyAction> = bids
+                .iter()
+                .map(|b| {
+                    if b.submitted_lanes > 0 {
+                        DpEpSplitVerifyAction::Verify(agreed)
+                    } else {
+                        DpEpSplitVerifyAction::ZeroLive {
+                            graph_index: idle_graph,
+                        }
+                    }
+                })
+                .collect();
+            let mine = actions[rank];
+            let agreed_packed = agreed.packed_token_capacity;
+            state.midpoint_arrived_ranks.fill(false);
+            state.midpoint_arrived = 0;
+            state.midpoint_wide_actions = Some((generation, agreed_packed, actions));
+            state.midpoint_generation = generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
+            self.condvar.notify_all();
+            return Ok((generation, agreed_packed, mine));
+        }
+        let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
+            s.midpoint_generation
+        });
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        let (step, agreed_packed, ref actions) = *state.midpoint_wide_actions.as_ref().unwrap();
+        Ok((step, agreed_packed, actions[rank]))
+    }
+
+    /// Feeds one rank's completed Wide split round timing and token yield into the world-shared
+    /// causal Dinkelbach controller without blocking on peer ranks.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn record_split_outcome(&self, rank: usize, outcome: DpEpSplitRankOutcome) {
+        let mut ctrl = self
+            .split_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ctrl.record_outcome(rank, outcome);
+    }
+
+    /// Synchronizes all `W` ranks between Phase 1 (`proposal_graph`) and Phase 2
+    /// (`FullMainOnly` heterogeneous collective) of [`DpEpWaveDecision::HeteroSplit`]
+    /// so any Phase-1 error aborts every peer before entering the Phase-2 collective.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn agree_hetero_split_phase2(&self, rank: usize) -> Result<()> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.midpoint_arrived_ranks[rank] {
+            return Err(
+                "DP-EP rank entered hetero split phase-2 barrier twice in one generation".into(),
+            );
+        }
+        let generation = state.midpoint_generation;
+        state.midpoint_arrived_ranks[rank] = true;
+        state.midpoint_arrived += 1;
+        if state.midpoint_arrived == self.catalog.world_size {
+            state.midpoint_arrived_ranks.fill(false);
+            state.midpoint_arrived = 0;
+            state.midpoint_generation = generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
+            self.condvar.notify_all();
+            return Ok(());
+        }
+        let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
+            s.midpoint_generation
+        });
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        Ok(())
+    }
+
+    /// Broadcasts rank 0's authoritative Narrow-mode phase-2 verifier choice, per-lane token
+    /// lengths, proposal confidence, and optional `packed_grammar_drafts` across all `W` ranks
+    /// after lockstep `narrow-packed-proposal*` completes so timing or floating-point drift across
+    /// ranks cannot launch mismatched `narrow-packed-verify*` graphs, divergent host query
+    /// lengths, or divergent grammar masks.
+    pub fn agree_narrow_split_verify(
+        &self,
+        rank: usize,
+        ladder: &DpEpSplitLadder,
+        rank0_agreement: Option<NarrowSplitVerifyAgreement>,
+    ) -> Result<NarrowSplitVerifyAgreement> {
+        if rank >= self.catalog.world_size {
+            return Err("DP-EP rank index out of range".into());
+        }
+        if !ladder.is_narrow || ladder.verifiers.is_empty() {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                "DP-EP narrow split verify barrier requires a non-empty narrow split ladder",
+            );
+            self.abort(err.clone());
+            return Err(err);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if state.midpoint_arrived_ranks[rank] {
+            return Err(
+                "DP-EP rank entered narrow split verify barrier twice in one generation".into(),
+            );
+        }
+        if (rank == 0) != rank0_agreement.is_some() {
+            let err = crate::Error::execution(
+                crate::ExecutionError::State,
+                format!(
+                    "DP-EP narrow split verify choice polarity mismatch on rank {rank}"
+                ),
+            );
+            state.aborted.get_or_insert_with(|| err.clone());
+            self.aborted.store(true, Ordering::Release);
+            state.midpoint_arrived_ranks.fill(false);
+            state.midpoint_arrived = 0;
+            state.midpoint_narrow_choice = None;
+            state.midpoint_narrow_agreed = None;
+            state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
+            self.condvar.notify_all();
+            return Err(err);
+        }
+        if let Some(agreement) = rank0_agreement {
+            let max_lane_tokens = ladder
+                .token_capacity
+                .min(ladder.draft_tokens.saturating_add(1));
+            let valid_lengths = !agreement.lane_tokens.is_empty()
+                && agreement.lane_tokens.len() <= ladder.batch_capacity
+                && agreement
+                    .lane_tokens
+                    .iter()
+                    .all(|&tokens| (1..=max_lane_tokens).contains(&tokens));
+            if !ladder.verifiers.contains(&agreement.entry) || !valid_lengths {
+                let err = crate::Error::execution(
+                    crate::ExecutionError::State,
+                    if !valid_lengths {
+                        "DP-EP narrow split verify lane lengths are outside the active narrow ladder bounds"
+                    } else {
+                        "DP-EP narrow split verify choice is not a member of the active narrow ladder"
+                    },
+                );
+                state.aborted.get_or_insert_with(|| err.clone());
+                self.aborted.store(true, Ordering::Release);
+                state.midpoint_arrived_ranks.fill(false);
+                state.midpoint_arrived = 0;
+                state.midpoint_narrow_choice = None;
+                state.midpoint_narrow_agreed = None;
+                state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
+                self.midpoint_gen_atomic
+                    .store(state.midpoint_generation, Ordering::Release);
+                self.condvar.notify_all();
+                return Err(err);
+            }
+            state.midpoint_narrow_choice = Some(agreement);
+        }
+        let generation = state.midpoint_generation;
+        state.midpoint_arrived_ranks[rank] = true;
+        state.midpoint_arrived += 1;
+        if state.midpoint_arrived == self.catalog.world_size {
+            let agreed = match state.midpoint_narrow_choice.take() {
+                Some(bundle) => bundle,
+                None => {
+                    let err = crate::Error::execution(
+                        crate::ExecutionError::State,
+                        "DP-EP narrow split verify barrier completed without rank 0 choice",
+                    );
+                    state.aborted.get_or_insert_with(|| err.clone());
+                    self.aborted.store(true, Ordering::Release);
+                    state.midpoint_arrived_ranks.fill(false);
+                    state.midpoint_arrived = 0;
+                    state.midpoint_narrow_agreed = None;
+                    state.midpoint_generation = generation.wrapping_add(1);
+                    self.midpoint_gen_atomic
+                        .store(state.midpoint_generation, Ordering::Release);
+                    self.condvar.notify_all();
+                    return Err(err);
+                }
+            };
+            state.midpoint_arrived_ranks.fill(false);
+            state.midpoint_arrived = 0;
+            state.midpoint_narrow_agreed = Some(agreed.clone());
+            state.midpoint_generation = generation.wrapping_add(1);
+            self.midpoint_gen_atomic
+                .store(state.midpoint_generation, Ordering::Release);
+            self.condvar.notify_all();
+            return Ok(agreed);
+        }
+        let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
+            s.midpoint_generation
+        });
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        Ok(state.midpoint_narrow_agreed.clone().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    fn graph(
+        name: &str,
+        kind: GraphKind,
+        batch: usize,
+        tokens: usize,
+        packed: usize,
+        drafts: usize,
+    ) -> GraphDescriptor {
+        GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: tokens,
+            prefill_capacity: 0,
+            packed_token_capacity: packed,
+            draft_tokens: drafts,
+            confidence_width: 0,
+            estimated_duration_ns: 1000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        }
+    }
+
+    fn dp_ep_manifest() -> ExecutionManifest {
+        ExecutionManifest {
+            abi_version: 6,
+            context: 1,
+            device: 0,
+            max_active: 4,
+            graphs: vec![
+                graph("init", GraphKind::Init, 1, 1, 0, 0),
+                graph("prefill256", GraphKind::Prefill, 1, 256, 0, 0),
+                graph("terminal_prefill256", GraphKind::TerminalPrefill, 1, 256, 0, 0),
+                graph("prefill4096", GraphKind::Prefill, 1, 4096, 0, 0),
+                graph("terminal_prefill4096", GraphKind::TerminalPrefill, 1, 4096, 0, 0),
+                graph("prefill8192", GraphKind::Prefill, 1, 8192, 0, 0),
+                graph("terminal_prefill8192", GraphKind::TerminalPrefill, 1, 8192, 0, 0),
+                graph("speculative1x1", GraphKind::Speculative, 1, 1, 1, 0),
+                graph("speculative4x1", GraphKind::Speculative, 4, 1, 4, 0),
+                graph("speculative1x8", GraphKind::Speculative, 1, 8, 8, 7),
+                graph("speculative4x8", GraphKind::Speculative, 4, 8, 32, 7),
+                graph("packed_prefill4x256", GraphKind::TerminalPrefill, 4, 256, 256, 0),
+            ],
+            peer_copy_graphs: Vec::new(),
+            tuning_graphs: Vec::new(),
+            buffers: Vec::new(),
+            input_frame_bytes: 0,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            completion_token_capacity: 8,
+            cache: None,
+            collectives: None,
+            async_transfers: None,
+            engram: None,
+            offload: None,
+            persistent_workers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dp_ep_catalog_classifies_zero_live_anchors_and_single_strip() {
+        let manifest = dp_ep_manifest();
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(catalog.zero_live_full_main, Some(7)); // speculative1x1
+        assert_eq!(catalog.zero_live_encoder, Some(1)); // prefill256
+        assert!(!catalog.has_standalone_packed_prefill);
+        assert!(catalog.graph(4).single_strip); // 4096 <= 4096
+        assert!(!catalog.graph(6).single_strip); // 8192 > 4096
+        assert!(catalog.graph(11).packed_prefill);
+        assert_eq!(catalog.smallest_width_one_for(1), Some(7));
+        assert_eq!(catalog.smallest_width_one_for(3), Some(8));
+
+        // Smaller declared strip capacity (2048) reclassifies 4096 as multi-strip.
+        let narrow_strip = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 2048,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        assert!(narrow_strip.graph(2).single_strip); // 256 <= 2048
+        assert!(!narrow_strip.graph(4).single_strip); // 4096 > 2048
+        assert_eq!(narrow_strip.zero_live_full_main, Some(7));
+        assert_eq!(narrow_strip.zero_live_encoder, Some(1));
+
+        // Undeclared strip capacity (`ep_max_local_tokens == 0`) with `ep_hetero_recv_tokens > 0`
+        // resolves to the exporter default single-strip limit (4096): 4096 is single-strip, 8192 is not.
+        let default_strip = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        assert!(default_strip.hetero_enabled());
+        assert_eq!(
+            default_strip.effective_ep_max_local_tokens,
+            DEFAULT_EP_MAX_LOCAL_TOKENS
+        );
+        assert!(default_strip.graph(4).single_strip); // 4096 <= 4096
+        assert!(!default_strip.graph(6).single_strip); // 8192 > 4096
+        assert_eq!(default_strip.zero_live_full_main, Some(7));
+        assert_eq!(default_strip.zero_live_encoder, Some(1));
+
+        // Zero hetero receive budget fails closed: no single-strip graphs or hetero anchors.
+        let disabled = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 0,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        assert!(!disabled.hetero_enabled());
+        assert!(disabled.graphs.iter().all(|g| !g.single_strip));
+        assert_eq!(disabled.zero_live_full_main, None);
+        assert_eq!(disabled.zero_live_encoder, None);
+    }
+
+    #[test]
+    fn router_preserves_prefix_affinity_until_skew_threshold_and_releases_on_drop() {
+        let router = Arc::new(DpRouter::new(4, 64));
+        let prefix = vec![10u32, 20, 30, 40];
+        let (r0, g0) = router.route(&prefix);
+        let (r1, g1) = router.route(&prefix);
+        let (r2, g2) = router.route(&prefix);
+        assert_eq!((r0, r1, r2), (r0, r0, r0));
+        // Fourth identical request exceeds ROUTER_MAX_SKEW (= 2) -> spills to least-loaded peer.
+        let (r3, g3) = router.route(&prefix);
+        assert_ne!(r3, r0);
+        drop((g0, g1, g2, g3));
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // Group routing reserves all items on one rank and releases each guard independently.
+        let (rg, mut guards) = router.route_group(&prefix, 3);
+        assert_eq!(router.loads()[rg], 3);
+        guards.pop();
+        assert_eq!(router.loads()[rg], 2);
+        drop(guards);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn router_spill_path_respects_cap_with_headroom_and_balances_past_saturation() {
+        let cap = 4usize;
+        let router = Arc::new(DpRouter::new(4, cap));
+        let prefix = vec![99u32, 88, 77, 66];
+        let (preferred, probe) = router.route(&prefix);
+        drop(probe);
+
+        // Preload preferred rank up to the cap while peers retain headroom (0, 0, 0).
+        // Spill path must stay within `cap` on every rank for both single and group routes.
+        let mut held = Vec::new();
+        let (r_fill, g_fill) = router.route_group(&prefix, cap);
+        assert_eq!(r_fill, preferred);
+        held.extend(g_fill);
+        let (r_spill_single, g_spill_single) = router.route(&prefix);
+        assert_ne!(r_spill_single, preferred);
+        assert!(router.loads().iter().all(|&load| load <= cap));
+        held.push(g_spill_single);
+        // Same-prefix group fits on warm `r_spill_single` (1 + 2 = 3 <= cap); a subsequent
+        // 2-item group exceeds both warm ranks' capacity and spills to a third idle peer.
+        let (r_spill_group, g_spill_group) = router.route_group(&prefix, 2);
+        assert_ne!(r_spill_group, preferred);
+        assert!(router.loads().iter().all(|&load| load <= cap));
+        held.extend(g_spill_group);
+        let (r_spill_third, g_spill_third) = router.route_group(&prefix, 2);
+        assert_ne!(r_spill_third, preferred);
+        assert_ne!(r_spill_third, r_spill_single);
+        assert!(router.loads().iter().all(|&load| load <= cap));
+        held.extend(g_spill_third);
+        drop(held);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // Saturate all four ranks evenly at [4, 4, 4, 4]. ModelRuntime intentionally allows
+        // queuing past fleet_slots up to ingress queue_capacity; verify the spill fallback
+        // spreads follow-on multi-item groups and single requests across least-loaded ranks
+        // instead of piling repeatedly onto `preferred`.
+        let mut sat = Vec::new();
+        for _ in 0..4 {
+            let (_, g) = router.route_group(&prefix, cap);
+            sat.extend(g);
+        }
+        assert_eq!(router.loads(), vec![cap, cap, cap, cap]);
+
+        let mut overflow_ranks = Vec::new();
+        for _ in 0..4 {
+            let (r, g) = router.route_group(&prefix, 2);
+            overflow_ranks.push(r);
+            sat.extend(g);
+        }
+        overflow_ranks.sort_unstable();
+        assert_eq!(overflow_ranks, vec![0, 1, 2, 3]);
+        assert_eq!(router.loads(), vec![cap + 2; 4]);
+
+        let (r_next_a, ga) = router.route(&prefix);
+        let (r_next_b, gb) = router.route(&prefix);
+        assert_ne!(r_next_a, r_next_b);
+        sat.push(ga);
+        sat.push(gb);
+        drop(sat);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn router_tracks_deep_multi_turn_prefix_and_balances_shared_system_prompt_without_skew() {
+        let router = Arc::new(DpRouter::new(4, 64));
+        let system_prompt: Vec<u32> = (1000u32..1256).collect(); // 256 shared leading tokens
+
+        // 1. After Narrow-mode warmup (`route_replicated`), 64 distinct Turn-0 prompts sharing
+        //    the identical 256-token system prompt must balance with ZERO skew ([16, 16, 16, 16])
+        //    instead of piling +ROUTER_MAX_SKEW onto one colliding rank.
+        let (_, warm_guard) = router.route_replicated(&system_prompt);
+        drop(warm_guard);
+        let mut turn0_prompts = Vec::new();
+        let mut turn0_ranks = Vec::new();
+        let mut turn0_guards = Vec::new();
+        for conv in 0u32..64 {
+            let mut prompt = system_prompt.clone();
+            prompt.extend((0u32..128).map(|i| 50_000 + conv * 1000 + i));
+            let (rank, guard) = router.route(&prompt);
+            turn0_prompts.push(prompt);
+            turn0_ranks.push(rank);
+            turn0_guards.push(guard);
+        }
+        assert_eq!(router.loads(), vec![16, 16, 16, 16]);
+        drop(turn0_guards);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // 2. Same check at C128 (32 per rank): zero skew across all 4 ranks.
+        let mut c128_guards = Vec::new();
+        for conv in 100u32..228 {
+            let mut prompt = system_prompt.clone();
+            prompt.extend((0u32..128).map(|i| 200_000 + conv * 1000 + i));
+            let (_, guard) = router.route(&prompt);
+            c128_guards.push(guard);
+        }
+        assert_eq!(router.loads(), vec![32, 32, 32, 32]);
+        drop(c128_guards);
+
+        // 3. Multi-turn continuations (Turn 1 extends each Turn-0 prompt beyond its unique
+        //    64-token block boundary) must route 100% back to the exact Turn-0 owner rank.
+        let mut turn1_hits = 0usize;
+        let mut turn1_guards = Vec::new();
+        for (conv, (base_prompt, &expected_rank)) in
+            turn0_prompts.iter().zip(&turn0_ranks).enumerate()
+        {
+            let mut turn1 = base_prompt.clone();
+            turn1.extend((0u32..128).map(|i| 900_000 + (conv as u32) * 1000 + i));
+            let (rank, guard) = router.route(&turn1);
+            if rank == expected_rank {
+                turn1_hits += 1;
+            }
+            turn1_guards.push(guard);
+        }
+        assert_eq!(turn1_hits, 64, "all 64 multi-turn continuations must hit their Turn-0 rank");
+        assert_eq!(router.loads(), vec![16, 16, 16, 16]);
+        drop(turn1_guards);
+
+        // 4. Cold-start (no replicated warmup) burst of 64 distinct prompts sharing a 256-token
+        //    system prompt still converges to exact [16, 16, 16, 16] balance once all ranks warm.
+        let cold_router = Arc::new(DpRouter::new(4, 64));
+        let mut cold_guards = Vec::new();
+        for conv in 0u32..64 {
+            let mut prompt = system_prompt.clone();
+            prompt.extend((0u32..128).map(|i| 500_000 + conv * 1000 + i));
+            let (_, guard) = cold_router.route(&prompt);
+            cold_guards.push(guard);
+        }
+        assert_eq!(cold_router.loads(), vec![16, 16, 16, 16]);
+        drop(cold_guards);
+
+        // 5. C512 (128 lanes/rank) shared-system-prompt burst balances [128, 128, 128, 128]
+        //    with zero skew and retains 512/512 Turn-1 multi-turn rank affinity.
+        let c512_router = Arc::new(DpRouter::new(4, 128));
+        let (_, c512_warm) = c512_router.route_group_replicated(&system_prompt, 2);
+        drop(c512_warm);
+        let mut c512_prompts = Vec::with_capacity(512);
+        let mut c512_ranks = Vec::with_capacity(512);
+        let mut c512_guards = Vec::with_capacity(512);
+        for conv in 0u32..512 {
+            let mut prompt = system_prompt.clone();
+            prompt.extend((0u32..128).map(|i| 1_500_000 + conv * 1000 + i));
+            let (rank, guard) = c512_router.route(&prompt);
+            c512_prompts.push(prompt);
+            c512_ranks.push(rank);
+            c512_guards.push(guard);
+        }
+        assert_eq!(c512_router.loads(), vec![128, 128, 128, 128]);
+        drop(c512_guards);
+        let mut c512_turn1_hits = 0usize;
+        let mut c512_turn1_guards = Vec::with_capacity(512);
+        for (conv, (base_prompt, &expected_rank)) in
+            c512_prompts.iter().zip(&c512_ranks).enumerate()
+        {
+            let mut turn1 = base_prompt.clone();
+            turn1.extend((0u32..128).map(|i| 2_500_000 + (conv as u32) * 1000 + i));
+            let (rank, guard) = c512_router.route(&turn1);
+            if rank == expected_rank {
+                c512_turn1_hits += 1;
+            }
+            c512_turn1_guards.push(guard);
+        }
+        assert_eq!(c512_turn1_hits, 512);
+        assert_eq!(c512_router.loads(), vec![128, 128, 128, 128]);
+        drop(c512_turn1_guards);
+
+        // 6. Directory stays strictly bounded under eviction when exceeding configured cap.
+        let bounded = Arc::new(DpRouter::with_directory_cap(4, 64, Vec::new(), 4_096));
+        for i in 0u32..1_500 {
+            let prompt: Vec<u32> = (0u32..256).map(|j| i * 1024 + j).collect();
+            let (_, g) = bounded.route(&prompt);
+            drop(g);
+        }
+        assert!(
+            bounded.directory_len() <= 4_096,
+            "directory_len={} exceeded cap 4096",
+            bounded.directory_len(),
+        );
+
+        // 7. High-concurrency C256/C512 routing preserves warm prefix affinity across +/-8 lane
+        //    jitter inside the same decode bucket, avoids tripping a top-tier B=64 -> B=128 cliff
+        //    when peers have headroom in B=64, and retains 512 concurrent 20k-token sessions
+        //    without directory eviction.
+        let wide_buckets = vec![1, 2, 4, 8, 16, 24, 32, 64, 96, 128];
+        let high_router = Arc::new(DpRouter::with_batch_capacities(4, 128, wide_buckets));
+        let mut warm_prompts = Vec::with_capacity(200);
+        let mut warm_owners = Vec::with_capacity(200);
+        let mut held_guards = Vec::new();
+        // Warm 200 distinct sessions balanced [50, 50, 50, 50] (fleet_bucket = 64).
+        for conv in 0u32..200 {
+            let prompt: Vec<u32> = (0u32..128).map(|i| 10_000_000 + conv * 1000 + i).collect();
+            let (rank, guard) = high_router.route(&prompt);
+            warm_prompts.push(prompt);
+            warm_owners.push(rank);
+            held_guards.push(guard);
+        }
+        assert_eq!(high_router.loads(), vec![50, 50, 50, 50]);
+        // Pick one rank (say rank 0), release 8 guards on peers so loads become [50, 42, 50, 50]
+        // (skew = 8 > old ROUTER_MAX_SKEW=2, still well within B=64 and dynamic skew=10).
+        let mut released_r1 = 0usize;
+        let mut kept = Vec::new();
+        for g in held_guards {
+            if g.rank == 1 && released_r1 < 8 {
+                released_r1 += 1;
+                drop(g);
+            } else {
+                kept.push(g);
+            }
+        }
+        assert_eq!(high_router.loads()[0], 50);
+        assert_eq!(high_router.loads()[1], 42);
+        // Continuation of a rank-0 session must STILL hit rank 0 despite +8 skew.
+        let r0_idx = warm_owners.iter().position(|&r| r == 0).unwrap();
+        let mut r0_turn2 = warm_prompts[r0_idx].clone();
+        r0_turn2.extend(0u32..64);
+        let (r0_hit, g_r0_hit) = high_router.route(&r0_turn2);
+        assert_eq!(r0_hit, 0, "high-load continuation must preserve affinity under +8 skew");
+        kept.push(g_r0_hit);
+
+        // Now bring the fleet to C256 near the B=64 ceiling ([64, 60, 62, 62]) where rank 0
+        // sits at exactly 64 while rank 1 has headroom in B=64 (60 < 64) and skew (4 <= 15)
+        // would otherwise allow affinity. Bucket-cliff protection must spill rank 0's continuation
+        // to a peer inside B=64 instead of widening the fleet to B=128.
+        drop(kept);
+        let mut cliff_guards = Vec::new();
+        for conv in 0u32..248 {
+            let prompt: Vec<u32> = (0u32..128).map(|i| 20_000_000 + conv * 1000 + i).collect();
+            let (_, g) = high_router.route(&prompt);
+            cliff_guards.push(g);
+        }
+        assert_eq!(high_router.loads(), vec![62, 62, 62, 62]);
+        // Route two continuations onto rank 0 to put rank 0 at exactly 64 while peers stay at 62.
+        for extra in 0u32..2 {
+            let mut p = warm_prompts[r0_idx].clone();
+            p.push(1000 + extra);
+            let (r, g) = high_router.route(&p);
+            assert_eq!(r, 0);
+            cliff_guards.push(g);
+        }
+        assert_eq!(high_router.loads(), vec![64, 62, 62, 62]);
+        let (cliff_rank, g_cliff) = high_router.route(&r0_turn2);
+        assert_ne!(
+            cliff_rank, 0,
+            "router must avoid crossing B=64 -> B=128 cliff when peers fit in B=64"
+        );
+        cliff_guards.push(g_cliff);
+        drop(cliff_guards);
+
+        // Also guard C64 (`B=16 -> B=24`) on a 128-slot/rank package: loads [16, 14, 14, 14]
+        // must spill a rank-0 continuation to a peer inside B=16 instead of triggering B=24.
+        // Pick a fresh rank-0 session whose prefix was not re-homed by the B=64 spill above.
+        let r0_c64_idx = warm_owners
+            .iter()
+            .enumerate()
+            .find_map(|(i, &r)| (r == 0 && i != r0_idx).then_some(i))
+            .unwrap();
+        let mut r0_c64_turn2 = warm_prompts[r0_c64_idx].clone();
+        r0_c64_turn2.extend(0u32..64);
+        let mut c64_guards = Vec::new();
+        for conv in 0u32..56 {
+            let prompt: Vec<u32> = (0u32..128).map(|i| 30_000_000 + conv * 1000 + i).collect();
+            let (_, g) = high_router.route(&prompt);
+            c64_guards.push(g);
+        }
+        assert_eq!(high_router.loads(), vec![14, 14, 14, 14]);
+        for extra in 0u32..2 {
+            let mut p = warm_prompts[r0_c64_idx].clone();
+            p.push(2000 + extra);
+            let (r, g) = high_router.route(&p);
+            assert_eq!(r, 0);
+            c64_guards.push(g);
+        }
+        assert_eq!(high_router.loads(), vec![16, 14, 14, 14]);
+        let (c64_cliff_rank, g_c64_cliff) = high_router.route(&r0_c64_turn2);
+        assert_ne!(
+            c64_cliff_rank, 0,
+            "router must avoid crossing C64 B=16 -> B=24 cliff on 128-slot/rank packages"
+        );
+        c64_guards.push(g_c64_cliff);
+        drop(c64_guards);
+
+        // 512 simultaneous 20k-token sessions must fit well under ROUTER_MAX_DIRECTORY_ENTRIES
+        // at full 64-token stride without eviction, and a Turn-0 prompt ending in an odd
+        // 64-token block above 1024 past a 4-rank-shared even system preamble (e.g. shared
+        // 17,792 = 278*64, unique Turn-0 ending at 17,915 covering 17,856 = 279*64) must pin
+        // Turn 1 back to the Turn-0 rank even when a peer has slightly lower load.
+        let deep_router = Arc::new(DpRouter::new(4, 128));
+        for conv in 0u32..512 {
+            let prompt: Vec<u32> = (0u32..20_000).map(|i| conv * 100_000 + i).collect();
+            let (_, g) = deep_router.route(&prompt);
+            drop(g);
+        }
+        assert!(
+            deep_router.directory_len() < ROUTER_MAX_DIRECTORY_ENTRIES,
+            "512 20k-token sessions ({} entries) must fit without eviction (< {})",
+            deep_router.directory_len(),
+            ROUTER_MAX_DIRECTORY_ENTRIES,
+        );
+
+        let odd_router = Arc::new(DpRouter::new(4, 128));
+        let shared_preamble: Vec<u32> = (1u32..=17_797).collect();
+        // Seed the shared 17,797-token preamble (even block 17,792 = 278 * 64) on all 4 ranks.
+        let mut seed_guards = Vec::new();
+        for r in 0u32..4 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..32).map(|i| 900_000 + r * 100 + i));
+            let (_, g) = odd_router.route(&p);
+            seed_guards.push(g);
+        }
+        drop(seed_guards);
+        // Route Turn 0 ending at 17,915 tokens (past odd block 17,856 = 279 * 64, before 17,920).
+        let mut turn0_odd = shared_preamble.clone();
+        turn0_odd.extend((0u32..118).map(|i| 5_000_000 + i));
+        assert_eq!(turn0_odd.len(), 17_915);
+        let (owner_rank, g_turn0) = odd_router.route(&turn0_odd);
+        // Keep owner_rank slightly busier (+1 load) than peers so a fallback to the 4-rank-shared
+        // 17,792 entry would misroute Turn 1 onto a peer instead of owner_rank.
+        let mut turn1_odd = turn0_odd.clone();
+        turn1_odd.extend((0u32..713).map(|i| 6_000_000 + i));
+        assert_eq!(turn1_odd.len(), 18_628);
+        let (turn1_rank, g_turn1) = odd_router.route(&turn1_odd);
+        assert_eq!(
+            turn1_rank, owner_rank,
+            "Turn 1 past odd 64-token boundary (17,856) must preserve Turn-0 rank affinity"
+        );
+        drop((g_turn0, g_turn1));
+    }
+
+    #[test]
+    fn router_preserves_deep_unique_prefix_across_bucket_cliffs_by_scaled_gain() {
+        let wide_buckets = vec![1, 2, 4, 6, 8, 12, 16, 24, 32, 64, 96, 128];
+        let router = Arc::new(DpRouter::with_batch_capacities(4, 128, wide_buckets));
+        let shared_preamble: Vec<u32> = (1u32..=2_048).collect();
+
+        // Warm the 2,048-token shared preamble across all 4 ranks.
+        let (_, warm_guard) = router.route_replicated(&shared_preamble);
+        drop(warm_guard);
+
+        // Warm one medium (1,536 unique tok) and one deep (4,608 unique tok) conversation.
+        let mut med_conv = shared_preamble.clone();
+        med_conv.extend((0u32..1_536).map(|i| 200_000 + i));
+        let (med_owner, g_med) = router.route(&med_conv);
+        drop(g_med);
+
+        let mut deep_conv = shared_preamble.clone();
+        deep_conv.extend((0u32..4_608).map(|i| 300_000 + i));
+        let (deep_owner, g_deep) = router.route(&deep_conv);
+        drop(g_deep);
+
+        // Case 1: C256 (`B=64 -> B=96`, required gain = 1,024 tokens).
+        // Put `med_owner` at exactly 64 while peers sit at 62/63 (`guard_bucket_cliff = true`).
+        let mut guards = Vec::new();
+        for idx in 0u32..252 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 1_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            guards.push(g);
+        }
+        assert_eq!(router.loads(), vec![63, 63, 63, 63]);
+        // Push `med_owner` to 64 and release one slot on a peer so loads have 64 vs 62.
+        let mut bump_med = med_conv.clone();
+        bump_med.push(99);
+        let (r_bump, g_bump) = router.route(&bump_med);
+        assert_eq!(r_bump, med_owner);
+        guards.push(g_bump);
+        assert_eq!(router.loads()[med_owner], 64);
+
+        // A continuation saving 1,536 unique tokens (>= 1,024) must stay on `med_owner`.
+        let mut med_next = med_conv.clone();
+        med_next.extend(0u32..128);
+        let (r_hit, g_hit) = router.route(&med_next);
+        assert_eq!(
+            r_hit, med_owner,
+            "deep continuation (1,536 unique tokens) must bypass B=64 -> B=96 cliff"
+        );
+        drop(g_hit);
+
+        // Short unique tail (256 tokens < 1,024) on `med_owner` must still spill inside B=64.
+        let mut short_conv = shared_preamble.clone();
+        short_conv.extend((0u32..256).map(|i| 400_000 + i));
+        drop(guards);
+        let (short_owner, g_short) = router.route(&short_conv);
+        drop(g_short);
+        let mut c256_guards = Vec::new();
+        for idx in 0u32..252 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 2_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            c256_guards.push(g);
+        }
+        let mut bump_short = short_conv.clone();
+        bump_short.push(77);
+        let (r_sb, g_sb) = router.route(&bump_short);
+        assert_eq!(r_sb, short_owner);
+        c256_guards.push(g_sb);
+        assert_eq!(router.loads()[short_owner], 64);
+        let mut short_next = short_conv.clone();
+        short_next.extend(0u32..64);
+        let (r_spill, g_spill) = router.route(&short_next);
+        assert_ne!(
+            r_spill, short_owner,
+            "short unique tail (256 tokens < 1,024) must still honor B=64 -> B=96 bucket cliff"
+        );
+        drop(g_spill);
+        drop(c256_guards);
+
+        // Case 2: C128 (`B=32 -> B=64` 2x jump, required gain = 4,096 tokens).
+        // `med_conv` (1,536 < 4,096) spills to stay in B=32, while `deep_conv` (4,608 >= 4,096)
+        // stays on `deep_owner`.
+        let mut c128_guards = Vec::new();
+        for idx in 0u32..124 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 3_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            c128_guards.push(g);
+        }
+        assert_eq!(router.loads(), vec![31, 31, 31, 31]);
+        // Push both `med_owner` and `deep_owner` to 32 (if distinct; handle same owner too).
+        let mut bm = med_conv.clone();
+        bm.push(55);
+        let (rm, gm) = router.route(&bm);
+        assert_eq!(rm, med_owner);
+        c128_guards.push(gm);
+        if deep_owner != med_owner {
+            let mut bd = deep_conv.clone();
+            bd.push(55);
+            let (rd, gd) = router.route(&bd);
+            assert_eq!(rd, deep_owner);
+            c128_guards.push(gd);
+        }
+        assert_eq!(router.loads()[med_owner], 32);
+        assert_eq!(router.loads()[deep_owner], 32);
+
+        let mut med_c128 = med_conv.clone();
+        med_c128.extend(0u32..64);
+        let (r_med_c128, g_med_c128) = router.route(&med_c128);
+        assert_ne!(
+            r_med_c128, med_owner,
+            "1,536-token unique prefix (< 4,096) must not trip 2x B=32 -> B=64 cliff"
+        );
+        drop(g_med_c128);
+
+        let mut deep_c128 = deep_conv.clone();
+        deep_c128.extend(0u32..64);
+        let (r_deep_c128, g_deep_c128) = router.route(&deep_c128);
+        assert_eq!(
+            r_deep_c128, deep_owner,
+            "4,608-token unique prefix (>= 4,096) must preserve affinity across B=32 -> B=64 cliff"
+        );
+        drop(g_deep_c128);
+        drop(c128_guards);
+    }
+
+    #[test]
+    fn router_queues_deep_prefix_at_saturated_top_bucket_within_bounded_slack() {
+        let wide_buckets = vec![1, 2, 4, 6, 8, 12, 16, 24, 32, 64, 96, 128];
+        let router = Arc::new(DpRouter::with_batch_capacities(4, 128, wide_buckets));
+        let shared_preamble: Vec<u32> = (1u32..=2_048).collect();
+
+        // Warm preamble on all 4 ranks.
+        let (_, warm_guard) = router.route_replicated(&shared_preamble);
+        drop(warm_guard);
+
+        // Warm one deep conversation (1,024 unique tok) and one short conversation (192 unique tok).
+        let mut deep_conv = shared_preamble.clone();
+        deep_conv.extend((0u32..1_024).map(|i| 500_000 + i));
+        let (deep_owner, g0) = router.route(&deep_conv);
+        drop(g0);
+
+        let mut short_conv = shared_preamble.clone();
+        short_conv.extend((0u32..192).map(|i| 600_000 + i));
+        let (short_owner, g1) = router.route(&short_conv);
+        drop(g1);
+
+        // Fill all 4 ranks to [128, 128, 128, 128], then free 1 slot on a peer != deep_owner
+        // and != short_owner if possible, else one peer != deep_owner.
+        let mut fill = Vec::new();
+        for idx in 0u32..512 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 4_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            fill.push(g);
+        }
+        assert_eq!(router.loads(), vec![128, 128, 128, 128]);
+        let peer = (deep_owner + 1) % 4;
+        let peer_pos = fill.iter().position(|g| g.rank == peer).unwrap();
+        drop(fill.remove(peer_pos));
+        assert_eq!(router.loads()[deep_owner], 128);
+        assert_eq!(router.loads()[peer], 127);
+
+        // Deep continuations (>= 512 unique tok) queue onto saturated `deep_owner` up to
+        // `max_active + 8` (`136`), then spill to the peer with headroom (`127`).
+        let mut queued = Vec::new();
+        for step in 0u32..8 {
+            let mut cont = deep_conv.clone();
+            cont.extend((0u32..64).map(|i| 7_000_000 + step * 100 + i));
+            let (r, g) = router.route(&cont);
+            assert_eq!(
+                r, deep_owner,
+                "deep continuation {step} within +8 slack must stay on saturated owner rank"
+            );
+            queued.push(g);
+        }
+        assert_eq!(router.loads()[deep_owner], 136);
+
+        let mut overflow = deep_conv.clone();
+        overflow.extend(0u32..64);
+        let (r_over, g_over) = router.route(&overflow);
+        assert_eq!(
+            r_over, peer,
+            "once owner reaches max_active + queue_slack (136), follow-on must spill to peer"
+        );
+        drop(g_over);
+        drop(queued);
+
+        // Verify short tail (< 512 unique tok) still spills immediately when owner is at 128.
+        let peer2 = (short_owner + 1) % 4;
+        if router.loads()[peer2] == 128 {
+            let p2_pos = fill.iter().position(|g| g.rank == peer2).unwrap();
+            drop(fill.remove(p2_pos));
+        }
+        assert_eq!(router.loads()[short_owner], 128);
+        let mut short_cont = short_conv.clone();
+        short_cont.extend(0u32..64);
+        let (r_short, g_short) = router.route(&short_cont);
+        assert_ne!(
+            r_short, short_owner,
+            "short tail (< 512 unique tokens) must not queue above max_active_per_rank"
+        );
+        drop(g_short);
+        drop(fill);
+    }
+
+    #[test]
+    fn router_balances_fresh_conversation_ownership_on_equal_load_ties() {
+        let router = Arc::new(DpRouter::new(4, 128));
+        let shared_preamble: Vec<u32> = (1u32..=1_024).collect();
+
+        // Seed the shared preamble across all 4 ranks (as after Narrow warmup or a concurrent burst).
+        let (_, warm_guard) = router.route_replicated(&shared_preamble);
+        drop(warm_guard);
+
+        // Route 656 fresh conversations sequentially at equal load (loads == [0, 0, 0, 0]).
+        // Without fresh-assignment balancing, hash ties skew rank ownership; with `assigned_fresh`,
+        // all 4 ranks receive an exact 164-conversation split.
+        let mut owned = [0usize; 4];
+        for conv in 0u32..656 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..128).map(|i| 9_000_000 + conv * 1_000 + i));
+            let (rank, guard) = router.route(&p);
+            owned[rank] += 1;
+            drop(guard);
+        }
+        assert_eq!(
+            owned,
+            [164, 164, 164, 164],
+            "fresh conversations at equal load must balance ownership evenly across ranks"
+        );
+    }
+
+    #[test]
+    fn router_prefers_strict_peer_when_shallower_peer_narrows_saved_gain_below_threshold() {
+        let wide_buckets = vec![1, 2, 4, 6, 8, 12, 16, 24, 32, 64, 96, 128];
+        let router = Arc::new(DpRouter::with_batch_capacities(4, 128, wide_buckets));
+        let shared_preamble: Vec<u32> = (1u32..=2_048).collect();
+
+        let (_, warm_guard) = router.route_replicated(&shared_preamble);
+        drop(warm_guard);
+
+        // Warm base conversation (4,096 unique tok) on rank A, then force a copy up to 4,096
+        // on rank B (by saturating rank A to 128 briefly or routing via `record_rank_prefix`),
+        // and extend rank A by only 256 more tokens (4,352 unique tok).
+        let mut base = shared_preamble.clone();
+        base.extend((0u32..4_096).map(|i| 800_000 + i));
+        let (rank_a, g_a) = router.route(&base);
+        drop(g_a);
+        let rank_b = (rank_a + 1) % 4;
+        router.record_rank_prefix(rank_b, &base);
+
+        let mut ext = base.clone();
+        ext.extend((0u32..256).map(|i| 900_000 + i));
+        router.record_rank_prefix(rank_a, &ext);
+
+        // Put `rank_a` at B=64 cliff while `rank_b` sits at 63.
+        let mut fill = Vec::new();
+        for idx in 0u32..252 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 5_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            fill.push(g);
+        }
+        assert_eq!(router.loads(), vec![63, 63, 63, 63]);
+        // Bump rank_a to 64.
+        let mut bump = ext.clone();
+        bump.push(11);
+        let (rb, gb) = router.route(&bump);
+        assert_eq!(rb, rank_a);
+        fill.push(gb);
+        assert_eq!(router.loads()[rank_a], 64);
+        assert_eq!(router.loads()[rank_b], 63);
+
+        // Continuation of `ext`: `rank_a` is only 256 tokens deeper than strictly eligible
+        // `rank_b` (< 1,024 cliff threshold), so router must choose `rank_b` inside B=64.
+        let mut next = ext.clone();
+        next.extend(0u32..32);
+        let (chosen, g_next) = router.route(&next);
+        assert_eq!(
+            chosen, rank_b,
+            "strictly eligible peer within 256 tokens of cliff-blocked owner must avoid B=64 -> B=96 cliff"
+        );
+        drop(g_next);
+        drop(fill);
+    }
+
+    #[test]
+    fn wave_election_mixes_same_class_within_hetero_budget_and_falls_back_above_budget() {
+        let manifest = dp_ep_manifest();
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+
+        // Rank 0 offers terminal_prefill4096 (FullMainOnly, 4096), rank 1 offers width-one
+        // speculative4x1 (FullMainOnly, 4) alongside full speculative4x8, rank 2 offers
+        // EncoderOnly prefill256 (different class -> ZeroLive FullMainOnly), rank 3 is idle
+        // (-> ZeroLive FullMainOnly). Total = 4102 <= 8192.
+        // With decode-prioritized election, unstarved prefill yields to ready decode first,
+        // then mixes heterogeneously once prefill reaches MAX_PREFILL_WAIT_WAVES.
+        let mut proposals = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 4,
+                    lanes: 1,
+                    work_tokens: 4096,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                decode: Some(DecodeProposal {
+                    graph_index: 10,
+                    lanes: 4,
+                }),
+                width_one_decode: Some(DecodeProposal {
+                    graph_index: 8,
+                    lanes: 4,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 1,
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 10 }
+        );
+        proposals[0].prefill_wait_waves = MAX_PREFILL_WAIT_WAVES;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::FullMainOnly,
+                actions: vec![
+                    DpEpRankAction::Prefill {
+                        graph_index: 4,
+                        packed: false,
+                    },
+                    DpEpRankAction::SpecWidthOne { graph_index: 8 },
+                    DpEpRankAction::ZeroLive { graph_index: 7 },
+                    DpEpRankAction::ZeroLive { graph_index: 7 },
+                ],
+            }
+        );
+
+        // Multi-strip 8192-token prefill cannot mix heterogeneously -> Homogeneous.
+        let multi_strip = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 6,
+                    lanes: 1,
+                    work_tokens: 8192,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &multi_strip, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 6 }
+        );
+
+        // Tight hetero budget (2048) forces fallback to Homogeneous for 4096-token prefill.
+        let tight = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 2048,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            decide_dp_ep_wave(&tight, &proposals, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 4 }
+        );
+
+        // Smaller declared strip capacity (2048) forces 4096-token prefill to Homogeneous even
+        // when ep_hetero_recv_tokens (8192) would otherwise cover the fleet sum.
+        let smaller_strip = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 2048,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            decide_dp_ep_wave(&smaller_strip, &proposals, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 4 }
+        );
+
+        // Zero hetero budget (`ep_hetero_recv_tokens == 0`) fails closed to Homogeneous
+        // even for a 256-token prefill, while omitted `ep_max_local_tokens` with positive
+        // `ep_hetero_recv_tokens` resolves to the 4096 default strip cap.
+        let disabled_hetero = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 0,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let default_strip = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let small_prefill = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 2,
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&disabled_hetero, &small_prefill, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 2 }
+        );
+        let expected_small_hetero = DpEpWaveDecision::Hetero {
+            class: CollectiveClass::FullMainOnly,
+            actions: vec![
+                DpEpRankAction::Prefill {
+                    graph_index: 2,
+                    packed: false,
+                },
+                DpEpRankAction::ZeroLive { graph_index: 7 },
+                DpEpRankAction::ZeroLive { graph_index: 7 },
+                DpEpRankAction::ZeroLive { graph_index: 7 },
+            ],
+        };
+        assert_eq!(
+            decide_dp_ep_wave(&default_strip, &small_prefill, false),
+            expected_small_hetero
+        );
+        // Same 256-token prefill mixes heterogeneously when strip capacity 2048 is declared.
+        assert_eq!(
+            decide_dp_ep_wave(&smaller_strip, &small_prefill, false),
+            expected_small_hetero
+        );
+    }
+
+    #[test]
+    fn wave_election_honors_decode_starvation_guard_and_stop() {
+        let manifest = dp_ep_manifest();
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let proposals = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 2,
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                decode: Some(DecodeProposal {
+                    graph_index: 10,
+                    lanes: 4,
+                }),
+                decode_wait_waves: MAX_DECODE_WAIT_WAVES,
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 10 }
+        );
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, true),
+            DpEpWaveDecision::Stop
+        );
+    }
+
+    #[test]
+    fn coordinator_propagates_abort_across_waiting_ranks() {
+        let manifest = dp_ep_manifest();
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for rank in 0..3 {
+            let c = coord.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                c.agree_wave(rank, DpEpRankProposal::default(), &s)
+            }));
+        }
+        while !coord.any_waiting_at_wave() {
+            std::thread::yield_now();
+        }
+        coord.abort("injected peer fault".into());
+        for handle in handles {
+            assert!(handle.join().unwrap().is_err());
+        }
+        assert!(coord.is_aborted().is_some());
+    }
+
+    #[test]
+    fn catalog_excludes_scored_prefill_from_zero_live_anchors() {
+        let mut manifest = dp_ep_manifest();
+        // Insert a 1-token ScoredPrefill ahead of speculative1x1 so it would win the
+        // smallest effective_tokens tie-break unless ScoredPrefill is excluded.
+        manifest
+            .graphs
+            .insert(1, graph("scored_prefill1", GraphKind::ScoredPrefill, 1, 1, 0, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let anchor = catalog
+            .zero_live_for_class(CollectiveClass::FullMainOnly)
+            .expect("FullMainOnly still has speculative1x1 anchor");
+        assert_ne!(catalog.graph(anchor).kind, GraphKind::ScoredPrefill);
+        assert_eq!(catalog.graph(anchor).kind, GraphKind::Speculative);
+    }
+
+    #[test]
+    fn wave_election_prevents_prefill_and_decode_starvation() {
+        let manifest = dp_ep_manifest();
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+
+        // Exact reproducer: Rank 0 holds a packed FullMainOnly 256-tok prefill (graph 11) +
+        // starved decode (wait=100); Rank 1 holds a multi-strip 8192-tok prefill (graph 6,
+        // wait=100) + starved decode (wait=100). Neither Rank 1's prefill nor fleet decode
+        // may be bypassed in favor of Rank 0's non-starved packed prefill.
+        let both_starved = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 11,
+                    lanes: 2,
+                    work_tokens: 256,
+                    packed: true,
+                }),
+                decode: Some(DecodeProposal {
+                    graph_index: 10,
+                    lanes: 4,
+                }),
+                width_one_decode: Some(DecodeProposal {
+                    graph_index: 8,
+                    lanes: 4,
+                }),
+                prefill_wait_waves: 0,
+                decode_wait_waves: 100,
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 6,
+                    lanes: 1,
+                    work_tokens: 8192,
+                    packed: false,
+                }),
+                decode: Some(DecodeProposal {
+                    graph_index: 10,
+                    lanes: 4,
+                }),
+                width_one_decode: Some(DecodeProposal {
+                    graph_index: 8,
+                    lanes: 4,
+                }),
+                prefill_wait_waves: 100,
+                decode_wait_waves: 100,
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &both_starved, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 10 },
+            "decode excess wait (100 - 2) >= prefill excess wait (100 - 3) must elect decode"
+        );
+
+        // Once decode ran (decode_wait_waves = 0), Rank 1's starved multi-strip prefill
+        // (wait=101) must beat Rank 0's non-starved packed prefill (graph 11).
+        let mut prefill_turn = both_starved.clone();
+        prefill_turn[0].prefill_wait_waves = 1;
+        prefill_turn[0].decode_wait_waves = 0;
+        prefill_turn[1].prefill_wait_waves = 101;
+        prefill_turn[1].decode_wait_waves = 0;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &prefill_turn, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 6 },
+            "starved multi-strip prefill must win over non-starved packed prefill"
+        );
+
+        // Multi-wave simulation with continuous incompatible prefills on Rank 0 (packed 256,
+        // FullMainOnly), Rank 1 (multi-strip 8192, FullMainOnly), and Rank 2 (256, EncoderOnly)
+        // plus continuous decode on all three ranks: every rank advances with bounded waits.
+        let mut pf_wait = [0usize; 4];
+        let mut dec_wait = [0usize; 4];
+        let mut pf_runs = [0usize; 4];
+        let mut dec_runs = [0usize; 4];
+        let mut max_pf_wait = 0usize;
+        let mut max_dec_wait = 0usize;
+        for _ in 0..60 {
+            let props = vec![
+                DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: 11,
+                        lanes: 2,
+                        work_tokens: 256,
+                        packed: true,
+                    }),
+                    decode: Some(DecodeProposal {
+                        graph_index: 10,
+                        lanes: 4,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: 8,
+                        lanes: 4,
+                    }),
+                    prefill_wait_waves: pf_wait[0],
+                    decode_wait_waves: dec_wait[0],
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: 6,
+                        lanes: 1,
+                        work_tokens: 8192,
+                        packed: false,
+                    }),
+                    decode: Some(DecodeProposal {
+                        graph_index: 10,
+                        lanes: 4,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: 8,
+                        lanes: 4,
+                    }),
+                    prefill_wait_waves: pf_wait[1],
+                    decode_wait_waves: dec_wait[1],
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: 1,
+                        lanes: 1,
+                        work_tokens: 256,
+                        packed: false,
+                    }),
+                    decode: Some(DecodeProposal {
+                        graph_index: 10,
+                        lanes: 4,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: 8,
+                        lanes: 4,
+                    }),
+                    prefill_wait_waves: pf_wait[2],
+                    decode_wait_waves: dec_wait[2],
+                    ..Default::default()
+                },
+                DpEpRankProposal::default(),
+            ];
+            let decision = decide_dp_ep_wave(&catalog, &props, false);
+            for r in 0..3 {
+                let (did_pf, did_full_dec) = match &decision {
+                    DpEpWaveDecision::Hetero { actions, .. } => match actions[r] {
+                        DpEpRankAction::Prefill { .. } => (true, false),
+                        DpEpRankAction::Decode { .. } | DpEpRankAction::SplitVerify { .. } => {
+                            (false, true)
+                        }
+                        // SpecWidthOne is a degraded width=1 fallback when width=8 was proposed
+                        // and does not reset decode_wait_waves.
+                        DpEpRankAction::SpecWidthOne { .. } => (false, false),
+                        DpEpRankAction::ZeroLive { .. } => (false, false),
+                    },
+                    DpEpWaveDecision::Homogeneous { graph_index } => match *graph_index {
+                        10 => (false, true),
+                        6 => (r == 1, false),
+                        1 => (r == 2, false),
+                        11 => (r == 0, false),
+                        _ => (false, false),
+                    },
+                    other => panic!("unexpected wave decision: {other:?}"),
+                };
+                if did_pf {
+                    pf_runs[r] += 1;
+                    pf_wait[r] = 0;
+                } else {
+                    pf_wait[r] += 1;
+                    max_pf_wait = max_pf_wait.max(pf_wait[r]);
+                }
+                if did_full_dec {
+                    dec_runs[r] += 1;
+                    dec_wait[r] = 0;
+                } else {
+                    dec_wait[r] += 1;
+                    max_dec_wait = max_dec_wait.max(dec_wait[r]);
+                }
+            }
+        }
+        assert!(pf_runs[0] >= 9 && pf_runs[1] >= 9 && pf_runs[2] >= 9, "pf_runs={pf_runs:?}");
+        assert!(dec_runs[0] >= 30 && dec_runs[1] >= 30 && dec_runs[2] >= 30, "dec_runs={dec_runs:?}");
+        assert!(max_pf_wait <= 6, "max_pf_wait={max_pf_wait}");
+        assert!(max_dec_wait <= 1, "max_dec_wait={max_dec_wait}");
+
+        // Exact width_one_decode = None case from review reproducer: when Rank 1 lacks
+        // width-one decode too, decode still wins when both are starved, and Rank 1's
+        // starved multi-strip prefill wins once decode has run (decode_wait_waves = 0).
+        let mut no_w1 = both_starved;
+        no_w1[0].width_one_decode = None;
+        no_w1[1].width_one_decode = None;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &no_w1, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 10 }
+        );
+        no_w1[0].decode_wait_waves = 0;
+        no_w1[1].decode_wait_waves = 0;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &no_w1, false),
+            DpEpWaveDecision::Homogeneous { graph_index: 6 }
+        );
+    }
+
+    #[test]
+    fn wave_election_sustains_decode_cadence_and_prefers_full_main_over_non_starved_encoder() {
+        let manifest = dp_ep_manifest();
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+
+        // 1. Continuous FullMainOnly prefill on Rank 0 + width=8 decode on Ranks 1..3:
+        //    must sustain 2 full-width decode waves per 1 hetero prefill wave (never
+        //    locking into consecutive SpecWidthOne waves).
+        let mut pf_wait = 0usize;
+        let mut dec_wait = 0usize;
+        let mut full_decode_waves = 0usize;
+        let mut hetero_prefill_waves = 0usize;
+        let mut consecutive_w1 = 0usize;
+        let mut max_consecutive_w1 = 0usize;
+        for _ in 0..30 {
+            let props = vec![
+                DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: 2, // terminal_prefill256 (FullMainOnly)
+                        lanes: 1,
+                        work_tokens: 256,
+                        packed: false,
+                    }),
+                    prefill_wait_waves: pf_wait,
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    decode: Some(DecodeProposal {
+                        graph_index: 10, // speculative4x8
+                        lanes: 4,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: 8, // speculative4x1
+                        lanes: 4,
+                    }),
+                    decode_wait_waves: dec_wait,
+                    ..Default::default()
+                },
+                DpEpRankProposal::default(),
+                DpEpRankProposal::default(),
+            ];
+            match decide_dp_ep_wave(&catalog, &props, false) {
+                DpEpWaveDecision::Homogeneous { graph_index: 10 } => {
+                    full_decode_waves += 1;
+                    pf_wait += 1;
+                    dec_wait = 0;
+                    consecutive_w1 = 0;
+                }
+                DpEpWaveDecision::Hetero {
+                    class: CollectiveClass::FullMainOnly,
+                    actions,
+                } => {
+                    assert!(matches!(actions[1], DpEpRankAction::SpecWidthOne { .. }));
+                    hetero_prefill_waves += 1;
+                    pf_wait = 0;
+                    dec_wait += 1;
+                    consecutive_w1 += 1;
+                    max_consecutive_w1 = max_consecutive_w1.max(consecutive_w1);
+                }
+                other => panic!("unexpected wave decision: {other:?}"),
+            }
+        }
+        assert_eq!(full_decode_waves, 20);
+        assert_eq!(hetero_prefill_waves, 10);
+        assert_eq!(max_consecutive_w1, 1);
+
+        // 2. Among equally ready prefill proposals, FullMainOnly (terminal_prefill256, 256 tok)
+        //    beats non-starved EncoderOnly (prefill4096, 4096 tok) so peers avoid ZeroLive,
+        //    while a strictly more starved EncoderOnly still wins its turn.
+        let equal_wait = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 3, // prefill4096 (EncoderOnly)
+                    lanes: 1,
+                    work_tokens: 4096,
+                    packed: false,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 2, // terminal_prefill256 (FullMainOnly)
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &equal_wait, false),
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::FullMainOnly,
+                ..
+            }
+        ));
+        let mut encoder_more_starved = equal_wait;
+        encoder_more_starved[0].prefill_wait_waves = MAX_PREFILL_WAIT_WAVES + 1;
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &encoder_more_starved, false),
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::EncoderOnly,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn dp_ep_coordinator_and_wave_bounded_model_invariants() {
+        let mut manifest = dp_ep_manifest();
+        manifest.graphs.insert(
+            1,
+            graph("scored_prefill1", GraphKind::ScoredPrefill, 1, 1, 0, 0),
+        );
+        for &(hetero_budget, max_local) in &[(0, 0), (8192, 0), (0, 4096), (512, 4096), (8192, 4096)]
+        {
+            let catalog = DpEpCatalog::from_manifest(
+                &manifest,
+                ParallelismContract::DpEp {
+                    world_size: 3,
+                    ep_hetero_recv_tokens: hetero_budget,
+                    ep_max_local_tokens: max_local,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+                },
+            )
+            .unwrap();
+            // Sample domain of representative single-rank proposals across 3 ranks (exhaustive
+            // Cartesian product = 6^3 = 216 states per catalog configuration x stop in {false, true}).
+            let samples = [
+                DpEpRankProposal::default(),
+                DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: 2, // prefill256 (EncoderOnly, single-strip at 4096)
+                        lanes: 1,
+                        work_tokens: 256,
+                        packed: false,
+                    }),
+                    prefill_wait_waves: 0,
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: 7, // terminal_prefill8192 (FullMainOnly, multi-strip)
+                        lanes: 1,
+                        work_tokens: 8192,
+                        packed: false,
+                    }),
+                    prefill_wait_waves: MAX_PREFILL_WAIT_WAVES + 2,
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: 12, // packed_prefill4x256 (FullMainOnly, single-strip)
+                        lanes: 2,
+                        work_tokens: 256,
+                        packed: true,
+                    }),
+                    decode: Some(DecodeProposal {
+                        graph_index: 11, // speculative4x8
+                        lanes: 4,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: 9, // speculative4x1
+                        lanes: 4,
+                    }),
+                    decode_wait_waves: MAX_DECODE_WAIT_WAVES,
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    decode: Some(DecodeProposal {
+                        graph_index: 10, // speculative1x8
+                        lanes: 1,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: 8, // speculative1x1
+                        lanes: 1,
+                    }),
+                    decode_wait_waves: MAX_DECODE_WAIT_WAVES + 4,
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: 3, // terminal_prefill256 (FullMainOnly, single-strip)
+                        lanes: 1,
+                        work_tokens: 256,
+                        packed: false,
+                    }),
+                    prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                    decode: Some(DecodeProposal {
+                        graph_index: 11,
+                        lanes: 4,
+                    }),
+                    decode_wait_waves: MAX_DECODE_WAIT_WAVES,
+                    ..Default::default()
+                },
+            ];
+            for a in &samples {
+                for b in &samples {
+                    for c in &samples {
+                        let props = [a.clone(), b.clone(), c.clone()];
+                        assert_eq!(
+                            decide_dp_ep_wave(&catalog, &props, true),
+                            DpEpWaveDecision::Stop
+                        );
+                        let decision = decide_dp_ep_wave(&catalog, &props, false);
+                        let any_work = props
+                            .iter()
+                            .any(|p| p.prefill.is_some() || p.decode.is_some());
+                        if !any_work {
+                            assert_eq!(decision, DpEpWaveDecision::Idle);
+                            continue;
+                        }
+                        match decision {
+                            DpEpWaveDecision::Hetero { class, actions } => {
+                                assert!(catalog.hetero_enabled());
+                                assert_eq!(actions.len(), 3);
+                                assert!(matches!(
+                                    class,
+                                    CollectiveClass::FullMainOnly | CollectiveClass::EncoderOnly
+                                ));
+                                let mut total = 0usize;
+                                for (r, action) in actions.iter().enumerate() {
+                                    let idx = action
+                                        .static_graph_index()
+                                        .expect("Hetero actions always have a static graph index");
+                                    let info = catalog.graph(idx);
+                                    assert_eq!(info.collective_class, class);
+                                    assert!(info.single_strip);
+                                    assert_ne!(info.kind, GraphKind::ScoredPrefill);
+                                    total += match action {
+                                        DpEpRankAction::Prefill { graph_index, .. } => props[r]
+                                            .prefill_for_graph(*graph_index)
+                                            .map_or(info.effective_tokens, |pf| {
+                                                pf.work_tokens.max(1)
+                                            }),
+                                        DpEpRankAction::Decode { .. } => props[r]
+                                            .decode
+                                            .map_or(info.effective_tokens, |d| d.lanes.max(1)),
+                                        DpEpRankAction::SpecWidthOne { .. } => props[r]
+                                            .width_one_decode
+                                            .map_or(info.effective_tokens, |w| w.lanes.max(1)),
+                                        DpEpRankAction::ZeroLive { .. } => 0,
+                                        DpEpRankAction::SplitVerify { .. } => unreachable!(),
+                                    };
+                                }
+                                assert!(total <= hetero_budget);
+                            }
+                            DpEpWaveDecision::Homogeneous { graph_index } => {
+                                let _ = catalog.graph(graph_index);
+                            }
+                            other => panic!("unexpected decision with live work: {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Coordinator invariants: out-of-range rank rejected, duplicate arrival rejected without
+        // advancing generation, on_release runs exactly once before any peer exits, abort unwinds
+        // every partial arrival count (1..world_size) and stays sticky.
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 3,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(coord.startup_barrier(3).is_err());
+        assert!(coord.agree_wave(3, DpEpRankProposal::default(), &stop).is_err());
+
+        let release_calls = Arc::new(AtomicUsize::new(0));
+        let observed_before_exit = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for r in 0..3 {
+                let c = Arc::clone(&coord);
+                let rel = Arc::clone(&release_calls);
+                let obs = Arc::clone(&observed_before_exit);
+                scope.spawn(move || {
+                    c.startup_barrier_with_release(r, || {
+                        rel.fetch_add(1, Ordering::AcqRel);
+                    })
+                    .unwrap();
+                    if rel.load(Ordering::Acquire) == 1 {
+                        obs.fetch_add(1, Ordering::AcqRel);
+                    }
+                });
+            }
+        });
+        assert_eq!(release_calls.load(Ordering::Acquire), 1);
+        assert_eq!(observed_before_exit.load(Ordering::Acquire), 3);
+        assert_eq!(coord.startup_generation(), 1);
+
+        // Duplicate startup barrier arrival from rank 0 while rank 0 is already waiting fails
+        // cleanly without releasing the generation.
+        let c_dup = Arc::clone(&coord);
+        let h0 = std::thread::spawn(move || c_dup.startup_barrier(0));
+        loop {
+            let arrived = coord.state.lock().unwrap().startup_arrived;
+            if arrived == 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(coord.startup_barrier(0).is_err());
+        assert_eq!(coord.startup_generation(), 1);
+        coord.abort("first fault".into());
+        coord.abort("second fault".into());
+        assert!(h0.join().unwrap().is_err());
+        assert!(coord.is_aborted().unwrap().to_string().contains("first fault"));
+        assert!(coord.startup_barrier(1).is_err());
+        assert!(coord.agree_wave(1, DpEpRankProposal::default(), &stop).is_err());
+        assert!(coord.wait_idle(0, &stop, Duration::from_millis(1)).is_err());
+
+        // Duplicate wave proposal rejection and partial-arrival abort cleanup of wave_waiters.
+        for partial in 1..3 {
+            let c = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let mut hs = Vec::new();
+            for r in 0..partial {
+                let cc = Arc::clone(&c);
+                let ss = Arc::clone(&stop);
+                hs.push(std::thread::spawn(move || {
+                    cc.agree_wave(r, DpEpRankProposal::default(), &ss)
+                }));
+            }
+            while c.wave_waiters.load(Ordering::Acquire) < partial {
+                std::thread::yield_now();
+            }
+            assert!(c.agree_wave(0, DpEpRankProposal::default(), &stop).is_err());
+            c.abort("wave abort".into());
+            for h in hs {
+                assert!(h.join().unwrap().is_err());
+            }
+            assert_eq!(c.wave_waiters.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn dual_catalog_partitions_narrow_and_wide_graphs_and_keeps_zero_live_anchors_wide() {
+        let mut manifest = dp_ep_manifest();
+        // Pure DP-EP rejects narrow-* graphs when dp_ep_narrow_max_fleet_concurrency == 0.
+        let mut with_narrow = manifest.clone();
+        with_narrow.graphs.push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        with_narrow.graphs.push(graph(
+            "narrow-terminal_prefill256",
+            GraphKind::TerminalPrefill,
+            1,
+            256,
+            0,
+            0,
+        ));
+        with_narrow
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        with_narrow
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        assert!(
+            DpEpCatalog::from_manifest(
+                &with_narrow,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
+                }
+            )
+            .is_err()
+        );
+        // Dual-catalog contract without narrow-* graphs is rejected.
+        assert!(
+            DpEpCatalog::from_manifest(
+                &manifest,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                    dp_ep_narrow_max_fleet_concurrency: 4,
+                }
+            )
+            .is_err()
+        );
+
+        let catalog = DpEpCatalog::from_manifest(
+            &with_narrow,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 4,
+            },
+        )
+        .unwrap();
+        assert!(catalog.is_dual_catalog());
+        assert_eq!(catalog.wide_indices.len(), manifest.graphs.len());
+        assert_eq!(catalog.narrow_indices.len(), 4);
+        // Wide zero-live anchors and width-1 lookup remain strictly wide.
+        assert_eq!(catalog.zero_live_full_main, Some(7));
+        assert_eq!(catalog.zero_live_encoder, Some(1));
+        assert!(!catalog.graph(catalog.zero_live_full_main.unwrap()).is_narrow);
+        assert!(!catalog.graph(catalog.zero_live_encoder.unwrap()).is_narrow);
+        assert_eq!(catalog.smallest_width_one_for(1), Some(7));
+        for slice in [
+            &catalog.single_full_main_prefill_indices,
+            &catalog.single_encoder_prefill_indices,
+            &catalog.packed_prefill_indices,
+            &catalog.packed_terminal_prefill_indices,
+            &catalog.decode_indices,
+            &catalog.speculative_indices,
+            &catalog.width_one_speculative_indices,
+        ] {
+            assert!(
+                slice.iter().all(|&idx| !catalog.graph(idx).is_narrow),
+                "precomputed wide index slice leaked narrow graph: {slice:?}"
+            );
+        }
+        // Narrow lookups find the narrow family and classify narrow-resume as collective FullMainOnly.
+        let narrow_resume = catalog.narrow_resume_for(1).unwrap();
+        assert_eq!(catalog.graph(narrow_resume).collective_class, CollectiveClass::FullMainOnly);
+        let narrow_prefill = catalog
+            .narrow_indices
+            .iter()
+            .copied()
+            .find(|&idx| catalog.graph(idx).kind == GraphKind::Prefill)
+            .unwrap();
+        assert_eq!(
+            catalog.graph(narrow_prefill).collective_class,
+            CollectiveClass::EncoderOnly
+        );
+        assert!(catalog.narrow_speculative_width_one_for(1).is_some());
+        manifest.graphs.push(graph("narrow-prefill128", GraphKind::Prefill, 1, 128, 0, 0));
+        // A narrow prefill without a narrow terminal twin is FullMainOnly even if a wide terminal twin existed.
+        manifest
+            .graphs
+            .push(graph("terminal_prefill128", GraphKind::TerminalPrefill, 1, 128, 0, 0));
+        let narrow_unpaired = manifest.graphs.iter().find(|g| g.name == "narrow-prefill128").unwrap();
+        assert_eq!(
+            manifest.collective_class(narrow_unpaired),
+            CollectiveClass::FullMainOnly
+        );
+    }
+
+    #[test]
+    fn coordinator_dual_mode_transitions_and_cross_rank_prefix_consensus() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 4,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        assert_eq!(coord.mode(), ExecutionMode::Narrow);
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1. Prefix consensus selects the greatest common nonzero resident prefix length across
+        //    all ranks, prefers non-capacity errors over CapacityDeferred, and reports CapacityDeferred.
+        let run_prefix =
+            |entries: [std::result::Result<Vec<u64>, crate::Error>; 4]| -> NarrowPrefixConsensus {
+                let mut handles = Vec::new();
+                for (rank, entry) in entries.into_iter().enumerate() {
+                    let c = coord.clone();
+                    handles.push(std::thread::spawn(move || {
+                        c.agree_narrow_prefix(rank, entry).unwrap()
+                    }));
+                }
+                let out: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+                let tag = |x: &NarrowPrefixConsensus| match x {
+                    NarrowPrefixConsensus::Admit {
+                        common_prefix,
+                        deepest_prefix,
+                        deepest_ranks,
+                    } => (
+                        0u8,
+                        *common_prefix,
+                        *deepest_prefix,
+                        deepest_ranks.clone(),
+                        String::new(),
+                    ),
+                    NarrowPrefixConsensus::CapacityDeferred => (1, None, 0, Vec::new(), String::new()),
+                    NarrowPrefixConsensus::Rejected(e) => (2, None, 0, Vec::new(), e.to_string()),
+                };
+                assert!(out.windows(2).all(|w| tag(&w[0]) == tag(&w[1])));
+                out.into_iter().next().unwrap()
+            };
+        match run_prefix([
+            Ok(vec![512]),
+            Ok(vec![512]),
+            Ok(vec![512]),
+            Ok(vec![512]),
+        ]) {
+            NarrowPrefixConsensus::Admit {
+                common_prefix,
+                deepest_prefix,
+                deepest_ranks,
+            } => {
+                assert_eq!(common_prefix, Some(512));
+                assert_eq!(deepest_prefix, 512);
+                assert_eq!(deepest_ranks, vec![0, 1, 2, 3]);
+            }
+            other => panic!("expected Admit, got {other:?}"),
+        }
+        // Greatest common ancestor: 1 rank has a deeper Wide-warmed checkpoint (768) while all
+        // 4 ranks share the system-prompt checkpoint (512) -> agree on Some(512) and report rank 0
+        // holding deepest_prefix 768.
+        match run_prefix([
+            Ok(vec![512, 768]),
+            Ok(vec![512]),
+            Ok(vec![256, 512]),
+            Ok(vec![512, 640]),
+        ]) {
+            NarrowPrefixConsensus::Admit {
+                common_prefix,
+                deepest_prefix,
+                deepest_ranks,
+            } => {
+                assert_eq!(common_prefix, Some(512));
+                assert_eq!(deepest_prefix, 768);
+                assert_eq!(deepest_ranks, vec![0]);
+            }
+            other => panic!("expected Admit, got {other:?}"),
+        }
+        match run_prefix([Ok(vec![]), Ok(vec![512]), Ok(vec![]), Ok(vec![])]) {
+            NarrowPrefixConsensus::Admit {
+                common_prefix,
+                deepest_prefix,
+                deepest_ranks,
+            } => {
+                assert_eq!(common_prefix, None);
+                assert_eq!(deepest_prefix, 512);
+                assert_eq!(deepest_ranks, vec![1]);
+            }
+            other => panic!("expected Admit, got {other:?}"),
+        }
+        match run_prefix([
+            Ok(vec![256]),
+            Ok(vec![512]),
+            Ok(vec![512]),
+            Ok(vec![512]),
+        ]) {
+            NarrowPrefixConsensus::Admit {
+                common_prefix,
+                deepest_prefix,
+                deepest_ranks,
+            } => {
+                assert_eq!(common_prefix, None);
+                assert_eq!(deepest_prefix, 512);
+                assert_eq!(deepest_ranks, vec![1, 2, 3]);
+            }
+            other => panic!("expected Admit, got {other:?}"),
+        }
+        assert!(matches!(
+            run_prefix([
+                Ok(vec![512]),
+                Err(crate::Error::admission(crate::AdmissionError::Capacity, "full")),
+                Ok(vec![512]),
+                Ok(vec![512]),
+            ]),
+            NarrowPrefixConsensus::CapacityDeferred
+        ));
+        assert!(matches!(
+            run_prefix([
+                Ok(vec![512]),
+                Err(crate::Error::admission(crate::AdmissionError::Capacity, "full")),
+                Err(crate::Error::admission(crate::AdmissionError::Invalid, "bad")),
+                Ok(vec![512]),
+            ]),
+            NarrowPrefixConsensus::Rejected(crate::Error::Admission(crate::AdmissionError::Invalid(_)))
+        ));
+
+        // 2. Narrow -> Wide transition flips mode atomically and ORs cancel masks.
+        let mut handles = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                let status = NarrowRankStatus {
+                    active_count: 3,
+                    parked_count: 1,
+                    pending_count: 1,
+                    cancels: NarrowCancelMasks::from_u64(
+                        if rank == 2 { 1 << 1 } else { 0 },
+                        if rank == 1 { 1 } else { 0 },
+                        if rank == 3 { 1 } else { 0 },
+                    ),
+                    retry_deferred: false,
+                    proposed_step: Some(NarrowStep::Idle),
+                    ..Default::default()
+                };
+                c.agree_narrow_cycle(rank, status, &s, |surviving, cancels, pressure, retry, _| {
+                    assert!(pressure.is_none());
+                    assert!(!retry);
+                    assert_eq!(surviving.active, 2);
+                    assert_eq!(surviving.parked, 0);
+                    assert_eq!(surviving.pending, 0);
+                    NarrowCycleDecision::TransitionToWide { cancels }
+                })
+                .unwrap()
+                .1
+            }));
+        }
+        let expected_cancels = NarrowCancelMasks::from_u64(1 << 1, 1, 1);
+        for h in handles {
+            assert_eq!(
+                h.join().unwrap(),
+                NarrowCycleDecision::TransitionToWide {
+                    cancels: expected_cancels.clone(),
+                }
+            );
+        }
+        assert_eq!(coord.mode(), ExecutionMode::Wide);
+
+        // 3. Wide -> Narrow re-entry happens only when all ranks are idle and can_reenter_narrow is true.
+        let mut handles = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                c.agree_wave_with_reentry(rank, DpEpRankProposal::default(), true, &s, || true)
+                    .unwrap()
+                    .1
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap(), DpEpWaveDecision::ReturnToNarrow);
+        }
+        assert_eq!(coord.mode(), ExecutionMode::Narrow);
+    }
+
+    #[test]
+    fn narrow_barriers_reject_duplicate_rank_and_abort_on_leader_panic() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 2,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+
+        // 1. Duplicate rank arrival rejected in agree_narrow_cycle.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let c0 = coord.clone();
+            let s0 = stop.clone();
+            let t0 = std::thread::spawn(move || {
+                c0.agree_narrow_cycle(0, NarrowRankStatus::default(), &s0, |_, cancels, _, _, step| {
+                    NarrowCycleDecision::Step { cancels, step }
+                })
+            });
+            for _ in 0..200 {
+                if coord.any_waiting_at_wave() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let dup = coord.agree_narrow_cycle(
+                0,
+                NarrowRankStatus::default(),
+                &stop,
+                |_, cancels, _, _, step| NarrowCycleDecision::Step { cancels, step },
+            );
+            assert!(dup.is_err(), "duplicate agree_narrow_cycle must fail");
+            // Rank 1 can still arrive and complete the generation cleanly.
+            let r1 = coord.agree_narrow_cycle(
+                1,
+                NarrowRankStatus::default(),
+                &stop,
+                |_, cancels, _, _, step| NarrowCycleDecision::Step { cancels, step },
+            );
+            assert!(r1.is_ok());
+            assert!(t0.join().unwrap().is_ok());
+        }
+
+        // 2. Duplicate rank arrival rejected in agree_narrow_prefix.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c0 = coord.clone();
+            let t0 = std::thread::spawn(move || c0.agree_narrow_prefix(0, Ok(vec![64])));
+            for _ in 0..200 {
+                if coord.state.lock().unwrap().prefix_arrived == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                coord.agree_narrow_prefix(0, Ok(vec![64])).is_err(),
+                "duplicate agree_narrow_prefix must fail"
+            );
+            assert!(matches!(
+                coord.agree_narrow_prefix(1, Ok(vec![64])).unwrap(),
+                NarrowPrefixConsensus::Admit {
+                    common_prefix: Some(64),
+                    deepest_prefix: 64,
+                    ..
+                }
+            ));
+            assert!(t0.join().unwrap().is_ok());
+        }
+
+        // 3. Cross-rank queue count divergence aborts coordinator and wakes peers.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let c0 = coord.clone();
+            let s0 = stop.clone();
+            let t0 = std::thread::spawn(move || {
+                c0.agree_narrow_cycle(
+                    0,
+                    NarrowRankStatus {
+                        active_count: 1,
+                        ..Default::default()
+                    },
+                    &s0,
+                    |_, cancels, _, _, step| NarrowCycleDecision::Step { cancels, step },
+                )
+            });
+            let r1 = coord.agree_narrow_cycle(
+                1,
+                NarrowRankStatus {
+                    active_count: 2,
+                    ..Default::default()
+                },
+                &stop,
+                |_, cancels, _, _, step| NarrowCycleDecision::Step { cancels, step },
+            );
+            assert!(r1.is_err());
+            assert!(t0.join().unwrap().is_err());
+            assert!(coord.is_aborted().is_some());
+        }
+
+        // 4. Panic inside on_leader aborts coordinator and unblocks waiting peer immediately.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let c0 = coord.clone();
+            let s0 = stop.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t0 = std::thread::spawn(move || {
+                let res = c0.agree_narrow_cycle(
+                    0,
+                    NarrowRankStatus::default(),
+                    &s0,
+                    |_, cancels, _, _, step| NarrowCycleDecision::Step { cancels, step },
+                );
+                let _ = tx.send(res.is_err());
+            });
+            for _ in 0..200 {
+                if coord.any_waiting_at_wave() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = coord.agree_narrow_cycle(
+                    1,
+                    NarrowRankStatus::default(),
+                    &stop,
+                    |_, _, _, _, _| -> NarrowCycleDecision { panic!("injected leader panic") },
+                );
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(rx.recv_timeout(Duration::from_millis(500)), Ok(true));
+            t0.join().unwrap();
+            assert!(coord.is_aborted().is_some());
+        }
+
+        // 5. Panic inside can_reenter_narrow aborts coordinator and unblocks waiting peer immediately.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog));
+            coord.mode.store(ExecutionMode::Wide as u8, Ordering::Release);
+            let stop = Arc::new(AtomicBool::new(false));
+            let c0 = coord.clone();
+            let s0 = stop.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t0 = std::thread::spawn(move || {
+                let res = c0.agree_wave_with_reentry(
+                    0,
+                    DpEpRankProposal::default(),
+                    true,
+                    &s0,
+                    || false,
+                );
+                let _ = tx.send(res.is_err());
+            });
+            for _ in 0..200 {
+                if coord.any_waiting_at_wave() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = coord.agree_wave_with_reentry(
+                    1,
+                    DpEpRankProposal::default(),
+                    true,
+                    &stop,
+                    || -> bool { panic!("injected reentry panic") },
+                );
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(rx.recv_timeout(Duration::from_millis(500)), Ok(true));
+            t0.join().unwrap();
+            assert!(coord.is_aborted().is_some());
+        }
+    }
+
+    #[test]
+    fn should_escalate_narrow_prefix_policy_matrix() {
+        // Cold miss (0 common) vs >= 1 full KV page resident on a Wide rank -> escalate.
+        assert!(should_escalate_narrow_prefix(None, 64, 64, 256));
+        assert!(should_escalate_narrow_prefix(None, 128, 128, 4096));
+        assert!(should_escalate_narrow_prefix(None, 17_917, 128, 4096));
+        // BOS-only or sub-page common prefix with >= 1 full page missed -> escalate.
+        assert!(should_escalate_narrow_prefix(Some(1), 17_917, 128, 4096));
+        assert!(should_escalate_narrow_prefix(Some(64), 192, 128, 4096));
+        // BOS-only or sub-page deepest prefix without a full page saved -> stay Narrow.
+        assert!(!should_escalate_narrow_prefix(None, 1, 128, 4096));
+        assert!(!should_escalate_narrow_prefix(None, 45, 64, 256));
+        assert!(!should_escalate_narrow_prefix(Some(64), 191, 128, 4096));
+        // Brand-new cold prompt or identical across all ranks -> stay Narrow.
+        assert!(!should_escalate_narrow_prefix(None, 0, 128, 4096));
+        assert!(!should_escalate_narrow_prefix(Some(17_797), 17_797, 128, 4096));
+        // Small Wide-only delta above a shared ancestor (< prefill_chunk_size) -> stay Narrow.
+        assert!(!should_escalate_narrow_prefix(Some(45), 80, 64, 256));
+        assert!(!should_escalate_narrow_prefix(Some(17_797), 17_917, 128, 4096));
+        assert!(!should_escalate_narrow_prefix(Some(17_797), 21_892, 128, 4096));
+        // Deep Wide-only multi-turn history (>= prefill_chunk_size beyond common) -> escalate.
+        assert!(should_escalate_narrow_prefix(Some(17_797), 21_893, 128, 4096));
+        assert!(should_escalate_narrow_prefix(Some(45), 301, 64, 256));
+        // Zero-page / inverted-floor guards clamp safely without panicking.
+        assert!(should_escalate_narrow_prefix(None, 1, 0, 0));
+        assert!(!should_escalate_narrow_prefix(Some(1), 1, 0, 0));
+    }
+
+    #[test]
+    fn should_escalate_narrow_prefill_burst_policy_matrix() {
+        let w = |prefix_hash: u64, uncached_tokens: usize| NarrowOwnedPrefillWork {
+            prefix_hash,
+            uncached_tokens,
+        };
+
+        // World size < 2 or disabled chunk size (0) never escalates.
+        assert!(!should_escalate_narrow_prefill_burst(&[&[w(1, 50_000)]], 4096));
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&[w(1, 50_000)], &[w(2, 50_000)]],
+            0,
+        ));
+
+        // Single owning rank (C1 long prompt of any length) stays Narrow.
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&[w(1, 100_000)], &[], &[], &[]],
+            4096,
+        ));
+
+        // Warm/short suffix prefills across all 4 ranks stay Narrow (32 * 30 = 960 tokens).
+        let warm_rank: Vec<_> = (0..8).map(|i| w(100 + i, 30)).collect();
+        let warm_r1: Vec<_> = (0..8).map(|i| w(200 + i, 30)).collect();
+        let warm_r2: Vec<_> = (0..8).map(|i| w(300 + i, 30)).collect();
+        let warm_r3: Vec<_> = (0..8).map(|i| w(400 + i, 30)).collect();
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&warm_rank, &warm_r1, &warm_r2, &warm_r3],
+            4096,
+        ));
+
+        // Small C4 cold burst (4 * 4096 = 16,384; parallelizable = 12,288 < 32,768) stays Narrow.
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&[w(1, 4096)], &[w(2, 4096)], &[w(3, 4096)], &[w(4, 4096)]],
+            4096,
+        ));
+
+        // Exact threshold boundary for W=4, chunk=4096: threshold = 2 * 4 * 4096 = 32,768.
+        // Sum = 43,690 (max = 10,923, parallelizable = 32,767) -> stays Narrow.
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[
+                &[w(1, 10_923)],
+                &[w(2, 10_923)],
+                &[w(3, 10_922)],
+                &[w(4, 10_922)],
+            ],
+            4096,
+        ));
+        // Sum = 43,691 (max = 10,923, parallelizable = 32,768) -> escalates.
+        assert!(should_escalate_narrow_prefill_burst(
+            &[
+                &[w(1, 10_923)],
+                &[w(2, 10_923)],
+                &[w(3, 10_923)],
+                &[w(4, 10_922)],
+            ],
+            4096,
+        ));
+
+        // 8 distinct 7k cold prompts across 4 ranks (parallelizable = 42,000 >= 32,768) -> escalates.
+        assert!(should_escalate_narrow_prefill_burst(
+            &[
+                &[w(1, 7000), w(2, 7000)],
+                &[w(3, 7000), w(4, 7000)],
+                &[w(5, 7000), w(6, 7000)],
+                &[w(7, 7000), w(8, 7000)],
+            ],
+            4096,
+        ));
+
+        // Identical-prefix cold stampede (all 4 ranks share prefix_hash 42) deduplicates to 1 owner
+        // and stays Narrow so the shared prefix warms once in lockstep across all ranks.
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[
+                &[w(42, 20_000), w(42, 20_000)],
+                &[w(42, 20_000), w(42, 20_000)],
+                &[w(42, 20_000), w(42, 20_000)],
+                &[w(42, 20_000), w(42, 20_000)],
+            ],
+            4096,
+        ));
+
+        // Mixed shared + distinct prefixes: shared hash 42 assigns max (20,000) to rank 1,
+        // while rank 0 holds distinct hash 99 (17,000) -> parallelizable = 17,000 >= 16,384 (W=2).
+        assert!(should_escalate_narrow_prefill_burst(
+            &[&[w(42, 10_000), w(99, 17_000)], &[w(42, 20_000)]],
+            4096,
+        ));
+        // If rank 0 had held the max of hash 42 (20,000) alongside hash 99 (17,000), all
+        // unique prefixes collapse onto rank 0 alone -> active_owners == 1 -> stays Narrow.
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&[w(42, 20_000), w(99, 17_000)], &[w(42, 10_000)]],
+            4096,
+        ));
+    }
+
+    #[test]
+    fn agree_narrow_cycle_aggregates_heavy_prefill_burst_across_ranks() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 2,
+                ep_hetero_recv_tokens: 1024,
+                ep_max_local_tokens: 1024,
+                dp_ep_narrow_max_fleet_concurrency: 4,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1. Distinct heavy cold prefills across both ranks (W=2, chunk=256 => threshold 1024):
+        //    each rank owns 1200 distinct uncached tokens -> parallelizable = 1200 >= 1024.
+        let mut handles = Vec::new();
+        for rank in 0..2 {
+            let c = coord.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                let status = NarrowRankStatus {
+                    active_count: 2,
+                    prefill_chunk_size: 256,
+                    owned_prefill_work: vec![NarrowOwnedPrefillWork {
+                        prefix_hash: 100 + rank as u64,
+                        uncached_tokens: 1200,
+                    }],
+                    ..Default::default()
+                };
+                c.agree_narrow_cycle(rank, status, &s, |surviving, cancels, _, _, step| {
+                    if surviving.heavy_prefill_burst {
+                        NarrowCycleDecision::TransitionToWide { cancels }
+                    } else {
+                        NarrowCycleDecision::Step { cancels, step }
+                    }
+                })
+                .unwrap()
+                .1
+            }));
+        }
+        for h in handles {
+            assert_eq!(
+                h.join().unwrap(),
+                NarrowCycleDecision::TransitionToWide {
+                    cancels: NarrowCancelMasks::default()
+                }
+            );
+        }
+        assert_eq!(coord.mode(), ExecutionMode::Wide);
+    }
+
+    #[test]
+    fn router_narrow_no_phantom_recording_and_reserve_among_warm_ranks() {
+        let router = Arc::new(DpRouter::new(4, 16));
+        let prompt_a: Vec<u32> = (0..128).map(|i| 1_000 + i).collect();
+        let prompt_b: Vec<u32> = (0..128).map(|i| 2_000 + i).collect();
+
+        // 1. Warm `prompt_a` on one Wide rank.
+        let (wide_owner, g_wide) = router.route(&prompt_a);
+        drop(g_wide);
+
+        // 2. Tentative Narrow routing (`route_narrow`) must balance load without marking all 4
+        //    ranks in the prefix directory.
+        let (narrow_owner, g_narrow) = router.route_narrow(&prompt_a);
+        assert_eq!(narrow_owner, wide_owner);
+        assert_eq!(router.loads()[wide_owner], 1);
+        drop(g_narrow);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // Add load on `wide_owner` by 1 (within ROUTER_MAX_SKEW = 2); because `route_narrow` did
+        // not poison all 4 ranks, a Wide continuation of `prompt_a` still sticks to `wide_owner`.
+        let mut ext_a = prompt_a.clone();
+        ext_a.extend(500..532);
+        let (_, g_busy) = router.reserve_among(&[wide_owner], &prompt_b);
+        let (routed_ext, g_ext) = router.route(&ext_a);
+        assert_eq!(
+            routed_ext, wide_owner,
+            "route_narrow must not poison all ranks and break Wide multi-turn affinity"
+        );
+        drop(g_ext);
+        drop(g_busy);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // 3. `reserve_among` selects the least-loaded rank strictly within `candidate_ranks`,
+        //    ignoring idle non-candidate ranks, and records that chosen rank.
+        let (_, g_r1_load) = router.reserve_among(&[1], &prompt_b);
+        let (chosen, g_chosen) = router.reserve_among(&[1, 3], &prompt_a);
+        assert_eq!(chosen, 3, "must pick least-loaded warm candidate (rank 3) over busier rank 1");
+        assert_eq!(router.loads(), vec![0, 1, 0, 1]);
+        drop(g_chosen);
+        drop(g_r1_load);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // 4. Empty `candidate_ranks` falls back cleanly to standard `route`.
+        let (fallback_rank, g_fb) = router.reserve_among(&[], &prompt_b);
+        assert!(fallback_rank < 4);
+        drop(g_fb);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+        // 5. `record_replicated_prefix` marks all 4 ranks so fresh prompts sharing that system
+        //    prompt spread evenly [1, 1, 1, 1].
+        let sys: Vec<u32> = (0..128).map(|i| 9_000 + i).collect();
+        router.record_replicated_prefix(&sys);
+        let mut guards = Vec::new();
+        for c in 0u32..4 {
+            let mut p = sys.clone();
+            p.extend((0..32).map(|i| 20_000 + c * 64 + i));
+            guards.push(router.route(&p).1);
+        }
+        assert_eq!(router.loads(), vec![1, 1, 1, 1]);
+        drop(guards);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn coordinator_agree_narrow_to_wide_synchronizes_flips_mode_and_aborts_on_error() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 4,
+            },
+        )
+        .unwrap();
+
+        // 1. All 4 ranks synchronize happens-before and flip mode Narrow -> Wide atomically.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            assert_eq!(coord.mode(), ExecutionMode::Narrow);
+            let published = Arc::new(AtomicUsize::new(0));
+            let handles: Vec<_> = (0..4)
+                .map(|r| {
+                    let c = coord.clone();
+                    let p = published.clone();
+                    std::thread::spawn(move || {
+                        p.fetch_add(1, Ordering::Release);
+                        c.agree_narrow_to_wide(r, Ok(())).unwrap();
+                        assert_eq!(c.mode(), ExecutionMode::Wide);
+                        assert_eq!(p.load(Ordering::Acquire), 4);
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Wide);
+        }
+
+        // 2. Local error on one rank aborts coordinator and wakes peers without flipping mode.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c0 = coord.clone();
+            let t0 = std::thread::spawn(move || c0.agree_narrow_to_wide(0, Ok(())));
+            while coord.state.lock().unwrap().prepare_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(
+                coord
+                    .agree_narrow_to_wide(1, Err("injected handoff error".into()))
+                    .is_err()
+            );
+            assert!(t0.join().unwrap().is_err());
+            assert!(coord.is_aborted().is_some());
+            assert_eq!(coord.mode(), ExecutionMode::Narrow);
+        }
+
+        // 3. Duplicate rank arrival rejected cleanly.
+        {
+            let coord = Arc::new(DpEpCoordinator::new(catalog));
+            let c0 = coord.clone();
+            let t0 = std::thread::spawn(move || c0.agree_narrow_to_wide(0, Ok(())));
+            while coord.state.lock().unwrap().prepare_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(coord.agree_narrow_to_wide(0, Ok(())).is_err());
+            coord.abort("cleanup".into());
+            assert!(t0.join().unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn dp_ep_dual_mode_coordinator_bounded_invariants() {
+        // Bounded exhaustive state sweep over 3-rank prefix consensus outcomes and
+        // Narrow <-> Wide mode transitions across 24 cycles.
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 3,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        let outcomes = [0u8, 1, 2, 3, 4, 6]; // [], [0], [64], [128], Capacity, [64, 128], plus Invalid (5)
+        let mk = |code: u8| -> std::result::Result<Vec<u64>, crate::Error> {
+            match code {
+                0 => Ok(vec![]),
+                1 => Ok(vec![0]),
+                2 => Ok(vec![64]),
+                3 => Ok(vec![128]),
+                4 => Err(crate::Error::admission(crate::AdmissionError::Capacity, "cap")),
+                6 => Ok(vec![64, 128]),
+                _ => Err(crate::Error::admission(crate::AdmissionError::Invalid, "inv")),
+            }
+        };
+        let mut checked_prefix = 0usize;
+        for &a in &[0u8, 1, 2, 3, 4, 5, 6] {
+            for &b in &outcomes {
+                for &c in &[0u8, 2, 4, 5, 6] {
+                    let triplet = [a, b, c];
+                    let handles: Vec<_> = triplet
+                        .into_iter()
+                        .enumerate()
+                        .map(|(r, code)| {
+                            let cc = coord.clone();
+                            std::thread::spawn(move || cc.agree_narrow_prefix(r, mk(code)).unwrap())
+                        })
+                        .collect();
+                    let res: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+                    let expect_reject = triplet.contains(&5);
+                    let expect_cap = !expect_reject && triplet.contains(&4);
+                    let expect_common = if expect_reject || expect_cap {
+                        None
+                    } else if triplet.iter().all(|&x| matches!(x, 3 | 6)) {
+                        Some(128)
+                    } else if triplet.iter().all(|&x| matches!(x, 2 | 6)) {
+                        Some(64)
+                    } else {
+                        None
+                    };
+                    let expect_deepest = if expect_reject || expect_cap {
+                        0u64
+                    } else if triplet.iter().any(|&x| matches!(x, 3 | 6)) {
+                        128
+                    } else if triplet.iter().any(|&x| x == 2) {
+                        64
+                    } else {
+                        0
+                    };
+                    let expect_deepest_ranks: Vec<usize> = if expect_deepest == 0 {
+                        Vec::new()
+                    } else {
+                        triplet
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(r, &x)| {
+                                let max_x = match x {
+                                    3 | 6 => 128,
+                                    2 => 64,
+                                    _ => 0,
+                                };
+                                (max_x == expect_deepest).then_some(r)
+                            })
+                            .collect()
+                    };
+                    for item in &res {
+                        match item {
+                            NarrowPrefixConsensus::Rejected(_) => assert!(expect_reject),
+                            NarrowPrefixConsensus::CapacityDeferred => assert!(expect_cap),
+                            NarrowPrefixConsensus::Admit {
+                                common_prefix,
+                                deepest_prefix,
+                                deepest_ranks,
+                            } => {
+                                assert!(!expect_reject && !expect_cap);
+                                assert_eq!(*common_prefix, expect_common);
+                                assert_eq!(*deepest_prefix, expect_deepest);
+                                assert_eq!(*deepest_ranks, expect_deepest_ranks);
+                            }
+                        }
+                    }
+                    checked_prefix += 1;
+                }
+            }
+        }
+        assert_eq!(checked_prefix, 210);
+
+        // Mode-transition round trips: Narrow -> Wide -> stay Wide (non-idle or !can_reenter) -> Narrow.
+        let stop = Arc::new(AtomicBool::new(false));
+        for round in 0..8usize {
+            assert_eq!(coord.mode(), ExecutionMode::Narrow);
+            let burst = round % 2 == 0;
+            let handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let cc = coord.clone();
+                    let ss = stop.clone();
+                    std::thread::spawn(move || {
+                        let status = NarrowRankStatus {
+                            active_count: 2,
+                            parked_count: 1,
+                            pending_count: 0,
+                            cancels: NarrowCancelMasks::from_u64(
+                                if r == (round % 3) { 1 } else { 0 },
+                                0,
+                                0,
+                            ),
+                            retry_deferred: false,
+                            proposed_step: Some(NarrowStep::Idle),
+                            ..Default::default()
+                        };
+                        cc.agree_narrow_cycle(r, status, &ss, |surv, cancels, pressure, retry, step| {
+                            assert!(pressure.is_none());
+                            assert!(!retry);
+                            assert_eq!(surv.total(), 2);
+                            if burst {
+                                NarrowCycleDecision::TransitionToWide { cancels }
+                            } else {
+                                NarrowCycleDecision::Step { cancels, step }
+                            }
+                        })
+                        .unwrap()
+                        .1
+                    })
+                })
+                .collect();
+            let outs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(outs.windows(2).all(|w| w[0] == w[1]));
+            if !burst {
+                assert_eq!(coord.mode(), ExecutionMode::Narrow);
+                continue;
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Wide);
+            // Non-idle rank blocks ReturnToNarrow.
+            let stay_handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let cc = coord.clone();
+                    let ss = stop.clone();
+                    std::thread::spawn(move || {
+                        cc.agree_wave_with_reentry(r, DpEpRankProposal::default(), r != 1, &ss, || true)
+                            .unwrap()
+                            .1
+                    })
+                })
+                .collect();
+            for h in stay_handles {
+                assert_eq!(h.join().unwrap(), DpEpWaveDecision::Idle);
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Wide);
+            // All idle + can_reenter=false stays Wide.
+            let deny_handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let cc = coord.clone();
+                    let ss = stop.clone();
+                    std::thread::spawn(move || {
+                        cc.agree_wave_with_reentry(r, DpEpRankProposal::default(), true, &ss, || false)
+                            .unwrap()
+                            .1
+                    })
+                })
+                .collect();
+            for h in deny_handles {
+                assert_eq!(h.join().unwrap(), DpEpWaveDecision::Idle);
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Wide);
+            // All idle + can_reenter=true returns to Narrow atomically across all 3 ranks.
+            let ret_handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let cc = coord.clone();
+                    let ss = stop.clone();
+                    std::thread::spawn(move || {
+                        cc.agree_wave_with_reentry(r, DpEpRankProposal::default(), true, &ss, || true)
+                            .unwrap()
+                            .1
+                    })
+                })
+                .collect();
+            for h in ret_handles {
+                assert_eq!(h.join().unwrap(), DpEpWaveDecision::ReturnToNarrow);
+            }
+            assert_eq!(coord.mode(), ExecutionMode::Narrow);
+        }
+        assert_eq!(coord.wave_waiters.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn narrow_cycle_ors_retry_deferred_and_commit_consensus_classifies_outcomes() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 3,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Any single rank requesting `retry_deferred` produces a unanimous `RetryDeferred` cycle.
+        for trigger_rank in [None, Some(0usize), Some(2usize)] {
+            let handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let c = coord.clone();
+                    let s = stop.clone();
+                    std::thread::spawn(move || {
+                        let status = NarrowRankStatus {
+                            active_count: 1,
+                            pending_count: 1,
+                            retry_deferred: trigger_rank == Some(r),
+                            proposed_step: Some(NarrowStep::Idle),
+                            ..Default::default()
+                        };
+                        c.agree_narrow_cycle(r, status, &s, |_, cancels, pressure, retry, step| {
+                            assert!(pressure.is_none());
+                            if retry {
+                                NarrowCycleDecision::RetryDeferred { cancels }
+                            } else {
+                                NarrowCycleDecision::Step { cancels, step }
+                            }
+                        })
+                        .unwrap()
+                        .1
+                    })
+                })
+                .collect();
+            let expected = if trigger_rank.is_some() {
+                NarrowCycleDecision::RetryDeferred {
+                    cancels: NarrowCancelMasks::default(),
+                }
+            } else {
+                NarrowCycleDecision::Step {
+                    cancels: NarrowCancelMasks::default(),
+                    step: NarrowStep::Idle,
+                }
+            };
+            for h in handles {
+                assert_eq!(h.join().unwrap(), expected);
+            }
+        }
+
+        let run_commit =
+            |entries: [std::result::Result<NarrowCommittedAdmission, crate::Error>; 3]| {
+                let handles: Vec<_> = entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(r, entry)| {
+                        let c = coord.clone();
+                        std::thread::spawn(move || c.agree_narrow_commit(r, entry).unwrap())
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Vec<_>>()
+            };
+        let restore70 = NarrowCommittedAdmission {
+            slot: 0,
+            is_restore: true,
+            consumed_tokens: 70,
+        };
+        let restore128 = NarrowCommittedAdmission {
+            slot: 0,
+            is_restore: true,
+            consumed_tokens: 128,
+        };
+        let cold0 = NarrowCommittedAdmission {
+            slot: 0,
+            is_restore: false,
+            consumed_tokens: 0,
+        };
+        let slot1 = NarrowCommittedAdmission {
+            slot: 1,
+            is_restore: true,
+            consumed_tokens: 70,
+        };
+        assert!(run_commit([Ok(restore70), Ok(restore70), Ok(restore70)])
+            .iter()
+            .all(|c| matches!(c, NarrowCommitConsensus::Committed(v) if *v == restore70)));
+        assert!(run_commit([Ok(cold0), Ok(restore70), Ok(restore70)])
+            .iter()
+            .all(|c| matches!(c, NarrowCommitConsensus::RetryCold)));
+        assert!(run_commit([Ok(restore70), Ok(restore128), Ok(restore70)])
+            .iter()
+            .all(|c| matches!(c, NarrowCommitConsensus::RetryCold)));
+        assert!(run_commit([Ok(restore70), Ok(slot1), Ok(restore70)])
+            .iter()
+            .all(|c| matches!(c, NarrowCommitConsensus::Diverged(_))));
+        assert!(run_commit([
+            Ok(restore70),
+            Err(crate::Error::admission(crate::AdmissionError::Capacity, "full")),
+            Ok(cold0),
+        ])
+        .iter()
+        .all(|c| matches!(c, NarrowCommitConsensus::CapacityDeferred)));
+        assert!(run_commit([
+            Err(crate::Error::admission(crate::AdmissionError::Capacity, "full")),
+            Err(crate::Error::admission(crate::AdmissionError::Invalid, "bad")),
+            Ok(restore70),
+        ])
+        .iter()
+        .all(|c| matches!(
+            c,
+            NarrowCommitConsensus::Rejected(crate::Error::Admission(
+                crate::AdmissionError::Invalid(_)
+            ))
+        )));
+
+        // Duplicate rank arrival within one commit generation fails without poisoning waiting peers.
+        let c0 = coord.clone();
+        let t0 = std::thread::spawn(move || c0.agree_narrow_commit(0, Ok(cold0)));
+        for _ in 0..200 {
+            if coord.state.lock().unwrap().commit_arrived == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(coord.agree_narrow_commit(0, Ok(cold0)).is_err());
+        let c1 = coord.clone();
+        let t1 = std::thread::spawn(move || c1.agree_narrow_commit(1, Ok(cold0)));
+        assert!(matches!(
+            coord.agree_narrow_commit(2, Ok(cold0)).unwrap(),
+            NarrowCommitConsensus::Committed(v) if v == cold0
+        ));
+        assert!(t0.join().unwrap().is_ok());
+        assert!(t1.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn narrow_cycle_validates_fingerprint_aggregates_pressure_and_gates_prepare() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 3,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+
+        // Single-rank starvation resolves unanimously to PreemptSlot; FinishEarly takes priority.
+        let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let run_pressure = |pressures: [NarrowReservationPressure; 3], victim: Option<u32>| {
+            let handles: Vec<_> = (0..3)
+                .map(|r| {
+                    let c = coord.clone();
+                    let s = stop.clone();
+                    let status = NarrowRankStatus {
+                        active_count: 2,
+                        queue_fingerprint: 0x1234_5678_9abc_def0,
+                        newest_decode_slot: victim,
+                        pressure: pressures[r],
+                        proposed_step: Some(NarrowStep::Idle),
+                        ..Default::default()
+                    };
+                    std::thread::spawn(move || {
+                        c.agree_narrow_cycle(r, status, &s, |_, cancels, pressure, _, step| {
+                            match pressure {
+                                Some(action) => NarrowCycleDecision::RelievePressure { action },
+                                None => NarrowCycleDecision::Step { cancels, step },
+                            }
+                        })
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        };
+        let none = NarrowReservationPressure::default();
+        let starved = NarrowReservationPressure {
+            finish_early_mask: LaneMask::default(),
+            starved: true,
+        };
+        let finish0 = NarrowReservationPressure {
+            finish_early_mask: LaneMask::default().with(0),
+            starved: false,
+        };
+        let finish130 = NarrowReservationPressure {
+            finish_early_mask: LaneMask::default().with(130),
+            starved: false,
+        };
+        let finish255 = NarrowReservationPressure {
+            finish_early_mask: LaneMask::default().with(255),
+            starved: true,
+        };
+        for out in run_pressure([none, starved, none], Some(1)) {
+            assert_eq!(
+                out.unwrap().1,
+                NarrowCycleDecision::RelievePressure {
+                    action: NarrowPressureAction::PreemptSlot(1),
+                }
+            );
+        }
+        for out in run_pressure([none, starved, finish0], Some(1)) {
+            assert_eq!(
+                out.unwrap().1,
+                NarrowCycleDecision::RelievePressure {
+                    action: NarrowPressureAction::FinishEarly(LaneMask::default().with(0)),
+                }
+            );
+        }
+        for out in run_pressure([finish130, none, finish255], Some(1)) {
+            assert_eq!(
+                out.unwrap().1,
+                NarrowCycleDecision::RelievePressure {
+                    action: NarrowPressureAction::FinishEarly(
+                        LaneMask::default().with(130).with(255),
+                    ),
+                }
+            );
+        }
+
+        // Queue fingerprint mismatch aborts fail-closed with ExecutionError::State.
+        let fp_coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+        let fp_handles: Vec<_> = (0..3)
+            .map(|r| {
+                let c = fp_coord.clone();
+                let s = stop.clone();
+                let status = NarrowRankStatus {
+                    parked_count: 2,
+                    queue_fingerprint: if r == 0 { 0xaaaa } else { 0xbbbb },
+                    ..Default::default()
+                };
+                std::thread::spawn(move || {
+                    c.agree_narrow_cycle(r, status, &s, |_, cancels, _, _, step| {
+                        NarrowCycleDecision::Step { cancels, step }
+                    })
+                })
+            })
+            .collect();
+        for h in fp_handles {
+            assert!(matches!(
+                h.join().unwrap(),
+                Err(crate::Error::Execution(crate::ExecutionError::State(_)))
+            ));
+        }
+        assert!(fp_coord.is_aborted().is_some());
+
+        // Mismatched newest_decode_slot aborts fail-closed.
+        let victim_coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+        let victim_handles: Vec<_> = (0..3)
+            .map(|r| {
+                let c = victim_coord.clone();
+                let s = stop.clone();
+                let status = NarrowRankStatus {
+                    active_count: 2,
+                    newest_decode_slot: Some(if r == 2 { 0 } else { 1 }),
+                    ..Default::default()
+                };
+                std::thread::spawn(move || {
+                    c.agree_narrow_cycle(r, status, &s, |_, cancels, _, _, step| {
+                        NarrowCycleDecision::Step { cancels, step }
+                    })
+                })
+            })
+            .collect();
+        for h in victim_handles {
+            assert!(matches!(
+                h.join().unwrap(),
+                Err(crate::Error::Execution(crate::ExecutionError::State(_)))
+            ));
+        }
+
+        // Starvation reported with no preemptable decode slot fails closed.
+        let no_victim = run_pressure([starved, none, none], None);
+        for out in no_victim {
+            assert!(matches!(
+                out,
+                Err(crate::Error::Execution(crate::ExecutionError::State(_)))
+            ));
+        }
+
+        // agree_narrow_prepare releases on unanimous Ok, rejects duplicates, and aborts on peer Err.
+        let prep_coord = Arc::new(DpEpCoordinator::new(catalog));
+        let p0 = prep_coord.clone();
+        let t0 = std::thread::spawn(move || p0.agree_narrow_prepare(0, Ok(())));
+        for _ in 0..200 {
+            if prep_coord.state.lock().unwrap().prepare_arrived == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(prep_coord.agree_narrow_prepare(0, Ok(())).is_err());
+        let p1 = prep_coord.clone();
+        let t1 = std::thread::spawn(move || p1.agree_narrow_prepare(1, Ok(())));
+        assert!(prep_coord.agree_narrow_prepare(2, Ok(())).is_ok());
+        assert!(t0.join().unwrap().is_ok());
+        assert!(t1.join().unwrap().is_ok());
+
+        let w0 = prep_coord.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _ = tx.send(w0.agree_narrow_prepare(0, Ok(())));
+        });
+        for _ in 0..200 {
+            if prep_coord.state.lock().unwrap().prepare_arrived == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let err = crate::Error::execution(
+            crate::ExecutionError::State,
+            "prompt slice exceeds admission",
+        );
+        assert!(prep_coord.agree_narrow_prepare(1, Err(err)).is_err());
+        assert!(rx.recv_timeout(Duration::from_millis(500)).unwrap().is_err());
+        waiter.join().unwrap();
+        assert!(prep_coord.is_aborted().is_some());
+    }
+
+    #[test]
+    fn narrow_cancel_masks_preserve_indices_above_64_without_empty_alloc() {
+        let empty = NarrowCancelMasks::default();
+        assert!(!empty.any());
+        assert_eq!(empty.active.capacity(), 0);
+        assert_eq!(empty.parked.capacity(), 0);
+        assert_eq!(empty.pending.capacity(), 0);
+
+        let mut m0 = NarrowCancelMasks::default();
+        NarrowCancelMasks::set_word_bit(&mut m0.active, 130);
+        let mut m1 = NarrowCancelMasks::default();
+        NarrowCancelMasks::set_word_bit(&mut m1.parked, 70);
+        NarrowCancelMasks::set_word_bit(&mut m1.pending, 520);
+        let merged = m0.bit_or(&m1);
+        assert!(merged.any());
+        assert!(NarrowCancelMasks::has_word_bit(&merged.active, 130));
+        assert!(NarrowCancelMasks::has_word_bit(&merged.parked, 70));
+        assert!(NarrowCancelMasks::has_word_bit(&merged.pending, 520));
+        assert!(!NarrowCancelMasks::has_word_bit(&merged.active, 2));
+        assert_eq!(NarrowCancelMasks::count_words(&merged.active), 1);
+        assert_eq!(NarrowCancelMasks::count_words(&merged.parked), 1);
+        assert_eq!(NarrowCancelMasks::count_words(&merged.pending), 1);
+    }
+
+    #[test]
+    fn dp_ep_catalog_zero_live_excludes_split_verify_even_when_smaller_or_earlier() {
+        let mut manifest = dp_ep_manifest();
+        let mut prop = graph("packed-proposal1x8-drafts7", GraphKind::Speculative, 1, 8, 1, 7);
+        prop.confidence_width = 7;
+        let verify = graph("packed-verify1x8-drafts7-tokens2", GraphKind::Speculative, 1, 8, 2, 7);
+        let spec_w1 = graph("speculative2x1", GraphKind::Speculative, 2, 1, 2, 0);
+        // Place SplitVerify (effective_tokens=2, batch=1) before speculative2x1 (effective_tokens=2, batch=2)
+        // and omit speculative1x1 so an unguarded min_by_key would pick SplitVerify as zero_live_full_main.
+        manifest.graphs = vec![
+            graph("init", GraphKind::Init, 1, 1, 0, 0),
+            graph("prefill256", GraphKind::Prefill, 1, 256, 0, 0),
+            graph("terminal_prefill256", GraphKind::TerminalPrefill, 1, 256, 0, 0),
+            prop,
+            verify,
+            spec_w1,
+        ];
+        for (idx, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = idx + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let zero_idx = catalog
+            .zero_live_full_main
+            .expect("catalog must have a non-SplitVerify zero_live_full_main graph");
+        assert_eq!(
+            manifest.graphs[zero_idx].name, "speculative2x1",
+            "zero_live_full_main must never pick a SplitVerify graph"
+        );
+    }
+
+    #[test]
+    fn coordinator_graph_durations_separate_homog_ema_from_hetero_min_and_compute_prefill_floor() {
+        let mut manifest = dp_ep_manifest();
+        let make_split = |name: &str, b: usize, p: usize, conf: usize| {
+            let mut g = graph(name, GraphKind::Speculative, b, 8, p, 7);
+            g.confidence_width = conf;
+            g
+        };
+        manifest
+            .graphs
+            .push(make_split("packed-proposal1x8-drafts7", 1, 1, 7));
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens4", 1, 4, 0));
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens8", 1, 8, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        let narrow_idx = manifest.graphs.len() - 1;
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 2,
+                ep_hetero_recv_tokens: 1024,
+                ep_max_local_tokens: 1024,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let prefill_g = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                !g.is_narrow
+                    && g.kind == GraphKind::TerminalPrefill
+                    && g.collective_class == CollectiveClass::FullMainOnly
+            })
+            .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+
+        // 1. Narrow graphs are ignored by the Wide duration tracker.
+        coord.record_graph_duration_for_test(narrow_idx, 50_000, true);
+        coord.record_wave_graph_duration_ns(narrow_idx, 50_000);
+        assert_eq!(coord.graph_duration_ns(prefill_g), None);
+
+        // 2. Hetero-only observations track the running minimum (immune to upward sibling skew).
+        coord.record_graph_duration_for_test(prefill_g, 90_000_000, false);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(90_000_000));
+        coord.record_graph_duration_for_test(prefill_g, 160_000_000, false);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(90_000_000));
+        coord.record_graph_duration_for_test(prefill_g, 49_000_000, false);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(49_000_000));
+
+        // 3. Homogeneous observations supersede hetero_min and use 3/4 EMA; subsequent hetero
+        //    skew cannot pollute the homogeneous estimate.
+        coord.record_graph_duration_for_test(prefill_g, 60_000_000, true);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(60_000_000));
+        coord.record_graph_duration_for_test(prefill_g, 64_000_000, true);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(61_000_000));
+        coord.record_graph_duration_for_test(prefill_g, 180_000_000, false);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(61_000_000));
+
+        // 4. `agree_wave_with_reentry` publishes `hetero_split_prefill_floor_ns` for HeteroSplit
+        //    waves using the measured sibling prefill floor.
+        let stop = Arc::new(AtomicBool::new(false));
+        let p0 = DpEpRankProposal {
+            prefill: Some(PrefillProposal {
+                graph_index: prefill_g,
+                lanes: 1,
+                work_tokens: 64,
+                packed: false,
+            }),
+            prefill_wait_waves: 1,
+            ..Default::default()
+        };
+        let p1 = DpEpRankProposal {
+            split_decode: Some(SplitDecodeProposal {
+                lanes: 1,
+                width: 8,
+                drafts: 7,
+            }),
+            ..Default::default()
+        };
+        let c0 = coord.clone();
+        let s0 = stop.clone();
+        let t0 = std::thread::spawn(move || c0.agree_wave(0, p0, &s0).unwrap().1);
+        let d1 = coord.agree_wave(1, p1, &stop).unwrap().1;
+        let d0 = t0.join().unwrap();
+        assert_eq!(d0, d1);
+        assert!(matches!(d0, DpEpWaveDecision::HeteroSplit { .. }));
+        assert_eq!(coord.hetero_split_prefill_floor_ns(), Some(61_000_000));
+
+        // 5. After a HeteroSplit wave, `record_wave_graph_duration_ns` classifies the completion
+        //    as heterogeneous (updating hetero_min only, never polluting homog_ns = 61ms).
+        coord.record_wave_graph_duration_ns(prefill_g, 175_000_000);
+        assert_eq!(coord.graph_duration_ns(prefill_g), Some(61_000_000));
+    }
+
+    #[test]
+    fn split_speculative_ladders_wide_and_narrow_isolation_and_wave_election() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+        let make_split = |name: &str, b: usize, p: usize, conf: usize| {
+            let mut g = graph(name, GraphKind::Speculative, b, 8, p, 7);
+            g.confidence_width = conf;
+            g
+        };
+        let wide_prop_1 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("packed-proposal1x8-drafts7", 1, 1, 7));
+        let wide_ver_1_2 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens2", 1, 2, 0));
+        let wide_ver_1_8 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens8", 1, 8, 0));
+        let wide_prop_4 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("packed-proposal4x8-drafts7", 4, 4, 7));
+        let wide_ver_4_8 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("packed-verify4x8-drafts7-tokens8", 4, 8, 0));
+        let narrow_prop_1 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-proposal1x8-drafts7", 1, 1, 7));
+        let narrow_ver_1_4 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-verify1x8-drafts7-tokens4", 1, 4, 0));
+        let narrow_ver_1_8 = manifest.graphs.len();
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-verify1x8-drafts7-tokens8", 1, 8, 0));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+
+        let wide1 = catalog.split_ladder(false, 1, 8, 7).expect("wide B=1 ladder");
+        assert_eq!(wide1.proposal_graph, wide_prop_1);
+        assert_eq!(
+            wide1
+                .verifiers
+                .iter()
+                .map(|v| (v.graph_index, v.packed_token_capacity))
+                .collect::<Vec<_>>(),
+            vec![(wide_ver_1_2, 2), (wide_ver_1_8, 8)]
+        );
+        let wide4 = catalog.split_ladder(false, 4, 8, 7).expect("wide B=4 ladder");
+        assert_eq!(wide4.proposal_graph, wide_prop_4);
+        assert_eq!(wide4.verifiers[0].graph_index, wide_ver_4_8);
+
+        let narrow1 = catalog.split_ladder(true, 1, 8, 7).expect("narrow B=1 ladder");
+        assert_eq!(narrow1.proposal_graph, narrow_prop_1);
+        assert_eq!(
+            narrow1
+                .verifiers
+                .iter()
+                .map(|v| (v.graph_index, v.packed_token_capacity))
+                .collect::<Vec<_>>(),
+            vec![(narrow_ver_1_4, 4), (narrow_ver_1_8, 8)]
+        );
+        assert!(catalog.split_ladder(true, 4, 8, 7).is_none());
+
+        // Rank 0 offers split decode (1 lane), Rank 1 offers width-one decode (3 lanes),
+        // Ranks 2..3 idle -> elects wide B=4 SplitSpeculative with ranks 0 and 1 active.
+        let proposals = vec![
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 1,
+                    width: 8,
+                    drafts: 7,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                decode: Some(DecodeProposal {
+                    graph_index: 8, // speculative4x1
+                    lanes: 3,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::SplitSpeculative {
+                batch_capacity: 4,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: wide_prop_4,
+                active_ranks: vec![true, true, false, false],
+            }
+        );
+
+        // FullMainOnly prefill + split decode: when the prefill owner has no decode work of its
+        // own, HeteroSplit pairs the prefill with full-width SplitVerify on wave 0 without
+        // degrading sibling decode; when the prefill owner also has ready decode, wave 0 runs
+        // SplitSpeculative (1:1 alternation with HeteroSplit); and MAX_DECODE_WAIT_WAVES always
+        // yields immediately to SplitSpeculative.
+        let hetero_props = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 2, // terminal_prefill256
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 1,
+                    width: 8,
+                    drafts: 7,
+                }),
+                width_one_decode: Some(DecodeProposal {
+                    graph_index: 7, // speculative1x1
+                    lanes: 1,
+                }),
+                decode_wait_waves: 0,
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        let expected_split = DpEpWaveDecision::SplitSpeculative {
+            batch_capacity: 1,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: wide_prop_1,
+            active_ranks: vec![false, true, false, false],
+        };
+        let expected_hetero_split = DpEpWaveDecision::HeteroSplit {
+            batch_capacity: 1,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: wide_prop_1,
+            actions: vec![
+                DpEpRankAction::Prefill {
+                    graph_index: 2,
+                    packed: false,
+                },
+                DpEpRankAction::SplitVerify { verify_budget: 8 },
+                DpEpRankAction::ZeroLive { graph_index: 7 },
+                DpEpRankAction::ZeroLive { graph_index: 7 },
+            ],
+        };
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &hetero_props, false),
+            expected_hetero_split
+        );
+        // When Rank 0 also holds ready split decode, wave 0 (pf_wait=0) runs SplitSpeculative
+        // so both ranks decode, then wave 1 (pf_wait=1) overlaps via HeteroSplit.
+        let mut both_decoding = hetero_props.clone();
+        both_decoding[0].split_decode = Some(SplitDecodeProposal {
+            lanes: 1,
+            width: 8,
+            drafts: 7,
+        });
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &both_decoding, false),
+            DpEpWaveDecision::SplitSpeculative {
+                batch_capacity: 1,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: wide_prop_1,
+                active_ranks: vec![true, true, false, false],
+            }
+        );
+        both_decoding[0].prefill_wait_waves = 1;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &both_decoding, false),
+            expected_hetero_split
+        );
+        let mut starved_split = hetero_props;
+        starved_split[1].decode_wait_waves = MAX_DECODE_WAIT_WAVES;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &starved_split, false),
+            expected_split
+        );
+    }
+
+    #[test]
+    fn underfilled_short_suffix_prefills_coalesce_with_bounded_wait_and_exact_exemptions() {
+        let mut manifest = dp_ep_manifest();
+        // Add a realistic packed prefill ladder (min shape = 4x512) plus a 16-lane split ladder.
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill4x512",
+            GraphKind::TerminalPrefill,
+            4,
+            512,
+            512,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill8x1024",
+            GraphKind::TerminalPrefill,
+            8,
+            1024,
+            1024,
+            0,
+        ));
+        let make_split = |name: &str, b: usize, p: usize, conf: usize| {
+            let mut g = graph(name, GraphKind::Speculative, b, 8, p, 7);
+            g.confidence_width = conf;
+            g
+        };
+        manifest
+            .graphs
+            .push(make_split("packed-proposal16x8-drafts7", 16, 16, 7));
+        manifest
+            .graphs
+            .push(make_split("packed-verify16x8-drafts7-tokens47", 16, 47, 0));
+        manifest
+            .graphs
+            .push(make_split("packed-verify16x8-drafts7-tokens128", 16, 128, 0));
+        let parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(&manifest, parallelism).unwrap();
+        assert_eq!(
+            catalog.min_packed_prefill_shape(CollectiveClass::FullMainOnly),
+            Some((4, 256))
+        );
+        // Remove the smaller 4x256 fixture graph from a second catalog so we test against 4x512 directly.
+        let mut manifest_512 = manifest.clone();
+        manifest_512
+            .graphs
+            .retain(|g| !(g.kind == GraphKind::TerminalPrefill && g.packed_token_capacity == 256));
+        for (i, g) in manifest_512.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(&manifest_512, parallelism).unwrap();
+        assert_eq!(
+            catalog.min_packed_prefill_shape(CollectiveClass::FullMainOnly),
+            Some((4, 512))
+        );
+        let pf128 = catalog
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::TerminalPrefill && !g.packed_prefill && g.token_capacity == 256)
+            .unwrap();
+        let pf4x512 = catalog
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::TerminalPrefill && g.packed_prefill && g.batch_capacity == 4 && g.packed_token_capacity == 512)
+            .unwrap();
+
+        let make_props = |lanes: usize, work_tokens: usize, packed: bool, pf_graph: usize, r0_decode: usize, pf_wait: usize| {
+            let mut props: Vec<DpEpRankProposal> = (0..4)
+                .map(|r| DpEpRankProposal {
+                    split_decode: (r > 0 || r0_decode > 0).then_some(SplitDecodeProposal {
+                        lanes: if r == 0 { r0_decode } else { 16 },
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    ..Default::default()
+                })
+                .collect();
+            props[0].prefill = Some(PrefillProposal {
+                graph_index: pf_graph,
+                lanes,
+                work_tokens,
+                packed,
+            });
+            props[0].prefill_wait_waves = pf_wait;
+            props
+        };
+
+        // 1. Under-filled 1-lane short suffix (31 tok <= 256) on a busy decoding rank (16 >= 4):
+        //    stays on SplitSpeculative for wait 0..MAX_UNDERFILLED_PREFILL_WAIT_WAVES-1,
+        //    then launches HeteroSplit deterministically at MAX_UNDERFILLED_PREFILL_WAIT_WAVES.
+        for wait in 0..MAX_UNDERFILLED_PREFILL_WAIT_WAVES {
+            let props = make_props(1, 31, false, pf128, 16, wait);
+            assert!(
+                matches!(
+                    decide_dp_ep_wave(&catalog, &props, false),
+                    DpEpWaveDecision::SplitSpeculative { .. }
+                ),
+                "wait={wait} should coalesce short suffix behind full-fleet decode"
+            );
+        }
+        let at_cap = make_props(1, 31, false, pf128, 16, MAX_UNDERFILLED_PREFILL_WAIT_WAVES);
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &at_cap, false),
+            DpEpWaveDecision::HeteroSplit { .. }
+        ));
+
+        // 2. MAX_DECODE_WAIT_WAVES still strictly preempts under-filled prefill even at cap.
+        let mut starved_decode = at_cap;
+        starved_decode[1].decode_wait_waves = MAX_DECODE_WAIT_WAVES;
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &starved_decode, false),
+            DpEpWaveDecision::SplitSpeculative { .. }
+        ));
+
+        // 3. Full packed batch (4 lanes == min_batch) launches immediately at wait=1.
+        let full_packed = make_props(4, 124, true, pf4x512, 16, 1);
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &full_packed, false),
+            DpEpWaveDecision::HeteroSplit { .. }
+        ));
+
+        // 4. Cold/longer prompt (> min_tokens / 2 = 256) launches immediately at wait=1.
+        let longer_prompt = make_props(1, 257, false, pf128, 16, 1);
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &longer_prompt, false),
+            DpEpWaveDecision::HeteroSplit { .. }
+        ));
+
+        // 5. Low concurrency (decode_lanes = 3 < min_batch = 4) launches immediately at wait=1.
+        let low_conc = make_props(1, 31, false, pf128, 3, 1);
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &low_conc, false),
+            DpEpWaveDecision::HeteroSplit { .. }
+        ));
+
+        // 6. Prefill owner with no decode work launches immediately at wait=0.
+        let no_decode_owner = make_props(1, 31, false, pf128, 0, 0);
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &no_decode_owner, false),
+            DpEpWaveDecision::HeteroSplit { .. }
+        ));
+
+        // 7. Bypass-starved rank launches immediately at wait=1.
+        let mut bypass_starved = make_props(1, 31, false, pf128, 16, 1);
+        bypass_starved[0].prefill_bypass_waves = MAX_PREFILL_BYPASS_WAVES;
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &bypass_starved, false),
+            DpEpWaveDecision::HeteroSplit { .. }
+        ));
+
+        // 8. Catalog without packed prefill graphs keeps normal wait=1 behavior.
+        let mut no_packed_manifest = manifest_512;
+        no_packed_manifest
+            .graphs
+            .retain(|g| !(g.kind.is_prefill() && g.batch_capacity >= 2 && g.packed_token_capacity > 0));
+        for (i, g) in no_packed_manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let no_packed_catalog = DpEpCatalog::from_manifest(&no_packed_manifest, parallelism).unwrap();
+        assert_eq!(
+            no_packed_catalog.min_packed_prefill_shape(CollectiveClass::FullMainOnly),
+            None
+        );
+        let no_packed_pf128 = no_packed_catalog
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::TerminalPrefill && g.token_capacity == 256)
+            .unwrap();
+        let no_packed_props = make_props(1, 31, false, no_packed_pf128, 16, 1);
+        assert!(matches!(
+            decide_dp_ep_wave(&no_packed_catalog, &no_packed_props, false),
+            DpEpWaveDecision::HeteroSplit { .. }
+        ));
+    }
+
+    #[test]
+    fn full_fleet_prefill_uses_one_to_one_cadence_and_preserves_coalescing_and_fairness() {
+        let mut manifest = dp_ep_manifest();
+        manifest.graphs.retain(|g| {
+            !(g.kind == GraphKind::TerminalPrefill && g.packed_token_capacity == 256)
+        });
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill4x512",
+            GraphKind::TerminalPrefill,
+            4,
+            512,
+            512,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill8x1024",
+            GraphKind::TerminalPrefill,
+            8,
+            1024,
+            1024,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill16x2048",
+            GraphKind::TerminalPrefill,
+            16,
+            2048,
+            2048,
+            0,
+        ));
+        let make_split = |name: &str, b: usize, p: usize, conf: usize| {
+            let mut g = graph(name, GraphKind::Speculative, b, 8, p, 7);
+            g.confidence_width = conf;
+            g
+        };
+        manifest
+            .graphs
+            .push(make_split("packed-proposal16x8-drafts7", 16, 16, 7));
+        manifest
+            .graphs
+            .push(make_split("packed-verify16x8-drafts7-tokens128", 16, 128, 0));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 4096,
+            ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let catalog = DpEpCatalog::from_manifest(&manifest, parallelism).unwrap();
+        let pf256 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill && !g.packed_prefill && g.token_capacity == 256
+            })
+            .unwrap();
+        let pf4x512 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill
+                    && g.packed_prefill
+                    && g.batch_capacity == 4
+                    && g.packed_token_capacity == 512
+            })
+            .unwrap();
+        let pf8x1024 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill
+                    && g.packed_prefill
+                    && g.batch_capacity == 8
+                    && g.packed_token_capacity == 1024
+            })
+            .unwrap();
+        let pf16x2048 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill
+                    && g.packed_prefill
+                    && g.batch_capacity == 16
+                    && g.packed_token_capacity == 2048
+            })
+            .unwrap();
+        let enc4096 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::Prefill
+                    && !g.packed_prefill
+                    && g.collective_class == CollectiveClass::EncoderOnly
+                    && g.token_capacity == 4096
+            })
+            .unwrap();
+
+        // 1. Homogeneous full-fleet packed prefill sustains strict 1:1 alternation with
+        //    SplitSpeculative (never falling back to 1:2) and honors MAX_DECODE_WAIT_WAVES.
+        let mut pf_wait = 0usize;
+        let mut dec_wait = 0usize;
+        let mut prefill_waves = 0usize;
+        let mut decode_waves = 0usize;
+        for _ in 0..20 {
+            let props: Vec<DpEpRankProposal> = (0..4)
+                .map(|_| DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: pf8x1024,
+                        lanes: 8,
+                        work_tokens: 248,
+                        packed: true,
+                    }),
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 16,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    prefill_wait_waves: pf_wait,
+                    decode_wait_waves: dec_wait,
+                    ..Default::default()
+                })
+                .collect();
+            match decide_dp_ep_wave(&catalog, &props, false) {
+                DpEpWaveDecision::Homogeneous { graph_index } if graph_index == pf8x1024 => {
+                    prefill_waves += 1;
+                    pf_wait = 0;
+                    dec_wait += 1;
+                }
+                DpEpWaveDecision::SplitSpeculative { .. } => {
+                    decode_waves += 1;
+                    pf_wait += 1;
+                    dec_wait = 0;
+                }
+                other => panic!("unexpected full-fleet homogeneous decision: {other:?}"),
+            }
+        }
+        assert_eq!(prefill_waves, 10);
+        assert_eq!(decode_waves, 10);
+
+        // Decode starvation guard strictly preempts even full-fleet packed prefill.
+        let starved_decode: Vec<DpEpRankProposal> = (0..4)
+            .map(|_| DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: pf8x1024,
+                    lanes: 8,
+                    work_tokens: 248,
+                    packed: true,
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 16,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                decode_wait_waves: MAX_DECODE_WAIT_WAVES,
+                ..Default::default()
+            })
+            .collect();
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &starved_decode, false),
+            DpEpWaveDecision::SplitSpeculative { .. }
+        ));
+
+        // 2. Heterogeneous full-fleet packed prefill (all 4 ranks execute Prefill) also uses
+        //    1:1 cadence (launches at wait=1).
+        let hetero_full: Vec<DpEpRankProposal> = (0..4)
+            .map(|r| DpEpRankProposal {
+                prefill: Some(if r < 2 {
+                    PrefillProposal {
+                        graph_index: pf8x1024,
+                        lanes: 8,
+                        work_tokens: 248,
+                        packed: true,
+                    }
+                } else {
+                    PrefillProposal {
+                        graph_index: pf4x512,
+                        lanes: 4,
+                        work_tokens: 124,
+                        packed: true,
+                    }
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 16,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill_wait_waves: 1,
+                ..Default::default()
+            })
+            .collect();
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &hetero_full, false),
+            DpEpWaveDecision::Hetero { ref actions, .. }
+                if actions.iter().all(|a| matches!(a, DpEpRankAction::Prefill { .. }))
+        ));
+
+        // 3. Homogeneous rescue over ep_hetero_recv_tokens (3x 16x2048 @ 1600 tok + 1x 8x1024
+        //    @ 400 tok -> total 5200 > 4096) still keeps all 4 ranks live on FullMainOnly packed
+        //    prefill and launches at wait=1.
+        let rescue_full: Vec<DpEpRankProposal> = (0..4)
+            .map(|r| DpEpRankProposal {
+                prefill: Some(if r < 3 {
+                    PrefillProposal {
+                        graph_index: pf16x2048,
+                        lanes: 16,
+                        work_tokens: 1600,
+                        packed: true,
+                    }
+                } else {
+                    PrefillProposal {
+                        graph_index: pf8x1024,
+                        lanes: 8,
+                        work_tokens: 400,
+                        packed: true,
+                    }
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 16,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill_wait_waves: 1,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &rescue_full, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: pf16x2048,
+            }
+        );
+
+        // 4. Full-fleet prefill where one rank has no decode work launches at wait=0 while
+        //    still yielding to decode when decode_wait_waves == MAX_DECODE_WAIT_WAVES.
+        let mut lacking_decode: Vec<DpEpRankProposal> = (0..4)
+            .map(|r| DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: pf8x1024,
+                    lanes: 8,
+                    work_tokens: 248,
+                    packed: true,
+                }),
+                split_decode: (r > 0).then_some(SplitDecodeProposal {
+                    lanes: 16,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill_wait_waves: 0,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &lacking_decode, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: pf8x1024,
+            }
+        );
+        lacking_decode[1].decode_wait_waves = MAX_DECODE_WAIT_WAVES;
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &lacking_decode, false),
+            DpEpWaveDecision::SplitSpeculative { .. }
+        ));
+
+        // 5. All 4 ranks holding under-filled short suffixes (1 lane, 31 tok) on busy decoding
+        //    ranks still coalesce up to MAX_UNDERFILLED_PREFILL_WAIT_WAVES.
+        for wait in 0..MAX_UNDERFILLED_PREFILL_WAIT_WAVES {
+            let underfilled_all: Vec<DpEpRankProposal> = (0..4)
+                .map(|_| DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: pf256,
+                        lanes: 1,
+                        work_tokens: 31,
+                        packed: false,
+                    }),
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 16,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    prefill_wait_waves: wait,
+                    ..Default::default()
+                })
+                .collect();
+            assert!(
+                matches!(
+                    decide_dp_ep_wave(&catalog, &underfilled_all, false),
+                    DpEpWaveDecision::SplitSpeculative { .. }
+                ),
+                "wait={wait} underfilled short suffix across all ranks must still coalesce"
+            );
+        }
+        let underfilled_at_cap: Vec<DpEpRankProposal> = (0..4)
+            .map(|_| DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: pf256,
+                    lanes: 1,
+                    work_tokens: 31,
+                    packed: false,
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 16,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill_wait_waves: MAX_UNDERFILLED_PREFILL_WAIT_WAVES,
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &underfilled_at_cap, false),
+            DpEpWaveDecision::Homogeneous { graph_index: pf256 }
+        );
+
+        // 6. Partial-fleet EncoderOnly prefill (rank 3 has no prefill -> ZeroLive) keeps the
+        //    2:1 decode-prioritized gate (waits until MAX_PREFILL_WAIT_WAVES).
+        let partial_encoder = |wait: usize| -> Vec<DpEpRankProposal> {
+            (0..4)
+                .map(|r| DpEpRankProposal {
+                    prefill: (r < 3).then_some(PrefillProposal {
+                        graph_index: enc4096,
+                        lanes: 1,
+                        work_tokens: 2048,
+                        packed: false,
+                    }),
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 16,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    prefill_wait_waves: wait,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &partial_encoder(1), false),
+            DpEpWaveDecision::SplitSpeculative { .. }
+        ));
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &partial_encoder(MAX_PREFILL_WAIT_WAVES), false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: enc4096,
+            }
+        );
+    }
+
+    #[test]
+    fn midpoint_barriers_agree_max_demand_broadcast_narrow_reject_duplicates_and_abort() {
+        let mut manifest = dp_ep_manifest();
+        let make_split = |name: &str, b: usize, p: usize, conf: usize| {
+            let mut g = graph(name, GraphKind::Speculative, b, 8, p, 7);
+            g.confidence_width = conf;
+            g
+        };
+        manifest
+            .graphs
+            .push(make_split("packed-proposal1x8-drafts7", 1, 1, 7));
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens2", 1, 2, 0));
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens4", 1, 4, 0));
+        manifest
+            .graphs
+            .push(make_split("packed-verify1x8-drafts7-tokens8", 1, 8, 0));
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-proposal1x8-drafts7", 1, 1, 7));
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-verify1x8-drafts7-tokens2", 1, 2, 0));
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-verify1x8-drafts7-tokens4", 1, 4, 0));
+        manifest
+            .graphs
+            .push(make_split("narrow-packed-verify1x8-drafts7-tokens8", 1, 8, 0));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let wide_ladder = catalog.split_ladder(false, 1, 8, 7).unwrap().clone();
+        let narrow_ladder = catalog.split_ladder(true, 1, 8, 7).unwrap().clone();
+
+        // 1a. Wide midpoint barrier (hetero eligible): each active rank keeps its tightest
+        //     verifier while idle rank 2 runs `zero_live_full_main` (`speculative1x1`).
+        let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+        let v2 = wide_ladder.verifiers[0];
+        let v4 = wide_ladder.verifiers[1];
+        let v8 = wide_ladder.verifiers[2];
+        let zero_idx = catalog.zero_live_full_main.unwrap();
+        let choices = [Some(v2), Some(v8), None, Some(v4)];
+        let handles: Vec<_> = (0..4)
+            .map(|r| {
+                let c = coord.clone();
+                let l = wide_ladder.clone();
+                let ch = choices[r];
+                std::thread::spawn(move || c.agree_split_verify(r, &l, ch).unwrap())
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            results,
+            vec![
+                DpEpSplitVerifyAction::Verify(v2),
+                DpEpSplitVerifyAction::Verify(v8),
+                DpEpSplitVerifyAction::ZeroLive {
+                    graph_index: zero_idx
+                },
+                DpEpSplitVerifyAction::Verify(v4),
+            ]
+        );
+
+        // 1b. Wide midpoint barrier enables hetero verification with default 4096 strip cap
+        //     when `ep_hetero_recv_tokens > 0` and `ep_max_local_tokens == 0`, and fails closed
+        //     to homogeneous max-demand verifier when `ep_hetero_recv_tokens == 0`.
+        let default_strip_catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let default_coord = Arc::new(DpEpCoordinator::new(default_strip_catalog));
+        let handles: Vec<_> = (0..4)
+            .map(|r| {
+                let c = default_coord.clone();
+                let l = wide_ladder.clone();
+                let ch = choices[r];
+                std::thread::spawn(move || c.agree_split_verify(r, &l, ch).unwrap())
+            })
+            .collect();
+        let default_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(default_results, results);
+
+        let homo_catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 0,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let homo_coord = Arc::new(DpEpCoordinator::new(homo_catalog));
+        let handles: Vec<_> = (0..4)
+            .map(|r| {
+                let c = homo_coord.clone();
+                let l = wide_ladder.clone();
+                let ch = choices[r];
+                std::thread::spawn(move || c.agree_split_verify(r, &l, ch).unwrap())
+            })
+            .collect();
+        let homo_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            homo_results,
+            vec![
+                DpEpSplitVerifyAction::Verify(v8),
+                DpEpSplitVerifyAction::Verify(v8),
+                DpEpSplitVerifyAction::ZeroLive {
+                    graph_index: v8.graph_index
+                },
+                DpEpSplitVerifyAction::Verify(v8),
+            ]
+        );
+
+        // 1c. Wide midpoint barrier charges 0 live tokens for ZeroLive idle rank 2:
+        //     2 + 8 + 0 + 4 = 14 fits inside `ep_hetero_recv_tokens = 14`, while 10 fails closed
+        //     to homogeneous max-demand verifier.
+        let exact_catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 14,
+                ep_max_local_tokens: 1024,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let exact_coord = Arc::new(DpEpCoordinator::new(exact_catalog));
+        let handles: Vec<_> = (0..4)
+            .map(|r| {
+                let c = exact_coord.clone();
+                let l = wide_ladder.clone();
+                let ch = choices[r];
+                std::thread::spawn(move || c.agree_split_verify(r, &l, ch).unwrap())
+            })
+            .collect();
+        let exact_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(exact_results, results);
+
+        let tight_catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 10,
+                ep_max_local_tokens: 1024,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let tight_coord = Arc::new(DpEpCoordinator::new(tight_catalog));
+        let handles: Vec<_> = (0..4)
+            .map(|r| {
+                let c = tight_coord.clone();
+                let l = wide_ladder.clone();
+                let ch = choices[r];
+                std::thread::spawn(move || c.agree_split_verify(r, &l, ch).unwrap())
+            })
+            .collect();
+        let tight_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            tight_results,
+            vec![
+                DpEpSplitVerifyAction::Verify(v8),
+                DpEpSplitVerifyAction::Verify(v8),
+                DpEpSplitVerifyAction::ZeroLive {
+                    graph_index: v8.graph_index
+                },
+                DpEpSplitVerifyAction::Verify(v8),
+            ]
+        );
+
+        // 2. Narrow midpoint barrier broadcasts rank 0's chosen verifier, lane_tokens, confidence,
+        //    and packed_grammar_drafts identically to all 4 ranks.
+        let chosen = narrow_ladder.verifiers[1];
+        assert_eq!(chosen.packed_token_capacity, 4);
+        let bundle = NarrowSplitVerifyAgreement {
+            entry: chosen,
+            lane_tokens: vec![4],
+            confidence: vec![vec![0.9; 7]],
+            packed_grammar_drafts: Some(vec![vec![10, 11, 12, 13, 14, 15, 16]]),
+        };
+        let handles: Vec<_> = (0..4)
+            .map(|r| {
+                let c = coord.clone();
+                let l = narrow_ladder.clone();
+                let b = (r == 0).then(|| bundle.clone());
+                std::thread::spawn(move || c.agree_narrow_split_verify(r, &l, b).unwrap())
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), bundle);
+        }
+
+        // 3. Duplicate rank arrival rejected on BOTH Wide and Narrow midpoint barriers.
+        {
+            let c1 = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c1_bg = c1.clone();
+            let wl = wide_ladder.clone();
+            let t0 = std::thread::spawn(move || c1_bg.agree_split_verify(0, &wl, Some(v2)));
+            while c1.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(c1.agree_split_verify(0, &wide_ladder, Some(v2)).is_err());
+            c1.abort("cleanup".into());
+            assert!(t0.join().unwrap().is_err());
+        }
+        {
+            let c2 = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c2_bg = c2.clone();
+            let nl = narrow_ladder.clone();
+            let b = bundle.clone();
+            let t0 = std::thread::spawn(move || {
+                c2_bg.agree_narrow_split_verify(0, &nl, Some(b))
+            });
+            while c2.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(
+                c2.agree_narrow_split_verify(0, &narrow_ladder, Some(bundle.clone()))
+                    .is_err()
+            );
+            c2.abort("cleanup".into());
+            assert!(t0.join().unwrap().is_err());
+        }
+
+        // 4. Invalid rank-0 narrow verifier choice (foreign wide verifier) aborts waiting peers.
+        {
+            let c3 = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c3_bg = c3.clone();
+            let nl = narrow_ladder.clone();
+            let t1 = std::thread::spawn(move || c3_bg.agree_narrow_split_verify(1, &nl, None));
+            while c3.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            let foreign = NarrowSplitVerifyAgreement {
+                entry: wide_ladder.verifiers[0],
+                lane_tokens: vec![2],
+                confidence: vec![vec![0.9; 7]],
+                packed_grammar_drafts: None,
+            };
+            assert!(
+                c3.agree_narrow_split_verify(0, &narrow_ladder, Some(foreign))
+                    .is_err()
+            );
+            assert!(t1.join().unwrap().is_err());
+            assert!(c3.is_aborted().is_some());
+        }
+
+        // 5. Invalid rank-0 lane_tokens (empty, zero, > batch_capacity, > width) abort waiting peers.
+        for bad_lanes in [vec![], vec![0], vec![1, 1], vec![9]] {
+            let c_bad = Arc::new(DpEpCoordinator::new(catalog.clone()));
+            let c_bad_bg = c_bad.clone();
+            let nl = narrow_ladder.clone();
+            let t1 = std::thread::spawn(move || c_bad_bg.agree_narrow_split_verify(1, &nl, None));
+            while c_bad.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            let invalid = NarrowSplitVerifyAgreement {
+                entry: chosen,
+                lane_tokens: bad_lanes,
+                confidence: vec![vec![0.9; 7]],
+                packed_grammar_drafts: None,
+            };
+            assert!(
+                c_bad
+                    .agree_narrow_split_verify(0, &narrow_ladder, Some(invalid))
+                    .is_err()
+            );
+            assert!(t1.join().unwrap().is_err());
+            assert!(c_bad.is_aborted().is_some());
+        }
+
+        // 6. Polarity mismatch (non-rank-0 supplying a choice) aborts waiting peers.
+        {
+            let c4 = Arc::new(DpEpCoordinator::new(catalog));
+            let c4_bg = c4.clone();
+            let nl = narrow_ladder.clone();
+            let b = bundle.clone();
+            let t0 = std::thread::spawn(move || {
+                c4_bg.agree_narrow_split_verify(0, &nl, Some(b))
+            });
+            while c4.state.lock().unwrap().midpoint_arrived < 1 {
+                std::thread::yield_now();
+            }
+            assert!(
+                c4.agree_narrow_split_verify(1, &narrow_ladder, Some(bundle))
+                    .is_err()
+            );
+            assert!(t0.join().unwrap().is_err());
+            assert!(c4.is_aborted().is_some());
+        }
+    }
+
+    fn split_c512_shaped_catalog(ep_hetero_recv_tokens: usize, ep_max_local_tokens: usize) -> DpEpCatalog {
+        let mut manifest = dp_ep_manifest();
+        // Add realistic packed prefills (FullMainOnly and EncoderOnly twins) and split ladders.
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill32x4096",
+            GraphKind::TerminalPrefill,
+            32,
+            4096,
+            4096,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "packed_prefill32x4096",
+            GraphKind::Prefill,
+            32,
+            4096,
+            4096,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "terminal_prefill3072",
+            GraphKind::TerminalPrefill,
+            1,
+            3072,
+            0,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "speculative128x1",
+            GraphKind::Speculative,
+            128,
+            1,
+            128,
+            0,
+        ));
+        let make_split = |name: &str, b: usize, p: usize, conf: usize| {
+            let mut g = graph(name, GraphKind::Speculative, b, 8, p, 7);
+            g.confidence_width = conf;
+            g
+        };
+        // B=16 ladder
+        manifest
+            .graphs
+            .push(make_split("packed-proposal16x8-drafts7", 16, 16, 7));
+        for p in [17, 28, 36, 47, 78, 128] {
+            manifest.graphs.push(make_split(
+                &format!("packed-verify16x8-drafts7-tokens{p}"),
+                16,
+                p,
+                0,
+            ));
+        }
+        // B=128 ladder
+        manifest
+            .graphs
+            .push(make_split("packed-proposal128x8-drafts7", 128, 128, 7));
+        for p in [129, 182, 257, 363, 512] {
+            manifest.graphs.push(make_split(
+                &format!("packed-verify128x8-drafts7-tokens{p}"),
+                128,
+                p,
+                0,
+            ));
+        }
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens,
+                ep_max_local_tokens,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn wave_election_live_token_budget_two_pass_and_homogeneous_rescue() {
+        // Omitted ep_max_local_tokens (0) with ep_hetero_recv_tokens = 8192 uses the 4096 default.
+        let catalog = split_c512_shaped_catalog(8192, 0);
+        let packed_fm = catalog
+            .graphs
+            .iter()
+            .position(|g| g.packed_prefill && g.batch_capacity == 32 && g.kind == GraphKind::TerminalPrefill)
+            .unwrap();
+        let pf_3072 = catalog
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::TerminalPrefill && g.token_capacity == 3072)
+            .unwrap();
+        let w1_128 = catalog
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 128 && g.token_capacity == 1)
+            .unwrap();
+        let prop_128 = catalog.split_ladder(false, 128, 8, 7).unwrap().proposal_graph;
+
+        // 1. Live-token budgeting: two 32x4096 packed prefills with 2500 live tokens each
+        //    (padded capacity sum = 8192) + two B=128 split decoders (512 + 512) = 6024 <= 8192
+        //    -> elects HeteroSplit with all 4 ranks live!
+        let live_budget_props = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_fm,
+                    lanes: 16,
+                    work_tokens: 2500,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_fm,
+                    lanes: 16,
+                    work_tokens: 2500,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 128,
+                    width: 8,
+                    drafts: 7,
+                }),
+                width_one_decode: Some(DecodeProposal {
+                    graph_index: w1_128,
+                    lanes: 128,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 128,
+                    width: 8,
+                    drafts: 7,
+                }),
+                width_one_decode: Some(DecodeProposal {
+                    graph_index: w1_128,
+                    lanes: 128,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &live_budget_props, false),
+            DpEpWaveDecision::HeteroSplit {
+                batch_capacity: 128,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: prop_128,
+                actions: vec![
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_fm,
+                        packed: true,
+                    },
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_fm,
+                        packed: true,
+                    },
+                    DpEpRankAction::SplitVerify { verify_budget: 512 },
+                    DpEpRankAction::SplitVerify { verify_budget: 512 },
+                ],
+            }
+        );
+
+        // 2. Homogeneous rescue: 3 ranks all want packed_fm with 3600 live tokens each
+        //    (10,800 > 8192). Parking Rank 2 would drop prefill to 7,200 < 10,800, so
+        //    homogeneous rescue launches packed_fm across all 3 ranks in one wave.
+        let burst_props = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_fm,
+                    lanes: 20,
+                    work_tokens: 3600,
+                    packed: true,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_fm,
+                    lanes: 20,
+                    work_tokens: 3600,
+                    packed: true,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_fm,
+                    lanes: 20,
+                    work_tokens: 3600,
+                    packed: true,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 128,
+                    width: 8,
+                    drafts: 7,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &burst_props, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: packed_fm
+            }
+        );
+
+        // 3. No false rescue when hetero clears MORE prefill than homogeneous:
+        //    Rank 0 (packed_fm, 4096) + Rank 1 (pf_3072, 3000) = 7096 >= homog(4096 + 2000 = 6096),
+        //    plus Ranks 2 and 3 ride as SplitVerify (512 + 512 = 1024; total = 8120 <= 8192).
+        let mixed_no_rescue = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_fm,
+                    lanes: 24,
+                    work_tokens: 4096,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: pf_3072,
+                    lanes: 1,
+                    work_tokens: 3000,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_fm,
+                    lanes: 10,
+                    work_tokens: 2000,
+                    packed: true,
+                }),
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 128,
+                    width: 8,
+                    drafts: 7,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 128,
+                    width: 8,
+                    drafts: 7,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &mixed_no_rescue, false),
+            DpEpWaveDecision::HeteroSplit {
+                batch_capacity: 128,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: prop_128,
+                actions: vec![
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_fm,
+                        packed: true,
+                    },
+                    DpEpRankAction::Prefill {
+                        graph_index: pf_3072,
+                        packed: false,
+                    },
+                    DpEpRankAction::SplitVerify { verify_budget: 512 },
+                    DpEpRankAction::SplitVerify { verify_budget: 512 },
+                ],
+            }
+        );
+
+        // 4. ZeroLive idle ranks charge 0 live tokens: 4096 + 256 + 0 + 0 = 4352 fits
+        //    strictly inside ep_hetero_recv_tokens = 4352.
+        let exact_zero = split_c512_shaped_catalog(4352, 0);
+        let zero_props = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_fm,
+                    lanes: 16,
+                    work_tokens: 4096,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 2, // terminal_prefill256
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&exact_zero, &zero_props, false),
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::FullMainOnly,
+                actions: vec![
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_fm,
+                        packed: true,
+                    },
+                    DpEpRankAction::Prefill {
+                        graph_index: 2,
+                        packed: false,
+                    },
+                    DpEpRankAction::ZeroLive { graph_index: 7 },
+                    DpEpRankAction::ZeroLive { graph_index: 7 },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn wave_election_hetero_split_fair_verify_budget_fallback_and_cadence() {
+        let catalog = split_c512_shaped_catalog(8192, 0);
+        let packed_fm = catalog
+            .graphs
+            .iter()
+            .position(|g| g.packed_prefill && g.batch_capacity == 32 && g.kind == GraphKind::TerminalPrefill)
+            .unwrap();
+        let w1_128 = catalog
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 128 && g.token_capacity == 1)
+            .unwrap();
+        let prop_16 = catalog.split_ladder(false, 16, 8, 7).unwrap().proposal_graph;
+        let prop_128 = catalog.split_ladder(false, 128, 8, 7).unwrap().proposal_graph;
+
+        // 1. Fair water-filling under tight remaining budget: 3800 + 3800 = 7600 leaves 592
+        //    for two B=128 split riders -> snaps evenly to [257, 257] (514 <= 592).
+        let tight_split = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_fm,
+                    lanes: 16,
+                    work_tokens: 3800,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_fm,
+                    lanes: 16,
+                    work_tokens: 3800,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 128,
+                    width: 8,
+                    drafts: 7,
+                }),
+                width_one_decode: Some(DecodeProposal {
+                    graph_index: w1_128,
+                    lanes: 128,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 128,
+                    width: 8,
+                    drafts: 7,
+                }),
+                width_one_decode: Some(DecodeProposal {
+                    graph_index: w1_128,
+                    lanes: 128,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &tight_split, false),
+            DpEpWaveDecision::HeteroSplit {
+                batch_capacity: 128,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: prop_128,
+                actions: vec![
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_fm,
+                        packed: true,
+                    },
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_fm,
+                        packed: true,
+                    },
+                    DpEpRankAction::SplitVerify { verify_budget: 257 },
+                    DpEpRankAction::SplitVerify { verify_budget: 257 },
+                ],
+            }
+        );
+
+        // 2. Graceful fallback to SpecWidthOne when remaining = 128 (< B=128 min rung 129):
+        //    uses 2:1 fairness (requires MAX_PREFILL_WAIT_WAVES) and falls back cleanly.
+        let mut w1_fallback = tight_split.clone();
+        w1_fallback[0].prefill.as_mut().unwrap().work_tokens = 4032;
+        w1_fallback[1].prefill.as_mut().unwrap().work_tokens = 4032; // remaining = 128
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &w1_fallback, false),
+            DpEpWaveDecision::SplitSpeculative { .. }
+        ));
+        w1_fallback[0].prefill_wait_waves = MAX_PREFILL_WAIT_WAVES;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &w1_fallback, false),
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::FullMainOnly,
+                actions: vec![
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_fm,
+                        packed: true,
+                    },
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_fm,
+                        packed: true,
+                    },
+                    DpEpRankAction::SpecWidthOne {
+                        graph_index: w1_128,
+                    },
+                    DpEpRankAction::ZeroLive { graph_index: 7 },
+                ],
+            }
+        );
+
+        // 3. Ladder tightening when remaining = 100 cannot cover B=128 (min 129) on Rank 2
+        //    but covers B=16 (min 17 -> rung 78 <= 100) on Rank 3.
+        let mut tighten_props = tight_split;
+        tighten_props[0].prefill.as_mut().unwrap().work_tokens = 4046;
+        tighten_props[1].prefill.as_mut().unwrap().work_tokens = 4046; // remaining = 100
+        tighten_props[3].split_decode.as_mut().unwrap().lanes = 16;
+        tighten_props[3].width_one_decode = None;
+        tighten_props[2].width_one_decode = None;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &tighten_props, false),
+            DpEpWaveDecision::HeteroSplit {
+                batch_capacity: 16,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: prop_16,
+                actions: vec![
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_fm,
+                        packed: true,
+                    },
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_fm,
+                        packed: true,
+                    },
+                    DpEpRankAction::ZeroLive { graph_index: 7 },
+                    DpEpRankAction::SplitVerify { verify_budget: 78 },
+                ],
+            }
+        );
+
+        // 4. 30-wave steady-state cadence: Rank 0 has continuous prefill + B=128 split decode,
+        //    Ranks 1..3 have continuous B=128 split decode -> exact 1:1 alternation
+        //    (15 SplitSpeculative : 15 HeteroSplit), 87.5% fleet width-8 decode utilization
+        //    (105/120 rank-waves), zero SpecWidthOne downgrades, bounded waits <= 1.
+        let mut pf_wait = 0usize;
+        let mut dec_wait = [0usize; 4];
+        let mut split_waves = 0usize;
+        let mut hetero_split_waves = 0usize;
+        let mut width8_rank_waves = 0usize;
+        let mut max_pf_wait = 0usize;
+        let mut max_dec_wait = 0usize;
+        for _ in 0..30 {
+            let props = vec![
+                DpEpRankProposal {
+                    prefill: Some(PrefillProposal {
+                        graph_index: packed_fm,
+                        lanes: 16,
+                        work_tokens: 4096,
+                        packed: true,
+                    }),
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 128,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: w1_128,
+                        lanes: 128,
+                    }),
+                    prefill_wait_waves: pf_wait,
+                    decode_wait_waves: dec_wait[0],
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 128,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: w1_128,
+                        lanes: 128,
+                    }),
+                    decode_wait_waves: dec_wait[1],
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 128,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: w1_128,
+                        lanes: 128,
+                    }),
+                    decode_wait_waves: dec_wait[2],
+                    ..Default::default()
+                },
+                DpEpRankProposal {
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 128,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    width_one_decode: Some(DecodeProposal {
+                        graph_index: w1_128,
+                        lanes: 128,
+                    }),
+                    decode_wait_waves: dec_wait[3],
+                    ..Default::default()
+                },
+            ];
+            match decide_dp_ep_wave(&catalog, &props, false) {
+                DpEpWaveDecision::SplitSpeculative { active_ranks, .. } => {
+                    assert_eq!(active_ranks, vec![true, true, true, true]);
+                    split_waves += 1;
+                    width8_rank_waves += 4;
+                    pf_wait += 1;
+                    max_pf_wait = max_pf_wait.max(pf_wait);
+                    dec_wait = [0; 4];
+                }
+                DpEpWaveDecision::HeteroSplit { actions, .. } => {
+                    assert!(matches!(actions[0], DpEpRankAction::Prefill { .. }));
+                    for r in 1..4 {
+                        assert_eq!(
+                            actions[r],
+                            DpEpRankAction::SplitVerify { verify_budget: 512 }
+                        );
+                    }
+                    hetero_split_waves += 1;
+                    width8_rank_waves += 3;
+                    pf_wait = 0;
+                    dec_wait[0] += 1;
+                    max_dec_wait = max_dec_wait.max(dec_wait[0]);
+                    dec_wait[1] = 0;
+                    dec_wait[2] = 0;
+                    dec_wait[3] = 0;
+                }
+                other => panic!("unexpected wave decision in C512 hetero-split cadence: {other:?}"),
+            }
+        }
+        assert_eq!(split_waves, 15);
+        assert_eq!(hetero_split_waves, 15);
+        assert_eq!(width8_rank_waves, 105);
+        assert!(max_pf_wait <= 1);
+        assert!(max_dec_wait <= 1);
+    }
+
+    #[test]
+    fn wave_election_dual_class_alt_prefill_and_bypass_anti_starvation() {
+        let catalog = split_c512_shaped_catalog(8192, 0);
+        let packed_enc = catalog
+            .graphs
+            .iter()
+            .position(|g| g.packed_prefill && g.batch_capacity == 32 && g.kind == GraphKind::Prefill)
+            .unwrap();
+        let prop_128 = catalog.split_ladder(false, 128, 8, 7).unwrap().proposal_graph;
+
+        // Rank 0 offers both FullMainOnly (terminal_prefill256) and alt_prefill EncoderOnly
+        // (prefill4096); Rank 1 offers EncoderOnly packed_prefill32x4096; Ranks 2..3 decode.
+        // Before bypass starvation, FullMainOnly overlap beats even packed EncoderOnly.
+        let mut props = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 2, // terminal_prefill256 (FullMainOnly)
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                alt_prefill: Some(PrefillProposal {
+                    graph_index: 3, // prefill4096 (EncoderOnly)
+                    lanes: 1,
+                    work_tokens: 2000,
+                    packed: false,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: packed_enc, // EncoderOnly packed
+                    lanes: 8,
+                    work_tokens: 3000,
+                    packed: true,
+                }),
+                prefill_wait_waves: MAX_PREFILL_WAIT_WAVES,
+                prefill_bypass_waves: 0,
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 128,
+                    width: 8,
+                    drafts: 7,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 128,
+                    width: 8,
+                    drafts: 7,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &props, false),
+            DpEpWaveDecision::HeteroSplit {
+                batch_capacity: 128,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: prop_128,
+                actions: vec![
+                    DpEpRankAction::Prefill {
+                        graph_index: 2,
+                        packed: false,
+                    },
+                    DpEpRankAction::ZeroLive { graph_index: 7 },
+                    DpEpRankAction::SplitVerify { verify_budget: 512 },
+                    DpEpRankAction::SplitVerify { verify_budget: 512 },
+                ],
+            }
+        );
+
+        // Once Rank 1 hits MAX_PREFILL_BYPASS_WAVES, EncoderOnly wins its guaranteed turn
+        // AND Rank 0 joins via alt_prefill (EncoderOnly prefill4096) in the same Hetero wave!
+        props[1].prefill_bypass_waves = MAX_PREFILL_BYPASS_WAVES;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &props, false),
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::EncoderOnly,
+                actions: vec![
+                    DpEpRankAction::Prefill {
+                        graph_index: 3,
+                        packed: false,
+                    },
+                    DpEpRankAction::Prefill {
+                        graph_index: packed_enc,
+                        packed: true,
+                    },
+                    DpEpRankAction::ZeroLive { graph_index: 1 },
+                    DpEpRankAction::ZeroLive { graph_index: 1 },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn wave_election_dense_decode_hetero_overlap_and_mixing() {
+        let manifest = ExecutionManifest {
+            abi_version: 6,
+            context: 1,
+            device: 0,
+            max_active: 16,
+            graphs: vec![
+                graph("init", GraphKind::Init, 1, 1, 0, 0),
+                graph("prefill256", GraphKind::Prefill, 1, 256, 0, 0),
+                graph("terminal_prefill256", GraphKind::TerminalPrefill, 1, 256, 0, 0),
+                graph("terminal_prefill4096", GraphKind::TerminalPrefill, 1, 4096, 0, 0),
+                graph("decode1", GraphKind::Decode, 1, 1, 0, 0),
+                graph("decode4", GraphKind::Decode, 4, 1, 0, 0),
+                graph("decode16", GraphKind::Decode, 16, 1, 0, 0),
+            ],
+            peer_copy_graphs: Vec::new(),
+            tuning_graphs: Vec::new(),
+            buffers: Vec::new(),
+            input_frame_bytes: 0,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            completion_token_capacity: 1,
+            cache: None,
+            collectives: None,
+            async_transfers: None,
+            engram: None,
+            offload: None,
+            persistent_workers: Vec::new(),
+        };
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+
+        // 1. Decode-only wave mixes per-rank Decode widths heterogeneously (decode16 + decode4
+        //    + ZeroLive decode1).
+        let decode_only = vec![
+            DpEpRankProposal {
+                decode: Some(DecodeProposal {
+                    graph_index: 6,
+                    lanes: 16,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                decode: Some(DecodeProposal {
+                    graph_index: 5,
+                    lanes: 4,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+            DpEpRankProposal::default(),
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &decode_only, false),
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::FullMainOnly,
+                actions: vec![
+                    DpEpRankAction::Decode { graph_index: 6 },
+                    DpEpRankAction::Decode { graph_index: 5 },
+                    DpEpRankAction::ZeroLive { graph_index: 4 },
+                    DpEpRankAction::ZeroLive { graph_index: 4 },
+                ],
+            }
+        );
+
+        // 2. FullMainOnly prefill overlaps live dense Decode on wave 0 when prefill owner
+        //    has no decode work of its own.
+        let prefill_and_dense = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: 3, // terminal_prefill4096
+                    lanes: 1,
+                    work_tokens: 4096,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                decode: Some(DecodeProposal {
+                    graph_index: 6,
+                    lanes: 16,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                decode: Some(DecodeProposal {
+                    graph_index: 5,
+                    lanes: 4,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal::default(),
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &prefill_and_dense, false),
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::FullMainOnly,
+                actions: vec![
+                    DpEpRankAction::Prefill {
+                        graph_index: 3,
+                        packed: false,
+                    },
+                    DpEpRankAction::Decode { graph_index: 6 },
+                    DpEpRankAction::Decode { graph_index: 5 },
+                    DpEpRankAction::ZeroLive { graph_index: 4 },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn coordinator_agree_hetero_split_phase2_synchronizes_and_aborts_cleanly() {
+        let catalog = split_c512_shaped_catalog(8192, 0);
+        let coord = Arc::new(DpEpCoordinator::new(catalog.clone()));
+
+        // 1. Two back-to-back 4-rank synchronizations succeed cleanly.
+        for _ in 0..2 {
+            let handles: Vec<_> = (0..4)
+                .map(|r| {
+                    let c = coord.clone();
+                    std::thread::spawn(move || c.agree_hetero_split_phase2(r).unwrap())
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
+
+        // 2. Duplicate arrival rejected, and abort wakes waiting peers without deadlock.
+        let c_dup = Arc::new(DpEpCoordinator::new(catalog));
+        let c_bg = c_dup.clone();
+        let t0 = std::thread::spawn(move || c_bg.agree_hetero_split_phase2(0));
+        while c_dup.state.lock().unwrap().midpoint_arrived < 1 {
+            std::thread::yield_now();
+        }
+        assert!(c_dup.agree_hetero_split_phase2(0).is_err());
+        c_dup.abort("phase1 fault".into());
+        assert!(t0.join().unwrap().is_err());
+        assert!(c_dup.agree_hetero_split_phase2(1).is_err());
+    }
+
+    #[test]
+    fn dp_ep_split_world_controller_probes_elects_fleet_optimum_and_refreshes() {
+        let packeds_slice = [65usize, 182, 305, 512];
+        let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        packeds[..4].copy_from_slice(&packeds_slice);
+        // Synthetic per-rank marginal token gains across rungs [65, 182, 305, 512]:
+        //   P=65  -> E=65
+        //   P=182 -> E=145 (+80)
+        //   P=305 -> E=175 (+30 over 182, +110 over 65)
+        //   P=512 -> E=190 (+15 over 305, +45 over 182, +125 over 65)
+        let mut expected_at = [0.0f64; MAX_DP_EP_SPLIT_RUNGS];
+        expected_at[..4].copy_from_slice(&[65.0, 145.0, 175.0, 190.0]);
+        let mut delta_e = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
+        for u in 0..4 {
+            for v in (u + 1)..4 {
+                delta_e[dp_ep_split_pair_index(u, v)] = expected_at[v] - expected_at[u];
+            }
+        }
+        let rank_bid = DpEpSplitMidpointBid {
+            eligible: true,
+            batch: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            max_packed: 512,
+            submitted_lanes: 64,
+            total_ceiling: 512,
+            first_draft_floor: 128,
+            rung_count: 4,
+            packeds,
+            expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
+            delta_e,
+        };
+        let bids = vec![rank_bid; 4];
+        let wall_us_for = |packed: usize| -> u64 {
+            match packed {
+                65 => 95_000,
+                182 => 105_000,
+                305 => 170_000,
+                _ => 240_000,
+            }
+        };
+        let emitted_for = |packed: usize| -> usize {
+            match packed {
+                65 => 65,
+                182 => 145,
+                305 => 175,
+                _ => 190,
+            }
+        };
+
+        let mut ctrl = DpEpSplitWorldController::new(4);
+        let mut probed = Vec::new();
+        let mut step = 1u64;
+        // 3 eligible rungs >= first_draft_floor (182, 305, 512) * 2 probe samples = 6 active
+        // probes, widest-to-narrowest (P=65 < first_draft_floor=128 is skipped).
+        for _ in 0..(3 * SPLIT_COST_PROBE_SAMPLES) {
+            let elected = ctrl.elect(&bids, step);
+            probed.push(elected);
+            for rank in 0..4 {
+                ctrl.record_outcome(
+                    rank,
+                    DpEpSplitRankOutcome {
+                        wave_step: step,
+                        batch: 64,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: elected,
+                        submitted_lanes: 64,
+                        emitted_tokens: emitted_for(elected),
+                        wall_us: wall_us_for(elected),
+                        steady: true,
+                    },
+                );
+            }
+            step += 1;
+        }
+        assert_eq!(probed, vec![512, 512, 305, 305, 182, 182]);
+
+        // Steady state: P=182 yields 4*145 / 0.105s = 5,524 tok/s, beating P=305 (4,118 tok/s),
+        // P=512 (3,167 tok/s), and P=65 (2,737 tok/s).
+        let elected_steady = ctrl.elect(&bids, step);
+        assert_eq!(elected_steady, 182);
+        for rank in 0..4 {
+            ctrl.record_outcome(
+                rank,
+                DpEpSplitRankOutcome {
+                    wave_step: step,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: elected_steady,
+                    submitted_lanes: 64,
+                    emitted_tokens: emitted_for(elected_steady),
+                    wall_us: wall_us_for(elected_steady),
+                    steady: true,
+                },
+            );
+        }
+
+        // Advancing 64+ steps triggers a single periodic refresh of the stalest rung, then
+        // resumes electing P=182.
+        let mut saw_refresh = false;
+        for _ in 0..70 {
+            step += 1;
+            let elected = ctrl.elect(&bids, step);
+            if elected != 182 {
+                saw_refresh = true;
+            }
+            for rank in 0..4 {
+                ctrl.record_outcome(
+                    rank,
+                    DpEpSplitRankOutcome {
+                        wave_step: step,
+                        batch: 64,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: elected,
+                        submitted_lanes: 64,
+                        emitted_tokens: emitted_for(elected),
+                        wall_us: wall_us_for(elected),
+                        steady: true,
+                    },
+                );
+            }
+        }
+        assert!(saw_refresh, "controller must periodically refresh stale rung timings");
+        assert_eq!(ctrl.elect(&bids, step + 1), 182);
+
+        // A different (token_capacity, draft_tokens) ladder with the same batch must stay
+        // isolated and start probing widest-first instead of reusing the (8, 7) calibration.
+        let mut alt_bids = bids.clone();
+        for b in &mut alt_bids {
+            b.token_capacity = 4;
+            b.draft_tokens = 3;
+        }
+        assert_eq!(ctrl.elect(&alt_bids, step + 2), 512);
+    }
+
+    #[test]
+    fn dominated_rung_backs_off_refresh_causally_and_resets_on_regime_shift() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        packeds[..2].copy_from_slice(&[129, 256]);
+        let mut delta_e = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
+        // P=129 -> P=256 yields +100 extra tokens per rank (+400 fleet) for +10ms -> P=256 wins.
+        delta_e[dp_ep_split_pair_index(0, 1)] = 100.0;
+        let bid = DpEpSplitMidpointBid {
+            eligible: true,
+            batch: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            max_packed: 256,
+            submitted_lanes: 64,
+            total_ceiling: 512,
+            first_draft_floor: 128,
+            rung_count: 2,
+            packeds,
+            expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
+            delta_e,
+        };
+        let bids = vec![bid; 4];
+
+        let mut step = 1u64;
+        for &(p, emitted, wall) in &[(129usize, 110usize, 80_000u64), (256, 210, 90_000)] {
+            for _ in 0..SPLIT_COST_PROBE_SAMPLES {
+                for rank in 0..4 {
+                    world.record_outcome(
+                        rank,
+                        DpEpSplitRankOutcome {
+                            wave_step: step,
+                            batch: 64,
+                            token_capacity: 8,
+                            draft_tokens: 7,
+                            packed: p,
+                            submitted_lanes: 64,
+                            emitted_tokens: emitted,
+                            wall_us: wall,
+                            steady: true,
+                        },
+                    );
+                }
+                step += 1;
+            }
+        }
+
+        // Steps 1..63 exploit P=256; step 64 fires the first periodic refresh on P=129.
+        for s in 1..SPLIT_REFRESH_INTERVAL_STEPS {
+            assert_eq!(world.elect(&bids, s), 256);
+        }
+        assert_eq!(world.elect(&bids, SPLIT_REFRESH_INTERVAL_STEPS), 129);
+
+        // Record dominated steady outcome for P=129 (110/80ms << 0.85 * 210/90ms).
+        for rank in 0..4 {
+            world.record_outcome(
+                rank,
+                DpEpSplitRankOutcome {
+                    wave_step: 200,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: 129,
+                    submitted_lanes: 64,
+                    emitted_tokens: 110,
+                    wall_us: 80_000,
+                    steady: true,
+                },
+            );
+        }
+
+        // Next 64 steps (65..=128) must NOT re-probe P=129 (backed off to 128 steps), and the
+        // 64-step tick at step 128 must reset steps_since_refresh to 0.
+        for s in (SPLIT_REFRESH_INTERVAL_STEPS + 1)..=(SPLIT_REFRESH_INTERVAL_STEPS * 2) {
+            assert_eq!(
+                world.elect(&bids, s),
+                256,
+                "dominated rung must back off at step {s}"
+            );
+        }
+        assert_eq!(
+            world.steps_since_refresh.get(&(64, 8, 7, 4)).copied(),
+            Some(0),
+            "refresh counter must reset on the 64-step tick even when all rungs are backed off"
+        );
+
+        // At step 64 + 128 = 192, P=129 becomes due again and refreshes causally.
+        for s in (SPLIT_REFRESH_INTERVAL_STEPS * 2 + 1)..(SPLIT_REFRESH_INTERVAL_STEPS * 3) {
+            assert_eq!(world.elect(&bids, s), 256);
+        }
+        assert_eq!(world.elect(&bids, SPLIT_REFRESH_INTERVAL_STEPS * 3), 129);
+
+        // Regime shift: if P=256 slows down so P=129 is no longer dominated, backoff resets
+        // immediately and P=129 refreshes after SPLIT_REFRESH_INTERVAL_STEPS (64).
+        for s in 0..40u64 {
+            for rank in 0..4 {
+                world.record_outcome(
+                    rank,
+                    DpEpSplitRankOutcome {
+                        wave_step: 400 + s,
+                        batch: 64,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: 256,
+                        submitted_lanes: 64,
+                        emitted_tokens: 100,
+                        wall_us: 120_000,
+                        steady: true,
+                    },
+                );
+            }
+        }
+        let next_step = SPLIT_REFRESH_INTERVAL_STEPS * 4;
+        for s in (SPLIT_REFRESH_INTERVAL_STEPS * 3 + 1)..next_step {
+            let _ = world.elect(&bids, s);
+        }
+        assert_eq!(world.elect(&bids, next_step), 129);
+    }
+
+    #[test]
+    fn dinkelbach_exploitation_never_increments_backoff_and_does_not_starve_stale_sibling() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        packeds[..3].copy_from_slice(&[47, 78, 128]);
+        let mut step = 1u64;
+        for &(p, emitted, wall) in &[
+            (47usize, 24usize, 20_500u64),
+            (78, 52, 25_000),
+            (128, 90, 33_000),
+        ] {
+            for _ in 0..SPLIT_COST_PROBE_SAMPLES {
+                for rank in 0..4 {
+                    world.record_outcome(
+                        rank,
+                        DpEpSplitRankOutcome {
+                            wave_step: step,
+                            batch: 16,
+                            token_capacity: 8,
+                            draft_tokens: 7,
+                            packed: p,
+                            submitted_lanes: 16,
+                            emitted_tokens: emitted,
+                            wall_us: wall,
+                            steady: true,
+                        },
+                    );
+                }
+                step += 1;
+            }
+        }
+        let mut high_delta = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
+        high_delta[dp_ep_split_pair_index(0, 1)] = 30.0;
+        high_delta[dp_ep_split_pair_index(0, 2)] = 70.0;
+        high_delta[dp_ep_split_pair_index(1, 2)] = 40.0;
+        let high_bids = vec![
+            DpEpSplitMidpointBid {
+                eligible: true,
+                batch: 16,
+                token_capacity: 8,
+                draft_tokens: 7,
+                max_packed: 128,
+                submitted_lanes: 16,
+                total_ceiling: 128,
+                first_draft_floor: 32,
+                rung_count: 3,
+                packeds,
+                expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
+                delta_e: high_delta,
+            };
+            4
+        ];
+        let low_bids = vec![
+            DpEpSplitMidpointBid {
+                eligible: true,
+                batch: 16,
+                token_capacity: 8,
+                draft_tokens: 7,
+                max_packed: 128,
+                submitted_lanes: 16,
+                total_ceiling: 128,
+                first_draft_floor: 32,
+                rung_count: 3,
+                packeds,
+                expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
+                delta_e: [0.0; MAX_DP_EP_SPLIT_PAIRS],
+            };
+            4
+        ];
+
+        // Repeated low-confidence Dinkelbach exploitation on P=47 must NEVER bump its refresh
+        // backoff shift, even though low-confidence P=47 emits at < 0.85x of P=128's rate.
+        for s in 1..=10u64 {
+            assert_eq!(world.elect(&low_bids, s), 47);
+            for rank in 0..4 {
+                world.record_outcome(
+                    rank,
+                    DpEpSplitRankOutcome {
+                        wave_step: 100 + s,
+                        batch: 16,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: 47,
+                        submitted_lanes: 16,
+                        emitted_tokens: 24,
+                        wall_us: 20_500,
+                        steady: true,
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            world.rungs[&(16, 8, 7, 47, 4)].refresh_backoff_shift,
+            0,
+            "Dinkelbach exploitation must never increment refresh_backoff_shift"
+        );
+
+        // When P=47 is the stalest rung overall (last = 1) and backed off (shift = 2, interval =
+        // 256), a due un-backed-off sibling P=78 (last = 5, age >= 64) must still be refreshed.
+        world
+            .rungs
+            .get_mut(&(16, 8, 7, 47, 4))
+            .unwrap()
+            .refresh_backoff_shift = 2;
+        world
+            .rungs
+            .get_mut(&(16, 8, 7, 47, 4))
+            .unwrap()
+            .last_used_step = 1;
+        world
+            .rungs
+            .get_mut(&(16, 8, 7, 78, 4))
+            .unwrap()
+            .last_used_step = 5;
+        world.steps_since_refresh.clear();
+        for s in 11..(11 + SPLIT_REFRESH_INTERVAL_STEPS - 1) {
+            assert_eq!(world.elect(&high_bids, s), 128);
+        }
+        let tick_step = 11 + SPLIT_REFRESH_INTERVAL_STEPS - 1;
+        assert_eq!(
+            world.elect(&high_bids, tick_step),
+            78,
+            "backed-off stalest P=47 must not starve due sibling P=78"
+        );
+
+        // If P=47 is still backed off (age < 256) and P=78 is fresh (age < 64), the next 64-step
+        // tick must NOT falsely probe active P=128 or fresh P=78.
+        world
+            .rungs
+            .get_mut(&(16, 8, 7, 78, 4))
+            .unwrap()
+            .last_used_step = tick_step + 40;
+        for s in (tick_step + 1)..=(tick_step + SPLIT_REFRESH_INTERVAL_STEPS) {
+            assert_eq!(
+                world.elect(&high_bids, s),
+                128,
+                "backed-off P=47 must not force a probe on fresh siblings at step {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn agree_split_verify_causal_synchronizes_active_and_idle_ranks() {
+        let mut manifest = dp_ep_manifest();
+        let mut proposal = graph(
+            "packed-proposal4x8-drafts7",
+            GraphKind::Speculative,
+            4,
+            8,
+            4,
+            7,
+        );
+        proposal.confidence_width = 7;
+        manifest.graphs.push(proposal);
+        manifest.graphs.push(graph(
+            "packed-verify4x8-drafts7-tokens8",
+            GraphKind::Speculative,
+            4,
+            8,
+            8,
+            7,
+        ));
+        manifest.graphs.push(graph(
+            "packed-verify4x8-drafts7-tokens32",
+            GraphKind::Speculative,
+            4,
+            8,
+            32,
+            7,
+        ));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 1024,
+                ep_max_local_tokens: 1024,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let ladder = catalog.split_ladder(false, 4, 8, 7).unwrap().clone();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+
+        let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        packeds[..2].copy_from_slice(&[8, 32]);
+        let active_bid = DpEpSplitMidpointBid {
+            eligible: true,
+            batch: 4,
+            token_capacity: 8,
+            draft_tokens: 7,
+            max_packed: 32,
+            submitted_lanes: 4,
+            total_ceiling: 32,
+            first_draft_floor: 8,
+            rung_count: 2,
+            packeds,
+            expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
+            delta_e: [0.0; MAX_DP_EP_SPLIT_PAIRS],
+        };
+
+        let mut handles = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let l = ladder.clone();
+            let bid = if rank < 3 {
+                active_bid.clone()
+            } else {
+                DpEpSplitMidpointBid::idle(4, 8, 7, 32)
+            };
+            handles.push(std::thread::spawn(move || {
+                c.agree_split_verify_causal(rank, &l, bid)
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        let wave_step = results[0].0;
+        let agreed_packed = results[0].1;
+        assert_eq!(agreed_packed, 32);
+        for (rank, &(step, packed, action)) in results.iter().enumerate() {
+            assert_eq!(step, wave_step);
+            assert_eq!(packed, agreed_packed);
+            if rank < 3 {
+                assert!(matches!(action, DpEpSplitVerifyAction::Verify(e) if e.packed_token_capacity == 32));
+            } else {
+                assert!(matches!(action, DpEpSplitVerifyAction::ZeroLive { .. }));
+            }
+        }
+
+        // Fallback bids (e.g. > MAX_DP_EP_SPLIT_RUNGS verifiers) must preserve submitted_lanes > 0
+        // so active ranks receive Verify(max_packed) rather than ZeroLive abort mismatch.
+        let mut fb_handles = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let l = ladder.clone();
+            let bid = if rank < 3 {
+                DpEpSplitMidpointBid::fallback(4, 8, 7, 32, 4)
+            } else {
+                DpEpSplitMidpointBid::idle(4, 8, 7, 32)
+            };
+            fb_handles.push(std::thread::spawn(move || {
+                c.agree_split_verify_causal(rank, &l, bid)
+            }));
+        }
+        let fb_results: Vec<_> = fb_handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect();
+        for (rank, &(_, packed, action)) in fb_results.iter().enumerate() {
+            assert_eq!(packed, 32);
+            if rank < 3 {
+                assert!(matches!(action, DpEpSplitVerifyAction::Verify(e) if e.packed_token_capacity == 32));
+            } else {
+                assert!(matches!(action, DpEpSplitVerifyAction::ZeroLive { .. }));
+            }
+        }
+    }
+
+    #[test]
+    fn full_fleet_saturated_packed_prefill_promotes_to_homogeneous_winner() {
+        let mut manifest = dp_ep_manifest();
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill16x2048",
+            GraphKind::TerminalPrefill,
+            16,
+            2048,
+            2048,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "terminal_packed_prefill32x4096",
+            GraphKind::TerminalPrefill,
+            32,
+            4096,
+            4096,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "packed_prefill16x2048",
+            GraphKind::Prefill,
+            16,
+            2048,
+            2048,
+            0,
+        ));
+        manifest
+            .graphs
+            .push(graph("decode4", GraphKind::Decode, 4, 1, 0, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 4096,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let tp16 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_packed_prefill16x2048")
+            .unwrap();
+        let tp32 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_packed_prefill32x4096")
+            .unwrap();
+        let p16 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "packed_prefill16x2048")
+            .unwrap();
+        let single_tp = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_prefill256")
+            .unwrap();
+        let decode_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Decode)
+            .unwrap();
+
+        // 1. Rank 0 proposes 32x4096 while ranks 1..3 are batch-saturated on 16x2048 (16/16 lanes):
+        //    must promote to Homogeneous(32x4096) so every rank drains 32 lanes in lockstep.
+        let saturated_mixed = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp32,
+                    lanes: 32,
+                    work_tokens: 992,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 496,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 496,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 496,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &saturated_mixed, false),
+            DpEpWaveDecision::Homogeneous { graph_index: tp32 },
+            "full-fleet saturated narrower packed peers must promote to Homogeneous winner"
+        );
+
+        // 2. Unsaturated narrower peers (6/16 lanes, < 2048 tokens) stay Hetero to avoid
+        //    padding small tails into 32x4096 when no extra lanes can be retired.
+        let unsaturated_mixed = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp32,
+                    lanes: 32,
+                    work_tokens: 992,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 6,
+                    work_tokens: 186,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 6,
+                    work_tokens: 186,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 6,
+                    work_tokens: 186,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &unsaturated_mixed, false),
+            DpEpWaveDecision::Hetero { .. }
+        ));
+
+        // 3. Partial fleet (rank 3 decoding) must stay Hetero so the decode rider is preserved.
+        let mut with_decode_rider = saturated_mixed.clone();
+        with_decode_rider[3] = DpEpRankProposal {
+            decode: Some(DecodeProposal {
+                graph_index: decode_idx,
+                lanes: 4,
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &with_decode_rider, false),
+            DpEpWaveDecision::Hetero { ref actions, .. }
+                if matches!(actions[3], DpEpRankAction::Decode { .. })
+        ));
+
+        // 4. Mixed GraphKind (TerminalPrefill winner + non-terminal Prefill peer) stays Hetero.
+        let mut mixed_kind = saturated_mixed.clone();
+        mixed_kind[3].prefill = Some(PrefillProposal {
+            graph_index: p16,
+            lanes: 16,
+            work_tokens: 512,
+            packed: true,
+        });
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &mixed_kind, false),
+            DpEpWaveDecision::Hetero { .. }
+        ));
+
+        // 5. Non-packed single-lane peer (e.g. vision or prompt_logprobs) stays Hetero.
+        let mut with_single = saturated_mixed.clone();
+        with_single[3].prefill = Some(PrefillProposal {
+            graph_index: single_tp,
+            lanes: 1,
+            work_tokens: 31,
+            packed: false,
+        });
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &with_single, false),
+            DpEpWaveDecision::Hetero { .. }
+        ));
+
+        // 6. Narrower winner (16x2048 with higher work_tokens than 32x4096 peer) never downgrades.
+        let narrower_winner = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 1600,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp32,
+                    lanes: 32,
+                    work_tokens: 992,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 496,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 16,
+                    work_tokens: 496,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert!(matches!(
+            decide_dp_ep_wave(&catalog, &narrower_winner, false),
+            DpEpWaveDecision::Hetero { .. }
+        ));
+
+        // 7. Parked narrower packed peer exceeding ep_hetero_recv_tokens (4096) promotes to
+        //    Homogeneous(32x4096) so all 4 ranks execute instead of parking rank 3.
+        let parked_narrower = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp32,
+                    lanes: 32,
+                    work_tokens: 2000,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 10,
+                    work_tokens: 1000,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 10,
+                    work_tokens: 1000,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: tp16,
+                    lanes: 10,
+                    work_tokens: 1000,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &parked_narrower, false),
+            DpEpWaveDecision::Homogeneous { graph_index: tp32 },
+            "full-fleet packed wave with narrower peer parked by ep_hetero_recv_tokens must promote to Homogeneous"
+        );
+    }
+
+    #[test]
+    fn wave_election_dual_class_all_ranks_breaks_encoder_only_starvation() {
+        let catalog = split_c512_shaped_catalog(8192, 0);
+        let tp32 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.packed_prefill
+                    && g.batch_capacity == 32
+                    && g.kind == GraphKind::TerminalPrefill
+            })
+            .unwrap();
+        let enc32 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.packed_prefill && g.batch_capacity == 32 && g.kind == GraphKind::Prefill
+            })
+            .unwrap();
+
+        // All 4 ranks simultaneously carry active decode, FullMainOnly packed prefill
+        // (primary, bypass=0), and EncoderOnly packed prefill (alt_prefill).
+        let make_props = |alt_bypass: usize| -> Vec<DpEpRankProposal> {
+            (0..4)
+                .map(|_| DpEpRankProposal {
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 64,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    prefill: Some(PrefillProposal {
+                        graph_index: tp32,
+                        lanes: 8,
+                        work_tokens: 1024,
+                        packed: true,
+                    }),
+                    alt_prefill: Some(PrefillProposal {
+                        graph_index: enc32,
+                        lanes: 4,
+                        work_tokens: 2048,
+                        packed: true,
+                    }),
+                    prefill_wait_waves: 1,
+                    prefill_bypass_waves: 0,
+                    alt_prefill_bypass_waves: alt_bypass,
+                    decode_wait_waves: 0,
+                    ..Default::default()
+                })
+                .collect()
+        };
+
+        // Below MAX_PREFILL_BYPASS_WAVES, FullMainOnly wins as usual.
+        let before = decide_dp_ep_wave(&catalog, &make_props(MAX_PREFILL_BYPASS_WAVES - 1), false);
+        let is_full_main = match &before {
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::FullMainOnly,
+                ..
+            } => true,
+            DpEpWaveDecision::Homogeneous { graph_index } => *graph_index == tp32,
+            _ => false,
+        };
+        assert!(
+            is_full_main,
+            "expected FullMainOnly before alt_prefill bypass threshold, got {before:?}"
+        );
+
+        // Once alt_prefill_bypass_waves hits MAX_PREFILL_BYPASS_WAVES on dual-class ranks,
+        // EncoderOnly wins cleanly without poisoning full_main_bypass_starved and launches a
+        // full-fleet EncoderOnly wave on all 4 ranks.
+        let after = decide_dp_ep_wave(&catalog, &make_props(MAX_PREFILL_BYPASS_WAVES), false);
+        let is_full_encoder = match &after {
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::EncoderOnly,
+                actions,
+            } => actions
+                .iter()
+                .all(|a| matches!(a, DpEpRankAction::Prefill { .. })),
+            DpEpWaveDecision::Homogeneous { graph_index } => *graph_index == enc32,
+            _ => false,
+        };
+        assert!(
+            is_full_encoder,
+            "expected full-fleet EncoderOnly wave once alt_prefill is bypass-starved, got {after:?}"
+        );
+
+        // Underfilled short FullMainOnly arrivals must not defer a bypass-starved alt_prefill.
+        let underfilled_with_starved_alt: Vec<DpEpRankProposal> = (0..4)
+            .map(|_| DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 64,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill: Some(PrefillProposal {
+                    graph_index: 2, // single terminal_prefill256 (underfilled)
+                    lanes: 1,
+                    work_tokens: 128,
+                    packed: false,
+                }),
+                alt_prefill: Some(PrefillProposal {
+                    graph_index: 3, // EncoderOnly prefill4096
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                prefill_wait_waves: 1,
+                prefill_bypass_waves: 0,
+                alt_prefill_bypass_waves: MAX_PREFILL_BYPASS_WAVES,
+                ..Default::default()
+            })
+            .collect();
+        assert!(
+            !all_waiting_prefills_underfilled(&catalog, &underfilled_with_starved_alt),
+            "bypass-starved alt_prefill must prevent underfilled micro-wave deferral"
+        );
+    }
+
+    #[test]
+    fn causal_rung_yield_calibration_promotes_underpredicted_395v_and_stops_before_512v() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let packeds = [182usize, 305, 395, 512];
+
+        // Model predicts `[167, 235, 255, 295]` tok/rank (raw delta 305->395 = 20/rank = 80 fleet,
+        // below lambda * dt ~= 113), while realized execution delivers `[167, 236, 288, 286]`
+        // tok/rank at `[113.6, 157.9, 176.8, 196.0] ms` (395v is throughput-optimal, 512v saturates).
+        let make_bid = || {
+            let mut b = DpEpSplitMidpointBid::idle(64, 8, 7, 512);
+            b.submitted_lanes = 60;
+            b.total_ceiling = 480;
+            b.first_draft_floor = 120;
+            b.rung_count = 4;
+            b.packeds[..4].copy_from_slice(&packeds);
+            let exp = [167.0f64, 235.0, 255.0, 295.0];
+            b.expected_at[..4].copy_from_slice(&exp);
+            for u in 0..4 {
+                for v in (u + 1)..4 {
+                    b.delta_e[dp_ep_split_pair_index(u, v)] = exp[v] - exp[u];
+                }
+            }
+            b
+        };
+        let bids = [make_bid(), make_bid(), make_bid(), make_bid()];
+        let realized = |packed: usize| -> (usize, u64) {
+            match packed {
+                182 => (167, 113_600),
+                305 => (236, 157_900),
+                395 => (288, 176_800),
+                512 => (286, 196_000),
+                _ => unreachable!(),
+            }
+        };
+
+        let mut step = 1u64;
+        for _ in 0..(packeds.len() * SPLIT_COST_PROBE_SAMPLES) {
+            let chosen = world.elect(&bids, step);
+            let (emitted, wall_us) = realized(chosen);
+            for r in 0..4 {
+                world.record_outcome(
+                    r,
+                    DpEpSplitRankOutcome {
+                        wave_step: step,
+                        batch: 64,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: chosen,
+                        submitted_lanes: 60,
+                        emitted_tokens: emitted,
+                        wall_us,
+                        steady: true,
+                    },
+                );
+            }
+            step += 1;
+        }
+
+        let steady = world.elect(&bids, step);
+        assert_eq!(
+            steady, 395,
+            "causal yield calibration must promote 395 over 305 and stop before 512, got {steady}"
+        );
+    }
+
+    #[test]
+    fn chained_and_mismatched_wave_steps_do_not_consume_elected_yield_prediction() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let packeds = [128usize, 256];
+        let mut b = DpEpSplitMidpointBid::idle(64, 8, 7, 256);
+        b.submitted_lanes = 64;
+        b.total_ceiling = 512;
+        b.first_draft_floor = 128;
+        b.rung_count = 2;
+        b.packeds[..2].copy_from_slice(&packeds);
+        b.expected_at[..2].copy_from_slice(&[120.0, 220.0]);
+        b.delta_e[dp_ep_split_pair_index(0, 1)] = 100.0;
+        let bids: [DpEpSplitMidpointBid; 4] = std::array::from_fn(|_| b.clone());
+
+        let chosen = world.elect(&bids, 10);
+        assert_eq!(chosen, 256);
+        let lb = spec_load_bucket(256, 64, 4);
+        let rung_key = (64, 8, 7, 256, lb);
+
+        // 1. A chained wave outcome (bit 63 set) with matching `packed` must NOT consume the
+        //    midpoint election's prediction or disturb yield calibration.
+        for r in 0..4 {
+            world.record_outcome(
+                r,
+                DpEpSplitRankOutcome {
+                    wave_step: (1u64 << 63) | 10,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: 256,
+                    submitted_lanes: 64,
+                    emitted_tokens: 100,
+                    wall_us: 30_000,
+                    steady: true,
+                },
+            );
+        }
+        assert!(
+            (world.rungs[&rung_key].yield_scale() - 1.0).abs() < 1e-12,
+            "chained outcome must not consume midpoint yield prediction"
+        );
+        assert!(
+            world.last_elected_prediction.contains_key(&(64, 8, 7, lb)),
+            "chained outcome must leave midpoint prediction intact"
+        );
+
+        // 2. A non-chained outcome with a mismatched `wave_step` must NOT calibrate yield.
+        for r in 0..4 {
+            world.record_outcome(
+                r,
+                DpEpSplitRankOutcome {
+                    wave_step: 99,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: 256,
+                    submitted_lanes: 64,
+                    emitted_tokens: 100,
+                    wall_us: 30_000,
+                    steady: true,
+                },
+            );
+        }
+        assert!(
+            (world.rungs[&rung_key].yield_scale() - 1.0).abs() < 1e-12,
+            "mismatched wave_step must not consume stale yield prediction"
+        );
+
+        // 3. Re-elect at wave_step 100 (probing moves to P=128 now that P=256 has 2 steady
+        //    samples). Interleave a bit-63 chained wave while 3/4 ranks of midpoint wave 100
+        //    are pending -> pending midpoint outcome must survive tag-scoped pruning and
+        //    calibrate P=128 yield once rank 3 arrives.
+        let chosen2 = world.elect(&bids, 100);
+        assert_eq!(chosen2, 128);
+        let rung_key_128 = (64, 8, 7, 128, lb);
+        for r in 0..3 {
+            world.record_outcome(
+                r,
+                DpEpSplitRankOutcome {
+                    wave_step: 100,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: 128,
+                    submitted_lanes: 64,
+                    emitted_tokens: 60,
+                    wall_us: 20_000,
+                    steady: true,
+                },
+            );
+        }
+        for r in 0..4 {
+            world.record_outcome(
+                r,
+                DpEpSplitRankOutcome {
+                    wave_step: (1u64 << 63) | 500,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: 256,
+                    submitted_lanes: 64,
+                    emitted_tokens: 100,
+                    wall_us: 30_000,
+                    steady: true,
+                },
+            );
+        }
+        world.record_outcome(
+            3,
+            DpEpSplitRankOutcome {
+                wave_step: 100,
+                batch: 64,
+                token_capacity: 8,
+                draft_tokens: 7,
+                packed: 128,
+                submitted_lanes: 64,
+                emitted_tokens: 60,
+                wall_us: 20_000,
+                steady: true,
+            },
+        );
+        assert!(
+            world.rungs[&rung_key_128].yield_scale() < 0.90,
+            "exact wave_step match must survive interleaved chained outcomes and update yield calibration, got {}",
+            world.rungs[&rung_key_128].yield_scale()
+        );
+    }
+
+    #[test]
+    fn causal_yield_calibration_bias_ignores_unadmitted_expected_at() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let packeds = [36usize, 47, 78, 128];
+        let make_bid = |future_exp_78: f64, future_exp_128: f64| {
+            let mut b = DpEpSplitMidpointBid::idle(16, 8, 7, 128);
+            b.submitted_lanes = 16;
+            b.total_ceiling = 128;
+            b.first_draft_floor = 32;
+            b.rung_count = 4;
+            b.packeds[..4].copy_from_slice(&packeds);
+            b.expected_at[..4].copy_from_slice(&[34.0, 44.0, future_exp_78, future_exp_128]);
+            // Keep strictly causal `delta_e` fixed while perturbing un-admitted `expected_at[2..4]`.
+            b.delta_e[dp_ep_split_pair_index(0, 1)] = 10.0;
+            b.delta_e[dp_ep_split_pair_index(0, 2)] = 16.0;
+            b.delta_e[dp_ep_split_pair_index(0, 3)] = 20.0;
+            b.delta_e[dp_ep_split_pair_index(1, 2)] = 6.0;
+            b.delta_e[dp_ep_split_pair_index(1, 3)] = 10.0;
+            b.delta_e[dp_ep_split_pair_index(2, 3)] = 4.0;
+            b
+        };
+        let cal_bids: [DpEpSplitMidpointBid; 4] = std::array::from_fn(|_| make_bid(50.0, 54.0));
+        let realized = |packed: usize| -> (usize, u64) {
+            match packed {
+                36 => (34, 24_000),
+                47 => (44, 30_000),
+                78 => (66, 36_000),
+                128 => (67, 45_000),
+                _ => unreachable!(),
+            }
+        };
+        let mut step = 1u64;
+        for _ in 0..(packeds.len() * SPLIT_COST_PROBE_SAMPLES) {
+            let chosen = world.elect(&cal_bids, step);
+            let (emitted, wall_us) = realized(chosen);
+            for r in 0..4 {
+                world.record_outcome(
+                    r,
+                    DpEpSplitRankOutcome {
+                        wave_step: step,
+                        batch: 16,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: chosen,
+                        submitted_lanes: 16,
+                        emitted_tokens: emitted,
+                        wall_us,
+                        steady: true,
+                    },
+                );
+            }
+            step += 1;
+        }
+        // Perturbing un-admitted `expected_at[2..4]` must never alter the stopping decision
+        // at rung 1 (`packed = 47`), while keeping rung `78` promoted after calibration.
+        let low_future: [DpEpSplitMidpointBid; 4] = std::array::from_fn(|_| make_bid(1.0, 1.0));
+        let high_future: [DpEpSplitMidpointBid; 4] =
+            std::array::from_fn(|_| make_bid(500.0, 500.0));
+        let d_low = world.elect(&low_future, step);
+        world.steps_since_refresh.clear();
+        let d_high = world.elect(&high_future, step + 1);
+        assert_eq!(d_low, 78);
+        assert_eq!(d_high, 78);
+    }
+}

@@ -78,6 +78,7 @@ impl Fixture {
                                 accessed: node.accessed,
                                 role: node.role,
                                 reused: node.reused,
+                                published_children: node.published_children,
                                 reused_at_evicted_pages: node.reused_at_evicted_pages,
                                 reused_at_evicted_nodes: node.reused_at_evicted_nodes,
                             },
@@ -85,6 +86,11 @@ impl Fixture {
                     })
                     .collect(),
                 prefixes: cache.prefixes.clone(),
+                ready_by_bucket: cache.ready_by_bucket.clone(),
+                ready_blocks: cache.ready_blocks.clone(),
+                pending_ready: cache.pending_ready.clone(),
+                children: cache.children.clone(),
+                reused_by_node_epoch: cache.reused_by_node_epoch.clone(),
                 owned_pages: cache.owned_pages.clone(),
                 owned_snapshots: cache.owned_snapshots.clone(),
                 retirement: cache.retirement.clone(),
@@ -511,6 +517,7 @@ impl Fixture {
         ordered.sort_by_key(|node| self.cache.eviction_key(node));
         for node in ordered {
             key.push(self.semantic(node.id) as u64);
+            key.push(u64::from(node.published_children));
             if node.reused {
                 key.push(1);
                 key.push(

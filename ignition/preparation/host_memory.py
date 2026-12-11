@@ -76,8 +76,42 @@ def release_unused(*, generation=2):
     trim(0)
 
 
+_CGROUP_RECLAIMABLE_STAT_KEYS = frozenset({"inactive_file", "file_dirty", "file_writeback"})
+
+
+def _cgroup_reclaimable_file_bytes(directory: Path) -> int:
+    """Clean inactive file-backed page cache reclaimable under a cgroup-v2 directory."""
+    try:
+        text = (directory / "memory.stat").read_text()
+    except FileNotFoundError:
+        return 0
+    stats: dict[str, int] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in _CGROUP_RECLAIMABLE_STAT_KEYS:
+            continue
+        if len(parts) != 2:
+            raise ValueError(f"invalid cgroup memory.stat entry: {line!r}")
+        value = int(parts[1])
+        if value < 0:
+            raise ValueError(f"negative cgroup memory.stat entry: {line!r}")
+        stats[parts[0]] = value
+    return max(
+        0,
+        stats.get("inactive_file", 0)
+        - stats.get("file_dirty", 0)
+        - stats.get("file_writeback", 0),
+    )
+
+
 def _cgroup_available_bytes(cgroups=Path("/proc/self/cgroup"), mounts=Path("/proc/self/mountinfo")):
-    """Remaining memory under every visible finite cgroup-v2 ancestor limit."""
+    """Remaining memory under every visible finite cgroup-v2 ancestor limit.
+
+    Each ancestor's hierarchical ``memory.current`` is reduced by clean reclaimable
+    ``inactive_file`` bytes (``inactive_file - file_dirty - file_writeback`` clamped at
+    zero) when ``memory.stat`` is present, matching non-swap-backed cache that the kernel
+    can evict without swapping.
+    """
     group = next((Path(line.split(":", 2)[2]) for line in cgroups.read_text().splitlines()
                   if line.startswith("0::")), None)
     if group is None:
@@ -97,8 +131,10 @@ def _cgroup_available_bytes(cgroups=Path("/proc/self/cgroup"), mounts=Path("/pro
             try:
                 limit = (directory / "memory.max").read_text().strip()
                 if limit != "max":
+                    limit_bytes = int(limit)
                     used = int((directory / "memory.current").read_text())
-                    remaining.append(max(0, int(limit) - used))
+                    working_set = max(0, used - _cgroup_reclaimable_file_bytes(directory))
+                    remaining.append(max(0, limit_bytes - working_set))
             except FileNotFoundError:
                 pass
             if directory == mount:

@@ -131,6 +131,24 @@ pub fn load_metadata_deployment(
     )?;
     Ok((authorized, publisher))
 }
+pub(crate) fn requested_tensor_parallel(
+    args: &crate::cli::Run,
+    deployment_id: Option<&str>,
+) -> Result<Option<u32>> {
+    if args.hub.tensor_parallel.len() > 1 {
+        return Err("select one tensor-parallel size for a run".into());
+    }
+    Ok(args.hub.tensor_parallel.first().copied().or_else(|| {
+        if !args.hosts.is_empty() {
+            Some((args.hosts.len() + 1) as u32)
+        } else if deployment_id.is_none() && args.rank.is_none() && !args.gpus.is_empty() {
+            Some(args.gpus.len() as u32)
+        } else {
+            None
+        }
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_with(
     root: &Path,
@@ -146,18 +164,21 @@ fn load_with(
     Publisher,
     flare_helios::runtime_core::RankCapability,
 )> {
-    if args.hub.tensor_parallel.len() > 1 {
-        return Err("select one tensor-parallel size for a run".into());
+    let tensor_parallel = requested_tensor_parallel(args, deployment_id)?;
+    let rank = args.rank.filter(|&rank| rank != 0 || args.prestaged);
+    let precheck_options = ReviewOptions {
+        publisher_keys: args.publisher_keys.clone(),
+        profiles: Vec::new(),
+        hub: (&args.hub).into(),
+        trust_store: args.trust_store.clone(),
+        rank,
+        tensor_parallel,
+        deployment_id: deployment_id.map(str::to_owned),
+        capability_selection: None,
+    };
+    if let Ok(Some(parallelism)) = flare::trust::catalog_parallelism(root, &precheck_options) {
+        crate::validate_concurrency_for_parallelism(&args.serving, parallelism)?;
     }
-    let tensor_parallel = args.hub.tensor_parallel.first().copied().or_else(|| {
-        if !args.hosts.is_empty() {
-            Some((args.hosts.len() + 1) as u32)
-        } else if deployment_id.is_none() && args.rank.is_none() && !args.gpus.is_empty() {
-            Some(args.gpus.len() as u32)
-        } else {
-            None
-        }
-    });
     let phase = progress.phase("Verify core", None);
     let (capability_selection, rank0_capability) = if probe_capabilities {
         phase.detail("probing GPUs");
@@ -170,16 +191,11 @@ fn load_with(
     let review = flare::trust::review(
         root,
         &ReviewOptions {
-            publisher_keys: args.publisher_keys.clone(),
-            profiles: Vec::new(),
-            hub: (&args.hub).into(),
-            trust_store: args.trust_store.clone(),
-            rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
-            tensor_parallel,
-            deployment_id: deployment_id.map(str::to_owned),
             capability_selection,
+            ..precheck_options
         },
     )?;
+    crate::validate_concurrency_for_parallelism(&args.serving, review.core().parallelism()?)?;
     let signatures = review.core().signature_count();
     let mut summary = format!(
         "{signatures} {}",
@@ -653,6 +669,59 @@ mod tests {
             .expect("unapproved first use must fail without interactive prompt")
             .to_string();
         assert!(err.contains("unattended first use requires"), "{err}");
+        assert!(!trust_store.exists());
+    }
+
+    #[test]
+    fn load_for_run_rejects_mismatched_concurrency_flag_before_capability_or_trust() {
+        use clap::Parser as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (tp_core, tp_profile, _, _) = crate::hub::tests::signed_payload_fixture(temp.path());
+        let (dp_core, dp_profile, _, _) =
+            crate::hub::tests::signed_dp_ep_payload_fixture(temp.path(), 4);
+        let trust_store = temp.path().join("trust.toml");
+
+        let make_run = |core: &Path, profile_path: &Path, flag: &str, value: &str| {
+            let argv = vec![
+                "flare".to_owned(),
+                "run".to_owned(),
+                core.display().to_string(),
+                "--publisher-keys".to_owned(),
+                profile_path.display().to_string(),
+                "--trust-store".to_owned(),
+                trust_store.display().to_string(),
+                flag.to_owned(),
+                value.to_owned(),
+                "--offline".to_owned(),
+            ];
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                crate::cli::Command::Run(run) => *run,
+                other => panic!("expected Run, got {other:?}"),
+            }
+        };
+
+        let mut progress = flare_helios::startup::StartupProgress::silent();
+        let tp_run = make_run(&tp_core, &tp_profile, "--max-concurrency-per-rank", "999999");
+        let tp_err = load_with(&tp_core, &tp_run, &mut progress, None, true, None, true, false)
+            .err()
+            .expect("per-rank flag on TP core must fail before capability selection or trust")
+            .to_string();
+        assert!(
+            tp_err.contains("use --max-concurrency"),
+            "expected parallelism concurrency error, got: {tp_err}"
+        );
+
+        let dp_run = make_run(&dp_core, &dp_profile, "--max-concurrency", "128");
+        let dp_err = load_with(&dp_core, &dp_run, &mut progress, None, true, None, true, false)
+            .err()
+            .expect(
+                "bare --max-concurrency on DP-EP core must fail before capability selection or trust",
+            )
+            .to_string();
+        assert!(
+            dp_err.contains("--max-concurrency-per-rank"),
+            "expected DP-EP concurrency error, got: {dp_err}"
+        );
         assert!(!trust_store.exists());
     }
 }

@@ -45,3 +45,51 @@ pub use replay::{BufferSpan, Completion, GraphBundle, ReplayWorker, Shutdown};
 
 pub use error::{AdmissionError, CudaError, Error, ExecutionError, Failure, FrontendError};
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Environment switch that serializes multi-rank CUDA graph instantiation and bounds
+/// profiler flush at drained exit when running under CUPTI node-level tracing.
+const PROFILER_SAFE_ENV: &str = "HYPERFLARE_PROFILER_SAFE";
+
+fn parse_profiler_safe_flush_bound(raw: Option<&str>) -> Option<std::time::Duration> {
+    let seconds = raw?.trim().parse::<u64>().ok()?;
+    match seconds {
+        0 => None,
+        1 => Some(std::time::Duration::from_secs(300)),
+        seconds => Some(std::time::Duration::from_secs(seconds)),
+    }
+}
+
+/// Returns the profiler-safe flush bound when `HYPERFLARE_PROFILER_SAFE` is enabled, or `None`
+/// when off.
+///
+/// One switch carries both the on/off state and the exit flush bound: `1` selects 300 seconds,
+/// any integer `>= 2` selects that many seconds, and unset, empty, `0`, or a non-integer keeps
+/// the switch off. The environment variable is read once per process.
+pub fn profiler_safe_flush_bound() -> Option<std::time::Duration> {
+    static BOUND: std::sync::LazyLock<Option<std::time::Duration>> =
+        std::sync::LazyLock::new(|| {
+            let value = std::env::var(PROFILER_SAFE_ENV).ok();
+            parse_profiler_safe_flush_bound(value.as_deref())
+        });
+    *BOUND
+}
+
+#[cfg(test)]
+mod profiler_safe_tests {
+    use super::parse_profiler_safe_flush_bound;
+    use std::time::Duration;
+
+    #[test]
+    fn parses_profiler_safe_flush_bound() {
+        assert_eq!(parse_profiler_safe_flush_bound(None), None);
+        assert_eq!(parse_profiler_safe_flush_bound(Some("")), None);
+        assert_eq!(parse_profiler_safe_flush_bound(Some("   ")), None);
+        assert_eq!(parse_profiler_safe_flush_bound(Some("0")), None);
+        assert_eq!(parse_profiler_safe_flush_bound(Some("-1")), None);
+        assert_eq!(parse_profiler_safe_flush_bound(Some("true")), None);
+        assert_eq!(parse_profiler_safe_flush_bound(Some("1")), Some(Duration::from_secs(300)));
+        assert_eq!(parse_profiler_safe_flush_bound(Some(" 1 ")), Some(Duration::from_secs(300)));
+        assert_eq!(parse_profiler_safe_flush_bound(Some("2")), Some(Duration::from_secs(2)));
+        assert_eq!(parse_profiler_safe_flush_bound(Some(" 45 ")), Some(Duration::from_secs(45)));
+    }
+}

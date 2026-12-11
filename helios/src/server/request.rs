@@ -200,6 +200,12 @@ pub(super) fn prepare_validated_inference_with_prefix(
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
     if let Some(top) = opts.prompt_logprobs {
+        if config.parallelism.is_dp_ep() {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Feature,
+                "prompt logprobs are not supported with data-parallel expert-parallel serving",
+            ));
+        }
         if !config.contract.graphs.iter().any(|g| g.kind == crate::model::contract::GraphOperation::ScoredPrefill) {
             return Err("prompt logprobs are not available in this model core; export with --prompt-logprobs".into());
         }
@@ -516,6 +522,58 @@ pub(super) fn prepare_validated_inference_with_prefix(
     } else {
         None
     };
+    let dsml_guard = if grammar.is_none() && raw.is_none() {
+        output
+            .as_ref()
+            .filter(|out| {
+                out.syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::Dsml)
+                    && !request.tools.is_empty()
+                    && request.tool_choice != ToolChoice::None
+            })
+            .map(|out| {
+                let mut declared_params =
+                    std::collections::HashMap::with_capacity(request.tools.len());
+                let mut closed_schema_tools = std::collections::HashSet::new();
+                for tool in &request.tools {
+                    let native_name = tool.native_name();
+                    if let Some(props) =
+                        tool.parameters.get("properties").and_then(Value::as_object)
+                    {
+                        declared_params.insert(
+                            native_name.clone(),
+                            props.keys().cloned().collect::<Vec<_>>(),
+                        );
+                    }
+                    if tool
+                        .parameters
+                        .get("additionalProperties")
+                        .and_then(Value::as_bool)
+                        == Some(false)
+                    {
+                        closed_schema_tools.insert(native_name);
+                    }
+                }
+                let spaced = out
+                    .syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.tag_separator == " ");
+                crate::output::dsml::DsmlParameterGuard::new(
+                    compiler.tok_env(),
+                    config.contract.vocabulary,
+                    declared_params,
+                    closed_schema_tools,
+                    out.content.start,
+                    &out.control_tokens,
+                    spaced,
+                )
+            })
+    } else {
+        None
+    };
     let preserve_message_anchor = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
@@ -535,6 +593,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
             grammar,
             grammar_reasoning,
             tml_guard,
+            dsml_guard,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts

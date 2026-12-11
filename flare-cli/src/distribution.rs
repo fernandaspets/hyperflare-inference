@@ -73,6 +73,8 @@ struct Plan {
     platform: String,
     #[serde(default)]
     tensor_parallel: u32,
+    #[serde(default)]
+    dp_ep: bool,
     /// Authenticated deployment ID selected by rank zero for payload cores.
     #[serde(default)]
     deployment_id: String,
@@ -442,6 +444,9 @@ fn root_on(
                 model: signed.model.clone(),
                 platform: platform.clone(),
                 tensor_parallel: signed.tensor_parallel,
+                dp_ep: runtime_core::core_parallelism(&core)
+                    .map_err(|e| Failure::from(e.to_string()))?
+                    .is_dp_ep(),
                 deployment_id: core.deployment_id().unwrap_or_default().to_owned(),
                 expected_envelope,
                 primary: primary_name.clone(),
@@ -738,8 +743,10 @@ fn verify_local_core(core: &AuthorizedCore, plan: &Plan) -> Result<(), Failure> 
     let cluster_ok = identity.cluster.as_ref().is_some_and(|cluster| {
         cluster.world as usize == plan.topology.links.len() && cluster.export == plan.export
     });
+    let parallelism = runtime_core::core_parallelism(core).map_err(|e| e.to_string())?;
     if identity.model != plan.model
         || identity.tensor_parallel != plan.tensor_parallel
+        || parallelism.is_dp_ep() != plan.dp_ep
         || !cluster_ok
     {
         return Err("local core differs from the planned verified identity".into());
@@ -789,8 +796,10 @@ fn verify_plan_metadata(
     let cluster_ok = identity.cluster.as_ref().is_some_and(|cluster| {
         cluster.world as usize == plan.topology.links.len() && cluster.export == plan.export
     });
+    let parallelism = core.parallelism().map_err(|e| e.to_string())?;
     if identity.model != plan.model
         || identity.tensor_parallel != plan.tensor_parallel
+        || parallelism.is_dp_ep() != plan.dp_ep
         || !cluster_ok
     {
         return Err("received rank differs from the planned verified identity".into());
@@ -1036,9 +1045,18 @@ fn verified_marker_matches(root: &Path, plan: &Plan, rank: usize) -> bool {
     }
 }
 
-fn receiver_candidate(platform: &str, tensor_parallel: u32) -> Result<String, Failure> {
+fn receiver_candidate(
+    platform: &str,
+    tensor_parallel: u32,
+    dp_ep: bool,
+) -> Result<String, Failure> {
     use flare_helios::core::naming;
     let now = std::time::SystemTime::now();
+    if dp_ep {
+        let known_platform = naming::PLATFORMS.contains(&platform).then_some(platform);
+        return naming::dp_ep_candidate(known_platform, tensor_parallel, now)
+            .ok_or("receiver naming requires a DP-EP rank count of at least 2".into());
+    }
     if naming::PLATFORMS.contains(&platform) {
         return naming::candidate(platform, tensor_parallel, now).ok_or(
             "receiver naming requires a supported platform and tensor-parallel size".into(),
@@ -1126,7 +1144,7 @@ fn receive_rank(
             return Err("rank plan lacks verified model/deployment identity".into());
         }
         let model = core_cache::model_key(&plan.model).map_err(|e| e.to_string())?;
-        let candidate = receiver_candidate(&plan.platform, plan.tensor_parallel)?;
+        let candidate = receiver_candidate(&plan.platform, plan.tensor_parallel, plan.dp_ep)?;
         let staging = root
             .stage_named(&model, &candidate)
             .map_err(|e| e.to_string())?;
@@ -1810,6 +1828,7 @@ mod tests {
             model: identity.model,
             platform: String::new(),
             tensor_parallel: identity.tensor_parallel,
+            dp_ep: false,
             deployment_id: String::new(),
             expected_envelope: authorized.envelope_digest(),
             publisher: publishers[0].clone(),
@@ -1836,13 +1855,18 @@ mod tests {
 
     #[test]
     fn receiver_name_uses_core_platform_or_explicit_unknown_label() {
-        let gb202 = receiver_candidate("gb202", 2).unwrap();
+        let gb202 = receiver_candidate("gb202", 2, false).unwrap();
         assert!(gb202.starts_with("gb202-tp2-"), "{gb202}");
-        let unknown = receiver_candidate("", 2).unwrap();
+        let unknown = receiver_candidate("", 2, false).unwrap();
         assert!(unknown.starts_with("unknown-device-tp2-"), "{unknown}");
-        let sm = receiver_candidate("sm120", 2).unwrap();
+        let sm = receiver_candidate("sm120", 2, false).unwrap();
         assert!(sm.starts_with("unknown-device-tp2-"), "{sm}");
         assert!(!sm.contains("sm120"), "{sm}");
+        let dp_ep = receiver_candidate("gb202", 4, true).unwrap();
+        assert!(dp_ep.starts_with("gb202-dp4ep4-"), "{dp_ep}");
+        let dp_ep_unknown = receiver_candidate("", 4, true).unwrap();
+        assert!(dp_ep_unknown.starts_with("unknown-device-dp4ep4-"), "{dp_ep_unknown}");
+        assert!(receiver_candidate("gb202", 1, true).is_err());
     }
 
     #[test]
@@ -1977,6 +2001,7 @@ mod tests {
                             model: "fixture".into(),
                             platform: "gb202".into(),
                             tensor_parallel: world as u32,
+                            dp_ep: false,
                             deployment_id: String::new(),
                             expected_envelope: [0; 32],
                             publisher: Publisher {
@@ -2096,6 +2121,7 @@ mod tests {
             model: "fixture".into(),
             platform: "gb10".into(),
             tensor_parallel: 2,
+            dp_ep: false,
             deployment_id: String::new(),
             expected_envelope: envelope,
             publisher: Publisher {

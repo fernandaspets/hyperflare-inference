@@ -51,6 +51,7 @@ pub(super) fn config() -> ModelConfig {
         speculative_fixed_width: None,
         speculative_token_capacity: 512,
         decode_weight_bytes: 0,
+        parallelism: Default::default(),
     }
 }
 
@@ -2935,8 +2936,10 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
 
     catalog::validate(&cfg, &m).unwrap();
 
-    // Reject vision bindings on B >= 2 packed prefill graphs.
-    for bad_binding in [
+    // Pre-Contract-3 backward compatibility: neutral vision metadata bindings are accepted on
+    // B >= 2 packed prefill graphs (ImageTensor remains rejected), while runtime packing still
+    // rejects image-conditioned lanes and stages neutral -1/0 padding.
+    for neutral_binding in [
         testing::binding(
             "vision_feature_slot",
             ValueSource::ImageFeatureSlot,
@@ -2952,19 +2955,59 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
             0,
         ),
     ] {
-        let mut bad_cfg = cfg.clone();
-        let mut bad_m = m.clone();
-        let g = bad_cfg
+        let mut compat_cfg = cfg.clone();
+        let mut compat_m = m.clone();
+        let g = compat_cfg
             .contract
             .graphs
             .iter_mut()
             .find(|g| g.graph == packed_graph.name)
             .unwrap();
-        g.inputs.push(bad_binding.clone());
+        g.inputs.push(neutral_binding.clone());
+        let buf = compat_m
+            .buffers
+            .iter()
+            .find(|b| b.name == neutral_binding.buffer)
+            .unwrap()
+            .clone();
+        compat_m
+            .graphs
+            .iter_mut()
+            .find(|g| g.name == packed_graph.name)
+            .unwrap()
+            .input_bindings
+            .push(crate::execution::InputBinding {
+                buffer_name: buf.name,
+                host_offset: 0,
+                nbytes: buf.nbytes,
+            });
+        Inputs::new(&compat_cfg, &compat_m).expect(
+            "neutral vision metadata binding on B >= 2 packed prefill must be accepted for compatibility",
+        );
+    }
+    {
+        let mut bad_cfg = cfg.clone();
+        let mut bad_m = m.clone();
+        let mut image_tensor = testing::binding(
+            "vision_feature_slot",
+            ValueSource::ImageTensor,
+            InputIndexing::Scalar,
+            0,
+            0,
+        );
+        image_tensor.tensor = "image_pixels".into();
+        bad_cfg
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == packed_graph.name)
+            .unwrap()
+            .inputs
+            .push(image_tensor);
         let buf = bad_m
             .buffers
             .iter()
-            .find(|b| b.name == bad_binding.buffer)
+            .find(|b| b.name == "vision_feature_slot")
             .unwrap()
             .clone();
         bad_m
@@ -2980,8 +3023,7 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
             });
         assert!(
             Inputs::new(&bad_cfg, &bad_m).is_err(),
-            "expected {:?} on B>=2 packed prefill to be rejected",
-            bad_binding.source
+            "expected ImageTensor on B>=2 packed prefill to be rejected"
         );
     }
 
@@ -3139,4 +3181,1108 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
             .contains("packed prefill graph does not support image-conditioned lanes"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn legacy_packed_prefill_accepts_neutral_vision_bindings_and_stages_neutral_padding() {
+    let mut cfg = config();
+    cfg.limits.max_active = 4;
+    cfg.limits.request_slots = 4;
+    cfg.limits.prefill_chunk_size = 512;
+    cfg.speculative_widths.clear();
+    cfg.speculative_token_capacity = 0;
+
+    let mut m = testing::manifest(&cfg);
+    m.graphs.retain(|g| {
+        !matches!(g.kind, GraphKind::Speculative | GraphKind::Mixed | GraphKind::Vision)
+            && (g.kind != GraphKind::Prefill || g.batch_capacity == 1)
+    });
+    cfg.contract
+        .graphs
+        .retain(|g| m.graphs.iter().any(|mg| mg.name == g.graph));
+
+    // Add optional vision_left and vision_right packed buffers to test all four neutral vision
+    // metadata ValueSources.
+    let next_addr = m
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap_or(0x20000)
+        .next_multiple_of(8);
+    let next_host = m
+        .graphs
+        .iter()
+        .flat_map(|g| g.input_bindings.iter())
+        .map(|b| b.host_offset + b.nbytes)
+        .max()
+        .unwrap_or(0)
+        .next_multiple_of(8);
+    let packed_nbytes = cfg.limits.prefill_chunk_size * crate::execution::Dtype::Int32.size();
+    for (idx, name) in ["vision_left", "vision_right"].into_iter().enumerate() {
+        m.buffers.push(crate::execution::BufferDescriptor {
+            name: name.into(),
+            address: next_addr + idx * packed_nbytes,
+            nbytes: packed_nbytes,
+            dtype: crate::execution::Dtype::Int32,
+            shape: vec![cfg.limits.prefill_chunk_size],
+            strides: vec![1],
+        });
+    }
+
+    let base_prefill_graph = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .unwrap()
+        .clone();
+    let base_prefill_contract = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == base_prefill_graph.name)
+        .unwrap()
+        .clone();
+
+    let mut packed_graph = base_prefill_graph.clone();
+    packed_graph.name = "terminal_packed_prefill4x512".into();
+    packed_graph.kind = GraphKind::TerminalPrefill;
+    packed_graph.batch_capacity = 4;
+    packed_graph.token_capacity = 512;
+    packed_graph.packed_token_capacity = 512;
+    for (idx, name) in ["vision_left", "vision_right"].into_iter().enumerate() {
+        packed_graph.input_bindings.push(crate::execution::InputBinding {
+            buffer_name: name.into(),
+            host_offset: next_host + idx * packed_nbytes,
+            nbytes: packed_nbytes,
+        });
+    }
+    m.graphs.push(packed_graph.clone());
+    for (index, graph) in m.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+
+    let mut packed_contract = base_prefill_contract.clone();
+    packed_contract.graph = packed_graph.name.clone();
+    packed_contract.kind = GraphOperation::TerminalPrefill;
+    packed_contract.inputs.push(testing::binding(
+        "vision_left",
+        ValueSource::ImageLeftContext,
+        InputIndexing::PackedToken,
+        0,
+        0,
+    ));
+    packed_contract.inputs.push(testing::binding(
+        "vision_right",
+        ValueSource::ImageRightContext,
+        InputIndexing::PackedToken,
+        0,
+        0,
+    ));
+    cfg.contract.graphs.push(packed_contract);
+
+    // G2: pre-Contract-3 B >= 2 packed prefill graphs carrying neutral vision metadata bindings
+    // must be accepted by Inputs::new.
+    let mut inputs = Inputs::new(&cfg, &m)
+        .expect("legacy B >= 2 packed prefill with neutral vision metadata bindings must load");
+
+    // ImageTensor must remain rejected on B >= 2 packed prefill graphs.
+    {
+        let mut bad_cfg = cfg.clone();
+        let mut bad_m = m.clone();
+        let g = bad_cfg
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == packed_graph.name)
+            .unwrap();
+        let mut image_tensor = testing::binding(
+            "vision_feature_slot",
+            ValueSource::ImageTensor,
+            InputIndexing::Scalar,
+            0,
+            0,
+        );
+        image_tensor.tensor = "image_pixels".into();
+        g.inputs.push(image_tensor);
+        assert!(
+            Inputs::new(&bad_cfg, &bad_m).is_err(),
+            "ImageTensor must remain rejected on B >= 2 packed prefill graphs"
+        );
+        // Wrong indexing on ImageFeatureSlot must also remain rejected.
+        let mut bad_slot_cfg = cfg.clone();
+        let g2 = bad_slot_cfg
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == packed_graph.name)
+            .unwrap();
+        for inp in &mut g2.inputs {
+            if inp.source == ValueSource::ImageFeatureSlot {
+                inp.indexing = InputIndexing::PackedToken;
+            }
+        }
+        assert!(
+            Inputs::new(&bad_slot_cfg, &bad_m).is_err(),
+            "non-scalar ImageFeatureSlot must remain rejected on B >= 2 packed prefill graphs"
+        );
+        bad_m.graphs.clear();
+    }
+
+    let mut caps = scheduler_capabilities_with_manifest(&cfg, &m).unwrap();
+    caps.vision.feature_slots = 4;
+    caps.vision.features_per_request = 16;
+    caps.vision.max_images = 1;
+    caps.vision.patches_per_feature = 4;
+    caps.vision.patch_capacities = vec![4];
+    let mut scheduler = RequestScheduler::new(cfg.identity, cfg.limits, caps).unwrap();
+    scheduler
+        .prefill_graphs(&[cfg.limits.prefill_chunk_size])
+        .unwrap();
+    scheduler
+        .packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 4, 512, 512)])
+        .unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    let mut admit = |start_tok: u32, len: usize, empty_vision_indices: bool| {
+        let prompt: Vec<u32> = (start_tok..start_tok + len as u32).collect();
+        let h = scheduler
+            .admit(RequestSpec {
+                prompt: prompt.clone(),
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        admissions[h.slot as usize] = Some(Admission {
+            handle: h,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 16,
+            prompt,
+            data: PromptData {
+                positions: (0..len).map(|p| [p as i64; 3]).collect(),
+                vision_token_indices: if empty_vision_indices {
+                    Vec::new()
+                } else {
+                    vec![-1; len]
+                },
+                ..Default::default()
+            },
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: false,
+            prompt_logprobs: false,
+        });
+        h
+    };
+    let h0 = admit(100, 64, true);
+    let h1 = admit(200, 32, false);
+    drop(admit);
+
+    let step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::TerminalPrefill,
+        batch_capacity: 4,
+        token_capacity: 512,
+        packed_token_capacity: 512,
+        mixed: None,
+        lanes: vec![
+            crate::scheduler::ScheduledLane { request: h0, start_position: 0, tokens: 64 },
+            crate::scheduler::ScheduledLane { request: h1, start_position: 0, tokens: 32 },
+        ],
+        requires_feedback: true,
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions).unwrap();
+    let ups = inputs.uploads();
+    let read_i32 = |name: &str| -> Vec<i32> {
+        let mut out = Vec::new();
+        for u in ups.iter().filter(|u| u.buffer == name) {
+            out.extend(
+                u.bytes
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes(c.try_into().unwrap())),
+            );
+        }
+        out
+    };
+    assert_eq!(read_i32("vision_feature_slot"), vec![-1]);
+    assert_eq!(read_i32("vision_token_indices"), vec![-1; 96]);
+    assert_eq!(read_i32("vision_left"), vec![0; 96]);
+    assert_eq!(read_i32("vision_right"), vec![0; 96]);
+
+    // Zero-live staging also writes -1 for scalar vision_feature_slot.
+    let packed_idx = m
+        .graphs
+        .iter()
+        .position(|g| g.name == packed_graph.name)
+        .unwrap();
+    inputs.pack_zero_live(packed_idx, &cfg).unwrap();
+    let zero_slot: Vec<i32> = inputs
+        .uploads()
+        .iter()
+        .find(|u| u.buffer == "vision_feature_slot")
+        .unwrap()
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(zero_slot, vec![-1]);
+
+    // Image-conditioned lanes remain hard-rejected at packing time even when neutral vision
+    // bindings are present on the graph: both when image_slot is set and when prompt metadata
+    // carries image feature indices or atomic spans without an image_slot.
+    {
+        admissions[h1.slot as usize]
+            .as_mut()
+            .unwrap()
+            .data
+            .vision_token_indices[0] = 0;
+        let err = pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions)
+            .expect_err("non-negative vision_token_indices must be rejected on packed prefill");
+        assert!(
+            err.to_string()
+                .contains("packed prefill graph does not support image-conditioned lanes"),
+            "unexpected error: {err}"
+        );
+        admissions[h1.slot as usize]
+            .as_mut()
+            .unwrap()
+            .data
+            .vision_token_indices[0] = -1;
+    }
+    {
+        admissions[h0.slot as usize]
+            .as_mut()
+            .unwrap()
+            .data
+            .spans
+            .push(2..6);
+        let err = pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions)
+            .expect_err("image spans must be rejected on packed prefill");
+        assert!(
+            err.to_string()
+                .contains("packed prefill graph does not support image-conditioned lanes"),
+            "unexpected error: {err}"
+        );
+        admissions[h0.slot as usize]
+            .as_mut()
+            .unwrap()
+            .data
+            .spans
+            .clear();
+    }
+    scheduler.set_vision_images(h1, &[4]).unwrap();
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions)
+        .expect_err("image_slot.is_some() lane must remain rejected on legacy packed prefill");
+    assert!(
+        err.to_string()
+            .contains("packed prefill graph does not support image-conditioned lanes"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn legacy_packed_prefill_clamps_per_lane_query_limit_across_planning_and_packing() {
+    let mut cfg = config();
+    cfg.limits.max_active = 16;
+    cfg.limits.request_slots = 16;
+    cfg.limits.prefill_chunk_size = 8192;
+    cfg.limits.max_sequence_tokens = 16384;
+    cfg.limits.pages = 2048;
+    cfg.prepared_sequence_tokens = 16384;
+    cfg.speculative_widths.clear();
+    cfg.speculative_token_capacity = 0;
+
+    let mut m = testing::manifest(&cfg);
+    m.graphs.retain(|g| {
+        !matches!(g.kind, GraphKind::Speculative | GraphKind::Mixed | GraphKind::Vision)
+            && (g.kind != GraphKind::Prefill || g.batch_capacity == 1)
+    });
+    cfg.contract
+        .graphs
+        .retain(|g| m.graphs.iter().any(|mg| mg.name == g.graph));
+
+    let base_prefill_graph = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .unwrap()
+        .clone();
+    let base_prefill_contract = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == base_prefill_graph.name)
+        .unwrap()
+        .clone();
+    m.graphs
+        .retain(|g| !matches!(g.kind, GraphKind::Prefill | GraphKind::TerminalPrefill));
+    cfg.contract
+        .graphs
+        .retain(|g| m.graphs.iter().any(|mg| mg.name == g.graph));
+
+    let push_graph = |m: &mut crate::execution::ExecutionManifest,
+                      cfg: &mut ModelConfig,
+                      name: &str,
+                      kind: GraphKind,
+                      batch: usize,
+                      tokens: usize,
+                      packed: usize,
+                      keep_vision: bool,
+                      est_ns: u64| {
+        let mut g = base_prefill_graph.clone();
+        g.name = name.into();
+        g.kind = kind;
+        g.batch_capacity = batch;
+        g.token_capacity = tokens;
+        g.packed_token_capacity = packed;
+        g.estimated_duration_ns = est_ns;
+        if !keep_vision {
+            g.input_bindings.retain(|b| {
+                !matches!(
+                    b.buffer_name.as_str(),
+                    "vision_token_indices" | "vision_feature_slot"
+                )
+            });
+        }
+        m.graphs.push(g);
+
+        let mut c = base_prefill_contract.clone();
+        c.graph = name.into();
+        c.kind = kind.try_into().unwrap();
+        if !keep_vision {
+            c.inputs.retain(|i| {
+                !matches!(
+                    i.source,
+                    ValueSource::ImageFeatureIndex
+                        | ValueSource::ImageFeatureSlot
+                        | ValueSource::ImageLeftContext
+                        | ValueSource::ImageRightContext
+                )
+            });
+        }
+        cfg.contract.graphs.push(c);
+    };
+
+    // Solo prefill (B=1) at 512/2048/4096/8192 with vision bindings.
+    push_graph(&mut m, &mut cfg, "prefill512", GraphKind::Prefill, 1, 512, 0, true, 10_000_000);
+    for cap in [2048usize, 4096, 8192] {
+        push_graph(&mut m, &mut cfg, &format!("prefill{cap}"), GraphKind::Prefill, 1, cap, 0, true, 10_000_000);
+        push_graph(&mut m, &mut cfg, &format!("terminal_prefill{cap}"), GraphKind::TerminalPrefill, 1, cap, 0, true, 10_000_000);
+    }
+    // Legacy pre-Contract-3 packed prefill (token_capacity == packed_token_capacity + vision bindings).
+    push_graph(&mut m, &mut cfg, "packed_prefill16x4096", GraphKind::Prefill, 16, 4096, 4096, true, 1_000_000);
+    push_graph(&mut m, &mut cfg, "terminal_packed_prefill16x4096", GraphKind::TerminalPrefill, 16, 4096, 4096, true, 1_000_000);
+    push_graph(&mut m, &mut cfg, "terminal_packed_prefill8x8192", GraphKind::TerminalPrefill, 8, 8192, 8192, true, 2_000_000);
+    push_graph(&mut m, &mut cfg, "terminal_packed_prefill4x512", GraphKind::TerminalPrefill, 4, 512, 512, true, 500_000);
+    // Clean Contract-3 packed prefill (no vision bindings) with W == P == 2048 must remain uncapped.
+    push_graph(&mut m, &mut cfg, "contract3_terminal_packed_prefill4x2048", GraphKind::TerminalPrefill, 4, 2048, 2048, false, 15_000_000);
+
+    for (index, graph) in m.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+
+    let mut inputs = Inputs::new(&cfg, &m).expect("mixed legacy + Contract-3 manifest must load");
+    let caps = scheduler_capabilities_with_manifest(&cfg, &m).unwrap();
+    let mut scheduler = RequestScheduler::new(cfg.identity, cfg.limits, caps).unwrap();
+    scheduler.prefill_graphs(&[512, 2048, 4096, 8192]).unwrap();
+    scheduler.terminal_prefill_graphs(&[2048, 4096, 8192]).unwrap();
+    scheduler
+        .packed_prefill_graphs(&[
+            (GraphKind::Prefill, 16, 4096, 4096),
+            (GraphKind::TerminalPrefill, 16, 4096, 4096),
+            (GraphKind::TerminalPrefill, 8, 8192, 8192),
+            (GraphKind::TerminalPrefill, 4, 512, 512),
+            (GraphKind::TerminalPrefill, 4, 2048, 2048),
+        ])
+        .unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+
+    let mut admissions: [Option<Admission>; 16] = std::array::from_fn(|_| None);
+    let mut admit = |seed: u32, len: usize| {
+        let prompt: Vec<u32> = (0..len as u32).map(|i| (seed * 17 + i) % 1000).collect();
+        let h = scheduler
+            .admit(RequestSpec {
+                prompt: prompt.clone(),
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        admissions[h.slot as usize] = Some(Admission {
+            handle: h,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 16,
+            prompt,
+            data: PromptData {
+                positions: (0..len).map(|p| [p as i64; 3]).collect(),
+                vision_token_indices: vec![-1; len],
+                ..Default::default()
+            },
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: false,
+            prompt_logprobs: false,
+        });
+        h
+    };
+    let h0 = admit(1, 2000);
+    let h1 = admit(2, 2000);
+    // Multi-chunk prompts (> prefill_chunk_size = 8192) exercise non-terminal GraphKind::Prefill.
+    let h2 = admit(3, 9000);
+    let h3 = admit(4, 9000);
+    drop(admit);
+
+    // Move both requests past Init into Prefill.
+    let init = scheduler.plan_rank_local().unwrap();
+    assert_eq!(init.kind, GraphKind::Init);
+    let f1 = Fence(1);
+    scheduler.commit(&init, f1).unwrap();
+    let mut records = vec![CompletionRecord::default(); cfg.limits.request_capacity()];
+    for l in &init.lanes {
+        records[l.request.slot as usize] = CompletionRecord {
+            status: 1,
+            generation: l.request.generation as i64,
+            submission_sequence: 1,
+            token_id: -1,
+            ..Default::default()
+        };
+    }
+    scheduler.complete(f1, &records, Default::default()).unwrap();
+
+    // 1. plan_packed_prefill on legacy 16x4096 (Prefill & TerminalPrefill) and 8x8192 must clamp
+    //    every lane to 1024 while keeping declared token_capacity intact.
+    for (kind, b, w, p, expected_lanes) in [
+        (GraphKind::Prefill, 16, 4096, 4096, 2usize),
+        (GraphKind::TerminalPrefill, 16, 4096, 4096, 4),
+        (GraphKind::TerminalPrefill, 8, 8192, 8192, 4),
+    ] {
+        let plan = scheduler
+            .plan_packed_prefill(kind, b, w, p)
+            .expect("legacy packed prefill should plan");
+        assert_eq!(plan.token_capacity, w);
+        assert_eq!(plan.packed_token_capacity, p);
+        assert_eq!(plan.lanes.len(), expected_lanes);
+        assert!(
+            plan.lanes.iter().all(|lane| lane.tokens == 1024),
+            "legacy {kind:?} ({b}, {w}, {p}) must clamp each lane to 1024, got {:?}",
+            plan.lanes.iter().map(|l| l.tokens).collect::<Vec<_>>()
+        );
+        pack_inputs(&mut inputs, &cfg, &scheduler, &plan, &admissions).unwrap();
+    }
+    let _ = (h2, h3);
+
+    // 2. Legacy shape with P <= 1024 (4x512) keeps ceiling 512.
+    let small_plan = scheduler
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 512, 512)
+        .unwrap();
+    assert!(small_plan.lanes.iter().all(|lane| lane.tokens == 512));
+
+    // 3. Clean Contract-3 packed prefill (no vision bindings, B=4, W=2048, P=2048) is NOT clamped
+    //    to 1024: lane 0 can take up to 2000 tokens (limited only by remaining P=2048).
+    let c3_step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::TerminalPrefill,
+        batch_capacity: 4,
+        token_capacity: 2048,
+        packed_token_capacity: 2048,
+        mixed: None,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: h0,
+            start_position: 0,
+            tokens: 2000,
+        }],
+        requires_feedback: true,
+    };
+    pack_inputs(&mut inputs, &cfg, &scheduler, &c3_step, &admissions)
+        .expect("Contract-3 packed prefill without vision bindings must not be clamped to 1024");
+
+    // 4. Solo B == 1 prefill (2048) with vision bindings is NOT clamped to 1024.
+    let solo_plan = scheduler
+        .plan_single_prefill(GraphKind::TerminalPrefill, 2048)
+        .unwrap();
+    assert_eq!(solo_plan.lanes[0].tokens, 2000);
+    pack_inputs(&mut inputs, &cfg, &scheduler, &solo_plan, &admissions).unwrap();
+
+    // 5. Inputs::pack enforces the legacy 1024 per-lane ceiling as defense-in-depth even when a
+    //    ScheduledStep is supplied directly with 1025 tokens on a legacy packed prefill graph.
+    let oversized_legacy_step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::TerminalPrefill,
+        batch_capacity: 16,
+        token_capacity: 4096,
+        packed_token_capacity: 4096,
+        mixed: None,
+        lanes: vec![
+            crate::scheduler::ScheduledLane { request: h0, start_position: 0, tokens: 1025 },
+            crate::scheduler::ScheduledLane { request: h1, start_position: 0, tokens: 64 },
+        ],
+        requires_feedback: true,
+    };
+    let err = pack_inputs(&mut inputs, &cfg, &scheduler, &oversized_legacy_step, &admissions)
+        .expect_err("Inputs::pack must reject >1024 tokens per lane on legacy packed prefill");
+    assert!(
+        err.to_string()
+            .contains("packed prefill lane exceeds per-request token capacity"),
+        "unexpected error: {err}"
+    );
+
+    // 6. Value-rate scheduler (`plan()`) also enforces the 1024 per-lane ceiling when selecting
+    //    the fast legacy 16x4096 packed prefill graph.
+    let scheduled = scheduler.plan().expect("value-rate scheduler should plan");
+    assert_eq!(scheduled.batch_capacity, 16);
+    assert_eq!(scheduled.token_capacity, 4096);
+    assert_eq!(scheduled.packed_token_capacity, 4096);
+    assert!(scheduled.lanes.len() >= 2);
+    assert!(
+        scheduled.lanes.iter().all(|lane| lane.tokens == 1024),
+        "value-rate scheduler must clamp legacy packed prefill lanes to 1024, got {:?}",
+        scheduled.lanes.iter().map(|l| l.tokens).collect::<Vec<_>>()
+    );
+    pack_inputs(&mut inputs, &cfg, &scheduler, &scheduled, &admissions).unwrap();
+}
+
+#[test]
+fn legacy_packed_prefill_dual_catalog_wide_and_narrow_limits_isolated() {
+    let mut cfg = config();
+    cfg.limits.max_active = 16;
+    cfg.limits.request_slots = 16;
+    cfg.limits.prefill_chunk_size = 4096;
+    cfg.limits.max_sequence_tokens = 16384;
+    cfg.limits.pages = 2048;
+    cfg.prepared_sequence_tokens = 16384;
+    cfg.speculative_widths.clear();
+    cfg.speculative_token_capacity = 0;
+    cfg.parallelism = ParallelismContract::DpEp {
+        world_size: 4,
+        ep_hetero_recv_tokens: 8192,
+        ep_max_local_tokens: 0,
+        dp_ep_narrow_max_fleet_concurrency: 4,
+    };
+
+    let mut m = testing::manifest(&cfg);
+    m.graphs.retain(|g| {
+        !matches!(g.kind, GraphKind::Speculative | GraphKind::Mixed | GraphKind::Vision)
+            && (g.kind != GraphKind::Prefill || g.batch_capacity == 1)
+    });
+    cfg.contract
+        .graphs
+        .retain(|g| m.graphs.iter().any(|mg| mg.name == g.graph));
+
+    let base_prefill_graph = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .unwrap()
+        .clone();
+    let base_prefill_contract = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == base_prefill_graph.name)
+        .unwrap()
+        .clone();
+
+    let push = |m: &mut crate::execution::ExecutionManifest,
+                cfg: &mut ModelConfig,
+                name: &str,
+                kind: GraphKind,
+                batch: usize,
+                tokens: usize,
+                packed: usize,
+                keep_vision: bool| {
+        let mut g = base_prefill_graph.clone();
+        g.name = name.into();
+        g.kind = kind;
+        g.batch_capacity = batch;
+        g.token_capacity = tokens;
+        g.packed_token_capacity = packed;
+        g.estimated_duration_ns = 1_000_000;
+        if !keep_vision {
+            g.input_bindings.retain(|b| {
+                !matches!(
+                    b.buffer_name.as_str(),
+                    "vision_token_indices" | "vision_feature_slot"
+                )
+            });
+        }
+        m.graphs.push(g);
+        let mut c = base_prefill_contract.clone();
+        c.graph = name.into();
+        c.kind = kind.try_into().unwrap();
+        if !keep_vision {
+            c.inputs.retain(|i| {
+                !matches!(
+                    i.source,
+                    ValueSource::ImageFeatureIndex
+                        | ValueSource::ImageFeatureSlot
+                        | ValueSource::ImageLeftContext
+                        | ValueSource::ImageRightContext
+                )
+            });
+        }
+        cfg.contract.graphs.push(c);
+    };
+
+    // Wide legacy packed prefill (4, 2048, 2048) WITH vision bindings, while narrow (4, 2048, 2048)
+    // is clean Contract-3 (NO vision bindings), and narrow (4, 4096, 4096) IS legacy (WITH vision).
+    push(&mut m, &mut cfg, "terminal_packed_prefill4x2048", GraphKind::TerminalPrefill, 4, 2048, 2048, true);
+    push(&mut m, &mut cfg, "narrow-terminal_packed_prefill4x2048", GraphKind::TerminalPrefill, 4, 2048, 2048, false);
+    push(&mut m, &mut cfg, "narrow-terminal_packed_prefill4x4096", GraphKind::TerminalPrefill, 4, 4096, 4096, true);
+    for (index, graph) in m.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+
+    let wide_graphs: Vec<_> = m.graphs.iter().filter(|g| !g.is_narrow()).cloned().collect();
+    let narrow_graphs: Vec<_> = m
+        .graphs
+        .iter()
+        .filter(|g| {
+            g.is_narrow()
+                || matches!(
+                    g.kind,
+                    GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot
+                )
+        })
+        .cloned()
+        .collect();
+
+    let wide_caps = scheduler_capabilities_for_graphs(&cfg, &m, &wide_graphs).unwrap();
+    let narrow_caps = scheduler_capabilities_for_graphs(&cfg, &m, &narrow_graphs).unwrap();
+
+    let mut wide_sched = RequestScheduler::new(cfg.identity, cfg.limits, wide_caps).unwrap();
+    wide_sched
+        .packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 4, 2048, 2048)])
+        .unwrap();
+    wide_sched.measured_graph_durations(&wide_graphs).unwrap();
+
+    let mut narrow_sched = RequestScheduler::new(cfg.identity, cfg.limits, narrow_caps).unwrap();
+    narrow_sched
+        .packed_prefill_graphs(&[
+            (GraphKind::TerminalPrefill, 4, 2048, 2048),
+            (GraphKind::TerminalPrefill, 4, 4096, 4096),
+        ])
+        .unwrap();
+    narrow_sched
+        .measured_graph_durations(&narrow_graphs)
+        .unwrap();
+
+    let mut wide_catalog = wide_sched.into_catalog();
+    let mut scheduler = narrow_sched;
+
+    let h0 = scheduler
+        .admit(RequestSpec {
+            prompt: vec![1; 1800],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let h1 = scheduler
+        .admit(RequestSpec {
+            prompt: vec![2; 200],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let init = scheduler.plan_rank_local().unwrap();
+    let f1 = Fence(1);
+    scheduler.commit(&init, f1).unwrap();
+    let mut records = vec![CompletionRecord::default(); cfg.limits.request_capacity()];
+    for l in &init.lanes {
+        records[l.request.slot as usize] = CompletionRecord {
+            status: 1,
+            generation: l.request.generation as i64,
+            submission_sequence: 1,
+            token_id: -1,
+            ..Default::default()
+        };
+    }
+    scheduler.complete(f1, &records, Default::default()).unwrap();
+    let _ = (h0, h1);
+
+    // Narrow mode: (4, 2048, 2048) is Contract-3 (1800 allowed), while (4, 4096, 4096) is legacy (1024).
+    let narrow_c3 = scheduler
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 2048, 2048)
+        .unwrap();
+    assert_eq!(
+        narrow_c3.lanes.iter().map(|l| l.tokens).collect::<Vec<_>>(),
+        vec![200, 1800]
+    );
+    let narrow_legacy = scheduler
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 4096, 4096)
+        .unwrap();
+    assert_eq!(
+        narrow_legacy
+            .lanes
+            .iter()
+            .map(|l| l.tokens)
+            .collect::<Vec<_>>(),
+        vec![200, 1024]
+    );
+
+    // Swap to wide mode: wide (4, 2048, 2048) IS legacy, so lane 0 must be clamped to 1024!
+    scheduler.swap_catalog(&mut wide_catalog).unwrap();
+    let wide_legacy = scheduler
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 2048, 2048)
+        .unwrap();
+    assert_eq!(
+        wide_legacy
+            .lanes
+            .iter()
+            .map(|l| l.tokens)
+            .collect::<Vec<_>>(),
+        vec![200, 1024]
+    );
+}
+
+#[test]
+fn scheduler_and_input_packing_run_128_and_256_request_lanes() {
+    for lanes in [128usize, 256, 512] {
+        let mut cfg = config();
+        cfg.contract.vocabulary = 256;
+        cfg.contract.input_vocabulary = 256;
+        cfg.prepared_sequence_tokens = 256;
+        cfg.limits = SchedulerLimits {
+            request_slots: lanes,
+            max_active: lanes,
+            max_sequence_tokens: 256,
+            prefill_chunk_size: 256,
+            pages: (lanes as u32) * 4,
+            snapshots: 8,
+        };
+        cfg.speculative_widths = vec![];
+        cfg.speculative_token_capacity = 0;
+        let extra: Vec<_> = cfg
+            .contract
+            .graphs
+            .iter()
+            .filter(|g| {
+                g.graph.split('-').nth(1) == Some("4")
+                    && g.graph.split('-').nth(2) == Some("1")
+                    && matches!(
+                        g.kind,
+                        GraphOperation::Init
+                            | GraphOperation::Restore
+                            | GraphOperation::Snapshot
+                            | GraphOperation::Resume
+                            | GraphOperation::Decode
+                    )
+            })
+            .cloned()
+            .map(|mut g| {
+                let parts: Vec<_> = g.graph.split('-').collect();
+                g.graph = format!("{}-{lanes}-{}", parts[0], parts[2]);
+                g
+            })
+            .collect();
+        cfg.contract.graphs.extend(extra);
+        let mut m = manifest(&cfg);
+        for (idx, g) in m.graphs.iter_mut().enumerate() {
+            g.handle = idx + 1;
+            g.estimated_duration_ns = match g.kind {
+                GraphKind::Decode => 1_000_000,
+                _ => 10,
+            };
+        }
+        m.validate()
+            .unwrap_or_else(|err| panic!("manifest for {lanes} lanes rejected: {err}"));
+        let mut inputs = Inputs::new(&cfg, &m)
+            .unwrap_or_else(|err| panic!("Inputs::new for {lanes} lanes failed: {err}"));
+        let caps = scheduler_capabilities(&cfg);
+        let mut scheduler = RequestScheduler::new(cfg.identity, cfg.limits, caps)
+            .unwrap_or_else(|err| panic!("RequestScheduler::new for {lanes} lanes failed: {err}"));
+        scheduler.measured_graph_durations(&m.graphs).unwrap();
+        let mut admissions: Vec<Option<Admission>> = (0..lanes).map(|_| None).collect();
+        for i in 0..lanes {
+            let handle = scheduler
+                .admit(RequestSpec {
+                    message_boundaries: vec![],
+                    prompt: vec![7; 4],
+                    conditioning: vec![],
+                    max_new_tokens: 2,
+                    grammar_constrained: false,
+                    prompt_logprobs: false,
+                    growable_output: false,
+                    preserve_message_anchor: false,
+                })
+                .unwrap_or_else(|err| panic!("admit lane {i}/{lanes} failed: {err}"));
+            admissions[handle.slot as usize] = Some(Admission {
+                handle,
+                sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
+                max_new_tokens: 2,
+                prompt: vec![7; 4],
+                data: PromptData {
+                    positions: (0..4).map(|position| [position; 3]).collect(),
+                    vision_token_indices: vec![-1; 4],
+                    ..Default::default()
+                },
+                grammar: AdmissionGrammar::Disabled,
+                ignore_eos: false,
+                prompt_logprobs: false,
+            });
+        }
+        assert!(admissions[lanes - 1].is_some());
+        let mut next_fence = 1u64;
+        let mut saw_wide_init = false;
+        let mut saw_wide_decode = false;
+        let mut steps = 0usize;
+        while let Some(step) = scheduler.plan() {
+            steps += 1;
+            assert!(steps <= lanes * 4 + 16, "wide-lane lifecycle did not converge for {lanes}");
+            if step.kind == GraphKind::Init && step.lanes.len() == lanes {
+                assert_eq!(step.lanes.last().unwrap().request.slot as usize, lanes - 1);
+                saw_wide_init = true;
+            }
+            if step.kind == GraphKind::Decode && step.lanes.len() == lanes {
+                assert_eq!(step.lanes.last().unwrap().request.slot as usize, lanes - 1);
+                saw_wide_decode = true;
+            }
+            scheduler.commit(&step, Fence(next_fence)).unwrap();
+            pack_inputs(&mut inputs, &cfg, &scheduler, &step, &admissions).unwrap();
+            let mut records = vec![CompletionRecord::default(); lanes];
+            for lane in &step.lanes {
+                let live = scheduler.request(lane.request).unwrap();
+                records[lane.request.slot as usize] = match step.kind {
+                    GraphKind::Init | GraphKind::Snapshot => CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: next_fence as i64,
+                        consumed_tokens: live.consumed_tokens as i64,
+                        generated_tokens: live.generated_tokens as i64,
+                        status: 1,
+                        token_id: -1,
+                        ..Default::default()
+                    },
+                    GraphKind::Prefill => CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: next_fence as i64,
+                        consumed_tokens: 4,
+                        generated_tokens: 1,
+                        status: 1,
+                        token_id: 11,
+                        ..Default::default()
+                    },
+                    GraphKind::Decode => CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: next_fence as i64,
+                        consumed_tokens: 5,
+                        generated_tokens: 2,
+                        status: 2,
+                        token_id: 12,
+                        ..Default::default()
+                    },
+                    other => panic!("unexpected graph kind {other:?}"),
+                };
+            }
+            scheduler
+                .complete(Fence(next_fence), &records, Default::default())
+                .unwrap();
+            next_fence += 1;
+        }
+        for admission in admissions.iter().flatten() {
+            scheduler.finish(admission.handle).unwrap();
+        }
+        assert_eq!(scheduler.free_slot_count(), lanes);
+        assert!(saw_wide_init, "expected full {lanes}-lane Init step");
+        assert!(saw_wide_decode, "expected full {lanes}-lane Decode step");
+    }
+}
+
+#[test]
+fn grammar_mask_cache_evicts_only_overlapping_lane_ranges() {
+    let (config, manifest, scheduler, mut admissions, mut step) = grammar_packing_fixture();
+    step.lanes = [6, 1, 3].map(|slot| step.lanes[slot].clone()).into();
+    let words = config.contract.vocabulary.div_ceil(32);
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+
+    // Round 0: all three lanes unconstrained -> all three upload 0xff and become cached.
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let uploaded_r0: Vec<usize> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "sampling_grammar_mask")
+        .map(|u| u.offset)
+        .collect();
+    assert_eq!(uploaded_r0, vec![6 * words * 4, 1 * words * 4, 3 * words * 4]);
+
+    // Round 1: all three still unconstrained -> zero mask uploads.
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    assert!(
+        !inputs
+            .uploads()
+            .iter()
+            .any(|u| u.buffer == "sampling_grammar_mask"),
+        "all unconstrained rows should remain cached"
+    );
+
+    // Round 2: constrain ONLY slot 1 -> ONLY slot 1 uploads; slots 6 and 3 stay cached.
+    admissions[1].as_mut().unwrap().grammar = AdmissionGrammar::Masked(vec![0x55; words]);
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let uploaded_r2: Vec<usize> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "sampling_grammar_mask")
+        .map(|u| u.offset)
+        .collect();
+    assert_eq!(uploaded_r2, vec![1 * words * 4]);
+
+    // Round 3: return slot 1 to unconstrained -> ONLY slot 1 re-uploads 0xff;
+    // disjoint slots 6 and 3 must NOT have been evicted by slot 1's constrained write.
+    admissions[1].as_mut().unwrap().grammar = AdmissionGrammar::Disabled;
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let uploaded_r3: Vec<usize> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "sampling_grammar_mask")
+        .map(|u| u.offset)
+        .collect();
+    assert_eq!(
+        uploaded_r3,
+        vec![1 * words * 4],
+        "only the previously constrained lane should re-upload neutral mask bytes"
+    );
+}
+
+#[test]
+fn prompt_histogram_direct_pack_matches_legacy_input_step_and_skips_oob_tokens() {
+    let mut cfg = config();
+    cfg.contract.vocabulary = 128;
+    cfg.contract.input_vocabulary = 128;
+    let m = manifest(&cfg);
+    let mut scheduler = RequestScheduler::new(
+        cfg.identity,
+        cfg.limits,
+        scheduler_capabilities(&cfg),
+    )
+    .unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+    // Mix duplicate tokens, token 0, vocab-1, and an out-of-vocab token (999) which must be ignored.
+    let prompt = vec![0, 7, 7, 7, 127, 127, 42, 999];
+    let handle = scheduler
+        .admit(RequestSpec {
+            message_boundaries: vec![],
+            prompt: prompt.clone(),
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    admissions[handle.slot as usize] = Some(Admission {
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 4,
+        prompt: prompt.clone(),
+        data: PromptData {
+            positions: (0..prompt.len() as i64).map(|p| [p; 3]).collect(),
+            vision_token_indices: vec![-1; prompt.len()],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    });
+    let step = scheduler.plan().unwrap();
+    scheduler.commit(&step, Fence(1)).unwrap();
+
+    let mut fast_inputs = Inputs::new(&cfg, &m).unwrap();
+    pack_inputs(&mut fast_inputs, &cfg, &scheduler, &step, &admissions).unwrap();
+    let fast_hist: Vec<i32> = fast_inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "admission_histogram")
+        .expect("init must stage admission_histogram")
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+
+    assert_eq!(fast_hist.len(), 128);
+    assert_eq!(fast_hist[0], 1);
+    assert_eq!(fast_hist[7], 3);
+    assert_eq!(fast_hist[42], 1);
+    assert_eq!(fast_hist[127], 2);
+    assert_eq!(fast_hist.iter().sum::<i32>(), 7);
+
+    // Compare byte-for-byte with explicit InputStep + Inputs::pack path.
+    let mut legacy_inputs = Inputs::new(&cfg, &m).unwrap();
+    let frame = InputStep {
+        config: &cfg,
+        scheduler: &scheduler,
+        step: &step,
+        graph_index: None,
+        admissions: &admissions,
+        slots: vec![handle.slot as i32; cfg.limits.request_capacity()],
+        generations: vec![handle.generation as i64; cfg.limits.request_capacity()],
+        lengths: vec![0; cfg.limits.request_capacity()],
+        samples: vec![0; cfg.limits.request_capacity()],
+    };
+    legacy_inputs.pack(&frame).unwrap();
+    let fast_all: Vec<(String, usize, Vec<u8>)> = fast_inputs
+        .uploads()
+        .into_iter()
+        .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+        .collect();
+    let legacy_all: Vec<(String, usize, Vec<u8>)> = legacy_inputs
+        .uploads()
+        .into_iter()
+        .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+        .collect();
+    assert_eq!(fast_all, legacy_all);
+}
+
+#[test]
+fn pack_zero_live_cached_template_matches_fresh_pack_across_repeated_calls() {
+    let (config, manifest, _, _, _) = grammar_packing_fixture();
+    let decode_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Decode)
+        .unwrap();
+    let mut cached = Inputs::new(&config, &manifest).unwrap();
+    cached.pack_zero_live(decode_idx, &config).unwrap();
+    let first: Vec<(String, usize, Vec<u8>)> = cached
+        .uploads()
+        .into_iter()
+        .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+        .collect();
+    // Second call hits the cached template for `decode_idx`.
+    cached.pack_zero_live(decode_idx, &config).unwrap();
+    let second: Vec<(String, usize, Vec<u8>)> = cached
+        .uploads()
+        .into_iter()
+        .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+        .collect();
+    let mut fresh = Inputs::new(&config, &manifest).unwrap();
+    fresh.pack_zero_live(decode_idx, &config).unwrap();
+    let expected: Vec<(String, usize, Vec<u8>)> = fresh
+        .uploads()
+        .into_iter()
+        .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+        .collect();
+    assert_eq!(first, expected);
+    assert_eq!(second, expected);
 }

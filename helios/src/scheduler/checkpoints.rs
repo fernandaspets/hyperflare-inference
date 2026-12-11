@@ -8,13 +8,149 @@
 
 use super::*;
 
-pub(super) type SelectionCache = HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>;
+#[derive(Default)]
+pub(super) struct SelectionCache {
+    pub(super) selections: HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>,
+    pub(super) readonly_snapshots: Option<cache_memory::ReadonlySnapshotIndex>,
+    pub(super) evictable_catalog: Option<std::sync::Arc<crate::cache::EvictableCatalog>>,
+}
 
-pub(super) struct PlanningScope<'a>(&'a std::cell::RefCell<Option<SelectionCache>>);
+/// Scoped immutable planning cache bound to `&RequestScheduler`.
+///
+/// Re-entrant: nested calls to [`RequestScheduler::checkpoint_planning_scope`] reuse the
+/// active outer cache (sharing both checkpoint selections and the read-only snapshot prefix
+/// index across multi-candidate packed-prefill evaluation) and clear it when the outermost
+/// guard drops.
+pub struct PlanningScope<'a> {
+    cache: &'a std::cell::RefCell<Option<SelectionCache>>,
+    owns_scope: bool,
+}
 
 impl Drop for PlanningScope<'_> {
     fn drop(&mut self) {
-        *self.0.borrow_mut() = None;
+        if self.owns_scope {
+            *self.cache.borrow_mut() = None;
+        }
+    }
+}
+
+/// Adaptive per-scheduler gate for sub-page trailing open-reasoning interior anchors
+/// (`0 < prompt_tokens - raw_anchor < page_tokens`).
+///
+/// Workloads that strip an opening reasoning prefix between turns diverge right at `raw_anchor`
+/// and need the interior cut to preserve multi-turn reuse. Workloads that retain the opening
+/// reasoning prefix verbatim across turns (e.g. interleaved reasoning tool loops) instead match
+/// all the way through `prompt_tokens`; unconditionally splitting at `raw_anchor` on every turn
+/// doubles both prefill launches and aliased recurrent-state snapshot consumption for pairs of
+/// checkpoints separated by only a few tokens.
+///
+/// The gate keeps stride `1` (preserving every trailing interior anchor) until
+/// [`Self::BACKOFF_START`] strict continuations (`query_len > matched_tokens`) confirm the
+/// trailing suffix is retained, then backs off exponentially (`2, 4, 8, 16, 32, 64`). Any single
+/// continuation that diverges inside the trailing suffix — observed either against a probed
+/// `(Anchor, Endpoint)` pair or against a recorded skipped-anchor prefix key — resets the stride
+/// immediately to `1`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TrailingAnchorGate {
+    unstripped_continuations: u32,
+    deferred_since_probe: u32,
+    suppressed_endpoints: std::collections::HashSet<CheckpointId>,
+    suppressed_order: VecDeque<CheckpointId>,
+    skipped_anchors: HashMap<PrefixKey, u64>,
+    skipped_order: VecDeque<PrefixKey>,
+}
+
+impl TrailingAnchorGate {
+    /// Consecutive strict unstripped continuations required before backing off past stride `1`.
+    pub(super) const BACKOFF_START: u32 = 4;
+    /// Maximum doubling shift past `BACKOFF_START` (`1 << 6 = 64`).
+    const MAX_SHIFT: u32 = 6;
+    /// Upper bound on tracked suppressed endpoints and skipped-anchor prefix keys per scheduler.
+    const MAX_TRACKED: usize = 8_192;
+
+    #[inline]
+    pub(super) fn probe_stride(&self) -> u32 {
+        if self.unstripped_continuations < Self::BACKOFF_START {
+            1
+        } else {
+            let shift = (self.unstripped_continuations - Self::BACKOFF_START + 1)
+                .min(Self::MAX_SHIFT);
+            1u32 << shift
+        }
+    }
+
+    /// Decide whether a newly admitted open-reasoning prompt with a sub-page trailing interior
+    /// anchor should pay the extra split and snapshot to probe `raw_anchor`.
+    pub(super) fn should_preserve(&mut self) -> bool {
+        let stride = self.probe_stride();
+        if stride <= 1 {
+            self.deferred_since_probe = 0;
+            return true;
+        }
+        self.deferred_since_probe = self.deferred_since_probe.saturating_add(1);
+        if self.deferred_since_probe >= stride {
+            self.deferred_since_probe = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn note_unstripped(&mut self) {
+        let cap = Self::BACKOFF_START.saturating_add(Self::MAX_SHIFT);
+        self.unstripped_continuations = self.unstripped_continuations.saturating_add(1).min(cap);
+    }
+
+    pub(super) fn note_stripped(&mut self) {
+        self.unstripped_continuations = 0;
+        self.deferred_since_probe = 0;
+    }
+
+    pub(super) fn is_suppressed_endpoint(&self, id: CheckpointId) -> bool {
+        self.suppressed_endpoints.contains(&id)
+    }
+
+    pub(super) fn has_skipped_anchors(&self) -> bool {
+        !self.skipped_anchors.is_empty()
+    }
+
+    pub(super) fn skipped_anchor_missed(&self, key: &PrefixKey, query_len: u64) -> bool {
+        self.skipped_anchors
+            .get(key)
+            .is_some_and(|&endpoint| query_len >= endpoint)
+    }
+
+    pub(super) fn record_suppressed(
+        &mut self,
+        endpoint_id: CheckpointId,
+        skipped_anchor_key: PrefixKey,
+        prompt_tokens: u64,
+    ) {
+        if self.suppressed_endpoints.insert(endpoint_id) {
+            self.suppressed_order.push_back(endpoint_id);
+            while self.suppressed_order.len() > Self::MAX_TRACKED {
+                if let Some(oldest) = self.suppressed_order.pop_front() {
+                    self.suppressed_endpoints.remove(&oldest);
+                }
+            }
+        }
+        match self.skipped_anchors.entry(skipped_anchor_key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let current = *entry.get();
+                if prompt_tokens < current {
+                    entry.insert(prompt_tokens);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(prompt_tokens);
+                self.skipped_order.push_back(skipped_anchor_key);
+                while self.skipped_order.len() > Self::MAX_TRACKED {
+                    if let Some(oldest) = self.skipped_order.pop_front() {
+                        self.skipped_anchors.remove(&oldest);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -85,6 +221,34 @@ pub(super) struct CapturePlan {
     budget: bool,
 }
 
+/// Rank-independent checkpoint-capture directive exported by rank 0 for lockstep Narrow
+/// execution. Peer ranks re-quote snapshot reservations against their own local prefix cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LockedCapture {
+    pub(super) slot: u32,
+    accounting: CheckpointAccounting,
+    anchor: usize,
+    cut: Option<Cut>,
+    reserve_guard: bool,
+    unknown: bool,
+    budget: bool,
+}
+
+impl CapturePlan {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(super) fn to_locked(&self) -> LockedCapture {
+        LockedCapture {
+            slot: self.handle.slot,
+            accounting: self.accounting.clone(),
+            anchor: self.anchor,
+            cut: self.cut,
+            reserve_guard: self.reserve_guard,
+            unknown: self.unknown,
+            budget: self.budget,
+        }
+    }
+}
+
 impl CapturePlan {
     pub(super) fn requires_feedback(&self) -> bool {
         self.cut.is_some() || self.reserve_guard
@@ -147,9 +311,16 @@ impl LiveRequest {
 }
 
 impl RequestScheduler {
-    pub(super) fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
-        *self.checkpoint_selections.borrow_mut() = Some(HashMap::new());
-        PlanningScope(&self.checkpoint_selections)
+    pub fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
+        let mut slot = self.checkpoint_selections.borrow_mut();
+        let owns_scope = slot.is_none();
+        if owns_scope {
+            *slot = Some(SelectionCache::default());
+        }
+        PlanningScope {
+            cache: &self.checkpoint_selections,
+            owns_scope,
+        }
     }
     pub(super) fn revoke_unused_anchor_guards(&mut self) -> bool {
         let handle = self
@@ -197,9 +368,14 @@ impl RequestScheduler {
             .iter()
             .map(|&capacity| {
                 // Prefill dispatch retains measured costs after expiry; aging alone
-                // does not make its predicted work unknown.
-                let prefill = self.costs.prefill_predictor(kind, capacity);
+                // does not make its predicted work unknown. Prefer same-capacity solo
+                // siblings (preserving affine partial-fill and history slopes) before
+                // falling back to measured packed prefill peers so packed-only workloads
+                // still price prompt-endpoint and terminal captures.
+                let solo_prefill = self.costs.prefill_predictor(kind, capacity);
                 if !has_terminal_catalog {
+                    let prefill = solo_prefill
+                        .or_else(|| self.costs.packed_prefill_predictor(kind, capacity));
                     return PrefillCatalogCost {
                         capacity,
                         has_terminal: false,
@@ -208,9 +384,22 @@ impl RequestScheduler {
                     };
                 }
                 let has_terminal = self.terminal_prefill_catalog.binary_search(&capacity).is_ok();
-                let terminal = if has_terminal {
+                let solo_terminal = if has_terminal {
                     self.costs
                         .prefill_predictor(GraphKind::TerminalPrefill, capacity)
+                } else {
+                    None
+                };
+                let prefill = solo_prefill
+                    .or(solo_terminal)
+                    .or_else(|| self.costs.packed_prefill_predictor(kind, capacity));
+                let terminal = if has_terminal {
+                    solo_terminal
+                        .or(solo_prefill)
+                        .or_else(|| {
+                            self.costs
+                                .packed_prefill_predictor(GraphKind::TerminalPrefill, capacity)
+                        })
                         .or(prefill)
                 } else {
                     prefill
@@ -526,13 +715,15 @@ impl RequestScheduler {
             .checkpoint_selections
             .borrow()
             .as_ref()
-            .and_then(|cache| cache.get(&(request.handle, quote_storage)))
+            .and_then(|cache| cache.selections.get(&(request.handle, quote_storage)))
         {
             return value.clone();
         }
         let selection = self.checkpoint_selection_uncached(request, quote_storage);
         if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
-            cache.insert((request.handle, quote_storage), selection.clone());
+            cache
+                .selections
+                .insert((request.handle, quote_storage), selection.clone());
         }
         selection
     }
@@ -572,8 +763,136 @@ impl RequestScheduler {
         Some((whole, split_ns))
     }
 
+    fn anchor_baseline_start(request: &LiveRequest) -> usize {
+        request
+            .checkpoints
+            .baseline_interval
+            .filter(|&(_, end)| end == request.prompt_tokens)
+            .map_or(request.admission_reused_tokens as usize, |(start, _)| start)
+            .max(request.prefix_tokens as usize)
+    }
+
+    /// Whether `raw_anchor` advances the request's cached prefix by less than one KV page
+    /// (`page_tokens`). Splitting prefill at an interior anchor inside a single sub-page
+    /// suffix cannot add a full KV page of reusable prefix and would force an entire extra
+    /// prefill step just for the short trailing generation prefix (for example `<think>`).
+    fn sub_page_interior_anchor(&self, request: &LiveRequest, raw_anchor: usize) -> bool {
+        let baseline_start = Self::anchor_baseline_start(request);
+        raw_anchor < request.prompt_tokens
+            && raw_anchor.saturating_sub(baseline_start) < self.capabilities.page_tokens
+    }
+
     fn budget_interior_anchor(&self, request: &LiveRequest) -> bool {
-        self.policy.checkpoint_extra_work_fraction == 0.0 || !request.preserve_message_anchor
+        self.policy.checkpoint_extra_work_fraction == 0.0
+            || !request.preserve_message_anchor
+            || self.sub_page_interior_anchor(request, request.checkpoint_anchor())
+    }
+
+    fn keep_unmeasured_interior_anchor(&self, request: &LiveRequest, raw_anchor: usize) -> bool {
+        let fraction = self.policy.checkpoint_extra_work_fraction;
+        if fraction >= 1.0 {
+            return true;
+        }
+        if fraction == 0.0 {
+            return false;
+        }
+        let baseline_start = Self::anchor_baseline_start(request);
+        !((baseline_start > 0 || request.preserve_message_anchor)
+            && self.sub_page_interior_anchor(request, raw_anchor))
+    }
+
+    /// Whether this request's trailing sub-page interior anchor was suppressed at admission by
+    /// `trailing_anchor_gate` and has not since been satisfied by a cache restore/rebind.
+    #[inline]
+    fn suppress_trailing_interior_anchor(&self, request: &LiveRequest, raw_anchor: usize) -> bool {
+        request.suppressed_trailing_anchor == Some(raw_anchor)
+            && raw_anchor < request.prompt_tokens
+            && request.prefix_tokens < raw_anchor as u64
+    }
+
+    /// Update `trailing_anchor_gate` from a fresh open-reasoning admission lookup and decide
+    /// whether to suppress a trailing sub-page interior anchor (`0 < prompt_len - raw_anchor <
+    /// page_tokens`) for the new request.
+    pub(super) fn decide_suppressed_trailing_anchor(
+        &mut self,
+        fresh_admission: bool,
+        prompt_logprobs: bool,
+        preserve_message_anchor: bool,
+        inbound_present: bool,
+        history: &PrefixHistory,
+        message_boundaries: &[usize],
+        prompt_len: usize,
+        matched_checkpoint: Option<CheckpointId>,
+        matched_tokens: u64,
+        consumed: u64,
+    ) -> Option<usize> {
+        if !fresh_admission
+            || prompt_logprobs
+            || !preserve_message_anchor
+            || self.limits.snapshots == 0
+            || self.policy.checkpoint_extra_work_fraction == 0.0
+        {
+            return None;
+        }
+        let page_tokens = self.capabilities.page_tokens;
+        let query_len = prompt_len as u64;
+        let mut stripped = false;
+        if !inbound_present
+            && matched_tokens < query_len
+            && self.trailing_anchor_gate.has_skipped_anchors()
+        {
+            for &end in message_boundaries.iter().rev() {
+                let end_u64 = end as u64;
+                if end_u64 <= matched_tokens || end_u64 >= query_len {
+                    continue;
+                }
+                if let Some(key) = history.key_at(end_u64)
+                    && self
+                        .trailing_anchor_gate
+                        .skipped_anchor_missed(&key, query_len)
+                {
+                    self.trailing_anchor_gate.note_stripped();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped
+            && !inbound_present
+            && query_len > matched_tokens
+            && let Some(id) = matched_checkpoint
+            && let Ok(cp) = self.cache.checkpoint(id)
+        {
+            let role = cp.retention_rank().role;
+            let page_u64 = page_tokens as u64;
+            if role == RetentionRole::Anchor
+                && self
+                    .cache
+                    .has_ready_subpage_endpoint_child(id, page_u64, query_len)
+            {
+                self.trailing_anchor_gate.note_stripped();
+            } else if self.trailing_anchor_gate.is_suppressed_endpoint(id) {
+                self.trailing_anchor_gate.note_unstripped();
+            } else if role == RetentionRole::Endpoint
+                && let Some(parent_id) = cp.parent()
+                && let Ok(parent) = self.cache.checkpoint(parent_id)
+                && parent.retention_rank().role == RetentionRole::Anchor
+            {
+                let gap = matched_tokens.saturating_sub(parent.prefix().consumed_tokens);
+                if gap > 0 && gap < page_u64 {
+                    self.trailing_anchor_gate.note_unstripped();
+                }
+            }
+        }
+        let raw_anchor = message_boundaries.last().copied().unwrap_or(prompt_len);
+        let trailing_subpage = raw_anchor > consumed as usize
+            && raw_anchor < prompt_len
+            && prompt_len.saturating_sub(raw_anchor) < page_tokens;
+        if trailing_subpage && !self.trailing_anchor_gate.should_preserve() {
+            Some(raw_anchor)
+        } else {
+            None
+        }
     }
 
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
@@ -581,6 +900,9 @@ impl RequestScheduler {
             return None;
         }
         let raw_anchor = request.checkpoint_anchor();
+        if self.suppress_trailing_interior_anchor(request, raw_anchor) {
+            return Some(request.prompt_tokens);
+        }
         if raw_anchor >= request.prompt_tokens
             || request.prefix_tokens == raw_anchor as u64
             || !self.budget_interior_anchor(request)
@@ -650,7 +972,7 @@ impl RequestScheduler {
                 request.checkpoints.extra_spent_ns,
                 fraction,
             ),
-            None => fraction > 0.0,
+            None => self.keep_unmeasured_interior_anchor(request, raw_anchor),
         };
         if keep_raw {
             Some(raw_anchor)
@@ -716,15 +1038,21 @@ impl RequestScheduler {
         // Under a nonzero fraction, requests whose generation prompt opens a
         // reasoning block (`preserve_message_anchor`, set when
         // `output.content.start == OutputStart::Reasoning`) retain `raw_anchor`
-        // without charging its split so stripped reasoning tags do not break
-        // multi-turn reuse.
+        // without charging its split once `raw_anchor` advances the cached prefix
+        // by at least one KV page (`page_tokens`), so stripped reasoning tags do
+        // not break multi-turn reuse while short sub-page suffixes do not pay a
+        // full second prefill step.
         // Otherwise an interior message boundary is kept only when its predicted
         // split overhead fits the request's extra-work allowance (reducing to
         // exact zero split cost when `fraction == 0.0`). Unknown prefill costs
-        // retain best-effort interior anchors under nonzero fractions and fall
-        // back to the zero-split prompt end under zero fraction.
+        // retain best-effort interior anchors under nonzero fractions when they
+        // advance the cached prefix by at least one KV page (or `fraction >= 1.0`)
+        // and otherwise fall back to the zero-split prompt end.
         let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens {
-            if !self.budget_interior_anchor(request) {
+            if self.suppress_trailing_interior_anchor(request, raw_anchor) {
+                accounting.budgeted_anchor = None;
+                (request.prompt_tokens, 0)
+            } else if !self.budget_interior_anchor(request) {
                 accounting.budgeted_anchor = None;
                 (raw_anchor, 0)
             } else if raw_anchor > start {
@@ -749,7 +1077,9 @@ impl RequestScheduler {
                             (request.prompt_tokens, 0)
                         }
                     }
-                    None if fraction > 0.0 => (raw_anchor, 0),
+                    None if self.keep_unmeasured_interior_anchor(request, raw_anchor) => {
+                        (raw_anchor, 0)
+                    }
                     None => (request.prompt_tokens, 0),
                 };
                 accounting.budgeted_anchor = Some((raw_anchor, request.prompt_tokens, chosen));
@@ -872,20 +1202,26 @@ impl RequestScheduler {
                 .filter(|cut| cut.endpoint > start)
                 .count()
                 - usize::from(request.anchor_guard.is_some() && start < anchor);
+            let subpage_endpoint_without_eviction = role == RetentionRole::Endpoint
+                && left > 0
+                && endpoint.saturating_sub(left) < self.capabilities.page_tokens;
             let protected_budget = (role == RetentionRole::Endpoint)
                 .then_some(endpoint.saturating_sub(left) as u64);
-            if quote_storage
-                && self
-                    .quote_snapshots_preserving_with_budget(
+            if quote_storage {
+                let fits = if subpage_endpoint_without_eviction {
+                    self.can_quote_free_snapshots_preserving(1, rows, 0, rank, protected_budget)
+                } else {
+                    self.can_quote_snapshots_preserving_with_budget(
                         1,
                         rows,
                         0,
                         rank,
                         protected_budget,
                     )
-                    .is_none()
-            {
-                continue;
+                };
+                if !fits {
+                    continue;
+                }
             }
             accounting.reserved_ns = accounting.reserved_ns.saturating_add(charge);
             accounting.cuts.push(Cut {
@@ -969,6 +1305,12 @@ impl RequestScheduler {
                 .len()
                 .saturating_sub(usize::from(request.anchor_guard.is_some()))
                 .max(rows);
+            let subpage_endpoint_without_eviction = cut.is_some_and(|cut| {
+                cut.role == RetentionRole::Endpoint
+                    && request.prefix_tokens > 0
+                    && (cut.endpoint as u64).saturating_sub(request.prefix_tokens)
+                        < self.capabilities.page_tokens as u64
+            });
             let protected_budget = cut
                 .filter(|cut| cut.role == RetentionRole::Endpoint)
                 .map(|cut| (cut.endpoint as u64).saturating_sub(request.prefix_tokens));
@@ -982,7 +1324,26 @@ impl RequestScheduler {
                 && request.anchor_guard.is_some())
                 && rows > 0;
             let quote = if needs_quote {
-                if multi_prefill {
+                if subpage_endpoint_without_eviction {
+                    if multi_prefill {
+                        let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
+                        pool.quote_free_snapshots_preserving(
+                            rows,
+                            planned_rows,
+                            0,
+                            rank,
+                            protected_budget,
+                        )
+                    } else {
+                        self.quote_free_snapshots_preserving(
+                            rows,
+                            planned_rows,
+                            0,
+                            rank,
+                            protected_budget,
+                        )
+                    }
+                } else if multi_prefill {
                     let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
                     pool.quote_snapshots_preserving_with_budget(
                         rows,
@@ -1045,6 +1406,145 @@ impl RequestScheduler {
         plans
     }
 
+    /// Re-quotes rank-0-authoritative checkpoint directives against this rank's local snapshot
+    /// pool so peer ranks never reuse another rank's eviction `CheckpointId`s.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(super) fn requote_locked_captures(
+        &self,
+        step: &ScheduledStep,
+        locked: &[LockedCapture],
+    ) -> Result<Vec<CapturePlan>> {
+        let mut plans = Vec::with_capacity(locked.len());
+        let multi_prefill = step
+            .lanes
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| step.lane_kind(*row).is_prefill())
+            .count()
+            > 1;
+        let mut pool: Option<cache_memory::SnapshotQuotePool<'_>> = None;
+        for entry in locked {
+            let lane = step
+                .lanes
+                .iter()
+                .find(|lane| lane.request.slot == entry.slot)
+                .ok_or("locked checkpoint capture references unscheduled slot")?;
+            let request = self.request(lane.request)?;
+            let cut = entry.cut;
+            let anchor = entry.anchor;
+            let reserve_guard = entry.reserve_guard && request.anchor_guard.is_none();
+            let end = lane.start_position as usize + lane.tokens;
+            let rank = RetentionRank {
+                use_epoch: entry.accounting.demand_epoch,
+                role: cut.map_or(RetentionRole::Endpoint, |c| c.role),
+                consumed_tokens: end as u64,
+            };
+            let rows = usize::from(cut.is_some()) + usize::from(reserve_guard);
+            let planned_rows = entry
+                .accounting
+                .cuts
+                .len()
+                .saturating_sub(usize::from(request.anchor_guard.is_some()))
+                .max(rows);
+            let subpage_endpoint_without_eviction = cut.is_some_and(|c| {
+                c.role == RetentionRole::Endpoint
+                    && request.prefix_tokens > 0
+                    && (c.endpoint as u64).saturating_sub(request.prefix_tokens)
+                        < self.capabilities.page_tokens as u64
+            });
+            let protected_budget = cut
+                .filter(|c| c.role == RetentionRole::Endpoint)
+                .map(|c| (c.endpoint as u64).saturating_sub(request.prefix_tokens));
+            let wait_snapshots = pool.as_ref().map_or(1, |pool| {
+                self.free_snapshots
+                    .len()
+                    .saturating_sub(pool.free_snapshot_count())
+                    + 1
+            });
+            let needs_quote = !(cut.is_some_and(|c| c.role == RetentionRole::Anchor)
+                && request.anchor_guard.is_some())
+                && rows > 0;
+            let quote = if needs_quote {
+                if subpage_endpoint_without_eviction {
+                    if multi_prefill {
+                        let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
+                        pool.quote_free_snapshots_preserving(
+                            rows,
+                            planned_rows,
+                            0,
+                            rank,
+                            protected_budget,
+                        )
+                    } else {
+                        self.quote_free_snapshots_preserving(
+                            rows,
+                            planned_rows,
+                            0,
+                            rank,
+                            protected_budget,
+                        )
+                    }
+                } else if multi_prefill {
+                    let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
+                    pool.quote_snapshots_preserving_with_budget(
+                        rows,
+                        planned_rows,
+                        0,
+                        rank,
+                        protected_budget,
+                    )
+                } else {
+                    self.quote_snapshots_preserving_with_budget(
+                        rows,
+                        planned_rows,
+                        0,
+                        rank,
+                        protected_budget,
+                    )
+                }
+            } else {
+                None
+            };
+            if needs_quote
+                && let Some(pool) = pool.as_mut()
+            {
+                let committed_quote = if cut.is_some_and(|c| c.role == RetentionRole::Anchor) {
+                    if rows == 1 && planned_rows == 1 {
+                        quote.clone()
+                    } else {
+                        pool.quote_snapshots(1, 0, rank)
+                    }
+                } else if quote.is_some() {
+                    quote.clone()
+                } else if reserve_guard && request.anchor_guard.is_none() {
+                    let guard_rank = RetentionRank {
+                        use_epoch: entry.accounting.demand_epoch,
+                        role: RetentionRole::Anchor,
+                        consumed_tokens: anchor as u64,
+                    };
+                    pool.quote_snapshots(1, 0, guard_rank)
+                } else {
+                    None
+                };
+                if let Some(committed) = committed_quote {
+                    pool.apply_quote(&committed);
+                }
+            }
+            plans.push(CapturePlan {
+                handle: lane.request,
+                accounting: entry.accounting.clone(),
+                anchor,
+                cut,
+                quote,
+                reserve_guard,
+                wait_snapshots,
+                unknown: entry.unknown,
+                budget: entry.budget,
+            });
+        }
+        Ok(plans)
+    }
+
     pub(super) fn checkpoint_anchor_waiting(&self, plans: &[CapturePlan]) -> bool {
         !self.submissions.is_empty()
             && plans.iter().any(|plan| {
@@ -1095,6 +1595,7 @@ impl RequestScheduler {
         plans: &[CapturePlan],
         fence: Fence,
     ) -> Result<()> {
+        let mut commit_index: Option<cache_memory::ReadonlySnapshotIndex> = None;
         for plan in plans {
             let handle = plan.handle;
             let mut accounting = plan.accounting.clone();
@@ -1128,10 +1629,12 @@ impl RequestScheduler {
                         role: cut.role,
                         consumed_tokens: cut.endpoint as u64,
                     };
-                    quote = self.quote_snapshots(1, 0, rank);
+                    quote = self.quote_snapshots_with_index(&mut commit_index, 1, 1, 0, rank, None);
                 }
                 if let Some(quote) = quote {
-                    if let Some(mut rows) = self.apply_snapshot_quote(&quote)? {
+                    if let Some(mut rows) =
+                        self.apply_snapshot_quote_with_index(&mut commit_index, &quote)?
+                    {
                         if plan.reserve_guard {
                             let guard = rows.remove(0);
                             self.request_mut(handle)?.anchor_guard = Some(guard);
@@ -1149,8 +1652,12 @@ impl RequestScheduler {
                     role: RetentionRole::Anchor,
                     consumed_tokens: plan.anchor as u64,
                 };
-                if let Some(quote) = self.quote_snapshots(1, 0, rank) {
-                    if let Some(rows) = self.apply_snapshot_quote(&quote)? {
+                if let Some(quote) =
+                    self.quote_snapshots_with_index(&mut commit_index, 1, 1, 0, rank, None)
+                {
+                    if let Some(rows) =
+                        self.apply_snapshot_quote_with_index(&mut commit_index, &quote)?
+                    {
                         self.request_mut(handle)?.anchor_guard = rows.first().copied();
                     }
                 }
@@ -1197,7 +1704,7 @@ impl RequestScheduler {
     pub(super) fn credit_checkpoint_decode(
         &mut self,
         step: &ScheduledStep,
-        useful: &[u64; REQUEST_LANES],
+        useful: &[u64],
         generated: &[GeneratedToken],
         timing: crate::execution::ExecutionTiming,
     ) {
@@ -1249,7 +1756,10 @@ impl RequestScheduler {
         if self.limits.snapshots == 0 {
             return Ok(None);
         }
-        if request.deferred_prefill {
+        if request.deferred_prefill
+            || (request.preserve_message_anchor
+                && request.consumed_tokens > request.prompt_tokens as u64)
+        {
             return Ok(None);
         }
         let (mut accounting, _, _) = self.checkpoint_selection(request);
@@ -1279,9 +1789,17 @@ impl RequestScheduler {
             consumed_tokens: request.consumed_tokens,
         };
         let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
-        let quote = self.quote_snapshots_with_budget(1, 0, rank, Some(gain_tokens));
+        let mut quote_index = None;
+        let quote = self.quote_snapshots_with_index(
+            &mut quote_index,
+            1,
+            1,
+            0,
+            rank,
+            Some(gain_tokens),
+        );
         let rows = match quote {
-            Some(quote) => self.apply_snapshot_quote(&quote)?,
+            Some(quote) => self.apply_snapshot_quote_with_index(&mut quote_index, &quote)?,
             None => None,
         };
         let snapshot = rows.and_then(|rows| rows.first().copied());
@@ -5155,6 +5673,259 @@ mod tests {
     }
 
     #[test]
+    fn sub_page_preserved_reasoning_anchor_is_budgeted_and_preserves_multi_turn_reuse() {
+        // `tests::scheduler` uses page_tokens = 64.
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Warm a 512-token shared prefix checkpoint (reused across subsequent turns).
+        let base_prefix: Vec<u32> = (0..512).map(|i| (i % 97) as u32 + 1).collect();
+        let mut warm = super::super::tests::spec(512, 3);
+        warm.prompt = base_prefix.clone();
+        let h_warm = scheduler.admit(warm).unwrap();
+        let mut fence = 1u64;
+        while scheduler.request(h_warm).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        scheduler.cancel(h_warm).unwrap();
+
+        // Turn 1: sub-page continuation (+28 tokens before raw_anchor=540 < page_tokens=64,
+        // +2 trailing `<think>` tokens to prompt=542). Splitting 512..542 into 512..540 + 540..542
+        // costs +100% extra work (> 5% allowance), so it must fall back to a single prefill to 542.
+        let mut turn1_prompt = base_prefix.clone();
+        turn1_prompt.extend((512..540).map(|i| (i % 89) as u32 + 200));
+        turn1_prompt.extend([9901, 9902]);
+        let mut turn1_spec = super::super::tests::spec(542, 3);
+        turn1_spec.prompt = turn1_prompt.clone();
+        turn1_spec.message_boundaries = vec![512, 540];
+        turn1_spec.preserve_message_anchor = true;
+        let h1 = scheduler.admit(turn1_spec).unwrap();
+        let r1 = scheduler.request(h1).unwrap();
+        assert_eq!(r1.admission_reused_tokens, 512);
+        let (sel1, _, _) = scheduler.checkpoint_selection(r1);
+        assert_eq!(sel1.cuts.len(), 1);
+        assert_eq!(sel1.cuts[0].endpoint, 542);
+        assert_eq!(sel1.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(scheduler.request_anchor_endpoint(r1), Some(542));
+
+        let mut prefill_steps = 0usize;
+        while scheduler.request(h1).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            if step.kind.is_prefill() {
+                prefill_steps += 1;
+            }
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        assert_eq!(
+            prefill_steps, 1,
+            "sub-page open-reasoning continuation must complete in one prefill wave"
+        );
+        scheduler.cancel(h1).unwrap();
+
+        // Exact-prompt follow-up on Turn 1 must hit 542 and refresh the 542 fallback Anchor.
+        let mut exact_spec = super::super::tests::spec(542, 3);
+        exact_spec.prompt = turn1_prompt;
+        exact_spec.message_boundaries = vec![512, 540];
+        exact_spec.preserve_message_anchor = true;
+        let h_exact = scheduler.admit(exact_spec).unwrap();
+        let r_exact = scheduler.request(h_exact).unwrap();
+        assert_eq!(r_exact.admission_reused_tokens, 542);
+        assert_eq!(scheduler.request_anchor_endpoint(r_exact), Some(542));
+        scheduler.promote_request_anchor(h_exact).unwrap();
+        scheduler.cancel(h_exact).unwrap();
+
+        // Turn 2 (stripped `<think>`): grows +48 tokens past 512 (raw_anchor=560 < 512+64),
+        // still sub-page -> single-shot prefill to 562 without splitting.
+        let mut turn2_prompt = base_prefix.clone();
+        turn2_prompt.extend((512..560).map(|i| (i % 89) as u32 + 200));
+        turn2_prompt.extend([9901, 9902]);
+        let mut turn2_spec = super::super::tests::spec(562, 3);
+        turn2_spec.prompt = turn2_prompt;
+        turn2_spec.message_boundaries = vec![512, 540, 560];
+        turn2_spec.preserve_message_anchor = true;
+        let h2 = scheduler.admit(turn2_spec).unwrap();
+        let r2 = scheduler.request(h2).unwrap();
+        assert_eq!(r2.admission_reused_tokens, 512);
+        assert_eq!(scheduler.request_anchor_endpoint(r2), Some(562));
+        scheduler.cancel(h2).unwrap();
+
+        // Turn 3 (stripped `<think>`): grows +70 tokens past 512 (raw_anchor=582 >= 512+64),
+        // crossing one KV page -> must preserve raw_anchor=582 unconditionally so Turn 4 reuses it.
+        let mut turn3_prompt = base_prefix.clone();
+        turn3_prompt.extend((512..582).map(|i| (i % 89) as u32 + 200));
+        turn3_prompt.extend([9901, 9902]);
+        let mut turn3_spec = super::super::tests::spec(584, 3);
+        turn3_spec.prompt = turn3_prompt;
+        turn3_spec.message_boundaries = vec![512, 540, 560, 582];
+        turn3_spec.preserve_message_anchor = true;
+        let h3 = scheduler.admit(turn3_spec).unwrap();
+        let r3 = scheduler.request(h3).unwrap();
+        assert_eq!(r3.admission_reused_tokens, 512);
+        let (sel3, _, _) = scheduler.checkpoint_selection(r3);
+        assert_eq!(sel3.cuts[0].endpoint, 582);
+        assert_eq!(sel3.cuts[0].role, RetentionRole::Anchor);
+        assert_eq!(scheduler.request_anchor_endpoint(r3), Some(582));
+        while scheduler.request(h3).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        scheduler.cancel(h3).unwrap();
+
+        // Turn 4 (stripped `<think>`): reuses the published 582-token anchor directly.
+        let mut turn4_prompt = base_prefix;
+        turn4_prompt.extend((512..582).map(|i| (i % 89) as u32 + 200));
+        turn4_prompt.extend((582..600).map(|i| (i % 83) as u32 + 400));
+        turn4_prompt.extend([9901, 9902]);
+        let mut turn4_spec = super::super::tests::spec(602, 3);
+        turn4_spec.prompt = turn4_prompt;
+        turn4_spec.message_boundaries = vec![512, 582, 600];
+        turn4_spec.preserve_message_anchor = true;
+        let h4 = scheduler.admit(turn4_spec).unwrap();
+        let r4 = scheduler.request(h4).unwrap();
+        assert_eq!(
+            r4.admission_reused_tokens, 582,
+            "Turn 4 must reuse Turn 3's preserved anchor once cumulative growth crossed page_tokens"
+        );
+        // 600 - 582 = 18 < 64 -> Turn 4 itself stays single-shot to 602.
+        assert_eq!(scheduler.request_anchor_endpoint(r4), Some(602));
+        scheduler.cancel(h4).unwrap();
+    }
+
+    #[test]
+    fn sub_page_anchor_handles_unmeasured_cold_costs_and_multi_chunk_monotonicity() {
+        // 1. Cold unmeasured prefill costs (`anchor_split_ns == None`): a sub-page continuation
+        //    must still avoid a blind cold split at fraction=0.05, while fraction>=1.0 opts in.
+        let mut cold = super::super::tests::scheduler(2, 128, 16);
+        cold.prefill_graphs(&[128, 512]).unwrap();
+        // Warm 512-token prefix using 512-capacity prefill, leaving 128-capacity unmeasured.
+        measure(&mut cold, GraphKind::Prefill, 512, 200);
+        measure(&mut cold, GraphKind::Snapshot, 1, 5);
+        cold.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.05,
+            ..Default::default()
+        })
+        .unwrap();
+        let prefix: Vec<u32> = (0..512).map(|i| (i % 97) as u32 + 1).collect();
+        let mut warm = super::super::tests::spec(512, 3);
+        warm.prompt = prefix.clone();
+        let h_warm = cold.admit(warm).unwrap();
+        let mut fence = 1u64;
+        while cold.request(h_warm).unwrap().phase != RequestPhase::Decode {
+            let step = cold.plan().unwrap();
+            cold.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut cold, &step, Fence(fence), 50);
+            fence += 1;
+        }
+        cold.cancel(h_warm).unwrap();
+
+        let mut short_prompt = prefix.clone();
+        short_prompt.extend((512..540).map(|i| (i % 89) as u32 + 300));
+        short_prompt.extend([9901, 9902]);
+        let mut spec = super::super::tests::spec(542, 3);
+        spec.prompt = short_prompt;
+        spec.message_boundaries = vec![512, 540];
+        spec.preserve_message_anchor = true;
+        let h = cold.admit(spec.clone()).unwrap();
+        let r = cold.request(h).unwrap();
+        assert_eq!(r.admission_reused_tokens, 512);
+        let (sel, _, _) = cold.checkpoint_selection(r);
+        assert_eq!(
+            sel.cuts[0].endpoint, 542,
+            "unmeasured cold sub-page continuation must not blindly split at fraction=0.05"
+        );
+        assert_eq!(cold.request_anchor_endpoint(r), Some(542));
+        cold.cancel(h).unwrap();
+
+        let mut cold_hi = super::super::tests::scheduler(2, 128, 16);
+        cold_hi.prefill_graphs(&[128, 512]).unwrap();
+        measure(&mut cold_hi, GraphKind::Prefill, 512, 200);
+        measure(&mut cold_hi, GraphKind::Snapshot, 1, 5);
+        cold_hi
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 1.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut warm_hi = super::super::tests::spec(512, 3);
+        warm_hi.prompt = prefix;
+        let h_warm_hi = cold_hi.admit(warm_hi).unwrap();
+        let mut fence_hi = 1u64;
+        while cold_hi.request(h_warm_hi).unwrap().phase != RequestPhase::Decode {
+            let step = cold_hi.plan().unwrap();
+            cold_hi.commit(&step, Fence(fence_hi)).unwrap();
+            complete_test_step(&mut cold_hi, &step, Fence(fence_hi), 50);
+            fence_hi += 1;
+        }
+        cold_hi.cancel(h_warm_hi).unwrap();
+        let h_hi = cold_hi.admit(spec).unwrap();
+        let r_hi = cold_hi.request(h_hi).unwrap();
+        let (sel_hi, _, _) = cold_hi.checkpoint_selection(r_hi);
+        assert_eq!(
+            sel_hi.cuts[0].endpoint, 540,
+            "explicit fraction >= 1.0 must retain sub-page anchor even before cost measurement"
+        );
+        cold_hi.cancel(h_hi).unwrap();
+
+        // 2. Multi-chunk cold prefill monotonicity: a 552-token cold prompt with raw_anchor=550
+        //    has baseline_start=0 (550 - 0 >= 64). After chunk 1 advances consumed_tokens to 512,
+        //    remaining distance 550 - 512 = 38 < 64 must NOT drop the preserved anchor mid-prefill.
+        let mut multi = super::super::tests::scheduler(2, 128, 16);
+        multi.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut multi, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut multi, GraphKind::Snapshot, 1, 5);
+        multi
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut long_spec = super::super::tests::spec(552, 3);
+        long_spec.message_boundaries = vec![550];
+        long_spec.preserve_message_anchor = true;
+        let h_long = multi.admit(long_spec).unwrap();
+        let mut f = 1u64;
+        // Run Init + first 512-token prefill chunk.
+        let init = multi.plan().unwrap();
+        assert_eq!(init.kind, GraphKind::Init);
+        multi.commit(&init, Fence(f)).unwrap();
+        complete_test_step(&mut multi, &init, Fence(f), 50);
+        f += 1;
+        let chunk1 = multi.plan().unwrap();
+        assert_eq!(chunk1.kind, GraphKind::Prefill);
+        assert_eq!(chunk1.lanes[0].tokens, 512);
+        multi.commit(&chunk1, Fence(f)).unwrap();
+        complete_test_step(&mut multi, &chunk1, Fence(f), 200);
+        let r_mid = multi.request(h_long).unwrap();
+        assert_eq!(r_mid.consumed_tokens, 512);
+        let (sel_mid, _, _) = multi.checkpoint_selection(r_mid);
+        assert_eq!(
+            sel_mid.cuts[0].endpoint, 550,
+            "multi-chunk prefill must keep raw_anchor=550 even after consumed_tokens reaches 512"
+        );
+        assert_eq!(multi.request_anchor_endpoint(r_mid), Some(550));
+        multi.cancel(h_long).unwrap();
+    }
+
+    #[test]
     fn measured_snapshot_cost_retains_terminal_captures_after_long_decode_or_idle() {
         let mut scheduler = super::super::tests::scheduler(2, 128, 4);
         linear_costs(&mut scheduler);
@@ -5660,5 +6431,729 @@ mod tests {
             "dropping an unconsumed checkpoint_capture must refund its reserved copy_ns"
         );
         assert_eq!(scheduler.free_snapshots.len(), free_before);
+    }
+
+    #[test]
+    fn packed_prefill_measurement_prices_prompt_endpoint_and_terminal_captures_without_solo_prefill() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        let caps = [128usize, 256, 512];
+        scheduler.prefill_graphs(&caps).unwrap();
+        scheduler.terminal_prefill_graphs(&caps).unwrap();
+        let mut graphs = super::super::tests::duration_graphs(2);
+        let template = graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Prefill)
+            .cloned()
+            .unwrap();
+        for &cap in &caps {
+            let mut tg = template.clone();
+            tg.name = format!("terminal-prefill-{cap}");
+            tg.kind = GraphKind::TerminalPrefill;
+            tg.batch_capacity = 1;
+            tg.token_capacity = cap;
+            tg.packed_token_capacity = 0;
+            graphs.push(tg);
+        }
+        let mut packed = template;
+        packed.name = "terminal-packed-prefill-b64-p512".to_owned();
+        packed.kind = GraphKind::TerminalPrefill;
+        packed.batch_capacity = 64;
+        packed.token_capacity = 512;
+        packed.packed_token_capacity = 512;
+        graphs.push(packed);
+        scheduler.graph_durations(&graphs).unwrap();
+        // Measure ONLY packed TerminalPrefill(B=64, P=512) and Snapshot(1); every solo
+        // batch=1 Prefill and TerminalPrefill entry remains unmeasured (0 ns).
+        scheduler.costs.set_measured(
+            &ScheduledStep {
+                draft_tokens: 0,
+                kind: GraphKind::TerminalPrefill,
+                batch_capacity: 64,
+                token_capacity: 512,
+                packed_token_capacity: 512,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: false,
+            },
+            160_000_000,
+        );
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 200_000);
+        assert!(scheduler.costs.prefill_predictor(GraphKind::Prefill, 128).is_none());
+        assert!(scheduler.costs.prefill_predictor(GraphKind::TerminalPrefill, 512).is_none());
+
+        let mut spec = super::super::tests::spec(1500, 16);
+        spec.message_boundaries = vec![1024];
+        let handle = scheduler.admit(spec).unwrap();
+        let (selected, unknown, budget) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(!unknown, "packed prefill measurement must eliminate unknown_cost skips");
+        assert!(!budget);
+        assert!(selected.initial_prefill_ns.is_some());
+        assert!(
+            selected
+                .cuts
+                .iter()
+                .any(|cut| cut.endpoint == 1500 && cut.role == RetentionRole::Endpoint),
+            "exact prompt Endpoint must be scheduled when packed prefill is measured: {:?}",
+            selected.cuts
+        );
+
+        // Terminal EOS capture must also succeed with 0 unknown_cost skips.
+        {
+            let req = scheduler.request_mut(handle).unwrap();
+            req.consumed_tokens = 1516;
+            req.checkpoints.productive_decode_ns = 20_000_000;
+        }
+        let terminal_snap = scheduler
+            .allocate_terminal_capture(handle)
+            .unwrap()
+            .expect("terminal EOS capture must succeed after packed prefill measurement");
+        assert_eq!(scheduler.stats().checkpoint_skip_unknown_cost, 0);
+        scheduler.release_snapshot(terminal_snap);
+    }
+
+    #[test]
+    fn solo_sibling_precedes_packed_prefill_predictor_for_both_prefill_and_terminal() {
+        let make_dual_scheduler = || {
+            let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+            let caps = [256usize, 512];
+            scheduler.prefill_graphs(&caps).unwrap();
+            scheduler.terminal_prefill_graphs(&caps).unwrap();
+            let mut graphs = super::super::tests::duration_graphs(2);
+            let template = graphs
+                .iter()
+                .find(|g| g.kind == GraphKind::Prefill)
+                .cloned()
+                .unwrap();
+            for &cap in &caps {
+                let mut tg = template.clone();
+                tg.name = format!("terminal-prefill-{cap}");
+                tg.kind = GraphKind::TerminalPrefill;
+                tg.batch_capacity = 1;
+                tg.token_capacity = cap;
+                tg.packed_token_capacity = 0;
+                graphs.push(tg);
+            }
+            let mut packed_p = template.clone();
+            packed_p.name = "packed-prefill-b4-p512".to_owned();
+            packed_p.kind = GraphKind::Prefill;
+            packed_p.batch_capacity = 4;
+            packed_p.token_capacity = 512;
+            packed_p.packed_token_capacity = 512;
+            graphs.push(packed_p);
+            let mut packed_t = template;
+            packed_t.name = "packed-tprefill-b4-p512".to_owned();
+            packed_t.kind = GraphKind::TerminalPrefill;
+            packed_t.batch_capacity = 4;
+            packed_t.token_capacity = 512;
+            packed_t.packed_token_capacity = 512;
+            graphs.push(packed_t);
+            scheduler.graph_durations(&graphs).unwrap();
+            scheduler
+        };
+        let measure_step =
+            |scheduler: &mut RequestScheduler, kind: GraphKind, batch: usize, cap: usize, packed: usize, ns: u64| {
+                scheduler.costs.set_measured(
+                    &ScheduledStep {
+                        draft_tokens: 0,
+                        kind,
+                        batch_capacity: batch,
+                        token_capacity: cap,
+                        packed_token_capacity: packed,
+                        mixed: None,
+                        lanes: vec![],
+                        requires_feedback: false,
+                    },
+                    ns,
+                );
+            };
+
+        // Case 1: Solo TerminalPrefill(256) measured (11ms) alongside a slower packed
+        // Prefill(batch=4, 512) (80ms). Same-capacity solo TerminalPrefill must take precedence
+        // for `non_terminal` over `packed_prefill_predictor`.
+        let mut s_term = make_dual_scheduler();
+        measure_step(&mut s_term, GraphKind::Decode, 1, 1, 0, 2_000_000);
+        measure_step(&mut s_term, GraphKind::TerminalPrefill, 1, 256, 0, 11_000_000);
+        measure_step(&mut s_term, GraphKind::Prefill, 4, 512, 512, 80_000_000);
+        let costs_term = s_term.prefill_catalog_costs_for(false);
+        let c256 = costs_term.iter().find(|c| c.capacity == 256).unwrap();
+        assert_eq!(
+            c256.non_terminal.unwrap().predict(256, 0),
+            11_000_000,
+            "solo TerminalPrefill must precede packed Prefill predictor for non_terminal"
+        );
+        assert_eq!(c256.terminal.unwrap().predict(256, 0), 11_000_000);
+
+        // Case 2: Solo Prefill(256) measured (13ms) alongside packed TerminalPrefill(batch=4, 512)
+        // (80ms). Same-capacity solo Prefill must take precedence for `terminal`.
+        let mut s_pref = make_dual_scheduler();
+        measure_step(&mut s_pref, GraphKind::Decode, 1, 1, 0, 2_000_000);
+        measure_step(&mut s_pref, GraphKind::Prefill, 1, 256, 0, 13_000_000);
+        measure_step(&mut s_pref, GraphKind::TerminalPrefill, 4, 512, 512, 80_000_000);
+        let costs_pref = s_pref.prefill_catalog_costs_for(false);
+        let c256_p = costs_pref.iter().find(|c| c.capacity == 256).unwrap();
+        assert_eq!(c256_p.non_terminal.unwrap().predict(256, 0), 13_000_000);
+        assert_eq!(
+            c256_p.terminal.unwrap().predict(256, 0),
+            13_000_000,
+            "solo Prefill must precede packed TerminalPrefill predictor for terminal"
+        );
+    }
+
+    #[test]
+    fn open_reasoning_normal_completion_skips_terminal_snapshot_and_touches_prefix() {
+        let run_case = |preserve_message_anchor: bool| {
+            let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+            scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+            for (tokens, nanos) in [(128, 100_000), (256, 150_000), (512, 250_000)] {
+                measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+            }
+            measure(&mut scheduler, GraphKind::Snapshot, 1, 5_000);
+            scheduler
+                .configure_policy(PolicyConfig {
+                    checkpoint_extra_work_fraction: 0.25,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let mut spec = super::super::tests::spec(512, 4);
+            spec.message_boundaries = vec![510];
+            spec.preserve_message_anchor = preserve_message_anchor;
+            let handle = scheduler.admit(spec).unwrap();
+            let mut fence = 1u64;
+            while scheduler.request(handle).unwrap().phase != RequestPhase::Decode {
+                let step = scheduler.plan().unwrap();
+                scheduler.commit(&step, Fence(fence)).unwrap();
+                complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+                fence += 1;
+            }
+            let prefix_id = scheduler
+                .request(handle)
+                .unwrap()
+                .prefix
+                .expect("prompt checkpoint must be published before decode");
+            let epoch_before = scheduler.cache.checkpoint(prefix_id).unwrap().retention_rank().use_epoch;
+            let pubs_before = scheduler.stats().snapshot_publications;
+
+            // Run decode steps until completion (consumed_tokens > prompt_tokens).
+            while !matches!(
+                scheduler.request(handle).unwrap().phase,
+                RequestPhase::Finishing | RequestPhase::Snapshot
+            ) {
+                let step = scheduler.plan().unwrap();
+                scheduler.commit(&step, Fence(fence)).unwrap();
+                complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+                fence += 1;
+            }
+            let phase_after_decode = scheduler.request(handle).unwrap().phase;
+            let has_terminal_snap = scheduler.request(handle).unwrap().terminal_snapshot.is_some();
+            if phase_after_decode == RequestPhase::Snapshot {
+                let step = scheduler.plan().unwrap();
+                assert_eq!(step.kind, GraphKind::Snapshot);
+                scheduler.commit(&step, Fence(fence)).unwrap();
+                complete_test_step(&mut scheduler, &step, Fence(fence), 5_000);
+            }
+            let published = scheduler.finish(handle).unwrap();
+            let epoch_after = scheduler.cache.checkpoint(prefix_id).unwrap().retention_rank().use_epoch;
+            let child_count = scheduler.cache.checkpoint(prefix_id).unwrap().child_count();
+            let pubs_after = scheduler.stats().snapshot_publications;
+            (
+                phase_after_decode,
+                has_terminal_snap,
+                prefix_id,
+                published,
+                epoch_before,
+                epoch_after,
+                child_count,
+                pubs_after - pubs_before,
+            )
+        };
+
+        // Open-reasoning request skips completion terminal_snapshot, refreshes prefix recency,
+        // and attaches no dead completion child to its prompt checkpoint.
+        let (phase_r, term_r, prefix_r, pub_r, ep_before_r, ep_after_r, children_r, delta_pubs_r) =
+            run_case(true);
+        assert_eq!(phase_r, RequestPhase::Finishing);
+        assert!(!term_r);
+        assert_eq!(pub_r, Some(prefix_r), "finish should return existing prompt prefix without a new terminal publication");
+        assert!(ep_after_r > ep_before_r, "retire must still refresh prefix use_epoch");
+        assert_eq!(children_r, 0, "no dead completion child should attach to prompt checkpoint");
+        assert_eq!(delta_pubs_r, 0);
+
+        // Non-reasoning request retains normal terminal_snapshot publication.
+        let (phase_n, term_n, prefix_n, pub_n, _, _, children_n, delta_pubs_n) = run_case(false);
+        assert_eq!(phase_n, RequestPhase::Snapshot);
+        assert!(term_n);
+        assert!(pub_n.is_some() && pub_n != Some(prefix_n));
+        assert_eq!(children_n, 1);
+        assert_eq!(delta_pubs_n, 1);
+    }
+
+    #[test]
+    fn open_reasoning_park_and_prompt_only_completion_still_capture_snapshots() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100_000), (256, 150_000), (512, 250_000)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5_000);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.25,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Mid-decode finish_for_park on an open-reasoning request must still capture
+        //    terminal_snapshot so readmission preserves generated state.
+        let mut park_spec = super::super::tests::spec(512, 8);
+        park_spec.message_boundaries = vec![510];
+        park_spec.preserve_message_anchor = true;
+        let h_park = scheduler.admit(park_spec).unwrap();
+        let mut fence = 1u64;
+        while scheduler.request(h_park).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        // Advance two decode tokens so consumed_tokens > prompt_tokens.
+        for _ in 0..2 {
+            let step = scheduler.plan().unwrap();
+            assert_eq!(step.kind, GraphKind::Decode);
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        assert!(scheduler.request(h_park).unwrap().consumed_tokens > 512);
+        scheduler.finish_for_park(h_park).unwrap();
+        assert_eq!(scheduler.request(h_park).unwrap().phase, RequestPhase::Snapshot);
+        assert!(
+            scheduler.request(h_park).unwrap().terminal_snapshot.is_some(),
+            "finish_for_park must retain terminal_snapshot even when preserve_message_anchor is true"
+        );
+        let snap_step = scheduler.plan().unwrap();
+        assert_eq!(snap_step.kind, GraphKind::Snapshot);
+        scheduler.commit(&snap_step, Fence(fence)).unwrap();
+        complete_test_step(&mut scheduler, &snap_step, Fence(fence), 5_000);
+        fence += 1;
+        assert!(scheduler.finish(h_park).unwrap().is_some());
+
+        // 2. Prompt-only finish (max_new_tokens == 1, finishing on prefill with
+        //    consumed_tokens == prompt_tokens) must still capture its prompt boundary.
+        let mut one_tok = super::super::tests::spec(256, 1);
+        one_tok.prompt = vec![9; 256];
+        one_tok.message_boundaries = vec![256];
+        one_tok.preserve_message_anchor = true;
+        let h_one = scheduler.admit(one_tok).unwrap();
+        let mut saw_prompt_snapshot = false;
+        while scheduler.request(h_one).unwrap().phase != RequestPhase::Finishing {
+            let step = scheduler.plan().unwrap();
+            if step.kind == GraphKind::Snapshot {
+                saw_prompt_snapshot = true;
+            }
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        assert!(saw_prompt_snapshot, "prompt-only completion must still capture prompt snapshot");
+        scheduler.finish(h_one).unwrap();
+    }
+
+    #[test]
+    fn subpage_prompt_endpoint_captures_when_free_and_skips_without_eviction_when_saturated() {
+        // `tests::scheduler` uses page_tokens = 64. Give 3 snapshot slots total:
+        //  - Case A (free slot available): prompt=256 with anchor=254 captures both Anchor(254)
+        //    and sub-page Endpoint(256) with 0 evictions.
+        //  - Case B (saturated pool): after filling all 3 snapshots with distinct prompts, a new
+        //    request reusing Anchor(254) with a 2-token sub-page Endpoint(256) must NOT evict any
+        //    existing checkpoint to store the 2-token Endpoint.
+        let mut scheduler = super::super::tests::scheduler(2, 128, 3);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100_000), (256, 150_000), (512, 250_000)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5_000);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.25,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut fence = 1u64;
+        // Case A: unsaturated (3 free snapshots) -> both Anchor(254) and Endpoint(256) capture.
+        let prompt_a: Vec<u32> = (0..256).map(|i| i as u32 + 1).collect();
+        let mut spec_a = super::super::tests::spec(256, 2);
+        spec_a.prompt = prompt_a.clone();
+        spec_a.message_boundaries = vec![254];
+        spec_a.preserve_message_anchor = true;
+        let ha = scheduler.admit(spec_a).unwrap();
+        while scheduler.request(ha).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        assert_eq!(scheduler.request(ha).unwrap().prefix_tokens, 256);
+        assert_eq!(scheduler.stats().snapshot_evictions, 0);
+        scheduler.cancel(ha).unwrap();
+
+        // Fill the 3rd (last) snapshot slot with a distinct full-turn prompt so 0 free snapshots remain.
+        let prompt_b: Vec<u32> = (0..256).map(|i| i as u32 + 5000).collect();
+        let mut spec_b = super::super::tests::spec(256, 2);
+        spec_b.prompt = prompt_b.clone();
+        spec_b.message_boundaries = vec![256];
+        spec_b.preserve_message_anchor = true;
+        let hb = scheduler.admit(spec_b).unwrap();
+        while scheduler.request(hb).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        let b_id = scheduler.request(hb).unwrap().prefix.unwrap();
+        scheduler.cancel(hb).unwrap();
+        assert_eq!(scheduler.free_snapshots.len(), 0);
+        assert_eq!(scheduler.stats().snapshot_evictions, 0);
+
+        // Case B: saturated (0 free snapshots). Admit a prompt sharing Anchor(254) with a new
+        // 2-token suffix (256 - 254 = 2 < page_tokens = 64). The sub-page Endpoint must skip
+        // rather than evicting `b_id` or `prompt_a`'s Endpoint.
+        let mut prompt_c = prompt_a[..254].to_vec();
+        prompt_c.extend([9991, 9992]);
+        let mut spec_c = super::super::tests::spec(256, 2);
+        spec_c.prompt = prompt_c;
+        spec_c.message_boundaries = vec![254];
+        spec_c.preserve_message_anchor = true;
+        let hc = scheduler.admit(spec_c).unwrap();
+        assert_eq!(scheduler.request(hc).unwrap().admission_reused_tokens, 254);
+        let (sel_c, _, _) = scheduler.checkpoint_selection(scheduler.request(hc).unwrap());
+        assert!(
+            sel_c.cuts.is_empty(),
+            "saturated sub-page Endpoint must be omitted without eviction: {:?}",
+            sel_c.cuts
+        );
+        while scheduler.request(hc).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        assert_eq!(
+            scheduler.stats().snapshot_evictions,
+            0,
+            "sub-page Endpoint must not evict existing checkpoints under saturation"
+        );
+        assert!(
+            scheduler.cache.checkpoint(b_id).is_ok(),
+            "existing full-turn checkpoint must survive sub-page Endpoint arrival"
+        );
+        scheduler.cancel(hc).unwrap();
+    }
+
+    #[test]
+    fn packed_multi_lane_subpage_endpoints_consume_only_free_snapshots_without_eviction() {
+        // 3 snapshots total: 1 holds shared Anchor(254), 1 holds unrelated prompt B, leaving
+        // exactly 1 free snapshot. Two concurrent lanes each extend Anchor(254) by 2 distinct
+        // tokens (sub-page < 64). In a single packed prefill step, only 1 lane may take the
+        // free snapshot; the second lane must skip without evicting B.
+        let mut scheduler = super::super::tests::scheduler(4, 128, 3);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        scheduler
+            .packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 4, 256, 256)])
+            .unwrap();
+        for (tokens, nanos) in [(128, 100_000), (256, 150_000), (512, 250_000)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 100);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.25,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut fence = 1u64;
+        // Publish Anchor(254) only (prompt len 254, 1 snapshot used).
+        let base_prompt: Vec<u32> = (0..254).map(|i| i as u32 + 1).collect();
+        let mut spec_base = super::super::tests::spec(254, 2);
+        spec_base.prompt = base_prompt.clone();
+        spec_base.message_boundaries = vec![254];
+        spec_base.preserve_message_anchor = true;
+        let h_base = scheduler.admit(spec_base).unwrap();
+        while scheduler.request(h_base).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        scheduler.cancel(h_base).unwrap();
+
+        // Publish unrelated full-turn prompt B (2nd snapshot used; 1 free snapshot remains).
+        let mut spec_b = super::super::tests::spec(256, 2);
+        spec_b.prompt = (0..256).map(|i| i as u32 + 9000).collect();
+        spec_b.message_boundaries = vec![256];
+        spec_b.preserve_message_anchor = true;
+        let hb = scheduler.admit(spec_b).unwrap();
+        while scheduler.request(hb).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        let b_id = scheduler.request(hb).unwrap().prefix.unwrap();
+        scheduler.cancel(hb).unwrap();
+        assert_eq!(scheduler.free_snapshots.len(), 1);
+
+        // Admit two concurrent 2-token continuations off Anchor(254) and plan a packed step.
+        let mut p1 = base_prompt.clone();
+        p1.extend([7001, 7002]);
+        let mut s1 = super::super::tests::spec(256, 2);
+        s1.prompt = p1;
+        s1.message_boundaries = vec![254];
+        s1.preserve_message_anchor = true;
+        let h1 = scheduler.admit(s1).unwrap();
+
+        let mut p2 = base_prompt;
+        p2.extend([8001, 8002]);
+        let mut s2 = super::super::tests::spec(256, 2);
+        s2.prompt = p2;
+        s2.message_boundaries = vec![254];
+        s2.preserve_message_anchor = true;
+        let h2 = scheduler.admit(s2).unwrap();
+
+        // Drain Restore for both lanes.
+        for _ in 0..4 {
+            if scheduler.request(h1).unwrap().phase == RequestPhase::Prefill
+                && scheduler.request(h2).unwrap().phase == RequestPhase::Prefill
+            {
+                break;
+            }
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        assert_eq!(scheduler.request(h1).unwrap().phase, RequestPhase::Prefill);
+        assert_eq!(scheduler.request(h2).unwrap().phase, RequestPhase::Prefill);
+        // Reset Snapshot duration after setup steps so copy_ns fits within the 2-token prefill budget.
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 100);
+
+        let packed_step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 4,
+            token_capacity: 256,
+            packed_token_capacity: 256,
+            mixed: None,
+            lanes: vec![
+                ScheduledLane {
+                    request: h1,
+                    start_position: 254,
+                    tokens: 2,
+                },
+                ScheduledLane {
+                    request: h2,
+                    start_position: 254,
+                    tokens: 2,
+                },
+            ],
+            requires_feedback: false,
+        };
+        let plans = scheduler.plan_checkpoints(&packed_step);
+        assert_eq!(plans.len(), 2);
+        let quoted: Vec<_> = plans.iter().filter_map(|p| p.quote.as_ref()).collect();
+        assert_eq!(
+            quoted.len(),
+            1,
+            "only the first sub-page lane may claim the single free snapshot: free={} details={:?}",
+            scheduler.free_snapshots.len(),
+            plans
+                .iter()
+                .map(|p| (p.cut, p.quote.is_some(), p.unknown, p.budget))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            quoted[0].victims.is_empty(),
+            "quoted free snapshot must carry zero eviction victims"
+        );
+        assert!(scheduler.cache.checkpoint(b_id).is_ok());
+        assert_eq!(scheduler.stats().snapshot_evictions, 0);
+        scheduler.cancel(h1).unwrap();
+        scheduler.cancel(h2).unwrap();
+    }
+
+    #[test]
+    fn trailing_anchor_gate_backoff_schedule_and_reset() {
+        let mut gate = TrailingAnchorGate::default();
+        for _ in 0..TrailingAnchorGate::BACKOFF_START {
+            assert_eq!(gate.probe_stride(), 1);
+            assert!(gate.should_preserve());
+            gate.note_unstripped();
+        }
+        assert_eq!(gate.probe_stride(), 2);
+        assert!(!gate.should_preserve());
+        assert!(gate.should_preserve());
+        for expected in [4, 8, 16, 32, 64, 64] {
+            gate.note_unstripped();
+            assert_eq!(gate.probe_stride(), expected);
+        }
+        for i in 1..64 {
+            assert!(!gate.should_preserve(), "call {i} must stay suppressed");
+        }
+        assert!(gate.should_preserve(), "64th call must probe");
+
+        gate.note_stripped();
+        assert_eq!(gate.probe_stride(), 1);
+        assert!(gate.should_preserve());
+    }
+
+    #[test]
+    fn adaptive_trailing_reasoning_anchor_suppresses_after_unstripped_and_resets_on_strip() {
+        let mut scheduler = super::super::tests::scheduler(2, 256, 64);
+        scheduler.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+        scheduler.policy.checkpoint_extra_work_fraction = 0.5;
+        // Record measured snapshot cost so probed turns emit both `raw_anchor` and `prompt_tokens`.
+        let mut fence = 1u64;
+        let run_to_decode = |scheduler: &mut RequestScheduler,
+                             prompt: &[u32],
+                             boundaries: &[usize],
+                             fence: &mut u64|
+         -> (usize, u64, u64, Option<usize>) {
+            let mut spec = super::super::tests::spec(prompt.len(), 3);
+            spec.prompt = prompt.to_vec();
+            spec.message_boundaries = boundaries.to_vec();
+            spec.preserve_message_anchor = true;
+            let h = scheduler.admit(spec).unwrap();
+            let req = scheduler.request(h).unwrap();
+            let suppressed = req.suppressed_trailing_anchor;
+            let reused = req.admission_reused_tokens;
+            let snaps_before = scheduler.stats().snapshot_publications;
+            let mut prefills = 0usize;
+            while scheduler.request(h).unwrap().phase != RequestPhase::Decode {
+                let step = scheduler.plan().unwrap();
+                if step.kind.is_prefill() {
+                    prefills += 1;
+                }
+                let dur = if step.kind == GraphKind::Snapshot { 10 } else { 1_000 };
+                scheduler.commit(&step, Fence(*fence)).unwrap();
+                complete_test_step(scheduler, &step, Fence(*fence), dur);
+                *fence += 1;
+            }
+            let snaps_added = scheduler.stats().snapshot_publications - snaps_before;
+            scheduler.cancel(h).unwrap();
+            (prefills, snaps_added, reused, suppressed)
+        };
+
+        // Prime snapshot and prefill duration predictors on an unrelated prompt.
+        let prime_tokens: Vec<u32> = (0..128).map(|i| 5000 + i).collect();
+        run_to_decode(&mut scheduler, &prime_tokens, &[126], &mut fence);
+        // Ensure a fresh gate state before driving the open-reasoning conversation.
+        scheduler.trailing_anchor_gate.note_stripped();
+
+        // Build 5 multi-turn steps that each add 256 tokens (well above page_tokens=64) and retain
+        // the 2-token trailing generation prefix verbatim across turns.
+        let mut prompt: Vec<u32> = Vec::new();
+        let mut boundaries: Vec<usize> = Vec::new();
+        let append_turn = |prompt: &mut Vec<u32>, boundaries: &mut Vec<usize>, tag: u32| {
+            let base = prompt.len();
+            prompt.extend((0..254).map(|i| tag * 1000 + i as u32));
+            boundaries.push(base + 254);
+            prompt.extend([9901, 9902]);
+        };
+
+        // Turn 0 (cold) + Turns 1..=4 (unstripped_continuations reaches 4 at Turn 4 admission).
+        for turn in 0..=4u32 {
+            append_turn(&mut prompt, &mut boundaries, turn + 1);
+            let prev_len = (prompt.len() - 256) as u64;
+            let (prefills, snaps, reused, suppressed) =
+                run_to_decode(&mut scheduler, &prompt, &boundaries, &mut fence);
+            assert_eq!(reused, prev_len, "turn {turn} must hit previous prompt end");
+            if turn < 4 {
+                assert_eq!(suppressed, None, "turn {turn} must stay in stride-1 warmup");
+                assert_eq!(prefills, 2, "turn {turn} probed split expects 2 prefill steps");
+                assert_eq!(snaps, 2, "turn {turn} probed split expects anchor + endpoint");
+            } else {
+                // At turn 4, `unstripped_continuations` reached BACKOFF_START (4) -> stride 2 ->
+                // first non-probe turn suppresses `raw_anchor` and stores only the prompt end.
+                assert_eq!(suppressed, Some(prompt.len() - 2));
+                assert_eq!(prefills, 1, "suppressed turn must complete in 1 prefill step");
+                assert_eq!(snaps, 1, "suppressed turn must publish only 1 snapshot");
+            }
+        }
+        let suppressed_end = prompt.len();
+        let suppressed_raw_anchor = suppressed_end - 2;
+
+        // Exact-prompt replay (query_len == matched_tokens) must neither increment backoff nor reset.
+        let unstripped_before_replay = scheduler.trailing_anchor_gate.unstripped_continuations;
+        let (_, snaps_replay, reused_replay, suppressed_replay) =
+            run_to_decode(&mut scheduler, &prompt, &boundaries, &mut fence);
+        assert_eq!(reused_replay, suppressed_end as u64);
+        assert_eq!(snaps_replay, 0);
+        assert_eq!(suppressed_replay, None);
+        assert_eq!(
+            scheduler.trailing_anchor_gate.unstripped_continuations,
+            unstripped_before_replay
+        );
+
+        // Turn 5 extends past the suppressed prompt endpoint -> advances unstripped_continuations
+        // (4 -> 5, stride 4), staying suppressed while `deferred_since_probe` moves 1 -> 2.
+        // Force the next admission onto a probe slot to capture a fresh `(Anchor, Endpoint)` pair
+        // for testing Branch B's reset path as well.
+        let mut unstripped_turn5 = prompt.clone();
+        let mut unstripped_bounds5 = boundaries.clone();
+        append_turn(&mut unstripped_turn5, &mut unstripped_bounds5, 6);
+        scheduler.trailing_anchor_gate.deferred_since_probe = 3;
+        let (_, _, reused_t5, suppressed_t5) = run_to_decode(
+            &mut scheduler,
+            &unstripped_turn5,
+            &unstripped_bounds5,
+            &mut fence,
+        );
+        assert_eq!(reused_t5, suppressed_end as u64);
+        assert_eq!(
+            scheduler.trailing_anchor_gate.unstripped_continuations,
+            TrailingAnchorGate::BACKOFF_START + 1
+        );
+        assert_eq!(suppressed_t5, None, "4th call under stride 4 must probe");
+        let probed_raw_anchor = unstripped_turn5.len() - 2;
+
+        // Branch A: stripped continuation diverging right at the *suppressed* raw_anchor resets to 1.
+        let mut stripped_suppressed = prompt[..suppressed_raw_anchor].to_vec();
+        stripped_suppressed.extend((0..256).map(|i| 77_000 + i));
+        let mut stripped_suppressed_bounds = boundaries.clone();
+        stripped_suppressed_bounds.push(stripped_suppressed.len() - 2);
+        let mut spec_a = super::super::tests::spec(stripped_suppressed.len(), 3);
+        spec_a.prompt = stripped_suppressed;
+        spec_a.message_boundaries = stripped_suppressed_bounds;
+        spec_a.preserve_message_anchor = true;
+        let ha = scheduler.admit(spec_a).unwrap();
+        assert_eq!(scheduler.trailing_anchor_gate.probe_stride(), 1);
+        assert_eq!(scheduler.request(ha).unwrap().suppressed_trailing_anchor, None);
+        scheduler.cancel(ha).unwrap();
+
+        // Re-arm backoff and verify Branch B: stripped continuation stopping at the *probed*
+        // raw_anchor (which owns a ready sub-page Endpoint child) also resets immediately to 1.
+        for _ in 0..=TrailingAnchorGate::BACKOFF_START {
+            scheduler.trailing_anchor_gate.note_unstripped();
+        }
+        assert!(scheduler.trailing_anchor_gate.probe_stride() > 1);
+        let mut stripped_probed = unstripped_turn5[..probed_raw_anchor].to_vec();
+        stripped_probed.extend((0..256).map(|i| 88_000 + i));
+        let mut stripped_probed_bounds = unstripped_bounds5;
+        stripped_probed_bounds.push(stripped_probed.len() - 2);
+        let mut spec_b = super::super::tests::spec(stripped_probed.len(), 3);
+        spec_b.prompt = stripped_probed;
+        spec_b.message_boundaries = stripped_probed_bounds;
+        spec_b.preserve_message_anchor = true;
+        let hb = scheduler.admit(spec_b).unwrap();
+        assert_eq!(
+            scheduler.request(hb).unwrap().admission_reused_tokens,
+            probed_raw_anchor as u64
+        );
+        assert_eq!(scheduler.trailing_anchor_gate.probe_stride(), 1);
+        assert_eq!(scheduler.request(hb).unwrap().suppressed_trailing_anchor, None);
+        scheduler.cancel(hb).unwrap();
     }
 }

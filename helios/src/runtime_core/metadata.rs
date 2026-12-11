@@ -353,7 +353,14 @@ fn unverified_payload(
             .iter()
             .map(|r| r.strided_initializers.len())
             .sum();
-        deployment_values.push(json!({
+        let world_size = usize::try_from(body.tensor_parallel)
+            .ok()
+            .filter(|&w| w > 0)
+            .or_else(|| (!body.ranks.is_empty()).then_some(body.ranks.len()))
+            .unwrap_or(dep_ranks.len());
+        let parallelism =
+            super::preparation::parallelism_from_preparation(body.preparation.as_ref(), world_size)?;
+        let mut entry = json!({
             "id": body.deployment_id,
             "preparation": body.preparation.as_ref().map(super::preparation::preparation_json),
             "rebuild": rebuild,
@@ -372,7 +379,13 @@ fn unverified_payload(
             "max_active": max_active.map(Value::from).unwrap_or(Value::Null),
             "vocabulary": vocabulary,
             "ranks": body.ranks.iter().map(|rank| rank.rank).collect::<Vec<_>>(),
-        }));
+        });
+        if parallelism.is_dp_ep() {
+            entry["parallelism"] = serde_json::to_value(parallelism).map_err(|error| {
+                invalid(format!("cannot serialize parallelism contract: {error}"))
+            })?;
+        }
+        deployment_values.push(entry);
     }
     let common_vocabulary = match vocabularies.split_first() {
         None => Value::Null,
@@ -555,6 +568,19 @@ fn unverified_payload(
     } else {
         Vec::new()
     };
+    let mut model_value = json!({
+        "model_id": core.model_identity,
+        "identity": core.model_identity,
+        "hardware": core.hardware_identity,
+        "max_sequence_tokens": capacity("max_sequence_tokens"),
+        "prefill_chunk_size": capacity("prefill_chunk_size"),
+        "max_active": capacity("max_active"),
+        "vocabulary": common_vocabulary,
+    });
+    let selected_parallelism = capacity("parallelism");
+    if !selected_parallelism.is_null() {
+        model_value["parallelism"] = selected_parallelism;
+    }
     Ok(json!({
         "core": {
             "signatures_verified": false,
@@ -577,15 +603,7 @@ fn unverified_payload(
         "external_repositories": super::describe::external_repositories_json(&metadata.locations),
         "preparation": capacity("preparation"),
         "rebuild": capacity("rebuild"),
-        "model": {
-            "model_id": core.model_identity,
-            "identity": core.model_identity,
-            "hardware": core.hardware_identity,
-            "max_sequence_tokens": capacity("max_sequence_tokens"),
-            "prefill_chunk_size": capacity("prefill_chunk_size"),
-            "max_active": capacity("max_active"),
-            "vocabulary": common_vocabulary,
-        },
+        "model": model_value,
         "deployments": deployment_values,
         "assets": assets,
         "payloads": core.payloads.len(),
@@ -765,5 +783,332 @@ mod tests {
         assert_eq!(strided["fields"][0]["inner_destination_stride"], 64);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unverified_payload_exposes_model_parallelism_for_single_dp_ep_deployment_and_omits_for_tp() {
+        use crate::core::{
+            PayloadId,
+            container::{self, Source, Writer},
+            protection::EnvelopeBuilder,
+            reader,
+            schema::{self, wire as pwire},
+        };
+        use crate::runtime_core::wire as rwire;
+        use prost::Message;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use serde_json::Value;
+
+        let run_case = |dp_ep: bool, tag: &str| -> Value {
+            let root = std::env::temp_dir().join(format!(
+                "helios-unverified-parallelism-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+            let graph_id = PayloadId::of(b"graph");
+            let mut rank_bytes_list = Vec::new();
+            let mut rank_commitments = Vec::new();
+            for rank in 0..4u32 {
+                let rb = pwire::RankBody {
+                    rank,
+                    deployment_id: "gb202-tp4".into(),
+                    context: Some(Default::default()),
+                    execution: Some(rwire::Execution {
+                        max_active: 64,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                rank_commitments.push(pwire::RankCommitment {
+                    rank,
+                    body_digest: crate::core::protection::sha256(&rb).to_vec(),
+                });
+                rank_bytes_list.push(rb);
+            }
+            let preparation = dp_ep.then(|| rwire::PreparationManifest {
+                version: 1,
+                parameters: vec![
+                    rwire::PreparationParameter {
+                        key: "dp_ep".into(),
+                        scope: rwire::PreparationParameterScope::Deployment as i32,
+                        value: Some(rwire::PreparationValue {
+                            value: Some(rwire::preparation_value::Value::BoolValue(true)),
+                        }),
+                    },
+                    rwire::PreparationParameter {
+                        key: "ep_hetero_recv_tokens".into(),
+                        scope: rwire::PreparationParameterScope::Deployment as i32,
+                        value: Some(rwire::PreparationValue {
+                            value: Some(rwire::preparation_value::Value::UintValue(8192)),
+                        }),
+                    },
+                ],
+                ..Default::default()
+            });
+            let dep_bytes = pwire::DeploymentBody {
+                deployment_id: "gb202-tp4".into(),
+                architecture: vec![12, 0],
+                tensor_parallel: 4,
+                contract: Some(rwire::ServingContract {
+                    max_sequence_tokens: 131072,
+                    prefill_chunk_size: 4096,
+                    ..Default::default()
+                }),
+                preparation,
+                ranks: rank_commitments,
+                payloads: vec![pwire::PayloadDescriptor {
+                    id: graph_id.as_bytes().to_vec(),
+                    nbytes: 5,
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let core_bytes = pwire::CoreBody {
+                format_version: schema::FORMAT_VERSION,
+                core_id: vec![0x44; 32],
+                model_identity: "org/unverified-dp-ep".into(),
+                hardware_identity: "gb202".into(),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                deployments: vec![pwire::DeploymentCommitment {
+                    deployment_id: "gb202-tp4".into(),
+                    body_digest: crate::core::protection::sha256(&dep_bytes).to_vec(),
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let mut builder = EnvelopeBuilder::new(core_bytes, public_key, [0x44; 32]).unwrap();
+            builder.deployment(0, dep_bytes).unwrap();
+            for (rank, rb) in rank_bytes_list.into_iter().enumerate() {
+                builder.rank(0, rank as u32, rb).unwrap();
+            }
+            let envelope = builder.sign(&key).unwrap();
+            let locations = pwire::LocationSet {
+                version: schema::FORMAT_VERSION,
+                available_deployments: vec!["gb202-tp4".into()],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let primary = root.join("model.safetensors");
+            let mut out = fs::File::create(&primary).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+                .unwrap();
+            writer
+                .add(reader::LOCATIONS, locations.len() as u64, Source::Bytes(locations))
+                .unwrap();
+            writer.finish().unwrap();
+            drop(out);
+
+            let inspected =
+                super::unverified_metadata(&root, crate::runtime_core::InspectionOptions::default(), None)
+                    .unwrap();
+            let _ = fs::remove_dir_all(&root);
+            inspected
+        };
+
+        let dp = run_case(true, "dp");
+        assert_eq!(dp["deployments"][0]["parallelism"]["mode"], "dp_ep");
+        assert_eq!(dp["model"]["parallelism"]["mode"], "dp_ep");
+        assert_eq!(dp["model"]["parallelism"]["world_size"], 4);
+        assert_eq!(dp["model"]["parallelism"]["ep_hetero_recv_tokens"], 8192);
+
+        let tp = run_case(false, "tp");
+        assert!(tp["deployments"][0].get("parallelism").is_none());
+        assert!(tp["model"].get("parallelism").is_none());
+    }
+
+    #[test]
+    fn unverified_payload_rejects_malformed_dp_ep_preparation_metadata() {
+        use crate::core::{
+            PayloadId,
+            container::{self, Source, Writer},
+            protection::EnvelopeBuilder,
+            reader,
+            schema::{self, wire as pwire},
+        };
+        use crate::runtime_core::wire as rwire;
+        use prost::Message;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let inspect_with_params = |world: u32, params: Vec<rwire::PreparationParameter>, tag: &str| {
+            let root = std::env::temp_dir().join(format!(
+                "helios-unverified-bad-dpep-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+            let graph_id = PayloadId::of(b"graph");
+            let mut rank_bytes_list = Vec::new();
+            let mut rank_commitments = Vec::new();
+            for rank in 0..world {
+                let rb = pwire::RankBody {
+                    rank,
+                    deployment_id: "gb202-dp".into(),
+                    context: Some(Default::default()),
+                    execution: Some(rwire::Execution {
+                        max_active: 64,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                rank_commitments.push(pwire::RankCommitment {
+                    rank,
+                    body_digest: crate::core::protection::sha256(&rb).to_vec(),
+                });
+                rank_bytes_list.push(rb);
+            }
+            let dep_bytes = pwire::DeploymentBody {
+                deployment_id: "gb202-dp".into(),
+                architecture: vec![12, 0],
+                tensor_parallel: world,
+                contract: Some(rwire::ServingContract {
+                    max_sequence_tokens: 131072,
+                    prefill_chunk_size: 4096,
+                    ..Default::default()
+                }),
+                preparation: Some(rwire::PreparationManifest {
+                    version: 1,
+                    parameters: params,
+                    ..Default::default()
+                }),
+                ranks: rank_commitments,
+                payloads: vec![pwire::PayloadDescriptor {
+                    id: graph_id.as_bytes().to_vec(),
+                    nbytes: 5,
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let core_bytes = pwire::CoreBody {
+                format_version: schema::FORMAT_VERSION,
+                core_id: vec![0x45; 32],
+                model_identity: "org/unverified-bad-dp-ep".into(),
+                hardware_identity: "gb202".into(),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                deployments: vec![pwire::DeploymentCommitment {
+                    deployment_id: "gb202-dp".into(),
+                    body_digest: crate::core::protection::sha256(&dep_bytes).to_vec(),
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let mut builder = EnvelopeBuilder::new(core_bytes, public_key, [0x45; 32]).unwrap();
+            builder.deployment(0, dep_bytes).unwrap();
+            for (rank, rb) in rank_bytes_list.into_iter().enumerate() {
+                builder.rank(0, rank as u32, rb).unwrap();
+            }
+            let envelope = builder.sign(&key).unwrap();
+            let locations = pwire::LocationSet {
+                version: schema::FORMAT_VERSION,
+                available_deployments: vec!["gb202-dp".into()],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let primary = root.join("model.safetensors");
+            let mut out = fs::File::create(&primary).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+                .unwrap();
+            writer
+                .add(reader::LOCATIONS, locations.len() as u64, Source::Bytes(locations))
+                .unwrap();
+            writer.finish().unwrap();
+            drop(out);
+
+            let res = super::unverified_metadata(
+                &root,
+                crate::runtime_core::InspectionOptions::default(),
+                None,
+            );
+            let _ = fs::remove_dir_all(&root);
+            res
+        };
+
+        let bad_type = inspect_with_params(
+            4,
+            vec![rwire::PreparationParameter {
+                key: "dp_ep".into(),
+                scope: rwire::PreparationParameterScope::Deployment as i32,
+                value: Some(rwire::PreparationValue {
+                    value: Some(rwire::preparation_value::Value::StringValue("true".into())),
+                }),
+            }],
+            "bad-type",
+        );
+        assert!(bad_type.is_err(), "string dp_ep must fail closed, got {bad_type:?}");
+
+        let negative_recv = inspect_with_params(
+            4,
+            vec![
+                rwire::PreparationParameter {
+                    key: "dp_ep".into(),
+                    scope: rwire::PreparationParameterScope::Deployment as i32,
+                    value: Some(rwire::PreparationValue {
+                        value: Some(rwire::preparation_value::Value::BoolValue(true)),
+                    }),
+                },
+                rwire::PreparationParameter {
+                    key: "ep_hetero_recv_tokens".into(),
+                    scope: rwire::PreparationParameterScope::Deployment as i32,
+                    value: Some(rwire::PreparationValue {
+                        value: Some(rwire::preparation_value::Value::IntValue(-1)),
+                    }),
+                },
+            ],
+            "neg-recv",
+        );
+        assert!(
+            negative_recv.is_err(),
+            "negative ep_hetero_recv_tokens must fail closed, got {negative_recv:?}"
+        );
+
+        let single_rank = inspect_with_params(
+            1,
+            vec![rwire::PreparationParameter {
+                key: "dp_ep".into(),
+                scope: rwire::PreparationParameterScope::Deployment as i32,
+                value: Some(rwire::PreparationValue {
+                    value: Some(rwire::preparation_value::Value::BoolValue(true)),
+                }),
+            }],
+            "world1",
+        );
+        assert!(
+            single_rank.is_err(),
+            "1-rank dp_ep must fail closed, got {single_rank:?}"
+        );
+
+        let bad_scope = inspect_with_params(
+            4,
+            vec![rwire::PreparationParameter {
+                key: "dp_ep".into(),
+                scope: rwire::PreparationParameterScope::Combine as i32,
+                value: Some(rwire::PreparationValue {
+                    value: Some(rwire::preparation_value::Value::BoolValue(true)),
+                }),
+            }],
+            "bad-scope",
+        );
+        assert!(
+            bad_scope.is_err(),
+            "non-DEPLOYMENT dp_ep must fail closed, got {bad_scope:?}"
+        );
     }
 }

@@ -137,7 +137,17 @@ std::wstring cache_added_date(std::wstring_view version) {
         if (separator == std::wstring_view::npos) return {};
         suffix = version.substr(separator + 1);
     }
-    if (suffix.size() != 12 || !digits(suffix) || version.substr(0, separator).find(L"-tp") == std::wstring_view::npos) return {};
+    if (suffix.size() != 12 || !digits(suffix)) return {};
+    const auto build = version.substr(0, separator);
+    if (build.find(L"-tp") == std::wstring_view::npos) {
+        const auto dp = build.rfind(L"-dp");
+        if (dp == std::wstring_view::npos || dp == 0) return {};
+        const auto sizes = build.substr(dp + 3);
+        const auto ep = sizes.find(L"ep");
+        if (ep == std::wstring_view::npos) return {};
+        const auto width = sizes.substr(0, ep);
+        if (!digits(width) || width.front() == L'0' || width == L"1" || width != sizes.substr(ep + 2)) return {};
+    }
     std::chrono::year_month_day added;
     std::wistringstream input{std::wstring(suffix.substr(0, 8))};
     input >> std::chrono::parse(L"%4Y%2m%2d", added);

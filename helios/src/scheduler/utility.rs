@@ -174,60 +174,75 @@ impl ValueRate {
 
 /// Retain the largest nonnegative lane values for a fixed physical graph.
 /// All excluded-lane waiting costs are common to cohorts of that graph.
-pub(super) fn best_cohort<const N: usize>(offers: &[(usize, f64)], capacity: usize) -> u64 {
-    debug_assert!(offers.len() <= N && capacity > 0);
-    let mut selected = [(0usize, f64::NEG_INFINITY); N];
-    let limit = capacity.min(N);
-    let mut count = 0;
-    for &(slot, value) in offers {
-        debug_assert!(slot < 64 && value.is_finite() && value >= 0.0);
-        let insertion = selected[..count]
-            .iter()
-            .position(|&(existing, score)| value > score || (value == score && slot < existing))
-            .unwrap_or(count);
-        if insertion < limit {
-            let last = count.min(limit - 1);
-            selected.copy_within(insertion..last, insertion + 1);
-            selected[insertion] = (slot, value);
-            count = (count + 1).min(limit);
-        }
+pub(super) fn best_cohort(offers: &[(usize, f64)], capacity: usize) -> crate::execution::LaneMask {
+    use crate::execution::{LaneMask, REQUEST_LANES};
+    debug_assert!(offers.len() <= REQUEST_LANES && capacity > 0);
+    let rank = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    let limit = capacity.min(offers.len());
+    if limit == 0 {
+        return LaneMask::EMPTY;
     }
-    selected[..count]
-        .iter()
-        .fold(0, |mask, (slot, _)| mask | (1 << slot))
+    if offers.len() <= 64 {
+        let mut selected = [(0usize, f64::NEG_INFINITY); 64];
+        let mut count = 0;
+        for &(slot, value) in offers {
+            debug_assert!(slot < REQUEST_LANES && value.is_finite() && value >= 0.0);
+            let insertion = selected[..count]
+                .iter()
+                .position(|&(existing, score)| value > score || (value == score && slot < existing))
+                .unwrap_or(count);
+            if insertion < limit {
+                let last = count.min(limit - 1);
+                selected.copy_within(insertion..last, insertion + 1);
+                selected[insertion] = (slot, value);
+                count = (count + 1).min(limit);
+            }
+        }
+        return selected[..count].iter().map(|&(slot, _)| slot).collect();
+    }
+    for &(slot, value) in offers {
+        debug_assert!(slot < REQUEST_LANES && value.is_finite() && value >= 0.0);
+    }
+    let mut rows = offers.to_vec();
+    if limit < rows.len() {
+        rows.select_nth_unstable_by(limit - 1, rank);
+        rows.truncate(limit);
+    }
+    rows.iter().map(|&(slot, _)| slot).collect()
 }
 
 /// Maximize additive value across two fixed graph capacities. Preparing rows
 /// deliver in the second graph; finishing rows deliver in the first graph.
-pub(super) fn best_two_stage_cohort<const N: usize>(
+pub(super) fn best_two_stage_cohort(
     preparing: &[(usize, f64)],
     ready: &[(usize, f64)],
     finishing: &[(usize, f64)],
     preparation_capacity: usize,
     execution_capacity: usize,
     minimum_preparing: usize,
-) -> Option<(u64, u64, f64)> {
-    fn prefixes<const N: usize>(offers: &[(usize, f64)]) -> [(u64, f64); N] {
-        debug_assert!(offers.len() <= N);
-        let mut rows = [(0, 0.0); N];
-        rows[..offers.len()].copy_from_slice(offers);
-        rows[..offers.len()].sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let mut prefixes = [(0, 0.0); N];
-        let mut prefix = (0, 0.0);
-        for (i, &(slot, value)) in rows[..offers.len()].iter().enumerate() {
-            debug_assert!(slot < 64 && value.is_finite() && value >= 0.0);
-            prefix.0 |= 1 << slot;
+) -> Option<(crate::execution::LaneMask, crate::execution::LaneMask, f64)> {
+    use crate::execution::{LaneMask, REQUEST_LANES};
+    fn prefixes(offers: &[(usize, f64)]) -> Vec<(LaneMask, f64)> {
+        debug_assert!(offers.len() <= REQUEST_LANES);
+        let mut rows = offers.to_vec();
+        rows.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut prefixes = Vec::with_capacity(rows.len());
+        let mut prefix = (LaneMask::EMPTY, 0.0);
+        for &(slot, value) in &rows {
+            debug_assert!(slot < REQUEST_LANES && value.is_finite() && value >= 0.0);
+            prefix.0.insert(slot);
             prefix.1 += value;
-            prefixes[i] = prefix;
+            prefixes.push(prefix);
         }
         prefixes
     }
-    let prepared = prefixes::<N>(preparing);
-    let runnable = prefixes::<N>(ready);
-    let terminal = prefixes::<N>(finishing);
-    let prefix =
-        |rows: &[(u64, f64); N], count: usize| count.checked_sub(1).map_or((0, 0.0), |i| rows[i]);
-    let mut best: Option<(u64, u64, f64)> = None;
+    let prepared = prefixes(preparing);
+    let runnable = prefixes(ready);
+    let terminal = prefixes(finishing);
+    let prefix = |rows: &[(LaneMask, f64)], count: usize| {
+        count.checked_sub(1).map_or((LaneMask::EMPTY, 0.0), |i| rows[i])
+    };
+    let mut best: Option<(LaneMask, LaneMask, f64)> = None;
     for count in minimum_preparing
         ..=preparing
             .len()
@@ -412,17 +427,17 @@ mod tests {
     fn cohort_matches_exhaustive_subsets_for_sixteen_requests() {
         let offers: [_; 16] = std::array::from_fn(|i| (i, ((i * 7 + 3) % 17) as f64));
         for capacity in [1, 2, 4, 8, 16] {
-            let score = |mask: u64| {
+            let score = |mask: crate::execution::LaneMask| {
                 offers
                     .iter()
-                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .filter(|(i, _)| mask.contains(*i))
                     .map(|(_, v)| v)
                     .sum::<f64>()
             };
-            let selected = best_cohort::<16>(&offers, capacity);
+            let selected = best_cohort(&offers, capacity);
             let exhaustive = (1u64..1 << 16)
                 .filter(|mask| mask.count_ones() as usize <= capacity)
-                .map(score)
+                .map(|mask| score(crate::execution::LaneMask::from_u64(mask)))
                 .fold(0.0, f64::max);
             assert_eq!(score(selected), exhaustive);
         }
@@ -430,23 +445,31 @@ mod tests {
 
     #[test]
     fn physical_padding_adds_neither_lanes_nor_work() {
+        use crate::execution::LaneMask;
         assert_eq!(
-            best_cohort::<16>(&[(7, 9.0), (2, 1.0)], 16),
-            (1 << 7) | (1 << 2)
+            best_cohort(&[(7, 9.0), (2, 1.0)], 16),
+            LaneMask::from_u64((1 << 7) | (1 << 2))
         );
-        assert_eq!(best_cohort::<16>(&[(7, 9.0), (2, 9.0)], 1), 1 << 2);
-        assert_eq!(best_cohort::<16>(&[], 1), 0);
+        assert_eq!(best_cohort(&[(7, 9.0), (2, 9.0)], 1), LaneMask::bit(2));
+        assert_eq!(best_cohort(&[], 1), LaneMask::EMPTY);
+        // Exercise the > 64 offer select_nth_unstable path across lanes above 64.
+        let wide: Vec<_> = (0..140).map(|slot| (slot, (slot % 17) as f64)).collect();
+        let chosen = best_cohort(&wide, 9);
+        assert_eq!(chosen.count_ones(), 9);
+        assert!(chosen.contains(16) && chosen.contains(135));
     }
 
     #[test]
     fn two_stage_cohorts_match_exhaustive_preparation_and_execution_subsets() {
+        use crate::execution::LaneMask;
+        let prep_mask = LaneMask::from_u64(7);
         for minimum in [0, 1] {
             for seed in 0..16 {
                 let offers: [_; 7] =
                     std::array::from_fn(|i| (i, ((i * 17 + seed * 11) % 23) as f64));
                 for preparation_capacity in 1..=4 {
                     for execution_capacity in 1..=6 {
-                        let (first, second, value) = best_two_stage_cohort::<16>(
+                        let (first, second, value) = best_two_stage_cohort(
                             &offers[..3],
                             &offers[3..6],
                             &offers[6..],
@@ -457,8 +480,8 @@ mod tests {
                         .unwrap();
                         assert!(first.count_ones() as usize <= preparation_capacity);
                         assert!(second.count_ones() as usize <= execution_capacity);
-                        assert_eq!(second & 7 & !first, 0);
-                        assert!((second & 7).count_ones() as usize >= minimum);
+                        assert_eq!(second & prep_mask & !first, LaneMask::EMPTY);
+                        assert!((second & prep_mask).count_ones() as usize >= minimum);
                         let mut exhaustive = 0.0f64;
                         for subset in 0u64..16 {
                             let prepared = subset & 7 | (subset & 8) << 3;
@@ -486,6 +509,6 @@ mod tests {
                 }
             }
         }
-        assert!(best_two_stage_cohort::<16>(&[], &[(0, 1.0)], &[], 1, 1, 1).is_none());
+        assert!(best_two_stage_cohort(&[], &[(0, 1.0)], &[], 1, 1, 1).is_none());
     }
 }

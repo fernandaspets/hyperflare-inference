@@ -131,6 +131,18 @@ def _check_host_shape(args) -> None:
         raise UsageError(error)
 
 
+def _prepare_and_validate_manifest(model, plan) -> dict:
+    """Build and natively validate the export PreparationManifest before any GPU work."""
+    from ignition.preparation.rebuild_manifest import from_plan, validate_preparation_manifest
+
+    manifest = from_plan(model, plan)
+    try:
+        validate_preparation_manifest(manifest)
+    except ValueError as error:
+        raise UsageError(f"invalid export preparation manifest: {error}") from error
+    return manifest
+
+
 def _rewrite_export_argv(
     tokens,
     *,
@@ -634,6 +646,7 @@ def _export_hosts(args):
         explicit_flags=explicit_flags_from_args(args),
     )
     plan = replace(plan, hub_cache=hub_cache)
+    preparation_manifest = _prepare_and_validate_manifest(model, plan)
     environment.apply(configuration, local, plan.recipe.b12x_environment)
     options = _server_options(configuration, model, plan)
     options.pop("api_key")
@@ -659,9 +672,7 @@ def _export_hosts(args):
                     retain_graphs=True, core_storage=storage, ranks=rendezvous)
         with prepared:
             with phase(progress, "Export native cores", live=False) as stage:
-                from ignition.preparation.rebuild_manifest import from_plan
-
-                options['preparation_manifest'] = from_plan(model, plan)
+                options['preparation_manifest'] = preparation_manifest
                 result = prepared.export(None, options=options, export_id=uuid.uuid4().hex, images=recorder,
                                          storage=storage, publisher=_publisher(configuration, args, model, hub_cache),
                                          staging=configuration.directory("export_staging"),
@@ -706,6 +717,7 @@ def _prepare(args, *, destination=None):
         if plan.tuning_gpus:
             parts.append("tuning GPUs " + planning.format_gpus(gpu.index for gpu in plan.tuning_gpus))
         stage.update(" · ".join(parts))
+    preparation_manifest = _prepare_and_validate_manifest(model, plan)
     if args.config is None and not configuration.exists:
         configuration.write_initial(model.checkpoint.alias, plan.concurrency)
     if not cached:
@@ -760,9 +772,7 @@ def _prepare(args, *, destination=None):
             with phase(progress, "Export native core", live=False) as stage:
                 try:
                     options.pop("api_key")
-                    from ignition.preparation.rebuild_manifest import from_plan
-
-                    options['preparation_manifest'] = from_plan(model, plan)
+                    options['preparation_manifest'] = preparation_manifest
                     result = export_core(prepared, recorder, storage, destination, options=options, publisher=publisher,
                                          progress=progress, console=progress.console,
                                          staging=configuration.directory("export_staging"))
