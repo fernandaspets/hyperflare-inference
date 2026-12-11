@@ -122,6 +122,15 @@ const SPLIT_MAX_REFRESH_BACKOFF_SHIFT: u8 = 3;
 /// shift.
 const SPLIT_DOMINATED_RUNG_RATE_RATIO: f64 = 0.85;
 const SPLIT_RATE_DECAY: f64 = 63.0 / 64.0;
+/// EWMA decay for per-rung strictly-causal actual/predicted token yield ratio.
+const SPLIT_YIELD_CAL_DECAY: f64 = 7.0 / 8.0;
+/// Conjugate token-volume prior anchoring a cold or low-concurrency rung's yield
+/// ratio toward `1.0` so small-batch binomial noise cannot cause thrash while wide
+/// cohorts converge within 1–2 calibration probes.
+const SPLIT_YIELD_CAL_PRIOR_TOKENS: f64 = 400.0;
+/// Bounds on per-rung causal yield ratio calibration (`actual / predicted`).
+const SPLIT_YIELD_CAL_MIN: f64 = 0.50;
+const SPLIT_YIELD_CAL_MAX: f64 = 2.00;
 
 #[inline]
 #[cfg_attr(not(feature = "server"), allow(dead_code))]
@@ -158,6 +167,10 @@ pub(crate) struct DpEpSplitMidpointBid {
     pub first_draft_floor: usize,
     pub rung_count: usize,
     pub packeds: [usize; MAX_DP_EP_SPLIT_RUNGS],
+    /// Strictly causal expected emitted tokens at each rung `u` (`expected_at[u]`), used
+    /// strictly at rung `u` (`\mathcal{F}_{P_u}`-measurable) and to record the elected
+    /// rung's predicted emission for post-verify per-rung yield calibration.
+    pub expected_at: [f64; MAX_DP_EP_SPLIT_RUNGS],
     /// Upper-triangular marginal token-gain matrix `delta_e[dp_ep_split_pair_index(u, v)]`.
     /// Entries with `packeds[u] < first_draft_floor` are intentionally left at `0.0` because
     /// fleet election skips non-final rungs below `max_r(first_draft_floor)`.
@@ -183,6 +196,7 @@ impl DpEpSplitMidpointBid {
             first_draft_floor: 0,
             rung_count: 0,
             packeds: [0; MAX_DP_EP_SPLIT_RUNGS],
+            expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
             delta_e: [0.0; MAX_DP_EP_SPLIT_PAIRS],
         }
     }
@@ -236,6 +250,10 @@ struct SplitRungTiming {
     /// exploitation rounds (which carry round-`t` confidence selection bias) never increment
     /// backoff.
     pending_refresh_probe: bool,
+    /// Decayed sum of clamped realized fleet tokens emitted on this rung.
+    yield_actual_tokens: f64,
+    /// Decayed sum of predicted fleet tokens accompanying `yield_actual_tokens`.
+    yield_predicted_tokens: f64,
 }
 
 impl SplitRungTiming {
@@ -257,6 +275,28 @@ impl SplitRungTiming {
 
     fn realized_rate(&self) -> Option<f64> {
         (self.rate_micros > 1.0).then(|| self.rate_tokens / self.rate_micros)
+    }
+
+    fn observe_yield(&mut self, actual: f64, predicted: f64) {
+        if predicted <= 1.0 || actual <= 0.0 || !predicted.is_finite() {
+            return;
+        }
+        let clamped_actual = actual.clamp(
+            predicted * SPLIT_YIELD_CAL_MIN,
+            predicted * SPLIT_YIELD_CAL_MAX,
+        );
+        self.yield_actual_tokens = self.yield_actual_tokens * SPLIT_YIELD_CAL_DECAY + clamped_actual;
+        self.yield_predicted_tokens =
+            self.yield_predicted_tokens * SPLIT_YIELD_CAL_DECAY + predicted;
+    }
+
+    fn yield_scale(&self) -> f64 {
+        if self.yield_predicted_tokens <= 0.0 {
+            return 1.0;
+        }
+        let num = self.yield_actual_tokens + SPLIT_YIELD_CAL_PRIOR_TOKENS;
+        let den = self.yield_predicted_tokens + SPLIT_YIELD_CAL_PRIOR_TOKENS;
+        (num / den).clamp(SPLIT_YIELD_CAL_MIN, SPLIT_YIELD_CAL_MAX)
     }
 
     fn effective_backoff_shift(&self, reference_rate: f64) -> u8 {
@@ -323,6 +363,10 @@ pub(crate) struct DpEpSplitWorldController {
     rungs: BTreeMap<(usize, usize, usize, usize, usize), SplitRungTiming>,
     rates: BTreeMap<(usize, usize, usize, usize), SplitWorldRate>,
     steps_since_refresh: BTreeMap<(usize, usize, usize, usize), u64>,
+    /// `(step_key, packed, raw_expected_emitted)` from the most recent `elect()` in each
+    /// `(batch, token_capacity, draft_tokens, load_bucket)`, consumed only when the exact
+    /// matching non-chained `(wave_step == step_key, packed)` steady outcome commits.
+    last_elected_prediction: BTreeMap<(usize, usize, usize, usize), (u64, usize, f64)>,
     pending_outcomes: BTreeMap<u64, PendingSplitOutcome>,
 }
 
@@ -334,6 +378,7 @@ impl DpEpSplitWorldController {
             rungs: BTreeMap::new(),
             rates: BTreeMap::new(),
             steps_since_refresh: BTreeMap::new(),
+            last_elected_prediction: BTreeMap::new(),
             pending_outcomes: BTreeMap::new(),
         }
     }
@@ -342,8 +387,14 @@ impl DpEpSplitWorldController {
         if rank >= self.world_size || outcome.batch == 0 || outcome.packed == 0 {
             return;
         }
-        let floor = outcome.wave_step.saturating_sub(4);
-        self.pending_outcomes.retain(|&step, _| step >= floor);
+        const CHAINED_TAG_BIT: u64 = 1u64 << 63;
+        let tag = outcome.wave_step & CHAINED_TAG_BIT;
+        let seq = outcome.wave_step & !CHAINED_TAG_BIT;
+        let floor = seq.saturating_sub(4);
+        // Prune only within the same wave-step tag space so bit-63 chained wave outcomes
+        // never evict in-flight non-chained midpoint outcomes.
+        self.pending_outcomes
+            .retain(|&step, _| (step & CHAINED_TAG_BIT) != tag || (step & !CHAINED_TAG_BIT) >= floor);
 
         let world_size = self.world_size;
         let entry = self
@@ -380,7 +431,7 @@ impl DpEpSplitWorldController {
 
         if entry.count == self.world_size {
             let done = self.pending_outcomes.remove(&outcome.wave_step).unwrap();
-            self.commit_fleet_outcome(done);
+            self.commit_fleet_outcome(outcome.wave_step, done);
         }
     }
 
@@ -407,11 +458,23 @@ impl DpEpSplitWorldController {
         best
     }
 
-    fn commit_fleet_outcome(&mut self, done: PendingSplitOutcome) {
+    fn commit_fleet_outcome(&mut self, wave_step: u64, done: PendingSplitOutcome) {
         let lb = spec_load_bucket(done.fleet_lanes, done.batch, self.world_size);
         if lb == 0 || done.batch == 0 || done.packed == 0 {
             return;
         }
+        let bucket_key = (done.batch, done.token_capacity, done.draft_tokens, lb);
+        // Chained wide waves carry bit 63 set (`CHAINED_SPLIT_WAVE_STEP_TAG`) and never call
+        // `elect()`; leave any midpoint prediction untouched and require exact `wave_step` +
+        // `packed` equality before consuming a midpoint prediction.
+        let pred_emitted = if (wave_step & (1u64 << 63)) != 0 {
+            None
+        } else {
+            self.last_elected_prediction
+                .remove(&bucket_key)
+                .filter(|&(step, p, _)| step == wave_step && p == done.packed)
+                .map(|(_, _, pred)| pred)
+        };
         let rung_key = (
             done.batch,
             done.token_capacity,
@@ -430,8 +493,11 @@ impl DpEpSplitWorldController {
                 stats.push_wall(done.max_wall_us);
                 stats.rate_tokens = stats.rate_tokens * 0.5 + done.fleet_emitted as f64;
                 stats.rate_micros = stats.rate_micros * 0.5 + done.max_wall_us as f64;
+                if let Some(pred) = pred_emitted {
+                    stats.observe_yield(done.fleet_emitted as f64, pred);
+                }
                 self.rates
-                    .entry((done.batch, done.token_capacity, done.draft_tokens, lb))
+                    .entry(bucket_key)
                     .or_insert(SplitWorldRate {
                         tokens: done.fleet_emitted as f64 * 4.0,
                         micros: done.max_wall_us as f64 * 4.0,
@@ -620,14 +686,25 @@ impl DpEpSplitWorldController {
             return max_packed;
         }
 
+        let fleet_expected = |u: usize| -> f64 {
+            bids.iter()
+                .filter(|b| b.submitted_lanes > 0)
+                .map(|b| b.expected_at[u])
+                .sum()
+        };
         let finish = |this: &mut Self, u: usize, periodic_refresh: bool| -> usize {
             let p = packeds[u];
+            let raw_expected = fleet_expected(u);
             let entry = this
                 .rungs
                 .entry((batch, token_capacity, draft_tokens, p, load_bucket))
                 .or_default();
             entry.last_used_step = entry.last_used_step.max(step_key);
             entry.pending_refresh_probe = periodic_refresh;
+            this.last_elected_prediction.insert(
+                (batch, token_capacity, draft_tokens, load_bucket),
+                (step_key, p, raw_expected),
+            );
             p
         };
 
@@ -717,9 +794,14 @@ impl DpEpSplitWorldController {
             }
         }
 
-        // 3. Exact joint-filtration causal Dinkelbach stopping rule across all ranks.
+        // 3. Exact joint-filtration causal Dinkelbach stopping rule across all ranks,
+        //    calibrated by each rung's strictly `\mathcal{F}_{t-1}`-measurable
+        //    `actual / predicted` yield ratio (anchored strictly on the
+        //    `\mathcal{F}_{P_u}`-measurable forecast `exp_u + raw_delta` so un-admitted
+        //    future confidences in `expected_at[v]` are never inspected).
         let lambda = self.lambda_for(batch, token_capacity, draft_tokens, load_bucket, fleet_lanes);
         let mut rung_us = [0.0f64; MAX_DP_EP_SPLIT_RUNGS];
+        let mut yield_scales = [1.0f64; MAX_DP_EP_SPLIT_RUNGS];
         for (k, &u) in kept.iter().enumerate().take(kept_len) {
             rung_us[k] = self.estimated_total_us(
                 batch,
@@ -728,6 +810,15 @@ impl DpEpSplitWorldController {
                 packeds[u],
                 load_bucket,
             );
+            if let Some(stats) = self.rungs.get(&(
+                batch,
+                token_capacity,
+                draft_tokens,
+                packeds[u],
+                load_bucket,
+            )) {
+                yield_scales[k] = stats.yield_scale();
+            }
         }
         let mut chosen_k = 0usize;
         for k in 0..kept_len {
@@ -741,15 +832,19 @@ impl DpEpSplitWorldController {
                 break;
             }
             let t_u = rung_us[k];
+            let exp_u = fleet_expected(u);
+            let bias_u = exp_u * (yield_scales[k] - 1.0);
             let mut upgrade = false;
             for (v_idx, &v) in kept.iter().enumerate().take(kept_len).skip(k + 1) {
                 let t_v = rung_us[v_idx];
                 let idx = dp_ep_split_pair_index(u, v);
-                let delta_e: f64 = bids
+                let raw_delta: f64 = bids
                     .iter()
                     .filter(|b| b.submitted_lanes > 0)
                     .map(|b| b.delta_e[idx])
                     .sum();
+                let bias_v = (exp_u + raw_delta) * (yield_scales[v_idx] - 1.0);
+                let delta_e = (raw_delta + (bias_v - bias_u)).max(0.0);
                 if delta_e - lambda * (t_v - t_u) > 0.0 {
                     upgrade = true;
                     break;
@@ -9707,6 +9802,7 @@ mod tests {
             first_draft_floor: 128,
             rung_count: 4,
             packeds,
+            expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
             delta_e,
         };
         let bids = vec![rank_bid; 4];
@@ -9834,6 +9930,7 @@ mod tests {
             first_draft_floor: 128,
             rung_count: 2,
             packeds,
+            expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
             delta_e,
         };
         let bids = vec![bid; 4];
@@ -9980,6 +10077,7 @@ mod tests {
                 first_draft_floor: 32,
                 rung_count: 3,
                 packeds,
+                expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
                 delta_e: high_delta,
             };
             4
@@ -9996,6 +10094,7 @@ mod tests {
                 first_draft_floor: 32,
                 rung_count: 3,
                 packeds,
+                expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
                 delta_e: [0.0; MAX_DP_EP_SPLIT_PAIRS],
             };
             4
@@ -10127,6 +10226,7 @@ mod tests {
             first_draft_floor: 8,
             rung_count: 2,
             packeds,
+            expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
             delta_e: [0.0; MAX_DP_EP_SPLIT_PAIRS],
         };
 
@@ -10593,5 +10693,263 @@ mod tests {
             !all_waiting_prefills_underfilled(&catalog, &underfilled_with_starved_alt),
             "bypass-starved alt_prefill must prevent underfilled micro-wave deferral"
         );
+    }
+
+    #[test]
+    fn causal_rung_yield_calibration_promotes_underpredicted_395v_and_stops_before_512v() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let packeds = [182usize, 305, 395, 512];
+
+        // Model predicts `[167, 235, 255, 295]` tok/rank (raw delta 305->395 = 20/rank = 80 fleet,
+        // below lambda * dt ~= 113), while realized execution delivers `[167, 236, 288, 286]`
+        // tok/rank at `[113.6, 157.9, 176.8, 196.0] ms` (395v is throughput-optimal, 512v saturates).
+        let make_bid = || {
+            let mut b = DpEpSplitMidpointBid::idle(64, 8, 7, 512);
+            b.submitted_lanes = 60;
+            b.total_ceiling = 480;
+            b.first_draft_floor = 120;
+            b.rung_count = 4;
+            b.packeds[..4].copy_from_slice(&packeds);
+            let exp = [167.0f64, 235.0, 255.0, 295.0];
+            b.expected_at[..4].copy_from_slice(&exp);
+            for u in 0..4 {
+                for v in (u + 1)..4 {
+                    b.delta_e[dp_ep_split_pair_index(u, v)] = exp[v] - exp[u];
+                }
+            }
+            b
+        };
+        let bids = [make_bid(), make_bid(), make_bid(), make_bid()];
+        let realized = |packed: usize| -> (usize, u64) {
+            match packed {
+                182 => (167, 113_600),
+                305 => (236, 157_900),
+                395 => (288, 176_800),
+                512 => (286, 196_000),
+                _ => unreachable!(),
+            }
+        };
+
+        let mut step = 1u64;
+        for _ in 0..(packeds.len() * SPLIT_COST_PROBE_SAMPLES) {
+            let chosen = world.elect(&bids, step);
+            let (emitted, wall_us) = realized(chosen);
+            for r in 0..4 {
+                world.record_outcome(
+                    r,
+                    DpEpSplitRankOutcome {
+                        wave_step: step,
+                        batch: 64,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: chosen,
+                        submitted_lanes: 60,
+                        emitted_tokens: emitted,
+                        wall_us,
+                        steady: true,
+                    },
+                );
+            }
+            step += 1;
+        }
+
+        let steady = world.elect(&bids, step);
+        assert_eq!(
+            steady, 395,
+            "causal yield calibration must promote 395 over 305 and stop before 512, got {steady}"
+        );
+    }
+
+    #[test]
+    fn chained_and_mismatched_wave_steps_do_not_consume_elected_yield_prediction() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let packeds = [128usize, 256];
+        let mut b = DpEpSplitMidpointBid::idle(64, 8, 7, 256);
+        b.submitted_lanes = 64;
+        b.total_ceiling = 512;
+        b.first_draft_floor = 128;
+        b.rung_count = 2;
+        b.packeds[..2].copy_from_slice(&packeds);
+        b.expected_at[..2].copy_from_slice(&[120.0, 220.0]);
+        b.delta_e[dp_ep_split_pair_index(0, 1)] = 100.0;
+        let bids: [DpEpSplitMidpointBid; 4] = std::array::from_fn(|_| b.clone());
+
+        let chosen = world.elect(&bids, 10);
+        assert_eq!(chosen, 256);
+        let lb = spec_load_bucket(256, 64, 4);
+        let rung_key = (64, 8, 7, 256, lb);
+
+        // 1. A chained wave outcome (bit 63 set) with matching `packed` must NOT consume the
+        //    midpoint election's prediction or disturb yield calibration.
+        for r in 0..4 {
+            world.record_outcome(
+                r,
+                DpEpSplitRankOutcome {
+                    wave_step: (1u64 << 63) | 10,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: 256,
+                    submitted_lanes: 64,
+                    emitted_tokens: 100,
+                    wall_us: 30_000,
+                    steady: true,
+                },
+            );
+        }
+        assert!(
+            (world.rungs[&rung_key].yield_scale() - 1.0).abs() < 1e-12,
+            "chained outcome must not consume midpoint yield prediction"
+        );
+        assert!(
+            world.last_elected_prediction.contains_key(&(64, 8, 7, lb)),
+            "chained outcome must leave midpoint prediction intact"
+        );
+
+        // 2. A non-chained outcome with a mismatched `wave_step` must NOT calibrate yield.
+        for r in 0..4 {
+            world.record_outcome(
+                r,
+                DpEpSplitRankOutcome {
+                    wave_step: 99,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: 256,
+                    submitted_lanes: 64,
+                    emitted_tokens: 100,
+                    wall_us: 30_000,
+                    steady: true,
+                },
+            );
+        }
+        assert!(
+            (world.rungs[&rung_key].yield_scale() - 1.0).abs() < 1e-12,
+            "mismatched wave_step must not consume stale yield prediction"
+        );
+
+        // 3. Re-elect at wave_step 100 (probing moves to P=128 now that P=256 has 2 steady
+        //    samples). Interleave a bit-63 chained wave while 3/4 ranks of midpoint wave 100
+        //    are pending -> pending midpoint outcome must survive tag-scoped pruning and
+        //    calibrate P=128 yield once rank 3 arrives.
+        let chosen2 = world.elect(&bids, 100);
+        assert_eq!(chosen2, 128);
+        let rung_key_128 = (64, 8, 7, 128, lb);
+        for r in 0..3 {
+            world.record_outcome(
+                r,
+                DpEpSplitRankOutcome {
+                    wave_step: 100,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: 128,
+                    submitted_lanes: 64,
+                    emitted_tokens: 60,
+                    wall_us: 20_000,
+                    steady: true,
+                },
+            );
+        }
+        for r in 0..4 {
+            world.record_outcome(
+                r,
+                DpEpSplitRankOutcome {
+                    wave_step: (1u64 << 63) | 500,
+                    batch: 64,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: 256,
+                    submitted_lanes: 64,
+                    emitted_tokens: 100,
+                    wall_us: 30_000,
+                    steady: true,
+                },
+            );
+        }
+        world.record_outcome(
+            3,
+            DpEpSplitRankOutcome {
+                wave_step: 100,
+                batch: 64,
+                token_capacity: 8,
+                draft_tokens: 7,
+                packed: 128,
+                submitted_lanes: 64,
+                emitted_tokens: 60,
+                wall_us: 20_000,
+                steady: true,
+            },
+        );
+        assert!(
+            world.rungs[&rung_key_128].yield_scale() < 0.90,
+            "exact wave_step match must survive interleaved chained outcomes and update yield calibration, got {}",
+            world.rungs[&rung_key_128].yield_scale()
+        );
+    }
+
+    #[test]
+    fn causal_yield_calibration_bias_ignores_unadmitted_expected_at() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let packeds = [36usize, 47, 78, 128];
+        let make_bid = |future_exp_78: f64, future_exp_128: f64| {
+            let mut b = DpEpSplitMidpointBid::idle(16, 8, 7, 128);
+            b.submitted_lanes = 16;
+            b.total_ceiling = 128;
+            b.first_draft_floor = 32;
+            b.rung_count = 4;
+            b.packeds[..4].copy_from_slice(&packeds);
+            b.expected_at[..4].copy_from_slice(&[34.0, 44.0, future_exp_78, future_exp_128]);
+            // Keep strictly causal `delta_e` fixed while perturbing un-admitted `expected_at[2..4]`.
+            b.delta_e[dp_ep_split_pair_index(0, 1)] = 10.0;
+            b.delta_e[dp_ep_split_pair_index(0, 2)] = 16.0;
+            b.delta_e[dp_ep_split_pair_index(0, 3)] = 20.0;
+            b.delta_e[dp_ep_split_pair_index(1, 2)] = 6.0;
+            b.delta_e[dp_ep_split_pair_index(1, 3)] = 10.0;
+            b.delta_e[dp_ep_split_pair_index(2, 3)] = 4.0;
+            b
+        };
+        let cal_bids: [DpEpSplitMidpointBid; 4] = std::array::from_fn(|_| make_bid(50.0, 54.0));
+        let realized = |packed: usize| -> (usize, u64) {
+            match packed {
+                36 => (34, 24_000),
+                47 => (44, 30_000),
+                78 => (66, 36_000),
+                128 => (67, 45_000),
+                _ => unreachable!(),
+            }
+        };
+        let mut step = 1u64;
+        for _ in 0..(packeds.len() * SPLIT_COST_PROBE_SAMPLES) {
+            let chosen = world.elect(&cal_bids, step);
+            let (emitted, wall_us) = realized(chosen);
+            for r in 0..4 {
+                world.record_outcome(
+                    r,
+                    DpEpSplitRankOutcome {
+                        wave_step: step,
+                        batch: 16,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: chosen,
+                        submitted_lanes: 16,
+                        emitted_tokens: emitted,
+                        wall_us,
+                        steady: true,
+                    },
+                );
+            }
+            step += 1;
+        }
+        // Perturbing un-admitted `expected_at[2..4]` must never alter the stopping decision
+        // at rung 1 (`packed = 47`), while keeping rung `78` promoted after calibration.
+        let low_future: [DpEpSplitMidpointBid; 4] = std::array::from_fn(|_| make_bid(1.0, 1.0));
+        let high_future: [DpEpSplitMidpointBid; 4] =
+            std::array::from_fn(|_| make_bid(500.0, 500.0));
+        let d_low = world.elect(&low_future, step);
+        world.steps_since_refresh.clear();
+        let d_high = world.elect(&high_future, step + 1);
+        assert_eq!(d_low, 78);
+        assert_eq!(d_high, 78);
     }
 }

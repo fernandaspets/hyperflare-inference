@@ -5361,7 +5361,7 @@ fn execute_narrow_split_speculative<B: RankBackend>(
                 draft_tokens,
             ) {
                 let lane_inputs = build_split_lane_inputs(&plan, &confidence);
-                let entry = worker.split_depth.choose_verify_entry_causal(
+                let entry = worker.split_depth.choose_verify_entry_causal_scheduled(
                     split_ladder,
                     &lane_inputs,
                     usize::MAX,
