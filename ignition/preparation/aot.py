@@ -2298,10 +2298,16 @@ class ForwardCache:
                         lambda s: _resolve_shared_path(share_root, paths[s.item_key, s.variant][0]),
                     )
                 else:
-                    sizes[name] = (selected[name].capture_allocation_sizes if name in selected
-                                   else sizes_cache[name] if name in sizes_cache
-                                   else self._allocation_sizes(
-                                       _resolve_shared_path(share_root, paths[name, getattr(forward, "compilation_variant", "shared")][0])))
+                    variant = getattr(forward, "compilation_variant", "shared")
+                    # allocation_order reduces per-name sizes with max across ranks; only each
+                    # variant's assigned owner needs to supply (or inspect on disk) its plan.
+                    sizes[name] = (
+                        selected[name].capture_allocation_sizes if name in selected
+                        else sizes_cache[name] if name in sizes_cache
+                        else self._allocation_sizes(_resolve_shared_path(share_root, paths[name, variant][0]))
+                        if compilers[name, variant] == share
+                        else ()
+                    )
         except Exception as failure:
             error = f"{type(failure).__name__}: {failure}"
         errors = [None] * len(ranks)
@@ -2329,8 +2335,13 @@ class ForwardCache:
                                 rep = group_stages[0]
                                 rel_path, compiled_flag = paths[rep.item_key, rep.variant]
                                 local_path = _resolve_shared_path(share_root, rel_path)
-                                bound = self._load_stage(group_stages, local_path, required=True,
-                                                         before_run=call_before_run)
+                                is_publisher = compilers[rep.item_key, rep.variant] == share and tkey not in stage_saved
+                                retain_token = _RETAIN_SERIALIZED.set(is_publisher)
+                                try:
+                                    bound = self._load_stage(group_stages, local_path, required=True,
+                                                             before_run=call_before_run)
+                                finally:
+                                    _RETAIN_SERIALIZED.reset(retain_token)
                                 bound.cache_hit = not compiled_flag
                                 all_cached = all_cached and bound.cache_hit
                                 selections.register(bound)
@@ -2368,15 +2379,19 @@ class ForwardCache:
                                 and id(bound) not in modified_ids
                                 and getattr(bound.backend, "_tuning_frozen", False)
                             )
-                            if unchanged_frozen:
+                            publish = (
+                                compilers[item_key, variant] == share
+                                and tkey not in stage_saved
+                                and not unchanged_frozen
+                            )
+                            if not publish:
                                 selections.freeze(bound, update_serialized=False)
                             else:
                                 selections.freeze(bound)
-                                if compilers[item_key, variant] == share and tkey not in stage_saved:
-                                    local_path.parent.mkdir(parents=True, exist_ok=True)
-                                    _save_compiled_function(bound.artifact, local_path)
-                                    stage_saved.add(tkey)
-                                    published.append(rel_path)
+                                local_path.parent.mkdir(parents=True, exist_ok=True)
+                                _save_compiled_function(bound.artifact, local_path)
+                                stage_saved.add(tkey)
+                                published.append(rel_path)
                         composite.execution_identity = _composite_execution_identity(stages, templates)
                         if stream:
                             selected[name] = DeferredCompositeForward(
@@ -2407,6 +2422,7 @@ class ForwardCache:
                     stage.update(advance=1)
                     continue
                 variant = getattr(forward, "compilation_variant", "shared")
+                is_publisher = compilers[name, variant] == share
                 failure = None
                 bound = None
                 try:
@@ -2415,9 +2431,13 @@ class ForwardCache:
                     else:
                         rel_path, compiled = paths[name, variant]
                         local_path = _resolve_shared_path(share_root, rel_path)
-                        with _guard_code_cache(self.root / 'guards'):
-                            bound = self._load(forward, local_path, required=True,
-                                               before_run=call_before_run)
+                        retain_token = _RETAIN_SERIALIZED.set(is_publisher)
+                        try:
+                            with _guard_code_cache(self.root / 'guards'):
+                                bound = self._load(forward, local_path, required=True,
+                                                   before_run=call_before_run)
+                        finally:
+                            _RETAIN_SERIALIZED.reset(retain_token)
                         bound.cache_hit = not compiled
                     selections.register(bound)
                 except Exception as error:
@@ -2439,13 +2459,14 @@ class ForwardCache:
                         and modified is False
                         and getattr(bound.backend, "_tuning_frozen", False)
                     )
-                    if unchanged_frozen:
+                    publish = is_publisher and not unchanged_frozen
+                    if not publish:
                         selections.freeze(bound, update_serialized=False)
                     else:
                         selections.freeze(bound)
                     rel_path, _ = paths[name, variant]
                     local_path = _resolve_shared_path(share_root, rel_path)
-                    if compilers[name, variant] == share and not unchanged_frozen:
+                    if publish:
                         _save_compiled_function(bound.artifact, local_path)
                         published.append(rel_path)
                     if stream:
