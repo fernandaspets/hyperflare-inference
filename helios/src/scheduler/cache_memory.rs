@@ -476,6 +476,62 @@ impl<'a> SnapshotQuotePool<'a> {
         Some(current)
     }
 
+    /// Zero-eviction variant of [`Self::quote_snapshots_preserving_with_budget`]: selects
+    /// snapshots strictly from currently free storage (`victims.is_empty()`), returning `None`
+    /// if any eviction would be required.
+    pub(super) fn quote_free_snapshots_preserving(
+        &self,
+        rows: usize,
+        planned_rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> Option<SnapshotQuote> {
+        if rows > planned_rows {
+            return None;
+        }
+        if rows == planned_rows {
+            return self.try_select_free(rows, keep_pages, rank, protected_token_budget, None);
+        }
+        let future =
+            self.try_select_free(planned_rows, keep_pages, rank, protected_token_budget, None)?;
+        let candidates = future.snapshots.iter().copied().collect();
+        let mut current = self.try_select_free(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            Some(&candidates),
+        )?;
+        current.planned_rows = planned_rows;
+        current.witness = future.snapshots;
+        Some(current)
+    }
+
+    fn try_select_free(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        if let Some(fast) = self.fast_alias.as_ref() {
+            let keep_pages = keep_pages.max(self.scheduler.decode_growth_pages());
+            let snapshots = fast.overlay.select_snapshots(allowed, keep_pages, rows)?;
+            return Some(SnapshotQuote {
+                witness: snapshots.clone(),
+                snapshots,
+                victims: Vec::new(),
+                planned_rows: rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+            });
+        }
+        self.try_select_immediate(rows, keep_pages, rank, protected_token_budget, allowed)
+    }
+
     /// Read-only zero-eviction fast path: select snapshots directly from the current pool
     /// state without cloning the pool when enough free snapshots and backing pages exist.
     fn try_select_immediate(
@@ -2866,6 +2922,132 @@ impl RequestScheduler {
             free_snapshots: self.free_snapshots.clone(),
             refs: aliased.then(|| self.page_snapshot_refs.clone()),
         }
+    }
+
+    /// Zero-eviction feasibility check: returns `true` iff `planned_rows` snapshots can be
+    /// allocated strictly from currently free storage without evicting any cached checkpoint.
+    pub(super) fn can_quote_free_snapshots_preserving(
+        &self,
+        rows: usize,
+        planned_rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> bool {
+        if rows > planned_rows {
+            return false;
+        }
+        self.try_select_free_snapshots(planned_rows, keep_pages, rank, protected_token_budget, None)
+            .is_some()
+    }
+
+    /// Zero-eviction variant of [`Self::quote_snapshots_preserving_with_budget`]: selects
+    /// snapshots strictly from currently free storage (`victims.is_empty()`), returning `None`
+    /// if any eviction would be required.
+    pub(super) fn quote_free_snapshots_preserving(
+        &self,
+        rows: usize,
+        planned_rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> Option<SnapshotQuote> {
+        if rows > planned_rows {
+            return None;
+        }
+        if rows == planned_rows {
+            return self.try_select_free_snapshots(
+                rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+                None,
+            );
+        }
+        let future = self.try_select_free_snapshots(
+            planned_rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            None,
+        )?;
+        let candidates = future.snapshots.iter().copied().collect();
+        let mut current = self.try_select_free_snapshots(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            Some(&candidates),
+        )?;
+        current.planned_rows = planned_rows;
+        current.witness = future.snapshots;
+        Some(current)
+    }
+
+    fn try_select_free_snapshots(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        let keep_pages_eff = keep_pages.max(self.decode_growth_pages());
+        if self.free_pages.len() < keep_pages_eff {
+            return None;
+        }
+        let snapshots = if self.snapshot_pages.is_empty() {
+            select_dedicated_snapshots(&self.free_snapshots, None, allowed, rows)?
+        } else {
+            let mut scope = self.checkpoint_selections.borrow_mut();
+            if let Some(cache) = scope.as_mut() {
+                let idx = cache.readonly_snapshots.get_or_insert_with(|| {
+                    ReadonlySnapshotIndex::build(
+                        self.free_backing(),
+                        &self.page_snapshot_refs,
+                        &self.snapshot_pages,
+                        &self.snapshot_alias_index,
+                        &self.free_snapshots,
+                    )
+                });
+                idx.select(
+                    &self.snapshot_pages,
+                    &self.snapshot_alias_index,
+                    &self.free_snapshots,
+                    allowed,
+                    self.free_pages.len(),
+                    keep_pages_eff,
+                    rows,
+                )?
+            } else {
+                drop(scope);
+                let idx = ReadonlySnapshotIndex::build(
+                    self.free_backing(),
+                    &self.page_snapshot_refs,
+                    &self.snapshot_pages,
+                    &self.snapshot_alias_index,
+                    &self.free_snapshots,
+                );
+                idx.select(
+                    &self.snapshot_pages,
+                    &self.snapshot_alias_index,
+                    &self.free_snapshots,
+                    allowed,
+                    self.free_pages.len(),
+                    keep_pages_eff,
+                    rows,
+                )?
+            }
+        };
+        Some(SnapshotQuote {
+            witness: snapshots.clone(),
+            snapshots,
+            victims: Vec::new(),
+            planned_rows: rows,
+            keep_pages: keep_pages_eff,
+            rank,
+            protected_token_budget,
+        })
     }
 
     /// Feasibility-only variant of [`Self::quote_snapshots_preserving_with_budget`].

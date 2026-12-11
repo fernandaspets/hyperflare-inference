@@ -982,18 +982,26 @@ impl RequestScheduler {
                 .filter(|cut| cut.endpoint > start)
                 .count()
                 - usize::from(request.anchor_guard.is_some() && start < anchor);
+            let subpage_endpoint_without_eviction = role == RetentionRole::Endpoint
+                && left > 0
+                && endpoint.saturating_sub(left) < self.capabilities.page_tokens;
             let protected_budget = (role == RetentionRole::Endpoint)
                 .then_some(endpoint.saturating_sub(left) as u64);
-            if quote_storage
-                && !self.can_quote_snapshots_preserving_with_budget(
-                    1,
-                    rows,
-                    0,
-                    rank,
-                    protected_budget,
-                )
-            {
-                continue;
+            if quote_storage {
+                let fits = if subpage_endpoint_without_eviction {
+                    self.can_quote_free_snapshots_preserving(1, rows, 0, rank, protected_budget)
+                } else {
+                    self.can_quote_snapshots_preserving_with_budget(
+                        1,
+                        rows,
+                        0,
+                        rank,
+                        protected_budget,
+                    )
+                };
+                if !fits {
+                    continue;
+                }
             }
             accounting.reserved_ns = accounting.reserved_ns.saturating_add(charge);
             accounting.cuts.push(Cut {
@@ -1077,6 +1085,12 @@ impl RequestScheduler {
                 .len()
                 .saturating_sub(usize::from(request.anchor_guard.is_some()))
                 .max(rows);
+            let subpage_endpoint_without_eviction = cut.is_some_and(|cut| {
+                cut.role == RetentionRole::Endpoint
+                    && request.prefix_tokens > 0
+                    && (cut.endpoint as u64).saturating_sub(request.prefix_tokens)
+                        < self.capabilities.page_tokens as u64
+            });
             let protected_budget = cut
                 .filter(|cut| cut.role == RetentionRole::Endpoint)
                 .map(|cut| (cut.endpoint as u64).saturating_sub(request.prefix_tokens));
@@ -1090,7 +1104,26 @@ impl RequestScheduler {
                 && request.anchor_guard.is_some())
                 && rows > 0;
             let quote = if needs_quote {
-                if multi_prefill {
+                if subpage_endpoint_without_eviction {
+                    if multi_prefill {
+                        let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
+                        pool.quote_free_snapshots_preserving(
+                            rows,
+                            planned_rows,
+                            0,
+                            rank,
+                            protected_budget,
+                        )
+                    } else {
+                        self.quote_free_snapshots_preserving(
+                            rows,
+                            planned_rows,
+                            0,
+                            rank,
+                            protected_budget,
+                        )
+                    }
+                } else if multi_prefill {
                     let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
                     pool.quote_snapshots_preserving_with_budget(
                         rows,
@@ -1193,6 +1226,12 @@ impl RequestScheduler {
                 .len()
                 .saturating_sub(usize::from(request.anchor_guard.is_some()))
                 .max(rows);
+            let subpage_endpoint_without_eviction = cut.is_some_and(|c| {
+                c.role == RetentionRole::Endpoint
+                    && request.prefix_tokens > 0
+                    && (c.endpoint as u64).saturating_sub(request.prefix_tokens)
+                        < self.capabilities.page_tokens as u64
+            });
             let protected_budget = cut
                 .filter(|c| c.role == RetentionRole::Endpoint)
                 .map(|c| (c.endpoint as u64).saturating_sub(request.prefix_tokens));
@@ -1206,7 +1245,26 @@ impl RequestScheduler {
                 && request.anchor_guard.is_some())
                 && rows > 0;
             let quote = if needs_quote {
-                if multi_prefill {
+                if subpage_endpoint_without_eviction {
+                    if multi_prefill {
+                        let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
+                        pool.quote_free_snapshots_preserving(
+                            rows,
+                            planned_rows,
+                            0,
+                            rank,
+                            protected_budget,
+                        )
+                    } else {
+                        self.quote_free_snapshots_preserving(
+                            rows,
+                            planned_rows,
+                            0,
+                            rank,
+                            protected_budget,
+                        )
+                    }
+                } else if multi_prefill {
                     let pool = pool.get_or_insert_with(|| self.snapshot_quote_pool());
                     pool.quote_snapshots_preserving_with_budget(
                         rows,
@@ -1478,7 +1536,10 @@ impl RequestScheduler {
         if self.limits.snapshots == 0 {
             return Ok(None);
         }
-        if request.deferred_prefill {
+        if request.deferred_prefill
+            || (request.preserve_message_anchor
+                && request.consumed_tokens > request.prompt_tokens as u64)
+        {
             return Ok(None);
         }
         let (mut accounting, _, _) = self.checkpoint_selection(request);
@@ -6317,5 +6378,389 @@ mod tests {
             13_000_000,
             "solo Prefill must precede packed TerminalPrefill predictor for terminal"
         );
+    }
+
+    #[test]
+    fn open_reasoning_normal_completion_skips_terminal_snapshot_and_touches_prefix() {
+        let run_case = |preserve_message_anchor: bool| {
+            let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+            scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+            for (tokens, nanos) in [(128, 100_000), (256, 150_000), (512, 250_000)] {
+                measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+            }
+            measure(&mut scheduler, GraphKind::Snapshot, 1, 5_000);
+            scheduler
+                .configure_policy(PolicyConfig {
+                    checkpoint_extra_work_fraction: 0.25,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let mut spec = super::super::tests::spec(512, 4);
+            spec.message_boundaries = vec![510];
+            spec.preserve_message_anchor = preserve_message_anchor;
+            let handle = scheduler.admit(spec).unwrap();
+            let mut fence = 1u64;
+            while scheduler.request(handle).unwrap().phase != RequestPhase::Decode {
+                let step = scheduler.plan().unwrap();
+                scheduler.commit(&step, Fence(fence)).unwrap();
+                complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+                fence += 1;
+            }
+            let prefix_id = scheduler
+                .request(handle)
+                .unwrap()
+                .prefix
+                .expect("prompt checkpoint must be published before decode");
+            let epoch_before = scheduler.cache.checkpoint(prefix_id).unwrap().retention_rank().use_epoch;
+            let pubs_before = scheduler.stats().snapshot_publications;
+
+            // Run decode steps until completion (consumed_tokens > prompt_tokens).
+            while !matches!(
+                scheduler.request(handle).unwrap().phase,
+                RequestPhase::Finishing | RequestPhase::Snapshot
+            ) {
+                let step = scheduler.plan().unwrap();
+                scheduler.commit(&step, Fence(fence)).unwrap();
+                complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+                fence += 1;
+            }
+            let phase_after_decode = scheduler.request(handle).unwrap().phase;
+            let has_terminal_snap = scheduler.request(handle).unwrap().terminal_snapshot.is_some();
+            if phase_after_decode == RequestPhase::Snapshot {
+                let step = scheduler.plan().unwrap();
+                assert_eq!(step.kind, GraphKind::Snapshot);
+                scheduler.commit(&step, Fence(fence)).unwrap();
+                complete_test_step(&mut scheduler, &step, Fence(fence), 5_000);
+            }
+            let published = scheduler.finish(handle).unwrap();
+            let epoch_after = scheduler.cache.checkpoint(prefix_id).unwrap().retention_rank().use_epoch;
+            let child_count = scheduler.cache.checkpoint(prefix_id).unwrap().child_count();
+            let pubs_after = scheduler.stats().snapshot_publications;
+            (
+                phase_after_decode,
+                has_terminal_snap,
+                prefix_id,
+                published,
+                epoch_before,
+                epoch_after,
+                child_count,
+                pubs_after - pubs_before,
+            )
+        };
+
+        // Open-reasoning request skips completion terminal_snapshot, refreshes prefix recency,
+        // and attaches no dead completion child to its prompt checkpoint.
+        let (phase_r, term_r, prefix_r, pub_r, ep_before_r, ep_after_r, children_r, delta_pubs_r) =
+            run_case(true);
+        assert_eq!(phase_r, RequestPhase::Finishing);
+        assert!(!term_r);
+        assert_eq!(pub_r, Some(prefix_r), "finish should return existing prompt prefix without a new terminal publication");
+        assert!(ep_after_r > ep_before_r, "retire must still refresh prefix use_epoch");
+        assert_eq!(children_r, 0, "no dead completion child should attach to prompt checkpoint");
+        assert_eq!(delta_pubs_r, 0);
+
+        // Non-reasoning request retains normal terminal_snapshot publication.
+        let (phase_n, term_n, prefix_n, pub_n, _, _, children_n, delta_pubs_n) = run_case(false);
+        assert_eq!(phase_n, RequestPhase::Snapshot);
+        assert!(term_n);
+        assert!(pub_n.is_some() && pub_n != Some(prefix_n));
+        assert_eq!(children_n, 1);
+        assert_eq!(delta_pubs_n, 1);
+    }
+
+    #[test]
+    fn open_reasoning_park_and_prompt_only_completion_still_capture_snapshots() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100_000), (256, 150_000), (512, 250_000)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5_000);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.25,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. Mid-decode finish_for_park on an open-reasoning request must still capture
+        //    terminal_snapshot so readmission preserves generated state.
+        let mut park_spec = super::super::tests::spec(512, 8);
+        park_spec.message_boundaries = vec![510];
+        park_spec.preserve_message_anchor = true;
+        let h_park = scheduler.admit(park_spec).unwrap();
+        let mut fence = 1u64;
+        while scheduler.request(h_park).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        // Advance two decode tokens so consumed_tokens > prompt_tokens.
+        for _ in 0..2 {
+            let step = scheduler.plan().unwrap();
+            assert_eq!(step.kind, GraphKind::Decode);
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        assert!(scheduler.request(h_park).unwrap().consumed_tokens > 512);
+        scheduler.finish_for_park(h_park).unwrap();
+        assert_eq!(scheduler.request(h_park).unwrap().phase, RequestPhase::Snapshot);
+        assert!(
+            scheduler.request(h_park).unwrap().terminal_snapshot.is_some(),
+            "finish_for_park must retain terminal_snapshot even when preserve_message_anchor is true"
+        );
+        let snap_step = scheduler.plan().unwrap();
+        assert_eq!(snap_step.kind, GraphKind::Snapshot);
+        scheduler.commit(&snap_step, Fence(fence)).unwrap();
+        complete_test_step(&mut scheduler, &snap_step, Fence(fence), 5_000);
+        fence += 1;
+        assert!(scheduler.finish(h_park).unwrap().is_some());
+
+        // 2. Prompt-only finish (max_new_tokens == 1, finishing on prefill with
+        //    consumed_tokens == prompt_tokens) must still capture its prompt boundary.
+        let mut one_tok = super::super::tests::spec(256, 1);
+        one_tok.prompt = vec![9; 256];
+        one_tok.message_boundaries = vec![256];
+        one_tok.preserve_message_anchor = true;
+        let h_one = scheduler.admit(one_tok).unwrap();
+        let mut saw_prompt_snapshot = false;
+        while scheduler.request(h_one).unwrap().phase != RequestPhase::Finishing {
+            let step = scheduler.plan().unwrap();
+            if step.kind == GraphKind::Snapshot {
+                saw_prompt_snapshot = true;
+            }
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        assert!(saw_prompt_snapshot, "prompt-only completion must still capture prompt snapshot");
+        scheduler.finish(h_one).unwrap();
+    }
+
+    #[test]
+    fn subpage_prompt_endpoint_captures_when_free_and_skips_without_eviction_when_saturated() {
+        // `tests::scheduler` uses page_tokens = 64. Give 3 snapshot slots total:
+        //  - Case A (free slot available): prompt=256 with anchor=254 captures both Anchor(254)
+        //    and sub-page Endpoint(256) with 0 evictions.
+        //  - Case B (saturated pool): after filling all 3 snapshots with distinct prompts, a new
+        //    request reusing Anchor(254) with a 2-token sub-page Endpoint(256) must NOT evict any
+        //    existing checkpoint to store the 2-token Endpoint.
+        let mut scheduler = super::super::tests::scheduler(2, 128, 3);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100_000), (256, 150_000), (512, 250_000)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5_000);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.25,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut fence = 1u64;
+        // Case A: unsaturated (3 free snapshots) -> both Anchor(254) and Endpoint(256) capture.
+        let prompt_a: Vec<u32> = (0..256).map(|i| i as u32 + 1).collect();
+        let mut spec_a = super::super::tests::spec(256, 2);
+        spec_a.prompt = prompt_a.clone();
+        spec_a.message_boundaries = vec![254];
+        spec_a.preserve_message_anchor = true;
+        let ha = scheduler.admit(spec_a).unwrap();
+        while scheduler.request(ha).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        assert_eq!(scheduler.request(ha).unwrap().prefix_tokens, 256);
+        assert_eq!(scheduler.stats().snapshot_evictions, 0);
+        scheduler.cancel(ha).unwrap();
+
+        // Fill the 3rd (last) snapshot slot with a distinct full-turn prompt so 0 free snapshots remain.
+        let prompt_b: Vec<u32> = (0..256).map(|i| i as u32 + 5000).collect();
+        let mut spec_b = super::super::tests::spec(256, 2);
+        spec_b.prompt = prompt_b.clone();
+        spec_b.message_boundaries = vec![256];
+        spec_b.preserve_message_anchor = true;
+        let hb = scheduler.admit(spec_b).unwrap();
+        while scheduler.request(hb).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        let b_id = scheduler.request(hb).unwrap().prefix.unwrap();
+        scheduler.cancel(hb).unwrap();
+        assert_eq!(scheduler.free_snapshots.len(), 0);
+        assert_eq!(scheduler.stats().snapshot_evictions, 0);
+
+        // Case B: saturated (0 free snapshots). Admit a prompt sharing Anchor(254) with a new
+        // 2-token suffix (256 - 254 = 2 < page_tokens = 64). The sub-page Endpoint must skip
+        // rather than evicting `b_id` or `prompt_a`'s Endpoint.
+        let mut prompt_c = prompt_a[..254].to_vec();
+        prompt_c.extend([9991, 9992]);
+        let mut spec_c = super::super::tests::spec(256, 2);
+        spec_c.prompt = prompt_c;
+        spec_c.message_boundaries = vec![254];
+        spec_c.preserve_message_anchor = true;
+        let hc = scheduler.admit(spec_c).unwrap();
+        assert_eq!(scheduler.request(hc).unwrap().admission_reused_tokens, 254);
+        let (sel_c, _, _) = scheduler.checkpoint_selection(scheduler.request(hc).unwrap());
+        assert!(
+            sel_c.cuts.is_empty(),
+            "saturated sub-page Endpoint must be omitted without eviction: {:?}",
+            sel_c.cuts
+        );
+        while scheduler.request(hc).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        assert_eq!(
+            scheduler.stats().snapshot_evictions,
+            0,
+            "sub-page Endpoint must not evict existing checkpoints under saturation"
+        );
+        assert!(
+            scheduler.cache.checkpoint(b_id).is_ok(),
+            "existing full-turn checkpoint must survive sub-page Endpoint arrival"
+        );
+        scheduler.cancel(hc).unwrap();
+    }
+
+    #[test]
+    fn packed_multi_lane_subpage_endpoints_consume_only_free_snapshots_without_eviction() {
+        // 3 snapshots total: 1 holds shared Anchor(254), 1 holds unrelated prompt B, leaving
+        // exactly 1 free snapshot. Two concurrent lanes each extend Anchor(254) by 2 distinct
+        // tokens (sub-page < 64). In a single packed prefill step, only 1 lane may take the
+        // free snapshot; the second lane must skip without evicting B.
+        let mut scheduler = super::super::tests::scheduler(4, 128, 3);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        scheduler
+            .packed_prefill_graphs(&[(GraphKind::TerminalPrefill, 4, 256, 256)])
+            .unwrap();
+        for (tokens, nanos) in [(128, 100_000), (256, 150_000), (512, 250_000)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 100);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.25,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut fence = 1u64;
+        // Publish Anchor(254) only (prompt len 254, 1 snapshot used).
+        let base_prompt: Vec<u32> = (0..254).map(|i| i as u32 + 1).collect();
+        let mut spec_base = super::super::tests::spec(254, 2);
+        spec_base.prompt = base_prompt.clone();
+        spec_base.message_boundaries = vec![254];
+        spec_base.preserve_message_anchor = true;
+        let h_base = scheduler.admit(spec_base).unwrap();
+        while scheduler.request(h_base).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        scheduler.cancel(h_base).unwrap();
+
+        // Publish unrelated full-turn prompt B (2nd snapshot used; 1 free snapshot remains).
+        let mut spec_b = super::super::tests::spec(256, 2);
+        spec_b.prompt = (0..256).map(|i| i as u32 + 9000).collect();
+        spec_b.message_boundaries = vec![256];
+        spec_b.preserve_message_anchor = true;
+        let hb = scheduler.admit(spec_b).unwrap();
+        while scheduler.request(hb).unwrap().phase != RequestPhase::Decode {
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        let b_id = scheduler.request(hb).unwrap().prefix.unwrap();
+        scheduler.cancel(hb).unwrap();
+        assert_eq!(scheduler.free_snapshots.len(), 1);
+
+        // Admit two concurrent 2-token continuations off Anchor(254) and plan a packed step.
+        let mut p1 = base_prompt.clone();
+        p1.extend([7001, 7002]);
+        let mut s1 = super::super::tests::spec(256, 2);
+        s1.prompt = p1;
+        s1.message_boundaries = vec![254];
+        s1.preserve_message_anchor = true;
+        let h1 = scheduler.admit(s1).unwrap();
+
+        let mut p2 = base_prompt;
+        p2.extend([8001, 8002]);
+        let mut s2 = super::super::tests::spec(256, 2);
+        s2.prompt = p2;
+        s2.message_boundaries = vec![254];
+        s2.preserve_message_anchor = true;
+        let h2 = scheduler.admit(s2).unwrap();
+
+        // Drain Restore for both lanes.
+        for _ in 0..4 {
+            if scheduler.request(h1).unwrap().phase == RequestPhase::Prefill
+                && scheduler.request(h2).unwrap().phase == RequestPhase::Prefill
+            {
+                break;
+            }
+            let step = scheduler.plan().unwrap();
+            scheduler.commit(&step, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &step, Fence(fence), 50_000);
+            fence += 1;
+        }
+        assert_eq!(scheduler.request(h1).unwrap().phase, RequestPhase::Prefill);
+        assert_eq!(scheduler.request(h2).unwrap().phase, RequestPhase::Prefill);
+        // Reset Snapshot duration after setup steps so copy_ns fits within the 2-token prefill budget.
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 100);
+
+        let packed_step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 4,
+            token_capacity: 256,
+            packed_token_capacity: 256,
+            mixed: None,
+            lanes: vec![
+                ScheduledLane {
+                    request: h1,
+                    start_position: 254,
+                    tokens: 2,
+                },
+                ScheduledLane {
+                    request: h2,
+                    start_position: 254,
+                    tokens: 2,
+                },
+            ],
+            requires_feedback: false,
+        };
+        let plans = scheduler.plan_checkpoints(&packed_step);
+        assert_eq!(plans.len(), 2);
+        let quoted: Vec<_> = plans.iter().filter_map(|p| p.quote.as_ref()).collect();
+        assert_eq!(
+            quoted.len(),
+            1,
+            "only the first sub-page lane may claim the single free snapshot: free={} details={:?}",
+            scheduler.free_snapshots.len(),
+            plans
+                .iter()
+                .map(|p| (p.cut, p.quote.is_some(), p.unknown, p.budget))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            quoted[0].victims.is_empty(),
+            "quoted free snapshot must carry zero eviction victims"
+        );
+        assert!(scheduler.cache.checkpoint(b_id).is_ok());
+        assert_eq!(scheduler.stats().snapshot_evictions, 0);
+        scheduler.cancel(h1).unwrap();
+        scheduler.cancel(h2).unwrap();
     }
 }

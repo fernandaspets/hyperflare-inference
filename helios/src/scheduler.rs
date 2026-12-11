@@ -4258,6 +4258,8 @@ impl RequestScheduler {
                 if request.consumed_tokens > request.prefix_tokens
                     && request.error_code.is_none()
                     && !request.deferred_prefill
+                    && !(request.preserve_message_anchor
+                        && request.consumed_tokens > request.prompt_tokens as u64)
                 {
                     RequestPhase::Snapshot
                 } else {
