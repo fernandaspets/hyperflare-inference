@@ -1606,6 +1606,8 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
     worker.split_catalog = SplitCatalog::from_manifest(backend.manifest());
     let mut prefill_wait_waves = 0usize;
     let mut prefill_bypass_waves = 0usize;
+    let mut full_main_bypass_waves = 0usize;
+    let mut encoder_bypass_waves = 0usize;
     let mut decode_wait_waves = 0usize;
     let mut wide_wave_seq = 0u64;
     // Advisory local hint OR'd across all ranks inside `agree_narrow_cycle`; never branch on it
@@ -1698,6 +1700,8 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                     let _ = worker.publish()?;
                     prefill_wait_waves = 0;
                     prefill_bypass_waves = 0;
+                    full_main_bypass_waves = 0;
+                    encoder_bypass_waves = 0;
                     decode_wait_waves = 0;
                     narrow_want_retry_deferred = true;
                     let wide_items = dual.drain_wide_for_rank(rank, coordinator);
@@ -1993,12 +1997,14 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                 let (proposal, cached_prefill_plans) = if summary.ready_scored_prefill_lanes > 0 {
                     (DpEpRankProposal::default(), CachedPrefillPlans::default())
                 } else {
-                    build_rank_proposal(
+                    build_rank_proposal_with_class_bypass(
                         worker,
                         coordinator.catalog(),
                         summary,
                         prefill_wait_waves,
                         prefill_bypass_waves,
+                        full_main_bypass_waves,
+                        encoder_bypass_waves,
                         decode_wait_waves,
                     )
                 };
@@ -2011,6 +2017,14 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             ));
         }
         let offered_prefill = proposal.has_prefill();
+        let offered_full_main_prefill = proposal.prefills().any(|pf| {
+            coordinator.catalog().graph(pf.graph_index).collective_class
+                == crate::execution::CollectiveClass::FullMainOnly
+        });
+        let offered_encoder_prefill = proposal.prefills().any(|pf| {
+            coordinator.catalog().graph(pf.graph_index).collective_class
+                == crate::execution::CollectiveClass::EncoderOnly
+        });
         let offered_decode = proposal.split_decode.is_some() || proposal.decode.is_some();
         let offered_multi_token_decode = proposal.split_decode.is_some_and(|s| s.width > 1)
             || proposal
@@ -2050,7 +2064,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
         let chained_split = split_chain.and_then(|chain| {
             chain.resolve_wave(wide_wave_seq, rank, coordinator.catalog(), &decision)
         });
-        let (did_prefill, did_decode, used_width_one_fallback, wave_had_prefill) = match decision {
+        let (did_prefill, did_decode, used_width_one_fallback, wave_had_prefill, wave_prefill_class) = match decision {
             DpEpWaveDecision::Stop => return Ok(()),
             DpEpWaveDecision::ReturnToNarrow => {
                 if rank == 0
@@ -2061,6 +2075,8 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                 sync_scheduler_mode(worker, ExecutionMode::Narrow)?;
                 prefill_wait_waves = 0;
                 prefill_bypass_waves = 0;
+                full_main_bypass_waves = 0;
+                encoder_bypass_waves = 0;
                 decode_wait_waves = 0;
                 narrow_want_retry_deferred = true;
                 continue;
@@ -2070,9 +2086,9 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                 if worker.scheduler.plan_rank_local().is_none() {
                     coordinator.wait_idle(wake_epoch, worker.stop, Duration::from_millis(2))?;
                 }
-                (false, false, false, false)
+                (false, false, false, false, None)
             }
-            DpEpWaveDecision::Hetero { actions, .. } => {
+            DpEpWaveDecision::Hetero { class, actions } => {
                 let wave_had_prefill = actions
                     .iter()
                     .any(|a| matches!(a, DpEpRankAction::Prefill { .. }));
@@ -2091,7 +2107,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                 // treat it as satisfying a proposed multi-token speculative decode wave.
                 let fallback =
                     matches!(action, DpEpRankAction::SpecWidthOne { .. }) && offered_multi_token_decode;
-                (p, d, fallback, wave_had_prefill)
+                (p, d, fallback, wave_had_prefill, wave_had_prefill.then_some(class))
             }
             DpEpWaveDecision::HeteroSplit {
                 batch_capacity,
@@ -2118,10 +2134,17 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                 )?;
                 let fallback =
                     matches!(action, DpEpRankAction::SpecWidthOne { .. }) && offered_multi_token_decode;
-                (p, d, fallback, wave_had_prefill)
+                (
+                    p,
+                    d,
+                    fallback,
+                    wave_had_prefill,
+                    wave_had_prefill.then_some(crate::execution::CollectiveClass::FullMainOnly),
+                )
             }
             DpEpWaveDecision::Homogeneous { graph_index } => {
-                let wave_had_prefill = coordinator.catalog().graph(graph_index).kind.is_prefill();
+                let info = coordinator.catalog().graph(graph_index);
+                let wave_had_prefill = info.kind.is_prefill();
                 let (p, d) = execute_homogeneous_wave(
                     worker,
                     backend,
@@ -2129,7 +2152,13 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                     graph_index,
                     &mut cached_prefill_plans,
                 )?;
-                (p, d, false, wave_had_prefill)
+                (
+                    p,
+                    d,
+                    false,
+                    wave_had_prefill,
+                    wave_had_prefill.then_some(info.collective_class),
+                )
             }
             DpEpWaveDecision::SplitSpeculative {
                 batch_capacity,
@@ -2166,7 +2195,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                         active_ranks[rank],
                     )?
                 };
-                (false, did, false, false)
+                (false, did, false, false, None)
             }
         };
 
@@ -2178,6 +2207,26 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
         } else {
             prefill_wait_waves = 0;
             prefill_bypass_waves = 0;
+        }
+        if offered_full_main_prefill
+            && !(did_prefill
+                && wave_prefill_class == Some(crate::execution::CollectiveClass::FullMainOnly))
+        {
+            if wave_had_prefill {
+                full_main_bypass_waves = full_main_bypass_waves.saturating_add(1);
+            }
+        } else {
+            full_main_bypass_waves = 0;
+        }
+        if offered_encoder_prefill
+            && !(did_prefill
+                && wave_prefill_class == Some(crate::execution::CollectiveClass::EncoderOnly))
+        {
+            if wave_had_prefill {
+                encoder_bypass_waves = encoder_bypass_waves.saturating_add(1);
+            }
+        } else {
+            encoder_bypass_waves = 0;
         }
         if offered_decode && (!did_decode || used_width_one_fallback) {
             decode_wait_waves = decode_wait_waves.saturating_add(1);
@@ -2518,12 +2567,36 @@ impl CachedPrefillPlans {
     }
 }
 
+#[cfg(test)]
 fn build_rank_proposal(
     worker: &Worker<'_>,
     catalog: &DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
     prefill_wait_waves: usize,
     prefill_bypass_waves: usize,
+    decode_wait_waves: usize,
+) -> (DpEpRankProposal, CachedPrefillPlans) {
+    build_rank_proposal_with_class_bypass(
+        worker,
+        catalog,
+        summary,
+        prefill_wait_waves,
+        prefill_bypass_waves,
+        0,
+        0,
+        decode_wait_waves,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rank_proposal_with_class_bypass(
+    worker: &Worker<'_>,
+    catalog: &DpEpCatalog,
+    summary: crate::scheduler::DpEpReadySummary,
+    prefill_wait_waves: usize,
+    prefill_bypass_waves: usize,
+    full_main_bypass_waves: usize,
+    encoder_bypass_waves: usize,
     decode_wait_waves: usize,
 ) -> (DpEpRankProposal, CachedPrefillPlans) {
     let mut proposal = DpEpRankProposal {
@@ -2570,8 +2643,18 @@ fn build_rank_proposal(
     let mut cached_prefill_plans = CachedPrefillPlans::default();
     if summary.ready_prefill_lanes > 0 {
         let (primary, alt, cached) = select_wide_prefill_proposals(worker, catalog, summary);
+        let bypass_for = |pf: Option<PrefillProposal>| -> usize {
+            let class_bypass = pf.map_or(0, |p| match catalog.graph(p.graph_index).collective_class {
+                crate::execution::CollectiveClass::FullMainOnly => full_main_bypass_waves,
+                crate::execution::CollectiveClass::EncoderOnly => encoder_bypass_waves,
+                _ => 0,
+            });
+            prefill_bypass_waves.max(class_bypass)
+        };
         proposal.prefill = primary;
         proposal.alt_prefill = alt;
+        proposal.prefill_bypass_waves = bypass_for(primary);
+        proposal.alt_prefill_bypass_waves = bypass_for(alt);
         cached_prefill_plans = cached;
     }
 

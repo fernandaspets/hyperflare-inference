@@ -1980,6 +1980,9 @@ pub(crate) struct DpEpRankProposal {
     pub alt_prefill: Option<PrefillProposal>,
     pub prefill_wait_waves: usize,
     pub prefill_bypass_waves: usize,
+    /// Consecutive sibling-class prefill waves that bypassed `alt_prefill` while this rank
+    /// held ready work in `alt_prefill`'s collective class (even when `prefill` ran).
+    pub alt_prefill_bypass_waves: usize,
     pub decode_wait_waves: usize,
 }
 
@@ -1990,6 +1993,16 @@ impl DpEpRankProposal {
 
     pub fn prefills(&self) -> impl Iterator<Item = PrefillProposal> {
         self.prefill.into_iter().chain(self.alt_prefill)
+    }
+
+    pub fn prefills_with_bypass(&self) -> impl Iterator<Item = (PrefillProposal, usize)> {
+        self.prefill
+            .map(|pf| (pf, self.prefill_bypass_waves))
+            .into_iter()
+            .chain(
+                self.alt_prefill
+                    .map(|pf| (pf, self.alt_prefill_bypass_waves.max(self.prefill_bypass_waves))),
+            )
     }
 
     pub fn prefill_for_graph(&self, graph_index: usize) -> Option<PrefillProposal> {
@@ -2460,8 +2473,8 @@ fn elect_prefill_winner(
     let mut full_main_bypass_starved = false;
     let mut encoder_bypass_starved = false;
     for prop in proposals {
-        if prop.prefill_bypass_waves >= MAX_PREFILL_BYPASS_WAVES {
-            for pf in prop.prefills() {
+        for (pf, bypass) in prop.prefills_with_bypass() {
+            if bypass >= MAX_PREFILL_BYPASS_WAVES {
                 match catalog.graph(pf.graph_index).collective_class {
                     CollectiveClass::FullMainOnly => full_main_bypass_starved = true,
                     CollectiveClass::EncoderOnly => encoder_bypass_starved = true,
@@ -2474,8 +2487,8 @@ fn elect_prefill_winner(
         .iter()
         .enumerate()
         .flat_map(|(r, p)| {
-            p.prefills()
-                .map(move |pf| (r, p.prefill_wait_waves, p.prefill_bypass_waves, pf))
+            p.prefills_with_bypass()
+                .map(move |(pf, bypass)| (r, p.prefill_wait_waves, bypass, pf))
         })
         .max_by_key(|&(rank, wait, bypass, pf)| {
             let info = catalog.graph(pf.graph_index);
@@ -2933,7 +2946,10 @@ fn all_waiting_prefills_underfilled(
             continue;
         }
         saw_prefill = true;
-        if prop.prefill_bypass_waves >= MAX_PREFILL_BYPASS_WAVES {
+        if prop
+            .prefills_with_bypass()
+            .any(|(_, bypass)| bypass >= MAX_PREFILL_BYPASS_WAVES)
+        {
             return false;
         }
         let decode_lanes = prop
@@ -10076,6 +10092,123 @@ mod tests {
             decide_dp_ep_wave(&catalog, &parked_narrower, false),
             DpEpWaveDecision::Homogeneous { graph_index: tp32 },
             "full-fleet packed wave with narrower peer parked by ep_hetero_recv_tokens must promote to Homogeneous"
+        );
+    }
+
+    #[test]
+    fn wave_election_dual_class_all_ranks_breaks_encoder_only_starvation() {
+        let catalog = split_c512_shaped_catalog(8192, 0);
+        let tp32 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.packed_prefill
+                    && g.batch_capacity == 32
+                    && g.kind == GraphKind::TerminalPrefill
+            })
+            .unwrap();
+        let enc32 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.packed_prefill && g.batch_capacity == 32 && g.kind == GraphKind::Prefill
+            })
+            .unwrap();
+
+        // All 4 ranks simultaneously carry active decode, FullMainOnly packed prefill
+        // (primary, bypass=0), and EncoderOnly packed prefill (alt_prefill).
+        let make_props = |alt_bypass: usize| -> Vec<DpEpRankProposal> {
+            (0..4)
+                .map(|_| DpEpRankProposal {
+                    split_decode: Some(SplitDecodeProposal {
+                        lanes: 64,
+                        width: 8,
+                        drafts: 7,
+                    }),
+                    prefill: Some(PrefillProposal {
+                        graph_index: tp32,
+                        lanes: 8,
+                        work_tokens: 1024,
+                        packed: true,
+                    }),
+                    alt_prefill: Some(PrefillProposal {
+                        graph_index: enc32,
+                        lanes: 4,
+                        work_tokens: 2048,
+                        packed: true,
+                    }),
+                    prefill_wait_waves: 1,
+                    prefill_bypass_waves: 0,
+                    alt_prefill_bypass_waves: alt_bypass,
+                    decode_wait_waves: 0,
+                    ..Default::default()
+                })
+                .collect()
+        };
+
+        // Below MAX_PREFILL_BYPASS_WAVES, FullMainOnly wins as usual.
+        let before = decide_dp_ep_wave(&catalog, &make_props(MAX_PREFILL_BYPASS_WAVES - 1), false);
+        let is_full_main = match &before {
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::FullMainOnly,
+                ..
+            } => true,
+            DpEpWaveDecision::Homogeneous { graph_index } => *graph_index == tp32,
+            _ => false,
+        };
+        assert!(
+            is_full_main,
+            "expected FullMainOnly before alt_prefill bypass threshold, got {before:?}"
+        );
+
+        // Once alt_prefill_bypass_waves hits MAX_PREFILL_BYPASS_WAVES on dual-class ranks,
+        // EncoderOnly wins cleanly without poisoning full_main_bypass_starved and launches a
+        // full-fleet EncoderOnly wave on all 4 ranks.
+        let after = decide_dp_ep_wave(&catalog, &make_props(MAX_PREFILL_BYPASS_WAVES), false);
+        let is_full_encoder = match &after {
+            DpEpWaveDecision::Hetero {
+                class: CollectiveClass::EncoderOnly,
+                actions,
+            } => actions
+                .iter()
+                .all(|a| matches!(a, DpEpRankAction::Prefill { .. })),
+            DpEpWaveDecision::Homogeneous { graph_index } => *graph_index == enc32,
+            _ => false,
+        };
+        assert!(
+            is_full_encoder,
+            "expected full-fleet EncoderOnly wave once alt_prefill is bypass-starved, got {after:?}"
+        );
+
+        // Underfilled short FullMainOnly arrivals must not defer a bypass-starved alt_prefill.
+        let underfilled_with_starved_alt: Vec<DpEpRankProposal> = (0..4)
+            .map(|_| DpEpRankProposal {
+                split_decode: Some(SplitDecodeProposal {
+                    lanes: 64,
+                    width: 8,
+                    drafts: 7,
+                }),
+                prefill: Some(PrefillProposal {
+                    graph_index: 2, // single terminal_prefill256 (underfilled)
+                    lanes: 1,
+                    work_tokens: 128,
+                    packed: false,
+                }),
+                alt_prefill: Some(PrefillProposal {
+                    graph_index: 3, // EncoderOnly prefill4096
+                    lanes: 1,
+                    work_tokens: 256,
+                    packed: false,
+                }),
+                prefill_wait_waves: 1,
+                prefill_bypass_waves: 0,
+                alt_prefill_bypass_waves: MAX_PREFILL_BYPASS_WAVES,
+                ..Default::default()
+            })
+            .collect();
+        assert!(
+            !all_waiting_prefills_underfilled(&catalog, &underfilled_with_starved_alt),
+            "bypass-starved alt_prefill must prevent underfilled micro-wave deferral"
         );
     }
 }
