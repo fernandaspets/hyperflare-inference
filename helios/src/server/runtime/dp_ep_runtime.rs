@@ -1950,7 +1950,6 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             )?;
             execute_active_single_phase(worker, backend, coordinator, graph, &local_plan)?;
             let published = worker.publish()?;
-            fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
             local_steps += 1;
             if worker.stop.load(Ordering::Acquire) {
                 break;
@@ -1962,33 +1961,36 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                         worker.enqueue(wide_items);
                     }
                 }
-            }
-            match worker.admit()? {
-                std::ops::ControlFlow::Continue(admitted) => {
-                    progress |= admitted;
-                    if admitted && worker.publish()? {
-                        if let Some(dual) = dual_ingress {
-                            let wide_items = dual.drain_wide_for_rank(rank, coordinator);
-                            if !wide_items.is_empty() {
-                                worker.enqueue(wide_items);
+                match worker.admit()? {
+                    std::ops::ControlFlow::Continue(admitted) => {
+                        progress |= admitted;
+                        if admitted && worker.publish()? {
+                            if let Some(dual) = dual_ingress {
+                                let wide_items = dual.drain_wide_for_rank(rank, coordinator);
+                                if !wide_items.is_empty() {
+                                    worker.enqueue(wide_items);
+                                }
+                            }
+                            if matches!(worker.admit()?, std::ops::ControlFlow::Break(())) {
+                                worker.stop.store(true, Ordering::Release);
+                                coordinator.wake_all();
+                                break;
                             }
                         }
-                        if matches!(worker.admit()?, std::ops::ControlFlow::Break(())) {
-                            worker.stop.store(true, Ordering::Release);
-                            coordinator.wake_all();
-                            break;
-                        }
                     }
-                }
-                std::ops::ControlFlow::Break(()) => {
-                    worker.stop.store(true, Ordering::Release);
-                    coordinator.wake_all();
-                    break;
+                    std::ops::ControlFlow::Break(()) => {
+                        worker.stop.store(true, Ordering::Release);
+                        coordinator.wake_all();
+                        break;
+                    }
                 }
             }
             if coordinator.any_waiting_at_wave() && local_plan.kind == GraphKind::Vision {
                 break;
             }
+        }
+        if local_steps > 0 {
+            fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
         }
 
         let (summary, proposal, mut cached_prefill_plans) =
@@ -5081,42 +5083,43 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                     true,
                 );
 
-                // Drain both frames in FIFO order so double-buffered `proposal_confidence` D2H
-                // feeds live causal calibration and retrospective drift detection.
-                let (prop_completion, mut verify_completion) = poll_chained_split_pair(
-                    backend,
-                    prop_fence,
-                    verify_fence,
-                    coordinator,
-                    worker.metrics,
-                )?;
-                worker.check_async_transfers()?;
-                for lane in &plan.lanes {
+                // Drain Phase 1 (`SplitProposal`) first so lane-input packing, controller
+                // bid computation, and cross-rank chained bid publication overlap on the host
+                // while GPU `SplitVerify` (`verify_fence`) is still executing.
+                let mut prop_completion =
+                    poll_until_fence(backend, prop_fence, coordinator, worker.metrics)?;
+                let prop_error = plan.lanes.iter().find_map(|lane| {
                     let record = &prop_completion.records[lane.request.slot as usize];
-                    if record.status == 3 {
-                        return Err(ExecutionError::Device {
-                            code: record.error_code,
-                        }
-                        .into());
-                    }
+                    (record.status == 3).then_some(ExecutionError::Device {
+                        code: record.error_code,
+                    })
+                });
+                let confidence = prop_completion.proposal_confidence.take();
+                if prop_error.is_none()
+                    && let Some(ref confidence) = confidence
+                {
+                    let lane_inputs = build_split_lane_inputs(&plan, confidence);
+                    let bid = worker.split_depth.build_dp_ep_bid(
+                        batch_capacity,
+                        token_capacity,
+                        draft_tokens,
+                        max_packed,
+                        &lane_inputs,
+                        &ladder_packeds,
+                    );
+                    split_chain.record_chained_bid(rank, bid);
                 }
-                let confidence = prop_completion
-                    .proposal_confidence
-                    .clone()
+
+                // Always drain `verify_fence` before returning so the second in-flight frame
+                // does not remain queued on the backend if Phase 1 reported a device error.
+                let mut verify_completion =
+                    poll_until_fence(backend, verify_fence, coordinator, worker.metrics)?;
+                worker.check_async_transfers()?;
+                if let Some(err) = prop_error {
+                    return Err(err.into());
+                }
+                let confidence = confidence
                     .ok_or("DP-EP split proposal completion lacks proposal_confidence")?;
-                let lane_inputs = build_split_lane_inputs(&plan, &confidence);
-                let bid = worker.split_depth.build_dp_ep_bid(
-                    batch_capacity,
-                    token_capacity,
-                    draft_tokens,
-                    max_packed,
-                    &lane_inputs,
-                    &ladder_packeds,
-                );
-                split_chain.record_chained_bid(rank, bid);
-                if verify_completion.proposal_confidence.is_none() {
-                    verify_completion.proposal_confidence = Some(confidence.clone());
-                }
                 let round_elapsed_ns =
                     round_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 merge_chained_phase_timing(
@@ -5138,6 +5141,9 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                     round_us,
                     true,
                 );
+                if verify_completion.proposal_confidence.is_none() {
+                    verify_completion.proposal_confidence = Some(confidence);
+                }
                 coordinator.record_split_outcome(
                     rank,
                     DpEpSplitRankOutcome {
