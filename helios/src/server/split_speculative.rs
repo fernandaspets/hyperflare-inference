@@ -49,9 +49,14 @@ const SLOT_PRIOR_WEIGHT: f64 = 3.0;
 const CONF_PRIOR_INIT: f64 = 0.65;
 const CONF_PRIOR_MIN: f64 = 0.05;
 const CONF_PRIOR_MAX: f64 = 0.99;
-/// Number of quantile bins for the strictly prior-round-measurable first-order conditional
-/// confidence transition table `E[c_d | bin(c_{d-1})]`.
-const COND_CONF_BINS: usize = 4;
+/// Number of tail-concentrated bins (`[0.25, 0.50, 0.68, 0.80, 0.88, 0.94, 0.98]`) for the
+/// strictly prior-round-measurable first-order conditional confidence transition table
+/// `E[c_d | bin(c_{d-1})]`. Resolves near-deterministic streaks (`0.94..1.00`) separately from
+/// moderate-confidence continuations (`0.68..0.88`) across wide multi-step verify-rung gaps.
+const COND_CONF_BINS: usize = 8;
+/// Bin midpoints used by `smooth_cond_row` to interpolate sparse or empty conditional transition
+/// cells during per-round table refresh.
+const COND_BIN_CENTERS: [f64; COND_CONF_BINS] = [0.125, 0.375, 0.59, 0.74, 0.84, 0.91, 0.96, 0.99];
 /// Prior weight anchoring a cold `(depth, prev_bin)` conditional transition cell toward the
 /// unconditional depth mean `conf_prior[depth]`.
 const COND_PRIOR_WEIGHT: f64 = 4.0;
@@ -67,15 +72,55 @@ const LOCAL_SPLIT_DOMINATED_RUNG_RATE_RATIO: f64 = 0.85;
 
 #[inline]
 fn conf_bin(conf: f64) -> usize {
-    if !(conf >= 0.25) {
-        0
-    } else if conf < 0.50 {
-        1
-    } else if conf < 0.75 {
-        2
-    } else {
-        3
+    usize::from(conf >= 0.25)
+        + usize::from(conf >= 0.50)
+        + usize::from(conf >= 0.68)
+        + usize::from(conf >= 0.80)
+        + usize::from(conf >= 0.88)
+        + usize::from(conf >= 0.94)
+        + usize::from(conf >= 0.98)
+}
+
+/// Shrinks each populated conditional transition bin toward the unconditional depth `prior` and
+/// linearly interpolates empty or low-weight bins between their nearest populated neighbors so
+/// multi-step rollouts do not collapse to `prior` when stepping across an unvisited bin.
+fn smooth_cond_row(bins: &[DecayedMean; COND_CONF_BINS], prior: f64) -> [f64; COND_CONF_BINS] {
+    let mut shrunk = [None; COND_CONF_BINS];
+    for (b, cell) in bins.iter().enumerate() {
+        if cell.weight > 1e-6 {
+            shrunk[b] = Some(
+                ((cell.sum + COND_PRIOR_WEIGHT * prior) / (cell.weight + COND_PRIOR_WEIGHT))
+                    .clamp(CONF_PRIOR_MIN, CONF_PRIOR_MAX),
+            );
+        }
     }
+    let mut vals = [prior; COND_CONF_BINS];
+    for b in 0..COND_CONF_BINS {
+        let left = (0..b).rev().find(|&j| shrunk[j].is_some());
+        let right = ((b + 1)..COND_CONF_BINS).find(|&j| shrunk[j].is_some());
+        let neighbor = match (left, right) {
+            (Some(lo), Some(hi)) => {
+                let y0 = shrunk[lo].expect("checked is_some");
+                let y1 = shrunk[hi].expect("checked is_some");
+                let t = (COND_BIN_CENTERS[b] - COND_BIN_CENTERS[lo])
+                    / (COND_BIN_CENTERS[hi] - COND_BIN_CENTERS[lo]);
+                y0 + t * (y1 - y0)
+            }
+            (Some(lo), None) => shrunk[lo].expect("checked is_some"),
+            (None, Some(hi)) => shrunk[hi].expect("checked is_some"),
+            (None, None) => prior,
+        };
+        let c = match shrunk[b] {
+            Some(own) => {
+                let w = bins[b].weight;
+                let blend = w / (w + 1.0);
+                blend * own + (1.0 - blend) * neighbor
+            }
+            None => neighbor,
+        };
+        vals[b] = c.clamp(CONF_PRIOR_MIN, CONF_PRIOR_MAX);
+    }
+    vals
 }
 
 /// One active lane's midpoint input after Phase 1 (`SplitProposal`).
@@ -378,16 +423,7 @@ impl SplitDepthController {
                 .unwrap_or_default()
                 .mean();
             if let Some(bins) = self.cond_conf.get(d) {
-                for (b, slot) in self.cached_cond_table[d].iter_mut().enumerate() {
-                    let cell = bins[b];
-                    *slot = if cell.weight <= 1e-6 {
-                        prior
-                    } else {
-                        ((cell.sum + COND_PRIOR_WEIGHT * prior)
-                            / (cell.weight + COND_PRIOR_WEIGHT))
-                            .clamp(CONF_PRIOR_MIN, CONF_PRIOR_MAX)
-                    };
-                }
+                self.cached_cond_table[d] = smooth_cond_row(bins, prior);
             } else {
                 self.cached_cond_table[d] = [prior; COND_CONF_BINS];
             }
@@ -3767,5 +3803,182 @@ mod tests {
             r4_up_mean >= 1.03 && r4_up_min >= 1.00,
             "Regime 4b (partial-cohort upward lambda scaling) failed: mean={r4_up_mean:.4} min={r4_up_min:.4}"
         );
+    }
+
+    #[test]
+    fn high_tail_confidence_bins_cover_boundaries_and_separate_top_quartile() {
+        let cases = [
+            (f64::NEG_INFINITY, 0usize),
+            (-0.0, 0),
+            (0.0, 0),
+            (0.25_f64.next_down(), 0),
+            (0.25, 1),
+            (0.50_f64.next_down(), 1),
+            (0.50, 2),
+            (CONF_PRIOR_INIT, 2),
+            (0.68_f64.next_down(), 2),
+            (0.68, 3),
+            (0.80_f64.next_down(), 3),
+            (0.80, 4),
+            (0.88_f64.next_down(), 4),
+            (0.88, 5),
+            (0.94_f64.next_down(), 5),
+            (0.94, 6),
+            (0.98_f64.next_down(), 6),
+            (0.98, 7),
+            (1.0, 7),
+            (f64::INFINITY, 7),
+            (f64::NAN, 0),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(conf_bin(value), expected, "conf_bin mismatch for {value:?}");
+        }
+
+        let mut ctrl = SplitDepthController::default();
+        let high_tail = [0.985f32; 7];
+        let moderate_top_quartile = [0.78f32; 7];
+        for round in 0..64 {
+            let (conf, accepted) = if round % 2 == 0 {
+                (&high_tail[..], 7usize)
+            } else {
+                (&moderate_top_quartile[..], 3usize)
+            };
+            ctrl.observe_round(
+                false,
+                1,
+                8,
+                7,
+                8,
+                10_000,
+                true,
+                accepted + 1,
+                &[SplitLaneOutcome {
+                    slot: 0,
+                    generation: 1,
+                    offered: 7,
+                    accepted,
+                    confidence: conf,
+                    survival: None,
+                }],
+            );
+        }
+        let c_high = ctrl.conditional_confidence(1, 0.985);
+        let c_mod = ctrl.conditional_confidence(1, 0.78);
+        assert!(
+            c_high > 0.94 && c_mod < 0.82 && (c_high - c_mod) > 0.14,
+            "expected distinct top-quartile predictions: 0.985 -> {c_high:.4}, 0.78 -> {c_mod:.4}"
+        );
+    }
+
+    #[test]
+    fn split_depth_high_tail_confidence_bins_64_seed_forecast_accuracy() {
+        const SEEDS: u64 = 64;
+        const ROUNDS: usize = 96;
+        const WARMUP: usize = 32;
+        const DEPTH: usize = 7;
+
+        fn next_u64(state: &mut u64) -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        }
+        fn next_f64(state: &mut u64) -> f64 {
+            ((next_u64(state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        }
+        fn eval_ladder(batch: usize, packeds: &[usize], high_frac: f64) -> Vec<(usize, usize, f64, f64)> {
+            let pairs = packeds.len() - 1;
+            let mut sq_err = vec![0.0f64; pairs];
+            let mut sum_err = vec![0.0f64; pairs];
+            let mut count = 0u64;
+            let mut confs = vec![[0.0f32; DEPTH]; batch];
+            for seed in 0..SEEDS {
+                let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ (seed.wrapping_add(1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+                let mut ctrl = SplitDepthController::default();
+                for rd in 0..ROUNDS {
+                    for row in &mut confs {
+                        let u = next_f64(&mut rng);
+                        let (lo, hi, jitter) = if u < high_frac {
+                            (0.965, 0.995, 0.006)
+                        } else if u < high_frac + (1.0 - high_frac) * 0.75 {
+                            (0.75, 0.83, 0.02)
+                        } else {
+                            (0.35, 0.65, 0.04)
+                        };
+                        let base = lo + (hi - lo) * next_f64(&mut rng);
+                        for cell in row.iter_mut() {
+                            let delta = (next_f64(&mut rng) - 0.5) * 2.0 * jitter;
+                            *cell = (base + delta).clamp(0.05, 0.995) as f32;
+                        }
+                    }
+                    let lanes: Vec<SplitLaneInput<'_>> = confs
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, c)| SplitLaneInput {
+                            slot,
+                            generation: 1,
+                            ceiling: DEPTH + 1,
+                            confidence: c.as_slice(),
+                        })
+                        .collect();
+                    if rd >= WARMUP {
+                        let (expected_at, delta_e) = ctrl.causal_rung_matrix(&lanes, packeds);
+                        for u in 0..pairs {
+                            let oracle = expected_at[u + 1] - expected_at[u];
+                            let pred = delta_e[dp_ep_split_pair_index(u, u + 1)];
+                            let err = pred - oracle;
+                            sq_err[u] += err * err;
+                            sum_err[u] += err;
+                        }
+                        count += 1;
+                    }
+                    // Observe well-calibrated realizations matching the proposal marginal probabilities.
+                    let outcomes: Vec<SplitLaneOutcome<'_>> = confs
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, c)| {
+                            let mut acc = 0usize;
+                            while acc < DEPTH && next_f64(&mut rng) < f64::from(c[acc]) {
+                                acc += 1;
+                            }
+                            SplitLaneOutcome {
+                                slot,
+                                generation: 1,
+                                offered: DEPTH,
+                                accepted: acc,
+                                confidence: c.as_slice(),
+                                survival: None,
+                            }
+                        })
+                        .collect();
+                    let emitted: usize = outcomes.iter().map(|o| 1 + o.accepted).sum();
+                    let max_p = *packeds.last().unwrap();
+                    ctrl.observe_round(false, batch, DEPTH + 1, DEPTH, max_p, 150_000, true, emitted, &outcomes);
+                }
+            }
+            (0..pairs)
+                .map(|u| {
+                    let n = count as f64;
+                    (packeds[u], packeds[u + 1], (sq_err[u] / n).sqrt(), sum_err[u] / n)
+                })
+                .collect()
+        }
+
+        let r64 = eval_ladder(64, &[96, 128, 192, 256, 384, 512], 0.35);
+        let r128 = eval_ladder(128, &[192, 256, 384, 512, 768, 1024], 0.35);
+        eprintln!("64-seed bimodal causal_rung_matrix forecast (COND_CONF_BINS={COND_CONF_BINS}):");
+        for (u, v, rmse, bias) in &r64 {
+            eprintln!("  B=64  {u}->{v}: rmse={rmse:.3} bias={bias:+.3}");
+        }
+        for (u, v, rmse, bias) in &r128 {
+            eprintln!("  B=128 {u}->{v}: rmse={rmse:.3} bias={bias:+.3}");
+        }
+        // `256->384` and `512->768` span mixed deterministic/moderate top-quartile frontiers;
+        // 8-bin tail resolution keeps RMSE tightly bounded compared to pooling [0.75, 1.00].
+        assert!(r64[3].2 < 3.5, "B=64 256->384 RMSE regressed: {:.3}", r64[3].2);
+        assert!(r128[1].2 < 2.5, "B=128 256->384 RMSE regressed: {:.3}", r128[1].2);
+        assert!(r128[3].2 < 8.0, "B=128 512->768 RMSE regressed: {:.3}", r128[3].2);
     }
 }
