@@ -174,6 +174,11 @@ pub struct Checkpoint {
     accessed: u64,
     role: RetentionRole,
     reused: bool,
+    /// Distinct child publications attached since creation (or last turnover demotion),
+    /// saturated at 2. Reaching 2 marks a genuine multi-branch prefix (e.g., shared
+    /// prompt or conversation anchor with multiple continuations) above linear chains
+    /// and un-reused leaves.
+    published_children: u8,
     reused_at_evicted_pages: u64,
     reused_at_evicted_nodes: u64,
 }
@@ -222,6 +227,27 @@ impl Checkpoint {
     }
     pub fn is_protected(&self) -> bool {
         self.reused
+    }
+
+    /// Eviction protection tier (lower tier is evicted first):
+    /// - `0`: probationary (`!reused`: neither directly hit nor inherited protection)
+    /// - `1`: linear/speculative (`reused && published_children < 2`: inherited
+    ///   continuation or single-chain checkpoint)
+    /// - `2`: shared branch (`reused && published_children >= 2`: protected checkpoint
+    ///   that has served multiple distinct continuations)
+    pub(crate) fn protection_tier(&self) -> u8 {
+        Self::protection_tier_for(self.reused, self.published_children)
+    }
+
+    #[inline]
+    pub(crate) fn protection_tier_for(reused: bool, published_children: u8) -> u8 {
+        if !reused {
+            0
+        } else if published_children >= 2 {
+            2
+        } else {
+            1
+        }
     }
 
     fn bucket_key(&self) -> PrefixKey {
@@ -566,6 +592,7 @@ impl PrefixCheckpointCache {
                 || node_turnover >= snapshot_horizon
             {
                 node.reused = false;
+                node.published_children = node.child_count.min(2) as u8;
                 demoted.push((reused_at_nodes, id));
             }
         }
@@ -574,8 +601,8 @@ impl PrefixCheckpointCache {
         }
     }
 
-    pub(crate) fn eviction_key(&self, node: &Checkpoint) -> (bool, RetentionRank, CheckpointId) {
-        (self.is_protected(node), node.retention_rank(), node.id)
+    pub(crate) fn eviction_key(&self, node: &Checkpoint) -> (u8, RetentionRank, CheckpointId) {
+        (node.protection_tier(), node.retention_rank(), node.id)
     }
 
     fn mark_reused(&mut self, id: CheckpointId) {
@@ -735,6 +762,7 @@ impl PrefixCheckpointCache {
             accessed: use_epoch,
             role,
             reused: inherited_reuse,
+            published_children: 0,
             reused_at_evicted_pages: self.evicted_pages,
             reused_at_evicted_nodes: self.evicted_checkpoints,
         };
@@ -744,6 +772,7 @@ impl PrefixCheckpointCache {
         if let Some(parent) = proposal.parent {
             let parent_node = self.nodes.get_mut(&parent).unwrap();
             parent_node.child_count += 1;
+            parent_node.published_children = parent_node.published_children.saturating_add(1).min(2);
             parent_node.only_child = if parent_node.child_count == 1 {
                 Some(id)
             } else {
@@ -991,6 +1020,12 @@ impl PrefixCheckpointCache {
             };
             let parent_node = self.nodes.get_mut(&parent).unwrap();
             parent_node.child_count -= 1;
+            if !node.ready {
+                parent_node.published_children = parent_node
+                    .published_children
+                    .saturating_sub(1)
+                    .max(parent_node.child_count.min(2) as u8);
+            }
             debug_assert_eq!(
                 parent_node.child_count,
                 self.children.get(&parent).map_or(0, Vec::len)
@@ -1519,6 +1554,12 @@ impl PrefixCheckpointCache {
                 if node.reused {
                     expected_reused.insert((node.reused_at_evicted_nodes, node.id));
                 }
+                assert!(
+                    node.published_children <= 2
+                        && usize::from(node.published_children) >= node.child_count.min(2),
+                    "published_children invariant drifted for checkpoint {:?}",
+                    node.id
+                );
             }
             let actual_buckets: HashMap<PrefixKey, u64> = self
                 .ready_by_bucket

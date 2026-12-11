@@ -20,7 +20,7 @@ pub(crate) struct EvictableEntry {
     pub(crate) id: CheckpointId,
     pub(crate) snapshot: SnapshotId,
     pub(crate) rank: RetentionRank,
-    pub(crate) is_protected: bool,
+    pub(crate) protection_tier: u8,
     pub(crate) role_preserving: bool,
     pub(crate) has_leaf_pages: bool,
     pub(crate) is_leaf_endpoint_with_parent: bool,
@@ -29,17 +29,17 @@ pub(crate) struct EvictableEntry {
 
 impl EvictableEntry {
     #[inline]
-    fn eviction_key(self) -> (bool, RetentionRank, CheckpointId) {
-        (self.is_protected, self.rank, self.id)
+    fn eviction_key(self) -> (u8, RetentionRank, CheckpointId) {
+        (self.protection_tier, self.rank, self.id)
     }
 
     #[inline]
-    fn page_pressure_key(self) -> (bool, u64, bool, bool, RetentionRank, CheckpointId) {
+    fn page_pressure_key(self) -> (u8, u64, bool, u8, RetentionRank, CheckpointId) {
         (
-            self.is_protected,
+            self.protection_tier,
             self.rank.use_epoch,
             !self.role_preserving,
-            self.is_protected,
+            self.protection_tier,
             self.rank,
             self.id,
         )
@@ -69,7 +69,7 @@ impl EvictableEntry {
 #[derive(Clone, Debug)]
 pub(crate) struct EvictableCatalog {
     entries: Vec<EvictableEntry>,
-    /// Indices into `entries` sorted ascending by `(is_protected, retention_rank, id)`.
+    /// Indices into `entries` sorted ascending by `(protection_tier, retention_rank, id)`.
     by_eviction_key: Vec<u32>,
     /// Indices into `entries` sorted ascending by page-pressure priority when `can_free_page == true`.
     by_page_pressure_key: Vec<u32>,
@@ -99,7 +99,7 @@ impl EvictableCatalog {
                 id: node.id,
                 snapshot: node.snapshot,
                 rank: node.retention_rank(),
-                is_protected: node.reused,
+                protection_tier: node.protection_tier(),
                 role_preserving,
                 has_leaf_pages: node.child_count == 0 && !node.tail_pages.is_empty(),
                 is_leaf_endpoint_with_parent: node.child_count == 0
@@ -290,6 +290,8 @@ impl<'a> EvictionOverlay<'a> {
         if below.is_some_and(|limit| (rank, node.id.value()) >= (limit, self.base.next_id)) {
             return None;
         }
+        let eff_reused = self.eff_reused(node);
+        let protection_tier = Checkpoint::protection_tier_for(eff_reused, node.published_children);
         let only_child = self.eff_only_child(node);
         let role_preserving = child_count != 0
             && (node.role == RetentionRole::Endpoint
@@ -305,7 +307,7 @@ impl<'a> EvictionOverlay<'a> {
             id: node.id,
             snapshot: node.snapshot,
             rank,
-            is_protected: self.eff_reused(node),
+            protection_tier,
             role_preserving,
             has_leaf_pages: child_count == 0 && self.eff_tail_pages_len(node) != 0,
             is_leaf_endpoint_with_parent: child_count == 0
@@ -357,7 +359,7 @@ impl<'a> EvictionOverlay<'a> {
     ) -> Option<(CheckpointId, u64)> {
         let next_id = self.base.next_id;
         if !page_pressure {
-            let mut best: Option<((bool, RetentionRank, CheckpointId), CheckpointId, u64)> = None;
+            let mut best: Option<((u8, RetentionRank, CheckpointId), CheckpointId, u64)> = None;
             if let Some(cat) = catalog {
                 for &idx in &cat.by_eviction_key {
                     let e = cat.entries[idx as usize];
@@ -400,8 +402,8 @@ impl<'a> EvictionOverlay<'a> {
         }
 
         // Page-pressure priority:
-        // (!can_free_page, is_protected, use_epoch, !role_preserving, is_protected, rank, id).
-        type PressureKey = (bool, bool, u64, bool, bool, RetentionRank, CheckpointId);
+        // (!can_free_page, protection_tier, use_epoch, !role_preserving, protection_tier, rank, id).
+        type PressureKey = (bool, u8, u64, bool, u8, RetentionRank, CheckpointId);
         let full_key = |e: EvictableEntry, can_free: bool| -> PressureKey {
             let pk = e.page_pressure_key();
             (!can_free, pk.0, pk.1, pk.2, pk.3, pk.4, pk.5)

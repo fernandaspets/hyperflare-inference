@@ -2067,3 +2067,236 @@ fn evict_all_unpinned_clears_idle_entries_and_preserves_pinned_branches() {
     assert_eq!(cache.stats().published_checkpoints, 0);
     assert_eq!(cache.stats().cached_pages, 0);
 }
+
+#[test]
+fn shared_branch_tier_protects_branched_anchors_over_newer_speculative_leaves() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 64, 64, 64).unwrap();
+    let shared_hist = history(8, 0);
+    let shared = cache
+        .publish_with_retention(
+            &shared_hist,
+            &proposal(None, 512, &[0, 1, 2, 3, 4, 5, 6, 7], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(shared, 2).unwrap();
+
+    // Turn 0 publishes an anchor and its prompt/completion branch under the shared preamble.
+    let mut turn0_anchor_hist = shared_hist.clone();
+    turn0_anchor_hist.append(&[100; 64], &[]).unwrap();
+    let anchor0 = cache
+        .publish_with_retention(
+            &turn0_anchor_hist,
+            &proposal(Some(shared), 576, &[8], 1, 0),
+            RetentionRole::Anchor,
+            3,
+        )
+        .unwrap()
+        .id();
+    let mut turn0_eos_hist = turn0_anchor_hist.clone();
+    turn0_eos_hist.append(&[101; 64], &[]).unwrap();
+    let eos0 = cache
+        .publish_with_retention(
+            &turn0_eos_hist,
+            &proposal(Some(anchor0), 640, &[9], 2, 0),
+            RetentionRole::Endpoint,
+            4,
+        )
+        .unwrap()
+        .id();
+
+    // Turn 1 reuses anchor0 and publishes a second distinct branch (anchor1), promoting
+    // anchor0 to Tier 2 (`published_children == 2`).
+    cache.touch_hit(anchor0, 5).unwrap();
+    let mut turn1_anchor_hist = turn0_anchor_hist.clone();
+    turn1_anchor_hist.append(&[200; 64], &[]).unwrap();
+    let anchor1 = cache
+        .publish_with_retention(
+            &turn1_anchor_hist,
+            &proposal(Some(anchor0), 640, &[10], 3, 0),
+            RetentionRole::Anchor,
+            6,
+        )
+        .unwrap()
+        .id();
+    let mut turn1_eos_hist = turn1_anchor_hist.clone();
+    turn1_eos_hist.append(&[201; 64], &[]).unwrap();
+    let eos1 = cache
+        .publish_with_retention(
+            &turn1_eos_hist,
+            &proposal(Some(anchor1), 704, &[11], 4, 0),
+            RetentionRole::Endpoint,
+            20,
+        )
+        .unwrap()
+        .id();
+
+    // Also add a low-reuse boilerplate scan (parent_len * 2 < tail_tokens) at an even newer epoch.
+    let mut scan_hist = shared_hist.clone();
+    scan_hist.append(&[999; 1088], &[]).unwrap();
+    let scan_pages: Vec<u32> = (12..29).collect();
+    let scan = cache
+        .publish_with_retention(
+            &scan_hist,
+            &proposal(Some(shared), 1600, &scan_pages, 5, 0),
+            RetentionRole::Endpoint,
+            30,
+        )
+        .unwrap()
+        .id();
+
+    assert_eq!(cache.checkpoint(scan).unwrap().protection_tier(), 0);
+    assert_eq!(cache.checkpoint(eos0).unwrap().protection_tier(), 1);
+    assert_eq!(cache.checkpoint(eos1).unwrap().protection_tier(), 1);
+    assert_eq!(cache.checkpoint(anchor0).unwrap().protection_tier(), 2);
+
+    // 1. Probationary scan (Tier 0, epoch 30) evicts first.
+    let first = cache.evict(EvictionTarget { pages: 1, snapshots: 0 });
+    assert_eq!(first.retired[0].checkpoint, scan);
+
+    // 2. Older speculative leaf eos0 (Tier 1, epoch 4) evicts next, leaving anchor0 with
+    //    `child_count == 1` (`only_child == anchor1`) and older epoch 5.
+    let second = cache.evict(EvictionTarget { pages: 1, snapshots: 0 });
+    assert_eq!(second.retired[0].checkpoint, eos0);
+    assert_eq!(cache.checkpoint(anchor0).unwrap().child_count(), 1);
+    assert_eq!(cache.checkpoint(anchor0).unwrap().protection_tier(), 2);
+
+    // 3. Even though anchor0 (epoch 5) is older than both linear anchor1 (epoch 6, Tier 1) and
+    //    speculative leaf eos1 (epoch 20, Tier 1) and is now a single-child compaction candidate,
+    //    both Tier 1 entries must evict before Tier 2 shared branch anchor0.
+    let third = cache.evict(EvictionTarget { pages: 0, snapshots: 1 });
+    assert_eq!(third.retired[0].checkpoint, anchor1);
+    assert_eq!(third.retired[0].heir, Some(eos1));
+    assert!(cache.checkpoint(anchor0).is_ok());
+
+    let fourth = cache.evict(EvictionTarget { pages: 0, snapshots: 1 });
+    assert_eq!(fourth.retired[0].checkpoint, eos1);
+    assert!(cache.checkpoint(anchor0).is_ok());
+    let _ = cache.stats();
+}
+
+#[test]
+fn cancelled_unready_child_does_not_promote_parent_to_shared_branch_tier() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 32, 32, 64).unwrap();
+    let root_hist = history(2, 0);
+    let root = cache
+        .publish_with_retention(
+            &root_hist,
+            &proposal(None, 128, &[0, 1], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(root, 2).unwrap();
+
+    let mut c1_hist = root_hist.clone();
+    c1_hist.append(&[10; 64], &[]).unwrap();
+    let c1 = cache
+        .publish_with_retention(
+            &c1_hist,
+            &proposal(Some(root), 192, &[2], 1, 0),
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 1);
+
+    let mut c2_hist = root_hist.clone();
+    c2_hist.append(&[20; 64], &[]).unwrap();
+    let c2 = cache
+        .publish_with_retention(
+            &c2_hist,
+            &proposal(Some(root), 192, &[3], 2, 5),
+            RetentionRole::Endpoint,
+            4,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 2);
+
+    // Cancelling the unready second child before GPU readiness reverts the phantom branch.
+    cache.cancel_publication(c2).unwrap();
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 1);
+    assert_eq!(cache.checkpoint(root).unwrap().child_count(), 1);
+    assert!(cache.checkpoint(c1).is_ok());
+    let _ = cache.stats();
+}
+
+#[test]
+fn turnover_demotion_resets_shared_branch_tier_to_probationary() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 32, 32, 64).unwrap();
+    let root_hist = history(2, 0);
+    let root = cache
+        .publish_with_retention(
+            &root_hist,
+            &proposal(None, 128, &[0, 1], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(root, 2).unwrap();
+
+    let mut c1_hist = root_hist.clone();
+    c1_hist.append(&[10; 64], &[]).unwrap();
+    let c1 = cache
+        .publish_with_retention(
+            &c1_hist,
+            &proposal(Some(root), 192, &[2], 1, 0),
+            RetentionRole::Anchor,
+            3,
+        )
+        .unwrap()
+        .id();
+    let mut c2_hist = root_hist.clone();
+    c2_hist.append(&[20; 64], &[]).unwrap();
+    let c2 = cache
+        .publish_with_retention(
+            &c2_hist,
+            &proposal(Some(root), 192, &[3], 2, 0),
+            RetentionRole::Endpoint,
+            4,
+        )
+        .unwrap()
+        .id();
+    cache.pin(c1).unwrap();
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 2);
+
+    // Evict c2 first so root has child_count == 1 (evictable single-child ancestor),
+    // then drive dual page+node turnover via probationary scans to demote root.
+    assert_eq!(
+        cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint,
+        c2
+    );
+    cache.advance_completed(Fence(0)).unwrap();
+    for step in 0..4u32 {
+        let scan = cache
+            .publish_with_retention(
+                &history(3, 500 + step * 500),
+                &proposal(None, 192, &[4, 5, 6], 3, 0),
+                RetentionRole::Endpoint,
+                10 + u64::from(step),
+            )
+            .unwrap()
+            .id();
+        assert_eq!(
+            cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint,
+            scan
+        );
+        cache.advance_completed(Fence(0)).unwrap();
+        if !cache.checkpoint(root).unwrap().is_protected() {
+            break;
+        }
+    }
+    assert!(!cache.checkpoint(root).unwrap().is_protected());
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 0);
+    // Re-hitting once while single-child restores Tier 1 (not permanently stuck at Tier 2).
+    cache.touch_hit(root, 50).unwrap();
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 1);
+    cache.unpin(c1).unwrap();
+    let _ = cache.stats();
+}
