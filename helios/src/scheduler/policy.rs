@@ -11,10 +11,17 @@ use super::{
     *,
 };
 
-/// Wait duration without forward progress after which a queued prefill request is
-/// promoted ahead of fresh unaged arrivals in FIFO admission order so shorter
-/// incoming turns cannot starve longer prompts indefinitely.
+/// Wait duration without forward progress after which a queued prefill request
+/// becomes eligible for the single reserved starvation-protection lane in a packed
+/// prefill wave (the remaining lanes fill in SJF order so sustained bursts do not
+/// collapse into a pure FIFO convoy).
 const PACKED_PREFILL_STARVATION_AGE_NS: u64 = 2_000_000_000;
+
+/// Wait duration without forward progress after which a queued prefill request is
+/// promoted ahead of larger throughput-maximal candidates in single-lane (`B=1`)
+/// prefill selection, avoiding premature FIFO collapse on short bursts while still
+/// bounding worst-case wait.
+const SINGLE_PREFILL_STARVATION_AGE_NS: u64 = 8_000_000_000;
 
 /// Snapshot of ready collective work on one rank for DP-EP wave proposals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3732,7 +3739,7 @@ impl RequestScheduler {
             let aged = self
                 .now_ns
                 .saturating_sub(r.accounting.last_progress_ns)
-                >= PACKED_PREFILL_STARVATION_AGE_NS;
+                >= SINGLE_PREFILL_STARVATION_AGE_NS;
             let age_order = std::cmp::Reverse(if aged { r.admission_order } else { 0 });
             if best.is_none_or(
                 |(b_pref, b_prog, b_aged, b_order, b_complete, b_work, b_slot)| {
@@ -3914,28 +3921,26 @@ impl RequestScheduler {
         if candidates.is_empty() {
             return None;
         }
-        candidates.sort_by_key(|&(prefers, in_progress, aged, admission_order, max_work, slot)| {
-            (
-                !prefers,
-                !in_progress,
-                !aged,
-                if aged {
-                    admission_order
-                } else {
-                    max_work as u64
-                },
-                max_work,
-                slot,
-            )
+        // Sort into pure SJF order within `(prefers, in_progress)` tiers. Starvation
+        // freedom is enforced below by reserving at most ONE oldest admissible aged
+        // lane per wave while filling all remaining capacity in ascending `max_work`
+        // order, preventing multi-second bursts from collapsing into pure FIFO.
+        candidates.sort_by_key(|&(prefers, in_progress, _aged, admission_order, max_work, slot)| {
+            (!prefers, !in_progress, max_work, admission_order, slot)
         });
         let mut remaining = packed_token_capacity;
         let mut lanes = Vec::with_capacity(batch_capacity.min(candidates.len()));
         let mut epochs = Vec::with_capacity(batch_capacity.min(candidates.len()));
         let page_tokens = self.capabilities.page_tokens as u64;
         let mut pending_cut_keys: Vec<(u64, crate::cache::PrefixKey)> = Vec::new();
-        for (_, _, _, _, _, slot) in candidates {
-            if lanes.len() >= batch_capacity || remaining == 0 {
-                break;
+        let try_admit = |slot: usize,
+                         lanes: &mut Vec<ScheduledLane>,
+                         epochs: &mut Vec<u64>,
+                         remaining: &mut usize,
+                         pending_cut_keys: &mut Vec<(u64, crate::cache::PrefixKey)>|
+         -> bool {
+            if lanes.len() >= batch_capacity || *remaining == 0 {
+                return false;
             }
             let r = self.slots[slot].request.as_ref().unwrap();
             let unstarted = !self.coordinated_preemption
@@ -3958,21 +3963,21 @@ impl RequestScheduler {
                 // Defer unstarted duplicate-prefix followers when an earlier lane in
                 // this packed wave is already heading toward their shared checkpoint cut
                 // so they rebind via `RequestPhase::Restore` instead of duplicating prefill.
-                continue;
+                return false;
             }
             let cut = self.checkpoint_cut(r);
             let terminal_only = self.prefill_requires_terminal_completion(r, cut);
-            let take = self.prefill_work_through(r, lane_limit.min(remaining), cut);
+            let take = self.prefill_work_through(r, lane_limit.min(*remaining), cut);
             if take == 0 {
-                continue;
+                return false;
             }
             let Some(through) = r.scheduled_consumed.checked_add(take as u64) else {
-                continue;
+                return false;
             };
             if through > self.limits.max_sequence_tokens as u64
                 || self.pages_through(r, through) > r.reserved_pages.len()
             {
-                continue;
+                return false;
             }
             if !self.packed_prefill_lane_compatible(
                 r,
@@ -3982,7 +3987,7 @@ impl RequestScheduler {
                 take,
                 cut,
             ) {
-                continue;
+                return false;
             }
             if self.limits.snapshots > 0
                 && let Some(cut_pos) = cut
@@ -3998,7 +4003,83 @@ impl RequestScheduler {
                 start_position: r.scheduled_consumed,
                 tokens: take,
             });
-            remaining -= take;
+            *remaining -= take;
+            true
+        };
+
+        let mut scheduled_aged = false;
+        for want_prefers in [true, false] {
+            if lanes.len() >= batch_capacity || remaining == 0 {
+                break;
+            }
+            // 1. Finish already-started multi-chunk prefills first (aged oldest first, then SJF).
+            let mut in_prog: Vec<(bool, u64, usize, usize)> = candidates
+                .iter()
+                .filter(|&&(prefers, in_progress, ..)| prefers == want_prefers && in_progress)
+                .map(|&(_, _, aged, order, work, slot)| (aged, order, work, slot))
+                .collect();
+            in_prog.sort_by_key(|&(aged, order, work, slot)| {
+                (!aged, if aged { order } else { work as u64 }, work, slot)
+            });
+            for (aged, _, _, slot) in in_prog {
+                if lanes.len() >= batch_capacity || remaining == 0 {
+                    break;
+                }
+                if try_admit(
+                    slot,
+                    &mut lanes,
+                    &mut epochs,
+                    &mut remaining,
+                    &mut pending_cut_keys,
+                ) && aged
+                {
+                    scheduled_aged = true;
+                }
+            }
+
+            // 2. Reserve at most ONE oldest admissible aged unstarted lane per wave for
+            //    strict starvation freedom without collapsing the rest of the wave to FIFO.
+            let mut reserved_aged_slot: Option<usize> = None;
+            if !scheduled_aged && lanes.len() < batch_capacity && remaining > 0 {
+                let mut aged_unstarted: Vec<(u64, usize, usize)> = candidates
+                    .iter()
+                    .filter(|&&(prefers, in_progress, aged, ..)| {
+                        prefers == want_prefers && !in_progress && aged
+                    })
+                    .map(|&(_, _, _, order, work, slot)| (order, work, slot))
+                    .collect();
+                aged_unstarted.sort_unstable();
+                for (_, _, slot) in aged_unstarted {
+                    if try_admit(
+                        slot,
+                        &mut lanes,
+                        &mut epochs,
+                        &mut remaining,
+                        &mut pending_cut_keys,
+                    ) {
+                        scheduled_aged = true;
+                        reserved_aged_slot = Some(slot);
+                        break;
+                    }
+                }
+            }
+
+            // 3. Fill all remaining lanes and tokens in SJF (`max_work` ascending) order.
+            for &(prefers, in_progress, _, _, _, slot) in &candidates {
+                if lanes.len() >= batch_capacity || remaining == 0 {
+                    break;
+                }
+                if prefers != want_prefers || in_progress || reserved_aged_slot == Some(slot) {
+                    continue;
+                }
+                try_admit(
+                    slot,
+                    &mut lanes,
+                    &mut epochs,
+                    &mut remaining,
+                    &mut pending_cut_keys,
+                );
+            }
         }
         if lanes.is_empty() {
             return None;

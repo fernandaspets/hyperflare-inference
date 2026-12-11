@@ -1699,3 +1699,154 @@ fn packed_and_single_prefill_promote_starved_longer_prompts_in_fifo_order() {
         "single-lane prefill must also promote the oldest aged prompt first"
     );
 }
+
+#[test]
+fn packed_prefill_reserves_single_aged_lane_and_fills_rest_sjf() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    let mut sched = scheduler(8, 512, 8);
+    sched.prefill_graphs(&[256, 512]).unwrap();
+    sched.terminal_prefill_graphs(&[256, 512]).unwrap();
+    sched
+        .packed_prefill_graphs(&[
+            (GraphKind::Prefill, 4, 384, 384),
+            (GraphKind::TerminalPrefill, 4, 384, 384),
+        ])
+        .unwrap();
+    let mut graphs = tests::duration_graphs(8);
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 1, 256, 0));
+    graphs.push(make_graph(GraphKind::Prefill, 4, 384, 384));
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 4, 384, 384));
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    // Admit three longer prompts first, then three shorter prompts 0.5 s later.
+    let admit_unique = |s: &mut RequestScheduler, len: usize, base: u32| {
+        let mut sp = spec(len, 4);
+        sp.prompt = (0..len as u32).map(|t| base + t).collect();
+        s.admit(sp).unwrap()
+    };
+    let long_a = admit_unique(&mut sched, 200, 10_000);
+    let _long_b = admit_unique(&mut sched, 180, 20_000);
+    let _long_c = admit_unique(&mut sched, 170, 30_000);
+
+    sched.advance_to(500_000_000).unwrap();
+    let short_3 = admit_unique(&mut sched, 60, 40_000);
+    let short_1 = admit_unique(&mut sched, 40, 50_000);
+    let short_2 = admit_unique(&mut sched, 50, 60_000);
+
+    let mut fence = 1u64;
+    while let Some(init_step) = sched.plan_rank_local() {
+        sched.commit(&init_step, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 8];
+        for lane in &init_step.lanes {
+            let req = sched.request(lane.request).unwrap();
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: req.consumed_tokens as i64,
+                generated_tokens: req.generated_tokens as i64,
+                token_id: -1,
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+        }
+        sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+    }
+
+    // Advance to t = 5.0 s so EVERY waiting prompt exceeds the 2.0 s packed starvation
+    // threshold. Under all-aged FIFO, `[long_a (200), long_b (180)]` would fill 380/384
+    // tokens and lock out all three short turns; reserving at most one oldest aged lane
+    // (`long_a`) and filling the rest by SJF must pack `[long_a, short_1, short_2, short_3]`.
+    sched.advance_to(5_000_000_000).unwrap();
+    let plan = sched
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 384, 384)
+        .unwrap();
+    let packed_reqs: Vec<_> = plan.lanes.iter().map(|l| l.request).collect();
+    assert_eq!(
+        packed_reqs,
+        vec![long_a, short_1, short_2, short_3],
+        "packed wave must reserve lane 0 for oldest aged prompt and fill remaining lanes by SJF"
+    );
+}
+
+#[test]
+fn single_prefill_waits_for_single_starvation_threshold_before_fifo_promotion() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    let mut sched = scheduler(4, 256, 8);
+    sched.prefill_graphs(&[256, 512]).unwrap();
+    sched.terminal_prefill_graphs(&[256, 512]).unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 1, 256, 0));
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    let mut older_small_spec = spec(100, 4);
+    older_small_spec.prompt = (0..100u32).map(|t| 10_000 + t).collect();
+    let older_small = sched.admit(older_small_spec).unwrap();
+
+    sched.advance_to(1_000_000_000).unwrap();
+    let mut newer_big_spec = spec(220, 4);
+    newer_big_spec.prompt = (0..220u32).map(|t| 20_000 + t).collect();
+    let newer_big = sched.admit(newer_big_spec).unwrap();
+
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+
+    // At t = 3.0 s (> 2 s packed threshold, < 8 s single-lane threshold), single-lane
+    // prefill still prefers the larger throughput-maximal work (`newer_big`, 220 tok).
+    sched.advance_to(3_000_000_000).unwrap();
+    let mid = sched
+        .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+        .unwrap();
+    assert_eq!(
+        mid.lanes[0].request, newer_big,
+        "below 8 s single-lane starvation threshold, larger work must remain preferred"
+    );
+
+    // At t = 8.1 s (>= 8 s single-lane starvation threshold), `older_small` is promoted.
+    sched.advance_to(8_100_000_000).unwrap();
+    let aged = sched
+        .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+        .unwrap();
+    assert_eq!(
+        aged.lanes[0].request, older_small,
+        "at >= 8 s wait, single-lane prefill must promote the oldest starved prompt"
+    );
+}
