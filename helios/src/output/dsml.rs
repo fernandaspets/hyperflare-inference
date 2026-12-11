@@ -474,6 +474,7 @@ mod guard {
         invoke_open: String,
         invoke_close: String,
         param_open: String,
+        param_open_prefix: String,
         param_close: String,
     }
 
@@ -491,6 +492,7 @@ mod guard {
                     invoke_open: format!("<{m} invoke"),
                     invoke_close: format!("</{m} invoke>"),
                     param_open: format!("<{m} parameter"),
+                    param_open_prefix: format!("<{m}"),
                     param_close: format!("</{m} parameter>"),
                 }
             } else {
@@ -500,6 +502,7 @@ mod guard {
                     invoke_open: format!("<{m}invoke"),
                     invoke_close: format!("</{m}invoke>"),
                     param_open: format!("<{m}parameter"),
+                    param_open_prefix: format!("<{m}"),
                     param_close: format!("</{m}parameter>"),
                 }
             }
@@ -510,8 +513,9 @@ mod guard {
     ///
     /// Keeps normal reasoning, text, and valid tool calls completely unconstrained
     /// (`grammar_constrained = false`, preserving full split speculation), and intervenes
-    /// with a single-step vocabulary bitmask only if the model attempts to emit an empty or
-    /// duplicate `<｜DSML｜ parameter name="...">` inside an active calls/invoke envelope.
+    /// with a single-step vocabulary bitmask only if the model attempts to emit an empty,
+    /// duplicate, or (for closed-schema `additionalProperties: false` tools) undeclared
+    /// `<｜DSML｜ parameter name="...">` inside an active calls/invoke envelope.
     #[derive(Clone)]
     pub(crate) struct DsmlParameterGuard {
         tok_env: TokEnv,
@@ -769,12 +773,11 @@ mod guard {
             let words = self.vocab_size.div_ceil(32);
 
             // For closed-schema tools (`additionalProperties: false`), restrict strictly to
-            // tokens that advance toward an unseen declared parameter name.
+            // tokens that complete or advance toward an unseen declared parameter name.
             if pending_utf8.is_empty() && !remaining_closed.is_empty() {
                 let matching_suffixes: Vec<&str> = remaining_closed
                     .iter()
                     .filter_map(|k| k.strip_prefix(key_buf))
-                    .filter(|s| !s.is_empty())
                     .collect();
                 if !matching_suffixes.is_empty() {
                     let mut mask = vec![0i32; words];
@@ -794,7 +797,9 @@ mod guard {
                             let before = &piece[..q];
                             matching_suffixes.contains(&before)
                         } else {
-                            matching_suffixes.iter().any(|s| s.starts_with(piece))
+                            matching_suffixes
+                                .iter()
+                                .any(|s| !s.is_empty() && s.starts_with(piece))
                         };
                         if ok {
                             mask[tid / 32] |= 1i32 << (tid % 32);
@@ -850,12 +855,15 @@ mod guard {
             attr_buf: &str,
             pending_utf8: &[u8],
             seen_keys: &[String],
+            remaining_closed: &[String],
+            is_closed: bool,
             rejected_token: u32,
         ) -> Option<Vec<i32>> {
             let trie = self.tok_env.tok_trie();
             let trie_vocab = trie.vocab_size().min(self.vocab_size);
             let mut mask = full_trie_vocab_mask(trie_vocab, self.vocab_size);
             let mut scratch = Vec::with_capacity(attr_buf.len() + pending_utf8.len() + 32);
+            let enforce_closed = is_closed && !remaining_closed.is_empty();
             for tid in 0..trie_vocab {
                 let forbid = if tid as u32 == rejected_token {
                     true
@@ -871,13 +879,63 @@ mod guard {
                         let after = &combined[val_start..];
                         if let Some(q) = after.find('"') {
                             let key = &after[..q];
-                            key.is_empty() || seen_keys.iter().any(|k| k == key)
+                            key.is_empty()
+                                || seen_keys.iter().any(|k| k == key)
+                                || (enforce_closed && !remaining_closed.iter().any(|r| r == key))
+                        } else if enforce_closed && !after.is_empty() {
+                            !remaining_closed.iter().any(|r| r.starts_with(after))
                         } else {
                             false
                         }
                     } else {
                         false
                     }
+                };
+                if forbid {
+                    mask[tid / 32] &= !(1i32 << (tid % 32));
+                }
+            }
+            mask.iter().any(|&w| w != 0).then_some(mask)
+        }
+
+        fn build_exhausted_wait_tag_mask(
+            &self,
+            pre_tail: &[u8],
+            pending_utf8: &[u8],
+            rejected_token: u32,
+        ) -> Option<Vec<i32>> {
+            let trie = self.tok_env.tok_trie();
+            let trie_vocab = trie.vocab_size().min(self.vocab_size);
+            let use_sentinel = !self.dsml_tokens.is_empty();
+            let mut mask = full_trie_vocab_mask(trie_vocab, self.vocab_size);
+            let mut scratch = Vec::with_capacity(pre_tail.len() + pending_utf8.len() + 32);
+            let tags = [
+                self.delims.calls_close.as_str(),
+                self.delims.invoke_close.as_str(),
+                self.delims.param_open_prefix.as_str(),
+            ];
+            for tid in 0..trie_vocab {
+                let tid_u32 = tid as u32;
+                let forbid = if tid_u32 == rejected_token {
+                    true
+                } else {
+                    scratch.clear();
+                    scratch.extend_from_slice(pre_tail);
+                    if self.dsml_tokens.contains(&tid_u32) {
+                        scratch.extend_from_slice(DSML_SENTINEL.as_bytes());
+                    } else {
+                        let piece_bytes = token_text_bytes(trie, tid_u32);
+                        scratch.extend_from_slice(pending_utf8);
+                        if use_sentinel && piece_bytes.contains(&DSML_SENTINEL_BYTE) {
+                            scratch.extend(piece_bytes.iter().map(|&b| {
+                                if b == DSML_SENTINEL_BYTE { b' ' } else { b }
+                            }));
+                        } else {
+                            scratch.extend_from_slice(piece_bytes);
+                        }
+                    }
+                    let view = String::from_utf8_lossy(&scratch);
+                    matches!(earliest_tag(&view, &tags), Some((_, 2, _)))
                 };
                 if forbid {
                     mask[tid / 32] &= !(1i32 << (tid % 32));
@@ -1093,12 +1151,30 @@ mod guard {
                 };
                 match sub {
                     ParamSubState::WaitTag => {
+                        let closed_exhausted =
+                            self.closed_schema_tools.contains(tool_name.as_str())
+                                && self.declared_params.get(tool_name.as_str()).is_none_or(
+                                    |params| {
+                                        !params
+                                            .iter()
+                                            .any(|k| !seen_keys.iter().any(|seen| seen == k))
+                                    },
+                                );
+                        let pre_wait_tail = if closed_exhausted && !crossed_boundary {
+                            Some(self.tail.clone())
+                        } else {
+                            None
+                        };
                         push_tail(&mut self.tail, rest.as_bytes());
                         let tail_owned = String::from_utf8_lossy(&self.tail).into_owned();
                         let tags = [
                             self.delims.calls_close.as_str(),
                             self.delims.invoke_close.as_str(),
-                            self.delims.param_open.as_str(),
+                            if closed_exhausted {
+                                self.delims.param_open_prefix.as_str()
+                            } else {
+                                self.delims.param_open.as_str()
+                            },
                         ];
                         let Some((pos, which, needle)) = earliest_tag(&tail_owned, &tags) else {
                             return TmlGuardDecision::Allow;
@@ -1122,6 +1198,25 @@ mod guard {
                                 }
                                 return TmlGuardDecision::Allow;
                             }
+                            _ if closed_exhausted => {
+                                if self.interventions >= MAX_INTERVENTIONS {
+                                    return TmlGuardDecision::Terminate;
+                                }
+                                let mask = if crossed_boundary {
+                                    self.build_single_token_exclusion_mask(token)
+                                } else {
+                                    self.build_exhausted_wait_tag_mask(
+                                        pre_wait_tail.as_deref().unwrap_or(&[]),
+                                        pre_utf8,
+                                        token,
+                                    )
+                                };
+                                self.interventions += 1;
+                                return mask.map_or(
+                                    TmlGuardDecision::Terminate,
+                                    TmlGuardDecision::MaskSingleStep,
+                                );
+                            }
                             _ => {
                                 // `param_open`
                                 *sub = ParamSubState::InParamAttr { buf: String::new() };
@@ -1135,13 +1230,36 @@ mod guard {
                         let combined = format!("{prev_buf}{rest}");
                         if let Some(val_start) = find_name_attr_value_start(&combined) {
                             let after_quote = &combined[val_start..];
+                            let is_closed = self.closed_schema_tools.contains(tool_name.as_str());
                             if let Some(q) = after_quote.find('"') {
                                 let key = &after_quote[..q];
                                 if key.len() > MAX_KEY_BYTES {
                                     *sub = ParamSubState::InParamBody { depth: 1 };
                                     return TmlGuardDecision::Allow;
                                 }
-                                if key.is_empty() || seen_keys.iter().any(|k| k == key) {
+                                let remaining_closed = if is_closed {
+                                    self.declared_params
+                                        .get(tool_name.as_str())
+                                        .map(|params| {
+                                            params
+                                                .iter()
+                                                .filter(|k| {
+                                                    !seen_keys.iter().any(|seen| seen == *k)
+                                                })
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                };
+                                let closed_undeclared = is_closed
+                                    && !remaining_closed.is_empty()
+                                    && !remaining_closed.iter().any(|r| r == key);
+                                if key.is_empty()
+                                    || seen_keys.iter().any(|k| k == key)
+                                    || closed_undeclared
+                                {
                                     if self.interventions >= MAX_INTERVENTIONS {
                                         return TmlGuardDecision::Terminate;
                                     }
@@ -1153,6 +1271,8 @@ mod guard {
                                             &prev_buf,
                                             pre_utf8,
                                             &seen_clone,
+                                            &remaining_closed,
+                                            is_closed,
                                             token,
                                         )
                                     };
@@ -1174,6 +1294,44 @@ mod guard {
                                 *sub = ParamSubState::WaitTag;
                                 return TmlGuardDecision::Allow;
                             }
+                            if is_closed && !key_prefix.is_empty() {
+                                let remaining_closed = self
+                                    .declared_params
+                                    .get(tool_name.as_str())
+                                    .map(|params| {
+                                        params
+                                            .iter()
+                                            .filter(|k| !seen_keys.iter().any(|seen| seen == *k))
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                if !remaining_closed.is_empty()
+                                    && !remaining_closed.iter().any(|r| r.starts_with(&key_prefix))
+                                {
+                                    if self.interventions >= MAX_INTERVENTIONS {
+                                        return TmlGuardDecision::Terminate;
+                                    }
+                                    let seen_clone = seen_keys.clone();
+                                    let mask = if crossed_boundary {
+                                        self.build_single_token_exclusion_mask(token)
+                                    } else {
+                                        self.build_attr_opening_mask(
+                                            &prev_buf,
+                                            pre_utf8,
+                                            &seen_clone,
+                                            &remaining_closed,
+                                            true,
+                                            token,
+                                        )
+                                    };
+                                    self.interventions += 1;
+                                    return mask.map_or(
+                                        TmlGuardDecision::Terminate,
+                                        TmlGuardDecision::MaskSingleStep,
+                                    );
+                                }
+                            }
                             *sub = ParamSubState::InParamName {
                                 key_buf: key_prefix,
                             };
@@ -1187,21 +1345,39 @@ mod guard {
                         return TmlGuardDecision::Allow;
                     }
                     ParamSubState::InParamName { key_buf } => {
+                        let is_closed = self.closed_schema_tools.contains(tool_name.as_str());
                         if let Some(q) = rest.find('"') {
                             let candidate = format!("{key_buf}{}", &rest[..q]);
                             if candidate.len() > MAX_KEY_BYTES {
                                 *sub = ParamSubState::WaitTag;
                                 return TmlGuardDecision::Allow;
                             }
-                            if candidate.is_empty() || seen_keys.iter().any(|k| k == &candidate) {
+                            let remaining_closed = if is_closed {
+                                self.declared_params
+                                    .get(tool_name.as_str())
+                                    .map(|params| {
+                                        params
+                                            .iter()
+                                            .filter(|k| !seen_keys.iter().any(|seen| seen == *k))
+                                            .cloned()
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let closed_undeclared = is_closed
+                                && !remaining_closed.is_empty()
+                                && !remaining_closed.iter().any(|r| r == &candidate);
+                            if candidate.is_empty()
+                                || seen_keys.iter().any(|k| k == &candidate)
+                                || closed_undeclared
+                            {
                                 if self.interventions >= MAX_INTERVENTIONS {
                                     return TmlGuardDecision::Terminate;
                                 }
                                 let kb = key_buf.clone();
                                 let seen_clone = seen_keys.clone();
-                                let tool_clone = tool_name.clone();
-                                let remaining_closed =
-                                    self.remaining_closed_declared(&tool_clone, &seen_clone);
                                 let mask = if crossed_boundary {
                                     self.build_single_token_exclusion_mask(token)
                                 } else {
@@ -1236,7 +1412,7 @@ mod guard {
                             return TmlGuardDecision::Allow;
                         }
                         let next_buf = format!("{key_buf}{rest}");
-                        if !seen_keys.is_empty() {
+                        if is_closed {
                             let kb = key_buf.clone();
                             let seen_clone = seen_keys.clone();
                             let tool_clone = tool_name.clone();
@@ -1244,7 +1420,6 @@ mod guard {
                                 self.remaining_closed_declared(&tool_clone, &seen_clone);
                             if !remaining_closed.is_empty()
                                 && !remaining_closed.iter().any(|r| r.starts_with(&next_buf))
-                                && seen_clone.iter().any(|s| s.starts_with(&next_buf))
                             {
                                 if self.interventions >= MAX_INTERVENTIONS {
                                     return TmlGuardDecision::Terminate;
@@ -2204,5 +2379,285 @@ mod rejection_tests {
         for id in encode(follow) {
             assert_eq!(guard.check(id), TmlGuardDecision::Allow);
         }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn dsml_parameter_guard_enforces_closed_schema_declared_parameters() {
+        use std::collections::{HashMap, HashSet};
+        use crate::output::tml::TmlGuardDecision;
+
+        let tok_pattern = "pattern";
+        let tok_pattern_quote = "pattern\"";
+        let tok_attr_pattern = " name=\"pattern";
+        let tok_attr_pattern_quote = " name=\"pattern\"";
+        let tok_attr_path_quote = " name=\"path\"";
+        let tok_path_quote = "path\"";
+        let tok_pat = "pat";
+        let tok_tern = "tern";
+        let tok_h_quote = "h\"";
+        let extra = [
+            tok_pattern,
+            tok_pattern_quote,
+            tok_attr_pattern,
+            tok_attr_pattern_quote,
+            tok_attr_path_quote,
+            tok_path_quote,
+            tok_pat,
+            tok_tern,
+            tok_h_quote,
+        ];
+        let id_pattern = 258u32;
+        let id_pattern_quote = 259u32;
+        let id_attr_pattern = 260u32;
+        let id_attr_pattern_quote = 261u32;
+        let id_attr_path_quote = 262u32;
+        let id_path_quote = 263u32;
+        let id_pat = 264u32;
+        let id_tern = 265u32;
+        let id_h_quote = 266u32;
+
+        let tok = crate::grammar::tests::byte_tokenizer_with(&extra);
+        let vocab_size = 288usize;
+        let compiler =
+            crate::grammar::GrammarCompiler::new(&tok, vocab_size, &[256, 257], &[]).unwrap();
+        let control_tokens = vec![(256u32, "</think>".to_owned()), (257u32, "｜DSML｜".to_owned())];
+        let encode = |text: &str| -> Vec<u32> {
+            text.as_bytes().iter().map(|&b| u32::from(b)).collect()
+        };
+        let mask_allows = |mask: &[i32], id: u32| -> bool {
+            (mask[id as usize / 32] & (1i32 << (id as usize % 32))) != 0
+        };
+        let feed_ctrl = |g: &mut DsmlParameterGuard, parts: &[&str]| {
+            for &part in parts {
+                if part == "｜DSML｜" {
+                    assert_eq!(g.check(257), TmlGuardDecision::Allow);
+                } else {
+                    for id in encode(part) {
+                        assert_eq!(g.check(id), TmlGuardDecision::Allow);
+                    }
+                }
+            }
+        };
+
+        let mut declared = HashMap::new();
+        declared.insert(
+            "glob".to_owned(),
+            vec![
+                "i".to_owned(),
+                "path".to_owned(),
+                "hidden".to_owned(),
+                "gitignore".to_owned(),
+                "limit".to_owned(),
+            ],
+        );
+        declared.insert(
+            "eval".to_owned(),
+            vec!["language".to_owned(), "code".to_owned()],
+        );
+        declared.insert("read".to_owned(), vec!["i".to_owned(), "path".to_owned()]);
+        declared.insert("ping".to_owned(), Vec::new());
+        let closed: HashSet<String> = ["glob", "eval", "read", "ping"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        // 1. Closed-schema `glob`: undeclared `pattern` (both single-token and split `pat`+`tern`,
+        //    both in InParamName and in InParamAttr) is intercepted and steered to `path`.
+        let mut g1 = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared.clone(),
+            closed.clone(),
+            OutputStart::Content,
+            &control_tokens,
+            true,
+        );
+        feed_ctrl(
+            &mut g1,
+            &[
+                "<", "｜DSML｜", " calls><", "｜DSML｜", " invoke name=\"glob\"><", "｜DSML｜",
+                " parameter name=\"i\" string=\"true\">find</", "｜DSML｜", " parameter><",
+                "｜DSML｜", " parameter",
+            ],
+        );
+        // Compound InParamAttr token ` name="pattern` (no closing quote) is rejected immediately.
+        match g1.check(id_attr_pattern) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, id_attr_pattern));
+                assert!(!mask_allows(&mask, id_attr_pattern_quote));
+                assert!(mask_allows(&mask, id_attr_path_quote));
+            }
+            other => panic!("expected MaskSingleStep on InParamAttr dead prefix, got {other:?}"),
+        }
+        // Compound InParamAttr token ` name="pattern"` (with closing quote) is rejected too.
+        match g1.check(id_attr_pattern_quote) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, id_attr_pattern_quote));
+                assert!(!mask_allows(&mask, id_attr_pattern));
+                assert!(mask_allows(&mask, id_attr_path_quote));
+            }
+            other => panic!("expected MaskSingleStep on InParamAttr undeclared key, got {other:?}"),
+        }
+        // Enter InParamName cleanly (` name="`), then test single-token `pattern` and `pattern"`.
+        feed_ctrl(&mut g1, &[" name=\""]);
+        match g1.check(id_pattern) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, id_pattern));
+                assert!(!mask_allows(&mask, id_pattern_quote));
+                assert!(mask_allows(&mask, id_path_quote));
+                assert!(mask_allows(&mask, id_pat));
+                assert!(!mask_allows(&mask, u32::from(b'i'))); // already seen
+            }
+            other => panic!("expected MaskSingleStep on InParamName undeclared prefix, got {other:?}"),
+        }
+        match g1.check(id_pattern_quote) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, id_pattern_quote));
+                assert!(mask_allows(&mask, id_path_quote));
+            }
+            other => panic!("expected MaskSingleStep on InParamName undeclared key, got {other:?}"),
+        }
+        // Multi-token shared prefix `pat` is allowed; diverging `tern` forces `h` / `h"`.
+        assert_eq!(g1.check(id_pat), TmlGuardDecision::Allow);
+        // Premature closing quote `"` on `pat` (not a full key) is also rejected.
+        match g1.check(u32::from(b'"')) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, u32::from(b'"')));
+                assert!(mask_allows(&mask, u32::from(b'h')));
+                assert!(mask_allows(&mask, id_h_quote));
+            }
+            other => panic!("expected MaskSingleStep on premature quote of `pat`, got {other:?}"),
+        }
+        match g1.check(id_tern) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, id_tern));
+                assert!(mask_allows(&mask, u32::from(b'h')));
+                assert!(mask_allows(&mask, id_h_quote));
+            }
+            other => panic!("expected MaskSingleStep on `pat`+`tern`, got {other:?}"),
+        }
+        // Recover cleanly with `h"` -> completes `path`.
+        assert_eq!(g1.check(id_h_quote), TmlGuardDecision::Allow);
+        feed_ctrl(&mut g1, &[" string=\"true\">src</", "｜DSML｜", " parameter></", "｜DSML｜", " invoke></", "｜DSML｜", " calls>"]);
+
+        // 2. Closed-schema `eval`: first parameter (`seen_keys` empty) trying undeclared `i` is
+        //    rejected and masked strictly to `language` / `code`.
+        let mut g2 = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared.clone(),
+            closed.clone(),
+            OutputStart::Content,
+            &control_tokens,
+            true,
+        );
+        feed_ctrl(
+            &mut g2,
+            &[
+                "<", "｜DSML｜", " calls><", "｜DSML｜", " invoke name=\"eval\"><", "｜DSML｜",
+                " parameter name=\"",
+            ],
+        );
+        match g2.check(u32::from(b'i')) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, u32::from(b'i')));
+                assert!(mask_allows(&mask, u32::from(b'l')));
+                assert!(mask_allows(&mask, u32::from(b'c')));
+            }
+            other => panic!("expected MaskSingleStep on eval undeclared first param `i`, got {other:?}"),
+        }
+
+        // 3. Exact declared key `i` extended into undeclared `id` must allow closing `"` while
+        //    forbidding `d` and other non-quote characters.
+        let mut g3 = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared.clone(),
+            closed.clone(),
+            OutputStart::Content,
+            &control_tokens,
+            true,
+        );
+        feed_ctrl(
+            &mut g3,
+            &[
+                "<", "｜DSML｜", " calls><", "｜DSML｜", " invoke name=\"glob\"><", "｜DSML｜",
+                " parameter name=\"i",
+            ],
+        );
+        match g3.check(u32::from(b'd')) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(mask_allows(&mask, u32::from(b'"')));
+                assert!(!mask_allows(&mask, u32::from(b'd')));
+                assert!(!mask_allows(&mask, u32::from(b'p')));
+            }
+            other => panic!("expected MaskSingleStep forcing quote after exact key `i`, got {other:?}"),
+        }
+
+        // 4. Exhausted closed-schema tool (`read` after both `i` and `path`, and 0-arg `ping`):
+        //    opening another `<｜DSML｜` parameter in WaitTag is blocked at token 257 while `/`
+        //    remains allowed so `</｜DSML｜ invoke>` closes cleanly.
+        let mut g4 = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared.clone(),
+            closed.clone(),
+            OutputStart::Content,
+            &control_tokens,
+            true,
+        );
+        feed_ctrl(
+            &mut g4,
+            &[
+                "<", "｜DSML｜", " calls><", "｜DSML｜", " invoke name=\"read\"><", "｜DSML｜",
+                " parameter name=\"i\" string=\"true\">read</", "｜DSML｜", " parameter><",
+                "｜DSML｜", " parameter name=\"path\" string=\"true\">a.rs</", "｜DSML｜",
+                " parameter>\n<",
+            ],
+        );
+        match g4.check(257) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, 257));
+                assert!(mask_allows(&mask, u32::from(b'/')));
+            }
+            other => panic!("expected MaskSingleStep on exhausted WaitTag param open, got {other:?}"),
+        }
+        // Complete `</｜DSML｜ invoke>` then call 0-arg closed-schema `ping` and verify it also
+        // blocks opening a parameter while allowing `</｜DSML｜ invoke>`.
+        feed_ctrl(
+            &mut g4,
+            &[
+                "/", "｜DSML｜", " invoke><", "｜DSML｜", " invoke name=\"ping\">\n<",
+            ],
+        );
+        match g4.check(257) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, 257));
+                assert!(mask_allows(&mask, u32::from(b'/')));
+            }
+            other => panic!("expected MaskSingleStep on 0-arg closed tool param open, got {other:?}"),
+        }
+        feed_ctrl(&mut g4, &["/", "｜DSML｜", " invoke></", "｜DSML｜", " calls>"]);
+
+        // 5. Open-schema tool (`glob` NOT in closed_schema_tools): undeclared `pattern` stays
+        //    completely unconstrained.
+        let mut g5 = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared,
+            HashSet::new(),
+            OutputStart::Content,
+            &control_tokens,
+            true,
+        );
+        feed_ctrl(
+            &mut g5,
+            &[
+                "<", "｜DSML｜", " calls><", "｜DSML｜", " invoke name=\"glob\"><", "｜DSML｜",
+                " parameter name=\"pattern\" string=\"true\">*.rs</", "｜DSML｜",
+                " parameter></", "｜DSML｜", " invoke></", "｜DSML｜", " calls>",
+            ],
+        );
     }
 }
