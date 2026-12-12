@@ -38,6 +38,7 @@ pub struct FleetCacheSnapshot {
     pub kv_used_pages: usize,
     pub kv_free_pct: f64,
     pub cached_kv_pages: usize,
+    pub snapshot_backing_pages: usize,
     pub snapshot_capacity: usize,
     pub free_snapshots: usize,
     pub cached_checkpoints: usize,

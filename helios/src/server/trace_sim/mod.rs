@@ -38,8 +38,10 @@ fn usage() -> String {
            --output-scale <F>                Scale factor for recorded turn output tokens [default: 1.0]\n\
            --seed <U64>                      Deterministic RNG seed [default: 0]\n\
            --max-concurrency-per-rank <N>    Override per-rank max_active capacity\n\
+           --draft-tokens <D>                Override speculative draft depth (1..=7)\n\
            --kv-pages-per-rank <CSV>         Override per-rank KV page capacity (1 or W values)\n\
            --snapshots-per-rank <N>          Override per-rank prefix snapshot slot capacity\n\
+           --snapshot-alias-pages <N>        Override KV pages aliased per snapshot slot (0 = un-aliased)\n\
            --no-split-spec                   Disable split W8/D7 speculative ladders\n\
            --no-narrow                       Disable dual-catalog Narrow regime\n\
            --no-coalesce                     Disable cold shared-head pioneer coalescing\n\
@@ -63,8 +65,10 @@ pub fn run_cli() -> Result<()> {
     let mut output_scale: f64 = 1.0;
     let mut seed: u64 = 0;
     let mut max_active_per_rank_override: Option<usize> = None;
+    let mut draft_tokens_override: Option<usize> = None;
     let mut kv_pages_override: Option<Vec<u32>> = None;
     let mut snapshots_override: Option<u32> = None;
+    let mut snapshot_alias_pages_override: Option<u32> = None;
     let mut enable_split_spec = true;
     let mut enable_narrow = true;
     let mut enable_coalesce = true;
@@ -140,6 +144,14 @@ pub fn run_cli() -> Result<()> {
                         .map_err(|_| format!("invalid --max-concurrency-per-rank {v:?}"))?,
                 );
             }
+            "--draft-tokens" => {
+                i += 1;
+                let v = args.get(i).ok_or("--draft-tokens requires a value")?;
+                draft_tokens_override = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --draft-tokens {v:?}"))?,
+                );
+            }
             "--kv-pages-per-rank" => {
                 i += 1;
                 let v = args
@@ -163,6 +175,16 @@ pub fn run_cli() -> Result<()> {
                 snapshots_override = Some(
                     v.parse::<u32>()
                         .map_err(|_| format!("invalid --snapshots-per-rank {v:?}"))?,
+                );
+            }
+            "--snapshot-alias-pages" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--snapshot-alias-pages requires a value")?;
+                snapshot_alias_pages_override = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("invalid --snapshot-alias-pages {v:?}"))?,
                 );
             }
             "--no-split-spec" => {
@@ -219,7 +241,9 @@ pub fn run_cli() -> Result<()> {
         enable_coalesce,
         kv_pages_override,
         snapshots_override,
+        snapshot_alias_pages_override,
         max_active_per_rank_override,
+        draft_tokens_override,
     };
 
     let report = run_simulation(&traces, &profile, &cfg)?;
@@ -305,7 +329,9 @@ mod tests {
             enable_coalesce: true,
             kv_pages_override: Some(vec![4_096; 4]),
             snapshots_override: Some(512),
+            snapshot_alias_pages_override: Some(0),
             max_active_per_rank_override: Some(32),
+            draft_tokens_override: None,
         };
 
         let r1 = run_simulation(&traces, &profile, &cfg).expect("sim run 1");
@@ -343,7 +369,9 @@ mod tests {
             enable_coalesce: true,
             kv_pages_override: Some(vec![8_192; 4]),
             snapshots_override: Some(512),
+            snapshot_alias_pages_override: Some(8),
             max_active_per_rank_override: Some(64),
+            draft_tokens_override: None,
         };
         let r240 = run_simulation(&traces, &p240, &cfg).expect("240w run");
         let r450 = run_simulation(&traces, &p450, &cfg).expect("450w run");
@@ -354,11 +382,19 @@ mod tests {
             r240.window.output_tok_s
         );
 
-        let p1024 = HardwareProfile::dsv41_c1024_240w();
+        let p1024 = HardwareProfile::dsv41_c1024_450w();
         let (_, cat1024) = p1024
             .build_manifest_and_catalog(true, true)
-            .expect("C1024 catalog must validate");
+            .expect("C1024 450W catalog must validate");
         assert!(cat1024.split_ladder(false, 256, 8, 7).is_some());
         assert_eq!(cat1024.ep_hetero_recv_tokens, 12_288);
+
+        let p2048 = HardwareProfile::dsv41_c2048_450w();
+        let (_, cat2048) = p2048
+            .build_manifest_and_catalog(true, false)
+            .expect("C2048 450W no-narrow d=3 catalog must validate");
+        assert!(cat2048.split_ladder(false, 512, 4, 3).is_some());
+        assert_eq!(cat2048.dp_ep_narrow_max_fleet_concurrency, 0);
+        assert_eq!(cat2048.ep_hetero_recv_tokens, 12_288);
     }
 }
