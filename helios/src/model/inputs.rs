@@ -235,14 +235,48 @@ impl UploadBatch {
         }
     }
 
+    fn split_if_coalesced_overshot(
+        &mut self,
+        name: &str,
+        offset: usize,
+        coalesced: bool,
+        prev_len: usize,
+    ) {
+        if !coalesced
+            || prev_len == 0
+            || self.uploads[self.used - 1].bytes.len() <= MAX_COALESCED_UPLOAD_BYTES
+        {
+            return;
+        }
+        if self.used == self.uploads.len() {
+            self.uploads.push(OwnedUpload {
+                buffer: String::new(),
+                offset: 0,
+                bytes: Vec::new(),
+            });
+        }
+        let prev_idx = self.used - 1;
+        let (head, tail) = self.uploads.split_at_mut(self.used);
+        let prev = &mut head[prev_idx];
+        let next = &mut tail[0];
+        next.buffer.clear();
+        next.buffer.push_str(name);
+        next.offset = offset;
+        next.bytes.clear();
+        next.bytes.extend_from_slice(&prev.bytes[prev_len..]);
+        prev.bytes.truncate(prev_len);
+        self.used += 1;
+    }
+
     #[allow(dead_code)]
     pub fn put(&mut self, name: &str, offset: usize, bytes: impl Iterator<Item = u8>) {
         let incoming = bytes
             .size_hint()
             .1
             .unwrap_or(MAX_COALESCED_UPLOAD_BYTES.saturating_add(1));
-        self.begin_slot(name, offset, incoming);
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         self.uploads[self.used - 1].bytes.extend(bytes);
+        self.split_if_coalesced_overshot(name, offset, coalesced, prev_len);
     }
 
     pub fn put_bytes(&mut self, name: &str, offset: usize, bytes: &[u8]) {
@@ -252,13 +286,19 @@ impl UploadBatch {
 
     pub fn put_fill(&mut self, name: &str, offset: usize, byte: u8, len: usize) {
         let (_, prev_len) = self.begin_slot(name, offset, len);
-        self.uploads[self.used - 1].bytes.resize(prev_len + len, byte);
+        let new_len = prev_len
+            .checked_add(len)
+            .expect("upload batch length overflow");
+        self.uploads[self.used - 1].bytes.resize(new_len, byte);
     }
 
     pub fn put_zeroed_mut(&mut self, name: &str, offset: usize, len: usize) -> &mut [u8] {
         let (_, prev_len) = self.begin_slot(name, offset, len);
+        let new_len = prev_len
+            .checked_add(len)
+            .expect("upload batch length overflow");
         let buf = &mut self.uploads[self.used - 1].bytes;
-        buf.resize(prev_len + len, 0);
+        buf.resize(new_len, 0);
         &mut buf[prev_len..]
     }
 
@@ -407,12 +447,13 @@ impl UploadBatch {
             .map_or(MAX_COALESCED_UPLOAD_BYTES.saturating_add(1), |n| {
                 n.saturating_mul(size_of::<i32>())
             });
-        self.begin_slot(name, offset, incoming);
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(iter.size_hint().0.saturating_mul(size_of::<i32>()));
         for value in iter {
             buf.extend_from_slice(&value.to_le_bytes());
         }
+        self.split_if_coalesced_overshot(name, offset, coalesced, prev_len);
     }
 
     #[allow(dead_code)]
@@ -424,12 +465,13 @@ impl UploadBatch {
             .map_or(MAX_COALESCED_UPLOAD_BYTES.saturating_add(1), |n| {
                 n.saturating_mul(size_of::<i64>())
             });
-        self.begin_slot(name, offset, incoming);
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(iter.size_hint().0.saturating_mul(size_of::<i64>()));
         for value in iter {
             buf.extend_from_slice(&value.to_le_bytes());
         }
+        self.split_if_coalesced_overshot(name, offset, coalesced, prev_len);
     }
 
     pub fn uploads(&self) -> Vec<Upload<'_>> {
