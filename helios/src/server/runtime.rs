@@ -8892,7 +8892,7 @@ mod tests {
 }
 
 #[path = "runtime/dp_ep_runtime.rs"]
-mod dp_ep_runtime;
+pub(super) mod dp_ep_runtime;
 
 #[path = "runtime/prefix_coalesce.rs"]
 mod prefix_coalesce;
