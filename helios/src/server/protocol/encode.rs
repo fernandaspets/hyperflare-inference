@@ -136,7 +136,7 @@ fn push_json_string(out: &mut String, s: &str) {
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
     pub event: Option<String>,
-    pub data: Value,
+    data: Value,
     /// Pre-serialized JSON text for hot streaming frames, avoiding intermediate
     /// `serde_json::Value` DOM construction and tree serialization.
     raw_json: Option<String>,
@@ -202,6 +202,31 @@ impl Frame {
             done: true,
         }
     }
+    /// Returns the DOM JSON payload for a non-raw frame.
+    ///
+    /// # Panics
+    /// Panics if called on a raw pre-serialized streaming frame, preventing
+    /// callers from silently observing `Value::Null`.
+    #[inline]
+    pub(crate) fn data(&self) -> &Value {
+        assert!(
+            self.raw_json.is_none(),
+            "cannot access DOM data on a raw pre-serialized streaming frame"
+        );
+        &self.data
+    }
+    /// Returns a mutable reference to the DOM JSON payload for a non-raw frame.
+    ///
+    /// # Panics
+    /// Panics if called on a raw pre-serialized streaming frame.
+    #[inline]
+    pub(crate) fn data_mut(&mut self) -> &mut Value {
+        assert!(
+            self.raw_json.is_none(),
+            "cannot access DOM data on a raw pre-serialized streaming frame"
+        );
+        &mut self.data
+    }
     #[inline]
     pub fn has_stream_text(&self) -> bool {
         self.stream_text
@@ -209,14 +234,23 @@ impl Frame {
     }
     #[inline]
     pub fn sequence_number(&self) -> Option<u64> {
-        self.sequence_number
-            .or_else(|| self.data.get("sequence_number").and_then(Value::as_u64))
+        self.sequence_number.or_else(|| {
+            if self.raw_json.is_some() {
+                None
+            } else {
+                self.data.get("sequence_number").and_then(Value::as_u64)
+            }
+        })
     }
     #[inline]
     pub fn event_type(&self) -> Option<&str> {
-        self.event
-            .as_deref()
-            .or_else(|| self.data.get("type").and_then(Value::as_str))
+        self.event.as_deref().or_else(|| {
+            if self.raw_json.is_some() {
+                None
+            } else {
+                self.data.get("type").and_then(Value::as_str)
+            }
+        })
     }
     pub fn into_json_text(self) -> String {
         if let Some(raw) = self.raw_json {
@@ -250,6 +284,43 @@ pub(crate) struct PromptUsage {
     pub tokens: usize,
     pub image_tokens: usize,
 }
+/// Frame delivery mode for [`Encoder`].
+///
+/// Consolidating streaming, HTTP frame-suppression, and raw SSE serialization
+/// into one enum prevents setter-ordering bugs (for example between
+/// [`Encoder::set_logprobs`] and [`Encoder::set_stream_mode`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamMode {
+    /// Default DOM-frame mode for direct `Encoder` callers: emits DOM frames
+    /// for content/tool events and buffers logprobs into `response()`.
+    Dom,
+    /// HTTP/WebSocket streaming mode: emits raw pre-serialized frames on hot
+    /// paths and streams logprob chunks immediately.
+    HttpStreaming,
+    /// HTTP/WebSocket non-streaming mode: suppresses streaming frame
+    /// construction and buffers logprobs into the final `response()`.
+    HttpNonStreaming,
+}
+
+impl StreamMode {
+    #[inline]
+    fn is_streaming(self) -> bool {
+        matches!(self, Self::HttpStreaming)
+    }
+    #[inline]
+    fn is_http(self) -> bool {
+        matches!(self, Self::HttpStreaming | Self::HttpNonStreaming)
+    }
+    #[inline]
+    fn emits_frames(self) -> bool {
+        !matches!(self, Self::HttpNonStreaming)
+    }
+    #[inline]
+    fn raw_sse_frames(self) -> bool {
+        matches!(self, Self::HttpStreaming)
+    }
+}
+
 pub(crate) struct Encoder {
     logprob_format: Option<(crate::server::inference::LogprobOptions, std::sync::Arc<crate::frontend::Frontend>)>,
     logprob_entries: Vec<Vec<crate::server::logprobs::Formatted>>,
@@ -261,10 +332,7 @@ pub(crate) struct Encoder {
     prompt_offsets: Vec<usize>,
     echo_offsets: Vec<usize>,
     echo_logprobs: bool,
-    streaming: bool,
-    http_mode: bool,
-    emit_frames: bool,
-    raw_sse_frames: bool,
+    stream_mode: StreamMode,
     chunk_prefix: String,
     responses_item_prefix: String,
     pub protocol: Protocol,
@@ -368,10 +436,7 @@ impl Encoder {
             prompt_offsets: vec![],
             echo_offsets: vec![],
             echo_logprobs: false,
-            streaming: false,
-            http_mode: false,
-            emit_frames: true,
-            raw_sse_frames: false,
+            stream_mode: StreamMode::Dom,
             chunk_prefix,
             responses_item_prefix,
             chats,
@@ -403,23 +468,28 @@ impl Encoder {
     }
     /// Configures HTTP/WebSocket stream delivery mode.
     ///
+    /// This is the single authority for whether the encoder streams chunks
+    /// (including logprob and prompt-logprob chunks) or buffers into the final
+    /// `response()`, independent of when [`Encoder::set_logprobs`] is called:
+    ///
     /// - `streaming = true`: serializes hot per-token frames directly into JSON
-    ///   strings (`raw_sse_frames`) without building intermediate `serde_json::Value`
-    ///   DOM trees, and avoids accumulating duplicate full-response text for
-    ///   protocols whose streaming lifecycle never renders `response()` (`Chat`,
-    ///   `Completions`).
+    ///   strings without building intermediate `serde_json::Value` DOM trees,
+    ///   streams logprob chunks immediately, and avoids accumulating duplicate
+    ///   full-response text for protocols whose streaming lifecycle never
+    ///   renders `response()` (`Chat`, `Completions`).
     /// - `streaming = false`: suppresses per-token streaming frame construction
-    ///   while preserving all validation, logprob capture, and final `response()`
-    ///   state.
+    ///   while preserving all validation, buffered logprob capture, and final
+    ///   `response()` state.
     pub fn set_stream_mode(&mut self, streaming: bool) {
-        self.http_mode = true;
-        self.streaming = streaming;
-        self.emit_frames = streaming;
-        self.raw_sse_frames = streaming;
+        self.stream_mode = if streaming {
+            StreamMode::HttpStreaming
+        } else {
+            StreamMode::HttpNonStreaming
+        };
     }
     #[inline]
     fn choice_has_tools(&self, index: usize) -> bool {
-        if self.protocol == Protocol::Chat && self.http_mode {
+        if self.protocol == Protocol::Chat && self.stream_mode.is_http() {
             self.chats[index].has_tools()
         } else {
             self.outputs[index].has_tools()
@@ -476,9 +546,12 @@ impl Encoder {
     ) {
         self.strict_validators = validators;
     }
-    pub fn set_logprobs(&mut self, options: Option<crate::server::inference::LogprobOptions>, frontend: std::sync::Arc<crate::frontend::Frontend>, streaming: bool) {
+    pub fn set_logprobs(
+        &mut self,
+        options: Option<crate::server::inference::LogprobOptions>,
+        frontend: std::sync::Arc<crate::frontend::Frontend>,
+    ) {
         self.logprob_format = options.map(|options| (options, frontend));
-        self.streaming = streaming;
     }
     pub fn set_prompt_logprobs(&mut self, top: Option<usize>, frontend: std::sync::Arc<crate::frontend::Frontend>,
         echo: bool, echo_offsets: Vec<usize>) {
@@ -510,13 +583,13 @@ impl Encoder {
                 legacy = crate::server::logprobs::prompt(tokens, values, requested, token_ids, frontend, &mut offset, true)?.1;
             }
         }
-        if !self.streaming {
+        if !self.stream_mode.is_streaming() {
             self.prompt_values[index].extend(dictionaries);
             if self.echo_logprobs { crate::server::logprobs::append_legacy(&mut self.prompt_legacy[index], legacy); }
             return Ok(vec![]);
         }
         let mut frame = self.chunk(index, json!(""), Value::Null);
-        frame.data["choices"][0]["logprobs"] = legacy;
+        frame.data_mut()["choices"][0]["logprobs"] = legacy;
         Ok(vec![frame])
     }
 
@@ -706,7 +779,7 @@ impl Encoder {
         Frame::json(data)
     }
     pub fn start(&mut self) -> Vec<Frame> {
-        if !self.emit_frames {
+        if !self.stream_mode.emits_frames() {
             return Vec::new();
         }
         match self.protocol {
@@ -812,7 +885,7 @@ impl Encoder {
                 ));
             }
             (Protocol::Messages, Change::Delta(i, text)) => {
-                if self.raw_sse_frames {
+                if self.stream_mode.raw_sse_frames() {
                     frames.push(self.raw_messages_delta(i, &text));
                 } else {
                     let delta = match &self.outputs[0].blocks[i] {
@@ -853,9 +926,12 @@ impl Encoder {
                 }
             }
             (Protocol::Responses, Change::Delta(i, text)) => {
+                // Responses text deltas with logprobs attach `frame.data_mut()["logprobs"]`
+                // in `apply()`, so they deliberately stay on the DOM path rather than
+                // raw pre-serialized frames.
                 let needs_value = self.logprob_format.is_some()
                     && matches!(self.outputs[0].blocks[i], Block::Text(_));
-                if self.raw_sse_frames && !needs_value {
+                if self.stream_mode.raw_sse_frames() && !needs_value {
                     if let Some(frame) = self.raw_responses_delta(i, &text) {
                         frames.push(frame);
                     }
@@ -942,10 +1018,10 @@ impl Encoder {
                             value.offset += self.echo_offsets.get(index).copied().unwrap_or(0);
                             Ok(value)
                         }).collect::<Result<Vec<_>>>()?;
-                        if !self.streaming { self.logprob_entries[index].extend(entries.iter().cloned()); }
-                        if self.streaming && !entries.is_empty() {
+                        if !self.stream_mode.is_streaming() { self.logprob_entries[index].extend(entries.iter().cloned()); }
+                        if self.stream_mode.is_streaming() && !entries.is_empty() {
                             let mut frame = self.chunk(index, if self.protocol == Protocol::Completions { json!("") } else { json!({}) }, Value::Null);
-                            frame.data["choices"][0]["logprobs"] = if self.protocol == Protocol::Completions {
+                            frame.data_mut()["choices"][0]["logprobs"] = if self.protocol == Protocol::Completions {
                                 crate::server::logprobs::legacy(&entries)
                             } else { crate::server::logprobs::chat(&entries) };
                             frames.push(frame);
@@ -1025,16 +1101,18 @@ impl Encoder {
                 (Some(event), None)
             };
             for event in single.into_iter().chain(group.into_iter().flatten()) {
-                if self.protocol == Protocol::Chat && self.http_mode {
-                    if self.raw_sse_frames {
+                if self.protocol == Protocol::Chat && self.stream_mode.is_http() {
+                    if self.stream_mode.raw_sse_frames() {
                         match event {
                             Event::Content(text) => {
                                 if !text.is_empty() {
+                                    self.chats[index].ensure_no_open_tool()?;
                                     frames.push(self.raw_chat_text_chunk(index, "content", &text));
                                 }
                             }
                             Event::Reasoning(text) => {
                                 if !text.is_empty() {
+                                    self.chats[index].ensure_no_open_tool()?;
                                     frames.push(self.raw_chat_text_chunk(
                                         index,
                                         "reasoning_content",
@@ -1072,8 +1150,8 @@ impl Encoder {
                         }
                     } else {
                         match event {
-                            Event::Content(text) => self.chats[index].push_content(&text),
-                            Event::Reasoning(text) => self.chats[index].push_reasoning(&text),
+                            Event::Content(text) => self.chats[index].push_content(&text)?,
+                            Event::Reasoning(text) => self.chats[index].push_reasoning(&text)?,
                             Event::ToolBegin {
                                 index: call_idx,
                                 name,
@@ -1099,8 +1177,8 @@ impl Encoder {
                     }
                     continue;
                 }
-                if self.protocol == Protocol::Completions && self.http_mode {
-                    if self.raw_sse_frames {
+                if self.protocol == Protocol::Completions && self.stream_mode.is_http() {
+                    if self.stream_mode.raw_sse_frames() {
                         if let Event::Content(text) = &event {
                             frames.push(self.raw_completions_text_chunk(index, text));
                             continue;
@@ -1129,11 +1207,11 @@ impl Encoder {
                             self.part_logprobs
                                 .resize_with(self.outputs[index].blocks.len(), Vec::new);
                             self.part_logprobs[*part].extend(content_logprobs.iter().cloned());
-                            if self.emit_frames {
+                            if self.stream_mode.emits_frames() {
                                 let mut deltas = self.change(change)?;
                                 for frame in &mut deltas {
-                                    if frame.data["type"] == "response.output_text.delta" {
-                                        frame.data["logprobs"] = json!(content_logprobs);
+                                    if frame.data()["type"] == "response.output_text.delta" {
+                                        frame.data_mut()["logprobs"] = json!(content_logprobs);
                                     }
                                 }
                                 frames.extend(deltas);
@@ -1142,7 +1220,7 @@ impl Encoder {
                             continue;
                         }
                     }
-                    if self.emit_frames {
+                    if self.stream_mode.emits_frames() {
                         frames.extend(self.change(change)?);
                     } else if self.protocol == Protocol::Responses
                         && let Change::End(i) = change
@@ -1158,7 +1236,7 @@ impl Encoder {
     pub fn finish_warmup(&mut self) -> Vec<Frame> {
         self.reasons[0] = Some("stop");
         self.usage[0] = Usage::default();
-        if !self.emit_frames {
+        if !self.stream_mode.emits_frames() {
             return Vec::new();
         }
         let response = self.response();
@@ -1187,7 +1265,7 @@ impl Encoder {
             self.chats[index].finish()?;
         }
         let mut abandoned = false;
-        if !(self.protocol == Protocol::Chat && self.http_mode) {
+        if !(self.protocol == Protocol::Chat && self.stream_mode.is_http()) {
             for change in self.outputs[index].finish(cause)? {
                 if self.protocol == Protocol::Responses
                     && let Change::End(i) = &change
@@ -1200,7 +1278,7 @@ impl Encoder {
                     }
                     abandoned |= truncated;
                 }
-                if self.emit_frames {
+                if self.stream_mode.emits_frames() {
                     frames.extend(self.change(change)?);
                 } else if self.protocol == Protocol::Responses
                     && let Change::End(i) = change
@@ -1235,7 +1313,7 @@ impl Encoder {
             reasoning: self.usage[index].reasoning,
         };
         self.stop = stop;
-        if !self.emit_frames {
+        if !self.stream_mode.emits_frames() {
             return Ok(frames);
         }
         if matches!(self.protocol, Protocol::Chat | Protocol::Completions) {
@@ -1254,8 +1332,8 @@ impl Encoder {
                 Protocol::Chat | Protocol::Completions => {
                     if self.include_usage {
                         let mut frame = self.chunk(0, Value::Null, Value::Null);
-                        frame.data["choices"] = json!([]);
-                        frame.data["usage"] = self.usage_value();
+                        frame.data_mut()["choices"] = json!([]);
+                        frame.data_mut()["usage"] = self.usage_value();
                         frames.push(frame);
                     }
                     frames.push(Frame::done());
@@ -1425,6 +1503,10 @@ mod fast_encode_tests {
     }
 
     fn assert_frames_byte_exact(label: &str, legacy: Vec<Frame>, fast: Vec<Frame>) {
+        assert!(
+            !legacy.is_empty(),
+            "{label}: expected at least one frame to compare"
+        );
         assert_eq!(
             legacy.len(),
             fast.len(),
@@ -1564,6 +1646,57 @@ mod fast_encode_tests {
             f_frames.extend(fast.finish(0, Termination::Eos, 8, 128, None).unwrap());
             assert_frames_byte_exact(
                 &format!("chat inc={include_usage} cont={continuous_usage} img={image_tokens}"),
+                l_frames,
+                f_frames,
+            );
+        }
+
+        // 1b. Multi-choice (n = 2) Chat streaming parity across choices 0 and 1.
+        for (include_usage, continuous_usage) in [(false, false), (true, true)] {
+            let prompts = vec![PromptUsage {
+                tokens: 256,
+                image_tokens: 0,
+            }];
+            let mut legacy = new_encoder(
+                Protocol::Chat,
+                "chatcmpl-multi-\"n2\"",
+                "deepseek/v4.1-flash",
+                2,
+                prompts.clone(),
+                vec![test_tool("lookup", false)],
+                include_usage,
+                continuous_usage,
+            );
+            let mut fast = new_encoder(
+                Protocol::Chat,
+                "chatcmpl-multi-\"n2\"",
+                "deepseek/v4.1-flash",
+                2,
+                prompts,
+                vec![test_tool("lookup", false)],
+                include_usage,
+                continuous_usage,
+            );
+            fast.set_stream_mode(true);
+            legacy.report_cached_tokens(0, 64);
+            fast.report_cached_tokens(0, 64);
+
+            let mut l_frames = legacy.start();
+            let mut f_frames = fast.start();
+            for choice in 0..2 {
+                for (step, ev) in events.iter().enumerate() {
+                    legacy.observe_generated_token(choice);
+                    fast.observe_generated_token(choice);
+                    legacy.report_reasoning_tokens(choice, (step as u32).min(2));
+                    fast.report_reasoning_tokens(choice, (step as u32).min(2));
+                    l_frames.extend(legacy.apply(choice, vec![ev.clone()]).unwrap());
+                    f_frames.extend(fast.apply(choice, vec![ev.clone()]).unwrap());
+                }
+                l_frames.extend(legacy.finish(choice, Termination::Eos, 8, 64, None).unwrap());
+                f_frames.extend(fast.finish(choice, Termination::Eos, 8, 64, None).unwrap());
+            }
+            assert_frames_byte_exact(
+                &format!("chat-n2 inc={include_usage} cont={continuous_usage}"),
                 l_frames,
                 f_frames,
             );
@@ -1794,6 +1927,209 @@ mod fast_encode_tests {
     }
 
     #[test]
+    #[should_panic(expected = "cannot access DOM data on a raw pre-serialized streaming frame")]
+    fn raw_streaming_frame_data_accessor_panics() {
+        let mut enc = new_encoder(
+            Protocol::Chat,
+            "chatcmpl-raw-guard",
+            "deepseek-v4.1",
+            1,
+            vec![PromptUsage {
+                tokens: 16,
+                image_tokens: 0,
+            }],
+            vec![],
+            false,
+            false,
+        );
+        enc.set_stream_mode(true);
+        let frames = enc
+            .apply(0, vec![Event::Content("hello".into())])
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        let _ = frames[0].data();
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot access DOM data on a raw pre-serialized streaming frame")]
+    fn raw_streaming_frame_data_mut_accessor_panics() {
+        let mut enc = new_encoder(
+            Protocol::Chat,
+            "chatcmpl-raw-guard-mut",
+            "deepseek-v4.1",
+            1,
+            vec![PromptUsage {
+                tokens: 16,
+                image_tokens: 0,
+            }],
+            vec![],
+            false,
+            false,
+        );
+        enc.set_stream_mode(true);
+        let mut frames = enc
+            .apply(0, vec![Event::Content("hello".into())])
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        let _ = frames[0].data_mut();
+    }
+
+    #[test]
+    fn chat_http_modes_reject_content_reasoning_and_nested_tool_while_tool_open() {
+        for mode in [None, Some(true), Some(false)] {
+            let mut enc = new_encoder(
+                Protocol::Chat,
+                "chatcmpl-open-tool",
+                "deepseek-v4.1",
+                1,
+                vec![PromptUsage {
+                    tokens: 16,
+                    image_tokens: 0,
+                }],
+                vec![test_tool("lookup", false)],
+                false,
+                false,
+            );
+            if let Some(streaming) = mode {
+                enc.set_stream_mode(streaming);
+            }
+            enc.apply(
+                0,
+                vec![Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: Some("call_0".into()),
+                }],
+            )
+            .unwrap();
+
+            // Empty Content/Reasoning stays a no-op, matching ResponseOutput::apply.
+            assert!(enc.apply(0, vec![Event::Content(String::new())]).unwrap().is_empty());
+            assert!(enc.apply(0, vec![Event::Reasoning(String::new())]).unwrap().is_empty());
+
+            // Non-empty Content, non-empty Reasoning, and overlapping ToolBegin must fail.
+            for bad_event in [
+                Event::Content("trailing".into()),
+                Event::Reasoning("thought".into()),
+                Event::ToolBegin {
+                    index: 1,
+                    name: "lookup".into(),
+                    id: Some("call_1".into()),
+                },
+            ] {
+                let err = enc.apply(0, vec![bad_event]).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "incomplete emitted tool call",
+                    "mode={mode:?}"
+                );
+            }
+
+            // Because state was left intact, completing the open tool call still succeeds.
+            enc.apply(
+                0,
+                vec![
+                    Event::ToolArguments {
+                        index: 0,
+                        text: "{\"q\":\"ok\"}".into(),
+                    },
+                    Event::ToolEnd { index: 0 },
+                ],
+            )
+            .unwrap();
+            enc.apply(0, vec![Event::Content("done".into())]).unwrap();
+            enc.finish(0, Termination::Eos, 4, 0, None).unwrap();
+            if mode != Some(true) {
+                let msg = &enc.response()["choices"][0]["message"];
+                assert_eq!(msg["content"], "done");
+                assert_eq!(msg["tool_calls"].as_array().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn set_stream_mode_and_set_logprobs_are_order_independent() {
+        let frontend = std::sync::Arc::new(crate::server::output::tests::frontend(&["hello"]));
+        let opts = Some(crate::server::inference::LogprobOptions {
+            top: 1,
+            token_ids: true,
+            ids: vec![],
+        });
+        let entry = crate::server::token_spans::ReturnedLogprob {
+            value: crate::execution::TokenLogprobs {
+                token: 0,
+                logprob: -0.5,
+                top: vec![(0, -0.5)],
+            },
+            start: 0,
+            text_offset: 0,
+            silent: false,
+        };
+        let events = vec![
+            Event::TokenLogprobs(vec![entry]),
+            Event::Content("hello".into()),
+        ];
+
+        for streaming in [false, true] {
+            let mut logprobs_first = new_encoder(
+                Protocol::Chat,
+                "chatcmpl-order",
+                "deepseek-v4.1",
+                1,
+                vec![PromptUsage {
+                    tokens: 8,
+                    image_tokens: 0,
+                }],
+                vec![],
+                false,
+                false,
+            );
+            logprobs_first.set_logprobs(opts.clone(), frontend.clone());
+            logprobs_first.set_stream_mode(streaming);
+
+            let mut stream_first = new_encoder(
+                Protocol::Chat,
+                "chatcmpl-order",
+                "deepseek-v4.1",
+                1,
+                vec![PromptUsage {
+                    tokens: 8,
+                    image_tokens: 0,
+                }],
+                vec![],
+                false,
+                false,
+            );
+            stream_first.set_stream_mode(streaming);
+            stream_first.set_logprobs(opts.clone(), frontend.clone());
+
+            let f_a = logprobs_first.apply(0, events.clone()).unwrap();
+            let f_b = stream_first.apply(0, events.clone()).unwrap();
+            let fin_a = logprobs_first
+                .finish(0, Termination::Eos, 1, 0, None)
+                .unwrap();
+            let fin_b = stream_first
+                .finish(0, Termination::Eos, 1, 0, None)
+                .unwrap();
+            if streaming {
+                assert_frames_byte_exact("order-apply", f_a, f_b);
+                assert_frames_byte_exact("order-finish", fin_a, fin_b);
+            } else {
+                assert!(f_a.is_empty() && f_b.is_empty());
+                assert!(fin_a.is_empty() && fin_b.is_empty());
+                assert_eq!(logprobs_first.response(), stream_first.response());
+                assert_eq!(
+                    logprobs_first.response()["choices"][0]["logprobs"]["content"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
     fn bench_protocol_encoder_100k_streaming_and_nonstreaming() {
         use std::hint::black_box;
@@ -1812,7 +2148,7 @@ mod fast_encode_tests {
         ];
 
         // 1. Chat streaming (standard)
-        let mut legacy_bytes = 0usize;
+        let mut legacy_frames = Vec::with_capacity(TOKENS);
         let t0 = Instant::now();
         {
             let mut enc = new_encoder(
@@ -1832,13 +2168,13 @@ mod fast_encode_tests {
                 let text = samples[i & 7];
                 for frame in enc.apply(0, vec![Event::Content(text.to_owned())]).unwrap() {
                     let _ = black_box(frame.has_stream_text());
-                    legacy_bytes += black_box(frame.into_json_text()).len();
+                    legacy_frames.push(black_box(frame.into_json_text()));
                 }
             }
         }
         let legacy_chat_stream_ns = t0.elapsed().as_nanos() as f64 / TOKENS as f64;
 
-        let mut fast_bytes = 0usize;
+        let mut fast_frames = Vec::with_capacity(TOKENS);
         let t1 = Instant::now();
         {
             let mut enc = new_encoder(
@@ -1859,15 +2195,17 @@ mod fast_encode_tests {
                 let text = samples[i & 7];
                 for frame in enc.apply(0, vec![Event::Content(text.to_owned())]).unwrap() {
                     let _ = black_box(frame.has_stream_text());
-                    fast_bytes += black_box(frame.into_json_text()).len();
+                    fast_frames.push(black_box(frame.into_json_text()));
                 }
             }
         }
         let fast_chat_stream_ns = t1.elapsed().as_nanos() as f64 / TOKENS as f64;
-        assert_eq!(legacy_bytes, fast_bytes);
+        assert_eq!(legacy_frames, fast_frames);
+        drop(legacy_frames);
+        drop(fast_frames);
 
         // 2. Chat streaming (continuous_usage=true)
-        let mut legacy_cu_bytes = 0usize;
+        let mut legacy_cu_frames = Vec::with_capacity(TOKENS);
         let t2 = Instant::now();
         {
             let mut enc = new_encoder(
@@ -1887,13 +2225,13 @@ mod fast_encode_tests {
                 enc.observe_generated_token(0);
                 let text = samples[i & 7];
                 for frame in enc.apply(0, vec![Event::Content(text.to_owned())]).unwrap() {
-                    legacy_cu_bytes += black_box(frame.into_json_text()).len();
+                    legacy_cu_frames.push(black_box(frame.into_json_text()));
                 }
             }
         }
         let legacy_chat_cu_ns = t2.elapsed().as_nanos() as f64 / TOKENS as f64;
 
-        let mut fast_cu_bytes = 0usize;
+        let mut fast_cu_frames = Vec::with_capacity(TOKENS);
         let t3 = Instant::now();
         {
             let mut enc = new_encoder(
@@ -1914,12 +2252,14 @@ mod fast_encode_tests {
                 enc.observe_generated_token(0);
                 let text = samples[i & 7];
                 for frame in enc.apply(0, vec![Event::Content(text.to_owned())]).unwrap() {
-                    fast_cu_bytes += black_box(frame.into_json_text()).len();
+                    fast_cu_frames.push(black_box(frame.into_json_text()));
                 }
             }
         }
         let fast_chat_cu_ns = t3.elapsed().as_nanos() as f64 / TOKENS as f64;
-        assert_eq!(legacy_cu_bytes, fast_cu_bytes);
+        assert_eq!(legacy_cu_frames, fast_cu_frames);
+        drop(legacy_cu_frames);
+        drop(fast_cu_frames);
 
         // 3. Chat non-streaming (frames dropped on floor in HTTP handler)
         let t4 = Instant::now();
@@ -1973,7 +2313,7 @@ mod fast_encode_tests {
         assert_eq!(legacy_ns_resp, fast_ns_resp);
 
         // 4. Responses streaming (WebSocket / SSE)
-        let mut legacy_resp_bytes = 0usize;
+        let mut legacy_resp_frames = Vec::with_capacity(TOKENS + 4);
         let t6 = Instant::now();
         {
             let mut enc = new_encoder(
@@ -1993,13 +2333,13 @@ mod fast_encode_tests {
                 let text = samples[i & 7];
                 for frame in enc.apply(0, vec![Event::Content(text.to_owned())]).unwrap() {
                     let _ = black_box(frame.sequence_number());
-                    legacy_resp_bytes += black_box(frame.into_json_text()).len();
+                    legacy_resp_frames.push(black_box(frame.into_json_text()));
                 }
             }
         }
         let legacy_resp_stream_ns = t6.elapsed().as_nanos() as f64 / TOKENS as f64;
 
-        let mut fast_resp_bytes = 0usize;
+        let mut fast_resp_frames = Vec::with_capacity(TOKENS + 4);
         let t7 = Instant::now();
         {
             let mut enc = new_encoder(
@@ -2020,12 +2360,12 @@ mod fast_encode_tests {
                 let text = samples[i & 7];
                 for frame in enc.apply(0, vec![Event::Content(text.to_owned())]).unwrap() {
                     let _ = black_box(frame.sequence_number());
-                    fast_resp_bytes += black_box(frame.into_json_text()).len();
+                    fast_resp_frames.push(black_box(frame.into_json_text()));
                 }
             }
         }
         let fast_resp_stream_ns = t7.elapsed().as_nanos() as f64 / TOKENS as f64;
-        assert_eq!(legacy_resp_bytes, fast_resp_bytes);
+        assert_eq!(legacy_resp_frames, fast_resp_frames);
 
         eprintln!(
             "BENCH chat_stream:      legacy={legacy_chat_stream_ns:.1} ns/tok fast={fast_chat_stream_ns:.1} ns/tok speedup={:.2}x",
