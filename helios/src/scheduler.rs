@@ -1145,6 +1145,26 @@ impl RequestScheduler {
         self.costs.duration_key(key).filter(|&ns| ns > 0)
     }
 
+    /// Counts how many lanes in a prefill proposal plan reach their next prefill stop
+    /// (`checkpoint_cut`, `prefill_limit`, or `prompt_tokens`).
+    pub fn prefill_plan_completed_lanes(&self, plan: &PrefillProposalPlan) -> usize {
+        self.with_checkpoint_planning_scope(|| {
+            plan.lanes()
+                .iter()
+                .filter(|lane| {
+                    self.request(lane.request).is_ok_and(|r| {
+                        let cut = self.checkpoint_cut(r);
+                        let next_stop = cut
+                            .unwrap_or(r.prompt_tokens)
+                            .min(r.prefill_limit())
+                            .min(r.prompt_tokens) as u64;
+                        lane.start_position.saturating_add(lane.tokens as u64) >= next_stop
+                    })
+                })
+                .count()
+        })
+    }
+
     fn recompute_terminal_prefill_window(&mut self) {
         self.terminal_prefill_window = if self.terminal_prefill_catalog.is_empty() {
             0
@@ -4445,18 +4465,32 @@ impl RequestScheduler {
         let history = request.history.clone();
         let suppressed_raw_anchor = request.suppressed_trailing_anchor;
         let prompt_tokens = request.prompt_tokens as u64;
+        let preserve_message_anchor = request.preserve_message_anchor;
+        let raw_anchor = request.checkpoint_anchor() as u64;
         let result = self.cache.publish_with_retention(&history, &proposal, capture.role, request.checkpoints.demand_epoch)?;
         if capture.consumed_tokens == prompt_tokens
-            && let Some(raw_anchor) = suppressed_raw_anchor
             && let Some(published_id) = match result {
                 PublishResult::Created { id, ready: true }
                 | PublishResult::Existing { id, ready: true } => Some(id),
                 _ => None,
             }
-            && let Some(skipped_key) = history.key_at(raw_anchor as u64)
         {
-            self.trailing_anchor_gate
-                .record_suppressed(published_id, skipped_key, prompt_tokens);
+            if let Some(raw_anchor) = suppressed_raw_anchor
+                && let Some(skipped_key) = history.key_at(raw_anchor as u64)
+            {
+                self.trailing_anchor_gate
+                    .record_suppressed(published_id, skipped_key, prompt_tokens);
+            } else if preserve_message_anchor
+                && capture.role == RetentionRole::Endpoint
+                && raw_anchor < prompt_tokens
+                && prompt_tokens.saturating_sub(raw_anchor) < self.capabilities.page_tokens as u64
+                && let Some(parent_id) = proposal.parent
+                && let Ok(parent) = self.cache.checkpoint(parent_id)
+                && parent.retention_rank().role == RetentionRole::Anchor
+                && parent.prefix().consumed_tokens == raw_anchor
+            {
+                self.trailing_anchor_gate.record_probed_anchor(parent_id);
+            }
         }
         if let PublishResult::Created { id, ready } = result {
             if !ready {

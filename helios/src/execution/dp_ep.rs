@@ -113,9 +113,9 @@ pub(crate) const SPLIT_COST_PROBE_SAMPLES: usize = 2;
 const SPLIT_WALL_RING_CAPACITY: usize = 5;
 const SPLIT_MAX_PROBE_ATTEMPTS: u64 = 6;
 const SPLIT_REFRESH_INTERVAL_STEPS: u64 = 64;
-/// Maximum exponential refresh backoff shift (`1 << 3 = 8x`, up to `512` steady steps between
-/// periodic refreshes for heavily dominated rungs).
-const SPLIT_MAX_REFRESH_BACKOFF_SHIFT: u8 = 3;
+/// Maximum exponential refresh backoff shift (`1 << 2 = 4x`, up to `256` steady steps between
+/// periodic refreshes for heavily dominated rungs so short saturated windows still re-sample).
+const SPLIT_MAX_REFRESH_BACKOFF_SHIFT: u8 = 2;
 /// A rung whose steady realized throughput (`tokens / us`) stays below this fraction of the
 /// active `(batch, load_bucket)` best calibrated rung rate backs off its periodic refresh
 /// interval exponentially when confirmed by a periodic refresh, resetting immediately if rates
@@ -124,6 +124,10 @@ const SPLIT_DOMINATED_RUNG_RATE_RATIO: f64 = 0.85;
 const SPLIT_RATE_DECAY: f64 = 63.0 / 64.0;
 /// EWMA decay for per-rung strictly-causal actual/predicted token yield ratio.
 const SPLIT_YIELD_CAL_DECAY: f64 = 7.0 / 8.0;
+/// Reset the per-rung yield-ratio accumulator on unbiased periodic refresh probes (`decay = 0.0`,
+/// with `SPLIT_YIELD_CAL_PRIOR_TOKENS = 400` anchoring small-batch variance) so stale warm-up
+/// yield drift cannot block a newly competitive rung after one steady refresh.
+const SPLIT_REFRESH_YIELD_CAL_DECAY: f64 = 0.0;
 /// Conjugate token-volume prior anchoring a cold or low-concurrency rung's yield
 /// ratio toward `1.0` so small-batch binomial noise cannot cause thrash while wide
 /// cohorts converge within 1–2 calibration probes.
@@ -269,6 +273,23 @@ impl SplitRungTiming {
         self.steady_samples = self.steady_samples.saturating_add(1);
     }
 
+    /// Re-anchor the wall-time ring on an unbiased periodic refresh probe using an 80/20
+    /// fresh/prior blend so a stale warm-up spike recovers in one refresh rather than waiting
+    /// for three refreshes to overturn a 5-sample median.
+    fn refresh_wall(&mut self, wall_us: u64) {
+        let blended = if let Some(prev) = self.median_wall_us() {
+            (u128::from(prev) + 4u128 * u128::from(wall_us) + 2) / 5
+        } else {
+            u128::from(wall_us)
+        } as u64;
+        let anchored = blended.max(1);
+        self.wall_ring[0] = anchored;
+        self.wall_len = 1;
+        self.wall_next = 1 % SPLIT_WALL_RING_CAPACITY;
+        self.wall_median = anchored;
+        self.steady_samples = self.steady_samples.saturating_add(1);
+    }
+
     fn median_wall_us(&self) -> Option<u64> {
         (self.wall_len != 0).then_some(self.wall_median)
     }
@@ -277,7 +298,7 @@ impl SplitRungTiming {
         (self.rate_micros > 1.0).then(|| self.rate_tokens / self.rate_micros)
     }
 
-    fn observe_yield(&mut self, actual: f64, predicted: f64) {
+    fn observe_yield_with_decay(&mut self, actual: f64, predicted: f64, decay: f64) {
         if predicted <= 1.0 || actual <= 0.0 || !predicted.is_finite() {
             return;
         }
@@ -285,9 +306,8 @@ impl SplitRungTiming {
             predicted * SPLIT_YIELD_CAL_MIN,
             predicted * SPLIT_YIELD_CAL_MAX,
         );
-        self.yield_actual_tokens = self.yield_actual_tokens * SPLIT_YIELD_CAL_DECAY + clamped_actual;
-        self.yield_predicted_tokens =
-            self.yield_predicted_tokens * SPLIT_YIELD_CAL_DECAY + predicted;
+        self.yield_actual_tokens = self.yield_actual_tokens * decay + clamped_actual;
+        self.yield_predicted_tokens = self.yield_predicted_tokens * decay + predicted;
     }
 
     fn yield_scale(&self) -> f64 {
@@ -490,11 +510,28 @@ impl DpEpSplitWorldController {
             was_refresh_probe = stats.pending_refresh_probe;
             stats.pending_refresh_probe = false;
             if done.all_steady && done.max_wall_us > 0 {
-                stats.push_wall(done.max_wall_us);
-                stats.rate_tokens = stats.rate_tokens * 0.5 + done.fleet_emitted as f64;
-                stats.rate_micros = stats.rate_micros * 0.5 + done.max_wall_us as f64;
-                if let Some(pred) = pred_emitted {
-                    stats.observe_yield(done.fleet_emitted as f64, pred);
+                if was_refresh_probe {
+                    stats.refresh_wall(done.max_wall_us);
+                    stats.rate_tokens = done.fleet_emitted as f64;
+                    stats.rate_micros = done.max_wall_us as f64;
+                    if let Some(pred) = pred_emitted {
+                        stats.observe_yield_with_decay(
+                            done.fleet_emitted as f64,
+                            pred,
+                            SPLIT_REFRESH_YIELD_CAL_DECAY,
+                        );
+                    }
+                } else {
+                    stats.push_wall(done.max_wall_us);
+                    stats.rate_tokens = stats.rate_tokens * 0.5 + done.fleet_emitted as f64;
+                    stats.rate_micros = stats.rate_micros * 0.5 + done.max_wall_us as f64;
+                    if let Some(pred) = pred_emitted {
+                        stats.observe_yield_with_decay(
+                            done.fleet_emitted as f64,
+                            pred,
+                            SPLIT_YIELD_CAL_DECAY,
+                        );
+                    }
                 }
                 self.rates
                     .entry(bucket_key)
@@ -725,7 +762,7 @@ impl DpEpSplitWorldController {
         //    checked before inspecting round `t`'s `delta_e`. Resets the counter unconditionally
         //    on each 64-step tick so backed-off buckets never rescan rungs on every `elect()`.
         //    Heavily dominated rungs (`rung_rate < 0.85 * best_rung_rate`, confirmed by a periodic
-        //    refresh) back off exponentially (`64 -> 128 -> 256 -> 512` steps) using only
+        //    refresh) back off exponentially (`64 -> 128 -> 256` steps) using only
         //    completed prior outcomes, resetting immediately if `best_rung_rate` drops into range.
         let counter = self
             .steps_since_refresh
@@ -2537,9 +2574,12 @@ pub(crate) fn should_escalate_narrow_prefix(
 /// Minimum multiple of `world_size * prefill_chunk_size` in serialized prefill tokens saved by
 /// parallel Wide DP-EP execution before escalating a multi-owner Narrow prefill burst zero-copy.
 ///
-/// For `world_size = 4` and `prefill_chunk_size = 4096`, this threshold is `32,768` serialized
-/// tokens (`8` full Narrow prefill chunks saved across `>= 2` distinct owning ranks).
-pub(crate) const NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK: usize = 2;
+/// For `world_size = 4` and `prefill_chunk_size = 4096`, this threshold is `81,920` serialized
+/// tokens (`20` full Narrow prefill chunks saved across `>= 2` distinct owning ranks): high enough
+/// to keep cached multi-turn C16/C32 traffic (typically `<= 40k` simultaneous distinct delta
+/// tokens) in lower-latency Narrow decode while still escalating heavy distinct cold bursts
+/// (such as C8/C16 16k–64k prompts) zero-copy to Wide.
+pub(crate) const NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK: usize = 5;
 
 /// Returns true when surviving owned uncached Narrow prefill work spans at least two distinct
 /// owning ranks and carries enough distinct-prefix volume that parallel Wide DP-EP prefill saves
@@ -6916,35 +6956,46 @@ mod tests {
             4096,
         ));
 
-        // Exact threshold boundary for W=4, chunk=4096: threshold = 2 * 4 * 4096 = 32,768.
-        // Sum = 43,690 (max = 10,923, parallelizable = 32,767) -> stays Narrow.
+        // Exact threshold boundary for W=4, chunk=4096: threshold = 5 * 4 * 4096 = 81,920.
+        // Sum = 109,226 (max = 27,307, parallelizable = 81,919) -> stays Narrow.
         assert!(!should_escalate_narrow_prefill_burst(
             &[
-                &[w(1, 10_923)],
-                &[w(2, 10_923)],
-                &[w(3, 10_922)],
-                &[w(4, 10_922)],
+                &[w(1, 27_307)],
+                &[w(2, 27_307)],
+                &[w(3, 27_306)],
+                &[w(4, 27_306)],
             ],
             4096,
         ));
-        // Sum = 43,691 (max = 10,923, parallelizable = 32,768) -> escalates.
+        // Sum = 109,227 (max = 27,307, parallelizable = 81,920) -> escalates.
         assert!(should_escalate_narrow_prefill_burst(
             &[
-                &[w(1, 10_923)],
-                &[w(2, 10_923)],
-                &[w(3, 10_923)],
-                &[w(4, 10_922)],
+                &[w(1, 27_307)],
+                &[w(2, 27_307)],
+                &[w(3, 27_307)],
+                &[w(4, 27_306)],
             ],
             4096,
         ));
 
-        // 8 distinct 7k cold prompts across 4 ranks (parallelizable = 42,000 >= 32,768) -> escalates.
+        // Cached multi-turn C32 delta burst (32 * 1,500 = 48,000; parallelizable = 36,000 < 81,920)
+        // stays Narrow rather than trapping long-running multi-turn decode in Wide.
+        let c32_r0: Vec<_> = (0..8).map(|i| w(1000 + i, 1_500)).collect();
+        let c32_r1: Vec<_> = (0..8).map(|i| w(2000 + i, 1_500)).collect();
+        let c32_r2: Vec<_> = (0..8).map(|i| w(3000 + i, 1_500)).collect();
+        let c32_r3: Vec<_> = (0..8).map(|i| w(4000 + i, 1_500)).collect();
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&c32_r0, &c32_r1, &c32_r2, &c32_r3],
+            4096,
+        ));
+
+        // 8 distinct 16k cold prompts across 4 ranks (parallelizable = 96,000 >= 81,920) -> escalates.
         assert!(should_escalate_narrow_prefill_burst(
             &[
-                &[w(1, 7000), w(2, 7000)],
-                &[w(3, 7000), w(4, 7000)],
-                &[w(5, 7000), w(6, 7000)],
-                &[w(7, 7000), w(8, 7000)],
+                &[w(1, 16_000), w(2, 16_000)],
+                &[w(3, 16_000), w(4, 16_000)],
+                &[w(5, 16_000), w(6, 16_000)],
+                &[w(7, 16_000), w(8, 16_000)],
             ],
             4096,
         ));
@@ -6961,16 +7012,16 @@ mod tests {
             4096,
         ));
 
-        // Mixed shared + distinct prefixes: shared hash 42 assigns max (20,000) to rank 1,
-        // while rank 0 holds distinct hash 99 (17,000) -> parallelizable = 17,000 >= 16,384 (W=2).
+        // Mixed shared + distinct prefixes: shared hash 42 assigns max (45,000) to rank 1,
+        // while rank 0 holds distinct hash 99 (41,000) -> parallelizable = 41,000 >= 40,960 (W=2).
         assert!(should_escalate_narrow_prefill_burst(
-            &[&[w(42, 10_000), w(99, 17_000)], &[w(42, 20_000)]],
+            &[&[w(42, 10_000), w(99, 41_000)], &[w(42, 45_000)]],
             4096,
         ));
-        // If rank 0 had held the max of hash 42 (20,000) alongside hash 99 (17,000), all
+        // If rank 0 had held the max of hash 42 (45,000) alongside hash 99 (41,000), all
         // unique prefixes collapse onto rank 0 alone -> active_owners == 1 -> stays Narrow.
         assert!(!should_escalate_narrow_prefill_burst(
-            &[&[w(42, 20_000), w(99, 17_000)], &[w(42, 10_000)]],
+            &[&[w(42, 45_000), w(99, 41_000)], &[w(42, 10_000)]],
             4096,
         ));
     }
@@ -6997,8 +7048,8 @@ mod tests {
         let coord = Arc::new(DpEpCoordinator::new(catalog));
         let stop = Arc::new(AtomicBool::new(false));
 
-        // 1. Distinct heavy cold prefills across both ranks (W=2, chunk=256 => threshold 1024):
-        //    each rank owns 1200 distinct uncached tokens -> parallelizable = 1200 >= 1024.
+        // 1. Distinct heavy cold prefills across both ranks (W=2, chunk=256 => threshold 2560):
+        //    each rank owns 3000 distinct uncached tokens -> parallelizable = 3000 >= 2560.
         let mut handles = Vec::new();
         for rank in 0..2 {
             let c = coord.clone();
@@ -7009,7 +7060,7 @@ mod tests {
                     prefill_chunk_size: 256,
                     owned_prefill_work: vec![NarrowOwnedPrefillWork {
                         prefix_hash: 100 + rank as u64,
-                        uncached_tokens: 1200,
+                        uncached_tokens: 3000,
                     }],
                     ..Default::default()
                 };
@@ -10951,5 +11002,186 @@ mod tests {
         let d_high = world.elect(&high_future, step + 1);
         assert_eq!(d_low, 78);
         assert_eq!(d_high, 78);
+    }
+
+    #[test]
+    fn periodic_refresh_recovers_from_inflated_warm_wall_and_stale_yield_in_one_probe() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let packeds = [157usize, 192];
+        let make_bid = |exp_157: f64, exp_192: f64| {
+            let mut b = DpEpSplitMidpointBid::idle(32, 8, 7, 192);
+            b.submitted_lanes = 30;
+            b.total_ceiling = 240;
+            b.first_draft_floor = 60;
+            b.rung_count = 2;
+            b.packeds[..2].copy_from_slice(&packeds);
+            b.expected_at[..2].copy_from_slice(&[exp_157, exp_192]);
+            b.delta_e[dp_ep_split_pair_index(0, 1)] = exp_192 - exp_157;
+            b
+        };
+        // Per-rank: 157 emits 120 tok (480 fleet), 192 adds +5.5 tok/rank (+22 fleet = 502).
+        // Under warm host stall: 157 = 99.15 ms, 192 = 105.14 ms (+5.99 ms -> lambda*dT = 29.0 > 22)
+        // so 157 initially wins. Also seed 192 with a stale depressed warm yield (actual 440 vs pred 502).
+        let bids: [DpEpSplitMidpointBid; 4] = std::array::from_fn(|_| make_bid(120.0, 125.5));
+        let mut step = 1u64;
+        for _ in 0..(packeds.len() * SPLIT_COST_PROBE_SAMPLES) {
+            let chosen = world.elect(&bids, step);
+            let (emitted, wall_us) = match chosen {
+                157 => (120, 99_150),
+                192 => (110, 105_140),
+                _ => unreachable!(),
+            };
+            for r in 0..4 {
+                world.record_outcome(
+                    r,
+                    DpEpSplitRankOutcome {
+                        wave_step: step,
+                        batch: 32,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: chosen,
+                        submitted_lanes: 30,
+                        emitted_tokens: emitted,
+                        wall_us,
+                        steady: true,
+                    },
+                );
+            }
+            step += 1;
+        }
+        // Exploitation elects 157 because 192 carries the stale 105.14 ms warm spike and stale yield.
+        for _ in 0..(SPLIT_REFRESH_INTERVAL_STEPS - 1) {
+            let chosen = world.elect(&bids, step);
+            assert_eq!(chosen, 157);
+            for r in 0..4 {
+                world.record_outcome(
+                    r,
+                    DpEpSplitRankOutcome {
+                        wave_step: step,
+                        batch: 32,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: chosen,
+                        submitted_lanes: 30,
+                        emitted_tokens: 120,
+                        wall_us: 100_160,
+                        steady: true,
+                    },
+                );
+            }
+            step += 1;
+        }
+        // Periodic refresh fires on the stale 192 rung with true steady window timing (102.91 ms)
+        // and true steady emission (126 tok/rank = 504 fleet).
+        let refresh = world.elect(&bids, step);
+        assert_eq!(refresh, 192);
+        for r in 0..4 {
+            world.record_outcome(
+                r,
+                DpEpSplitRankOutcome {
+                    wave_step: step,
+                    batch: 32,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    packed: refresh,
+                    submitted_lanes: 30,
+                    emitted_tokens: 126,
+                    wall_us: 102_910,
+                    steady: true,
+                },
+            );
+        }
+        step += 1;
+
+        let stats_192 = world.rungs[&(32, 8, 7, 192, 4)];
+        // 80/20 blend: (105_140 + 4 * 102_910 + 2) / 5 = 103_356 us (well below 105_140 us).
+        assert_eq!(stats_192.median_wall_us(), Some(103_356));
+        // Immediately on the very next exploitation round, 192 wins:
+        // dT = 103.356 - 100.160 = 3.196 ms -> lambda*dT ~= 15.3 < +22 fleet tokens.
+        assert_eq!(
+            world.elect(&bids, step),
+            192,
+            "one steady refresh must overturn warm wall spike and promote 192 immediately"
+        );
+    }
+
+    #[test]
+    fn refresh_backoff_caps_at_256_steps_inside_short_saturated_windows() {
+        let mut world = DpEpSplitWorldController::new(4);
+        let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        packeds[..2].copy_from_slice(&[512, 768]);
+        let mut delta_e = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
+        delta_e[dp_ep_split_pair_index(0, 1)] = 10.0;
+        let bid = DpEpSplitMidpointBid {
+            eligible: true,
+            batch: 128,
+            token_capacity: 8,
+            draft_tokens: 7,
+            max_packed: 768,
+            submitted_lanes: 128,
+            total_ceiling: 1024,
+            first_draft_floor: 256,
+            rung_count: 2,
+            packeds,
+            expected_at: [0.0; MAX_DP_EP_SPLIT_RUNGS],
+            delta_e,
+        };
+        let bids = vec![bid; 4];
+        let mut step = 1u64;
+        for &(p, emitted, wall) in &[(768usize, 400usize, 260_000u64), (512, 480, 200_000)] {
+            for _ in 0..SPLIT_COST_PROBE_SAMPLES {
+                for r in 0..4 {
+                    world.record_outcome(
+                        r,
+                        DpEpSplitRankOutcome {
+                            wave_step: step,
+                            batch: 128,
+                            token_capacity: 8,
+                            draft_tokens: 7,
+                            packed: p,
+                            submitted_lanes: 128,
+                            emitted_tokens: emitted,
+                            wall_us: wall,
+                            steady: true,
+                        },
+                    );
+                }
+                step += 1;
+            }
+        }
+        // Run enough steady refreshes to saturate backoff and verify it caps at shift=2 (256 steps).
+        let mut refresh_steps = Vec::new();
+        for s in 1..=900u64 {
+            let chosen = world.elect(&bids, s);
+            let (emitted, wall) = if chosen == 768 {
+                refresh_steps.push(s);
+                (400, 260_000)
+            } else {
+                (480, 200_000)
+            };
+            for r in 0..4 {
+                world.record_outcome(
+                    r,
+                    DpEpSplitRankOutcome {
+                        wave_step: 1000 + s,
+                        batch: 128,
+                        token_capacity: 8,
+                        draft_tokens: 7,
+                        packed: chosen,
+                        submitted_lanes: 128,
+                        emitted_tokens: emitted,
+                        wall_us: wall,
+                        steady: true,
+                    },
+                );
+            }
+        }
+        assert_eq!(
+            world.rungs[&(128, 8, 7, 768, 4)].refresh_backoff_shift,
+            SPLIT_MAX_REFRESH_BACKOFF_SHIFT
+        );
+        assert_eq!(SPLIT_MAX_REFRESH_BACKOFF_SHIFT, 2);
+        // Expected refresh schedule: 64 -> +128 (192) -> +256 (448) -> +256 (704), never +512.
+        assert_eq!(refresh_steps, vec![64, 192, 448, 704]);
     }
 }
