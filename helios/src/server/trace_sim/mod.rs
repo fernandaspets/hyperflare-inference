@@ -43,6 +43,8 @@ fn usage() -> String {
            --snapshots-per-rank <N>          Override per-rank prefix snapshot slot capacity\n\
            --snapshot-alias-pages <N>        Override KV pages aliased per snapshot slot (0 = un-aliased)\n\
            --host-snapshot-rows <N>          Model DP-EP host-DRAM state-snapshot overflow with N host rows/rank\n\
+           --host-kv-gib <F>                 Model host-DRAM KV-page offload with F GiB/rank (0 = disabled)\n\
+           --host-kv-shared                  Pool all ranks' --host-kv-gib into one cross-rank shared host KV cache\n\
            --cold-churn-rate <F>             Fraction of lanes rotated to cold salted sessions per period [default: 0.0]\n\
            --cold-churn-period-s <F>         Cold-churn rotation refill period in seconds [default: 60]\n\
            --cold-churn-scope <full|user>    Cold-churn salting scope (full = token 0, user = after system head) [default: full]\n\
@@ -75,6 +77,8 @@ pub fn run_cli() -> Result<()> {
     let mut snapshots_override: Option<u32> = None;
     let mut snapshot_alias_pages_override: Option<u32> = None;
     let mut host_snapshot_rows_override: Option<u32> = None;
+    let mut host_kv_gib: f64 = 0.0;
+    let mut host_kv_shared = false;
     let mut cold_churn_rate: f64 = 0.0;
     let mut cold_churn_period_s: f64 = 60.0;
     let mut cold_churn_scope = ColdChurnScope::Full;
@@ -207,6 +211,19 @@ pub fn run_cli() -> Result<()> {
                         .map_err(|_| format!("invalid --host-snapshot-rows {v:?}"))?,
                 );
             }
+            "--host-kv-gib" => {
+                i += 1;
+                let v = args.get(i).ok_or("--host-kv-gib requires a value")?;
+                host_kv_gib = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --host-kv-gib {v:?}"))?;
+                if !host_kv_gib.is_finite() || host_kv_gib < 0.0 {
+                    return Err(format!("--host-kv-gib must be finite and >= 0 (got {host_kv_gib})").into());
+                }
+            }
+            "--host-kv-shared" => {
+                host_kv_shared = true;
+            }
             "--cold-churn-rate" => {
                 i += 1;
                 let v = args
@@ -311,6 +328,8 @@ pub fn run_cli() -> Result<()> {
         cold_churn_rate,
         cold_churn_period_s,
         cold_churn_scope,
+        host_kv_gib,
+        host_kv_shared,
     };
 
     let report = run_simulation(&traces, &profile, &cfg)?;
@@ -404,6 +423,8 @@ mod tests {
             cold_churn_rate: 0.0,
             cold_churn_period_s: 60.0,
             cold_churn_scope: ColdChurnScope::Full,
+            host_kv_gib: 0.0,
+            host_kv_shared: false,
         };
 
         let r1 = run_simulation(&traces, &profile, &cfg).expect("sim run 1");
@@ -449,6 +470,8 @@ mod tests {
             cold_churn_rate: 0.0,
             cold_churn_period_s: 60.0,
             cold_churn_scope: ColdChurnScope::Full,
+            host_kv_gib: 0.0,
+            host_kv_shared: false,
         };
         let r240 = run_simulation(&traces, &p240, &cfg).expect("240w run");
         let r450 = run_simulation(&traces, &p450, &cfg).expect("450w run");
@@ -504,6 +527,8 @@ mod tests {
             cold_churn_rate: 0.0,
             cold_churn_period_s: 60.0,
             cold_churn_scope: ColdChurnScope::Full,
+            host_kv_gib: 0.0,
+            host_kv_shared: false,
         };
         let report = run_simulation(&traces, &profile, &cfg).expect("C8 Narrow run");
         assert!(
@@ -552,6 +577,8 @@ mod tests {
             cold_churn_rate: 0.0,
             cold_churn_period_s: 60.0,
             cold_churn_scope: ColdChurnScope::Full,
+            host_kv_gib: 0.0,
+            host_kv_shared: false,
         };
         let host_cfg = SimConfig {
             host_snapshot_rows_override: Some(512),
@@ -600,6 +627,8 @@ mod tests {
             cold_churn_rate: 0.25,
             cold_churn_period_s: 10.0,
             cold_churn_scope: ColdChurnScope::Full,
+            host_kv_gib: 0.0,
+            host_kv_shared: false,
         };
         let report = run_simulation(&traces, &profile, &cfg).expect("cold-churn run");
         let buckets = &report.window.usability_buckets;
@@ -648,5 +677,89 @@ mod tests {
             );
         }
         assert_eq!(wide_manifest.graphs.len(), default_manifest.graphs.len() + expected.len());
+    }
+
+    #[test]
+    fn dp_ep_trace_sim_host_kv_offload_restores_evicted_sessions_and_supports_shared_pool() {
+        // 64 distinct sessions over a tiny GPU KV budget (1,024 pages/rank) forces GPU
+        // evictions during churn/rotation so returning sessions must restore from host DRAM.
+        let wl = synthetic_workload(64);
+        let profile = HardwareProfile::dsv41_export1f_240w();
+        let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
+        let base_cfg = SimConfig {
+            concurrency: 32,
+            window_seconds: 15.0,
+            warm_turns_per_trace: 2,
+            warm_full_pool: true,
+            skip_warm: false,
+            output_scale: 1.0,
+            seed: 19,
+            enable_split_spec: true,
+            enable_narrow: false,
+            enable_coalesce: true,
+            enable_wide_packed_prefill: false,
+            kv_pages_override: Some(vec![256; 4]),
+            snapshots_override: Some(8),
+            snapshot_alias_pages_override: Some(0),
+            host_snapshot_rows_override: None,
+            max_active_per_rank_override: Some(32),
+            draft_tokens_override: None,
+            cold_churn_rate: 0.0,
+            cold_churn_period_s: 60.0,
+            cold_churn_scope: ColdChurnScope::Full,
+            host_kv_gib: 0.0,
+            host_kv_shared: false,
+        };
+        let per_rank_cfg = SimConfig {
+            host_kv_gib: 1.0,
+            host_kv_shared: false,
+            ..base_cfg.clone()
+        };
+        let shared_cfg = SimConfig {
+            host_kv_gib: 1.0,
+            host_kv_shared: true,
+            ..base_cfg.clone()
+        };
+
+        let base = run_simulation(&traces, &profile, &base_cfg).expect("gpu-only run");
+        let per_rank = run_simulation(&traces, &profile, &per_rank_cfg).expect("per-rank host-kv run");
+        let shared = run_simulation(&traces, &profile, &shared_cfg).expect("shared host-kv run");
+
+        assert_eq!(base.window.cache_at_close.host_kv_restores, 0);
+        assert!(
+            per_rank.window.cache_at_close.host_kv_stored > 0,
+            "per-rank host KV pool must retain published checkpoints"
+        );
+        assert!(
+            per_rank.window.cache_at_close.host_kv_restores > 0,
+            "returning sessions evicted from tiny GPU KV pool must restore from per-rank host DRAM"
+        );
+        assert!(
+            per_rank.window.cache_at_close.host_kv_reused_tokens > 0,
+            "host KV restores must report positive reused tokens"
+        );
+        assert!(
+            per_rank.window.cached_pct > base.window.cached_pct,
+            "host DRAM KV offload ({:.1}%) must increase prompt cache hit rate over GPU-only ({:.1}%)",
+            per_rank.window.cached_pct,
+            base.window.cached_pct,
+        );
+        assert!(shared.host_kv_shared);
+        assert!(
+            shared.window.cache_at_close.host_kv_restores > 0,
+            "shared host KV pool must also serve cross-rank returning restores"
+        );
+        assert!(
+            shared.window.cache_at_close.host_kv_records
+                < per_rank.window.cache_at_close.host_kv_records,
+            "shared host KV pool ({} records) must deduplicate shared-head checkpoints across ranks vs per-rank ({} records)",
+            shared.window.cache_at_close.host_kv_records,
+            per_rank.window.cache_at_close.host_kv_records,
+        );
+        assert_eq!(
+            shared.window.cache_at_close.host_kv_capacity_pages,
+            per_rank.window.cache_at_close.host_kv_capacity_pages,
+            "shared pool total capacity must equal sum of per-rank budgets"
+        );
     }
 }

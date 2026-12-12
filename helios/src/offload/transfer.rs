@@ -121,10 +121,42 @@ pub(crate) fn expand(
     expand_with_limit(geometry, rank, part, job, BATCH_BYTES, descriptors)
 }
 
+#[cfg(test)]
 pub(crate) fn expand_with_limit(
     geometry: &CacheGeometry,
     rank: &RankLayout,
     part: Option<&RankPart>,
+    job: &Job,
+    max_batch_bytes: usize,
+    descriptors: &mut Vec<Descriptor>,
+) -> Result<()> {
+    expand_with_limit_and_resolver(geometry, rank, part, None, job, max_batch_bytes, descriptors)
+}
+
+pub(super) fn resolve_row_unit_address(
+    geometry: &CacheGeometry,
+    row_resolver: Option<&dyn super::RowAddressResolver>,
+    index: u64,
+) -> Result<u64> {
+    if index == 0 || index >= geometry.row_capacity {
+        return Err(invalid(format!(
+            "state slot {index} is outside the cache's live rows 1..{}",
+            geometry.row_capacity
+        )));
+    }
+    if let Some(resolver) = row_resolver
+        && let Some(address) = resolver.resolve_row_address(index)?
+    {
+        return Ok(address);
+    }
+    Ok(geometry.row.unit_address(index))
+}
+
+pub(crate) fn expand_with_limit_and_resolver(
+    geometry: &CacheGeometry,
+    rank: &RankLayout,
+    part: Option<&RankPart>,
+    row_resolver: Option<&dyn super::RowAddressResolver>,
     job: &Job,
     max_batch_bytes: usize,
     descriptors: &mut Vec<Descriptor>,
@@ -179,12 +211,7 @@ pub(crate) fn expand_with_limit(
     }
     if let Some((slot, slots)) = &job.row {
         let index = u64::from(slot.0);
-        if index == 0 || index >= geometry.row_capacity {
-            return Err(invalid(format!(
-                "state slot {index} is outside the cache's live rows 1..{}",
-                geometry.row_capacity
-            )));
-        }
+        let row_base = resolve_row_unit_address(geometry, row_resolver, index)?;
         if let Some(part) = part {
             let share = if job.replication.row {
                 part.record_bytes()
@@ -205,7 +232,7 @@ pub(crate) fn expand_with_limit(
                 let offset = piece as u64 * share;
                 push_unit(
                     job.direction,
-                    geometry.row.unit_address(index) + offset,
+                    row_base + offset,
                     row,
                     (geometry.row.unit_bytes - offset).min(share),
                     max_batch_bytes,
@@ -218,7 +245,7 @@ pub(crate) fn expand_with_limit(
             }
             push_unit(
                 job.direction,
-                geometry.row.unit_address(index),
+                row_base,
                 slab_address(slots[0])? + rank.row_offset,
                 geometry.row.unit_bytes,
                 max_batch_bytes,
@@ -481,6 +508,8 @@ struct RankWorker {
     /// Resolves slab identities to GPU addresses; without it host addresses are
     /// already GPU-addressable, as for memory registered with identical addresses.
     part: Option<RankPart>,
+    /// Optional resolver for continuation-state rows stored in pinned host overflow.
+    row_resolver: Option<Arc<dyn super::RowAddressResolver>>,
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     stream: Stream,
     event: Event,
@@ -504,6 +533,7 @@ impl RankWorker {
         gpu_cubin: Option<std::sync::Arc<Vec<u8>>>,
         shared_gpu: Option<codec::SharedGpuCodecs>,
         copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+        row_resolver: Option<Arc<dyn super::RowAddressResolver>>,
     ) -> Result<Self> {
         let stream = Stream::open_lowest_priority(context, device)?;
         let event = stream.blocking_event()?;
@@ -536,6 +566,7 @@ impl RankWorker {
             geometry,
             layout,
             part: None,
+            row_resolver,
             copy_gate,
             stream,
             event,
@@ -557,6 +588,7 @@ impl RankWorker {
                     self.rank,
                     &self.geometry,
                     &self.layout,
+                    self.row_resolver.as_deref(),
                     &self.stream,
                     &self.event,
                     copy_gate,
@@ -565,10 +597,11 @@ impl RankWorker {
                 );
         }
         let batch_limit = copy_batch_limit(job.direction, copy_gate.is_some());
-        expand_with_limit(
+        expand_with_limit_and_resolver(
             &self.geometry,
             &self.layout,
             self.part.as_ref(),
+            self.row_resolver.as_deref(),
             job,
             batch_limit,
             &mut self.descriptors,
@@ -661,6 +694,7 @@ fn serve_jobs<F>(
 }
 
 impl Transfers {
+    #[allow(clippy::too_many_arguments)]
     fn start_parts(
         contexts: &[(usize, i32)],
         geometry: Vec<CacheGeometry>,
@@ -669,6 +703,7 @@ impl Transfers {
         gpu_cubins: &[std::sync::Arc<Vec<u8>>],
         shared_gpu: Option<codec::SharedGpuCodecs>,
         copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+        row_resolver: Option<Arc<dyn super::RowAddressResolver>>,
     ) -> Result<Self> {
         if contexts.is_empty() || contexts.len() != geometry.len() {
             return Err(invalid(format!(
@@ -729,6 +764,7 @@ impl Transfers {
                 .cloned();
             let shared_gpu = shared_gpu.clone();
             let copy_gate = copy_gate.clone();
+            let row_resolver = row_resolver.clone();
             let replies = reply_sender.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("flare-offload-{rank}"))
@@ -743,6 +779,7 @@ impl Transfers {
                         gpu_cubin,
                         shared_gpu,
                         copy_gate,
+                        row_resolver,
                     ) {
                         Ok(mut worker) => {
                             worker.part = part;
@@ -1144,6 +1181,135 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn row_resolver_redirects_virtual_host_snapshot_rows_for_mapped_and_unmapped_transfers() {
+        struct FixedResolver {
+            execution_rows: u32,
+            host_rows: u32,
+            base: u64,
+            row_bytes: usize,
+        }
+        impl super::super::RowAddressResolver for FixedResolver {
+            fn resolve_row_address(&self, row_index: u64) -> flare_selene::Result<Option<u64>> {
+                if row_index < u64::from(self.execution_rows) {
+                    return Ok(None);
+                }
+                let slot = row_index - u64::from(self.execution_rows);
+                if slot >= u64::from(self.host_rows) {
+                    return Err(invalid("virtual row out of range"));
+                }
+                Ok(Some(self.base + slot * self.row_bytes as u64))
+            }
+            fn execution_rows(&self) -> u32 {
+                self.execution_rows
+            }
+            fn host_rows(&self) -> u32 {
+                self.host_rows
+            }
+            fn usable_kv_pages(&self) -> u32 {
+                64
+            }
+            fn row_bytes(&self) -> usize {
+                self.row_bytes
+            }
+        }
+
+        let mut rank = geometry(64, &[("kv", 4096)], 12_288);
+        rank.row_capacity = 20;
+        let ranks = [rank];
+        let layout = Layout::new(&ranks).unwrap();
+        let resolver = FixedResolver {
+            execution_rows: 10,
+            host_rows: 10,
+            base: 0x7_0000_0000,
+            row_bytes: 12_288,
+        };
+
+        // Execution row (< 10) keeps GPU state_pool address; virtual row (12 = host slot 2)
+        // resolves to the pinned host UVA address for both Out and In directions.
+        for (slot_id, expected_row_addr) in [
+            (3u32, ranks[0].row.unit_address(3)),
+            (12u32, 0x7_0000_0000 + 2 * 12_288),
+        ] {
+            let job = Job {
+                codec: None,
+                replication: Default::default(),
+                id: JobId(7),
+                window: 0,
+                direction: Direction::Out,
+                pages: vec![(PageId(4), 0x10000)],
+                row: Some((StateSlotId(slot_id), vec![0x30000])),
+            };
+            let mut descriptors = Vec::new();
+            expand_with_limit_and_resolver(
+                &ranks[0],
+                &layout.ranks[0],
+                None,
+                Some(&resolver),
+                &job,
+                BATCH_BYTES,
+                &mut descriptors,
+            )
+            .unwrap();
+            assert_eq!(descriptors.len(), 2);
+            assert_eq!(descriptors[0].source, ranks[0].planes[0].unit_address(4));
+            assert_eq!(descriptors[1].source, expected_row_addr);
+            assert_eq!(descriptors[1].bytes, 12_288);
+        }
+
+        // Mapped RankPart pieces slice the resolved virtual row address across slab slots.
+        let pool = SlabPool::new(layout.page_record_bytes, 8, 0).unwrap();
+        let host = pool.slot_address(flare_selene::slab::Slot(0));
+        let parts = pool.registered_parts(&layout, 0x9000_0000);
+        let mapped_job = Job {
+            codec: None,
+            replication: Default::default(),
+            id: JobId(8),
+            window: 0,
+            direction: Direction::In,
+            pages: vec![(PageId(2), host)],
+            row: Some((
+                StateSlotId(15),
+                (1..=3).map(|i| host + i * 4096).collect(),
+            )),
+        };
+        let mut mapped_desc = Vec::new();
+        expand_with_limit_and_resolver(
+            &ranks[0],
+            &layout.ranks[0],
+            Some(&parts[0]),
+            Some(&resolver),
+            &mapped_job,
+            BATCH_BYTES,
+            &mut mapped_desc,
+        )
+        .unwrap();
+        assert_eq!(mapped_desc.len(), 4);
+        let expected_base = 0x7_0000_0000 + 5 * 12_288;
+        for (piece, desc) in mapped_desc[1..].iter().enumerate() {
+            assert_eq!(desc.destination, expected_base + piece as u64 * 4096);
+            assert_eq!(desc.bytes, 4096);
+        }
+
+        // Row outside row_capacity fails closed.
+        let bad_job = Job {
+            row: Some((StateSlotId(20), vec![0x30000])),
+            ..mapped_job
+        };
+        assert!(
+            expand_with_limit_and_resolver(
+                &ranks[0],
+                &layout.ranks[0],
+                None,
+                Some(&resolver),
+                &bad_job,
+                BATCH_BYTES,
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2968,6 +3134,7 @@ pub(crate) struct Copiers {
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     shared_gpu: codec::SharedGpuCodecs,
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    row_resolver: Option<Arc<dyn super::RowAddressResolver>>,
 }
 
 impl Copiers {
@@ -2980,10 +3147,19 @@ impl Copiers {
         gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
         copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     ) -> Self {
+        Self::with_gate_and_row_resolver(gpu_cubins, copy_gate, None)
+    }
+
+    pub(crate) fn with_gate_and_row_resolver(
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+        row_resolver: Option<Arc<dyn super::RowAddressResolver>>,
+    ) -> Self {
         Self {
             gpu_cubins,
             shared_gpu: Default::default(),
             copy_gate,
+            row_resolver,
         }
     }
 
@@ -3006,6 +3182,7 @@ impl Copiers {
             &self.gpu_cubins,
             Some(self.shared_gpu.clone()),
             self.copy_gate.clone(),
+            self.row_resolver.clone(),
         )
     }
 }

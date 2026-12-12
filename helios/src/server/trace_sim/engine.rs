@@ -7,11 +7,13 @@
 //! `RequestScheduler`, `DpRouter`, `decide_dp_ep_wave`, `SplitDepthController`, and
 //! `DpEpSplitWorldController` on CPU.
 
-use std::collections::{HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::cache::Fence;
+use crate::cache::{Fence, PrefixKey};
 use crate::execution::dp_ep::{
     decide_dp_ep_wave, DecodeProposal, DpEpCatalog, DpEpRankAction, DpEpRankProposal,
     DpEpSplitMidpointBid, DpEpSplitRankOutcome, DpEpSplitWorldController, DpEpWaveDecision,
@@ -19,13 +21,14 @@ use crate::execution::dp_ep::{
 };
 use crate::execution::{CompletionRecord, ExecutionTiming, GraphKind, TokenVector};
 use crate::scheduler::{
-    PolicyConfig, RequestHandle, RequestPhase, RequestScheduler, RequestSpec, ScheduledPlan,
-    SchedulerCapabilities, SchedulerLimits,
+    InboundRequest, PolicyConfig, RequestHandle, RequestPhase, RequestScheduler, RequestSpec,
+    ScheduledPlan, SchedulerCapabilities, SchedulerLimits,
 };
 use crate::server::split_speculative::{
     SplitDepthController, SplitLaneInput, SplitLaneOutcome,
 };
 use crate::Result;
+use flare_selene::PublishedCheckpoint;
 
 use super::input::PreparedTrace;
 use super::metrics::{
@@ -79,6 +82,234 @@ pub struct SimConfig {
     pub cold_churn_period_s: f64,
     /// Whether cold-churn salting invalidates the full prompt (`Full`) or only user turns (`User`).
     pub cold_churn_scope: ColdChurnScope,
+    /// Per-rank host-DRAM KV-page offload capacity in GiB (`0.0` = disabled).
+    pub host_kv_gib: f64,
+    /// When true and `host_kv_gib > 0.0`, pool all ranks' host-DRAM KV budgets into one
+    /// cross-rank shared host KV store (Stage B model) instead of independent per-rank pools.
+    pub host_kv_shared: bool,
+}
+
+/// Calibrated per-rank KV page byte size for DeepSeek-V4.1-Flash (111.25 KiB / 128-token page).
+const SIM_HOST_KV_PAGE_BYTES: u64 = 113_920;
+/// Calibrated per-rank continuation state-snapshot row byte size (~3.04 MiB).
+const SIM_HOST_KV_ROW_BYTES: u64 = 3_187_712;
+/// Fixed CUDA stream/event setup latency per host-DRAM KV restore (150 us).
+const SIM_HOST_KV_SETUP_NS: u64 = 150_000;
+/// Conservative effective pinned PCIe Gen5 x16 H2D throughput under concurrent compute (40 GB/s).
+const SIM_HOST_KV_PCIE_BPS: f64 = 40.0e9;
+
+#[derive(Clone, Debug)]
+struct HostKvEntry {
+    bucket: [u8; 16],
+    consumed_tokens: u64,
+    parent: Option<PrefixKey>,
+    delta_pages: u64,
+    children: usize,
+    last_touch: u64,
+}
+
+/// Parent-linked delta host-DRAM KV-page retention pool modeled on `flare-selene::MemoryStore`.
+struct SimHostKvPool {
+    capacity_pages: u64,
+    used_pages: u64,
+    touch_seq: u64,
+    entries: HashMap<PrefixKey, HostKvEntry>,
+    buckets: HashMap<[u8; 16], Vec<PrefixKey>>,
+    leaves: BTreeSet<(u64, PrefixKey)>,
+    stored: u64,
+    evictions: u64,
+    restores: u64,
+    reused_tokens: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl SimHostKvPool {
+    fn new(capacity_pages: u64) -> Self {
+        Self {
+            capacity_pages,
+            used_pages: 0,
+            touch_seq: 0,
+            entries: HashMap::new(),
+            buckets: HashMap::new(),
+            leaves: BTreeSet::new(),
+            stored: 0,
+            evictions: 0,
+            restores: 0,
+            reused_tokens: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+        }
+    }
+
+    fn touch(&mut self, key: PrefixKey) {
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        let seq = self.touch_seq;
+        let mut cursor = Some(key);
+        while let Some(k) = cursor {
+            let Some(entry) = self.entries.get_mut(&k) else {
+                break;
+            };
+            let old_touch = entry.last_touch;
+            if entry.children == 0 {
+                self.leaves.remove(&(old_touch, k));
+                self.leaves.insert((seq, k));
+            }
+            entry.last_touch = seq;
+            cursor = entry.parent;
+        }
+    }
+
+    fn evict_one_leaf(&mut self) -> bool {
+        let Some((_touch, key)) = self.leaves.pop_first() else {
+            return false;
+        };
+        let Some(entry) = self.entries.remove(&key) else {
+            return false;
+        };
+        self.used_pages = self.used_pages.saturating_sub(entry.delta_pages);
+        self.evictions = self.evictions.saturating_add(1);
+        if let Some(bucket_keys) = self.buckets.get_mut(&entry.bucket) {
+            bucket_keys.retain(|&k| k != key);
+            if bucket_keys.is_empty() {
+                self.buckets.remove(&entry.bucket);
+            }
+        }
+        if let Some(parent_key) = entry.parent
+            && let Some(parent) = self.entries.get_mut(&parent_key)
+        {
+            parent.children = parent.children.saturating_sub(1);
+            if parent.children == 0 {
+                self.leaves.insert((parent.last_touch, parent_key));
+            }
+        }
+        true
+    }
+
+    fn publish(&mut self, ckpt: &PublishedCheckpoint, page_tokens: u64) {
+        if self.capacity_pages == 0 || page_tokens == 0 {
+            return;
+        }
+        if self.entries.contains_key(&ckpt.key) {
+            self.touch(ckpt.key);
+            return;
+        }
+        let parent = ckpt
+            .ancestors
+            .iter()
+            .copied()
+            .find(|anc| self.entries.contains_key(anc));
+        let total_pages = ckpt.key.consumed_tokens / page_tokens;
+        let parent_pages = parent.map_or(0, |p| p.consumed_tokens / page_tokens);
+        let delta_pages = total_pages.saturating_sub(parent_pages);
+        if delta_pages > self.capacity_pages {
+            return;
+        }
+        // Protect chosen parent chain from self-eviction while making room.
+        if let Some(p) = parent {
+            self.touch(p);
+        }
+        while self.used_pages.saturating_add(delta_pages) > self.capacity_pages {
+            // Avoid evicting the chosen parent itself.
+            if let Some(&(_, candidate)) = self.leaves.first()
+                && parent == Some(candidate)
+            {
+                break;
+            }
+            if !self.evict_one_leaf() {
+                break;
+            }
+        }
+        if self.used_pages.saturating_add(delta_pages) > self.capacity_pages {
+            return;
+        }
+        if let Some(parent_key) = parent
+            && let Some(p_entry) = self.entries.get_mut(&parent_key)
+        {
+            if p_entry.children == 0 {
+                self.leaves.remove(&(p_entry.last_touch, parent_key));
+            }
+            p_entry.children += 1;
+        }
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        let seq = self.touch_seq;
+        self.entries.insert(
+            ckpt.key,
+            HostKvEntry {
+                bucket: ckpt.bucket,
+                consumed_tokens: ckpt.key.consumed_tokens,
+                parent,
+                delta_pages,
+                children: 0,
+                last_touch: seq,
+            },
+        );
+        self.buckets.entry(ckpt.bucket).or_default().push(ckpt.key);
+        self.leaves.insert((seq, ckpt.key));
+        self.used_pages = self.used_pages.saturating_add(delta_pages);
+        self.stored = self.stored.saturating_add(1);
+        self.bytes_out = self
+            .bytes_out
+            .saturating_add(delta_pages.saturating_mul(SIM_HOST_KV_PAGE_BYTES) + SIM_HOST_KV_ROW_BYTES);
+    }
+
+    fn lookup(
+        &mut self,
+        history: &dyn flare_selene::History,
+        resident_tokens: u64,
+        page_tokens: u64,
+    ) -> Option<(PrefixKey, u64, usize)> {
+        if self.entries.is_empty() || page_tokens == 0 {
+            return None;
+        }
+        let block = flare_selene::HASH_BLOCK_TOKENS as u64;
+        let prompt_tokens = history.token_count();
+        let root = history.key_at(0)?;
+        let mut best: Option<(PrefixKey, u64)> = None;
+        let probes = history
+            .aligned_boundaries()
+            .iter()
+            .rev()
+            .filter(|b| b.consumed_tokens <= prompt_tokens)
+            .chain(std::iter::once(&root))
+            .take_while(|b| b.consumed_tokens.saturating_add(block) > resident_tokens);
+        for boundary in probes {
+            if let Some(keys) = self.buckets.get(&boundary.digest) {
+                for &key in keys {
+                    if let Some(entry) = self.entries.get(&key)
+                        && entry.consumed_tokens > resident_tokens
+                        && entry.consumed_tokens <= prompt_tokens
+                        && best.is_none_or(|(_, best_c)| entry.consumed_tokens > best_c)
+                        && history.key_at(entry.consumed_tokens) == Some(key)
+                    {
+                        best = Some((key, entry.consumed_tokens));
+                    }
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        let (key, consumed_tokens) = best?;
+        self.touch(key);
+        let delta_pages = (consumed_tokens / page_tokens)
+            .saturating_sub(resident_tokens / page_tokens) as usize;
+        Some((key, consumed_tokens, delta_pages))
+    }
+
+    fn record_restore(&mut self, delta_pages: usize, reused_tokens: u64) {
+        self.restores = self.restores.saturating_add(1);
+        self.reused_tokens = self.reused_tokens.saturating_add(reused_tokens);
+        self.bytes_in = self.bytes_in.saturating_add(
+            (delta_pages as u64).saturating_mul(SIM_HOST_KV_PAGE_BYTES) + SIM_HOST_KV_ROW_BYTES,
+        );
+    }
+}
+
+fn estimate_host_restore_ns(delta_pages: usize) -> u64 {
+    let bytes =
+        (delta_pages as u64).saturating_mul(SIM_HOST_KV_PAGE_BYTES) + SIM_HOST_KV_ROW_BYTES;
+    SIM_HOST_KV_SETUP_NS.saturating_add(((bytes as f64) / SIM_HOST_KV_PCIE_BPS * 1e9) as u64)
 }
 
 /// Fast deterministic xorshift64* PRNG for speculative draft confidences & acceptance.
@@ -150,9 +381,14 @@ struct RankState {
     /// Tracks whether this rank already has an in-flight cold shared-head pioneer.
     cold_head_pioneer_handle: Option<RequestHandle>,
     shared_head_cached: bool,
+    /// Optional host-DRAM KV-page offload pool (per-rank in Stage A, shared across ranks in Stage B).
+    host_kv: Option<Rc<RefCell<SimHostKvPool>>>,
+    /// Pending async PCIe H2D host-KV restores (`(key, ready_at_ns)`).
+    inflight_restores: Vec<(PrefixKey, u64)>,
 }
 
 impl RankState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         rank: usize,
         profile: &HardwareProfile,
@@ -161,6 +397,7 @@ impl RankState {
         kv_pages: u32,
         snapshots: u32,
         host_snapshot_rows: Option<u32>,
+        host_kv: Option<Rc<RefCell<SimHostKvPool>>>,
     ) -> Result<Self> {
         let host_overflow_rows = host_snapshot_rows.filter(|&n| n > 0);
         // Mirror `HostSnapshotPlan::plan`: shrink carved transfer rows from `MAX_TRANSFER_ROWS`
@@ -262,7 +499,9 @@ impl RankState {
             core_parameters: Vec::new(),
         };
 
-        let mut scheduler = RequestScheduler::new([rank as u8; 32], limits, capabilities)?;
+        // All DP-EP ranks serve the same model core and share one model identity, so
+        // prefix keys and bucket digests match across ranks in shared host KV pools.
+        let mut scheduler = RequestScheduler::new([0x42u8; 32], limits, capabilities)?;
         scheduler.graph_durations(&duration_graphs)?;
         scheduler.configure_policy(PolicyConfig::default())?;
         if use_aliases && profile.snapshot_alias_pages > 0 && effective_snapshots > 0 {
@@ -317,6 +556,10 @@ impl RankState {
         if !packed_prefills.is_empty() {
             scheduler.packed_prefill_graphs(&packed_prefills)?;
         }
+        if host_kv.is_some() {
+            scheduler.enable_publications();
+            scheduler.enable_evictions();
+        }
 
         Ok(Self {
             rank,
@@ -331,6 +574,8 @@ impl RankState {
             decode_wait_waves: 0,
             cold_head_pioneer_handle: None,
             shared_head_cached: false,
+            host_kv,
+            inflight_restores: Vec::new(),
         })
     }
 
@@ -393,8 +638,24 @@ fn build_turn_prompt(
     prompt
 }
 
+fn drain_rank_host_kv(r: &mut RankState, page_tokens: u64) {
+    let Some(pool) = r.host_kv.as_ref() else {
+        return;
+    };
+    let mut pool = pool.borrow_mut();
+    let _ = r.scheduler.take_evictions();
+    let _ = r.scheduler.take_evictions_lost();
+    for key in r.scheduler.take_reused() {
+        pool.touch(key);
+    }
+    for pub_ckpt in r.scheduler.take_publications() {
+        pool.publish(&pub_ckpt, page_tokens);
+    }
+}
+
 fn snapshot_fleet_cache(ranks: &[RankState]) -> FleetCacheSnapshot {
     let mut snap = FleetCacheSnapshot::default();
+    let mut seen_pools: Vec<*const RefCell<SimHostKvPool>> = Vec::new();
     for r in ranks {
         let s = r.scheduler.stats();
         let cap = r.kv_pages as usize;
@@ -411,6 +672,25 @@ fn snapshot_fleet_cache(ranks: &[RankState]) -> FleetCacheSnapshot {
         snap.cache_lookups += s.cache_lookups;
         snap.cache_hits += s.cache_hits;
         snap.reused_tokens += s.reused_tokens;
+        if let Some(pool) = r.host_kv.as_ref() {
+            let ptr = Rc::as_ptr(pool);
+            if !seen_pools.contains(&ptr) {
+                seen_pools.push(ptr);
+                let p = pool.borrow();
+                snap.host_kv_capacity_pages = snap
+                    .host_kv_capacity_pages
+                    .saturating_add(p.capacity_pages);
+                snap.host_kv_used_pages = snap.host_kv_used_pages.saturating_add(p.used_pages);
+                snap.host_kv_records = snap.host_kv_records.saturating_add(p.entries.len());
+                snap.host_kv_stored = snap.host_kv_stored.saturating_add(p.stored);
+                snap.host_kv_evictions = snap.host_kv_evictions.saturating_add(p.evictions);
+                snap.host_kv_restores = snap.host_kv_restores.saturating_add(p.restores);
+                snap.host_kv_reused_tokens =
+                    snap.host_kv_reused_tokens.saturating_add(p.reused_tokens);
+                snap.host_kv_bytes_in = snap.host_kv_bytes_in.saturating_add(p.bytes_in);
+                snap.host_kv_bytes_out = snap.host_kv_bytes_out.saturating_add(p.bytes_out);
+            }
+        }
     }
     snap.kv_free_pct = if snap.kv_capacity_pages > 0 {
         (snap.kv_free_pages as f64) * 100.0 / (snap.kv_capacity_pages as f64)
@@ -786,9 +1066,28 @@ pub fn run_simulation(
     )?;
     let world_size = profile.world_size;
     let max_active_per_rank = profile.max_active_per_rank;
+    let per_rank_host_kv_pages = if cfg.host_kv_gib > 0.0 {
+        ((cfg.host_kv_gib * ((1u64 << 30) as f64)) / (SIM_HOST_KV_PAGE_BYTES as f64)).floor() as u64
+    } else {
+        0
+    };
+    let shared_host_kv = (per_rank_host_kv_pages > 0 && cfg.host_kv_shared).then(|| {
+        Rc::new(RefCell::new(SimHostKvPool::new(
+            per_rank_host_kv_pages.saturating_mul(world_size as u64),
+        )))
+    });
 
     let mut ranks: Vec<RankState> = (0..world_size)
         .map(|r| {
+            let host_kv = if let Some(shared) = shared_host_kv.as_ref() {
+                Some(Rc::clone(shared))
+            } else if per_rank_host_kv_pages > 0 {
+                Some(Rc::new(RefCell::new(SimHostKvPool::new(
+                    per_rank_host_kv_pages,
+                ))))
+            } else {
+                None
+            };
             RankState::new(
                 r,
                 &profile,
@@ -797,6 +1096,7 @@ pub fn run_simulation(
                 profile.kv_pages_per_rank[r],
                 profile.snapshots_per_rank,
                 cfg.host_snapshot_rows_override,
+                host_kv,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1039,10 +1339,42 @@ pub fn run_simulation(
             });
         }
 
-        // 3. Admit pending turns into each rank's live RequestScheduler (respecting
-        //    cold shared-head coalescing when enabled).
+        // 3. Complete ready async host-KV restores, then admit pending turns into each
+        //    rank's live RequestScheduler (respecting cold shared-head coalescing and
+        //    host-DRAM KV-page offload when enabled).
+        let page_tokens = profile.page_tokens as u64;
         for r in &mut ranks {
             r.scheduler.advance_to(now_ns)?;
+            if !r.inflight_restores.is_empty() {
+                let mut still_running = Vec::with_capacity(r.inflight_restores.len());
+                let mut completed_keys = Vec::new();
+                for (key, ready_at) in r.inflight_restores.drain(..) {
+                    if ready_at <= now_ns {
+                        completed_keys.push(key);
+                    } else {
+                        still_running.push((key, ready_at));
+                    }
+                }
+                r.inflight_restores = still_running;
+                for key in completed_keys {
+                    let requeued = r.scheduler.finish_inbound(key, true)?;
+                    for handle in requeued.into_iter().rev() {
+                        if let Some(meta) = r.live.remove(&handle) {
+                            r.pending.push_front(PendingTurn {
+                                lane: meta.lane,
+                                trace_idx: meta.trace_idx,
+                                turn_pos: meta.turn_pos,
+                                is_opening_turn: meta.is_opening_turn,
+                                is_cold_churn: meta.is_cold_churn,
+                                session_salt: meta.session_salt,
+                                in_window: meta.in_window,
+                                started_ns: meta.started_ns,
+                                _load_guard: meta._load_guard,
+                            });
+                        }
+                    }
+                }
+            }
             let mut deferred = VecDeque::new();
             while let Some(pt) = r.pending.pop_front() {
                 let trace = &traces[pt.trace_idx];
@@ -1077,12 +1409,66 @@ pub fn run_simulation(
                 };
 
                 let reused_before = r.scheduler.stats().reused_tokens;
-                match r.scheduler.admit(spec) {
-                    Ok(handle) => {
+                let admit_result: Result<(RequestHandle, Option<u64>)> = if let Some(pool) = r.host_kv.as_ref() {
+                    match r.scheduler.plan_admission(&spec) {
+                        Err(err) => Err(err),
+                        Ok(plan) => {
+                            let resident = plan.resident_tokens();
+                            let host_hit = if resident < plan.history().token_count() {
+                                pool.borrow_mut().lookup(plan.history(), resident, page_tokens)
+                            } else {
+                                None
+                            };
+                            let profitable_hit = host_hit.and_then(|(key, consumed, delta_pages)| {
+                                let restore_ns = estimate_host_restore_ns(delta_pages);
+                                let restore_s = (restore_ns as f64) / 1e9;
+                                let missing_tokens = consumed.saturating_sub(resident);
+                                let saved_ns = profile.prefill_gpu_ns(
+                                    missing_tokens as usize,
+                                    1,
+                                    resident as usize,
+                                    false,
+                                );
+                                let saved_s = (saved_ns as f64) / 1e9;
+                                flare_selene::worth_restore(restore_s, saved_s)
+                                    .then_some((key, consumed, delta_pages, restore_ns))
+                            });
+                            if let Some((key, consumed, delta_pages, restore_ns)) = profitable_hit {
+                                let inbound = InboundRequest {
+                                    key,
+                                    consumed_tokens: consumed,
+                                    pages: delta_pages,
+                                };
+                                match r.scheduler.admit_planned(spec.clone(), plan, Some(inbound)) {
+                                    Ok(admitted) => {
+                                        if admitted.ticket.is_some() {
+                                            r.inflight_restores
+                                                .push((key, now_ns.saturating_add(restore_ns)));
+                                            pool.borrow_mut().record_restore(
+                                                delta_pages,
+                                                consumed.saturating_sub(resident),
+                                            );
+                                        }
+                                        Ok((admitted.handle, Some(consumed)))
+                                    }
+                                    Err(_) => r.scheduler.admit(spec).map(|h| (h, None)),
+                                }
+                            } else {
+                                r.scheduler
+                                    .admit_planned(spec, plan, None)
+                                    .map(|a| (a.handle, None))
+                            }
+                        }
+                    }
+                } else {
+                    r.scheduler.admit(spec).map(|h| (h, None))
+                };
+                match admit_result {
+                    Ok((handle, inbound_consumed)) => {
                         let reused_after = r.scheduler.stats().reused_tokens;
-                        let cached_tokens =
-                            (reused_after.saturating_sub(reused_before) as usize)
-                                .min(turn.prompt_tokens);
+                        let resident_reused = reused_after.saturating_sub(reused_before);
+                        let cached_tokens = (inbound_consumed.unwrap_or(resident_reused) as usize)
+                            .min(turn.prompt_tokens);
                         if cfg.enable_coalesce
                             && trace.shared_head
                             && trace.session_boundary > 0
@@ -1166,6 +1552,7 @@ pub fn run_simulation(
                     let timing = make_timing(r.rank, dur_ns, dur_ns);
                     r.scheduler.complete(fence, &recs, timing)?;
                     if kind == GraphKind::Snapshot {
+                        drain_rank_host_kv(r, page_tokens);
                         for lane in &plan.lanes {
                             if let Some(meta) = r.live.get(&lane.request) {
                                 let tr = &traces[meta.trace_idx];
@@ -1243,6 +1630,7 @@ pub fn run_simulation(
                 .collect();
             for handle in finished_handles {
                 let _ckpt = r.scheduler.finish(handle)?;
+                drain_rank_host_kv(r, page_tokens);
                 if r.cold_head_pioneer_handle == Some(handle) {
                     r.cold_head_pioneer_handle = None;
                 }
@@ -1340,12 +1728,20 @@ pub fn run_simulation(
         let decision = decide_dp_ep_wave(&catalog, &proposals, false);
 
         if matches!(decision, DpEpWaveDecision::Idle | DpEpWaveDecision::Stop) {
-            // Advance simulated clock to next ready client lane arrival if any exist.
-            let next_arrival = client_lanes
+            // Advance simulated clock to next ready client lane arrival or completing host restore.
+            let next_lane_arrival = client_lanes
                 .iter()
                 .filter(|c| !c.in_flight && (in_window || !c.done_warm))
                 .map(|c| c.ready_at_ns)
                 .min();
+            let next_restore_ready = ranks
+                .iter()
+                .flat_map(|r| r.inflight_restores.iter().map(|&(_, ready)| ready))
+                .min();
+            let next_arrival = match (next_lane_arrival, next_restore_ready) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             match next_arrival {
                 Some(t) if t > now_ns => {
                     now_ns = if in_window {
@@ -1938,7 +2334,10 @@ pub fn run_simulation(
         } else if in_window && now_ns >= next_window_sample_ns {
             let snap = snapshot_fleet_cache(&ranks);
             let dt_s = ((now_ns.saturating_sub(last_window_sample_ns)) as f64 / 1e9).max(1e-6);
-            let slice = &window_turns[last_window_turn_idx..];
+            let slice: Vec<&TurnRecord> = window_turns[last_window_turn_idx..]
+                .iter()
+                .filter(|t| !t.over_window)
+                .collect();
             let pf_toks: u64 = slice.iter().map(|t| t.uncached_tokens as u64).sum();
             let gen_toks: u64 = slice.iter().map(|t| t.output_tokens as u64).sum();
             let mut ttfts: Vec<f64> = slice.iter().map(|t| t.ttft_ms).collect();
@@ -1980,33 +2379,38 @@ pub fn run_simulation(
 
     let cache_at_close = snapshot_fleet_cache(&ranks);
     if in_window && (now_ns > last_window_sample_ns || window_turns.len() > last_window_turn_idx) {
-        let dt_s = ((now_ns.saturating_sub(last_window_sample_ns)) as f64 / 1e9).max(1e-6);
-        let slice = &window_turns[last_window_turn_idx..];
-        let pf_toks: u64 = slice.iter().map(|t| t.uncached_tokens as u64).sum();
-        let gen_toks: u64 = slice.iter().map(|t| t.output_tokens as u64).sum();
-        let mut ttfts: Vec<f64> = slice.iter().map(|t| t.ttft_ms).collect();
-        let backing_pct = if cache_at_close.kv_capacity_pages > 0 {
-            (cache_at_close.snapshot_backing_pages as f64) * 100.0
-                / (cache_at_close.kv_capacity_pages as f64)
-        } else {
-            0.0
-        };
-        window_minutes.push(WarmMinuteSample {
-            minute: window_minutes.len() + 1,
-            elapsed_s: (now_ns.saturating_sub(window_open_ns) as f64) / 1e9,
-            prefill_tok_s: (pf_toks as f64) / dt_s,
-            gen_tok_s: (gen_toks as f64) / dt_s,
-            turns_completed: slice.len(),
-            ttft_p50_ms: percentile(&mut ttfts, 0.50),
-            ttft_p95_ms: percentile(&mut ttfts, 0.95),
-            active_lanes: ranks.iter().map(|r| r.live.len()).sum(),
-            pending_lanes: ranks.iter().map(|r| r.pending.len()).sum(),
-            kv_free_pct: cache_at_close.kv_free_pct,
-            snapshot_backing_pct: backing_pct,
-            evictions_delta: cache_at_close
-                .snapshot_evictions
-                .saturating_sub(last_window_evictions),
-        });
+        let slice: Vec<&TurnRecord> = window_turns[last_window_turn_idx..]
+            .iter()
+            .filter(|t| !t.over_window)
+            .collect();
+        if !slice.is_empty() {
+            let dt_s = ((now_ns.saturating_sub(last_window_sample_ns)) as f64 / 1e9).max(1e-6);
+            let pf_toks: u64 = slice.iter().map(|t| t.uncached_tokens as u64).sum();
+            let gen_toks: u64 = slice.iter().map(|t| t.output_tokens as u64).sum();
+            let mut ttfts: Vec<f64> = slice.iter().map(|t| t.ttft_ms).collect();
+            let backing_pct = if cache_at_close.kv_capacity_pages > 0 {
+                (cache_at_close.snapshot_backing_pages as f64) * 100.0
+                    / (cache_at_close.kv_capacity_pages as f64)
+            } else {
+                0.0
+            };
+            window_minutes.push(WarmMinuteSample {
+                minute: window_minutes.len() + 1,
+                elapsed_s: (now_ns.saturating_sub(window_open_ns) as f64) / 1e9,
+                prefill_tok_s: (pf_toks as f64) / dt_s,
+                gen_tok_s: (gen_toks as f64) / dt_s,
+                turns_completed: slice.len(),
+                ttft_p50_ms: percentile(&mut ttfts, 0.50),
+                ttft_p95_ms: percentile(&mut ttfts, 0.95),
+                active_lanes: ranks.iter().map(|r| r.live.len()).sum(),
+                pending_lanes: ranks.iter().map(|r| r.pending.len()).sum(),
+                kv_free_pct: cache_at_close.kv_free_pct,
+                snapshot_backing_pct: backing_pct,
+                evictions_delta: cache_at_close
+                    .snapshot_evictions
+                    .saturating_sub(last_window_evictions),
+            });
+        }
     }
     let warm_wall_s = (window_open_ns as f64) / 1e9;
     let actual_window_s = if in_window {
@@ -2043,6 +2447,8 @@ pub fn run_simulation(
         split_spec_enabled: cfg.enable_split_spec,
         narrow_enabled: cfg.enable_narrow,
         coalesce_enabled: cfg.enable_coalesce,
+        host_kv_gib_per_rank: cfg.host_kv_gib,
+        host_kv_shared: cfg.host_kv_shared,
         wall_compute_ms: wall_t0.elapsed().as_secs_f64() * 1_000.0,
         boot_cache,
         warm: warm_summary,

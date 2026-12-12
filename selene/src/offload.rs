@@ -567,6 +567,23 @@ impl Binding {
             .is_some_and(|prepared| !prepared.shards.is_empty())
     }
 
+    /// Whether this prepared store uses a remote prefix-cache pool.
+    pub fn has_pool(&self) -> bool {
+        self.shared
+            .lock()
+            .as_ref()
+            .is_some_and(|prepared| prepared.pool.is_some() || prepared.pool_joined)
+    }
+
+    /// Number of cache-geometry ranks covered by this prepared store, or `None`
+    /// once its resources have already been taken.
+    pub fn geometry_ranks(&self) -> Option<usize> {
+        self.shared
+            .lock()
+            .as_ref()
+            .map(|prepared| prepared.geometry.len())
+    }
+
     /// Whether this prepared store can serve ranks running in separate processes:
     /// either mirrored disk shards or a joined multi-host pool-only client with
     /// the exact expected number of peer ranks.
@@ -1087,6 +1104,7 @@ fn host_memory_bytes() -> Result<(u64, u64)> {
 pub struct Startup {
     pool: Option<pool::PreparedPool>,
     shared: Option<std::sync::Arc<Shared>>,
+    per_rank: Vec<std::sync::Arc<Shared>>,
 }
 impl Startup {
     pub fn start_pool(
@@ -1122,10 +1140,59 @@ impl Startup {
             store.pool = Some(pool);
         }
         let summary = preparation.summary();
+        self.per_rank.clear();
         self.shared = preparation.into_shared();
         Ok(summary)
     }
+    /// Attach one independent prepared local store per rank (used by DP-EP, where
+    /// every rank owns an independent KV pool and host retention index).
+    pub fn attach_per_rank(&mut self, preparations: Vec<Preparation>) -> Result<String> {
+        if self.pool.is_some() {
+            return Err(
+                "remote prefix-cache pools are not supported with per-rank independent stores"
+                    .into(),
+            );
+        }
+        self.shared.take();
+        self.per_rank.clear();
+        if preparations.is_empty() {
+            return Ok("disabled".to_owned());
+        }
+        let mut summaries = Vec::with_capacity(preparations.len());
+        let mut stores = Vec::with_capacity(preparations.len());
+        for preparation in preparations {
+            summaries.push(preparation.summary());
+            if let Some(shared) = preparation.into_shared() {
+                stores.push(shared);
+            }
+        }
+        if stores.is_empty() {
+            return Ok(summaries.into_iter().next().unwrap_or_else(|| "disabled".to_owned()));
+        }
+        if stores.len() != summaries.len() {
+            return Err(format!(
+                "inconsistent per-rank host prefix cache preparation: {} of {} ranks prepared a store",
+                stores.len(),
+                summaries.len()
+            )
+            .into());
+        }
+        let rank_count = stores.len();
+        self.per_rank = stores;
+        let first = &summaries[0];
+        if summaries.iter().all(|s| s == first) {
+            Ok(format!("{rank_count} independent ranks × {first}"))
+        } else {
+            Ok(format!("{rank_count} independent ranks ({first})"))
+        }
+    }
+    pub fn is_per_rank(&self) -> bool {
+        !self.per_rank.is_empty()
+    }
     pub fn binding(&self, rank: usize) -> Option<Binding> {
+        if let Some(shared) = self.per_rank.get(rank) {
+            return Some(Binding::new(shared.clone(), rank));
+        }
         self.shared
             .as_ref()
             .map(|shared| Binding::new(shared.clone(), rank))
@@ -1135,6 +1202,7 @@ impl Startup {
     }
     pub fn reset(&mut self) {
         self.shared.take();
+        self.per_rank.clear();
         self.pool.take();
     }
 }
