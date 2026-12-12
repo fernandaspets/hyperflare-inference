@@ -496,7 +496,7 @@ fn headroom_reserves_the_next_decode_step_of_running_requests() {
         let h = history(1);
         let a = publish(&mut s, &h, None, 64, &[7], 0);
         // The request reserved two pages; one more is needed for its next rounds.
-        let spare: Vec<_> = s.free_pages.iter().copied().collect();
+        let spare: Vec<_> = s.free_pages.iter().collect();
         for page in spare.into_iter().skip(free) {
             s.free_pages.remove(&page);
         }

@@ -3003,3 +3003,333 @@ fn bench_continuous_cold_churn_rungs() {
         let _ = shared_id;
     }
 }
+
+#[test]
+fn evictable_and_page_leaf_indexes_match_linear_scan_under_random_churn() {
+    const PAGE_TOKENS: usize = 64;
+    let mut cache = PrefixCheckpointCache::new([7; 32], 256, 64, PAGE_TOKENS).unwrap();
+    let mut free_pages: BTreeSet<PageId> = (0..256).map(PageId).collect();
+    let mut free_snaps: BTreeSet<SnapshotId> = (0..64).map(SnapshotId).collect();
+    let mut live: Vec<(CheckpointId, PrefixHistory, u64)> = Vec::new();
+    let mut pinned: Vec<CheckpointId> = Vec::new();
+    let mut seed = 0x51a7_cace_9e37_79b9u64;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut epoch = 1u64;
+    let mut fence = 1u64;
+    let mut tok_salt = 10_000u32;
+
+    for step in 0..800usize {
+        let op = next_u64() % 10;
+        match op {
+            0..=3 => {
+                // Publish a new root or child checkpoint (mix of 0-page and multi-page,
+                // ready immediately and ready behind a future fence, Anchor and Endpoint).
+                let parent_idx = if !live.is_empty() && (next_u64() % 3 != 0) {
+                    Some((next_u64() as usize) % live.len())
+                } else {
+                    None
+                };
+                let want_pages = match next_u64() % 4 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    _ => 3,
+                };
+                if free_snaps.is_empty() || free_pages.len() < want_pages {
+                    continue;
+                }
+                let (parent_id, mut hist, base_tokens) = match parent_idx {
+                    Some(idx) => {
+                        let (pid, ref ph, pt) = live[idx];
+                        if cache.checkpoint(pid).is_err() {
+                            live.swap_remove(idx);
+                            continue;
+                        }
+                        if want_pages == 0 && ((pt as usize) % PAGE_TOKENS as usize) + 1 >= PAGE_TOKENS as usize {
+                            continue;
+                        }
+                        (Some(pid), ph.clone(), pt)
+                    }
+                    None => (None, PrefixHistory::new([7; 32]), 0),
+                };
+                let add_tokens = if want_pages == 0 {
+                    1
+                } else {
+                    want_pages * PAGE_TOKENS as usize
+                };
+                tok_salt = tok_salt.wrapping_add(1);
+                let new_tokens = vec![tok_salt; add_tokens];
+                hist.append(&new_tokens, &[]).unwrap();
+                let consumed = base_tokens + add_tokens as u64;
+                let pages: Vec<u32> = (0..want_pages)
+                    .map(|_| free_pages.pop_first().unwrap().0)
+                    .collect();
+                let snap = free_snaps.pop_first().unwrap().0;
+                let ready_after = if next_u64() % 5 == 0 { fence + 1 } else { fence };
+                let role = if next_u64() % 2 == 0 {
+                    RetentionRole::Anchor
+                } else {
+                    RetentionRole::Endpoint
+                };
+                let prop = proposal(parent_id, consumed, &pages, snap, ready_after);
+                match cache.publish_with_retention(&hist, &prop, role, epoch) {
+                    Ok(PublishResult::Created { id, .. }) => {
+                        live.push((id, hist, consumed));
+                        epoch += 1;
+                    }
+                    _ => {
+                        for p in pages {
+                            free_pages.insert(PageId(p));
+                        }
+                        free_snaps.insert(SnapshotId(snap));
+                    }
+                }
+            }
+            4 => {
+                // Touch hit on a random live ready checkpoint (exercises protection tier / epoch updates).
+                if !live.is_empty() {
+                    let idx = (next_u64() as usize) % live.len();
+                    let id = live[idx].0;
+                    if cache.checkpoint(id).is_ok_and(|c| c.ready()) {
+                        let _ = cache.touch_hit(id, epoch);
+                        epoch += 1;
+                    }
+                }
+            }
+            5 => {
+                // Pin a random live ready checkpoint.
+                if !live.is_empty() {
+                    let idx = (next_u64() as usize) % live.len();
+                    let id = live[idx].0;
+                    if cache.checkpoint(id).is_ok_and(|c| c.ready()) && cache.pin(id).is_ok() {
+                        pinned.push(id);
+                    }
+                }
+            }
+            6 => {
+                // Unpin a random pinned checkpoint.
+                if !pinned.is_empty() {
+                    let idx = (next_u64() as usize) % pinned.len();
+                    let id = pinned.swap_remove(idx);
+                    cache.unpin(id).unwrap();
+                }
+            }
+            7 => {
+                // Advance fence and reclaim retired resources.
+                fence += 1;
+                let upd = cache.advance_completed(Fence(fence)).unwrap();
+                free_pages.extend(upd.reusable.pages);
+                free_snaps.extend(upd.reusable.snapshots);
+            }
+            8 => {
+                // Cancel a pending publication if any exist.
+                if let Some(pos) = live
+                    .iter()
+                    .position(|(id, _, _)| cache.checkpoint(*id).is_ok_and(|c| !c.ready()))
+                {
+                    let (id, _, _) = live.swap_remove(pos);
+                    cache.cancel_publication(id).unwrap();
+                }
+            }
+            _ => {
+                // Evict one victim via dedicated page-pressure or regular candidate.
+                let victim = if next_u64() % 2 == 0 {
+                    cache
+                        .eviction_candidate_dedicated_page_pressure(None, false, None, false)
+                        .map(|(id, _)| id)
+                } else {
+                    cache.eviction_candidate(None, false)
+                };
+                if let Some(id) = victim {
+                    cache.evict_checkpoint(id).unwrap();
+                    live.retain(|(lid, _, _)| *lid != id);
+                }
+            }
+        }
+
+        if step % 10 == 0 {
+            // `stats()` asserts full-scan equality of both `evictable` and `evictable_page_leaves`.
+            let _ = cache.stats();
+
+            // Check `eviction_candidate_within_budget` and `eviction_candidate_dedicated_page_pressure`
+            // against direct priority scans under multiple `(below, immediate, budget)` settings.
+            let mid_rank = RetentionRank {
+                use_epoch: epoch / 2 + 1,
+                role: RetentionRole::Anchor,
+                consumed_tokens: 128,
+            };
+            for (below, immediate, budget) in [
+                (None, false, None),
+                (Some(mid_rank), true, None),
+                (Some(mid_rank), true, Some(64)),
+                (Some(mid_rank), false, Some(256)),
+            ] {
+                let fast_plain = cache.eviction_candidate_within_budget(below, immediate, budget);
+                let slow_plain = cache.eviction_candidate_with_priority(
+                    below,
+                    immediate,
+                    budget,
+                    |_, _| (),
+                );
+                assert_eq!(
+                    fast_plain, slow_plain,
+                    "eviction_candidate_within_budget diverged at step {step}"
+                );
+
+                let fast_pressure = cache.eviction_candidate_dedicated_page_pressure(
+                    below, immediate, budget, false,
+                );
+                let slow_pressure = cache.eviction_candidate_with_priority(
+                    below,
+                    immediate,
+                    budget,
+                    |node, role_preserving| {
+                        let can_free_page =
+                            node.child_count() == 0 && !node.tail_pages().is_empty();
+                        (
+                            !can_free_page,
+                            node.protection_tier(),
+                            node.retention_rank().use_epoch,
+                            !role_preserving,
+                        )
+                    },
+                );
+                assert_eq!(
+                    fast_pressure, slow_pressure,
+                    "eviction_candidate_dedicated_page_pressure diverged at step {step}"
+                );
+            }
+        }
+    }
+
+    for id in pinned {
+        cache.unpin(id).unwrap();
+    }
+    let _ = cache.stats();
+}
+
+#[test]
+#[ignore = "CPU release microbenchmark comparing indexed vs linear-scan eviction selection"]
+fn bench_eviction_index_vs_linear_scan() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const PAGE_TOKENS: usize = 64;
+    println!(
+        "| checkpoints | plain_linear_ns | plain_indexed_ns | plain_speedup | pressure_linear_ns | pressure_indexed_ns | pressure_speedup |"
+    );
+    println!("|---:|---:|---:|---:|---:|---:|---:|");
+    for n in [512usize, 1_024, 4_096, 8_192] {
+        let mut cache = PrefixCheckpointCache::new(
+            [7; 32],
+            (n as u32) * 2 + 16,
+            (n as u32) + 16,
+            PAGE_TOKENS,
+        )
+        .unwrap();
+        let mut next_page = 0u32;
+        let mut next_snap = 0u32;
+        // Build 2-node chains (single-child interior anchor -> page-bearing leaf) so half the
+        // cache consists of compactable interior ancestors and half of page-bearing leaves.
+        for chain in 0..(n / 2) {
+            let mut hist = PrefixHistory::new([7; 32]);
+            let tok = 100_000 + chain as u32;
+            hist.append(&vec![tok; PAGE_TOKENS], &[]).unwrap();
+            let p0 = next_page;
+            next_page += 1;
+            let s0 = next_snap;
+            next_snap += 1;
+            let anc = match cache
+                .publish_with_retention(
+                    &hist,
+                    &proposal(None, PAGE_TOKENS as u64, &[p0], s0, 0),
+                    RetentionRole::Anchor,
+                    (chain as u64) * 2 + 1,
+                )
+                .unwrap()
+            {
+                PublishResult::Created { id, .. } => id,
+                other => panic!("unexpected {other:?}"),
+            };
+            hist.append(&vec![tok + 1_000_000; PAGE_TOKENS], &[])
+                .unwrap();
+            let p1 = next_page;
+            next_page += 1;
+            let s1 = next_snap;
+            next_snap += 1;
+            let _ = cache
+                .publish_with_retention(
+                    &hist,
+                    &proposal(Some(anc), (PAGE_TOKENS * 2) as u64, &[p1], s1, 0),
+                    RetentionRole::Endpoint,
+                    (chain as u64) * 2 + 2,
+                )
+                .unwrap();
+        }
+        let rank = RetentionRank {
+            use_epoch: (n as u64) * 4,
+            role: RetentionRole::Anchor,
+            consumed_tokens: 256,
+        };
+        let iters = if n >= 4_096 { 2_000 } else { 8_000 };
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(cache.eviction_candidate_with_priority(
+                Some(rank),
+                true,
+                None,
+                |_, _| (),
+            ));
+        }
+        let plain_linear_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            black_box(cache.eviction_candidate_within_budget(Some(rank), true, None));
+        }
+        let plain_indexed_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            black_box(cache.eviction_candidate_with_priority(
+                Some(rank),
+                true,
+                None,
+                |node, role_preserving| {
+                    let can_free_page =
+                        node.child_count() == 0 && !node.tail_pages().is_empty();
+                    (
+                        !can_free_page,
+                        node.protection_tier(),
+                        node.retention_rank().use_epoch,
+                        !role_preserving,
+                    )
+                },
+            ));
+        }
+        let pressure_linear_ns = t2.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            black_box(cache.eviction_candidate_dedicated_page_pressure(
+                Some(rank),
+                true,
+                None,
+                false,
+            ));
+        }
+        let pressure_indexed_ns = t3.elapsed().as_nanos() as f64 / iters as f64;
+
+        println!(
+            "| {n} | {plain_linear_ns:.1} | {plain_indexed_ns:.1} | {:.1}x | {pressure_linear_ns:.1} | {pressure_indexed_ns:.1} | {:.1}x |",
+            plain_linear_ns / plain_indexed_ns.max(0.1),
+            pressure_linear_ns / pressure_indexed_ns.max(0.1),
+        );
+    }
+}

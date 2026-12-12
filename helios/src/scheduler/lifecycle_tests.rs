@@ -359,7 +359,7 @@ impl Fixture {
                 );
             }
         }
-        let mut pages = s.free_pages.iter().copied().collect::<HashSet<_>>();
+        let mut pages = s.free_pages.iter().collect::<HashSet<_>>();
         let mut snapshots = s.free_snapshots.iter().copied().collect::<HashSet<_>>();
         for (index, slot) in s.slots.iter().enumerate() {
             assert!(!(slot.retiring && slot.request.is_some()));
