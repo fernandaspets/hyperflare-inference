@@ -24,19 +24,22 @@ const MAX_TCP_LISTEN_BACKLOG: usize = 4096;
 
 /// Kernel listen backlog sized for opening bursts up to C2048 (`ingress_capacity <= 4096`).
 ///
-/// `tokio::net::TcpListener::bind` hardcodes `1024`, which drops half of a simultaneous
-/// 2,048-client opening burst (C2048) before `accept()` drains the SYN/accept queue.
+/// With the pinned `tokio 1.53.1` / `mio 1.2.3` dependency, `tokio::net::TcpListener::bind`
+/// delegates to `mio`'s `listen(128)` default, which can overflow the SYN/accept queue on
+/// simultaneous C512/C1024/C2048 opening bursts before `accept()` drains it. The effective
+/// kernel queue depth is still capped by `net.core.somaxconn`.
 pub(super) fn tcp_listen_backlog(ingress_capacity: usize) -> u32 {
     u32::try_from(ingress_capacity.clamp(MIN_TCP_LISTEN_BACKLOG, MAX_TCP_LISTEN_BACKLOG))
         .unwrap_or(MAX_TCP_LISTEN_BACKLOG as u32)
 }
 
-/// Bind a TCP listener with `SO_REUSEADDR` and an explicit listen `backlog`.
+/// Bind a TCP listener with Unix `SO_REUSEADDR` (matching `mio`) and an explicit listen `backlog`.
 pub(super) fn bind_tcp_listener(addr: SocketAddr, backlog: u32) -> io::Result<TcpListener> {
     let socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
+    #[cfg(not(windows))]
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
     socket.listen(backlog.max(128))
