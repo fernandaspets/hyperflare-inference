@@ -422,6 +422,81 @@ fn official(
     Ok((rendered, bos))
 }
 
+/// Tokenizes `prompt[start_byte..]` interleaved with `special_ranges`, batching non-empty
+/// ordinary segments through [`Frontend::encode_ordinary_spans`] so multi-turn prompts can
+/// parallelize across segments while skipping empty adjacent-special spans.
+#[allow(clippy::too_many_arguments)]
+fn encode_deepseek_tail(
+    frontend: &Frontend,
+    prompt: &str,
+    start_byte: usize,
+    special_ranges: &[std::ops::Range<usize>],
+    prefix_token_offset: usize,
+    prefix_images: usize,
+    expected_images: usize,
+    mut special_cuts: Option<&mut Vec<(usize, usize, usize, bool)>>,
+) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+    let added_vocab = frontend.tokenizer.get_added_vocabulary().get_vocab();
+    let mut special_ids: Vec<(u32, usize, usize, bool)> = Vec::with_capacity(special_ranges.len());
+    let mut ordinary_spans: Vec<std::ops::Range<usize>> =
+        Vec::with_capacity(special_ranges.len() + 1);
+    let mut start = start_byte;
+    let mut image_count = prefix_images;
+
+    for range in special_ranges {
+        ordinary_spans.push(start..range.start);
+        let special = &prompt[range.clone()];
+        let is_image = special == IMAGE_SPECIAL_TOKEN;
+        let id = if is_image {
+            image_count += 1;
+            frontend.image_placeholder_token_id.ok_or_else(|| {
+                invalid("image inputs require a prepared image placeholder token ID")
+            })?
+        } else {
+            added_vocab
+                .get(special)
+                .copied()
+                .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?
+        };
+        special_ids.push((id, range.start, range.end, is_image));
+        start = range.end;
+    }
+    ordinary_spans.push(start..prompt.len());
+
+    if image_count != expected_images {
+        return Err(invalid(
+            "image placeholder count does not match image sources",
+        ));
+    }
+
+    let encoded_spans = frontend.encode_ordinary_spans(prompt, &ordinary_spans)?;
+    let total_tokens: usize = special_ids.len()
+        + encoded_spans
+            .iter()
+            .map(|(ids, _)| ids.len())
+            .sum::<usize>();
+    let mut token_ids = Vec::with_capacity(total_tokens);
+    let mut offsets = Vec::with_capacity(total_tokens);
+
+    let mut span_iter = encoded_spans.into_iter();
+    for (id, r_start, r_end, is_image) in special_ids {
+        let (part_ids, part_offsets) = span_iter.next().unwrap();
+        token_ids.extend_from_slice(&part_ids);
+        offsets.extend_from_slice(&part_offsets);
+        token_ids.push(id);
+        offsets.push((r_start, r_end));
+        if let Some(cuts) = special_cuts.as_deref_mut() {
+            cuts.push((r_start, r_end, prefix_token_offset + token_ids.len(), is_image));
+        }
+    }
+    if let Some((tail_ids, tail_offsets)) = span_iter.next() {
+        token_ids.extend_from_slice(&tail_ids);
+        offsets.extend_from_slice(&tail_offsets);
+    }
+
+    Ok((token_ids, offsets))
+}
+
 pub(super) fn render(
     frontend: &Frontend,
     messages: &[Json],
@@ -536,56 +611,21 @@ pub(super) fn render_with_prefix(
                 .filter(|&&b| b < cut_byte)
                 .any(|&b| prev_marks.binary_search_by_key(&b, |(m, _)| *m).is_err())
         {
-            let mut suffix_ids = Vec::new();
-            let mut suffix_offsets = Vec::new();
-            let mut start = cut_byte;
-            let mut image_count = prefix_images;
             let mut special_cuts = if build_prefix {
                 prev_cuts[..matched].to_vec()
             } else {
                 Vec::new()
             };
-            for range in &rendered.special_ranges[matched..] {
-                frontend.push_ordinary(
-                    &rendered.prompt,
-                    start..range.start,
-                    &mut suffix_ids,
-                    &mut suffix_offsets,
-                )?;
-                let special = &rendered.prompt[range.clone()];
-                let is_image = special == IMAGE_SPECIAL_TOKEN;
-                let id = if is_image {
-                    image_count += 1;
-                    frontend.image_placeholder_token_id.ok_or_else(|| {
-                        invalid("image inputs require a prepared image placeholder token ID")
-                    })?
-                } else {
-                    frontend
-                        .tokenizer
-                        .get_added_vocabulary()
-                        .get_vocab()
-                        .get(special)
-                        .copied()
-                        .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?
-                };
-                suffix_ids.push(id);
-                suffix_offsets.push((range.start, range.end));
-                if build_prefix {
-                    special_cuts.push((range.start, range.end, cut_tok + suffix_ids.len(), is_image));
-                }
-                start = range.end;
-            }
-            frontend.push_ordinary(
+            let (suffix_ids, mut suffix_offsets) = encode_deepseek_tail(
+                frontend,
                 &rendered.prompt,
-                start..rendered.prompt.len(),
-                &mut suffix_ids,
-                &mut suffix_offsets,
+                cut_byte,
+                &rendered.special_ranges[matched..],
+                cut_tok,
+                prefix_images,
+                image_sources.len(),
+                build_prefix.then_some(&mut special_cuts),
             )?;
-            if image_count != image_sources.len() {
-                return Err(invalid(
-                    "image placeholder count does not match image sources",
-                ));
-            }
             for span in &mut suffix_offsets {
                 *span = (span.0 - cut_byte, span.1 - cut_byte);
             }
@@ -656,42 +696,17 @@ pub(super) fn render_with_prefix(
             }
         }
     }
-    let mut token_ids = Vec::new();
-    let mut offsets = Vec::new();
-    let mut start = 0;
-    let mut image_count = 0;
     let mut special_cuts = Vec::new();
-    for range in &rendered.special_ranges {
-        frontend.push_ordinary(&rendered.prompt, start..range.start, &mut token_ids, &mut offsets)?;
-        let special = &rendered.prompt[range.clone()];
-        let is_image = special == IMAGE_SPECIAL_TOKEN;
-        let id = if is_image {
-            image_count += 1;
-            frontend.image_placeholder_token_id.ok_or_else(|| {
-                invalid("image inputs require a prepared image placeholder token ID")
-            })?
-        } else {
-            frontend.tokenizer.get_added_vocabulary().get_vocab().get(special).copied()
-                .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?
-        };
-        token_ids.push(id);
-        offsets.push((range.start, range.end));
-        if build_prefix {
-            special_cuts.push((range.start, range.end, token_ids.len(), is_image));
-        }
-        start = range.end;
-    }
-    frontend.push_ordinary(
+    let (token_ids, offsets) = encode_deepseek_tail(
+        frontend,
         &rendered.prompt,
-        start..rendered.prompt.len(),
-        &mut token_ids,
-        &mut offsets,
+        0,
+        &rendered.special_ranges,
+        0,
+        0,
+        image_sources.len(),
+        build_prefix.then_some(&mut special_cuts),
     )?;
-    if image_count != image_sources.len() {
-        return Err(invalid(
-            "image placeholder count does not match image sources",
-        ));
-    }
     let message_boundaries = super::boundaries::token_ends(
         message_end_bytes,
         &checkpoint_hints,

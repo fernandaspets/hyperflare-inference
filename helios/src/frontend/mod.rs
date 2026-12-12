@@ -2322,6 +2322,9 @@ impl Frontend {
         ids: &mut Vec<u32>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
         let (part_ids, part_offsets) = encode_with_budget(
             &self.ordinary_tokenizer,
             &text[range.clone()],
@@ -2335,6 +2338,136 @@ impl Frontend {
                 .map(|(a, b)| (range.start + a, range.start + b)),
         );
         Ok(())
+    }
+
+    /// Encodes independent ordinary text slices of `text` without the added vocabulary,
+    /// returning one `(ids, offsets)` pair per input span with offsets relative to `text`.
+    ///
+    /// Empty spans skip tokenizer invocation immediately. When a multi-turn prompt splits
+    /// `>= PARALLEL_ENCODE_MIN_BYTES` of ordinary text across multiple segments (each
+    /// individually below the intra-span parallel threshold), non-empty spans are
+    /// load-balanced across helper threads within `self.encode_threads`. Because each
+    /// span is already an exact tokenization boundary separated by special tokens, the
+    /// output is bit-for-bit identical to sequential `push_ordinary` for every tokenizer.
+    pub(super) fn encode_ordinary_spans(
+        &self,
+        text: &str,
+        spans: &[std::ops::Range<usize>],
+    ) -> Result<Vec<(Vec<u32>, Vec<(usize, usize)>)>> {
+        let mut results: Vec<(Vec<u32>, Vec<(usize, usize)>)> =
+            vec![(Vec::new(), Vec::new()); spans.len()];
+        let mut non_empty: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut max_span_bytes = 0usize;
+        for (idx, span) in spans.iter().enumerate() {
+            let len = span.end.saturating_sub(span.start);
+            if len > 0 {
+                non_empty.push((idx, span.clone()));
+                total_bytes += len;
+                max_span_bytes = max_span_bytes.max(len);
+            }
+        }
+        if non_empty.is_empty() {
+            return Ok(results);
+        }
+
+        // Only fan out across segments when multiple spans carry meaningful work and no
+        // single giant span dominates the prompt; when one span is >= PARALLEL_ENCODE_MIN_BYTES
+        // and exceeds half of `total_bytes`, let sequential `encode_with_budget` give that
+        // span intra-span chunk parallelism across the full thread budget.
+        let use_inter_span_parallel = non_empty.len() >= 2
+            && total_bytes >= PARALLEL_ENCODE_MIN_BYTES
+            && total_bytes.saturating_sub(max_span_bytes) >= PARALLEL_ENCODE_MIN_CHUNK_BYTES
+            && (max_span_bytes < PARALLEL_ENCODE_MIN_BYTES
+                || max_span_bytes.saturating_mul(2) <= total_bytes)
+            && self.encode_threads.max_threads() >= 2;
+
+        if use_inter_span_parallel {
+            let desired = (total_bytes / PARALLEL_ENCODE_TARGET_CHUNK_BYTES)
+                .max(2)
+                .min(non_empty.len());
+            let mut permit = self.encode_threads.acquire(desired);
+            let workers = permit.threads().min(non_empty.len());
+            permit.shrink_to(workers);
+            if workers >= 2 {
+                // Longest-processing-time-first greedy assignment balances skewed turn sizes.
+                non_empty.sort_unstable_by_key(|&(_, ref r)| std::cmp::Reverse(r.len()));
+                let mut buckets: Vec<Vec<(usize, std::ops::Range<usize>)>> =
+                    (0..workers).map(|_| Vec::new()).collect();
+                let mut loads = vec![0usize; workers];
+                for item in non_empty {
+                    let target = loads
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(_, &load)| load)
+                        .map_or(0, |(i, _)| i);
+                    loads[target] += item.1.len();
+                    buckets[target].push(item);
+                }
+
+                let encode_bucket = |bucket: Vec<(usize, std::ops::Range<usize>)>| -> Result<
+                    Vec<(usize, Vec<u32>, Vec<(usize, usize)>)>,
+                > {
+                    let mut out = Vec::with_capacity(bucket.len());
+                    for (idx, range) in bucket {
+                        let start = range.start;
+                        let encoding = self
+                            .ordinary_tokenizer
+                            .encode(&text[range], false)
+                            .map_err(map_tokenizer_error)?;
+                        let ids = encoding.get_ids().to_vec();
+                        let offsets = encoding
+                            .get_offsets()
+                            .iter()
+                            .map(|&(a, b)| (start + a, start + b))
+                            .collect();
+                        out.push((idx, ids, offsets));
+                    }
+                    Ok(out)
+                };
+
+                let mut bucket_iter = buckets.into_iter();
+                let first_bucket = bucket_iter.next().unwrap();
+                let worker_results = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers - 1);
+                    for bucket in bucket_iter {
+                        handles.push(scope.spawn(move || {
+                            #[cfg(test)]
+                            let _helper = self.encode_threads.enter_helper();
+                            encode_bucket(bucket)
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(workers);
+                    all.push(encode_bucket(first_bucket));
+                    for handle in handles {
+                        all.push(handle.join().unwrap());
+                    }
+                    all
+                });
+                for part in worker_results {
+                    for (idx, ids, offsets) in part? {
+                        results[idx] = (ids, offsets);
+                    }
+                }
+                return Ok(results);
+            }
+        }
+
+        for (idx, range) in non_empty {
+            let start = range.start;
+            let (part_ids, mut part_offsets) = encode_with_budget(
+                &self.ordinary_tokenizer,
+                &text[range],
+                false,
+                &self.encode_threads,
+            )?;
+            for (a, b) in &mut part_offsets {
+                *a += start;
+                *b += start;
+            }
+            results[idx] = (part_ids, part_offsets);
+        }
+        Ok(results)
     }
 
     fn mark_continuation(&self, messages: &mut [Json], field: &str) -> Result<String> {
@@ -4115,6 +4248,186 @@ mod tests {
             bref_s * 1e6 / 20.0,
             bfast_s * 1e6 / 20.0,
             bref_s / bfast_s,
+        );
+    }
+
+    fn build_deepseek_v41_multiturn_messages(turns: usize) -> Vec<Json> {
+        use serde_json::json;
+        let mut messages = Vec::with_capacity(turns * 2 + 2);
+        messages.push(json!({
+            "role": "system",
+            "content": "You are a precise coding assistant. Follow instructions carefully and keep responses concise."
+        }));
+        for turn in 0..turns {
+            let user_body = format!(
+                "Turn {turn}: analyze module_{turn}.rs with café/世界 UTF-8 markers and explain why the scheduler loop at line {} allocates buffers. {}",
+                100 + turn * 7,
+                "context payload token sequence ".repeat(48)
+            );
+            messages.push(json!({"role": "user", "content": user_body}));
+            if turn + 1 < turns {
+                let reasoning = format!(
+                    "Checking turn {turn} invariants across {} entries. {}",
+                    turn + 1,
+                    "reasoning step detail ".repeat(24)
+                );
+                let answer = format!(
+                    "Turn {turn} summary: verified path_{turn} with zero regressions. {}",
+                    "assistant explanation sentence ".repeat(24)
+                );
+                messages.push(json!({
+                    "role": "assistant",
+                    "reasoning_content": reasoning,
+                    "content": answer
+                }));
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn deepseek_parallel_ordinary_spans_match_sequential_and_engage_helpers() {
+        use serde_json::json;
+        let extra = ["<｜reasoning_effort｜>"];
+        let mut fe = build_prefix_test_frontend(
+            PromptEncoder::DeepseekV41,
+            None,
+            TemplateEncoding::Text,
+            &extra,
+        )
+        .with_max_encode_threads(1);
+
+        let mut opts = Map::new();
+        opts.insert("add_generation_prompt".into(), json!(true));
+        opts.insert("thinking_mode".into(), json!("thinking"));
+
+        // 1. Cold 36-turn conversation (~120 KiB split across ~70 segments, each < 32 KiB).
+        let messages = build_deepseek_v41_multiturn_messages(36);
+        let (seq_prompt, seq_prefix, seq_reused) =
+            fe.render_chat_with_prefix(&messages, &opts, None).unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let (par_prompt, par_prefix, par_reused) =
+            fe.render_chat_with_prefix(&messages, &opts, None).unwrap();
+        assert_eq!(seq_reused, 0);
+        assert_eq!(par_reused, 0);
+        assert_eq!(par_prompt.text, seq_prompt.text);
+        assert_eq!(par_prompt.token_ids, seq_prompt.token_ids);
+        assert_eq!(par_prompt.message_boundaries, seq_prompt.message_boundaries);
+        assert!(
+            fe.encode_threads
+                .peak_helpers
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1,
+            "expected multi-turn DeepSeek tokenization to engage parallel helper threads"
+        );
+
+        // 2. Incremental suffix with 16 newly appended turns (> 32 KiB suffix across many spans).
+        let mut extended = messages;
+        extended.push(json!({
+            "role": "assistant",
+            "reasoning_content": "Extending session.",
+            "content": "Ready for the next batch."
+        }));
+        for extra_turn in 36..52 {
+            extended.push(json!({
+                "role": "user",
+                "content": format!("Follow-up {extra_turn}: {}", "suffix payload text ".repeat(56))
+            }));
+            if extra_turn + 1 < 52 {
+                extended.push(json!({
+                    "role": "assistant",
+                    "reasoning_content": format!("Plan {extra_turn}. {}", "step ".repeat(20)),
+                    "content": format!("Done {extra_turn}. {}", "result ".repeat(20))
+                }));
+            }
+        }
+        fe = fe.with_max_encode_threads(1);
+        let (seq_ext, _, seq_ext_reused) = fe
+            .render_chat_with_prefix(&extended, &opts, seq_prefix.as_ref())
+            .unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let (par_ext, _, par_ext_reused) = fe
+            .render_chat_with_prefix(&extended, &opts, par_prefix.as_ref())
+            .unwrap();
+        assert!(seq_ext_reused > 1000, "expected DeepSeek prefix reuse");
+        assert_eq!(par_ext_reused, seq_ext_reused);
+        assert_eq!(par_ext.token_ids, seq_ext.token_ids);
+        assert_eq!(par_ext.message_boundaries, seq_ext.message_boundaries);
+
+        // 3. Dominant single-span prompt (one 48 KiB user turn + > 4 KiB across small turns)
+        //    falls through to sequential `encode_with_budget` so the giant span keeps full
+        //    intra-span parallelism instead of being serialized on one inter-span worker.
+        let mut single_big = vec![
+            json!({"role": "system", "content": "System rules. ".repeat(180)}),
+            json!({"role": "user", "content": "Prior small turn. ".repeat(180)}),
+            json!({"role": "assistant", "content": "Acknowledged. ".repeat(180)}),
+            json!({"role": "user", "content": "large document segment ".repeat(2200)}),
+        ];
+        fe = fe.with_max_encode_threads(1);
+        let seq_big = fe.render_chat(&single_big, &opts).unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let par_big = fe.render_chat(&single_big, &opts).unwrap();
+        assert_eq!(par_big.token_ids, seq_big.token_ids);
+        assert_eq!(par_big.message_boundaries, seq_big.message_boundaries);
+        // Also verify empty/adjacent-special spans (empty assistant content) stay bit-exact.
+        single_big.push(json!({"role": "assistant", "content": ""}));
+        single_big.push(json!({"role": "user", "content": "ok"}));
+        fe = fe.with_max_encode_threads(1);
+        let seq_empty = fe.render_chat(&single_big, &opts).unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let par_empty = fe.render_chat(&single_big, &opts).unwrap();
+        assert_eq!(par_empty.token_ids, seq_empty.token_ids);
+        assert_eq!(par_empty.message_boundaries, seq_empty.message_boundaries);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_deepseek_multiturn_cold_tokenization() {
+        use serde_json::json;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let extra = ["<｜reasoning_effort｜>"];
+        let mut fe = build_prefix_test_frontend(
+            PromptEncoder::DeepseekV41,
+            None,
+            TemplateEncoding::Text,
+            &extra,
+        )
+        .with_max_encode_threads(1);
+
+        let mut opts = Map::new();
+        opts.insert("add_generation_prompt".into(), json!(true));
+        opts.insert("thinking_mode".into(), json!("thinking"));
+
+        let messages = build_deepseek_v41_multiturn_messages(64);
+        let ref_out = fe.render_chat(&messages, &opts).unwrap();
+
+        const ITERS: usize = 10;
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            let out = fe.render_chat(&messages, &opts).unwrap();
+            black_box(out.token_ids.len());
+        }
+        let seq_ms = t0.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
+
+        fe = fe.with_max_encode_threads(8);
+        let par_out = fe.render_chat(&messages, &opts).unwrap();
+        assert_eq!(par_out.token_ids, ref_out.token_ids);
+        assert_eq!(par_out.message_boundaries, ref_out.message_boundaries);
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            let out = fe.render_chat(&messages, &opts).unwrap();
+            black_box(out.token_ids.len());
+        }
+        let par_ms = t1.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
+
+        eprintln!(
+            "BENCH deepseek_v41_64turn (bytes={} tokens={}): seq_1t={seq_ms:.2} ms par_8t={par_ms:.2} ms speedup={:.2}x",
+            ref_out.text.len(),
+            ref_out.token_ids.len(),
+            seq_ms / par_ms,
         );
     }
 }
