@@ -1327,6 +1327,228 @@ fn validate_rank_process_offload(
     Ok(())
 }
 
+/// Startup/shutdown hardware step-curve persistence binding shared across single-worker
+/// and DP-EP Wide/Narrow scheduler families.
+#[derive(Clone, Debug)]
+pub(super) struct CostCacheBinding {
+    path: std::path::PathBuf,
+    world_size: u32,
+    device_arch: String,
+    power_cap_watts: u32,
+    log_to_stderr: bool,
+}
+
+impl CostCacheBinding {
+    pub(super) fn detect(
+        path: std::path::PathBuf,
+        world_size: u32,
+        log_to_stderr: bool,
+    ) -> Self {
+        let world_size = world_size.max(1);
+        let (device_arch, power_cap_watts) = detect_cost_cache_hardware(world_size);
+        Self {
+            path,
+            world_size,
+            device_arch,
+            power_cap_watts,
+            log_to_stderr,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        path: std::path::PathBuf,
+        world_size: u32,
+        device_arch: impl Into<String>,
+        power_cap_watts: u32,
+    ) -> Self {
+        Self {
+            path,
+            world_size: world_size.max(1),
+            device_arch: device_arch.into(),
+            power_cap_watts,
+            log_to_stderr: false,
+        }
+    }
+
+    pub(super) fn fingerprint(
+        &self,
+        config: &ModelConfig,
+        catalog_tag: &str,
+    ) -> crate::scheduler::CostCurveFingerprint {
+        let mut digest = String::with_capacity(config.identity.len() * 2);
+        for &byte in &config.identity {
+            use std::fmt::Write as _;
+            let _ = write!(&mut digest, "{byte:02x}");
+        }
+        let world_size = match config.parallelism {
+            crate::model::ParallelismContract::DpEp { world_size, .. } => world_size as u32,
+            crate::model::ParallelismContract::Tp => self.world_size,
+        };
+        crate::scheduler::CostCurveFingerprint::new(
+            digest,
+            world_size,
+            self.device_arch.clone(),
+            self.power_cap_watts,
+            catalog_tag,
+        )
+    }
+
+    pub(super) fn load_scheduler(
+        &self,
+        scheduler: &mut RequestScheduler,
+        config: &ModelConfig,
+        catalog_tag: &str,
+    ) -> crate::scheduler::CostCurveLoadOutcome {
+        let fingerprint = self.fingerprint(config, catalog_tag);
+        let cache_file = fingerprint.resolve_cache_path(&self.path);
+        let outcome = scheduler.load_cost_profile_fail_open(
+            &cache_file,
+            &fingerprint,
+            &crate::scheduler::CostCurveCachePolicy::default(),
+            unix_now_s(),
+        );
+        if self.log_to_stderr {
+            match outcome {
+                crate::scheduler::CostCurveLoadOutcome::Applied {
+                    applied_entries,
+                    skipped_unmatched_entries,
+                    ..
+                } => {
+                    eprintln!(
+                        "cost-cache[{catalog_tag}]: restored {applied_entries} curve(s) from {} (unmatched={skipped_unmatched_entries}, arch={}, power_cap={}W)",
+                        cache_file.display(),
+                        fingerprint.device_arch,
+                        fingerprint.power_cap_bucket_w,
+                    );
+                }
+                crate::scheduler::CostCurveLoadOutcome::Skipped(
+                    crate::scheduler::CostCurveSkipReason::Missing,
+                ) => {}
+                crate::scheduler::CostCurveLoadOutcome::Skipped(reason) => {
+                    eprintln!(
+                        "cost-cache[{catalog_tag}]: skipped {} ({reason:?}; falling back to cold measurement)",
+                        cache_file.display(),
+                    );
+                }
+            }
+        }
+        outcome
+    }
+
+    pub(super) fn save_scheduler(
+        &self,
+        scheduler: &RequestScheduler,
+        config: &ModelConfig,
+        catalog_tag: &str,
+    ) {
+        let fingerprint = self.fingerprint(config, catalog_tag);
+        let snapshot = scheduler.export_cost_profile(fingerprint.clone(), unix_now_s());
+        self.write_snapshot_if_non_empty(&snapshot, &fingerprint, catalog_tag);
+    }
+
+    pub(super) fn save_catalog(
+        &self,
+        catalog: &crate::scheduler::SchedulerCatalog,
+        config: &ModelConfig,
+        catalog_tag: &str,
+    ) {
+        let fingerprint = self.fingerprint(config, catalog_tag);
+        let snapshot = catalog.export_cost_profile(fingerprint.clone(), unix_now_s());
+        self.write_snapshot_if_non_empty(&snapshot, &fingerprint, catalog_tag);
+    }
+
+    fn write_snapshot_if_non_empty(
+        &self,
+        snapshot: &crate::scheduler::CostCurveSnapshot,
+        fingerprint: &crate::scheduler::CostCurveFingerprint,
+        catalog_tag: &str,
+    ) {
+        if snapshot.entries.is_empty() {
+            return;
+        }
+        let cache_file = fingerprint.resolve_cache_path(&self.path);
+        match snapshot.write_atomic(&cache_file) {
+            Ok(summary) if self.log_to_stderr => {
+                eprintln!(
+                    "cost-cache[{catalog_tag}]: saved {} curve(s) ({} B) to {}",
+                    summary.entries_written,
+                    summary.bytes_written,
+                    cache_file.display(),
+                );
+            }
+            Ok(_) => {}
+            Err(error) if self.log_to_stderr => {
+                eprintln!(
+                    "warning: cost-cache[{catalog_tag}] save to {} failed: {error}",
+                    cache_file.display(),
+                );
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn unix_now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn detect_cost_cache_hardware(world_size: u32) -> (String, u32) {
+    let Ok(nvml) = crate::nvml::Nvml::load() else {
+        return ("unknown".to_owned(), 0);
+    };
+    let max_devices = world_size.max(1) as usize;
+    let mut devices = Vec::with_capacity(max_devices);
+    if let Ok(visible) = std::env::var("CUDA_VISIBLE_DEVICES") {
+        for raw in visible.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if devices.len() >= max_devices {
+                break;
+            }
+            if let Ok(idx) = raw.parse::<u32>() {
+                if let Ok(dev) = nvml.device_by_index(idx) {
+                    devices.push(dev);
+                }
+            } else if raw.starts_with("GPU-")
+                && let Ok(c_uuid) = std::ffi::CString::new(raw)
+                && let Ok(dev) = nvml.device_by_uuid(&c_uuid)
+            {
+                devices.push(dev);
+            }
+        }
+    }
+    if devices.is_empty() {
+        let count = nvml.device_count().unwrap_or(1) as usize;
+        for idx in 0..max_devices.min(count.max(1)) {
+            if let Ok(dev) = nvml.device_by_index(idx as u32) {
+                devices.push(dev);
+            }
+        }
+    }
+    let Some(&primary) = devices.first() else {
+        return ("unknown".to_owned(), 0);
+    };
+    let name = nvml
+        .device_name(primary)
+        .unwrap_or_else(|_| "unknown".to_owned());
+    let arch = match nvml.device_cuda_compute_capability(primary) {
+        Some(Ok((major, minor))) => format!("{name}/sm_{major}{minor}"),
+        _ => name,
+    };
+    // Collective/lockstep latency tracks the lowest power-capped visible GPU in the fleet.
+    let power_w = devices
+        .iter()
+        .filter_map(|&dev| {
+            nvml.device_enforced_power_limit_watts(dev)
+                .and_then(|res| res.ok())
+                .filter(|&w| w > 0)
+        })
+        .min()
+        .unwrap_or(0);
+    (arch, power_w)
+}
+
 /// Build and configure a [`RequestScheduler`] from `config`, `manifest`, and `policy`.
 /// Shared between single-rank/TP workers and per-rank wide DP-EP workers so graph-catalog
 /// wiring cannot drift across serving modes.
@@ -1338,15 +1560,36 @@ fn configure_scheduler(
     manifest: &ExecutionManifest,
     policy: crate::scheduler::PolicyConfig,
 ) -> Result<RequestScheduler> {
+    configure_scheduler_with_cost_cache(config, manifest, policy, None, "default")
+}
+
+fn configure_scheduler_with_cost_cache(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    policy: crate::scheduler::PolicyConfig,
+    cost_cache: Option<&CostCacheBinding>,
+    catalog_tag: &str,
+) -> Result<RequestScheduler> {
     let wide_graphs: Vec<_> = manifest
         .graphs
         .iter()
         .filter(|graph| !graph.is_narrow())
         .cloned()
         .collect();
-    configure_scheduler_for_graphs(config, manifest, &wide_graphs, false, policy)
+    configure_scheduler_for_graphs_with_options_and_cost_cache(
+        config,
+        manifest,
+        &wide_graphs,
+        false,
+        policy,
+        None,
+        false,
+        cost_cache,
+        catalog_tag,
+    )
 }
 
+#[allow(dead_code)]
 fn configure_scheduler_for_graphs(
     config: &ModelConfig,
     manifest: &ExecutionManifest,
@@ -1365,6 +1608,31 @@ fn configure_scheduler_for_graphs_with_options(
     policy: crate::scheduler::PolicyConfig,
     max_snapshot_restore_batch: Option<usize>,
     skip_snapshot_aliases: bool,
+) -> Result<RequestScheduler> {
+    configure_scheduler_for_graphs_with_options_and_cost_cache(
+        config,
+        manifest,
+        graphs,
+        narrow,
+        policy,
+        max_snapshot_restore_batch,
+        skip_snapshot_aliases,
+        None,
+        if narrow { "narrow" } else { "default" },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn configure_scheduler_for_graphs_with_options_and_cost_cache(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    graphs: &[crate::execution::GraphDescriptor],
+    narrow: bool,
+    policy: crate::scheduler::PolicyConfig,
+    max_snapshot_restore_batch: Option<usize>,
+    skip_snapshot_aliases: bool,
+    cost_cache: Option<&CostCacheBinding>,
+    catalog_tag: &str,
 ) -> Result<RequestScheduler> {
     let filtered: Vec<_>;
     let graphs = if let Some(max_batch) = max_snapshot_restore_batch {
@@ -1386,6 +1654,9 @@ fn configure_scheduler_for_graphs_with_options(
     let mut scheduler = RequestScheduler::new(config.identity, config.limits, capabilities)?;
     scheduler.graph_durations(graphs)?;
     scheduler.configure_policy(policy)?;
+    if let Some(binding) = cost_cache {
+        let _ = binding.load_scheduler(&mut scheduler, config, catalog_tag);
+    }
     if !skip_snapshot_aliases
         && let Some(cache) = &manifest.cache
         && !cache.snapshot_pages.is_empty()
@@ -1487,6 +1758,36 @@ impl ModelRuntime {
         policy: crate::scheduler::PolicyConfig,
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
+        unsafe {
+            Self::start_retaining_drain_with_cost_cache(
+                manifest,
+                config,
+                queue_capacity,
+                event_capacity,
+                frontend,
+                peers,
+                policy,
+                log_to_stderr,
+                None,
+            )
+        }
+    }
+
+    /// # Safety
+    /// Prepared resources remain exclusive and retained until confirmed drain,
+    /// including when startup returns a failure with `drained` set to false.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn start_retaining_drain_with_cost_cache(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        peers: Option<crate::execution::RankPeers>,
+        policy: crate::scheduler::PolicyConfig,
+        log_to_stderr: bool,
+        cost_cache_path: Option<std::path::PathBuf>,
+    ) -> std::result::Result<Self, super::StartFailure> {
         crate::model::catalog::validate(&config, &manifest)?;
         super::observation::initialize_clock();
         if !(1..=MAX_REQUEST_QUEUE_CAPACITY).contains(&queue_capacity)
@@ -1495,9 +1796,26 @@ impl ModelRuntime {
             return Err("invalid native request/event queue capacity".into());
         }
         config.parallelism.validate()?;
+        let effective_world_size = match config.parallelism {
+            crate::model::ParallelismContract::DpEp { world_size, .. } => world_size as u32,
+            crate::model::ParallelismContract::Tp => {
+                1 + match peers.as_ref() {
+                    Some(crate::execution::RankPeers::Threads(v)) => v.len() as u32,
+                    Some(crate::execution::RankPeers::Processes(v)) => v.len() as u32,
+                    None => 0,
+                }
+            }
+        };
+        let cost_cache = cost_cache_path.map(|path| {
+            Arc::new(CostCacheBinding::detect(
+                path,
+                effective_world_size,
+                log_to_stderr,
+            ))
+        });
         if config.parallelism.is_dp_ep() {
             return unsafe {
-                dp_ep_runtime::start_dp_ep_runtime(
+                dp_ep_runtime::start_dp_ep_runtime_with_cost_cache(
                     manifest,
                     config,
                     queue_capacity,
@@ -1505,6 +1823,7 @@ impl ModelRuntime {
                     frontend,
                     peers,
                     policy,
+                    cost_cache,
                 )
             };
         }
@@ -1616,7 +1935,13 @@ impl ModelRuntime {
                         return shutdown;
                     }
                 };
-                let scheduler = match configure_scheduler(&worker_config, executor.manifest(), policy) {
+                let scheduler = match configure_scheduler_with_cost_cache(
+                    &worker_config,
+                    executor.manifest(),
+                    policy,
+                    cost_cache.as_deref(),
+                    "default",
+                ) {
                     Ok(scheduler) => scheduler,
                     Err(error) => {
                         let mut shutdown = executor.close();
@@ -1666,6 +1991,12 @@ impl ModelRuntime {
                 let mut shutdown = executor.close();
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
+                    if error.is_none()
+                        && shutdown.error.is_none()
+                        && let Some(binding) = cost_cache.as_deref()
+                    {
+                        binding.save_scheduler(&worker.scheduler, &worker_config, "default");
+                    }
                     let _ = worker.scheduler.release_after_shutdown(&shutdown);
                     worker_metrics.scheduler(worker.scheduler.stats());
                 }
@@ -9416,6 +9747,383 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn cost_cache_startup_restore_shutdown_save_and_dual_catalog_isolation() {
+        use crate::cache::Fence;
+        use crate::execution::dp_ep::ExecutionMode;
+        use crate::execution::{CompletionRecord, ExecutionTiming};
+        use crate::model::ParallelismContract;
+        use crate::scheduler::{PolicyConfig, RequestSpec, SchedulerLimits};
+
+        let make_config = |parallelism: ParallelismContract, id_byte: u8| ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 128,
+            contract: crate::model::testing::metadata(),
+            identity: [id_byte; 32],
+            model_id: "cost-cache-e2e".into(),
+            limits: SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 128,
+                prefill_chunk_size: 64,
+                pages: 32,
+                snapshots: 16,
+            },
+            eos_token_ids: vec![0],
+            sampling_defaults: Default::default(),
+            sampling_ranges: Default::default(),
+            max_new_tokens: 16,
+            speculative_widths: (1..=8).collect(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 32,
+            decode_weight_bytes: 0,
+            parallelism,
+        };
+
+        let make_spec = |prompt_len: usize, token_id: u32| RequestSpec {
+            prompt: vec![token_id; prompt_len],
+            message_boundaries: Vec::new(),
+            conditioning: Vec::new(),
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        };
+
+        let run_one_step = |scheduler: &mut RequestScheduler,
+                            req_cap: usize,
+                            fence: &mut u64,
+                            now_ns: &mut u64,
+                            dur_fn: &dyn Fn(GraphKind) -> u64|
+         -> Option<GraphKind> {
+            scheduler.advance_to(*now_ns).unwrap();
+            let plan = scheduler.plan()?;
+            let kind = plan.kind;
+            let f = Fence(*fence);
+            scheduler.commit(&plan, f).unwrap();
+            let mut records = vec![CompletionRecord::default(); req_cap];
+            let mut produced_output = false;
+            for (row, lane) in plan.lanes.iter().enumerate() {
+                let r = scheduler.request(lane.request).unwrap();
+                let lane_kind = plan.lane_kind(row);
+                let end = lane.start_position + lane.tokens as u64;
+                let emitted = match lane_kind {
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                        usize::from(end == r.prompt_tokens as u64)
+                    }
+                    GraphKind::Decode | GraphKind::Resume => 1,
+                    _ => 0,
+                };
+                if emitted > 0 {
+                    produced_output = true;
+                }
+                let consumed = if matches!(
+                    lane_kind,
+                    GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
+                ) {
+                    r.consumed_tokens
+                } else {
+                    end
+                };
+                let generated = r.generated_tokens + emitted as u32;
+                records[lane.request.slot as usize] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: f.0 as i64,
+                    consumed_tokens: consumed as i64,
+                    generated_tokens: generated as i64,
+                    token_id: if emitted > 0 { 42 } else { -1 },
+                    status: if emitted > 0 && generated == 4 {
+                        2
+                    } else {
+                        1
+                    },
+                    ..Default::default()
+                };
+            }
+            let dur_ns = dur_fn(kind);
+            *now_ns += dur_ns;
+            scheduler.advance_to(*now_ns).unwrap();
+            let mut exec_timing = ExecutionTiming::default();
+            exec_timing.gpu_ns[0] = Some(dur_ns);
+            scheduler.complete(f, &records, exec_timing).unwrap();
+            if produced_output {
+                for lane in &plan.lanes {
+                    let _ = scheduler.published_output(lane.request, f);
+                }
+            }
+            *fence += 1;
+            Some(kind)
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "helios-cost-cache-runtime-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Single-worker cold boot: missing cache fails open and saving an idle 0-observation
+        //    scheduler must not create an empty cache file.
+        let single_cfg = make_config(ParallelismContract::Tp, 71);
+        let single_manifest = crate::model::testing::manifest(&single_cfg);
+        let binding_240w = CostCacheBinding::for_test(dir.clone(), 1, "RTX PRO 6000/sm_120", 240);
+        let mut sched1 = configure_scheduler_with_cost_cache(
+            &single_cfg,
+            &single_manifest,
+            PolicyConfig::default(),
+            Some(&binding_240w),
+            "default",
+        )
+        .unwrap();
+        let fp_240w = binding_240w.fingerprint(&single_cfg, "default");
+        let cache_file_240w = fp_240w.resolve_cache_path(&dir);
+        binding_240w.save_scheduler(&sched1, &single_cfg, "default");
+        assert!(
+            !cache_file_240w.exists(),
+            "idle scheduler with zero live observations must not write an empty cache file"
+        );
+
+        // Observe live Init + Prefill + Decode durations through real RequestScheduler submission.
+        let _req = sched1.admit(make_spec(24, 10)).unwrap();
+        let mut fence = 1u64;
+        let mut now_ns = 1_000_000u64;
+        let req_cap = single_cfg.limits.request_capacity();
+        for _ in 0..8 {
+            let Some(_) = run_one_step(&mut sched1, req_cap, &mut fence, &mut now_ns, &|kind| {
+                match kind {
+                    GraphKind::Init => 250_000,
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => 3_500_000,
+                    GraphKind::Snapshot => 400_000,
+                    GraphKind::Decode => 1_800_000,
+                    _ => 500_000,
+                }
+            }) else {
+                break;
+            };
+            if sched1.export_cost_profile(fp_240w.clone(), 1).entries.len() >= 2 {
+                break;
+            }
+        }
+        let learned_entries = sched1.export_cost_profile(fp_240w.clone(), 1).entries;
+        assert!(
+            learned_entries.len() >= 2,
+            "expected live observations across multiple graph kinds, got {}",
+            learned_entries.len()
+        );
+
+        // Clean-shutdown save writes atomically to the fingerprinted cache file.
+        binding_240w.save_scheduler(&sched1, &single_cfg, "default");
+        assert!(cache_file_240w.exists());
+
+        // 2. Fresh restart on the same binding restores every learned curve automatically at boot.
+        let sched2 = configure_scheduler_with_cost_cache(
+            &single_cfg,
+            &single_manifest,
+            PolicyConfig::default(),
+            Some(&binding_240w),
+            "default",
+        )
+        .unwrap();
+        let restored_entries = sched2.export_cost_profile(fp_240w.clone(), 1).entries;
+        assert_eq!(restored_entries.len(), learned_entries.len());
+        for (before, after) in learned_entries.iter().zip(restored_entries.iter()) {
+            assert_eq!(before.key, after.key);
+            assert_eq!(before.nanos, after.nanos);
+        }
+
+        // 3. Different power-cap bucket (450 W vs 240 W) and different TP world size (TP=4 vs TP=1)
+        //    each isolate into separate cache files and start cold cleanly (fail-open).
+        let binding_450w = CostCacheBinding::for_test(dir.clone(), 1, "RTX PRO 6000/sm_120", 450);
+        let sched_450w = configure_scheduler_with_cost_cache(
+            &single_cfg,
+            &single_manifest,
+            PolicyConfig::default(),
+            Some(&binding_450w),
+            "default",
+        )
+        .unwrap();
+        assert!(
+            sched_450w
+                .export_cost_profile(binding_450w.fingerprint(&single_cfg, "default"), 1)
+                .entries
+                .is_empty(),
+            "450 W boot must not inherit 240 W persisted step curves"
+        );
+        let binding_tp4 = CostCacheBinding::for_test(dir.clone(), 4, "RTX PRO 6000/sm_120", 240);
+        let sched_tp4 = configure_scheduler_with_cost_cache(
+            &single_cfg,
+            &single_manifest,
+            PolicyConfig::default(),
+            Some(&binding_tp4),
+            "default",
+        )
+        .unwrap();
+        assert!(
+            sched_tp4
+                .export_cost_profile(binding_tp4.fingerprint(&single_cfg, "default"), 1)
+                .entries
+                .is_empty(),
+            "TP=4 boot must not inherit TP=1 persisted step curves"
+        );
+
+        // 4. Dual-catalog Wide + Narrow DP-EP isolation: configure_dual_rank_scheduler_with_overflow_and_cost_cache
+        //    loads and persists Wide and Narrow catalogs under strictly distinct files & fingerprints.
+        let mut dual_cfg = make_config(
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 4,
+            },
+            72,
+        );
+        let mut dual_manifest = crate::model::testing::manifest(&dual_cfg);
+        let narrow_batch_cap = 4usize;
+        let mut narrow_extras = Vec::new();
+        let mut narrow_contracts = Vec::new();
+        for g in &dual_manifest.graphs {
+            let mirror = matches!(
+                g.kind,
+                GraphKind::Prefill
+                    | GraphKind::TerminalPrefill
+                    | GraphKind::Decode
+                    | GraphKind::Resume
+                    | GraphKind::Speculative
+            ) && g.batch_capacity <= narrow_batch_cap;
+            if mirror {
+                let mut n = g.clone();
+                n.name = format!("narrow-{}", g.name);
+                narrow_extras.push(n);
+                if let Ok(sem) = dual_cfg.contract.graph(&g.name) {
+                    let mut n_sem = sem.clone();
+                    n_sem.graph = format!("narrow-{}", g.name);
+                    narrow_contracts.push(n_sem);
+                }
+            }
+        }
+        dual_manifest.graphs.extend(narrow_extras);
+        dual_cfg.contract.graphs.extend(narrow_contracts);
+        for (i, g) in dual_manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+
+        let (mut active_narrow, dual_state) =
+            dp_ep_runtime::configure_dual_rank_scheduler_with_overflow_and_cost_cache(
+                &dual_cfg,
+                &dual_manifest,
+                PolicyConfig::default(),
+                None,
+                false,
+                Some(&binding_240w),
+            )
+            .unwrap();
+        let (mode, mut standby_wide) = dual_state.expect("dual catalog expected");
+        assert_eq!(mode, ExecutionMode::Narrow);
+
+        // Observe Init + Prefill on Narrow (Prefill = 111 us), swap to Wide, and observe
+        // Prefill on Wide (Prefill = 999 us). Init is a shared maintenance graph copied on
+        // swap_catalog, whereas Prefill/Decode/Speculative curves must stay strictly isolated
+        // per catalog across save and restart.
+        let fp_narrow = binding_240w.fingerprint(&dual_cfg, "narrow");
+        let fp_wide = binding_240w.fingerprint(&dual_cfg, "wide");
+        assert_ne!(
+            fp_narrow.resolve_cache_path(&dir),
+            fp_wide.resolve_cache_path(&dir)
+        );
+        let mut dual_fence = 1u64;
+        let mut dual_now_ns = 10_000u64;
+        let dual_req_cap = dual_cfg.limits.request_capacity();
+        let narrow_req = active_narrow.admit(make_spec(64, 1)).unwrap();
+        let mut saw_narrow_prefill = false;
+        for _ in 0..4 {
+            let kind = run_one_step(
+                &mut active_narrow,
+                dual_req_cap,
+                &mut dual_fence,
+                &mut dual_now_ns,
+                &|k| match k {
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => 111_000,
+                    _ => 50_000,
+                },
+            )
+            .unwrap();
+            if matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill) {
+                saw_narrow_prefill = true;
+                break;
+            }
+        }
+        assert!(saw_narrow_prefill, "expected Narrow Prefill observation");
+        active_narrow.cancel(narrow_req).unwrap();
+
+        active_narrow.swap_catalog(&mut standby_wide).unwrap();
+        let _ = active_narrow.admit(make_spec(64, 2)).unwrap();
+        let mut saw_wide_prefill = false;
+        for _ in 0..4 {
+            let kind = run_one_step(
+                &mut active_narrow,
+                dual_req_cap,
+                &mut dual_fence,
+                &mut dual_now_ns,
+                &|k| match k {
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => 999_000,
+                    _ => 50_000,
+                },
+            )
+            .unwrap();
+            if matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill) {
+                saw_wide_prefill = true;
+                break;
+            }
+        }
+        assert!(saw_wide_prefill, "expected Wide Prefill observation");
+
+        // Save both active Wide and standby Narrow catalogs (mirroring rank-0 shutdown).
+        binding_240w.save_scheduler(&active_narrow, &dual_cfg, "wide");
+        binding_240w.save_catalog(&standby_wide, &dual_cfg, "narrow");
+
+        // Fresh dual-catalog restart restores Wide and Narrow independently.
+        let (restarted_narrow, restarted_dual) =
+            dp_ep_runtime::configure_dual_rank_scheduler_with_overflow_and_cost_cache(
+                &dual_cfg,
+                &dual_manifest,
+                PolicyConfig::default(),
+                None,
+                false,
+                Some(&binding_240w),
+            )
+            .unwrap();
+        let (_, restarted_wide) = restarted_dual.unwrap();
+        let narrow_restored = restarted_narrow.export_cost_profile(fp_narrow, 1).entries;
+        let wide_restored = restarted_wide.export_cost_profile(fp_wide, 1).entries;
+        assert!(
+            narrow_restored.iter().any(|e| {
+                matches!(e.key.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                    && e.nanos == 111_000
+            }),
+            "Narrow restart must restore its own 111 us Prefill curve: {narrow_restored:?}"
+        );
+        assert!(
+            wide_restored.iter().any(|e| {
+                matches!(e.key.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                    && e.nanos == 999_000
+            }),
+            "Wide restart must restore its own 999 us Prefill curve: {wide_restored:?}"
+        );
+        assert!(
+            !narrow_restored.iter().any(|e| e.nanos == 999_000),
+            "Wide curves must never leak into Narrow catalog"
+        );
+        assert!(
+            !wide_restored.iter().any(|e| e.nanos == 111_000),
+            "Narrow curves must never leak into Wide catalog"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

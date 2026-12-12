@@ -100,6 +100,7 @@ type GetCapabilityFn = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int)
 type GetUtilizationFn = unsafe extern "C" fn(*mut c_void, *mut Utilization) -> c_int;
 type GetSensorFn = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
 type GetP2pFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint, *mut c_uint) -> c_int;
+type GetU32Fn = unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int;
 
 /// Initialized process-wide NVML function table backed by a permanently loaded system library.
 pub struct Nvml {
@@ -119,6 +120,8 @@ pub struct Nvml {
     get_temperature: Option<GetSensorFn>,
     get_clock: Option<GetSensorFn>,
     get_p2p: Option<GetP2pFn>,
+    get_enforced_power_limit: Option<GetU32Fn>,
+    get_power_management_limit: Option<GetU32Fn>,
 }
 
 // SAFETY: All stored symbols point into a leaked process-lifetime dynamic library and NVML APIs
@@ -213,6 +216,14 @@ impl Nvml {
                 get_temperature: load_optional(library, b"nvmlDeviceGetTemperature\0"),
                 get_clock: load_optional(library, b"nvmlDeviceGetClockInfo\0"),
                 get_p2p: load_optional(library, b"nvmlDeviceGetP2PStatus\0"),
+                get_enforced_power_limit: load_optional(
+                    library,
+                    b"nvmlDeviceGetEnforcedPowerLimit\0",
+                ),
+                get_power_management_limit: load_optional(
+                    library,
+                    b"nvmlDeviceGetPowerManagementLimit\0",
+                ),
             })
         })
         .as_ref()
@@ -376,6 +387,29 @@ impl Nvml {
         // SAFETY: Output pointer is valid for the duration of the call.
         let code = unsafe { query(device1.0, device2.0, p2p_index, &mut status) };
         Some(if code == 0 { Ok(status) } else { Err(code) })
+    }
+
+    /// Enforced power management limit rounded to whole watts (`nvmlDeviceGetEnforcedPowerLimit`,
+    /// falling back to `nvmlDeviceGetPowerManagementLimit`, both reported by NVML in milliwatts).
+    /// Returns `None` if neither symbol is present.
+    pub fn device_enforced_power_limit_watts(
+        &self,
+        device: Device,
+    ) -> Option<std::result::Result<u32, c_int>> {
+        let mut last_err = None;
+        for query in [self.get_enforced_power_limit, self.get_power_management_limit]
+            .into_iter()
+            .flatten()
+        {
+            let mut milliwatts: c_uint = 0;
+            // SAFETY: `device` is an active NVML handle and `milliwatts` is a valid output pointer.
+            let code = unsafe { query(device.0, &mut milliwatts) };
+            if code == 0 {
+                return Some(Ok((milliwatts.saturating_add(500)) / 1000));
+            }
+            last_err = Some(code);
+        }
+        last_err.map(Err)
     }
 }
 

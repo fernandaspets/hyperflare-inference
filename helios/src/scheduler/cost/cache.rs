@@ -12,12 +12,12 @@
 //! with a `blake2b-256` payload checksum, wall-clock TTL, and fail-open loading
 //! (zero state mutation when absent, mismatched, expired, or corrupted).
 //!
-//! Current scope: this module implements the serialization, validation, and
-//! [`ActionCosts`] / [`super::super::RequestScheduler`] / `SchedulerCatalog`
-//! save/load primitives. Server startup loading, shutdown persistence, and CLI
-//! cache-path wiring are not yet connected and are tracked in `docs/TODO.txt`.
+//! Startup restoration, clean-shutdown atomic persistence (single-worker and
+//! dual-catalog DP-EP Wide/Narrow), and `--cost-cache-path` CLI wiring live in
+//! `helios/src/server/runtime.rs`, `helios/src/server/runtime/dp_ep_runtime.rs`,
+//! and `flare-cli/src/{cli,main}.rs`.
 
-#![allow(dead_code)]
+#![cfg_attr(not(feature = "server"), allow(dead_code))]
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -113,6 +113,46 @@ impl CostCurveFingerprint {
     pub(crate) fn default_cache_path(&self, cache_dir: &Path) -> PathBuf {
         cache_dir.join(self.cache_file_name())
     }
+
+    /// Resolve a user-configured `--cost-cache-path` (either a directory or a file path)
+    /// into a catalog-isolated cache file path.
+    ///
+    /// - Directories (existing directories, paths ending with a separator, or paths without a
+    ///   file extension) use `default_cache_path(configured_path)`, isolating every
+    ///   `(package_digest, world_size, device_arch, power_cap_bucket_w, catalog_tag)` cleanly.
+    /// - Explicit file paths (with an extension) are used directly for `"default"` and suffixed
+    ///   with `.{catalog_tag}` before the extension for dual-catalog families (`"wide"`,
+    ///   `"narrow"`) so Wide and Narrow curves never overwrite each other.
+    pub(crate) fn resolve_cache_path(&self, configured_path: &Path) -> PathBuf {
+        let raw = configured_path.to_string_lossy();
+        let ends_with_sep = raw.ends_with('/') || raw.ends_with('\\');
+        if configured_path.is_dir() || ends_with_sep || configured_path.extension().is_none() {
+            return self.default_cache_path(configured_path);
+        }
+        if self.catalog_tag == "default" {
+            return configured_path.to_path_buf();
+        }
+        let stem = configured_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cost-curves");
+        let ext = configured_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("helios-cache");
+        let safe_tag: String = self
+            .catalog_tag
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        configured_path.with_file_name(format!("{stem}.{safe_tag}.{ext}"))
+    }
 }
 
 /// How restored entries' freshness state is initialized relative to the
@@ -127,6 +167,7 @@ pub(crate) enum CostCurveRestoreFreshness {
     /// `Snapshot` / `Prefill` / `Decode` durations are immediately available
     /// while `stale_keys()` queues background verification probes whose first
     /// live sample replaces the seeded window and restores freshness.
+    #[cfg_attr(not(test), allow(dead_code))]
     StaleRefresh,
 }
 
@@ -266,7 +307,7 @@ fn str_to_kind(s: &str) -> Option<GraphKind> {
 fn escape_field(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
-        if b < 0x20 || b >= 0x7f || matches!(b, b'%' | b'\n' | b'\r' | b'=') {
+        if b < 0x20 || b >= 0x7f || matches!(b, b'%' | b'=') {
             use std::fmt::Write as _;
             let _ = write!(&mut out, "%{b:02X}");
         } else {
@@ -769,7 +810,10 @@ fn restore_prefill_model(
 }
 
 impl ActionCosts {
-    /// Export every measured (`nanos > 0`) graph curve in deterministic order.
+    /// Export every live-verified (`nanos > 0 && !needs_refresh`) graph curve in
+    /// deterministic order. Entries restored under `StaleRefresh` that were never
+    /// re-observed live are excluded so clean shutdown cannot re-stamp unverified
+    /// curves with a fresh timestamp.
     pub(crate) fn export_cost_profile(
         &self,
         fingerprint: CostCurveFingerprint,
@@ -777,7 +821,7 @@ impl ActionCosts {
     ) -> CostCurveSnapshot {
         let mut entries = Vec::new();
         for &(key, ref est) in &self.entries {
-            if est.nanos == 0 {
+            if est.nanos == 0 || est.needs_refresh {
                 continue;
             }
             let (replays_arr, replays_len) = est.replays.ring.chronological();
@@ -930,6 +974,7 @@ impl ActionCosts {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn save_cost_profile_atomic(
         &self,
         path: &Path,
@@ -940,6 +985,7 @@ impl ActionCosts {
         snapshot.write_atomic(path)
     }
 
+    #[cfg(test)]
     pub(crate) fn load_cost_profile_fail_open(
         &mut self,
         path: &Path,
@@ -983,6 +1029,7 @@ impl super::super::RequestScheduler {
     }
 
     /// Atomically persist the scheduler's learned step curves to `path`.
+    #[cfg(test)]
     pub(crate) fn save_cost_profile_atomic(
         &self,
         path: &Path,
@@ -1001,13 +1048,11 @@ impl super::super::RequestScheduler {
         policy: &CostCurveCachePolicy,
         now_unix_s: u64,
     ) -> CostCurveLoadOutcome {
-        let outcome = self
-            .costs
-            .load_cost_profile_fail_open(path, expected, policy, now_unix_s);
-        if outcome.applied_entries() > 0 {
-            self.checkpoint_selections.borrow_mut().take();
-        }
-        outcome
+        let snapshot = match CostCurveSnapshot::read_fail_open(path) {
+            Ok(s) => s,
+            Err(reason) => return CostCurveLoadOutcome::Skipped(reason),
+        };
+        self.import_cost_profile(&snapshot, expected, policy, now_unix_s)
     }
 }
 
@@ -1024,6 +1069,7 @@ impl super::super::SchedulerCatalog {
     }
 
     /// Atomically persist a standby dual-catalog family's learned step curves.
+    #[cfg(test)]
     pub(crate) fn save_cost_profile_atomic(
         &self,
         path: &Path,
@@ -1035,6 +1081,7 @@ impl super::super::SchedulerCatalog {
     }
 
     /// Fail-open load into a standby dual-catalog family (`"wide"` / `"narrow"`).
+    #[cfg(test)]
     pub(crate) fn load_cost_profile_fail_open(
         &mut self,
         path: &Path,
@@ -1975,5 +2022,76 @@ mod tests {
         assert!(!oversize_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_refresh_unverified_entries_excluded_from_export_and_resolve_cache_path_isolates_catalogs() {
+        let graphs = vec![
+            make_graph("snap_b1", GraphKind::Snapshot, 1, 1, 0, 0, 0),
+            make_graph("dec_b1", GraphKind::Decode, 1, 1, 0, 0, 0),
+        ];
+        let mut learned = ActionCosts::prepared(&graphs, 16).unwrap();
+        let snap_step = make_step(GraphKind::Snapshot, 1, 1, 0, 0, 0, 0);
+        let dec_step = make_step(GraphKind::Decode, 1, 1, 0, 0, 0, 0);
+        let dec_k = Key {
+            drafts: 0,
+            kind: GraphKind::Decode,
+            batch: 1,
+            tokens: 1,
+            prefill: 0,
+            packed: 0,
+        };
+        learned.observe(&snap_step, timing(400_000));
+        learned.observe(&dec_step, timing(1_200_000));
+
+        let fp = CostCurveFingerprint::new("pkg_stale_export", 4, "sm_120", 240, "wide");
+        let snapshot = learned.export_cost_profile(fp.clone(), 1_797_000_000);
+        assert_eq!(snapshot.entries.len(), 2);
+
+        // Restore under StaleRefresh at now_ns == 0: neither curve is live-verified yet,
+        // so exporting immediately must omit both entries instead of re-stamping them fresh.
+        let mut restored = ActionCosts::prepared(&graphs, 16).unwrap();
+        let policy = CostCurveCachePolicy {
+            freshness: CostCurveRestoreFreshness::StaleRefresh,
+            ..CostCurveCachePolicy::default()
+        };
+        let outcome = restored.import_cost_profile(&snapshot, &fp, &policy, 1_797_000_010);
+        assert_eq!(outcome.applied_entries(), 2);
+        let before_live = restored.export_cost_profile(fp.clone(), 1_797_000_020);
+        assert!(
+            before_live.entries.is_empty(),
+            "un-reverified StaleRefresh entries must not be exported as fresh"
+        );
+
+        // Once dec_k is observed live, only dec_k becomes exportable while snap_k stays excluded.
+        restored.observe(&dec_step, timing(1_150_000));
+        let after_one = restored.export_cost_profile(fp.clone(), 1_797_000_030);
+        assert_eq!(after_one.entries.len(), 1);
+        assert_eq!(after_one.entries[0].key, dec_k);
+        assert_eq!(after_one.entries[0].nanos, 1_150_000);
+
+        // resolve_cache_path isolates Wide vs Narrow on both directories and explicit file paths.
+        let fp_default = CostCurveFingerprint::new("pkg", 1, "sm_120", 240, "default");
+        let fp_wide = CostCurveFingerprint::new("pkg", 4, "sm_120", 240, "wide");
+        let fp_narrow = CostCurveFingerprint::new("pkg", 4, "sm_120", 240, "narrow");
+        let dir_path = Path::new("/tmp/flare-cost-cache-dir");
+        assert_eq!(
+            fp_wide.resolve_cache_path(dir_path),
+            fp_wide.default_cache_path(dir_path)
+        );
+        assert_ne!(
+            fp_wide.resolve_cache_path(dir_path),
+            fp_narrow.resolve_cache_path(dir_path)
+        );
+        let file_path = Path::new("/tmp/custom-curves.helios-cache");
+        assert_eq!(fp_default.resolve_cache_path(file_path), file_path);
+        assert_eq!(
+            fp_wide.resolve_cache_path(file_path),
+            Path::new("/tmp/custom-curves.wide.helios-cache")
+        );
+        assert_eq!(
+            fp_narrow.resolve_cache_path(file_path),
+            Path::new("/tmp/custom-curves.narrow.helios-cache")
+        );
     }
 }

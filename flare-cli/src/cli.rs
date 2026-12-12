@@ -684,6 +684,7 @@ impl OrbitPush {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            cost_cache_path: None,
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -803,6 +804,12 @@ pub struct OrbitRun {
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
 
+    /// Directory or file path for persisted scheduler hardware step-curve caching
+    /// across restarts (directories store per-catalog hashed files; file paths suffix
+    /// `.wide` / `.narrow` for dual-catalog DP-EP cores) [default: disabled].
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub cost_cache_path: Option<PathBuf>,
+
     /// File on rank zero's node containing the serving API key; overrides its [server].api_key.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
@@ -858,6 +865,9 @@ impl OrbitRun {
         if let Some(fraction) = self.scheduler_checkpoint_extra_work_fraction {
             options.extend(["--scheduler-checkpoint-extra-work-fraction".into(), fraction.to_string()]);
         }
+        if let Some(path) = &self.cost_cache_path {
+            options.extend(["--cost-cache-path".into(), path.display().to_string()]);
+        }
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
@@ -892,6 +902,7 @@ impl OrbitRun {
             scheduler_terminal_value: self.scheduler_terminal_value,
             scheduler_terminal_age_price: self.scheduler_terminal_age_price,
             scheduler_checkpoint_extra_work_fraction: self.scheduler_checkpoint_extra_work_fraction,
+            cost_cache_path: self.cost_cache_path.clone(),
             bypass_performance_check: false,
             serving: self.serving.clone(),
         }
@@ -1058,6 +1069,12 @@ pub struct Run {
     /// Terminal checkpoints also earn allowance from completed decode work.
     #[arg(long, value_name = "FRACTION", value_parser = checkpoint_extra_work_fraction, help_heading = "Serving options")]
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+
+    /// Directory or file path for persisted scheduler hardware step-curve caching
+    /// across restarts (directories store per-catalog hashed files; file paths suffix
+    /// `.wide` / `.narrow` for dual-catalog DP-EP cores) [default: disabled].
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub cost_cache_path: Option<PathBuf>,
 
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]
@@ -1784,6 +1801,44 @@ mod tests {
         let defaults = run(&["flare", "run", "model"]);
         assert_eq!(defaults.scheduler_terminal_value, None);
         assert_eq!(defaults.scheduler_terminal_age_price, None);
+        assert_eq!(defaults.cost_cache_path, None);
+        let with_cache = run(&[
+            "flare",
+            "run",
+            "model",
+            "--cost-cache-path",
+            "/var/cache/flare/cost-curves",
+        ]);
+        assert_eq!(
+            with_cache.cost_cache_path,
+            Some(PathBuf::from("/var/cache/flare/cost-curves"))
+        );
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Run(orbit_cache),
+            ..
+        }) = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model",
+            "--cost-cache-path",
+            "/var/cache/flare/cost-curves",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected orbit run");
+        };
+        assert_eq!(
+            orbit_cache.run_args().cost_cache_path,
+            Some(PathBuf::from("/var/cache/flare/cost-curves"))
+        );
+        assert!(
+            orbit_cache
+                .rank_zero_options()
+                .windows(2)
+                .any(|w| w == ["--cost-cache-path", "/var/cache/flare/cost-curves"])
+        );
         for flag in [
             "--scheduler-terminal-value",
             "--scheduler-terminal-age-price",

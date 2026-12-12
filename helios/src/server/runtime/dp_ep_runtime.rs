@@ -43,10 +43,10 @@ use crate::{
 };
 
 use super::{
-    ImagePreparation, Incoming, ModelRuntime, NarrowAdmitOutcome, RuntimeIngress, Worker,
-    check_async_transfers_health, collect_async_transfer_health, collect_engram_stats,
-    configure_scheduler, configure_scheduler_for_graphs_with_options, observe_submission,
-    validate_sampling_admissions,
+    CostCacheBinding, ImagePreparation, Incoming, ModelRuntime, NarrowAdmitOutcome, RuntimeIngress,
+    Worker, check_async_transfers_health, collect_async_transfer_health, collect_engram_stats,
+    configure_scheduler, configure_scheduler_for_graphs_with_options_and_cost_cache,
+    observe_submission, validate_sampling_admissions,
 };
 use super::super::split_speculative::{
     PackedGrammarScratch, SplitCatalog, SplitLaneInput, SplitLaneOutcome, demanded_verify_tokens,
@@ -1559,6 +1559,7 @@ impl DualModeIngress {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_scheduler_for_graphs(
     config: &ModelConfig,
     manifest: &ExecutionManifest,
@@ -1567,8 +1568,10 @@ fn build_scheduler_for_graphs(
     policy: PolicyConfig,
     max_snapshot_restore_batch: Option<usize>,
     skip_snapshot_aliases: bool,
+    cost_cache: Option<&CostCacheBinding>,
+    catalog_tag: &str,
 ) -> Result<RequestScheduler> {
-    configure_scheduler_for_graphs_with_options(
+    configure_scheduler_for_graphs_with_options_and_cost_cache(
         config,
         manifest,
         scheduler_graphs,
@@ -1576,6 +1579,8 @@ fn build_scheduler_for_graphs(
         policy,
         max_snapshot_restore_batch,
         skip_snapshot_aliases,
+        cost_cache,
+        catalog_tag,
     )
 }
 
@@ -1611,6 +1616,24 @@ pub(super) fn configure_dual_rank_scheduler_with_overflow(
     max_snapshot_restore_batch: Option<usize>,
     skip_snapshot_aliases: bool,
 ) -> Result<(RequestScheduler, Option<(ExecutionMode, SchedulerCatalog)>)> {
+    configure_dual_rank_scheduler_with_overflow_and_cost_cache(
+        config,
+        manifest,
+        policy,
+        max_snapshot_restore_batch,
+        skip_snapshot_aliases,
+        None,
+    )
+}
+
+pub(super) fn configure_dual_rank_scheduler_with_overflow_and_cost_cache(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    policy: PolicyConfig,
+    max_snapshot_restore_batch: Option<usize>,
+    skip_snapshot_aliases: bool,
+    cost_cache: Option<&CostCacheBinding>,
+) -> Result<(RequestScheduler, Option<(ExecutionMode, SchedulerCatalog)>)> {
     let wide_graphs: Vec<_> = manifest
         .graphs
         .iter()
@@ -1625,6 +1648,8 @@ pub(super) fn configure_dual_rank_scheduler_with_overflow(
         policy,
         max_snapshot_restore_batch,
         skip_snapshot_aliases,
+        cost_cache,
+        "wide",
     )?;
     if config.parallelism.dp_ep_narrow_max_fleet_concurrency() == 0
         || !manifest.graphs.iter().any(|g| g.is_narrow())
@@ -1651,6 +1676,8 @@ pub(super) fn configure_dual_rank_scheduler_with_overflow(
         policy,
         max_snapshot_restore_batch,
         skip_snapshot_aliases,
+        cost_cache,
+        "narrow",
     )?;
     Ok((
         narrow_scheduler,
@@ -1828,6 +1855,7 @@ fn disabled_dp_ep_admin_tx() -> mpsc::SyncSender<super::AdminCommand> {
 /// # Safety
 /// Every rank manifest's prepared CUDA resources must remain exclusively owned and
 /// retained until [`ModelRuntime::close`] confirms all rank streams have drained.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) unsafe fn start_dp_ep_runtime(
     rank0_manifest: ExecutionManifest,
     config: ModelConfig,
@@ -1836,6 +1864,31 @@ pub(super) unsafe fn start_dp_ep_runtime(
     frontend: Arc<crate::frontend::Frontend>,
     peers: Option<RankPeers>,
     policy: PolicyConfig,
+) -> std::result::Result<ModelRuntime, crate::server::StartFailure> {
+    unsafe {
+        start_dp_ep_runtime_with_cost_cache(
+            rank0_manifest,
+            config,
+            queue_capacity,
+            event_capacity,
+            frontend,
+            peers,
+            policy,
+            None,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn start_dp_ep_runtime_with_cost_cache(
+    rank0_manifest: ExecutionManifest,
+    config: ModelConfig,
+    queue_capacity: usize,
+    event_capacity: usize,
+    frontend: Arc<crate::frontend::Frontend>,
+    peers: Option<RankPeers>,
+    policy: PolicyConfig,
+    cost_cache: Option<Arc<CostCacheBinding>>,
 ) -> std::result::Result<ModelRuntime, crate::server::StartFailure> {
     let world_size = config.parallelism.world_size();
     let engram_stats = collect_engram_stats(&rank0_manifest, peers.as_ref());
@@ -1951,6 +2004,7 @@ pub(super) unsafe fn start_dp_ep_runtime(
         let r_shared_offload = shared_offload.clone();
         let r_finished = finished.clone();
         let r_finished_ranks = finished_ranks.clone();
+        let r_cost_cache = cost_cache.clone();
 
         thread::Builder::new()
             .name(format!("flare-dpep-r{rank}"))
@@ -1973,6 +2027,7 @@ pub(super) unsafe fn start_dp_ep_runtime(
                     rx,
                     queue_capacity,
                     policy,
+                    r_cost_cache.as_deref(),
                     ready_tx,
                 );
                 r_health.store(false, Ordering::Release);
@@ -2377,6 +2432,7 @@ fn run_dp_ep_rank_thread(
     receiver: mpsc::Receiver<Vec<Incoming>>,
     queue_capacity: usize,
     policy: PolicyConfig,
+    cost_cache: Option<&CostCacheBinding>,
     ready_tx: mpsc::Sender<(usize, Result<()>)>,
 ) -> Shutdown {
     let host_plan = HostSnapshotPlan::plan(config, &manifest, available_host_bytes);
@@ -2425,13 +2481,15 @@ fn run_dp_ep_rank_thread(
                     config.clone()
                 }
             });
-            let (scheduler, dual_catalog_state) = configure_dual_rank_scheduler_with_overflow(
-                effective_config,
-                executor.manifest(),
-                policy,
-                overflow_info.map(|(_, _, max_batch)| max_batch),
-                overflow_info.is_some(),
-            )?;
+            let (scheduler, dual_catalog_state) =
+                configure_dual_rank_scheduler_with_overflow_and_cost_cache(
+                    effective_config,
+                    executor.manifest(),
+                    policy,
+                    overflow_info.map(|(_, _, max_batch)| max_batch),
+                    overflow_info.is_some(),
+                    cost_cache,
+                )?;
             if let (Some(plan), Some(_)) = (host_plan.as_ref(), overflow_info)
                 && scheduler.snapshot_slot(SnapshotId(0)).0 != plan.execution_rows
             {
@@ -2547,9 +2605,18 @@ fn run_dp_ep_rank_thread(
         dual.close_and_fail_all(&final_error);
     }
     fleet_metrics.update_offload_urgent(rank, false, executor.copy_gate());
-    finalize_dp_ep_rank_shutdown(rank, &mut worker, &mut executor, coordinator, fleet_metrics, error)
+    finalize_dp_ep_rank_shutdown_with_cost_cache(
+        rank,
+        &mut worker,
+        &mut executor,
+        coordinator,
+        fleet_metrics,
+        error,
+        cost_cache,
+    )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
     rank: usize,
     worker: &mut Worker<'_>,
@@ -2557,6 +2624,26 @@ fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
     coordinator: &DpEpCoordinator,
     fleet_metrics: &DpEpFleetMetrics,
     error: Option<Error>,
+) -> Shutdown {
+    finalize_dp_ep_rank_shutdown_with_cost_cache(
+        rank,
+        worker,
+        executor,
+        coordinator,
+        fleet_metrics,
+        error,
+        None,
+    )
+}
+
+fn finalize_dp_ep_rank_shutdown_with_cost_cache<S: StartupBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    executor: &mut S,
+    coordinator: &DpEpCoordinator,
+    fleet_metrics: &DpEpFleetMetrics,
+    error: Option<Error>,
+    cost_cache: Option<&CostCacheBinding>,
 ) -> Shutdown {
     let final_error = error.clone().unwrap_or_else(|| {
         Error::execution(ExecutionError::Closed, "DP-EP model runtime stopped")
@@ -2576,6 +2663,25 @@ fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
     };
     worker.close_store(&mut shutdown);
     if shutdown.drained {
+        if rank == 0
+            && error.is_none()
+            && shutdown.error.is_none()
+            && let Some(binding) = cost_cache
+        {
+            match worker.dual_catalog.as_ref() {
+                Some((ExecutionMode::Narrow, wide_catalog)) => {
+                    binding.save_scheduler(&worker.scheduler, worker.config, "narrow");
+                    binding.save_catalog(wide_catalog, worker.config, "wide");
+                }
+                Some((ExecutionMode::Wide, narrow_catalog)) => {
+                    binding.save_scheduler(&worker.scheduler, worker.config, "wide");
+                    binding.save_catalog(narrow_catalog, worker.config, "narrow");
+                }
+                None => {
+                    binding.save_scheduler(&worker.scheduler, worker.config, "wide");
+                }
+            }
+        }
         let _ = worker.scheduler.release_after_shutdown(&shutdown);
         fleet_metrics.publish_shutdown(
             rank,
