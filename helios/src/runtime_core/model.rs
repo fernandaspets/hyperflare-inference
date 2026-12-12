@@ -256,7 +256,8 @@ fn copy_gate_policy(
 }
 
 /// Number of independent per-rank [`crate::offload::PeerGraphLeases`] callers that acquire
-/// [`crate::offload::CopyEngineGate`] per collective wave (`world_size` under DP-EP; `1` under TP).
+/// [`crate::offload::CopyEngineGate`] per collective wave (`local_ranks` under DP-EP, which
+/// equals `world_size` because multi-host DP-EP is rejected at model load; `1` under TP).
 fn copy_gate_peer_callers_per_wave(
     parallelism: crate::model::ParallelismContract,
     local_ranks: usize,
@@ -266,6 +267,21 @@ fn copy_gate_peer_callers_per_wave(
     } else {
         1
     }
+}
+
+/// Construct the model's shared [`crate::offload::CopyEngineGate`] when gating is enabled,
+/// scaling streak budgets by [`copy_gate_peer_callers_per_wave`].
+fn build_copy_gate(
+    enable_copy_gate: bool,
+    parallelism: crate::model::ParallelismContract,
+    local_ranks: usize,
+) -> Option<std::sync::Arc<crate::offload::CopyEngineGate>> {
+    enable_copy_gate.then(|| {
+        let callers_per_wave = copy_gate_peer_callers_per_wave(parallelism, local_ranks);
+        std::sync::Arc::new(crate::offload::CopyEngineGate::with_peer_callers_per_wave(
+            callers_per_wave,
+        ))
+    })
 }
 
 /// Reject cores that combine `Execution.async_transfers` with graphs containing Copy Engine
@@ -1709,13 +1725,8 @@ impl NativeModel {
                         rank.set_gate_peer_access(true);
                     }
                 }
-                model.copy_gate = enable_copy_gate.then(|| {
-                    let callers_per_wave =
-                        copy_gate_peer_callers_per_wave(parallelism, model.ranks.len());
-                    std::sync::Arc::new(crate::offload::CopyEngineGate::with_peer_callers_per_wave(
-                        callers_per_wave,
-                    ))
-                });
+                model.copy_gate =
+                    build_copy_gate(enable_copy_gate, parallelism, model.ranks.len());
                 Ok(())
             };
             let mut prepare_caches = |model: &mut Self,
@@ -3211,6 +3222,14 @@ mod tests {
         assert_eq!(copy_gate_peer_callers_per_wave(tp, 4), 1);
         assert_eq!(copy_gate_peer_callers_per_wave(dp4, 4), 4);
         assert_eq!(copy_gate_peer_callers_per_wave(dp8, 8), 8);
+
+        assert!(build_copy_gate(false, dp4, 4).is_none());
+        let tp_gate = build_copy_gate(true, tp, 4).expect("TP gate enabled");
+        assert_eq!(tp_gate.streak_limits(), (4, 64));
+        let dp4_gate = build_copy_gate(true, dp4, 4).expect("DP4-EP4 gate enabled");
+        assert_eq!(dp4_gate.streak_limits(), (16, 256));
+        let dp8_gate = build_copy_gate(true, dp8, 8).expect("DP8-EP8 gate enabled");
+        assert_eq!(dp8_gate.streak_limits(), (32, 512));
     }
 
     #[test]

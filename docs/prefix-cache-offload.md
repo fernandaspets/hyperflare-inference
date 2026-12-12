@@ -516,19 +516,23 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   gated peer-access graphs (120 s drain bound); models without gated graphs stay
   ungated. `CopyEngineGate` separates latency-critical inbound H2D restores
   (`OffloadPriority::Urgent`, 16 MiB batches, bounded fairness wave every 4
-  peer-copy admissions blocking new background D2H admissions while urgent
-  batches are active or waiting) from opportunistic outbound D2H checkpoint
-  captures (`OffloadPriority::Background`, 4 MiB gated quanta across raw
-  transfers, CPU-codec staging, and GPU-codec page batches—or one unit for
-  GPU-codec pages or rows exceeding 4 MiB—running immediately during idle gaps
-  and tracking an independent 64-admission peer streak so urgent restores never
-  reset a waiting background countdown). Once a waiting background capture
-  reaches its streak budget (or in a peer-free gap), at most 2 urgent waves or
-  unqueued urgent admissions may preempt it before it earns a bounded wave;
-  when GPU cache unpin pressure is active (`set_background_urgent(true)` on
-  eviction shortfall, admission blocking, starved decode reservations, or
-  deferred copy-outs), background captures promote to the 4-step streak and
-  strict 1:1 wave alternation with urgent restores.
+  peer-copy admissions—scaled to `4·W` admissions under `W`-rank single-host
+  DP-EP where each local rank shares the gate through its own `PeerGraphLeases`,
+  preserving a 4-wave cadence for uniform one-gated-graph-per-rank waves—blocking
+  new background D2H admissions while urgent batches are active or waiting) from
+  opportunistic outbound D2H checkpoint captures (`OffloadPriority::Background`,
+  4 MiB gated quanta across raw transfers, CPU-codec staging, and GPU-codec page
+  batches—or one unit for GPU-codec pages or rows exceeding 4 MiB—running
+  immediately during idle gaps and tracking an independent 64-admission peer
+  streak—`64·W` admissions under `W`-rank DP-EP—so urgent restores never reset a
+  waiting background countdown). Once a waiting background capture reaches its
+  streak budget (or in a peer-free gap), at most 2 urgent waves or unqueued
+  urgent admissions may preempt it before it earns a bounded wave (unscaled
+  under DP-EP because deferrals count urgent waves rather than per-rank
+  admissions); when GPU cache unpin pressure is active (`set_background_urgent(true)`
+  on eviction shortfall, admission blocking, starved decode reservations, or
+  deferred copy-outs), background captures promote to the 4-step (`4·W` under
+  DP-EP) streak and strict 1:1 wave alternation with urgent restores.
   When a gated submission fails after cross-rank commit or an executor closes
   (including on `RankExecutor` drop) without confirming GPU drain,
   `CopyEngineGate::poison` terminally blocks all waiting and future peer-graph
