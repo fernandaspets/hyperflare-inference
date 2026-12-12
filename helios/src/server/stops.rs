@@ -8,6 +8,11 @@ use crate::{AdmissionError, Error, Result};
 
 pub(super) struct TokenStops {
     sequences: Vec<Vec<u32>>,
+    /// Single-token stop IDs (`seq.len() == 1`) checked in O(1) without touching `held`.
+    single_tokens: Vec<u32>,
+    /// First token ID of every multi-token stop sequence (`seq.len() >= 2`) so unbuffered
+    /// non-prefix tokens bypass `held` push/drain and suffix scans.
+    multi_starts: Vec<u32>,
     held: Vec<u32>,
 }
 impl TokenStops {
@@ -24,12 +29,37 @@ impl TokenStops {
                 "token stops allow at most sixteen nonempty sequences of at most 64 vocabulary IDs",
             ));
         }
+        let mut single_tokens = Vec::new();
+        let mut multi_starts = Vec::new();
+        for sequence in &sequences {
+            if sequence.len() == 1 {
+                if !single_tokens.contains(&sequence[0]) {
+                    single_tokens.push(sequence[0]);
+                }
+            } else if !multi_starts.contains(&sequence[0]) {
+                multi_starts.push(sequence[0]);
+            }
+        }
+        let held_cap = if multi_starts.is_empty() { 0 } else { 64 };
         Ok(Self {
             sequences,
-            held: Vec::with_capacity(64),
+            single_tokens,
+            multi_starts,
+            held: Vec::with_capacity(held_cap),
         })
     }
     pub fn push(&mut self, token: u32) -> (Vec<u32>, bool) {
+        if self.sequences.is_empty() {
+            return (vec![token], false);
+        }
+        if self.held.is_empty() {
+            if self.single_tokens.contains(&token) {
+                return (Vec::new(), true);
+            }
+            if !self.multi_starts.contains(&token) {
+                return (vec![token], false);
+            }
+        }
         self.held.push(token);
         if let Some(length) = self
             .sequences
@@ -45,14 +75,18 @@ impl TokenStops {
         let retain = self
             .sequences
             .iter()
+            .filter(|sequence| sequence.len() > 1)
             .flat_map(|sequence| {
-                (1..sequence.len())
+                (1..sequence.len().min(self.held.len() + 1))
                     .rev()
                     .filter(|length| self.held.ends_with(&sequence[..*length]))
                     .take(1)
             })
             .max()
             .unwrap_or(0);
+        if retain == 0 {
+            return (self.held.drain(..).collect(), false);
+        }
         (self.held.drain(..self.held.len() - retain).collect(), false)
     }
     pub fn finish(&mut self) -> Vec<u32> {
@@ -79,23 +113,76 @@ pub(super) fn validate_strings(strings: &[String], token_stops: bool) -> Result<
     Ok(())
 }
 
+#[inline]
+fn set_byte_bit(mask: &mut [u64; 4], byte: u8) {
+    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+}
+
+#[inline]
+fn has_byte_bit(mask: &[u64; 4], byte: u8) -> bool {
+    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+}
+
 struct StringStops {
     strings: Vec<String>,
+    /// 256-bit bitmap of the first UTF-8 byte of each stop string.
+    first_bytes: [u64; 4],
+    /// 256-bit bitmap of every byte that terminates a proper non-empty char-boundary prefix
+    /// of any stop string.
+    prefix_last_bytes: [u64; 4],
+    /// Maximum byte length of any proper non-empty prefix across `strings`.
+    max_prefix_len: usize,
     held: String,
     matched: Option<String>,
 }
 impl StringStops {
     fn new(strings: Vec<String>) -> Result<Self> {
         validate_strings(&strings, false)?;
+        let mut first_bytes = [0u64; 4];
+        let mut prefix_last_bytes = [0u64; 4];
+        let mut max_prefix_len = 0usize;
+        for stop in &strings {
+            if let Some(&first) = stop.as_bytes().first() {
+                set_byte_bit(&mut first_bytes, first);
+            }
+            let bytes = stop.as_bytes();
+            for (len, _) in stop.char_indices().skip(1) {
+                set_byte_bit(&mut prefix_last_bytes, bytes[len - 1]);
+                max_prefix_len = max_prefix_len.max(len);
+            }
+        }
         Ok(Self {
             strings,
+            first_bytes,
+            prefix_last_bytes,
+            max_prefix_len,
             held: String::new(),
             matched: None,
         })
     }
-    fn push(&mut self, text: &str) -> (String, bool) {
+
+    fn push_impl(&mut self, text: &str, out: Option<&mut String>) -> (usize, bool) {
         if self.matched.is_some() {
-            return (String::new(), true);
+            return (0, true);
+        }
+        if self.strings.is_empty() {
+            if let Some(buf) = out {
+                buf.push_str(text);
+            }
+            return (text.len(), false);
+        }
+        // Fast path: when no prefix is buffered and `text` contains no stop start byte, neither
+        // a full stop nor a proper stop prefix can begin anywhere in `text`.
+        if self.held.is_empty()
+            && !text
+                .as_bytes()
+                .iter()
+                .any(|&b| has_byte_bit(&self.first_bytes, b))
+        {
+            if let Some(buf) = out {
+                buf.push_str(text);
+            }
+            return (text.len(), false);
         }
         self.held.push_str(text);
         if let Some((_, at, matched)) = self
@@ -105,24 +192,86 @@ impl StringStops {
             .filter_map(|(i, stop)| self.held.find(stop).map(|at| (at + stop.len(), at, i)))
             .min()
         {
-            let visible = self.held[..at].to_owned();
+            if let Some(buf) = out {
+                buf.push_str(&self.held[..at]);
+            }
             self.held.clear();
             self.matched = Some(self.strings[matched].clone());
-            return (visible, true);
+            return (at, true);
         }
-        let retain = self
-            .strings
-            .iter()
-            .flat_map(|stop| {
-                stop.char_indices()
-                    .skip(1)
-                    .map(|(length, _)| length)
-                    .filter(|length| self.held.ends_with(&stop[..*length]))
-            })
-            .max()
-            .unwrap_or(0);
-        (self.held.drain(..self.held.len() - retain).collect(), false)
+        let retain = if self.max_prefix_len == 0
+            || !self
+                .held
+                .as_bytes()
+                .last()
+                .is_some_and(|&b| has_byte_bit(&self.prefix_last_bytes, b))
+        {
+            0
+        } else {
+            let held_len = self.held.len();
+            let last_byte = self.held.as_bytes()[held_len - 1];
+            let mut best = 0usize;
+            for stop in &self.strings {
+                let limit = held_len.min(stop.len().saturating_sub(1));
+                if limit <= best {
+                    continue;
+                }
+                let mut boundary = limit;
+                while boundary > best && !stop.is_char_boundary(boundary) {
+                    boundary -= 1;
+                }
+                if boundary <= best {
+                    continue;
+                }
+                let stop_bytes = stop.as_bytes();
+                if stop_bytes[boundary - 1] == last_byte && self.held.ends_with(&stop[..boundary]) {
+                    best = boundary;
+                    continue;
+                }
+                for (length, _) in stop[..boundary].char_indices().rev() {
+                    if length <= best {
+                        break;
+                    }
+                    if stop_bytes[length - 1] == last_byte && self.held.ends_with(&stop[..length]) {
+                        best = length;
+                        break;
+                    }
+                }
+            }
+            best
+        };
+        let visible_len = self.held.len() - retain;
+        if let Some(buf) = out {
+            buf.push_str(&self.held[..visible_len]);
+        }
+        if retain == 0 {
+            self.held.clear();
+        } else {
+            self.held.drain(..visible_len);
+        }
+        (visible_len, false)
     }
+
+    #[inline]
+    fn push_len(&mut self, text: &str) -> (usize, bool) {
+        self.push_impl(text, None)
+    }
+
+    #[inline]
+    fn finish_len(&mut self) -> usize {
+        let len = self.held.len();
+        self.held.clear();
+        len
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, text: &str) -> (String, bool) {
+        let mut visible = String::new();
+        let (_, matched) = self.push_impl(text, Some(&mut visible));
+        (visible, matched)
+    }
+
+    #[cfg(test)]
     fn finish(&mut self) -> String {
         std::mem::take(&mut self.held)
     }
@@ -232,8 +381,30 @@ impl<'a> TextStops<'a> {
     }
     fn accept_text(&mut self, text: String, finish: bool) -> (Vec<crate::output::Piece>, bool) {
         use crate::output::Piece;
-        let (visible, matched) = self.stops.push(&text);
-        self.visible_bytes += visible.len();
+        let (visible_len, matched) = self.stops.push_len(&text);
+        // Fast path: no buffered spans/prefixes and this entire chunk is immediately visible.
+        // Emit directly without pushing/popping `self.spans` or stealing `pending_tokens`'s buffer.
+        if !matched
+            && self.spans.is_empty()
+            && self.visible_bytes == 0
+            && self.stops.held.is_empty()
+            && visible_len == text.len()
+        {
+            if text.is_empty() {
+                return (Vec::new(), false);
+            }
+            let mut pieces =
+                Vec::with_capacity(self.pending_entries.len() + self.pending_tokens.len() + 1);
+            pieces.extend(
+                self.pending_entries
+                    .drain(..)
+                    .map(|(_, entry)| Piece::Logprob(entry)),
+            );
+            pieces.extend(self.pending_tokens.drain(..).map(Piece::Token));
+            pieces.push(Piece::Text(text));
+            return (pieces, false);
+        }
+        self.visible_bytes += visible_len;
         if !text.is_empty() {
             self.spans.push_back(Span {
                 tokens: std::mem::take(&mut self.pending_tokens),
@@ -242,7 +413,7 @@ impl<'a> TextStops<'a> {
             });
         }
         if finish && !matched {
-            self.visible_bytes += self.stops.finish().len();
+            self.visible_bytes += self.stops.finish_len();
         }
         let mut pieces = Vec::new();
         while self
@@ -508,5 +679,215 @@ pub(super) mod string_tests {
         }
         let mut stops = StringStops::new(vec!["bc".into(), "abc".into()]).unwrap();
         assert_eq!(stops.push("abc"), (String::new(), true));
+    }
+
+    #[test]
+    fn token_stops_fast_paths_match_reference_across_empty_single_and_multi_sequences() {
+        let reference = |seqs: &[Vec<u32>], input: &[u32]| -> (Vec<u32>, bool) {
+            let mut held = Vec::new();
+            let mut out = Vec::new();
+            for &tok in input {
+                held.push(tok);
+                if let Some(len) = seqs
+                    .iter()
+                    .filter(|s| held.ends_with(s))
+                    .map(Vec::len)
+                    .max()
+                {
+                    out.extend(held.drain(..held.len() - len));
+                    held.clear();
+                    return (out, true);
+                }
+                let retain = seqs
+                    .iter()
+                    .flat_map(|s| {
+                        (1..s.len())
+                            .rev()
+                            .filter(|l| held.ends_with(&s[..*l]))
+                            .take(1)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                out.extend(held.drain(..held.len() - retain));
+            }
+            out.extend(held);
+            (out, false)
+        };
+
+        let cases: &[(&[Vec<u32>], &[u32])] = &[
+            (&[], &[1, 2, 3, 4, 5]),
+            (&[vec![7], vec![9]], &[1, 2, 7, 3]),
+            (&[vec![7], vec![7, 8]], &[1, 7, 8]),
+            (&[vec![1, 2, 3], vec![2, 4], vec![5]], &[9, 1, 2, 9, 1, 2, 4, 5]),
+            (&[vec![1, 2, 3], vec![1, 2, 4]], &[1, 2, 5, 1, 2]),
+        ];
+        for &(seqs, input) in cases {
+            let mut stops = TokenStops::new(seqs.to_vec(), 100).unwrap();
+            let mut out = Vec::new();
+            let mut hit = false;
+            for &tok in input {
+                let (vis, m) = stops.push(tok);
+                out.extend(vis);
+                if m {
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit {
+                out.extend(stops.finish());
+            }
+            assert_eq!((out, hit), reference(seqs, input), "mismatch for seqs={seqs:?}");
+        }
+    }
+
+    #[test]
+    fn string_stops_fast_paths_match_reference_on_long_unicode_and_overlapping_stops() {
+        let long_stop = "x".repeat(512) + "END";
+        let stop_sets = [
+            vec![],
+            vec!["a".into()],
+            vec!["\nObservation:".into(), "\nUser:".into(), "```".into(), "<|eot|>".into()],
+            vec!["世界END".into(), "世界".into(), "é!".into()],
+            vec![long_stop, "xx!".into()],
+        ];
+        let chunks = [
+            "plain ", "text ", "with ", "no ", "matches\n", "Us", "er", " nope ",
+            "``", "x", "世界", "E", "N", "D", " tail", "\nUser:", "after",
+        ];
+        for set in stop_sets {
+            // Reference implementation (unoptimized linear scan).
+            let mut ref_held = String::new();
+            let mut ref_matched: Option<String> = None;
+            let mut ref_out = String::new();
+            let mut ref_hit = false;
+
+            let mut fast = StringStops::new(set.clone()).unwrap();
+            let mut fast_out = String::new();
+            let mut fast_hit = false;
+
+            for chunk in chunks {
+                let (fv, fh) = fast.push(chunk);
+                fast_out.push_str(&fv);
+                fast_hit |= fh;
+
+                if ref_matched.is_some() {
+                    ref_hit = true;
+                    continue;
+                }
+                ref_held.push_str(chunk);
+                if let Some((_, at, idx)) = set
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| ref_held.find(s).map(|at| (at + s.len(), at, i)))
+                    .min()
+                {
+                    ref_out.push_str(&ref_held[..at]);
+                    ref_held.clear();
+                    ref_matched = Some(set[idx].clone());
+                    ref_hit = true;
+                } else {
+                    let retain = set
+                        .iter()
+                        .flat_map(|s| {
+                            s.char_indices()
+                                .skip(1)
+                                .map(|(l, _)| l)
+                                .filter(|l| ref_held.ends_with(&s[..*l]))
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    let drained: String = ref_held.drain(..ref_held.len() - retain).collect();
+                    ref_out.push_str(&drained);
+                }
+            }
+            fast_out.push_str(&fast.finish());
+            ref_out.push_str(&ref_held);
+            assert_eq!(fast_out, ref_out, "visible mismatch for set={set:?}");
+            assert_eq!(fast_hit, ref_hit, "hit mismatch for set={set:?}");
+            assert_eq!(fast.matched, ref_matched, "matched mismatch for set={set:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_stops_100k_tokens() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const N: usize = 100_000;
+
+        // 1. TokenStops: empty (99% of requests), single-token stops, and multi-token stops.
+        let mut ts_empty = TokenStops::new(vec![], 129_280).unwrap();
+        let t0 = Instant::now();
+        for i in 0..N {
+            let (v, m) = ts_empty.push((i % 1000) as u32 + 100);
+            black_box((v.len(), m));
+        }
+        let ts_empty_ns = t0.elapsed().as_nanos() as f64 / N as f64;
+
+        let mut ts_single = TokenStops::new(vec![vec![1], vec![2], vec![3], vec![4]], 129_280).unwrap();
+        let t1 = Instant::now();
+        for i in 0..N {
+            let (v, m) = ts_single.push((i % 1000) as u32 + 100);
+            black_box((v.len(), m));
+        }
+        let ts_single_ns = t1.elapsed().as_nanos() as f64 / N as f64;
+
+        let mut ts_multi = TokenStops::new(
+            vec![vec![10, 20, 30], vec![11, 21, 31], vec![12, 22], vec![13, 23, 33, 43]],
+            129_280,
+        )
+        .unwrap();
+        let t2 = Instant::now();
+        for i in 0..N {
+            let (v, m) = ts_multi.push((i % 1000) as u32 + 100);
+            black_box((v.len(), m));
+        }
+        let ts_multi_ns = t2.elapsed().as_nanos() as f64 / N as f64;
+
+        // 2. TextStops with 4 realistic agentic stop strings across 100k tokens.
+        let pieces = [
+            "fn ", "solve", "(input: ", "&str", ") -> ", "String", " {\n",
+            "    let ", "out = ", "input", ".trim()", ".to_owned();\n",
+            "    out\n", "}\n", "The ", "patch ", "passes ", "every ", "check. ",
+            "``", "x ", "<div", "> ", "\nNote: ", "done ",
+        ];
+        let frontend = crate::server::output::tests::frontend(&pieces);
+        let agent_stops = vec![
+            "\nObservation:".to_owned(),
+            "\nUser:".to_owned(),
+            "```".to_owned(),
+            "<|endoftext|>".to_owned(),
+        ];
+        let mut text_stops = TextStops::new(&frontend, agent_stops).unwrap();
+        let mut total_pieces = 0usize;
+        let t3 = Instant::now();
+        for i in 0..N {
+            let (pcs, matched) = text_stops.push((i % pieces.len()) as u32).unwrap();
+            assert!(!matched);
+            total_pieces += pcs.len();
+        }
+        let text_stops_ns = t3.elapsed().as_nanos() as f64 / N as f64;
+        black_box(total_pieces);
+
+        // 3. TextStops with 4 long (1000-byte) stop strings (valid up to 4096 bytes total).
+        let long_stops = vec![
+            format!("\n{}", "a".repeat(999)),
+            format!("`{}", "b".repeat(999)),
+            format!("<{}", "c".repeat(999)),
+            format!("|{}", "d".repeat(999)),
+        ];
+        let mut long_text_stops = TextStops::new(&frontend, long_stops).unwrap();
+        let t4 = Instant::now();
+        for i in 0..20_000usize {
+            let (pcs, matched) = long_text_stops.push((i % pieces.len()) as u32).unwrap();
+            assert!(!matched);
+            black_box(pcs.len());
+        }
+        let long_stops_ns = t4.elapsed().as_nanos() as f64 / 20_000.0;
+
+        eprintln!(
+            "BENCH stops: token_empty={ts_empty_ns:.1} ns/tok | token_single4={ts_single_ns:.1} ns/tok | token_multi4={ts_multi_ns:.1} ns/tok | text_agent4={text_stops_ns:.1} ns/tok (pieces={total_pieces}) | text_long4x1k={long_stops_ns:.1} ns/tok"
+        );
     }
 }
