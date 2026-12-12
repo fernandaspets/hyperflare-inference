@@ -4846,11 +4846,15 @@ fn execute_split_speculative_wave<B: RankBackend>(
         .split_ladder(false, batch_capacity, token_capacity, draft_tokens)
         .ok_or("elected wide split speculative ladder is absent from catalog")?;
     let max_packed = ladder.max_packed_token_capacity();
-    let ladder_packeds: Vec<usize> = ladder
-        .verifiers
-        .iter()
-        .map(|entry| entry.packed_token_capacity)
-        .collect();
+    let mut ladder_packeds_buf = [0usize; crate::execution::dp_ep::MAX_DP_EP_SPLIT_RUNGS + 1];
+    let ladder_packeds_len = ladder.verifiers.len().min(ladder_packeds_buf.len());
+    for (dst, entry) in ladder_packeds_buf[..ladder_packeds_len]
+        .iter_mut()
+        .zip(&ladder.verifiers)
+    {
+        *dst = entry.packed_token_capacity;
+    }
+    let ladder_packeds = &ladder_packeds_buf[..ladder_packeds_len];
     let round_start = Instant::now();
 
     // Phase 1: Wide SplitProposal across all W ranks in lockstep.
@@ -5128,11 +5132,15 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
         .split_ladder(false, batch_capacity, token_capacity, draft_tokens)
         .ok_or("elected wide split speculative ladder is absent from catalog")?;
     let max_packed = ladder.max_packed_token_capacity();
-    let ladder_packeds: Vec<usize> = ladder
-        .verifiers
-        .iter()
-        .map(|entry| entry.packed_token_capacity)
-        .collect();
+    let mut ladder_packeds_buf = [0usize; crate::execution::dp_ep::MAX_DP_EP_SPLIT_RUNGS + 1];
+    let ladder_packeds_len = ladder.verifiers.len().min(ladder_packeds_buf.len());
+    for (dst, entry) in ladder_packeds_buf[..ladder_packeds_len]
+        .iter_mut()
+        .zip(&ladder.verifiers)
+    {
+        *dst = entry.packed_token_capacity;
+    }
+    let ladder_packeds = &ladder_packeds_buf[..ladder_packeds_len];
     let round_start = Instant::now();
 
     let run = (|| -> Result<bool> {
