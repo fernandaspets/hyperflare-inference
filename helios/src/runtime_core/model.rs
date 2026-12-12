@@ -2427,35 +2427,23 @@ impl NativeModel {
         let reporter = phase.reporter();
         let scan_observer = std::sync::Arc::new(PhaseScanObserver(reporter.clone()));
         if parallelism.is_dp_ep() {
-            let world = u64::try_from(self.ranks.len().max(1))
-                .map_err(|_| invalid("DP-EP rank count exceeds u64"))?;
-            let per_rank_options = dp_ep_per_rank_offload_options(&options.prefix_cache, world)?;
-            let per_rank_budget = planned_host_budget.map(|bytes| bytes / world);
-            let mut preparations = Vec::with_capacity(self.ranks.len());
-            for (rank, (geom, ctx)) in geometry.into_iter().zip(contexts).enumerate() {
-                let mut rank_options = per_rank_options.clone();
-                if let Some(base) = rank_options.disk.as_ref() {
-                    rank_options.disk = Some(base.join(format!("dp-ep-rank-{rank}")));
-                }
-                let prepared = crate::offload::prepare_with_inputs_budget_with_scan_progress(
-                    &rank_options,
-                    identity,
-                    vec![geom],
-                    vec![ctx],
-                    crate::offload::PrepareInputs {
-                        max_active,
-                        input_staging: if rank == 0 { staging } else { 0 },
-                        shard: None,
-                        integrated,
-                        max_sequence_pages: Some(max_sequence_pages),
-                    },
-                    per_rank_budget,
-                    |step| reporter.step(&format!("rank {rank}: {step}")),
-                    Some(scan_observer.clone()),
-                )?;
-                preparations.push(prepared);
-            }
-            phase.finish(self.offload.attach_per_rank(preparations)?);
+            let prepared = crate::offload::prepare_shared_dp_ep_with_scan_progress(
+                &options.prefix_cache,
+                identity,
+                geometry,
+                contexts,
+                crate::offload::PrepareInputs {
+                    max_active,
+                    input_staging: staging,
+                    shard: None,
+                    integrated,
+                    max_sequence_pages: Some(max_sequence_pages),
+                },
+                planned_host_budget,
+                |step| reporter.step(step),
+                Some(scan_observer),
+            )?;
+            phase.finish(self.attach_offload(prepared)?);
             return Ok(());
         }
         let prepared = crate::offload::prepare_with_inputs_budget_with_scan_progress(
@@ -2485,61 +2473,6 @@ impl NativeModel {
         );
         Ok(self.offload.attach(prepared, &copiers)?)
     }
-}
-
-fn dp_ep_per_rank_offload_options(
-    options: &crate::offload::PrefixCacheOffload,
-    world: u64,
-) -> Result<crate::offload::PrefixCacheOffload> {
-    if options.pool.is_some() {
-        return Err(invalid(
-            "remote prefix-cache pools (--prefix-cache-pool) are not supported with data-parallel expert-parallel serving",
-        ));
-    }
-    let world = world.max(1);
-    let memory_bytes = match options.memory_bytes {
-        Some(bytes) if bytes > 0 => {
-            let per_rank = bytes / world;
-            if per_rank == 0 {
-                return Err(invalid(format!(
-                    "--prefix-cache-memory ({bytes} bytes) is too small to split across {world} DP-EP ranks"
-                )));
-            }
-            Some(per_rank)
-        }
-        other => other,
-    };
-    let disk_limit = match (options.disk.as_deref(), options.disk_limit) {
-        (_, Some(0)) => Some(0),
-        (_, Some(limit)) => {
-            let per_rank = limit / world;
-            if per_rank == 0 {
-                return Err(invalid(format!(
-                    "--prefix-cache-disk-limit ({limit} bytes) is too small to split across {world} DP-EP ranks"
-                )));
-            }
-            Some(per_rank)
-        }
-        (Some(base), None) => {
-            let probe = if base.exists() {
-                Some(base)
-            } else {
-                std::fs::create_dir_all(base).ok().map(|()| base)
-            };
-            probe
-                .and_then(|dir| flare_eos::free_space(dir).ok())
-                .map(|free| (free / 10) / world)
-        }
-        (None, None) => None,
-    };
-    Ok(crate::offload::PrefixCacheOffload {
-        memory_bytes,
-        disk_limit,
-        ..options.clone()
-    })
-}
-
-impl NativeModel {
 
     pub fn copy_gate(&self) -> Option<std::sync::Arc<crate::offload::CopyEngineGate>> {
         self.copy_gate.clone()
@@ -3895,54 +3828,6 @@ mod identity_tests {
             "unexpected prefix-cache pool DP-EP diagnostic: {off_err}"
         );
         let _ = std::fs::remove_dir_all(&off_dir);
-
-        // Local memory/disk budgets divide cleanly across DP-EP ranks while rejecting pools.
-        let split = dp_ep_per_rank_offload_options(
-            &crate::offload::PrefixCacheOffload {
-                memory_bytes: Some(128 * (1u64 << 30)),
-                disk: Some(std::path::PathBuf::from("/tmp/dp-ep-disk")),
-                disk_limit: Some(400 * (1u64 << 30)),
-                ..Default::default()
-            },
-            4,
-        )
-        .unwrap();
-        assert_eq!(split.memory_bytes, Some(32 * (1u64 << 30)));
-        assert_eq!(split.disk_limit, Some(100 * (1u64 << 30)));
-        assert!(
-            dp_ep_per_rank_offload_options(
-                &crate::offload::PrefixCacheOffload {
-                    pool: Some(crate::offload::PoolOptions {
-                        address: "127.0.0.1:9001".into(),
-                        ca: None,
-                    }),
-                    ..Default::default()
-                },
-                4,
-            )
-            .is_err()
-        );
-        // Nonzero budgets smaller than world_size must fail closed rather than truncating to 0.
-        assert!(
-            dp_ep_per_rank_offload_options(
-                &crate::offload::PrefixCacheOffload {
-                    memory_bytes: Some(2),
-                    ..Default::default()
-                },
-                4,
-            )
-            .is_err()
-        );
-        assert!(
-            dp_ep_per_rank_offload_options(
-                &crate::offload::PrefixCacheOffload {
-                    disk_limit: Some(3),
-                    ..Default::default()
-                },
-                4,
-            )
-            .is_err()
-        );
     }
 
     #[test]

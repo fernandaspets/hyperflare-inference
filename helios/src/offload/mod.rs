@@ -103,6 +103,10 @@ impl Binding {
         self.inner.geometry_ranks()
     }
 
+    pub fn is_data_parallel_shared(&self) -> bool {
+        self.inner.is_data_parallel_shared()
+    }
+
     /// Whether this prepared store can serve ranks running in separate processes:
     /// either mirrored disk shards or a joined multi-host pool-only client with
     /// the exact expected number of peer ranks.
@@ -193,12 +197,56 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     )?)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_shared_dp_ep_with_scan_progress(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    on_step: impl FnMut(&str),
+    scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
+) -> Result<Preparation> {
+    Ok(flare_selene::offload::prepare_shared_dp_ep_with_scan_progress(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
+        &registrar::CudaRegistrar,
+        on_step,
+        scan_observer,
+    )?)
+}
+
 pub fn open(
     prepared: Prepared,
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
 ) -> Result<Box<dyn HostStore>> {
     open_with_row_resolver(prepared, gpu_cubins, copy_gate, None)
+}
+
+fn apply_row_resolver_to_geometry(
+    geom: &mut CacheGeometry,
+    resolver: &dyn RowAddressResolver,
+) -> Result<()> {
+    let expected_row_bytes = u64::try_from(resolver.row_bytes())
+        .map_err(|_| "host snapshot row byte stride exceeds u64")?;
+    if geom.row.unit_bytes != expected_row_bytes {
+        return Err(format!(
+            "host snapshot row stride ({expected_row_bytes} bytes) disagrees with prefix store geometry ({} bytes)",
+            geom.row.unit_bytes
+        )
+        .into());
+    }
+    geom.page_capacity = geom.page_capacity.min(u64::from(resolver.usable_kv_pages()));
+    geom.row_capacity = u64::from(resolver.execution_rows())
+        .checked_add(u64::from(resolver.host_rows()))
+        .ok_or("host snapshot row capacity overflow")?;
+    Ok(())
 }
 
 pub fn open_with_row_resolver(
@@ -213,24 +261,42 @@ pub fn open_with_row_resolver(
                 "host snapshot row resolver requires a single-rank host prefix store".into(),
             );
         }
-        let geom = &mut prepared.geometry[0];
-        let expected_row_bytes = u64::try_from(resolver.row_bytes())
-            .map_err(|_| "host snapshot row byte stride exceeds u64")?;
-        if geom.row.unit_bytes != expected_row_bytes {
-            return Err(format!(
-                "host snapshot row stride ({expected_row_bytes} bytes) disagrees with prefix store geometry ({} bytes)",
-                geom.row.unit_bytes
-            )
-            .into());
-        }
-        geom.page_capacity = geom.page_capacity.min(u64::from(resolver.usable_kv_pages()));
-        geom.row_capacity = u64::from(resolver.execution_rows())
-            .checked_add(u64::from(resolver.host_rows()))
-            .ok_or("host snapshot row capacity overflow")?;
+        apply_row_resolver_to_geometry(&mut prepared.geometry[0], resolver.as_ref())?;
     }
     Ok(flare_selene::offload::open(
         prepared,
         &transfer::Copiers::with_gate_and_row_resolver(gpu_cubins, copy_gate, row_resolver),
+    )?)
+}
+
+/// Opens one shared single-rank-layout local host prefix store for `world_size`
+/// DP-EP ranks, wiring each rank's optional host-snapshot `RowAddressResolver`
+/// onto that rank's CUDA transfer worker and returning one `Send` handle per rank.
+pub fn open_shared_dp_ep(
+    mut prepared: Prepared,
+    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+    row_resolvers: Vec<Option<std::sync::Arc<dyn RowAddressResolver>>>,
+) -> Result<Vec<flare_selene::offload::SharedDpEpRankStore>> {
+    if !prepared.data_parallel_shared {
+        return Err("open_shared_dp_ep requires a data-parallel shared preparation".into());
+    }
+    let world_size = prepared.geometry.len();
+    if world_size == 0 || row_resolvers.len() != world_size {
+        return Err(format!(
+            "open_shared_dp_ep expected {world_size} rank row resolvers, got {}",
+            row_resolvers.len()
+        )
+        .into());
+    }
+    for (geom, resolver) in prepared.geometry.iter_mut().zip(&row_resolvers) {
+        if let Some(resolver) = resolver.as_ref() {
+            apply_row_resolver_to_geometry(geom, resolver.as_ref())?;
+        }
+    }
+    Ok(flare_selene::offload::open_shared_dp_ep(
+        prepared,
+        &transfer::Copiers::with_gate_and_dp_ep_resolvers(gpu_cubins, copy_gate, row_resolvers),
     )?)
 }
 

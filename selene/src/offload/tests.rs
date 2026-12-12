@@ -1615,3 +1615,516 @@ fn startup_attach_per_rank_issues_distinct_single_rank_bindings() {
     startup.reset();
     assert!(startup.binding(0).is_none());
 }
+
+#[test]
+fn prepare_shared_dp_ep_builds_single_rank_layout_and_rejects_mismatched_ranks() {
+    let g0 = crate::testing::geometry(64, &[("kv", 8192)], 8192);
+    let layout1 = Layout::new(&[g0.clone()]).unwrap();
+    let options = PrefixCacheOffload {
+        memory_bytes: Some(32 * layout1.page_record_bytes),
+        ..Default::default()
+    };
+    let geoms = vec![g0.clone(); 4];
+    let ctxs = vec![(1, 0), (2, 1), (3, 2), (4, 3)];
+    let Preparation::Store(prepared) = super::prepare_shared_dp_ep_with_scan_progress(
+        &options,
+        [0x42; 32],
+        geoms,
+        ctxs.clone(),
+        inputs(8),
+        None,
+        &crate::testing::IdentityRegistrar,
+        |_| {},
+        None,
+    )
+    .unwrap() else {
+        panic!("expected shared DP-EP store preparation");
+    };
+    assert!(prepared.data_parallel_shared);
+    assert_eq!(prepared.geometry.len(), 4);
+    assert_eq!(prepared.layout.ranks.len(), 1);
+    assert_eq!(prepared.layout.page_record_bytes, layout1.page_record_bytes);
+    assert!(
+        prepared
+            .memory_pool
+            .as_ref()
+            .expect("memory pool")
+            .rank_parts()
+            .is_none(),
+        "shared DP-EP pool must be portable/unsplit so all ranks can access every slab"
+    );
+    assert!(prepared.summary().contains("shared across 4 DP-EP ranks"));
+
+    // Mismatched rank layout must fail closed.
+    let mut bad_geoms = vec![g0.clone(); 4];
+    bad_geoms[2] = crate::testing::geometry(64, &[("kv", 16384)], 8192);
+    assert!(
+        super::prepare_shared_dp_ep_with_scan_progress(
+            &options,
+            [0x42; 32],
+            bad_geoms,
+            ctxs.clone(),
+            inputs(8),
+            None,
+            &crate::testing::IdentityRegistrar,
+            |_| {},
+            None,
+        )
+        .is_err()
+    );
+
+    // Remote pool must fail closed on shared DP-EP.
+    let pool_opts = PrefixCacheOffload {
+        pool: Some(crate::pool::PoolOptions {
+            address: "127.0.0.1:9001".into(),
+            ca: None,
+        }),
+        ..options
+    };
+    assert!(
+        super::prepare_shared_dp_ep_with_scan_progress(
+            &pool_opts,
+            [0x42; 32],
+            vec![g0; 4],
+            ctxs,
+            inputs(8),
+            None,
+            &crate::testing::IdentityRegistrar,
+            |_| {},
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn shared_dp_ep_store_routes_target_rank_dedups_concurrent_work_and_drains_cleanly() {
+    use crate::{
+        CheckpointId, History, HostStore, InboundTicket, PageId, StateSlotId, StoreEvent,
+        StoreOutcome, StoreReason,
+        copier::{Direction, Job, PageCopier, Reply},
+        memory::MemoryStore,
+        slab::SlabPool,
+        testing::{Ids, TestHistory, checkpoint},
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingCopier {
+        layout: Layout,
+        submitted: Vec<Job>,
+        pending: Vec<Job>,
+        hold: bool,
+        closed: bool,
+    }
+    impl PageCopier for RecordingCopier {
+        fn layout(&self) -> &Layout {
+            &self.layout
+        }
+        fn submit(&mut self, job: Job) -> crate::Result<()> {
+            self.submitted.push(job.clone());
+            self.pending.push(job);
+            Ok(())
+        }
+        fn poll(&mut self, replies: &mut Vec<Reply>) {
+            if self.hold {
+                return;
+            }
+            for job in self.pending.drain(..) {
+                let bytes = (job.pages.len() as u64) * self.layout.page_record_bytes
+                    + if job.row.is_some() {
+                        self.layout.row_record_bytes
+                    } else {
+                        0
+                    };
+                replies.push(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: job.direction,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: Duration::from_micros(50),
+                    active_elapsed: Some(Duration::from_micros(50)),
+                });
+            }
+        }
+        fn in_flight(&self) -> usize {
+            self.pending.len()
+        }
+        fn close(&mut self) -> crate::Result<()> {
+            self.closed = true;
+            Ok(())
+        }
+    }
+
+    let g = crate::testing::geometry(64, &[("kv", 8192)], 8192);
+    let layout = Layout::new(&[g]).unwrap();
+    let pool = SlabPool::sized(&layout, 64 * layout.page_record_bytes, 8).unwrap();
+    let copier_inner = Arc::new(Mutex::new(RecordingCopier {
+        layout: layout.clone(),
+        submitted: Vec::new(),
+        pending: Vec::new(),
+        hold: true,
+        closed: false,
+    }));
+    let copier: crate::SharedCopier = copier_inner.clone();
+    let mem = MemoryStore::new([0x42; 32], pool, copier).unwrap();
+    let mut handles = super::share_across_dp_ep_ranks(Box::new(mem), 4).unwrap();
+
+    // Rank 0 publishes checkpoint A (local CheckpointId 1).
+    let mut ids = Ids::new();
+    let mut hist_a = TestHistory::new([0x42; 32]);
+    let toks_a: Vec<u32> = (100..356).collect();
+    hist_a.append(&toks_a, &[]).unwrap();
+    let mut ckpt_a = checkpoint(
+        &mut ids,
+        &hist_a,
+        256,
+        None,
+        (0..4).map(PageId).collect(),
+        4,
+        StateSlotId(1),
+    );
+    ckpt_a.id = CheckpointId::new(1);
+    assert_eq!(handles[0].store(&ckpt_a).unwrap(), StoreOutcome::Queued);
+
+    // Duplicate concurrent store of identical key A from Rank 1 retries cleanly with Inflight.
+    assert_eq!(
+        handles[1].store(&ckpt_a).unwrap(),
+        StoreOutcome::Retry(StoreReason::Inflight)
+    );
+
+    // Concurrently, Rank 1 publishes distinct checkpoint B ALSO using local CheckpointId 1.
+    let mut hist_b = TestHistory::new([0x42; 32]);
+    let toks_b: Vec<u32> = (1000..1320).collect();
+    hist_b.append(&toks_b, &[]).unwrap();
+    let mut ckpt_b = checkpoint(
+        &mut ids,
+        &hist_b,
+        320,
+        None,
+        (10..15).map(PageId).collect(),
+        5,
+        StateSlotId(2),
+    );
+    ckpt_b.id = CheckpointId::new(1);
+    assert_eq!(handles[1].store(&ckpt_b).unwrap(), StoreOutcome::Queued);
+
+    // Verify copier saw exact per-rank target_rank assignments before releasing completions.
+    {
+        let mut rec = copier_inner.lock().unwrap();
+        assert!(rec.submitted.iter().any(|j| j.direction == Direction::Out && j.target_rank == Some(0)));
+        assert!(rec.submitted.iter().any(|j| j.direction == Direction::Out && j.target_rank == Some(1)));
+        rec.hold = false;
+    }
+
+    // Drain events: Rank 0 gets A with original CheckpointId(1); Rank 1 gets B with original CheckpointId(1).
+    let mut ev0 = Vec::new();
+    handles[0].poll(&mut ev0).unwrap();
+    assert_eq!(ev0.len(), 1);
+    assert!(matches!(
+        &ev0[0],
+        StoreEvent::Stored { checkpoint, key, result: Ok(_) }
+            if *checkpoint == CheckpointId::new(1) && *key == ckpt_a.key
+    ));
+    let mut ev1 = Vec::new();
+    handles[1].poll(&mut ev1).unwrap();
+    assert_eq!(ev1.len(), 1);
+    assert!(matches!(
+        &ev1[0],
+        StoreEvent::Stored { checkpoint, key, result: Ok(_) }
+            if *checkpoint == CheckpointId::new(1) && *key == ckpt_b.key
+    ));
+
+    // Rank 1 retrying A after Rank 0 stored it sees Present with zero duplicate copy-out.
+    assert_eq!(handles[1].store(&ckpt_a).unwrap(), StoreOutcome::Present);
+
+    // Rank 2 (different rank!) looks up A published by Rank 0 and fetches it (hold completion).
+    copier_inner.lock().unwrap().hold = true;
+    let hit = handles[2]
+        .lookup(&hist_a, 0, hist_a.token_count() + 1)
+        .expect("rank 2 must hit rank 0's checkpoint in shared store");
+    assert_eq!(hit.key, ckpt_a.key);
+    assert!(handles[2].can_fetch(&hit));
+    let ticket2 = InboundTicket {
+        key: hit.key,
+        pages: (0..hit.pages as u32).map(PageId).collect(),
+        slot: StateSlotId(5),
+    };
+    handles[2].fetch(hit.clone(), ticket2).unwrap();
+
+    // While Rank 2's fetch of A is in flight, Rank 3 sees can_fetch == false and inbound_in_flight >= 1.
+    assert!(!handles[3].can_fetch(&hit));
+    assert!(handles[3].inbound_in_flight() >= 1);
+
+    // Verify Rank 2's inbound job targeted Some(2), then release and poll completions.
+    {
+        let mut rec = copier_inner.lock().unwrap();
+        assert!(rec.submitted.iter().any(|j| j.direction == Direction::In && j.target_rank == Some(2)));
+        rec.hold = false;
+    }
+    let mut ev3_empty = Vec::new();
+    handles[3].poll(&mut ev3_empty).unwrap();
+    assert!(ev3_empty.is_empty(), "rank 2's fetch event must not leak to rank 3");
+    let mut ev2 = Vec::new();
+    handles[2].poll(&mut ev2).unwrap();
+    assert_eq!(ev2.len(), 1);
+    assert!(matches!(
+        &ev2[0],
+        StoreEvent::Fetched { key, result: Ok(_) } if *key == ckpt_a.key
+    ));
+
+    // Once Rank 2 completes, Rank 3 can fetch A immediately on target_rank Some(3).
+    assert!(handles[3].can_fetch(&hit));
+    let ticket3 = InboundTicket {
+        key: hit.key,
+        pages: (20..20 + hit.pages as u32).map(PageId).collect(),
+        slot: StateSlotId(6),
+    };
+    handles[3].fetch(hit, ticket3).unwrap();
+    {
+        let rec = copier_inner.lock().unwrap();
+        assert!(rec.submitted.iter().any(|j| j.direction == Direction::In && j.target_rank == Some(3)));
+    }
+
+    // Closing ranks 0..=2 leaves the shared store open until rank 3 closes (draining its in-flight fetch).
+    handles[0].close().unwrap();
+    handles[1].close().unwrap();
+    handles[2].close().unwrap();
+    assert!(!copier_inner.lock().unwrap().closed);
+    handles[3].close().unwrap();
+    assert!(copier_inner.lock().unwrap().closed);
+}
+
+#[test]
+fn shared_dp_ep_disk_store_routes_target_rank_and_demuxes_deferred_events() {
+    use crate::{
+        CheckpointId, History, HostHit, HostStore, InboundTicket, JobId, PageId, PrefixKey,
+        PublishedCheckpoint, StateSlotId, StoreEvent, StoreOutcome, StoreReason, StoreStats,
+        disk_store::{DiskStore, DiskTransport, FetchSegment, TransportEvent},
+        record::Header,
+        testing::{Ids, TestHistory, checkpoint},
+    };
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct DiskLog {
+        store_ranks: Vec<Option<usize>>,
+        fetch_ranks: Vec<Option<usize>>,
+        pending: Vec<TransportEvent>,
+        closed: bool,
+    }
+    struct MockDiskTransport {
+        current_rank: Option<usize>,
+        log: Arc<Mutex<DiskLog>>,
+    }
+    impl DiskTransport for MockDiskTransport {
+        fn set_target_rank(&mut self, rank: Option<usize>) {
+            self.current_rank = rank;
+        }
+        fn store(
+            &mut self,
+            id: JobId,
+            header: Header,
+            _temporary: PathBuf,
+            _path: PathBuf,
+            _checkpoint: &PublishedCheckpoint,
+            _detect: bool,
+        ) -> crate::Result<()> {
+            let mut log = self.log.lock().unwrap();
+            log.store_ranks.push(self.current_rank);
+            let bytes = header.length_with_row();
+            log.pending.push(TransportEvent::Stored {
+                id,
+                result: Ok(bytes),
+                header: Some(Box::new(header)),
+            });
+            Ok(())
+        }
+        fn fetch(
+            &mut self,
+            id: JobId,
+            _plan: Vec<FetchSegment>,
+            ticket: &InboundTicket,
+        ) -> crate::Result<()> {
+            let mut log = self.log.lock().unwrap();
+            log.fetch_ranks.push(self.current_rank);
+            log.pending.push(TransportEvent::Fetched {
+                id,
+                result: Ok((ticket.pages.len() as u64) * 8192 + 8192),
+                excluded_wait: Duration::ZERO,
+            });
+            Ok(())
+        }
+        fn truncate(&mut self, id: JobId, _path: PathBuf, _length: u64) -> crate::Result<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .pending
+                .push(TransportEvent::Truncated { id, result: Ok(()) });
+            Ok(())
+        }
+        fn unlink(&mut self, id: JobId, _path: PathBuf) -> crate::Result<()> {
+            self.log
+                .lock()
+                .unwrap()
+                .pending
+                .push(TransportEvent::Unlinked { id, result: Ok(()) });
+            Ok(())
+        }
+        fn poll(&mut self, events: &mut Vec<TransportEvent>) -> crate::Result<()> {
+            events.extend(self.log.lock().unwrap().pending.drain(..));
+            Ok(())
+        }
+        fn close(&mut self) -> crate::Result<()> {
+            self.log.lock().unwrap().closed = true;
+            Ok(())
+        }
+    }
+
+    // 1. Cross-rank DiskStore routing: Rank 0 stores -> Rank 2 fetches.
+    let dir = test_directory();
+    std::fs::create_dir_all(&dir).unwrap();
+    let g = crate::testing::geometry(64, &[("kv", 8192)], 8192);
+    let fp = geometry::fingerprint(&[g.clone()]);
+    let log = Arc::new(Mutex::new(DiskLog::default()));
+    let disk = DiskStore::new(
+        crate::testing::directory_lock(&dir).unwrap(),
+        [0x77; 32],
+        fp,
+        64 << 20,
+        vec![g],
+        Vec::new(),
+        Box::new(MockDiskTransport {
+            current_rank: None,
+            log: Arc::clone(&log),
+        }),
+    )
+    .unwrap();
+    let mut handles = super::share_across_dp_ep_ranks(Box::new(disk), 4).unwrap();
+
+    let mut ids = Ids::new();
+    let mut hist = TestHistory::new([0x77; 32]);
+    let toks: Vec<u32> = (500..756).collect();
+    hist.append(&toks, &[]).unwrap();
+    let mut ckpt = checkpoint(
+        &mut ids,
+        &hist,
+        256,
+        None,
+        (0..4).map(PageId).collect(),
+        4,
+        StateSlotId(1),
+    );
+    ckpt.id = CheckpointId::new(1);
+    assert_eq!(handles[0].store(&ckpt).unwrap(), StoreOutcome::Queued);
+    let mut ev0 = Vec::new();
+    handles[0].poll(&mut ev0).unwrap();
+    assert!(matches!(
+        ev0.as_slice(),
+        [StoreEvent::Stored { checkpoint, key, result: Ok(_) }]
+            if *checkpoint == CheckpointId::new(1) && *key == ckpt.key
+    ));
+
+    let hit = handles[2]
+        .lookup(&hist, 0, hist.token_count() + 1)
+        .expect("rank 2 must hit rank 0's disk record in shared DiskStore");
+    let ticket = InboundTicket {
+        key: hit.key,
+        pages: (0..hit.pages as u32).map(PageId).collect(),
+        slot: StateSlotId(3),
+    };
+    handles[2].fetch(hit, ticket).unwrap();
+    let mut ev2 = Vec::new();
+    handles[2].poll(&mut ev2).unwrap();
+    assert!(matches!(
+        ev2.as_slice(),
+        [StoreEvent::Fetched { key, result: Ok(_) }] if *key == ckpt.key
+    ));
+    {
+        let guard = log.lock().unwrap();
+        assert_eq!(guard.store_ranks, vec![Some(0)]);
+        assert_eq!(guard.fetch_ranks, vec![Some(2)]);
+    }
+    for handle in &mut handles {
+        handle.close().unwrap();
+    }
+    assert!(log.lock().unwrap().closed);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Key-less StoreEvent::Deferred demuxing across colliding per-rank CheckpointIds.
+    struct DeferringStore {
+        pending: Vec<StoreEvent>,
+    }
+    impl HostStore for DeferringStore {
+        fn lookup(&mut self, _: &dyn History, _: u64, _: u64) -> Option<HostHit> {
+            None
+        }
+        fn store(&mut self, checkpoint: &PublishedCheckpoint) -> crate::Result<StoreOutcome> {
+            self.pending.push(StoreEvent::Deferred {
+                checkpoint: checkpoint.id,
+                reason: StoreReason::Slabs,
+            });
+            Ok(StoreOutcome::Queued)
+        }
+        fn can_retry_slabs(&self, _: &PublishedCheckpoint) -> bool {
+            true
+        }
+        fn can_fetch(&self, _: &HostHit) -> bool {
+            false
+        }
+        fn inbound_in_flight(&self) -> usize {
+            0
+        }
+        fn reused(&mut self, _: PrefixKey) {}
+        fn fetch(&mut self, _: HostHit, _: InboundTicket) -> crate::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, events: &mut Vec<StoreEvent>) -> crate::Result<()> {
+            events.extend(self.pending.drain(..));
+            Ok(())
+        }
+        fn stats(&self) -> StoreStats {
+            StoreStats::default()
+        }
+        fn close(&mut self) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+    let mut defer_handles =
+        super::share_across_dp_ep_ranks(Box::new(DeferringStore { pending: Vec::new() }), 2)
+            .unwrap();
+    let mut hist2 = TestHistory::new([0x77; 32]);
+    let toks2: Vec<u32> = (900..1156).collect();
+    hist2.append(&toks2, &[]).unwrap();
+    let mut ckpt2 = checkpoint(
+        &mut ids,
+        &hist2,
+        256,
+        None,
+        (0..4).map(PageId).collect(),
+        4,
+        StateSlotId(2),
+    );
+    ckpt2.id = CheckpointId::new(1);
+    assert_eq!(defer_handles[0].store(&ckpt).unwrap(), StoreOutcome::Queued);
+    // Notice rank 1 ALSO uses local CheckpointId(1) on a distinct prefix key.
+    assert_eq!(defer_handles[1].store(&ckpt2).unwrap(), StoreOutcome::Queued);
+
+    let mut d0 = Vec::new();
+    let mut d1 = Vec::new();
+    defer_handles[0].poll(&mut d0).unwrap();
+    defer_handles[1].poll(&mut d1).unwrap();
+    assert!(matches!(
+        d0.as_slice(),
+        [StoreEvent::Deferred { checkpoint, reason: StoreReason::Slabs }]
+            if *checkpoint == CheckpointId::new(1)
+    ));
+    assert!(matches!(
+        d1.as_slice(),
+        [StoreEvent::Deferred { checkpoint, reason: StoreReason::Slabs }]
+            if *checkpoint == CheckpointId::new(1)
+    ));
+    // Deferred cleared outbound_keys so rank 1 can immediately retry ckpt without Inflight.
+    assert_eq!(defer_handles[1].store(&ckpt).unwrap(), StoreOutcome::Queued);
+}

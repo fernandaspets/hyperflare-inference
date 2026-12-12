@@ -87,6 +87,9 @@ pub struct SimConfig {
     /// When true and `host_kv_gib > 0.0`, pool all ranks' host-DRAM KV budgets into one
     /// cross-rank shared host KV store (Stage B model) instead of independent per-rank pools.
     pub host_kv_shared: bool,
+    /// When true, reset GPU KV pools and `DpRouter`'s in-memory SLRU at `window_open` while
+    /// preserving the host/disk KV tier (modeling a server restart with `--prefix-cache-disk`).
+    pub simulate_restart: bool,
 }
 
 /// Calibrated per-rank KV page byte size for DeepSeek-V4.1-Flash (111.25 KiB / 128-token page).
@@ -1102,10 +1105,10 @@ pub fn run_simulation(
         .collect::<Result<Vec<_>>>()?;
 
     let batch_caps = catalog.wide_decode_batch_capacities();
-    let router = Arc::new(DpRouter::with_batch_capacities(
+    let mut router = Arc::new(DpRouter::with_batch_capacities(
         world_size,
         max_active_per_rank,
-        batch_caps,
+        batch_caps.clone(),
     ));
     let mut world_split_ctrl = DpEpSplitWorldController::new(world_size);
     let mut rng = SimRng::new(cfg.seed);
@@ -1216,6 +1219,34 @@ pub fn run_simulation(
                             .saturating_sub(last_warm_evictions),
                     });
                 }
+                if cfg.simulate_restart {
+                    // Simulate a server restart with persistent host/disk KV: clear GPU KV
+                    // pools and the in-memory `DpRouter` SLRU while keeping each rank's
+                    // (or the cross-rank shared) host KV pool intact.
+                    let preserved_host: Vec<Option<Rc<RefCell<SimHostKvPool>>>> =
+                        ranks.iter().map(|r| r.host_kv.clone()).collect();
+                    ranks = (0..world_size)
+                        .map(|r| {
+                            let mut state = RankState::new(
+                                r,
+                                &profile,
+                                &manifest,
+                                max_active_per_rank,
+                                profile.kv_pages_per_rank[r],
+                                profile.snapshots_per_rank,
+                                cfg.host_snapshot_rows_override,
+                                preserved_host[r].clone(),
+                            )?;
+                            state.scheduler.advance_to(now_ns)?;
+                            Ok(state)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    router = Arc::new(DpRouter::with_batch_capacities(
+                        world_size,
+                        max_active_per_rank,
+                        batch_caps.clone(),
+                    ));
+                }
                 in_window = true;
                 window_open_ns = now_ns;
                 window_deadline_ns = now_ns.saturating_add(window_duration_ns);
@@ -1228,10 +1259,18 @@ pub fn run_simulation(
                     churn_budget_remaining = churn_rotations_per_period;
                     next_churn_refill_ns = now_ns.saturating_add(churn_period_ns);
                 }
-                // Reset lanes cleanly to the ordered pool head for the measured window,
-                // matching the real warm-rung benchmark protocol.
+                // Reset lanes cleanly for the measured window. Under `--simulate-restart`,
+                // apply a deterministic Fisher-Yates permutation of the returning trace pool
+                // so post-restart arrival order does not trivially match warmup modulo world_size.
+                let mut restart_order: Vec<usize> = (0..traces.len()).collect();
+                if cfg.simulate_restart {
+                    for i in (1..restart_order.len()).rev() {
+                        let j = (rng.next_u64() as usize) % (i + 1);
+                        restart_order.swap(i, j);
+                    }
+                }
                 for (lane_idx, c) in client_lanes.iter_mut().enumerate() {
-                    c.trace_idx = lane_idx % traces.len();
+                    c.trace_idx = restart_order[lane_idx % restart_order.len()];
                     c.next_turn = 0;
                     c.ready_at_ns = now_ns;
                     c.in_flight = false;

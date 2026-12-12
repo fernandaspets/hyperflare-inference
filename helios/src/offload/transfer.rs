@@ -580,12 +580,20 @@ impl RankWorker {
     /// Issue every batch of the job, then wait for the last one; returns the bytes copied.
     fn run(&mut self, job: &Job, copy_gate: Option<&TimedGate<'_>>) -> Result<u64> {
         if let Some(window) = &job.codec {
+            // Shared DP-EP stores use a single-rank record layout whose packed
+            // packets are always indexed as logical rank 0 regardless of which
+            // physical GPU rank captures or restores them.
+            let codec_rank = if job.target_rank.is_some() {
+                0
+            } else {
+                self.rank
+            };
             return self
                 .codec
                 .as_mut()
                 .ok_or_else(|| invalid("unqualified codec layout"))?
                 .run(
-                    self.rank,
+                    codec_rank,
                     &self.geometry,
                     &self.layout,
                     self.row_resolver.as_deref(),
@@ -703,7 +711,7 @@ impl Transfers {
         gpu_cubins: &[std::sync::Arc<Vec<u8>>],
         shared_gpu: Option<codec::SharedGpuCodecs>,
         copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
-        row_resolver: Option<Arc<dyn super::RowAddressResolver>>,
+        row_resolvers: &[Option<Arc<dyn super::RowAddressResolver>>],
     ) -> Result<Self> {
         if contexts.is_empty() || contexts.len() != geometry.len() {
             return Err(invalid(format!(
@@ -713,16 +721,22 @@ impl Transfers {
             )));
         }
         debug_assert_eq!(parts.len(), geometry.len());
+        let single_rank_record = layout.ranks.len() == 1 && geometry.len() > 1;
+        let codec_geometry: &[CacheGeometry] = if single_rank_record {
+            &geometry[..1]
+        } else {
+            &geometry[..]
+        };
         let (reply_sender, receiver) = mpsc::channel();
-        let profile = flare_selene::codec_copy::profile(&geometry);
-        let is_gpu = geometry
+        let profile = flare_selene::codec_copy::profile(codec_geometry);
+        let is_gpu = codec_geometry
             .first()
             .is_some_and(|g| g.placement == flare_selene::offload::KvCompression::Gpu);
-        let receive_profiles = flare_selene::codec_copy::receive_profiles(&geometry);
+        let receive_profiles = flare_selene::codec_copy::receive_profiles(codec_geometry);
         let decode: Option<flare_selene::codec_copy::DecodeCounters> =
             profile.map(|_| Default::default());
         let async_host_codec = if !is_gpu && profile.is_some() {
-            geometry.first().and_then(|g| {
+            codec_geometry.first().and_then(|g| {
                 let ([page, row], cpu_profile) = flare_selene::shared::codec_layout::plans_and_profile(
                     g,
                     flare_selene::shared::codec_layout::REVISION_CPU,
@@ -751,7 +765,11 @@ impl Transfers {
         for (rank, ((&(context, device), mut geometry), part)) in
             contexts.iter().zip(geometry).zip(parts).enumerate()
         {
-            let layout = transfers.layout.ranks[rank].clone();
+            let layout = if single_rank_record {
+                transfers.layout.ranks[0].clone()
+            } else {
+                transfers.layout.ranks[rank].clone()
+            };
             if transfers.profile.is_none() {
                 geometry.codec_fields.clear();
             }
@@ -764,7 +782,7 @@ impl Transfers {
                 .cloned();
             let shared_gpu = shared_gpu.clone();
             let copy_gate = copy_gate.clone();
-            let row_resolver = row_resolver.clone();
+            let row_resolver = row_resolvers.get(rank).cloned().flatten();
             let replies = reply_sender.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("flare-offload-{rank}"))
@@ -858,6 +876,41 @@ impl PageCopier for Transfers {
                 "transfer job {} window {} is already in flight",
                 job.id.0, job.window
             )));
+        }
+        if let Some(target_rank) = job.target_rank {
+            let rank_count = self.ranks.len();
+            let thread = self.ranks.get_mut(target_rank).ok_or_else(|| {
+                invalid(format!(
+                    "transfer job target rank {target_rank} is outside 0..{rank_count}"
+                ))
+            })?;
+            if thread.sender.is_none()
+                || thread.thread.as_ref().is_none_or(JoinHandle::is_finished)
+            {
+                return Err(invalid(format!(
+                    "offload thread for rank {target_rank} has stopped"
+                )));
+            }
+            if thread.outstanding >= QUEUE_DEPTH {
+                return Err(invalid(format!(
+                    "offload queue for rank {target_rank} holds {QUEUE_DEPTH} jobs"
+                )));
+            }
+            let mut pending = Pending {
+                direction: job.direction,
+                remaining: 1,
+                bytes: 0,
+                error: None,
+                started: Instant::now(),
+                active_elapsed: Duration::ZERO,
+            };
+            if !thread.offer(target_rank, job, &mut pending) {
+                return Err(pending
+                    .error
+                    .unwrap_or_else(|| invalid("target offload thread rejected the job")));
+            }
+            self.pending.insert(key, pending);
+            return Ok(());
         }
         for (rank, thread) in self.ranks.iter().enumerate() {
             if thread.sender.is_none() || thread.thread.as_ref().is_none_or(JoinHandle::is_finished)
@@ -1046,6 +1099,7 @@ mod tests {
 
     fn job(direction: Direction) -> Job {
         Job {
+            target_rank: None,
             codec: None,
             replication: Default::default(),
             id: JobId(9),
@@ -1065,6 +1119,7 @@ mod tests {
         let host = pool.slot_address(flare_selene::slab::Slot(0));
         let parts = pool.registered_parts(&layout, device);
         let mut job = Job {
+            target_rank: None,
             codec: None,
             id: JobId(1),
             window: 0,
@@ -1141,6 +1196,7 @@ mod tests {
         let rows: Vec<_> = (0..2).map(|_| pool.allocate_page().unwrap()).collect();
         for (rank, part) in parts.iter().enumerate() {
             let mut job = Job {
+                target_rank: None,
                 codec: None,
                 replication: Default::default(),
                 id: JobId(1),
@@ -1234,6 +1290,7 @@ mod tests {
             (12u32, 0x7_0000_0000 + 2 * 12_288),
         ] {
             let job = Job {
+                target_rank: None,
                 codec: None,
                 replication: Default::default(),
                 id: JobId(7),
@@ -1264,6 +1321,7 @@ mod tests {
         let host = pool.slot_address(flare_selene::slab::Slot(0));
         let parts = pool.registered_parts(&layout, 0x9000_0000);
         let mapped_job = Job {
+            target_rank: None,
             codec: None,
             replication: Default::default(),
             id: JobId(8),
@@ -1295,6 +1353,7 @@ mod tests {
 
         // Row outside row_capacity fails closed.
         let bad_job = Job {
+            target_rank: None,
             row: Some((StateSlotId(20), vec![0x30000])),
             ..mapped_job
         };
@@ -1386,6 +1445,7 @@ mod tests {
         );
         let rows = start + 8 * page_record;
         let job = Job {
+            target_rank: None,
             codec: None,
             replication: Default::default(),
             id: JobId(4),
@@ -2539,6 +2599,7 @@ mod tests {
         };
         transfers
             .submit(Job {
+                target_rank: None,
                 codec: None,
                 replication: Default::default(),
                 id: JobId(1),
@@ -2600,6 +2661,7 @@ mod tests {
 
         transfers
             .submit(Job {
+                target_rank: None,
                 codec: None,
                 replication: Default::default(),
                 id: JobId(2),
@@ -2659,6 +2721,7 @@ mod tests {
         {
             transfers
                 .submit(Job {
+                    target_rank: None,
                     codec: None,
                     replication: Default::default(),
                     id: JobId(3 + index as u64),
@@ -2892,6 +2955,7 @@ mod tests {
             .sum();
         transfers
             .submit(Job {
+                target_rank: None,
                 codec: None,
                 replication: Default::default(),
                 id: JobId(1),
@@ -2944,6 +3008,7 @@ mod tests {
 
         transfers
             .submit(Job {
+                target_rank: None,
                 codec: None,
                 replication: Default::default(),
                 id: JobId(2),
@@ -2997,6 +3062,7 @@ mod tests {
         let peer_guard = gate.enter_peer_graph().unwrap();
         gated
             .submit(Job {
+                target_rank: None,
                 codec: None,
                 replication: Default::default(),
                 id: JobId(3),
@@ -3081,6 +3147,7 @@ mod tests {
         for parts in [&registered, &split] {
             for (rank, geometry) in ranks.iter().enumerate() {
                 let mut job = Job {
+                    target_rank: None,
                     codec: None,
                     replication: Default::default(),
                     id: JobId(1),
@@ -3134,7 +3201,8 @@ pub(crate) struct Copiers {
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     shared_gpu: codec::SharedGpuCodecs,
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
-    row_resolver: Option<Arc<dyn super::RowAddressResolver>>,
+    row_resolvers: Vec<Option<Arc<dyn super::RowAddressResolver>>>,
+    data_parallel_shared: bool,
 }
 
 impl Copiers {
@@ -3159,7 +3227,22 @@ impl Copiers {
             gpu_cubins,
             shared_gpu: Default::default(),
             copy_gate,
-            row_resolver,
+            row_resolvers: row_resolver.map(|r| vec![Some(r)]).unwrap_or_default(),
+            data_parallel_shared: false,
+        }
+    }
+
+    pub(crate) fn with_gate_and_dp_ep_resolvers(
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+        row_resolvers: Vec<Option<Arc<dyn super::RowAddressResolver>>>,
+    ) -> Self {
+        Self {
+            gpu_cubins,
+            shared_gpu: Default::default(),
+            copy_gate,
+            row_resolvers,
+            data_parallel_shared: true,
         }
     }
 
@@ -3169,10 +3252,42 @@ impl Copiers {
         geometry: Vec<CacheGeometry>,
         pool: Option<&SlabPool>,
     ) -> Result<Transfers> {
-        let layout = Layout::new(&geometry)?;
-        let parts = match pool {
-            Some(pool) => pool.device_parts(&layout)?.into_iter().map(Some).collect(),
-            None => vec![None; contexts.len()],
+        let (layout, parts) = if self.data_parallel_shared {
+            if geometry.is_empty() {
+                return Err(invalid("shared DP-EP copiers require at least one rank geometry"));
+            }
+            for (rank, geom) in geometry.iter().enumerate().skip(1) {
+                if !geom.same_layout(&geometry[0]) {
+                    return Err(invalid(format!(
+                        "shared DP-EP rank {rank} cache layout disagrees with rank 0"
+                    )));
+                }
+            }
+            if pool.is_some_and(|pool| pool.rank_parts().is_some()) {
+                return Err(invalid(
+                    "shared DP-EP host prefix store requires portable unsplit host slabs",
+                ));
+            }
+            let layout = Layout::new(&geometry[..1])?;
+            let parts = match pool {
+                Some(pool) => {
+                    let rank0_part = pool
+                        .device_parts(&layout)?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| invalid("shared DP-EP slab pool returned no device part"))?;
+                    vec![Some(rank0_part); contexts.len()]
+                }
+                None => vec![None; contexts.len()],
+            };
+            (layout, parts)
+        } else {
+            let layout = Layout::new(&geometry)?;
+            let parts = match pool {
+                Some(pool) => pool.device_parts(&layout)?.into_iter().map(Some).collect(),
+                None => vec![None; contexts.len()],
+            };
+            (layout, parts)
         };
         Transfers::start_parts(
             contexts,
@@ -3182,7 +3297,7 @@ impl Copiers {
             &self.gpu_cubins,
             Some(self.shared_gpu.clone()),
             self.copy_gate.clone(),
-            self.row_resolver.clone(),
+            &self.row_resolvers,
         )
     }
 }

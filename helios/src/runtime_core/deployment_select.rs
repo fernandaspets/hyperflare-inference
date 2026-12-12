@@ -129,6 +129,7 @@ pub struct DeploymentCapabilities {
     pub source_window_bytes: u64,
     pub has_codec_layout: bool,
     pub has_gpu_codec_module: bool,
+    pub data_parallel_shared: bool,
     pub ranks: Vec<RankMemoryProfile>,
 }
 
@@ -578,6 +579,7 @@ impl DeploymentCapabilities {
             source_window_bytes,
             has_codec_layout,
             has_gpu_codec_module,
+            data_parallel_shared: per_rank_engram_delivery,
             ranks: rank_profiles,
         })
     }
@@ -827,6 +829,7 @@ impl DeploymentCapabilities {
                 cfg,
                 &[],
                 selected_ranks.len(),
+                self.data_parallel_shared,
                 active as usize,
                 self.input_window_bytes,
                 self.source_window_bytes,
@@ -895,6 +898,7 @@ impl DeploymentCapabilities {
             cfg,
             &geometry,
             selected_ranks.len(),
+            self.data_parallel_shared,
             active as usize,
             self.input_window_bytes,
             self.source_window_bytes,
@@ -2165,6 +2169,7 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            data_parallel_shared: false,
             ranks: vec![RankMemoryProfile {
                 rank: 0,
                 fixed_device_bytes: 69 * GIB,
@@ -2218,6 +2223,7 @@ mod tests {
             source_window_bytes: 0,
             has_codec_layout: false,
             has_gpu_codec_module: false,
+            data_parallel_shared: false,
             ranks: vec![RankMemoryProfile {
                 rank: 0,
                 fixed_device_bytes: 6 * GIB,

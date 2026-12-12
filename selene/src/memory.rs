@@ -379,8 +379,10 @@ struct Core {
     pending_compress: VecDeque<CompressTask>,
     outbound: BTreeMap<JobId, Outbound>,
     inbound: BTreeMap<JobId, Inbound>,
-    /// Publications waiting for the copy-out of the named parent key.
-    deferred: Vec<(PrefixKey, PublishedCheckpoint)>,
+    /// Optional single-rank target stamped onto transfer jobs for shared DP-EP stores.
+    target_rank: Option<usize>,
+    /// Publications waiting for the copy-out of the named parent key (with originating rank).
+    deferred: Vec<(PrefixKey, Option<usize>, PublishedCheckpoint)>,
     stats: StoreStats,
     outbound_rate: Rate,
     inbound_rate: Rate,
@@ -452,6 +454,7 @@ impl Core {
             pending_compress: VecDeque::new(),
             outbound: BTreeMap::new(),
             inbound: BTreeMap::new(),
+            target_rank: None,
             deferred: Vec::new(),
             stats: StoreStats::default(),
             outbound_rate: Rate::new(INITIAL_MEMORY_RATE),
@@ -493,7 +496,7 @@ impl Core {
     fn deferred_key(&self, key: &PrefixKey) -> bool {
         self.deferred
             .iter()
-            .any(|(_, checkpoint)| checkpoint.key == *key)
+            .any(|(_, _, checkpoint)| checkpoint.key == *key)
     }
 
     /// The key is indexed, or waits for its parent, so its bytes exist or will.
@@ -583,7 +586,7 @@ impl Core {
         if !self.flat
             && let ParentChoice::Waiting(ancestor) = self.select_parent(checkpoint)
         {
-            self.deferred.push((ancestor, checkpoint.clone()));
+            self.deferred.push((ancestor, self.target_rank, checkpoint.clone()));
             return Ok(true);
         }
         let (parent, tail) = self.shape(checkpoint);
@@ -662,7 +665,7 @@ impl Core {
             .row
             .as_ref()
             .map(|slots| (checkpoint.slot, self.pool.addresses(slots)));
-        let mut queued = windows(id, Direction::Out, pages, row);
+        let mut queued = windows_for_rank(id, Direction::Out, pages, row, self.target_rank);
         let first_page =
             (checkpoint.key.consumed_tokens / self.layout.page_tokens).saturating_sub(tail.len() as u64);
         let mut captures = Vec::new();
@@ -869,11 +872,12 @@ impl Core {
         let addresses = self.pool.addresses(&slots);
         self.index[&key].location.row = Some(slots);
         let id = self.next_job();
-        let mut queued = windows(
+        let mut queued = windows_for_rank(
             id,
             Direction::Out,
             std::iter::empty(),
             Some((checkpoint.slot, addresses.clone())),
+            self.target_rank,
         );
         let mut captures = Vec::new();
         if self.codec_enabled
@@ -1005,7 +1009,7 @@ impl Core {
                 }
             }
         }
-        for (parent_key, _) in &self.deferred {
+        for (parent_key, _, _) in &self.deferred {
             let mut cursor = Some(*parent_key);
             while let Some(anc) = cursor {
                 if !active_ancestors.insert(anc) {
@@ -2293,7 +2297,13 @@ impl Core {
         let mut queued = VecDeque::new();
         let last = groups.len() - 1;
         for (i, (packed, pages)) in groups.into_iter().enumerate() {
-            let mut group = windows(id, Direction::In, pages, row.clone().filter(|_| i == last));
+            let mut group = windows_for_rank(
+                id,
+                Direction::In,
+                pages,
+                row.clone().filter(|_| i == last),
+                self.target_rank,
+            );
             for job in &mut group {
                 job.replication = crate::record::Replication {
                     pages: packed,
@@ -2394,6 +2404,7 @@ impl Core {
                 };
                 if ids.is_empty() && is_last {
                     queued.push_back(Job {
+                        target_rank: self.target_rank,
                         codec: Some(crate::codec_copy::Window::restore_pinned(0, row_packets)),
                         replication: Default::default(),
                         id,
@@ -2422,6 +2433,7 @@ impl Core {
                             None
                         };
                         queued.push_back(Job {
+                            target_rank: self.target_rank,
                             codec: Some(crate::codec_copy::Window::restore_pinned(
                                 logical_cursor,
                                 packets,
@@ -2444,11 +2456,12 @@ impl Core {
                         self.pool.addresses(record.row.as_ref().unwrap()),
                     )
                 });
-                let mut group = windows(
+                let mut group = windows_for_rank(
                     id,
                     Direction::In,
                     ids.iter().copied().zip(addresses),
                     row,
+                    self.target_rank,
                 );
                 for job in &mut group {
                     job.replication = crate::record::Replication {
@@ -2737,29 +2750,33 @@ impl Core {
         let mut finished = vec![*finished];
         while let Some(parent) = finished.pop() {
             let mut waiting = Vec::new();
-            self.deferred.retain(|(waited, checkpoint)| {
+            self.deferred.retain(|(waited, rank, checkpoint)| {
                 if *waited == parent {
-                    waiting.push(checkpoint.clone());
+                    waiting.push((*rank, checkpoint.clone()));
                     false
                 } else {
                     true
                 }
             });
-            for checkpoint in waiting {
+            for (rank, checkpoint) in waiting {
                 // The ancestor that finished may have failed, leaving a deeper one
                 // still copying out to wait for.
                 if let ParentChoice::Waiting(ancestor) = self.select_parent(&checkpoint) {
-                    self.deferred.push((ancestor, checkpoint));
+                    self.deferred.push((ancestor, rank, checkpoint));
                     continue;
                 }
+                let saved_rank = self.target_rank;
+                self.target_rank = rank;
                 let (parent, tail) = self.shape(&checkpoint);
-                let result = match self.start_record(
+                let start_res = self.start_record(
                     &checkpoint,
                     parent,
                     tail,
                     true,
                     self.needs_row(&checkpoint, parent),
-                ) {
+                );
+                self.target_rank = saved_rank;
+                let result = match start_res {
                     Ok(true) => {
                         self.count_copy(&checkpoint, parent, tail.len());
                         continue;
@@ -2875,11 +2892,22 @@ impl Core {
 /// Split a record into transfer windows of at most [`WINDOW_PAGES`] pages,
 /// attaching the row to the last one. A row alone needs one window. An empty
 /// link needs none.
+#[cfg(test)]
 fn windows(
     id: JobId,
     direction: Direction,
     pages: impl IntoIterator<Item = (PageId, usize)>,
     row: Option<(StateSlotId, Vec<usize>)>,
+) -> VecDeque<Job> {
+    windows_for_rank(id, direction, pages, row, None)
+}
+
+fn windows_for_rank(
+    id: JobId,
+    direction: Direction,
+    pages: impl IntoIterator<Item = (PageId, usize)>,
+    row: Option<(StateSlotId, Vec<usize>)>,
+    target_rank: Option<usize>,
 ) -> VecDeque<Job> {
     let pages: Vec<(PageId, usize)> = pages.into_iter().collect();
     let mut queued = VecDeque::with_capacity(pages.len().div_ceil(WINDOW_PAGES).max(1));
@@ -2887,6 +2915,7 @@ fn windows(
     while let Some(chunk) = chunks.next() {
         let last = chunks.peek().is_none();
         queued.push_back(Job {
+            target_rank,
             codec: None,
             replication: Default::default(),
             id,
@@ -2898,6 +2927,7 @@ fn windows(
     }
     if queued.is_empty() && row.is_some() {
         queued.push_back(Job {
+            target_rank,
             codec: None,
             replication: Default::default(),
             id,
@@ -4211,6 +4241,10 @@ impl HostStore for MemoryStore {
         })
     }
 
+    fn set_target_rank(&mut self, rank: Option<usize>) {
+        self.core.target_rank = rank;
+    }
+
     fn inbound_in_flight(&self) -> usize {
         self.core.inbound.len()
     }
@@ -4348,7 +4382,7 @@ impl crate::store::TierStore for MemoryStore {
             let deferred: u64 = core
                 .deferred
                 .iter()
-                .map(|(_, copy)| record_bytes(copy.tail_pages, true))
+                .map(|(_, _, copy)| record_bytes(copy.tail_pages, true))
                 .sum();
             resident += deferred;
             count += core.deferred.len();

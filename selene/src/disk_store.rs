@@ -115,7 +115,10 @@ pub enum TransportEvent {
 }
 
 /// Moves whole records between GPU ids and record files.
-pub trait DiskTransport {
+pub trait DiskTransport: Send {
+    /// Selects a single target rank for subsequent `store` / `fetch` transfer jobs on a
+    /// shared data-parallel single-host store (`None` targets every local rank).
+    fn set_target_rank(&mut self, _rank: Option<usize>) {}
     /// Stream a published GPU checkpoint into a new record file at `temporary`,
     /// renamed to `path` on completion. The record's pages are the last
     /// `header.tail_pages` entries of the checkpoint's chain.
@@ -301,6 +304,7 @@ enum Source {
         pages: Vec<PageId>,
         slot: StateSlotId,
         detect: bool,
+        target_rank: Option<usize>,
     },
     /// Caller-owned registered buffers already holding every record, and their checksums if known.
     Host {
@@ -835,7 +839,12 @@ impl OutboundRecord {
         let count = (self.header.tail_pages as usize - first).min(WINDOW_PAGES);
         let last = index + 1 == self.windows;
         let (buffers, phase, referenced) = match &self.source {
-            Source::Device { pages, slot, .. } if self.packed => {
+            Source::Device {
+                pages,
+                slot,
+                target_rank,
+                ..
+            } if self.packed => {
                 if !resources.transfer_space() {
                     return Ok(false);
                 }
@@ -847,6 +856,7 @@ impl OutboundRecord {
                 let win = crate::codec_copy::Window::capture(first_logical);
                 let capture = win.capture.clone().unwrap();
                 let job = copier::Job {
+                    target_rank: *target_rank,
                     codec: Some(win),
                     replication: Default::default(),
                     id,
@@ -872,7 +882,12 @@ impl OutboundRecord {
                     1,
                 )
             }
-            Source::Device { pages, slot, .. } => {
+            Source::Device {
+                pages,
+                slot,
+                target_rank,
+                ..
+            } => {
                 if !resources.transfer_space() {
                     return Ok(false);
                 }
@@ -880,6 +895,7 @@ impl OutboundRecord {
                     return Ok(false);
                 };
                 let job = copier::Job {
+                    target_rank: *target_rank,
                     codec: None,
                     replication: Default::default(),
                     id,
@@ -1470,6 +1486,7 @@ pub struct Staged {
     /// Consecutive `pump_all` passes with disk space where queued maintenance won no slot.
     maintenance_deferred: usize,
     events: Vec<TransportEvent>,
+    target_rank: Option<usize>,
     closed: bool,
 }
 
@@ -1497,6 +1514,7 @@ impl Staged {
             maintenance: VecDeque::new(),
             maintenance_deferred: 0,
             events: Vec::new(),
+            target_rank: None,
             closed: false,
         }
     }
@@ -1704,6 +1722,7 @@ impl Staged {
             pages,
             slot,
             detect,
+            target_rank: self.target_rank,
         };
         self.start_outbound(id, header, temporary, path, source);
         Ok(())
@@ -1976,6 +1995,10 @@ impl DiskTransport for Staged {
         Some(self)
     }
 
+    fn set_target_rank(&mut self, rank: Option<usize>) {
+        self.target_rank = rank;
+    }
+
     fn store(
         &mut self,
         id: super::JobId,
@@ -2016,7 +2039,7 @@ impl DiskTransport for Staged {
                 "the staged transport has no slot pool; records move only through caller-owned buffers",
             ));
         }
-        self.device.start_fetch(id, plan, ticket)?;
+        self.device.start_fetch(id, plan, ticket, self.target_rank)?;
         self.pump_device_inbound();
         Ok(())
     }
@@ -4124,6 +4147,10 @@ fn observe_inbound_rate(
 }
 
 impl HostStore for DiskStore {
+    fn set_target_rank(&mut self, rank: Option<usize>) {
+        self.transport.set_target_rank(rank);
+    }
+
     fn reused(&mut self, key: PrefixKey) {
         self.index.touch(&key);
     }
@@ -4357,11 +4384,9 @@ mod tests {
     use crate::testing::{Ids, checkpoint, geometry as rank, pattern, test_directory};
     use crate::testing::{StoppedCopier, TestHistory as PrefixHistory};
     use std::{
-        cell::RefCell,
         fs,
         io::{Read as _, Seek, SeekFrom, Write as _},
         path::Path,
-        rc::Rc,
         time::UNIX_EPOCH,
     };
 
@@ -4475,9 +4500,24 @@ mod tests {
         receive_profiles: Vec<[u8; 32]>,
     }
 
+    #[derive(Clone, Default)]
+    struct SharedLog(std::sync::Arc<std::sync::Mutex<Log>>);
+
+    impl SharedLog {
+        fn new(log: Log) -> Self {
+            Self(std::sync::Arc::new(std::sync::Mutex::new(log)))
+        }
+        fn borrow(&self) -> std::sync::MutexGuard<'_, Log> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        fn borrow_mut(&self) -> std::sync::MutexGuard<'_, Log> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
     /// A transport that records what the store asks of it and replies with
     /// whatever events the test queues.
-    struct Recorder(Rc<RefCell<Log>>);
+    struct Recorder(SharedLog);
 
     impl Drop for Recorder {
         fn drop(&mut self) {
@@ -4571,7 +4611,7 @@ mod tests {
         ))
     }
 
-    fn store_with(scanned: Vec<Scanned>, limit: u64) -> (DiskStore, Rc<RefCell<Log>>) {
+    fn store_with(scanned: Vec<Scanned>, limit: u64) -> (DiskStore, SharedLog) {
         store_with_profiles(scanned, limit, Vec::new())
     }
 
@@ -4579,11 +4619,11 @@ mod tests {
         scanned: Vec<Scanned>,
         limit: u64,
         receive_profiles: Vec<[u8; 32]>,
-    ) -> (DiskStore, Rc<RefCell<Log>>) {
-        let log = Rc::new(RefCell::new(Log {
+    ) -> (DiskStore, SharedLog) {
+        let log = SharedLog::new(Log {
             receive_profiles,
             ..Log::default()
-        }));
+        });
         let store = DiskStore::new(
             crate::testing::directory_lock(&directory()).unwrap(),
             IDENTITY,
@@ -5484,7 +5524,7 @@ mod tests {
     }
 
     fn complete(
-        log: &Rc<RefCell<Log>>,
+        log: &SharedLog,
         event: TransportEvent,
         store: &mut DiskStore,
     ) -> Vec<StoreEvent> {
@@ -5494,7 +5534,7 @@ mod tests {
         events
     }
 
-    fn unlinked(log: &Rc<RefCell<Log>>) -> Vec<PathBuf> {
+    fn unlinked(log: &SharedLog) -> Vec<PathBuf> {
         log.borrow()
             .calls
             .iter()
@@ -9498,7 +9538,7 @@ mod tests {
         )
     }
 
-    fn last_job_id(log: &Rc<RefCell<Log>>) -> JobId {
+    fn last_job_id(log: &SharedLog) -> JobId {
         match log.borrow().calls.last().expect("expected transport call") {
             Call::Empty { id, .. }
             | Call::Store { id, .. }
@@ -9510,7 +9550,7 @@ mod tests {
 
     fn parent_child_store(
         parent_row: bool,
-    ) -> (PrefixHistory, Header, Header, DiskStore, Rc<RefCell<Log>>) {
+    ) -> (PrefixHistory, Header, Header, DiskStore, SharedLog) {
         let full = history(192);
         let parent_header = if parent_row {
             endpoint_header(&geometry(), &full, 64, None)
@@ -10414,7 +10454,7 @@ mod tests {
             .set_len(b.row_segment)
             .unwrap();
 
-        let log = Rc::new(RefCell::new(Log::default()));
+        let log = SharedLog::default();
         let mut store = DiskStore::new(
             crate::testing::directory_lock(&dir).unwrap(),
             IDENTITY,
@@ -10589,7 +10629,7 @@ mod tests {
         let c1 = endpoint_header(&geom, &h1, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
         let c2 = endpoint_header(&geom, &h2, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
 
-        let log = Rc::new(RefCell::new(Log::default()));
+        let log = SharedLog::default();
         let mut store = DiskStore::new(
             crate::testing::directory_lock(&dir).unwrap(),
             IDENTITY,
@@ -10703,7 +10743,7 @@ mod tests {
         let c1 = endpoint_header(&geom, &h1, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
         let c2 = endpoint_header(&geom, &h2, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
 
-        let log = Rc::new(RefCell::new(Log::default()));
+        let log = SharedLog::default();
         let mut store = DiskStore::new(
             crate::testing::directory_lock(&dir).unwrap(),
             IDENTITY,
