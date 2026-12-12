@@ -255,6 +255,19 @@ fn copy_gate_policy(
     (gate_peer_access, enable_gate)
 }
 
+/// Number of independent per-rank [`crate::offload::PeerGraphLeases`] callers that acquire
+/// [`crate::offload::CopyEngineGate`] per collective wave (`world_size` under DP-EP; `1` under TP).
+fn copy_gate_peer_callers_per_wave(
+    parallelism: crate::model::ParallelismContract,
+    local_ranks: usize,
+) -> usize {
+    if parallelism.is_dp_ep() {
+        local_ranks.max(1)
+    } else {
+        1
+    }
+}
+
 /// Reject cores that combine `Execution.async_transfers` with graphs containing Copy Engine
 /// peer-to-peer copy nodes (`Memory::Peer`). Captured in-graph demand waits cannot yield to
 /// `CopyEngineGate` without circular deadlock, and ungated concurrent Copy Engine H2D transfers
@@ -1696,8 +1709,13 @@ impl NativeModel {
                         rank.set_gate_peer_access(true);
                     }
                 }
-                model.copy_gate = enable_copy_gate
-                    .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
+                model.copy_gate = enable_copy_gate.then(|| {
+                    let callers_per_wave =
+                        copy_gate_peer_callers_per_wave(parallelism, model.ranks.len());
+                    std::sync::Arc::new(crate::offload::CopyEngineGate::with_peer_callers_per_wave(
+                        callers_per_wave,
+                    ))
+                });
                 Ok(())
             };
             let mut prepare_caches = |model: &mut Self,
@@ -3172,6 +3190,27 @@ mod tests {
         assert_eq!(copy_gate_policy(4, true, true, true), (false, true));
         // Single-rank / multi-host RoCE rank does not enable PCIe peer-access gating.
         assert_eq!(copy_gate_policy(1, false, false, false), (false, false));
+    }
+
+    #[test]
+    fn copy_gate_peer_callers_per_wave_scales_only_dp_ep_ranks() {
+        let tp = crate::model::ParallelismContract::Tp;
+        let dp4 = crate::model::ParallelismContract::DpEp {
+            world_size: 4,
+            ep_max_local_tokens: 4096,
+            ep_hetero_recv_tokens: 8192,
+            dp_ep_narrow_max_fleet_concurrency: 32,
+        };
+        let dp8 = crate::model::ParallelismContract::DpEp {
+            world_size: 8,
+            ep_max_local_tokens: 4096,
+            ep_hetero_recv_tokens: 8192,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        assert_eq!(copy_gate_peer_callers_per_wave(tp, 1), 1);
+        assert_eq!(copy_gate_peer_callers_per_wave(tp, 4), 1);
+        assert_eq!(copy_gate_peer_callers_per_wave(dp4, 4), 4);
+        assert_eq!(copy_gate_peer_callers_per_wave(dp8, 8), 8);
     }
 
     #[test]
