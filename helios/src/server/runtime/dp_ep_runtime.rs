@@ -8770,17 +8770,25 @@ mod tests {
                     .unwrap_or_default()
             };
             let read_active_i32 = |name: &str, row: usize| -> Option<i32> {
+                let target = row * 4;
                 active_uploads.get(name).and_then(|list| {
-                    list.iter()
-                        .find(|(off, _)| *off == row * 4)
-                        .map(|(_, b)| i32::from_le_bytes(b[..4].try_into().unwrap()))
+                    list.iter().rev().find_map(|(off, b)| {
+                        (target >= *off && target + 4 <= *off + b.len()).then(|| {
+                            let rel = target - *off;
+                            i32::from_le_bytes(b[rel..rel + 4].try_into().unwrap())
+                        })
+                    })
                 })
             };
             let read_active_i64 = |name: &str, row: usize| -> Option<i64> {
+                let target = row * 8;
                 active_uploads.get(name).and_then(|list| {
-                    list.iter()
-                        .find(|(off, _)| *off == row * 8)
-                        .map(|(_, b)| i64::from_le_bytes(b[..8].try_into().unwrap()))
+                    list.iter().rev().find_map(|(off, b)| {
+                        (target >= *off && target + 8 <= *off + b.len()).then(|| {
+                            let rel = target - *off;
+                            i64::from_le_bytes(b[rel..rel + 8].try_into().unwrap())
+                        })
+                    })
                 })
             };
 
@@ -8856,11 +8864,20 @@ mod tests {
                             read_active_i32("admission_grammar_enabled", row).unwrap_or(0) != 0;
                         if let Some(list) = active_uploads.get("admission_grammar_mask") {
                             let row_byte_off = row * self.words * 4;
-                            if let Some((_, bytes)) = list.iter().find(|(off, _)| *off == row_byte_off)
-                            {
-                                for (w, chunk) in bytes.chunks_exact(4).enumerate() {
-                                    self.slot_mask[slot * self.words + w] =
-                                        i32::from_le_bytes(chunk.try_into().unwrap());
+                            let row_byte_len = self.words * 4;
+                            for (off, bytes) in list {
+                                let start = row_byte_off.max(*off);
+                                let end = (row_byte_off + row_byte_len).min(*off + bytes.len());
+                                if start < end {
+                                    let src_start = start - *off;
+                                    let dst_word_start = (start - row_byte_off) / 4;
+                                    for (w, chunk) in bytes[src_start..src_start + (end - start)]
+                                        .chunks_exact(4)
+                                        .enumerate()
+                                    {
+                                        self.slot_mask[slot * self.words + dst_word_start + w] =
+                                            i32::from_le_bytes(chunk.try_into().unwrap());
+                                    }
                                 }
                             }
                         }

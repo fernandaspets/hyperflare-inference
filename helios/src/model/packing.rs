@@ -6,7 +6,7 @@
 
 //! Resolve prepared value bindings once and pack bounded host uploads for each submission.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::{
     Result,
@@ -71,6 +71,7 @@ struct BoundInput {
     elements: usize,
     page_view: Option<usize>,
     cache_mask: bool,
+    cache_state_rows: bool,
 }
 
 struct BoundGraph {
@@ -200,7 +201,7 @@ fn take_all_ones_packed_grammar_vec(free_vecs: &mut Vec<Vec<i32>>, row_words: us
 /// providing O(log N) lookup and overlap eviction without O(N^2) per-lane string scans.
 #[derive(Default)]
 struct UnconstrainedMaskCache {
-    buffers: HashMap<String, BTreeMap<usize, usize>>,
+    buffers: Vec<(String, BTreeMap<usize, usize>)>,
 }
 
 impl UnconstrainedMaskCache {
@@ -211,13 +212,28 @@ impl UnconstrainedMaskCache {
 
     #[inline]
     fn retain_buffers(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.buffers.retain(|name, _| keep(name.as_str()));
+        self.buffers.retain(|(name, _)| keep(name.as_str()));
+    }
+
+    #[inline]
+    fn spans(&self, buffer: &str) -> Option<&BTreeMap<usize, usize>> {
+        self.buffers
+            .iter()
+            .find(|(name, _)| name == buffer)
+            .map(|(_, spans)| spans)
+    }
+
+    #[inline]
+    fn spans_mut(&mut self, buffer: &str) -> Option<&mut BTreeMap<usize, usize>> {
+        self.buffers
+            .iter_mut()
+            .find(|(name, _)| name == buffer)
+            .map(|(_, spans)| spans)
     }
 
     #[inline]
     fn contains_exact(&self, buffer: &str, offset: usize, bytes: usize) -> bool {
-        self.buffers
-            .get(buffer)
+        self.spans(buffer)
             .and_then(|spans| spans.get(&offset))
             .is_some_and(|&cached_bytes| cached_bytes == bytes)
     }
@@ -226,7 +242,7 @@ impl UnconstrainedMaskCache {
     /// Because stored spans within each buffer are maintained pairwise disjoint, at most one span
     /// starting before `write_offset` can overlap it.
     fn evict_overlapping(&mut self, buffer: &str, write_offset: usize, write_end: usize) {
-        let Some(spans) = self.buffers.get_mut(buffer) else {
+        let Some(spans) = self.spans_mut(buffer) else {
             return;
         };
         if let Some((&prev_off, &prev_len)) = spans.range(..write_offset).next_back()
@@ -247,14 +263,90 @@ impl UnconstrainedMaskCache {
     /// so the disjointness invariant always holds.
     fn insert(&mut self, buffer: &str, offset: usize, bytes: usize) {
         let end = offset.saturating_add(bytes);
-        if self.buffers.contains_key(buffer) {
+        if self.spans(buffer).is_some() {
             self.evict_overlapping(buffer, offset, end);
-            self.buffers.get_mut(buffer).unwrap().insert(offset, bytes);
+            self.spans_mut(buffer).unwrap().insert(offset, bytes);
         } else {
             let mut spans = BTreeMap::new();
             spans.insert(offset, bytes);
-            self.buffers.insert(buffer.to_owned(), spans);
+            self.buffers.push((buffer.to_owned(), spans));
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedStateRow {
+    state_slot: u32,
+    execution_rows: usize,
+    width: usize,
+    value_offset: i64,
+    dtype: Dtype,
+}
+
+struct StateRowBuffer {
+    name: String,
+    width: usize,
+    dtype: Dtype,
+    rows: Vec<Option<CachedStateRow>>,
+}
+
+/// Per-buffer resident device shadow for read-only `LiveStateRows` (`RequestRow`) bindings,
+/// keyed by physical request slot so steady-state decode/speculative waves skip re-uploading
+/// unchanged `request_state_rows` rows on every launch.
+///
+/// Each buffer entry records its `(width, dtype)` row stride so switching to a graph that binds
+/// the same buffer name with a different row stride invalidates all cached rows for that buffer.
+#[derive(Default)]
+struct StateRowCache {
+    buffers: Vec<StateRowBuffer>,
+}
+
+impl StateRowCache {
+    #[inline]
+    fn clear(&mut self) {
+        self.buffers.clear();
+    }
+
+    #[inline]
+    fn retain_buffers(&mut self, mut keep: impl FnMut(&str, usize, Dtype) -> bool) {
+        self.buffers
+            .retain(|entry| keep(entry.name.as_str(), entry.width, entry.dtype));
+    }
+
+    #[inline]
+    fn matches(&self, buffer: &str, slot: usize, expected: CachedStateRow) -> bool {
+        self.buffers
+            .iter()
+            .find(|entry| {
+                entry.name == buffer
+                    && entry.width == expected.width
+                    && entry.dtype == expected.dtype
+            })
+            .and_then(|entry| entry.rows.get(slot))
+            .is_some_and(|&cached| cached == Some(expected))
+    }
+
+    fn record(&mut self, buffer: &str, slot: usize, capacity: usize, entry: CachedStateRow) {
+        let rows = if let Some(buf) = self.buffers.iter_mut().find(|buf| buf.name == buffer) {
+            if buf.width != entry.width || buf.dtype != entry.dtype {
+                buf.width = entry.width;
+                buf.dtype = entry.dtype;
+                buf.rows.fill(None);
+            }
+            &mut buf.rows
+        } else {
+            self.buffers.push(StateRowBuffer {
+                name: buffer.to_owned(),
+                width: entry.width,
+                dtype: entry.dtype,
+                rows: vec![None; capacity.max(slot + 1)],
+            });
+            &mut self.buffers.last_mut().unwrap().rows
+        };
+        if slot >= rows.len() {
+            rows.resize(slot + 1, None);
+        }
+        rows[slot] = Some(entry);
     }
 }
 
@@ -266,6 +358,8 @@ pub struct Inputs {
     samples: Vec<i32>,
     /// Grammar-mask byte ranges per buffer that already hold an unconstrained mask.
     unconstrained_masks: UnconstrainedMaskCache,
+    /// Resident device shadow per buffer and physical slot for read-only `LiveStateRows`.
+    resident_state_rows: StateRowCache,
     /// Resident device shadow per submission row of `packed_grammar_mask` for span diffing
     /// and neutral all-ones (`0xff`) elision.
     packed_grammar_resident: Vec<PackedGrammarResident>,
@@ -478,6 +572,10 @@ impl Inputs {
                             )
                             .into());
                         }
+                        let read_only_in_graph = !semantics.state.iter().any(|state| {
+                            state.view.buffer == binding.buffer
+                                && state.access != StateAccessKind::Read
+                        });
                         Ok(BoundInput {
                             binding: binding.clone(),
                             dtype: buffer.dtype,
@@ -488,9 +586,10 @@ impl Inputs {
                                 && buffer.dtype == Dtype::Int32
                                 && binding.value_offset == 0
                                 && matches!(binding.indexing, RequestRow | ActiveRow)
-                                && !semantics.state.iter().any(|state|
-                                    state.view.buffer == binding.buffer
-                                        && state.access != StateAccessKind::Read),
+                                && read_only_in_graph,
+                            cache_state_rows: binding.source == LiveStateRows
+                                && binding.indexing == RequestRow
+                                && read_only_in_graph,
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -580,6 +679,7 @@ impl Inputs {
             lookahead: vec![(0, 0); request_capacity],
             samples: Vec::with_capacity(request_capacity),
             unconstrained_masks: UnconstrainedMaskCache::default(),
+            resident_state_rows: StateRowCache::default(),
             packed_grammar_resident: vec![PackedGrammarResident::Unknown; packed_grammar_capacity],
             packed_grammar_free_vecs: Vec::new(),
             packed_grammar_written: vec![false; packed_grammar_capacity],
@@ -620,10 +720,12 @@ impl Inputs {
         }
     }
 
-    /// Invalidates host-side cached neutral grammar masks (`sampling_grammar_mask` and
-    /// `packed_grammar_mask`) so the next pack re-uploads every active and neutral row.
+    /// Invalidates host-side cached device input rows (`sampling_grammar_mask`,
+    /// `packed_grammar_mask`, and read-only `LiveStateRows`) so the next pack
+    /// re-uploads every active and neutral row.
     pub fn invalidate_mask_caches(&mut self) {
         self.unconstrained_masks.clear();
+        self.resident_state_rows.clear();
         self.reset_packed_grammar_resident();
     }
 
@@ -696,6 +798,14 @@ impl Inputs {
                 .inputs
                 .iter()
                 .any(|input| input.cache_mask && input.binding.buffer == name)
+        });
+        self.resident_state_rows.retain_buffers(|name, width, dtype| {
+            graph.inputs.iter().any(|input| {
+                input.cache_state_rows
+                    && input.binding.buffer == name
+                    && input.width == width
+                    && input.dtype == dtype
+            })
         });
         for input in &graph.inputs {
             match input.binding.source {
@@ -858,6 +968,14 @@ impl Inputs {
                 .iter()
                 .any(|input| input.cache_mask && input.binding.buffer == name)
         });
+        self.resident_state_rows.retain_buffers(|name, width, dtype| {
+            graph.inputs.iter().any(|input| {
+                input.cache_state_rows
+                    && input.binding.buffer == name
+                    && input.width == width
+                    && input.dtype == dtype
+            })
+        });
         let request_capacity = config.limits.request_capacity();
         if let Some((cached_capacity, template)) = self.zero_live_templates[graph_index].as_ref()
             && *cached_capacity == request_capacity
@@ -1001,6 +1119,14 @@ impl Inputs {
                 .inputs
                 .iter()
                 .any(|input| input.cache_mask && input.binding.buffer == name)
+        });
+        self.resident_state_rows.retain_buffers(|name, width, dtype| {
+            graph.inputs.iter().any(|input| {
+                input.cache_state_rows
+                    && input.binding.buffer == name
+                    && input.width == width
+                    && input.dtype == dtype
+            })
         });
         let lanes = step.lanes.len();
         if self.lookahead.len() < lanes {
@@ -1274,6 +1400,160 @@ impl Inputs {
                         }
                     }
                     continue;
+                }
+                if binding.source == ValueSource::LiveStateRows
+                    && binding.indexing == InputIndexing::RequestRow
+                {
+                    let execution_rows = scheduler.execution_rows();
+                    let cache_entry = CachedStateRow {
+                        state_slot: live.state_slot.0,
+                        execution_rows,
+                        width: input.width,
+                        value_offset: binding.value_offset,
+                        dtype: input.dtype,
+                    };
+                    if input.cache_state_rows
+                        && self
+                            .resident_state_rows
+                            .matches(&binding.buffer, slot, cache_entry)
+                    {
+                        continue;
+                    }
+                    if input.width > 0 {
+                        if destination
+                            .checked_add(input.width)
+                            .is_none_or(|end| end > input.elements)
+                        {
+                            return Err("packed values exceed prepared input storage".into());
+                        }
+                        self.values.clear();
+                        self.values.extend((0..input.width).map(|column| {
+                            if column < execution_rows {
+                                live.state_slot.0 as i64 + column as i64
+                            } else {
+                                0
+                            }
+                        }));
+                        write_integers(&mut self.staging, input, destination, &self.values)?;
+                    }
+                    if input.cache_state_rows {
+                        self.resident_state_rows.record(
+                            &binding.buffer,
+                            slot,
+                            config.limits.request_capacity(),
+                            cache_entry,
+                        );
+                    }
+                    continue;
+                }
+                if binding.indexing != InputIndexing::SubmissionRow
+                    && binding.value_offset == 0
+                    && matches!(input.dtype, Dtype::Int32 | Dtype::Int64)
+                {
+                    match binding.source {
+                        ValueSource::PromptLookaheadToken => {
+                            let (end, take) = lookahead[row];
+                            if take > 0 {
+                                if destination
+                                    .checked_add(take)
+                                    .is_none_or(|limit| limit > input.elements)
+                                {
+                                    return Err("packed values exceed prepared input storage".into());
+                                }
+                                let byte_offset = destination
+                                    .checked_mul(input.dtype.size())
+                                    .ok_or("packed input byte offset overflow")?;
+                                let slice = &admission.prompt[end..end + take];
+                                match input.dtype {
+                                    Dtype::Int32 => self.staging.try_put_u32_as_i32(
+                                        &binding.buffer,
+                                        byte_offset,
+                                        slice,
+                                    )?,
+                                    Dtype::Int64 => self.staging.put_u32_as_i64(
+                                        &binding.buffer,
+                                        byte_offset,
+                                        slice,
+                                    ),
+                                    _ => unreachable!(),
+                                }
+                            }
+                            continue;
+                        }
+                        ValueSource::PromptToken | ValueSource::PromptAndPendingToken
+                            if lane_kind.is_prefill() =>
+                        {
+                            let start = usize::try_from(lane.start_position)
+                                .map_err(|_| "prompt offset overflow")?;
+                            let end = start
+                                .checked_add(lane.tokens)
+                                .ok_or("prompt extent overflow")?;
+                            let slice = admission
+                                .prompt
+                                .get(start..end)
+                                .ok_or("prompt slice exceeds admission")?;
+                            if !slice.is_empty() {
+                                if destination
+                                    .checked_add(slice.len())
+                                    .is_none_or(|limit| limit > input.elements)
+                                {
+                                    return Err("packed values exceed prepared input storage".into());
+                                }
+                                let byte_offset = destination
+                                    .checked_mul(input.dtype.size())
+                                    .ok_or("packed input byte offset overflow")?;
+                                match input.dtype {
+                                    Dtype::Int32 => self.staging.try_put_u32_as_i32(
+                                        &binding.buffer,
+                                        byte_offset,
+                                        slice,
+                                    )?,
+                                    Dtype::Int64 => self.staging.put_u32_as_i64(
+                                        &binding.buffer,
+                                        byte_offset,
+                                        slice,
+                                    ),
+                                    _ => unreachable!(),
+                                }
+                            }
+                            continue;
+                        }
+                        ValueSource::ImageFeatureIndex
+                        | ValueSource::ImageLeftContext
+                        | ValueSource::ImageRightContext
+                            if graph.kind.is_prefill() && graph.batch >= 2 =>
+                        {
+                            if lane_kind.is_prefill() && lane.tokens > 0 {
+                                let start = usize::try_from(lane.start_position)
+                                    .map_err(|_| "prompt offset overflow")?;
+                                let _ = start
+                                    .checked_add(lane.tokens)
+                                    .ok_or("prompt extent overflow")?;
+                                if destination
+                                    .checked_add(lane.tokens)
+                                    .is_none_or(|limit| limit > input.elements)
+                                {
+                                    return Err("packed values exceed prepared input storage".into());
+                                }
+                                let byte_offset = destination
+                                    .checked_mul(input.dtype.size())
+                                    .ok_or("packed input byte offset overflow")?;
+                                let byte_len = lane
+                                    .tokens
+                                    .checked_mul(input.dtype.size())
+                                    .ok_or("packed input byte extent overflow")?;
+                                let fill = if binding.source == ValueSource::ImageFeatureIndex {
+                                    0xff
+                                } else {
+                                    0x00
+                                };
+                                self.staging
+                                    .put_fill(&binding.buffer, byte_offset, fill, byte_len);
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 self.values.clear();
                 let values = &mut self.values;
@@ -1797,6 +2077,40 @@ fn write_integers_offset(
 #[cfg(test)]
 mod unconstrained_mask_cache_tests {
     use super::UnconstrainedMaskCache;
+
+    #[test]
+    fn state_row_cache_invalidates_on_width_or_dtype_stride_change() {
+        use super::{CachedStateRow, StateRowCache};
+        use crate::execution::Dtype;
+
+        let mut cache = StateRowCache::default();
+        let row_w8 = CachedStateRow {
+            state_slot: 3,
+            execution_rows: 2,
+            width: 8,
+            value_offset: 0,
+            dtype: Dtype::Int64,
+        };
+        cache.record("request_state_rows", 1, 8, row_w8);
+        assert!(cache.matches("request_state_rows", 1, row_w8));
+
+        // Retaining with a different width or dtype drops the cached buffer entry.
+        cache.retain_buffers(|name, width, dtype| {
+            name == "request_state_rows" && width == 16 && dtype == Dtype::Int64
+        });
+        assert!(!cache.matches("request_state_rows", 1, row_w8));
+
+        // Recording a row with a different stride on the same buffer wipes other cached slots.
+        cache.record("request_state_rows", 1, 8, row_w8);
+        cache.record("request_state_rows", 2, 8, row_w8);
+        let row_w4 = CachedStateRow {
+            width: 4,
+            ..row_w8
+        };
+        cache.record("request_state_rows", 2, 8, row_w4);
+        assert!(!cache.matches("request_state_rows", 1, row_w8));
+        assert!(cache.matches("request_state_rows", 2, row_w4));
+    }
 
     #[test]
     fn unconstrained_mask_cache_tracks_exact_hits_overlap_eviction_and_buffer_retention() {
