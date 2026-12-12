@@ -483,19 +483,7 @@ pub(super) fn render_with_prefix(
             return Err(invalid("rendered assistant message is missing"));
         }
     }
-    // `deepseek-recipe-encoding` places the post-BOS byte offset at index 0 so
-    // `windows(2)` yields per-message spans. Only offsets strictly beyond that
-    // BOS end terminate non-empty messages; keeping index 0 (or zero-byte
-    // leading messages at the same offset) would emit a 1-token BOS boundary on
-    // every DeepSeek prompt.
-    let bos_end = rendered.message_boundaries.first().copied().unwrap_or(0);
-    let message_end_bytes = match rendered.message_boundaries.get(1..) {
-        Some(rest) => {
-            let skip = rest.iter().take_while(|&&b| b <= bos_end).count();
-            &rest[skip..]
-        }
-        None => &[],
-    };
+    let message_end_bytes = strip_leading_bos_boundary(&rendered.prompt, &rendered.message_boundaries)?;
     if checkpoint_hints.is_empty()
         && !message_end_bytes.windows(2).any(|w| w[0] > w[1])
         && let Some(super::RenderedPrefix {
@@ -731,6 +719,30 @@ pub(super) fn render_with_prefix(
     ))
 }
 
+/// Strip the leading post-BOS byte offset emitted by `deepseek-recipe-encoding`
+/// (pinned at rev `5a548e5` in `helios/Cargo.toml`: `dsv4.rs` and `dsv41.rs` both
+/// start the rendered prompt with `SpecialToken::Bos` and push its post-BOS byte
+/// offset at `message_boundaries[0]` so `windows(2)` yields per-message spans).
+///
+/// Only offsets strictly beyond that BOS end terminate non-empty messages; keeping
+/// index 0 (or zero-byte leading messages at the same offset) would emit a 1-token
+/// BOS boundary on every DeepSeek prompt. Verifies the leading BOS offset explicitly
+/// so an upstream encoder change cannot silently drop the first real message boundary.
+fn strip_leading_bos_boundary<'a>(
+    prompt: &str,
+    message_boundaries: &'a [usize],
+) -> Result<&'a [usize]> {
+    let bos = SpecialToken::Bos.default_str();
+    if !prompt.starts_with(bos) || message_boundaries.first().copied() != Some(bos.len()) {
+        return Err(invalid(
+            "rendered DeepSeek prompt did not place the post-BOS offset at message_boundaries[0]",
+        ));
+    }
+    let rest = &message_boundaries[1..];
+    let skip = rest.iter().take_while(|&&b| b <= bos.len()).count();
+    Ok(&rest[skip..])
+}
+
 impl Frontend {
     pub fn image_placeholder_token_id(&self) -> Result<u32> {
         if let Some(id) = self.image_placeholder_token_id {
@@ -741,5 +753,38 @@ impl Frontend {
             return Err(invalid("image placeholder must encode to one token"));
         }
         Ok(ids[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_leading_bos_boundary;
+    use deepseek_recipe_core::special_tokens::SpecialToken;
+
+    #[test]
+    fn strip_leading_bos_boundary_drops_bos_and_zero_byte_duplicates() {
+        let bos = SpecialToken::Bos.default_str();
+        let prompt = format!("{bos}<｜System｜>hi<｜User｜>yo");
+        let bos_len = bos.len();
+        assert_eq!(
+            strip_leading_bos_boundary(&prompt, &[bos_len, bos_len, bos_len + 14, prompt.len()])
+                .unwrap(),
+            &[bos_len + 14, prompt.len()]
+        );
+        assert!(
+            strip_leading_bos_boundary(&prompt, &[bos_len])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn strip_leading_bos_boundary_rejects_missing_or_mismatched_bos_offset() {
+        let bos = SpecialToken::Bos.default_str();
+        let prompt = format!("{bos}<｜User｜>hello");
+        let bos_len = bos.len();
+        assert!(strip_leading_bos_boundary(&prompt, &[]).is_err());
+        assert!(strip_leading_bos_boundary(&prompt, &[bos_len + 4, prompt.len()]).is_err());
+        assert!(strip_leading_bos_boundary("<｜User｜>hello", &[bos_len]).is_err());
     }
 }

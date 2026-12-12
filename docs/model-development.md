@@ -99,7 +99,10 @@ does not establish frontend correctness. Follow
   prefixes, searching rendered text, or injecting marker strings.
 - Record the completed preamble and every completed normalized message in
   rendered order (including merged user runs, reordered tool results, and
-  closing wrappers/separators; excluding the open assistant generation header).
+  closing wrappers/separators; excluding the open assistant generation header
+  and any leading BOS-only preamble boundary that maps solely to token 0, so a
+  1-token BOS prefix never forms a checkpoint boundary or produces false
+  `cached_tokens == 1` cache hits across unrelated prompts).
 - Text renderers report UTF-8 byte offsets (not character counts or token IDs);
   segmented Jinja reports segment counts. Shared boundary mapping uses full
   encoding untrimmed offsets and accepts an exact cut only when every preceding

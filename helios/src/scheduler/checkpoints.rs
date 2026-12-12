@@ -1211,13 +1211,16 @@ impl RequestScheduler {
             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
         }
         // Under VMM pressure on cold prompts (`prefix_tokens == 0`), pick the earliest
-        // eligible interior `Message` boundary that satisfies `>= stride` so leading short
-        // boundaries below `stride` do not mask a deeper shared-prefix message boundary.
+        // eligible interior `Message` boundary strictly after `start` that satisfies
+        // `>= stride` so leading short boundaries below `stride` (or boundaries
+        // already passed by `prefill_cursor`) do not mask a deeper shared-prefix
+        // message boundary.
         let earliest_vmm_msg = vmm_stride.and_then(|stride| {
             (request.prefix_tokens == 0)
                 .then(|| {
                     request.message_boundaries.iter().copied().find(|&b| {
-                        b < raw_anchor
+                        start < b
+                            && b < raw_anchor
                             && (b as u64) >= stride
                             && request.checkpoint_endpoint_eligible(b)
                     })
@@ -7808,6 +7811,57 @@ mod tests {
         );
         s.cancel(h_span).unwrap();
 
+        for id in reserved_snaps {
+            s.release_snapshot(id);
+        }
+    }
+
+    #[test]
+    fn vmm_snapshot_stride_advances_past_prefill_cursor_on_cold_prompt() {
+        // Cold prompt (`prefix_tokens == 0`) begins prefill before `Snapshot` cost is
+        // measured, advancing `prefill_cursor` past an earlier boundary >= stride (640).
+        // Once `Snapshot` cost becomes known mid-prefill (`start = 768`), `earliest_vmm_msg`
+        // must respect `start < b` so it advances to the next eligible boundary (1024)
+        // instead of matching the unreachable 640 and dropping 1024.
+        let mut s = super::super::tests::scheduler(2, 320, 16);
+        s.graph_durations(&super::super::tests::duration_graphs(2))
+            .unwrap();
+        s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+        let ranges: Vec<std::ops::Range<u32>> =
+            (0..16u32).map(|i| (i * 16)..((i + 1) * 16)).collect();
+        s.share_snapshot_pages(&ranges).unwrap();
+        let mut reserved_snaps = Vec::new();
+        for _ in 0..12 {
+            reserved_snaps.push(s.reserve_snapshot(0).unwrap());
+        }
+        assert_eq!(s.vmm_snapshot_stride_tokens(), Some(512));
+
+        let cold_prompt: Vec<u32> = (70_000..71_536u32).collect();
+        let mut spec = super::super::tests::spec(cold_prompt.len(), 2);
+        spec.prompt = cold_prompt;
+        spec.message_boundaries = vec![112, 640, 1024, 1536];
+        let h = s.admit(spec).unwrap();
+
+        // First selection happens before costs are known, then prefill advances
+        // `prefill_cursor` past 640 before `linear_costs` completes measurement.
+        let (cold, unknown, _) = s.checkpoint_selection(s.request(h).unwrap());
+        assert!(unknown);
+        s.request_mut(h).unwrap().checkpoints = cold;
+        s.request_mut(h).unwrap().consumed_tokens = 768;
+        linear_costs(&mut s);
+
+        let req = s.request(h).unwrap();
+        assert_eq!(req.prefix_tokens, 0);
+        assert_eq!(RequestScheduler::prefill_cursor(req), 768);
+        let (sel, unknown, _) = s.checkpoint_selection(req);
+        assert!(!unknown);
+        let cuts: Vec<_> = sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            cuts,
+            vec![(1024, RetentionRole::Message), (1536, RetentionRole::Anchor)],
+            "mid-prefill VMM message selection (start=768) must skip 640 and retain 1024"
+        );
+        s.cancel(h).unwrap();
         for id in reserved_snaps {
             s.release_snapshot(id);
         }
