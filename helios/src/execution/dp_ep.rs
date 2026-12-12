@@ -27,11 +27,13 @@ use crate::{
 
 /// Token stride between prefix-directory fingerprints.
 const ROUTER_PREFIX_BLOCK_TOKENS: usize = crate::cache::HASH_BLOCK_TOKENS;
-/// Maximum number of `(prefix_len, fingerprint)` entries retained in [`DpRouter`]'s
-/// advisory prefix directory before evicting the least-recently-used quartile.
-/// Sized to hold >1,600 completely disjoint 20k-token conversations at full 64-token
-/// block granularity without evicting live sessions.
+/// Baseline maximum number of `(prefix_len, fingerprint)` entries retained in [`DpRouter`]'s
+/// advisory prefix directory before evicting the least-recently-used quartile (`<= C512` fleets).
+/// Larger fleets scale linearly via [`default_router_directory_entries`] up to
+/// `ROUTER_MAX_DIRECTORY_ENTRIES_SCALED` so C1024+ workloads do not thrash `maybe_evict()`.
 const ROUTER_MAX_DIRECTORY_ENTRIES: usize = 524_288;
+const ROUTER_MAX_DIRECTORY_ENTRIES_SCALED: usize = 2_097_152;
+const ROUTER_DIRECTORY_ENTRIES_PER_FLEET_SLOT: usize = 1_024;
 /// Baseline maximum load skew (`preferred_load - min_load`) at low occupancy or Narrow mode.
 const ROUTER_MAX_SKEW: usize = 2;
 /// Upper bound on load-proportional affinity skew at high Wide concurrency so normal
@@ -1553,8 +1555,7 @@ impl RankMask {
 }
 
 /// Computes chained `XxHash3_64` fingerprints at every [`ROUTER_PREFIX_BLOCK_TOKENS`] boundary
-/// up to [`ROUTER_DEEP_STRIDE_THRESHOLD_TOKENS`], every second block (`2 * HASH_BLOCK_TOKENS`)
-/// above that threshold, plus the exact prompt length, returning `(fingerprints, full_prompt_hash)`.
+/// plus the exact prompt length, returning `(fingerprints, full_prompt_hash)`.
 fn prefix_fingerprints(tokens: &[u32]) -> (Vec<(usize, u64)>, u64) {
     let full_blocks = tokens.len() / ROUTER_PREFIX_BLOCK_TOKENS;
     let rem = tokens.len() % ROUTER_PREFIX_BLOCK_TOKENS;
@@ -1696,6 +1697,16 @@ impl Drop for RankLoadGuard {
     }
 }
 
+fn default_router_directory_entries(world_size: usize, max_active_per_rank: usize) -> usize {
+    world_size
+        .saturating_mul(max_active_per_rank)
+        .saturating_mul(ROUTER_DIRECTORY_ENTRIES_PER_FLEET_SLOT)
+        .clamp(
+            ROUTER_MAX_DIRECTORY_ENTRIES,
+            ROUTER_MAX_DIRECTORY_ENTRIES_SCALED,
+        )
+}
+
 impl DpRouter {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(world_size: usize, max_active_per_rank: usize) -> Self {
@@ -1711,6 +1722,8 @@ impl DpRouter {
         decode_batch_capacities.retain(|&cap| cap > 0);
         decode_batch_capacities.sort_unstable();
         decode_batch_capacities.dedup();
+        let max_directory_entries =
+            default_router_directory_entries(world_size, max_active_per_rank);
         Self {
             world_size,
             max_active_per_rank,
@@ -1719,7 +1732,7 @@ impl DpRouter {
                 loads: vec![0; world_size],
                 assigned_fresh: vec![0; world_size],
                 clock: 0,
-                max_directory_entries: ROUTER_MAX_DIRECTORY_ENTRIES,
+                max_directory_entries,
                 directory: HashMap::new(),
             }),
         }
@@ -5459,6 +5472,60 @@ mod tests {
         );
         drop(g_short);
         drop(fill);
+    }
+
+    #[test]
+    fn router_scales_directory_and_balances_c1024_fleet_with_bounded_slack() {
+        assert_eq!(default_router_directory_entries(4, 128), 524_288);
+        assert_eq!(default_router_directory_entries(4, 256), 1_048_576);
+        assert_eq!(default_router_directory_entries(4, 512), 2_097_152);
+        assert_eq!(default_router_directory_entries(8, 512), 2_097_152);
+
+        let wide_buckets = vec![1, 2, 4, 6, 8, 12, 16, 24, 32, 64, 96, 128, 256];
+        let router = Arc::new(DpRouter::with_batch_capacities(4, 256, wide_buckets));
+        assert_eq!(router.state.lock().unwrap().max_directory_entries, 1_048_576);
+
+        let shared_preamble: Vec<u32> = (1u32..=2_048).collect();
+        let (_, warm_guard) = router.route_replicated(&shared_preamble);
+        drop(warm_guard);
+
+        let mut deep_conv = shared_preamble.clone();
+        deep_conv.extend((0u32..1_024).map(|i| 500_000 + i));
+        let (deep_owner, g0) = router.route(&deep_conv);
+        drop(g0);
+
+        // Fill all 1,024 fleet slots cleanly to [256, 256, 256, 256].
+        let mut fill = Vec::with_capacity(1_024);
+        for idx in 0u32..1_024 {
+            let mut p = shared_preamble.clone();
+            p.extend((0u32..64).map(|i| 8_000_000 + idx * 100 + i));
+            let (_, g) = router.route(&p);
+            fill.push(g);
+        }
+        assert_eq!(router.loads(), vec![256, 256, 256, 256]);
+
+        // Free 1 slot on a sibling rank and verify deep-prefix slack remains bounded at +8 (264).
+        let peer = (deep_owner + 1) % 4;
+        let peer_pos = fill.iter().position(|g| g.rank == peer).unwrap();
+        drop(fill.remove(peer_pos));
+        let mut queued = Vec::new();
+        for step in 0u32..8 {
+            let mut cont = deep_conv.clone();
+            cont.extend((0u32..64).map(|i| 9_000_000 + step * 100 + i));
+            let (r, g) = router.route(&cont);
+            assert_eq!(r, deep_owner);
+            queued.push(g);
+        }
+        assert_eq!(router.loads()[deep_owner], 264);
+
+        let mut overflow = deep_conv.clone();
+        overflow.extend(0u32..64);
+        let (r_over, g_over) = router.route(&overflow);
+        assert_eq!(r_over, peer);
+        drop(g_over);
+        drop(queued);
+        drop(fill);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
     }
 
     #[test]

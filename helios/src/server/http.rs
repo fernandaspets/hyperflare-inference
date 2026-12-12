@@ -257,40 +257,81 @@ fn splice_responses_conversation(
 }
 
 const MAX_HTTP_PREFIX_CACHE_ENTRIES: usize = 1_024;
+const MAX_HTTP_PREFIX_CACHE_ENTRIES_SCALED: usize = 8_192;
 const MAX_HTTP_PREFIX_CACHE_BYTES: usize = 192 * 1024 * 1024;
+const MAX_HTTP_PREFIX_CACHE_BYTES_SCALED: usize = 512 * 1024 * 1024;
+const HTTP_PREFIX_CACHE_ENTRIES_PER_SLOT: usize = 4;
+const HTTP_PREFIX_CACHE_BYTES_PER_SLOT: usize = 512 * 1024;
 
-struct CachedPrefixEntry {
-    prefix: Arc<crate::frontend::RenderedPrefix>,
-    bytes: usize,
+struct CachedPrefixEntry<V> {
+    prefix: Arc<V>,
     last_used: u64,
 }
 
-/// Bounded LRU cache of [`crate::frontend::RenderedPrefix`] handles keyed by incremental
+/// Bounded O(log N) LRU cache of [`crate::frontend::RenderedPrefix`] handles keyed by incremental
 /// conversation-prefix fingerprints so stateless multi-turn HTTP requests skip re-tokenizing
 /// unchanged system prompts and prior conversation turns.
-#[derive(Default)]
-pub(super) struct RenderedPrefixCache {
-    entries: std::collections::HashMap<u64, CachedPrefixEntry>,
-    /// Tracks `(ref_count_in_cache, bytes)` per unique `Arc<RenderedPrefix>` allocation so
+pub(super) struct RenderedPrefixCache<V = crate::frontend::RenderedPrefix> {
+    entries: std::collections::HashMap<u64, CachedPrefixEntry<V>>,
+    /// Exact LRU order (`last_used -> key`) for O(log N) eviction under the HTTP prefix mutex.
+    lru_order: std::collections::BTreeMap<u64, u64>,
+    /// Tracks `(ref_count_in_cache, bytes)` per unique `Arc<V>` allocation so
     /// storing the same prefix under both `full_key` and `sys_key` counts its bytes once.
     arc_counts: std::collections::HashMap<usize, (usize, usize)>,
     total_bytes: usize,
     tick: u64,
+    max_entries: usize,
+    max_bytes: usize,
 }
 
-impl RenderedPrefixCache {
-    fn lookup_deepest(&mut self, keys: &[u64]) -> Option<Arc<crate::frontend::RenderedPrefix>> {
+impl<V> Default for RenderedPrefixCache<V> {
+    fn default() -> Self {
+        Self::with_limits(MAX_HTTP_PREFIX_CACHE_ENTRIES, MAX_HTTP_PREFIX_CACHE_BYTES)
+    }
+}
+
+impl<V> RenderedPrefixCache<V> {
+    pub(super) fn for_fleet_slots(active_fleet_slots: usize) -> Self {
+        let max_entries = active_fleet_slots
+            .saturating_mul(HTTP_PREFIX_CACHE_ENTRIES_PER_SLOT)
+            .clamp(
+                MAX_HTTP_PREFIX_CACHE_ENTRIES,
+                MAX_HTTP_PREFIX_CACHE_ENTRIES_SCALED,
+            );
+        let max_bytes = active_fleet_slots
+            .saturating_mul(HTTP_PREFIX_CACHE_BYTES_PER_SLOT)
+            .clamp(MAX_HTTP_PREFIX_CACHE_BYTES, MAX_HTTP_PREFIX_CACHE_BYTES_SCALED);
+        Self::with_limits(max_entries, max_bytes)
+    }
+
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            lru_order: std::collections::BTreeMap::new(),
+            arc_counts: std::collections::HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(2),
+        }
+    }
+
+    fn lookup_deepest(&mut self, keys: &[u64]) -> Option<Arc<V>> {
         for &key in keys.iter().rev() {
             if let Some(entry) = self.entries.get_mut(&key) {
+                let old_stamp = entry.last_used;
                 self.tick = self.tick.wrapping_add(1);
-                entry.last_used = self.tick;
+                let new_stamp = self.tick;
+                entry.last_used = new_stamp;
+                self.lru_order.remove(&old_stamp);
+                self.lru_order.insert(new_stamp, key);
                 return Some(entry.prefix.clone());
             }
         }
         None
     }
 
-    fn release_arc_bytes(&mut self, prefix: &Arc<crate::frontend::RenderedPrefix>) {
+    fn release_arc_bytes(&mut self, prefix: &Arc<V>) {
         let ptr = Arc::as_ptr(prefix) as usize;
         if let std::collections::hash_map::Entry::Occupied(mut occ) = self.arc_counts.entry(ptr) {
             let (count, bytes) = occ.get_mut();
@@ -303,7 +344,7 @@ impl RenderedPrefixCache {
         }
     }
 
-    fn track_arc_bytes(&mut self, prefix: &Arc<crate::frontend::RenderedPrefix>, bytes: usize) {
+    fn track_arc_bytes(&mut self, prefix: &Arc<V>, bytes: usize) {
         let ptr = Arc::as_ptr(prefix) as usize;
         match self.arc_counts.entry(ptr) {
             std::collections::hash_map::Entry::Occupied(mut occ) => {
@@ -316,18 +357,20 @@ impl RenderedPrefixCache {
         }
     }
 
-    fn insert(&mut self, key: u64, prefix: Arc<crate::frontend::RenderedPrefix>) {
-        let bytes = prefix.estimated_bytes().max(1);
-        if bytes > MAX_HTTP_PREFIX_CACHE_BYTES / 2 {
+    fn insert_sized(&mut self, key: u64, prefix: Arc<V>, estimated_bytes: usize) {
+        let bytes = estimated_bytes.max(1);
+        if bytes > self.max_bytes / 2 {
             return;
         }
         self.tick = self.tick.wrapping_add(1);
         let stamp = self.tick;
         let ptr = Arc::as_ptr(&prefix) as usize;
         if let Some(existing) = self.entries.get_mut(&key) {
+            let old_stamp = existing.last_used;
             let old = std::mem::replace(&mut existing.prefix, prefix);
-            existing.bytes = bytes;
             existing.last_used = stamp;
+            self.lru_order.remove(&old_stamp);
+            self.lru_order.insert(stamp, key);
             if Arc::as_ptr(&old) as usize != ptr {
                 let new_arc = existing.prefix.clone();
                 self.release_arc_bytes(&old);
@@ -340,16 +383,11 @@ impl RenderedPrefixCache {
         } else {
             bytes
         };
-        while (self.entries.len() >= MAX_HTTP_PREFIX_CACHE_ENTRIES
-            || self.total_bytes.saturating_add(added_bytes) > MAX_HTTP_PREFIX_CACHE_BYTES)
+        while (self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(added_bytes) > self.max_bytes)
             && !self.entries.is_empty()
         {
-            let Some(&victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k)
-            else {
+            let Some((_, victim)) = self.lru_order.pop_first() else {
                 break;
             };
             if let Some(removed) = self.entries.remove(&victim) {
@@ -361,10 +399,17 @@ impl RenderedPrefixCache {
             key,
             CachedPrefixEntry {
                 prefix,
-                bytes,
                 last_used: stamp,
             },
         );
+        self.lru_order.insert(stamp, key);
+    }
+}
+
+impl RenderedPrefixCache<crate::frontend::RenderedPrefix> {
+    fn insert(&mut self, key: u64, prefix: Arc<crate::frontend::RenderedPrefix>) {
+        let bytes = prefix.estimated_bytes();
+        self.insert_sized(key, prefix, bytes);
     }
 }
 
@@ -1699,5 +1744,49 @@ mod tests {
         let mut alt_budget = s1_t1.clone();
         alt_budget.options.thinking_budget = Some(inference::ThinkingBudget::Required(256));
         assert_ne!(conversation_prefix_keys(&alt_budget).unwrap()[0], k_s1_t1[0]);
+    }
+
+    #[test]
+    fn rendered_prefix_cache_scales_with_fleet_slots_and_evicts_exact_lru() {
+        let small: RenderedPrefixCache<u32> = RenderedPrefixCache::for_fleet_slots(64);
+        assert_eq!(small.max_entries, MAX_HTTP_PREFIX_CACHE_ENTRIES);
+        assert_eq!(small.max_bytes, MAX_HTTP_PREFIX_CACHE_BYTES);
+
+        let c512: RenderedPrefixCache<u32> = RenderedPrefixCache::for_fleet_slots(512);
+        assert_eq!(c512.max_entries, 2_048);
+        assert_eq!(c512.max_bytes, 256 * 1024 * 1024);
+
+        let c1024: RenderedPrefixCache<u32> = RenderedPrefixCache::for_fleet_slots(1_024);
+        assert_eq!(c1024.max_entries, 4_096);
+        assert_eq!(c1024.max_bytes, 512 * 1024 * 1024);
+
+        // Exact O(log N) LRU order + shared Arc deduplication.
+        let mut cache: RenderedPrefixCache<u32> = RenderedPrefixCache::with_limits(3, 1_000);
+        let shared = Arc::new(10u32);
+        cache.insert_sized(1, shared.clone(), 100);
+        cache.insert_sized(2, shared.clone(), 100);
+        assert_eq!(cache.total_bytes, 100);
+        cache.insert_sized(3, Arc::new(30u32), 100);
+        assert_eq!(cache.total_bytes, 200);
+
+        // Touch key 1 so key 2 becomes the oldest entry.
+        assert_eq!(*cache.lookup_deepest(&[1]).unwrap(), 10);
+        cache.insert_sized(4, Arc::new(40u32), 100);
+        assert!(cache.lookup_deepest(&[2]).is_none(), "oldest key 2 must evict first");
+        assert!(cache.lookup_deepest(&[1]).is_some());
+        assert!(cache.lookup_deepest(&[3]).is_some());
+        assert!(cache.lookup_deepest(&[4]).is_some());
+        assert_eq!(cache.entries.len(), cache.lru_order.len());
+        assert_eq!(cache.total_bytes, 300);
+
+        // Byte-budget eviction drops oldest until total_bytes fits.
+        let mut byte_cache: RenderedPrefixCache<u32> = RenderedPrefixCache::with_limits(8, 250);
+        byte_cache.insert_sized(10, Arc::new(1), 100);
+        byte_cache.insert_sized(20, Arc::new(2), 100);
+        byte_cache.insert_sized(30, Arc::new(3), 100);
+        assert!(byte_cache.lookup_deepest(&[10]).is_none());
+        assert_eq!(byte_cache.entries.len(), 2);
+        assert_eq!(byte_cache.lru_order.len(), 2);
+        assert_eq!(byte_cache.total_bytes, 200);
     }
 }
