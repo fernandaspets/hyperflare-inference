@@ -3221,10 +3221,23 @@ struct PlannedPackedMeta {
     kind: crate::execution::GraphKind,
     score: PackedPrefillCandidateScore,
     lanes: usize,
+    completed_lanes: usize,
     max_lane_tokens: usize,
     lane_limit: usize,
     non_terminal: bool,
     packed_non_terminal: bool,
+}
+
+#[inline]
+fn packed_completion_tier(kind: crate::execution::GraphKind, completed_lanes: usize) -> u8 {
+    if kind != crate::execution::GraphKind::TerminalPrefill {
+        return 2;
+    }
+    match completed_lanes {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3299,6 +3312,7 @@ fn is_packed_prefill_candidate_prunable(
         }
         let prev_in_capped_tier =
             joiner_cap.is_some_and(|cap| prev.score.work_tokens <= cap);
+        let prev_comp_tier = packed_completion_tier(prev.kind, prev.completed_lanes);
         let tier_target_packed = if let Some(cap) = joiner_cap.filter(|_| prev_in_capped_tier) {
             ready_tokens.min(cap)
         } else {
@@ -3306,6 +3320,7 @@ fn is_packed_prefill_candidate_prunable(
         };
         let any_same_tier_measured = planned.iter().any(|p| {
             p.score.duration_ns > 0
+                && packed_completion_tier(p.kind, p.completed_lanes) == prev_comp_tier
                 && joiner_cap
                     .is_none_or(|cap| (p.score.work_tokens <= cap) == prev_in_capped_tier)
         });
@@ -3402,6 +3417,7 @@ fn select_wide_packed_prefill_pass(
                 if work_tokens > 0 {
                     let max_lane_tokens = plan.lanes().iter().map(|l| l.tokens).max().unwrap_or(0);
                     let lanes = plan.lanes().len();
+                    let completed_lanes = worker.scheduler.prefill_plan_completed_lanes(&plan);
                     let score = PackedPrefillCandidateScore {
                         graph_index: info.index,
                         batch_capacity: info.batch_capacity,
@@ -3415,6 +3431,7 @@ fn select_wide_packed_prefill_pass(
                         kind: info.kind,
                         score,
                         lanes,
+                        completed_lanes,
                         max_lane_tokens,
                         lane_limit,
                         non_terminal,
@@ -3440,11 +3457,16 @@ fn select_wide_packed_prefill_pass(
             .scheduler
             .single_prefill_duration_ns(g.kind, g.token_capacity)
     };
-    // When active decode lanes exist, prefer planned candidates whose actual live
-    // `work_tokens <= joiner_cap` (rather than filtering by static `packed_token_capacity`),
-    // allowing wide short-suffix batches (e.g. 32 x 31 = 992 tokens in `32x4096`) while
-    // still capping long-prompt joiner waves to `joiner_cap` live tokens.
-    let best_pos = if let Some(cap) = joiner_cap {
+    // 1. When active decode lanes impose `joiner_cap`, restrict packed selection to planned
+    //    candidates whose actual live `work_tokens <= joiner_cap` (allowing wide short-suffix
+    //    batches such as 32 x 31 = 992 tokens in `32x4096` while preventing `p=4096` packed
+    //    graphs from bypassing `joiner_cap=2048` when a capped single-lane graph exists).
+    let has_capped_single = joiner_cap.is_some_and(|cap| {
+        single_indices
+            .iter()
+            .any(|&idx| catalog.graphs[idx].token_capacity <= cap)
+    });
+    let (tier_indices, tier_target_packed): (Vec<usize>, usize) = if let Some(cap) = joiner_cap {
         let capped_indices: Vec<usize> = planned_meta
             .iter()
             .enumerate()
@@ -3452,40 +3474,76 @@ fn select_wide_packed_prefill_pass(
             .map(|(i, _)| i)
             .collect();
         if !capped_indices.is_empty() {
-            let capped_scores: Vec<PackedPrefillCandidateScore> = capped_indices
-                .iter()
-                .map(|&i| planned_meta[i].score)
-                .collect();
-            select_packed_prefill_candidate_index(
-                &capped_scores,
-                ready_lanes,
-                ready_tokens.min(cap),
-                ready_tokens,
-                &single_tail_ns,
-            )
-            .map(|pos| capped_indices[pos])
+            (capped_indices, ready_tokens.min(cap))
+        } else if has_capped_single {
+            return (None, plan_calls);
         } else {
-            let all_scores: Vec<PackedPrefillCandidateScore> =
-                planned_meta.iter().map(|meta| meta.score).collect();
-            select_packed_prefill_candidate_index(
-                &all_scores,
-                ready_lanes,
+            (
+                (0..planned_meta.len()).collect(),
                 ready_tokens.min(prefill_chunk_size),
-                ready_tokens,
-                &single_tail_ns,
             )
         }
     } else {
-        let all_scores: Vec<PackedPrefillCandidateScore> =
-            planned_meta.iter().map(|meta| meta.score).collect();
-        select_packed_prefill_candidate_index(
-            &all_scores,
-            ready_lanes,
+        (
+            (0..planned_meta.len()).collect(),
             ready_tokens.min(prefill_chunk_size),
-            ready_tokens,
-            &single_tail_ns,
         )
     };
+
+    // 2. When `EncoderOnly` graphs exist for long non-terminal prompts, stratify packed
+    //    `TerminalPrefill` shapes by completion tier (`completed >= 2` > `completed == 1`,
+    //    rejecting `completed == 0` whenever a single-lane fallback exists). This lets wide
+    //    mid-width packed shapes (`w=256..1024`) complete multi-lane warm bursts instead of
+    //    losing to 0-completion compact shapes, while preventing non-completing cold slicing.
+    let has_encoder_prefill = !catalog
+        .single_prefill_indices_for_class(crate::execution::CollectiveClass::EncoderOnly)
+        .is_empty();
+    let active_indices: Vec<usize> = if class == crate::execution::CollectiveClass::FullMainOnly
+        && has_encoder_prefill
+    {
+        let comp_ge2: Vec<usize> = tier_indices
+            .iter()
+            .copied()
+            .filter(|&i| {
+                planned_meta[i].kind != GraphKind::TerminalPrefill
+                    || planned_meta[i].completed_lanes >= 2
+            })
+            .collect();
+        if !comp_ge2.is_empty() {
+            comp_ge2
+        } else {
+            let comp_ge1: Vec<usize> = tier_indices
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    planned_meta[i].kind != GraphKind::TerminalPrefill
+                        || planned_meta[i].completed_lanes >= 1
+                })
+                .collect();
+            if !comp_ge1.is_empty() {
+                comp_ge1
+            } else if !single_indices.is_empty() {
+                return (None, plan_calls);
+            } else {
+                tier_indices
+            }
+        }
+    } else {
+        tier_indices
+    };
+
+    let active_scores: Vec<PackedPrefillCandidateScore> = active_indices
+        .iter()
+        .map(|&i| planned_meta[i].score)
+        .collect();
+    let best_pos = select_packed_prefill_candidate_index(
+        &active_scores,
+        ready_lanes,
+        tier_target_packed,
+        ready_tokens,
+        &single_tail_ns,
+    )
+    .map(|pos| active_indices[pos]);
     let selected = best_pos.map(|best_pos| {
         let (info, plan) = planned_entries.swap_remove(best_pos);
         let meta = planned_meta[best_pos];
@@ -3522,10 +3580,7 @@ fn should_prefer_packed_prefill_over_single(
     if packed_completed_lanes >= 2 && packed_completed_lanes > single_completed_lanes {
         return true;
     }
-    if packed_kind == GraphKind::TerminalPrefill
-        && packed_completed_lanes == 0
-        && single_completed_lanes > 0
-    {
+    if packed_kind == GraphKind::TerminalPrefill && packed_completed_lanes == 0 {
         return false;
     }
     if packed_work_tokens <= single_work_tokens {
@@ -11486,6 +11541,7 @@ mod tests {
                 freshness: crate::scheduler::CostFreshness::Stale,
             },
             lanes: 4,
+            completed_lanes: 4,
             max_lane_tokens: 16,
             lane_limit: 128,
             non_terminal: false,
@@ -11992,6 +12048,295 @@ mod tests {
         .expect("cold ramp encoder proposal");
         assert_eq!(cold_enc.graph_index, idx_enc_4096);
         assert_eq!(cold_enc.work_tokens, 4_096);
+    }
+
+    #[test]
+    fn wide_packed_prefill_enforces_joiner_cap_and_completion_tiers_under_cold_churn() {
+        const MS: u64 = 1_000_000;
+        // 0. Zero-completion packed TerminalPrefill must never beat single-lane even when
+        //    single-lane also has 0 completions and smaller work_tokens (e.g. p=4096 vs 2048).
+        assert!(!should_prefer_packed_prefill_over_single(
+            GraphKind::TerminalPrefill,
+            4_096,
+            0,
+            180 * MS,
+            2_048,
+            0,
+            110 * MS,
+        ));
+        // Encoder-only packed `GraphKind::Prefill` keeps throughput-rate comparison unchanged.
+        assert!(should_prefer_packed_prefill_over_single(
+            GraphKind::Prefill,
+            4_096,
+            0,
+            180 * MS,
+            2_048,
+            0,
+            110 * MS,
+        ));
+
+        let (mut config, mut manifest, frontend) = dp_ep_test_config_and_manifest();
+        config.prepared_sequence_tokens = 16_384;
+        config.limits.request_slots = 32;
+        config.limits.max_active = 32;
+        config.limits.max_sequence_tokens = 16_384;
+        config.limits.prefill_chunk_size = 4_096;
+        config.limits.pages = 8_192;
+        config.limits.snapshots = 64;
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 12_288,
+            ep_max_local_tokens: 4_096,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+
+        let base_pf = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+            .expect("single-lane prefill fixture")
+            .clone();
+        let base_pf_sem = config
+            .contract
+            .graphs
+            .iter()
+            .find(|g| g.graph == base_pf.name)
+            .expect("single-lane prefill contract")
+            .clone();
+        let base_packed = manifest
+            .graphs
+            .iter()
+            .find(|g| g.name == "terminal_packed_prefill4x256")
+            .expect("packed terminal fixture")
+            .clone();
+        let base_packed_sem = config
+            .contract
+            .graphs
+            .iter()
+            .find(|g| g.graph == "terminal_packed_prefill4x256")
+            .expect("packed terminal contract")
+            .clone();
+
+        manifest.graphs.retain(|g| !g.kind.is_prefill());
+        config
+            .contract
+            .graphs
+            .retain(|g| manifest.graphs.iter().any(|mg| mg.name == g.graph));
+
+        for cap in [256usize, 512, 1024, 2048, 4096] {
+            for (kind, name) in [
+                (GraphKind::Prefill, format!("prefill{cap}")),
+                (GraphKind::TerminalPrefill, format!("terminal_prefill{cap}")),
+            ] {
+                let mut g = base_pf.clone();
+                g.name = name.clone();
+                g.kind = kind;
+                g.batch_capacity = 1;
+                g.token_capacity = cap;
+                g.packed_token_capacity = 0;
+                g.estimated_duration_ns = (cap as u64) * 50_000;
+                manifest.graphs.push(g);
+                let mut cg = base_pf_sem.clone();
+                cg.graph = name;
+                config.contract.graphs.push(cg);
+            }
+        }
+        for (name, batch, width, packed, dur_ms) in [
+            ("packed-terminal-prefill-b16-w128-p2048", 16usize, 128usize, 2_048usize, 90u64),
+            ("packed-terminal-prefill-b4-w512-p2048", 4, 512, 2_048, 120),
+            ("packed-terminal-prefill-b4-w1024-p4096", 4, 1_024, 4_096, 175),
+        ] {
+            let mut g = base_packed.clone();
+            g.name = name.to_string();
+            g.kind = GraphKind::TerminalPrefill;
+            g.batch_capacity = batch;
+            g.token_capacity = width;
+            g.packed_token_capacity = packed;
+            g.estimated_duration_ns = dur_ms * MS;
+            manifest.graphs.push(g);
+            let mut cg = base_packed_sem.clone();
+            cg.graph = name.to_string();
+            config.contract.graphs.push(cg);
+        }
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let idx_b4_w512 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "packed-terminal-prefill-b4-w512-p2048")
+            .unwrap();
+        let idx_b4_w1024_4k = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "packed-terminal-prefill-b4-w1024-p4096")
+            .unwrap();
+        let idx_term_2048 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_prefill2048")
+            .unwrap();
+
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 64);
+
+        let mut gens = Vec::new();
+        let mut fence = 1u64;
+        let mut seed = 1u32;
+        let admit_and_init = |worker: &mut Worker<'_>,
+                              tx: &mpsc::SyncSender<Vec<Incoming>>,
+                              router: &Arc<DpRouter>,
+                              metrics: &Arc<super::super::super::metrics::Metrics>,
+                              gens: &mut Vec<crate::server::runtime::Generation>,
+                              fence: &mut u64,
+                              seed: &mut u32,
+                              prompt_len: usize| {
+            let s = *seed;
+            *seed += 1;
+            let prompt: Vec<u32> = (0..prompt_len as u32)
+                .map(|k| 10 + ((s * 37 + k) % 240))
+                .collect();
+            let p = plain_prompt(prompt, 16, None);
+            let (_, guard) = router.route(&p.tokens);
+            let (inc, gen_rx) = make_incoming(p, metrics.clone(), guard);
+            gens.push(gen_rx);
+            tx.send(vec![inc]).unwrap();
+            let _ = worker.admit().unwrap();
+            while let Some(init_plan) = worker.scheduler.plan_rank_local() {
+                let f = *fence;
+                *fence += 1;
+                worker
+                    .scheduler
+                    .commit(&init_plan, crate::cache::Fence(f))
+                    .unwrap();
+                let mut records =
+                    vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+                for lane in &init_plan.lanes {
+                    let req = worker.scheduler.request(lane.request).unwrap();
+                    records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: f as i64,
+                        consumed_tokens: req.consumed_tokens as i64,
+                        generated_tokens: req.generated_tokens as i64,
+                        token_id: -1,
+                        status: 1,
+                        ..Default::default()
+                    };
+                }
+                let mut timing = crate::execution::ExecutionTiming::default();
+                timing.gpu_ns[0] = Some(100_000);
+                worker
+                    .scheduler
+                    .complete(crate::cache::Fence(f), &records, timing)
+                    .unwrap();
+            }
+        };
+
+        // 1. Advance 6 short prompts into active decode so joiner_cap = 2048 stays active.
+        for _ in 0..6 {
+            admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut seed, 128);
+            let plan = worker
+                .scheduler
+                .plan_single_prefill_for_proposal(GraphKind::TerminalPrefill, 256)
+                .unwrap()
+                .into_scheduled_plan(&worker.scheduler);
+            let f = fence;
+            fence += 1;
+            worker.scheduler.commit(&plan, crate::cache::Fence(f)).unwrap();
+            let mut records =
+                vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+            for lane in &plan.lanes {
+                records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: f as i64,
+                    consumed_tokens: (lane.start_position as usize + lane.tokens) as i64,
+                    generated_tokens: 1,
+                    token_id: 7,
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            let mut timing = crate::execution::ExecutionTiming::default();
+            timing.gpu_ns[0] = Some(10 * MS);
+            worker
+                .scheduler
+                .complete(crate::cache::Fence(f), &records, timing)
+                .unwrap();
+        }
+
+        // 2. Admit 4 pure cold 8,192-token prompts (0 completions on all packed TerminalPrefill
+        //    shapes): packed pass must return None and FullMainOnly must use capped single-lane
+        //    terminal_prefill2048 (never slicing cold prompts in b4-w1024-p4096 or b16-w128-p2048).
+        for _ in 0..4 {
+            admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut seed, 8_192);
+        }
+        let cold_only_summary = worker.scheduler.dp_ep_ready_summary();
+        let (uncapped_4k_only, _) = select_wide_packed_prefill_pass(
+            &worker,
+            &catalog,
+            crate::execution::CollectiveClass::FullMainOnly,
+            &[idx_b4_w1024_4k],
+            worker.config.limits.prefill_chunk_size,
+            Some(WIDE_JOINER_PREFILL_CHUNK_CAP),
+            4,
+            4 * 4_096,
+            4,
+            4 * 4_096,
+            false,
+        );
+        assert!(
+            uncapped_4k_only.is_none(),
+            "joiner_cap=2048 must refuse uncapped p=4096 packed fallback when capped single-lane exists"
+        );
+        let (cold_fm, _) = select_wide_prefill_for_class(
+            &worker,
+            &catalog,
+            cold_only_summary,
+            crate::execution::CollectiveClass::FullMainOnly,
+        )
+        .expect("capped single-lane terminal fallback");
+        assert!(!cold_fm.packed, "pure cold backlog must defer to single-lane, not 0-completion packed");
+        assert_eq!(cold_fm.graph_index, idx_term_2048);
+        assert_eq!(cold_fm.work_tokens, 2_048);
+
+        // 3. Admit 2 warm 300-token prompts alongside the 4 cold prompts (6 decoders >= 6 prefills):
+        //    b16-w128-p2048 completes 0 lanes (300 > 128), while b4-w512-p2048 completes 2 lanes
+        //    within joiner_cap=2048 (300 + 300 + 512 + 512 = 1624 <= 2048) and b4-w1024-p4096
+        //    exceeds joiner_cap (300 + 300 + 1024 + 1024 = 2648 > 2048).
+        //    Completion-tier + joiner_cap selection MUST pick b4-w512-p2048.
+        for _ in 0..2 {
+            admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut seed, 300);
+        }
+        let mixed_summary = worker.scheduler.dp_ep_ready_summary();
+        assert_eq!(mixed_summary.ready_decode_lanes, 6);
+        assert_eq!(mixed_summary.ready_prefill_lanes, 6);
+        let (mixed_fm, mixed_plan) = select_wide_prefill_for_class(
+            &worker,
+            &catalog,
+            mixed_summary,
+            crate::execution::CollectiveClass::FullMainOnly,
+        )
+        .expect("mixed warm+cold FullMainOnly proposal");
+        assert!(mixed_fm.packed);
+        assert_eq!(
+            mixed_fm.graph_index, idx_b4_w512,
+            "completion-tier + joiner_cap selection must pick b4-w512-p2048 (2 completions, <=2048) over 0-completion b16-w128-p2048 and uncapped b4-w1024-p4096"
+        );
+        assert!(mixed_fm.work_tokens <= WIDE_JOINER_PREFILL_CHUNK_CAP);
+        assert_eq!(
+            worker.scheduler.prefill_plan_completed_lanes(&mixed_plan),
+            2
+        );
     }
 
     #[test]
