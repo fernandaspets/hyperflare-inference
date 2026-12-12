@@ -3693,6 +3693,7 @@ impl RequestScheduler {
             std::cmp::Reverse<u64>,
             bool,
             usize,
+            std::cmp::Reverse<u64>,
             usize,
         )> = None;
         let aged_count = self
@@ -3804,8 +3805,20 @@ impl RequestScheduler {
                 .saturating_sub(r.accounting.last_progress_ns)
                 >= SINGLE_PREFILL_STARVATION_AGE_NS;
             let age_order = std::cmp::Reverse(if aged { r.admission_order } else { 0 });
+            // Pre-starvation SRPT tie-break strictly for uncached cold prompts with no
+            // uncached interior message boundary ahead of `prefix_tokens`: `Reverse(0)`
+            // keeps cached-prefix turns and shared-preamble pioneers strictly ahead in
+            // baseline slot order while breaking equal-`work` ties among concurrent
+            // unshared cold arrivals by shortest remaining prompt tokens (`Reverse(remaining)`).
+            let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
+            let has_uncached_boundary = r
+                .message_boundaries
+                .iter()
+                .any(|&b| (b as u64) > r.prefix_tokens && b < r.prompt_tokens);
+            let unshared_cold = !aged && r.prefix_tokens == 0 && !has_uncached_boundary;
+            let short_rem_tiebreak = std::cmp::Reverse(if unshared_cold { remaining } else { 0 });
             if best.is_none_or(
-                |(b_pref, b_prog, b_aged, b_order, b_complete, b_work, b_slot)| {
+                |(b_pref, b_prog, b_aged, b_order, b_complete, b_work, b_short, b_slot)| {
                     (
                         prefers,
                         in_progress,
@@ -3813,6 +3826,7 @@ impl RequestScheduler {
                         age_order,
                         completes_prompt,
                         work,
+                        short_rem_tiebreak,
                         std::cmp::Reverse(slot),
                     ) > (
                         b_pref,
@@ -3821,6 +3835,7 @@ impl RequestScheduler {
                         b_order,
                         b_complete,
                         b_work,
+                        b_short,
                         std::cmp::Reverse(b_slot),
                     )
                 },
@@ -3832,6 +3847,7 @@ impl RequestScheduler {
                     age_order,
                     completes_prompt,
                     work,
+                    short_rem_tiebreak,
                     slot,
                 ));
             }
@@ -3839,7 +3855,7 @@ impl RequestScheduler {
         let (work, slot) = if let Some(b) = best_srpt {
             (b.5, b.6)
         } else {
-            let (_, _, _, _, _, work, slot) = best?;
+            let (_, _, _, _, _, work, _, slot) = best?;
             (work, slot)
         };
         let r = self.slots[slot].request.as_ref().unwrap();
