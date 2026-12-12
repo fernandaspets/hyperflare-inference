@@ -6,7 +6,7 @@
 
 //! Retained duration estimates; zero denotes an unmeasured graph cost.
 
-pub(super) mod cache;
+pub(crate) mod cache;
 
 use super::ScheduledStep;
 use crate::{
@@ -41,7 +41,7 @@ pub(super) fn min_measured_duration(current: Option<u64>, nanos: u64) -> Option<
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Key {
+pub(crate) struct Key {
     pub drafts: usize,
     pub kind: GraphKind,
     pub batch: usize,
@@ -596,6 +596,7 @@ struct Estimate {
     prefill: Option<PrefillCostModel>,
     observed_at_ns: u64,
     last_attempt_ns: u64,
+    needs_refresh: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -621,7 +622,7 @@ impl ReplayTimes {
 
 impl Estimate {
     fn fresh(&self, now_ns: u64, ttl_ns: u64) -> bool {
-        self.nanos != 0 && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
+        self.nanos != 0 && !self.needs_refresh && now_ns.saturating_sub(self.observed_at_ns) < ttl_ns
     }
 }
 
@@ -870,6 +871,7 @@ impl ActionCosts {
                 model.reset_with_full(nanos);
             }
             estimate.observed_at_ns = self.now_ns;
+            estimate.needs_refresh = false;
             let new_pred = estimate.prefill.as_ref().and_then(|m| m.predictor);
             let pred_changed = match (old_pred, new_pred) {
                 (Some(a), Some(b)) => !a.bit_eq(b),
@@ -979,6 +981,7 @@ impl ActionCosts {
                     },
                     observed_at_ns: 0,
                     last_attempt_ns: 0,
+                    needs_refresh: false,
                 },
             ));
         }
@@ -1214,6 +1217,7 @@ impl ActionCosts {
                     dst.replays = src.replays;
                     dst.observed_at_ns = src.observed_at_ns;
                     dst.last_attempt_ns = src.last_attempt_ns;
+                    dst.needs_refresh = src.needs_refresh;
                     if key.kind == GraphKind::Snapshot {
                         self.snapshot_cost_gen = self.snapshot_cost_gen.wrapping_add(1);
                         self.prefill_cost_gen = self.prefill_cost_gen.wrapping_add(1);
@@ -1593,7 +1597,7 @@ impl ActionCosts {
         }
         self.mixed_context_slopes.clear();
         for (key, estimate) in &self.entries {
-            if estimate.nanos == 0 {
+            if estimate.nanos == 0 || estimate.needs_refresh {
                 continue;
             }
             let Some(slope) = estimate
@@ -1809,6 +1813,7 @@ impl ActionCosts {
                     estimate.nanos = estimate.replays.observe(sample, fresh);
                 }
                 estimate.observed_at_ns = self.now_ns;
+                estimate.needs_refresh = false;
                 let new_pred = estimate.prefill.as_ref().and_then(|m| m.predictor);
                 let pred_changed = match (old_pred, new_pred) {
                     (Some(a), Some(b)) => !a.bit_eq(b),
