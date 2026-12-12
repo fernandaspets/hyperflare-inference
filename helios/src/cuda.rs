@@ -1185,9 +1185,36 @@ impl Stream {
         device: usize,
         nbytes: usize,
     ) -> Result<()> {
+        // SAFETY: Caller guarantees `host` has at least `nbytes` and outlives this stream op.
+        unsafe { self.download_at(host, 0, device, nbytes) }
+    }
+
+    /// Copy `nbytes` from device address `device` into `host` starting at byte `offset`.
+    ///
+    /// # Safety
+    /// The pinned destination range `[offset, offset + nbytes)` must not be read or reused
+    /// until this stream passes the transfer, and `device` must remain valid for `nbytes`.
+    pub(crate) unsafe fn download_at(
+        &self,
+        host: &PinnedHost,
+        offset: usize,
+        device: usize,
+        nbytes: usize,
+    ) -> Result<()> {
+        if offset
+            .checked_add(nbytes)
+            .is_none_or(|end| end > host.nbytes)
+        {
+            return Err(Error::execution(
+                ExecutionError::Upload,
+                "pinned host download exceeds allocation bounds",
+            ));
+        }
+        // SAFETY: Bounds were verified above; caller guarantees stream-ordered lifetime of
+        // both `host` and `device`.
         self.driver.check("cuMemcpyDtoHAsync_v2", unsafe {
             (self.driver.download)(
-                host.handle as Handle,
+                (host.handle + offset) as Handle,
                 device as u64,
                 nbytes,
                 self.handle as Handle,

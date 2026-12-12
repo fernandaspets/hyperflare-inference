@@ -42,6 +42,7 @@ fn usage() -> String {
            --kv-pages-per-rank <CSV>         Override per-rank KV page capacity (1 or W values)\n\
            --snapshots-per-rank <N>          Override per-rank prefix snapshot slot capacity\n\
            --snapshot-alias-pages <N>        Override KV pages aliased per snapshot slot (0 = un-aliased)\n\
+           --host-snapshot-rows <N>          Model DP-EP host-DRAM state-snapshot overflow with N host rows/rank\n\
            --no-split-spec                   Disable split W8/D7 speculative ladders\n\
            --no-narrow                       Disable dual-catalog Narrow regime\n\
            --no-coalesce                     Disable cold shared-head pioneer coalescing\n\
@@ -69,6 +70,7 @@ pub fn run_cli() -> Result<()> {
     let mut kv_pages_override: Option<Vec<u32>> = None;
     let mut snapshots_override: Option<u32> = None;
     let mut snapshot_alias_pages_override: Option<u32> = None;
+    let mut host_snapshot_rows_override: Option<u32> = None;
     let mut enable_split_spec = true;
     let mut enable_narrow = true;
     let mut enable_coalesce = true;
@@ -187,6 +189,16 @@ pub fn run_cli() -> Result<()> {
                         .map_err(|_| format!("invalid --snapshot-alias-pages {v:?}"))?,
                 );
             }
+            "--host-snapshot-rows" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--host-snapshot-rows requires a value")?;
+                host_snapshot_rows_override = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("invalid --host-snapshot-rows {v:?}"))?,
+                );
+            }
             "--no-split-spec" => {
                 enable_split_spec = false;
             }
@@ -242,6 +254,7 @@ pub fn run_cli() -> Result<()> {
         kv_pages_override,
         snapshots_override,
         snapshot_alias_pages_override,
+        host_snapshot_rows_override,
         max_active_per_rank_override,
         draft_tokens_override,
     };
@@ -330,6 +343,7 @@ mod tests {
             kv_pages_override: Some(vec![4_096; 4]),
             snapshots_override: Some(512),
             snapshot_alias_pages_override: Some(0),
+            host_snapshot_rows_override: None,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
         };
@@ -370,6 +384,7 @@ mod tests {
             kv_pages_override: Some(vec![8_192; 4]),
             snapshots_override: Some(512),
             snapshot_alias_pages_override: Some(8),
+            host_snapshot_rows_override: None,
             max_active_per_rank_override: Some(64),
             draft_tokens_override: None,
         };
@@ -420,6 +435,7 @@ mod tests {
             kv_pages_override: Some(vec![8_192; 4]),
             snapshots_override: Some(256),
             snapshot_alias_pages_override: Some(8),
+            host_snapshot_rows_override: None,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
         };
@@ -442,5 +458,40 @@ mod tests {
             "warm-up minute-by-minute telemetry must emit at least one sample"
         );
         assert!(report.window.output_tok_s > 0.0);
+    }
+
+    #[test]
+    fn dp_ep_trace_sim_host_snapshot_overflow_eliminates_vmm_backing_pages() {
+        let wl = synthetic_workload(32);
+        let profile = HardwareProfile::dsv41_export1f_240w();
+        let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
+        let base_cfg = SimConfig {
+            concurrency: 32,
+            window_seconds: 5.0,
+            warm_turns_per_trace: 2,
+            warm_full_pool: false,
+            skip_warm: false,
+            output_scale: 1.0,
+            seed: 11,
+            enable_split_spec: true,
+            enable_narrow: false,
+            enable_coalesce: true,
+            kv_pages_override: Some(vec![4_096; 4]),
+            snapshots_override: Some(128),
+            snapshot_alias_pages_override: Some(33),
+            host_snapshot_rows_override: None,
+            max_active_per_rank_override: Some(32),
+            draft_tokens_override: None,
+        };
+        let host_cfg = SimConfig {
+            host_snapshot_rows_override: Some(512),
+            ..base_cfg.clone()
+        };
+        let base = run_simulation(&traces, &profile, &base_cfg).expect("baseline run");
+        let host = run_simulation(&traces, &profile, &host_cfg).expect("host-overflow run");
+        assert!(base.window.cache_at_close.snapshot_backing_pages > 0);
+        assert_eq!(host.window.cache_at_close.snapshot_backing_pages, 0);
+        assert_eq!(host.window.cache_at_close.snapshot_capacity, 4 * 512);
+        assert!(host.window.output_tok_s > 0.0);
     }
 }

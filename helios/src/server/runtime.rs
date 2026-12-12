@@ -1336,13 +1336,40 @@ fn configure_scheduler_for_graphs(
     narrow: bool,
     policy: crate::scheduler::PolicyConfig,
 ) -> Result<RequestScheduler> {
+    configure_scheduler_for_graphs_with_options(config, manifest, graphs, narrow, policy, None, false)
+}
+
+fn configure_scheduler_for_graphs_with_options(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    graphs: &[crate::execution::GraphDescriptor],
+    narrow: bool,
+    policy: crate::scheduler::PolicyConfig,
+    max_snapshot_restore_batch: Option<usize>,
+    skip_snapshot_aliases: bool,
+) -> Result<RequestScheduler> {
+    let filtered: Vec<_>;
+    let graphs = if let Some(max_batch) = max_snapshot_restore_batch {
+        filtered = graphs
+            .iter()
+            .filter(|g| {
+                !matches!(g.kind, GraphKind::Snapshot | GraphKind::Restore)
+                    || g.batch_capacity <= max_batch
+            })
+            .cloned()
+            .collect();
+        &filtered
+    } else {
+        graphs
+    };
     let capabilities = crate::model::scheduler_capabilities_for_graphs(config, manifest, graphs)?;
     let split_catalog =
         super::split_speculative::SplitCatalog::from_manifest_family(manifest, narrow);
     let mut scheduler = RequestScheduler::new(config.identity, config.limits, capabilities)?;
     scheduler.graph_durations(graphs)?;
     scheduler.configure_policy(policy)?;
-    if let Some(cache) = &manifest.cache
+    if !skip_snapshot_aliases
+        && let Some(cache) = &manifest.cache
         && !cache.snapshot_pages.is_empty()
     {
         scheduler.share_snapshot_pages(&cache.snapshot_pages)?;

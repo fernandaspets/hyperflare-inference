@@ -695,6 +695,7 @@ struct Resources {
     copy: Stream,
     frames: [Frame; 2],
     engram: Option<crate::engram::Transfers>,
+    host_snapshots: Option<super::host_snapshot_overflow::HostSnapshotOverflow>,
     input_copies: InputCopyBatches,
     queued_copy: Option<crate::queued_copy::QueuedCopy>,
     park_mode: ParkMode,
@@ -975,6 +976,7 @@ impl GraphExecutor {
                 copy,
                 frames,
                 engram,
+                host_snapshots: None,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 queued_copy,
                 park_mode,
@@ -1069,6 +1071,42 @@ impl GraphExecutor {
 
     pub fn manifest(&self) -> &ExecutionManifest {
         &self.manifest
+    }
+
+    /// Enables per-rank pinned host-DRAM state-snapshot overflow on this executor before
+    /// any serving submission begins. Returns `Ok(true)` if activated, or `Ok(false)` if
+    /// pinned host allocation could not meet the minimum row threshold and fell back cleanly.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn enable_host_snapshot_overflow(
+        &mut self,
+        plan: &super::host_snapshot_overflow::HostSnapshotPlan,
+    ) -> Result<bool> {
+        if self.next_sequence != 1 || self.completed != Fence(0) {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "host snapshot overflow must be enabled before serving begins",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_mut()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let allocated =
+            super::host_snapshot_overflow::HostSnapshotOverflow::allocate(&resources.model, plan)?;
+        let active = allocated.is_some();
+        resources.host_snapshots = allocated;
+        Ok(active)
+    }
+
+    /// Returns `(usable_kv_pages, host_rows, max_scheduled_batch)` when host-DRAM state-snapshot
+    /// overflow is active on this executor.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn host_snapshot_overflow_info(&self) -> Option<(u32, u32, usize)> {
+        self.resources
+            .as_ref()?
+            .host_snapshots
+            .as_ref()
+            .map(|h| (h.usable_kv_pages(), h.host_rows(), h.max_scheduled_batch()))
     }
 
     /// Lock-free telemetry snapshot from the manifest's persistent worker, when present.
@@ -1488,6 +1526,10 @@ impl GraphExecutor {
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
         let graph = &self.manifest.graphs[graph_index];
+        let has_host_snapshot_step = resources.host_snapshots.is_some()
+            && matches!(graph.kind, GraphKind::Restore | GraphKind::Snapshot);
+        let must_be_empty = must_be_empty || has_host_snapshot_step;
+        let blocks_following = blocks_following || has_host_snapshot_step;
         let mut resolved = validate_uploads_indexed(
             &self.manifest,
             &self.upload_indices,
@@ -1537,6 +1579,12 @@ impl GraphExecutor {
         let frame = &mut resources.frames[index];
         let dispatched = Instant::now();
         resolved.stage(frame.input.bytes_mut(), index as i32, fence.0 as i64);
+        let host_xfer_dir = if has_host_snapshot_step {
+            let overflow = resources.host_snapshots.as_mut().unwrap();
+            Some(overflow.prepare_step(graph_index, graph.kind, uploads, frame.input.bytes_mut())?)
+        } else {
+            None
+        };
         let logprobs = if self.copy_logprobs && !is_split_proposal { resolved.logprobs } else { LaneMask::EMPTY };
         let logprob_width = resolved.logprob_width;
         let logprob_token_ids = if self.copy_logprobs && !is_split_proposal {
@@ -1598,7 +1646,43 @@ impl GraphExecutor {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
             }
+            if host_xfer_dir == Some(super::host_snapshot_overflow::HostTransferDirection::HostToDevice) {
+                let overflow = resources.host_snapshots.as_ref().unwrap();
+                let row_bytes = overflow.row_bytes();
+                for copy in overflow.prepared_copies() {
+                    let (chunk, host_offset) = overflow.host_location(copy.host_slot);
+                    // SAFETY: `prepare_step` validated `host_slot` and `gpu_state_row` bounds;
+                    // `must_be_empty && blocks_following` guarantees exclusive ownership of carved
+                    // transfer rows, and `Resources` retains pinned chunks until stream drain.
+                    unsafe {
+                        resources.model.upload(
+                            overflow.device_row_address(copy.gpu_state_row),
+                            chunk,
+                            host_offset,
+                            row_bytes,
+                        )?;
+                    }
+                }
+            }
             resources.model.launch(graph.handle)?;
+            if host_xfer_dir == Some(super::host_snapshot_overflow::HostTransferDirection::DeviceToHost) {
+                let overflow = resources.host_snapshots.as_ref().unwrap();
+                let row_bytes = overflow.row_bytes();
+                for copy in overflow.prepared_copies() {
+                    let (chunk, host_offset) = overflow.host_location(copy.host_slot);
+                    // SAFETY: `cuGraphLaunch` completed writing `gpu_state_row` earlier on
+                    // `resources.model`; `frame.produced` is recorded strictly after all DtoH
+                    // copies so callers only publish checkpoints once host DRAM holds full rows.
+                    unsafe {
+                        resources.model.download_at(
+                            chunk,
+                            host_offset,
+                            overflow.device_row_address(copy.gpu_state_row),
+                            row_bytes,
+                        )?;
+                    }
+                }
+            }
             resources.model.record(&frame.produced)?;
             resources.copy.wait(&frame.produced)?;
             // Phase-1 split proposals write `proposal_confidence` and optional
