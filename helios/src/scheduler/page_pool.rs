@@ -39,21 +39,28 @@ fn word_count_for_bits(bits: usize) -> usize {
     bits.div_ceil(64)
 }
 
-/// Free KV page pool backed by a two-level availability bitset and hierarchical
-/// full-block buddy bitmaps (orders `1..=8`, up to 256 contiguous pages).
+/// Free KV page pool backed by a two-level availability bitset, a singleton-hole
+/// summary bitmap, and hierarchical full-block buddy bitmaps (orders `1..=8`, up to
+/// 256 contiguous pages).
 ///
 /// For a 92,387-page pool, the entire structure occupies ~23 KiB in contiguous
-/// vectors (L1d-resident) and supports O(1)-amortized insert/remove/pop_first/pop_last
-/// plus best-fit buddy contiguous allocation without B-tree node chasing.
+/// vectors (L1d-resident) and supports O(1)-amortized insert/remove/pop_first/pop_last,
+/// O(1) isolated-singleton lookup, and best-fit buddy contiguous allocation without
+/// B-tree node chasing.
 #[derive(Clone, Default)]
 pub(crate) struct PagePool {
     /// Order-0 availability bitmap: bit `p` is 1 iff `PageId(p)` is free.
     words: Vec<u64>,
     /// Summary bitmap: bit `w` is 1 iff `words[w] != 0`.
     summary: Vec<u64>,
+    /// Singleton summary bitmap: bit `w` is 1 iff `words[w]` contains at least one
+    /// isolated 1-page free hole (both adjacent pages occupied).
+    singleton_summary: Vec<u64>,
     /// `full[k - 1]` holds order-`k` (`k = 1..=MAX_ORDER`) full-block bits:
     /// bit `b` is 1 iff every page in `[b << k .. (b + 1) << k)` is free.
     full: [Vec<u64>; MAX_ORDER],
+    /// Exact count of isolated (uncoalesced) aligned blocks at each order `0..MAX_ORDER`.
+    isolated_counts: [usize; MAX_ORDER],
     /// Exact count of free pages currently in the pool.
     len: usize,
 }
@@ -103,10 +110,17 @@ impl PagePool {
             full[level] = next;
             prev_bits = level_bits;
         }
+        let mut singleton_summary = vec![0u64; num_summary];
+        if total == 1 {
+            singleton_summary[0] = 1;
+        }
+        let isolated_counts: [usize; MAX_ORDER] = std::array::from_fn(|order| (total >> order) & 1);
         Self {
             words,
             summary,
+            singleton_summary,
             full,
+            isolated_counts,
             len: total,
         }
     }
@@ -126,9 +140,11 @@ impl PagePool {
     pub(crate) fn clear(&mut self) {
         self.words.fill(0);
         self.summary.fill(0);
+        self.singleton_summary.fill(0);
         for level in &mut self.full {
             level.fill(0);
         }
+        self.isolated_counts.fill(0);
         self.len = 0;
     }
 
@@ -149,6 +165,7 @@ impl PagePool {
         let needed_summary = word_count_for_bits(needed_words);
         if needed_summary > self.summary.len() {
             self.summary.resize(needed_summary, 0);
+            self.singleton_summary.resize(needed_summary, 0);
         }
         let mut bits = needed_words << 6;
         for level in 0..MAX_ORDER {
@@ -157,6 +174,44 @@ impl PagePool {
             if lw > self.full[level].len() {
                 self.full[level].resize(lw, 0);
             }
+        }
+    }
+
+    #[inline]
+    fn word_singletons(&self, w: usize) -> u64 {
+        let word = self.words[w];
+        if word == 0 {
+            return 0;
+        }
+        let prev_msb = if w > 0 { self.words[w - 1] >> 63 } else { 0 };
+        let next_lsb = if w + 1 < self.words.len() {
+            self.words[w + 1] & 1
+        } else {
+            0
+        };
+        let left_adj = (word << 1) | prev_msb;
+        let right_adj = (word >> 1) | (next_lsb << 63);
+        word & !left_adj & !right_adj
+    }
+
+    #[inline]
+    fn refresh_singleton_word(&mut self, w: usize) {
+        let sw = w >> 6;
+        let shift = w & 63;
+        let mask = 1u64 << shift;
+        let bit = u64::from(self.word_singletons(w) != 0) << shift;
+        self.singleton_summary[sw] = (self.singleton_summary[sw] & !mask) | bit;
+    }
+
+    #[inline]
+    fn refresh_singletons_around(&mut self, p: usize) {
+        let w = p >> 6;
+        self.refresh_singleton_word(w);
+        let bit = p & 63;
+        if bit == 0 && w > 0 {
+            self.refresh_singleton_word(w - 1);
+        } else if bit == 63 && w + 1 < self.words.len() {
+            self.refresh_singleton_word(w + 1);
         }
     }
 
@@ -171,6 +226,7 @@ impl PagePool {
         }
         self.words[w] |= bit;
         self.summary[w >> 6] |= 1u64 << (w & 63);
+        self.refresh_singletons_around(p);
         self.len += 1;
 
         let mut idx = p;
@@ -183,8 +239,10 @@ impl PagePool {
             };
             // `idx` and `idx ^ 1` share the same 64-bit word.
             if (prev[sib >> 6] & (1u64 << (sib & 63))) == 0 {
+                self.isolated_counts[level] += 1;
                 break;
             }
+            self.isolated_counts[level] -= 1;
             let parent = idx >> 1;
             self.full[level][parent >> 6] |= 1u64 << (parent & 63);
             idx = parent;
@@ -207,6 +265,7 @@ impl PagePool {
         if self.words[w] == 0 {
             self.summary[w >> 6] &= !(1u64 << (w & 63));
         }
+        self.refresh_singletons_around(p);
         self.len -= 1;
 
         let mut idx = p >> 1;
@@ -214,8 +273,10 @@ impl PagePool {
             let fw = idx >> 6;
             let fbit = 1u64 << (idx & 63);
             if fw >= self.full[level].len() || (self.full[level][fw] & fbit) == 0 {
+                self.isolated_counts[level] -= 1;
                 break;
             }
+            self.isolated_counts[level] += 1;
             self.full[level][fw] &= !fbit;
             idx >>= 1;
         }
@@ -262,6 +323,9 @@ impl PagePool {
     /// Finds the lowest isolated (uncoalesced) aligned block at `order` (`0..=MAX_ORDER`),
     /// meaning its `order + 1` parent block is not completely free.
     fn find_isolated_block(&self, order: usize) -> Option<usize> {
+        if order < MAX_ORDER && self.isolated_counts[order] == 0 {
+            return None;
+        }
         if order == MAX_ORDER {
             for (w, &word) in self.full[MAX_ORDER - 1].iter().enumerate() {
                 if word != 0 {
@@ -312,14 +376,15 @@ impl PagePool {
         None
     }
 
-    /// Returns the maximal free contiguous run `[start, end)` containing free page `p`.
-    fn run_bounds_containing(&self, p: usize) -> (usize, usize) {
+    /// Returns the left edge `start` of the maximal free contiguous run containing free page `p`.
+    #[inline]
+    fn run_start_containing(&self, p: usize) -> usize {
         let w0 = p >> 6;
         let b0 = p & 63;
         debug_assert!((self.words[w0] & (1u64 << b0)) != 0);
 
         let left_in_w0 = (self.words[w0] << (63 - b0)).leading_ones() as usize;
-        let start = if left_in_w0 <= b0 {
+        if left_in_w0 <= b0 {
             p + 1 - left_in_w0
         } else {
             let mut lw = w0;
@@ -331,7 +396,14 @@ impl PagePool {
             } else {
                 0
             }
-        };
+        }
+    }
+
+    /// Returns the maximal free contiguous run `[start, end)` containing free page `p`.
+    fn run_bounds_containing(&self, p: usize) -> (usize, usize) {
+        let w0 = p >> 6;
+        let b0 = p & 63;
+        let start = self.run_start_containing(p);
 
         let right_in_w0 = (self.words[w0] >> b0).trailing_ones() as usize;
         let end = if b0 + right_in_w0 < 64 {
@@ -424,35 +496,21 @@ impl PagePool {
     }
 
     /// Picks a single free page without splitting large contiguous runs: prefers a true
-    /// 1-page isolated hole (both neighbors occupied), otherwise takes the left edge of
-    /// the smallest uncoalesced buddy block's run.
+    /// 1-page isolated hole (both neighbors occupied) via `singleton_summary` in O(1)
+    /// summary words, otherwise takes the left edge of the smallest uncoalesced buddy
+    /// block's run (skipping empty orders in O(1) via `isolated_counts`).
     fn find_single_page(&self) -> Option<u32> {
-        let num_words = self.words.len();
-        for (sw, &sword) in self.summary.iter().enumerate() {
-            let mut smask = sword;
-            while smask != 0 {
-                let sbit = smask.trailing_zeros() as usize;
-                smask &= smask - 1;
-                let w = (sw << 6) + sbit;
-                let word = self.words[w];
-                let prev_msb = if w > 0 { self.words[w - 1] >> 63 } else { 0 };
-                let next_lsb = if w + 1 < num_words {
-                    self.words[w + 1] & 1
-                } else {
-                    0
-                };
-                let left_adj = (word << 1) | prev_msb;
-                let right_adj = (word >> 1) | (next_lsb << 63);
-                let singletons = word & !left_adj & !right_adj;
-                if singletons != 0 {
-                    return Some(((w << 6) + singletons.trailing_zeros() as usize) as u32);
-                }
+        for (sw, &sword) in self.singleton_summary.iter().enumerate() {
+            if sword != 0 {
+                let w = (sw << 6) + sword.trailing_zeros() as usize;
+                let singletons = self.word_singletons(w);
+                debug_assert!(singletons != 0);
+                return Some(((w << 6) + singletons.trailing_zeros() as usize) as u32);
             }
         }
         for order in 0..=MAX_ORDER {
             if let Some(block_idx) = self.find_isolated_block(order) {
-                let (start, _) = self.run_bounds_containing(block_idx << order);
-                return Some(start as u32);
+                return Some(self.run_start_containing(block_idx << order) as u32);
             }
         }
         None
@@ -590,11 +648,33 @@ impl PagePool {
 
     #[cfg(test)]
     pub(crate) fn assert_invariants(&self) {
+        assert_eq!(
+            self.singleton_summary.len(),
+            self.summary.len(),
+            "singleton_summary length drifted from summary"
+        );
         let mut count = 0usize;
         for (w, &word) in self.words.iter().enumerate() {
             count += word.count_ones() as usize;
             let sbit = (self.summary[w >> 6] >> (w & 63)) & 1;
             assert_eq!(sbit != 0, word != 0, "summary bit drifted at word {w}");
+            let sing_bit = (self.singleton_summary[w >> 6] >> (w & 63)) & 1;
+            let expected_sing = self.word_singletons(w) != 0;
+            assert_eq!(
+                sing_bit != 0,
+                expected_sing,
+                "singleton_summary bit drifted at word {w}"
+            );
+        }
+        if let Some(&last_sing) = self.singleton_summary.last() {
+            let rem = self.words.len() & 63;
+            if rem != 0 {
+                assert_eq!(
+                    last_sing >> rem,
+                    0,
+                    "singleton_summary has stray bits past words.len()"
+                );
+            }
         }
         assert_eq!(self.len, count, "len drifted from words popcount");
         for level in 0..MAX_ORDER {
@@ -603,6 +683,23 @@ impl PagePool {
             } else {
                 &self.full[level - 1]
             };
+            let mut expected_isolated = 0usize;
+            for (w, &cw) in prev.iter().enumerate() {
+                if cw == 0 {
+                    continue;
+                }
+                let pw = self.full[level].get(w >> 1).copied().unwrap_or(0);
+                let phalf = if (w & 1) == 0 {
+                    pw as u32
+                } else {
+                    (pw >> 32) as u32
+                };
+                expected_isolated += (cw & !expand_pairs(phalf)).count_ones() as usize;
+            }
+            assert_eq!(
+                self.isolated_counts[level], expected_isolated,
+                "isolated_counts drifted at order {level}"
+            );
             for (fw, &actual) in self.full[level].iter().enumerate() {
                 let lo = prev.get(fw << 1).copied().unwrap_or(0);
                 let hi = prev.get((fw << 1) + 1).copied().unwrap_or(0);
@@ -987,6 +1084,57 @@ mod tests {
     }
 
     #[test]
+    fn singleton_summary_handles_word_boundaries_and_isolated_orders() {
+        // 1-page pool starts with bit 0 as a singleton.
+        let mut one = PagePool::new(1);
+        one.assert_invariants();
+        assert_eq!(one.allocate_contiguous_near(1, None), vec![PageId(0)]);
+        assert!(one.is_empty());
+        one.assert_invariants();
+
+        // Cross-word boundary transitions around bits 63/64 and 127/128.
+        let mut pool = PagePool::new(256);
+        pool.assert_invariants();
+        pool.clear();
+        pool.assert_invariants();
+
+        // Insert isolated page 63 (MSB of word 0); inserting 64 (LSB of word 1) coalesces
+        // both out of singleton_summary; removing 63 turns 64 back into a singleton.
+        assert!(pool.insert(PageId(63)));
+        pool.assert_invariants();
+        assert_eq!(pool.find_single_page(), Some(63));
+        assert!(pool.insert(PageId(64)));
+        pool.assert_invariants();
+        assert_eq!(pool.singleton_summary[0], 0);
+        assert!(pool.remove(&PageId(63)));
+        pool.assert_invariants();
+        assert_eq!(pool.find_single_page(), Some(64));
+
+        // Insert large aligned blocks [0..60) and [128..256), plus a high singleton at 127
+        // (adjacent to 128 -> NOT a singleton) and a true singleton at 125.
+        for p in (0..60).chain(128..256) {
+            assert!(pool.insert(PageId(p)));
+        }
+        assert!(pool.insert(PageId(127)));
+        pool.assert_invariants();
+        // 64 is still an isolated singleton; 127 is adjacent to 128 so not a singleton.
+        assert_eq!(pool.allocate_contiguous_near(1, None), vec![PageId(64)]);
+        pool.assert_invariants();
+        assert!(pool.insert(PageId(125)));
+        pool.assert_invariants();
+        assert_eq!(pool.allocate_contiguous_near(1, None), vec![PageId(125)]);
+        pool.assert_invariants();
+
+        // With zero singletons remaining, find_single_page falls through to the smallest
+        // isolated buddy order without scanning empty orders.
+        let mut aligned = PagePool::new(512);
+        aligned.assert_invariants();
+        assert_eq!(aligned.isolated_counts, [0; MAX_ORDER]);
+        assert_eq!(aligned.allocate_contiguous_near(1, None), vec![PageId(0)]);
+        aligned.assert_invariants();
+    }
+
+    #[test]
     #[ignore = "CPU release microbenchmark comparing PagePool vs BTreeSet at 92k pages"]
     fn bench_page_pool_vs_btreeset_92k() {
         use std::hint::black_box;
@@ -998,6 +1146,7 @@ mod tests {
 
         let bytes = pool.words.len() * 8
             + pool.summary.len() * 8
+            + pool.singleton_summary.len() * 8
             + pool.full.iter().map(|v| v.len() * 8).sum::<usize>();
         println!("PagePool bitset footprint for {CAP} pages: {bytes} bytes");
 
@@ -1149,6 +1298,87 @@ mod tests {
         }
         let b_session_runs: usize = b_live.iter().map(|v| count_runs(v)).sum();
         let l_session_runs: usize = l_live.iter().map(|v| count_runs(v)).sum();
+        // 5. Single-page `allocate_contiguous_near(1, None)` latency at 92k pages:
+        //    (a) late isolated 1-page hole at page 91,997 above 80k free pages,
+        //    (b) zero singletons on aligned 256-page blocks (`[0..91,904)`).
+        //    Compares pre-summary full-word scan against `singleton_summary` + `isolated_counts`.
+        let linear_find_single = |p: &PagePool| -> Option<u32> {
+            for (sw, &sword) in p.summary.iter().enumerate() {
+                let mut smask = sword;
+                while smask != 0 {
+                    let sbit = smask.trailing_zeros() as usize;
+                    smask &= smask - 1;
+                    let w = (sw << 6) + sbit;
+                    let singletons = p.word_singletons(w);
+                    if singletons != 0 {
+                        return Some(((w << 6) + singletons.trailing_zeros() as usize) as u32);
+                    }
+                }
+            }
+            for order in 0..=MAX_ORDER {
+                if let Some(block_idx) = p.find_isolated_block(order) {
+                    let (start, _) = p.run_bounds_containing(block_idx << order);
+                    return Some(start as u32);
+                }
+            }
+            None
+        };
+
+        let mut late_sing = PagePool::new(CAP);
+        for p in 80_000..CAP {
+            late_sing.remove(&PageId(p));
+        }
+        late_sing.insert(PageId(91_997));
+        const SING_OPS: usize = 50_000;
+        let t6a = Instant::now();
+        for _ in 0..SING_OPS {
+            let found = linear_find_single(&late_sing);
+            debug_assert_eq!(found, Some(91_997));
+            black_box(found);
+        }
+        let late_sing_linear_ns = t6a.elapsed().as_nanos() as f64 / SING_OPS as f64;
+
+        let t6b = Instant::now();
+        for _ in 0..SING_OPS {
+            let found = late_sing.find_single_page();
+            debug_assert_eq!(found, Some(91_997));
+            black_box(found);
+        }
+        let late_sing_find_ns = t6b.elapsed().as_nanos() as f64 / SING_OPS as f64;
+
+        let t6c = Instant::now();
+        for _ in 0..SING_OPS {
+            let p = late_sing.allocate_contiguous_near(1, None);
+            debug_assert_eq!(p[0], PageId(91_997));
+            black_box(late_sing.insert(p[0]));
+        }
+        let late_sing_alloc_ns = t6c.elapsed().as_nanos() as f64 / SING_OPS as f64;
+
+        let mut no_sing = PagePool::new(91_904);
+        let t7a = Instant::now();
+        for _ in 0..SING_OPS {
+            let found = linear_find_single(&no_sing);
+            debug_assert_eq!(found, Some(0));
+            black_box(found);
+        }
+        let no_sing_linear_ns = t7a.elapsed().as_nanos() as f64 / SING_OPS as f64;
+
+        let t7b = Instant::now();
+        for _ in 0..SING_OPS {
+            let found = no_sing.find_single_page();
+            debug_assert_eq!(found, Some(0));
+            black_box(found);
+        }
+        let no_sing_find_ns = t7b.elapsed().as_nanos() as f64 / SING_OPS as f64;
+
+        let t7c = Instant::now();
+        for _ in 0..SING_OPS {
+            let p = no_sing.allocate_contiguous_near(1, None);
+            debug_assert_eq!(p[0], PageId(0));
+            black_box(no_sing.insert(p[0]));
+        }
+        let no_sing_alloc_ns = t7c.elapsed().as_nanos() as f64 / SING_OPS as f64;
+
         println!(
             "pop_first+insert: BTreeSet={btree_pop_ns:.1} ns vs PagePool={pool_pop_ns:.1} ns ({:.2}x)",
             btree_pop_ns / pool_pop_ns.max(0.1)
@@ -1160,6 +1390,14 @@ mod tests {
         println!(
             "fill_backing(50%): BTreeSet={btree_fill_us:.1} us vs PagePool={pool_fill_us:.1} us ({:.2}x)",
             btree_fill_us / pool_fill_us.max(0.1)
+        );
+        println!(
+            "single-page(92k, late_singleton@91997): word_scan={late_sing_linear_ns:.1} ns vs find_single_page={late_sing_find_ns:.1} ns ({:.1}x), allocate(1,None)+insert={late_sing_alloc_ns:.1} ns",
+            late_sing_linear_ns / late_sing_find_ns.max(0.1)
+        );
+        println!(
+            "single-page(92k, no_singleton_aligned): word_scan={no_sing_linear_ns:.1} ns vs find_single_page={no_sing_find_ns:.1} ns ({:.1}x), allocate(1,None)+insert={no_sing_alloc_ns:.1} ns",
+            no_sing_linear_ns / no_sing_find_ns.max(0.1)
         );
         println!(
             "92k KV churn (15% headroom, 4k ops, {b_pages_alloc} prompt pages): prompt_runs BTreeSet={l_runs} vs PagePool={b_runs} ({:.2}x fewer), live_session_runs BTreeSet={l_session_runs} vs PagePool={b_session_runs} ({:.2}x fewer), wall BTreeSet={:.2}ms vs PagePool={:.2}ms",

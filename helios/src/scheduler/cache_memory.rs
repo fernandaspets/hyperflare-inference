@@ -808,7 +808,7 @@ impl<'a> SnapshotQuotePool<'a> {
                         Some(rank),
                         true,
                         remaining_budget,
-                        false,
+                        rows == 0,
                     )?
                 } else {
                     let refs = self.refs.as_deref().unwrap();
@@ -2580,7 +2580,9 @@ fn simulate_dedicated_quote_overlay(
             }
         }
         let mode = if *available_pages < keep_pages {
-            crate::cache::PageReleaseMode::LeafOnly
+            crate::cache::PageReleaseMode::LeafOnly {
+                skip_pinned_ancestors: rows == 0,
+            }
         } else {
             crate::cache::PageReleaseMode::None
         };
@@ -4502,8 +4504,33 @@ mod tests {
             }
             let page_pressure = free_pages.len() < keep_pages;
             let id = if page_pressure {
-                let mut blocked_owners = Vec::new();
-                if !s.snapshot_pages.is_empty() {
+                if s.snapshot_pages.is_empty() {
+                    let skip_pinned_ancestors = rows == 0;
+                    let candidate = cache
+                        .eviction_candidate_with_priority(
+                            Some(rank),
+                            true,
+                            None,
+                            |node, role_preserving| {
+                                let can_free_page =
+                                    node.child_count() == 0 && !node.tail_pages().is_empty();
+                                (
+                                    skip_pinned_ancestors && node.pin_count() > 0,
+                                    !can_free_page,
+                                    node.protection_tier(),
+                                    node.retention_rank().use_epoch,
+                                    !role_preserving,
+                                )
+                            },
+                        )?
+                        .0;
+                    if skip_pinned_ancestors
+                        && cache.checkpoint(candidate).ok()?.pin_count() > 0
+                    {
+                        return None;
+                    }
+                    candidate
+                } else {
                     let evictable: BTreeSet<SnapshotId> = cache
                         .evictable_snapshots(Some(rank), true, None)
                         .collect();
@@ -4512,7 +4539,7 @@ mod tests {
                     }
                     // Count non-evictable (blocked) snapshot owners directly per page
                     // without calling production prefix or victim-priority helpers.
-                    blocked_owners.resize(s.limits.pages as usize, 0usize);
+                    let mut blocked_owners = vec![0usize; s.limits.pages as usize];
                     for snap_idx in 0..s.limits.snapshots {
                         let snap = SnapshotId(snap_idx);
                         if free_snapshots.contains(&snap) || evictable.contains(&snap) {
@@ -4524,30 +4551,30 @@ mod tests {
                             }
                         }
                     }
+                    cache
+                        .eviction_candidate_with_priority(
+                            Some(rank),
+                            true,
+                            None,
+                            |node, role_preserving| {
+                                let can_free_page = (node.child_count() == 0
+                                    && !node.tail_pages().is_empty())
+                                    || s.snapshot_pages
+                                        .get(node.snapshot().0 as usize)
+                                        .is_some_and(|range| {
+                                            (range.start..range.end)
+                                                .any(|page| blocked_owners[page as usize] == 0)
+                                        });
+                                (
+                                    !can_free_page,
+                                    node.protection_tier(),
+                                    node.retention_rank().use_epoch,
+                                    !role_preserving,
+                                )
+                            },
+                        )?
+                        .0
                 }
-                cache
-                    .eviction_candidate_with_priority(
-                        Some(rank),
-                        true,
-                        None,
-                        |node, role_preserving| {
-                            let can_free_page = (node.child_count() == 0
-                                && !node.tail_pages().is_empty())
-                                || s.snapshot_pages
-                                    .get(node.snapshot().0 as usize)
-                                    .is_some_and(|range| {
-                                        (range.start..range.end)
-                                            .any(|page| blocked_owners[page as usize] == 0)
-                                    });
-                            (
-                                !can_free_page,
-                                node.protection_tier(),
-                                node.retention_rank().use_epoch,
-                                !role_preserving,
-                            )
-                        },
-                    )?
-                    .0
             } else {
                 cache.eviction_candidate(Some(rank), true)?
             };
@@ -8021,6 +8048,55 @@ mod tests {
         assert_eq!(fast_snap, ref_snap);
         assert_eq!(fallback_snap, ref_snap);
 
+        // Case 3: Pure page-only quote (`rows = 0`, `available_pages = 0 < keep_pages = 13`)
+        // vs snapshot+page quote (`rows = 1`, `keep_pages = 13`) when total evictable leaf pages
+        // equal 12 and only `pins > 0` interior `anc` remains after all leaves are evicted:
+        // - `rows = 0` (`skip_pinned_ancestors = true`): all three quote paths return `None`
+        //   without compacting `anc`, matching runtime `evict_for_pressure(1, 0, true)`.
+        // - `rows = 1` (`skip_pinned_ancestors = false`, `keep_pages = 12` satisfied, need 4th
+        //   snapshot row): all three quote paths compact `anc` as the 4th victim to free its
+        //   snapshot row.
+        let held3 = std::mem::take(&mut s.free_pages);
+        assert_eq!(reference_simulate(&s, 0, 13, rank, None), None);
+        {
+            let _scope = s.checkpoint_planning_scope();
+            assert_eq!(s.snapshot_quote_pool().quote_snapshots(0, 13, rank), None);
+        }
+        assert_eq!(
+            s.snapshot_quote_pool()
+                .simulate_quote_after_check(0, 13, rank, None, None, false),
+            None
+        );
+
+        let ref_compact = reference_simulate(&s, 4, 12, rank, None).unwrap();
+        assert_eq!(ref_compact.victims, vec![scan_leaf, scan_leaf2, leaf1, anc]);
+        let fast_compact = {
+            let _scope = s.checkpoint_planning_scope();
+            s.snapshot_quote_pool().quote_snapshots(4, 12, rank).unwrap()
+        };
+        let fallback_compact = s
+            .snapshot_quote_pool()
+            .simulate_quote_after_check(4, 12, rank, None, None, false)
+            .unwrap();
+        assert_eq!(fast_compact, ref_compact);
+        assert_eq!(fallback_compact, ref_compact);
+
+        // Now verify `rows = 0` with `keep_pages = 12` succeeds by evicting only the 3 leaves
+        // (matching `skip_pinned_ancestors = true` without touching `anc`).
+        let ref_pages_only = reference_simulate(&s, 0, 12, rank, None).unwrap();
+        assert_eq!(ref_pages_only.victims, vec![scan_leaf, scan_leaf2, leaf1]);
+        let fast_pages_only = {
+            let _scope = s.checkpoint_planning_scope();
+            s.snapshot_quote_pool().quote_snapshots(0, 12, rank).unwrap()
+        };
+        let fallback_pages_only = s
+            .snapshot_quote_pool()
+            .simulate_quote_after_check(0, 12, rank, None, None, false)
+            .unwrap();
+        assert_eq!(fast_pages_only, ref_pages_only);
+        assert_eq!(fallback_pages_only, ref_pages_only);
+
+        s.free_pages.extend(held3);
         s.cache.unpin(child).unwrap();
         s.cache.unpin(root).unwrap();
     }

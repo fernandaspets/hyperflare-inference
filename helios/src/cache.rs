@@ -239,12 +239,15 @@ impl Checkpoint {
         Self::protection_tier_for(self.reused, self.published_children)
     }
 
+    /// Maximum protection tier returned by [`Self::protection_tier_for`].
+    pub(crate) const MAX_PROTECTION_TIER: u8 = 2;
+
     #[inline]
     pub(crate) fn protection_tier_for(reused: bool, published_children: u8) -> u8 {
         if !reused {
             0
         } else if published_children >= 2 {
-            2
+            Self::MAX_PROTECTION_TIER
         } else {
             1
         }
@@ -356,6 +359,12 @@ pub struct PrefixCheckpointCache {
     evictable: BTreeSet<(u8, RetentionRank, CheckpointId)>,
     /// Subset of `evictable` that are unpinned leaves owning at least one KV tail page.
     evictable_page_leaves: BTreeSet<(u8, RetentionRank, CheckpointId)>,
+    /// Subset of `evictable` whose retirement fence (`last_use.max(ready_after)`) is `<= completed`.
+    immediate_evictable: BTreeSet<(u8, RetentionRank, CheckpointId)>,
+    /// Subset of `evictable_page_leaves` whose retirement fence is `<= completed`.
+    immediate_page_leaves: BTreeSet<(u8, RetentionRank, CheckpointId)>,
+    /// Evictable checkpoints awaiting `completed >= fence` before entering `immediate_*`.
+    pending_immediate: BTreeSet<(Fence, CheckpointId)>,
     owned_pages: HashSet<PageId>,
     owned_snapshots: HashSet<SnapshotId>,
     retirement: Vec<RetiredResources>,
@@ -400,6 +409,9 @@ impl PrefixCheckpointCache {
             reused_by_node_epoch: BTreeSet::new(),
             evictable: BTreeSet::new(),
             evictable_page_leaves: BTreeSet::new(),
+            immediate_evictable: BTreeSet::new(),
+            immediate_page_leaves: BTreeSet::new(),
+            pending_immediate: BTreeSet::new(),
             owned_pages: HashSet::new(),
             owned_snapshots: HashSet::new(),
             retirement: Vec::new(),
@@ -614,11 +626,24 @@ impl PrefixCheckpointCache {
     fn index_evictable(&mut self, node: &Checkpoint) {
         if Self::is_eviction_candidate(node) {
             let key = Self::node_eviction_key(node);
+            let is_leaf = Self::is_page_leaf_candidate(node);
             let inserted = self.evictable.insert(key);
             debug_assert!(inserted);
-            if Self::is_page_leaf_candidate(node) {
+            if is_leaf {
                 let inserted_leaf = self.evictable_page_leaves.insert(key);
                 debug_assert!(inserted_leaf);
+            }
+            let retire = node.last_use.max(node.ready_after);
+            if retire <= self.completed {
+                let inserted_imm = self.immediate_evictable.insert(key);
+                debug_assert!(inserted_imm);
+                if is_leaf {
+                    let inserted_imm_leaf = self.immediate_page_leaves.insert(key);
+                    debug_assert!(inserted_imm_leaf);
+                }
+            } else {
+                let inserted_pending = self.pending_immediate.insert((retire, node.id));
+                debug_assert!(inserted_pending);
             }
         }
     }
@@ -626,11 +651,24 @@ impl PrefixCheckpointCache {
     fn unindex_evictable(&mut self, node: &Checkpoint) {
         if Self::is_eviction_candidate(node) {
             let key = Self::node_eviction_key(node);
+            let is_leaf = Self::is_page_leaf_candidate(node);
             let removed = self.evictable.remove(&key);
             debug_assert!(removed);
-            if Self::is_page_leaf_candidate(node) {
+            if is_leaf {
                 let removed_leaf = self.evictable_page_leaves.remove(&key);
                 debug_assert!(removed_leaf);
+            }
+            let retire = node.last_use.max(node.ready_after);
+            if retire <= self.completed {
+                let removed_imm = self.immediate_evictable.remove(&key);
+                debug_assert!(removed_imm);
+                if is_leaf {
+                    let removed_imm_leaf = self.immediate_page_leaves.remove(&key);
+                    debug_assert!(removed_imm_leaf);
+                }
+            } else {
+                let removed_pending = self.pending_immediate.remove(&(retire, node.id));
+                debug_assert!(removed_pending);
             }
         }
     }
@@ -638,15 +676,31 @@ impl PrefixCheckpointCache {
     fn update_evictable_node(&mut self, id: CheckpointId, mutate: impl FnOnce(&mut Checkpoint)) {
         let old = {
             let node = &self.nodes[&id];
-            Self::is_eviction_candidate(node)
-                .then(|| (Self::node_eviction_key(node), Self::is_page_leaf_candidate(node)))
+            Self::is_eviction_candidate(node).then(|| {
+                (
+                    Self::node_eviction_key(node),
+                    Self::is_page_leaf_candidate(node),
+                    node.last_use.max(node.ready_after),
+                )
+            })
         };
-        if let Some((key, was_leaf)) = old {
+        if let Some((key, was_leaf, old_retire)) = old {
             let removed = self.evictable.remove(&key);
             debug_assert!(removed);
             if was_leaf {
                 let removed_leaf = self.evictable_page_leaves.remove(&key);
                 debug_assert!(removed_leaf);
+            }
+            if old_retire <= self.completed {
+                let removed_imm = self.immediate_evictable.remove(&key);
+                debug_assert!(removed_imm);
+                if was_leaf {
+                    let removed_imm_leaf = self.immediate_page_leaves.remove(&key);
+                    debug_assert!(removed_imm_leaf);
+                }
+            } else {
+                let removed_pending = self.pending_immediate.remove(&(old_retire, id));
+                debug_assert!(removed_pending);
             }
         }
         let node = self.nodes.get_mut(&id).unwrap();
@@ -654,13 +708,56 @@ impl PrefixCheckpointCache {
         if Self::is_eviction_candidate(node) {
             let new_key = Self::node_eviction_key(node);
             let is_leaf = Self::is_page_leaf_candidate(node);
+            let new_retire = node.last_use.max(node.ready_after);
             let inserted = self.evictable.insert(new_key);
             debug_assert!(inserted);
             if is_leaf {
                 let inserted_leaf = self.evictable_page_leaves.insert(new_key);
                 debug_assert!(inserted_leaf);
             }
+            if new_retire <= self.completed {
+                let inserted_imm = self.immediate_evictable.insert(new_key);
+                debug_assert!(inserted_imm);
+                if is_leaf {
+                    let inserted_imm_leaf = self.immediate_page_leaves.insert(new_key);
+                    debug_assert!(inserted_imm_leaf);
+                }
+            } else {
+                let inserted_pending = self.pending_immediate.insert((new_retire, id));
+                debug_assert!(inserted_pending);
+            }
         }
+    }
+
+    fn bump_last_use(&mut self, id: CheckpointId, through: Fence) {
+        let node = self.nodes.get_mut(&id).unwrap();
+        if through <= node.last_use {
+            return;
+        }
+        let old_retire = node.last_use.max(node.ready_after);
+        node.last_use = through;
+        let new_retire = node.last_use.max(node.ready_after);
+        if new_retire == old_retire
+            || new_retire <= self.completed
+            || !Self::is_eviction_candidate(node)
+        {
+            return;
+        }
+        let key = Self::node_eviction_key(node);
+        let is_leaf = Self::is_page_leaf_candidate(node);
+        if old_retire <= self.completed {
+            let removed = self.immediate_evictable.remove(&key);
+            debug_assert!(removed);
+            if is_leaf {
+                let removed_leaf = self.immediate_page_leaves.remove(&key);
+                debug_assert!(removed_leaf);
+            }
+        } else {
+            let removed_pending = self.pending_immediate.remove(&(old_retire, id));
+            debug_assert!(removed_pending);
+        }
+        let inserted_pending = self.pending_immediate.insert((new_retire, id));
+        debug_assert!(inserted_pending);
     }
 
     /// Permanently demote reused checkpoints whose elapsed retirements since their last
@@ -834,8 +931,7 @@ impl PrefixCheckpointCache {
             }
             let ready = self.nodes[&id].ready;
             for ancestor in parent_chain {
-                let node = self.nodes.get_mut(&ancestor).unwrap();
-                node.last_use = node.last_use.max(proposal.ready_after);
+                self.bump_last_use(ancestor, proposal.ready_after);
             }
             return Ok(PublishResult::Existing { id, ready });
         }
@@ -893,8 +989,7 @@ impl PrefixCheckpointCache {
             self.children.entry(parent).or_default().push(id);
         }
         for ancestor in parent_chain {
-            let node = self.nodes.get_mut(&ancestor).unwrap();
-            node.last_use = node.last_use.max(proposal.ready_after);
+            self.bump_last_use(ancestor, proposal.ready_after);
         }
         self.prefixes.insert(prefix, id);
         self.count(&node);
@@ -1086,8 +1181,7 @@ impl PrefixCheckpointCache {
             return Err("cannot use a checkpoint before GPU readiness".into());
         }
         for ancestor in self.chain(id)? {
-            let node = self.nodes.get_mut(&ancestor).unwrap();
-            node.last_use = node.last_use.max(through);
+            self.bump_last_use(ancestor, through);
         }
         Ok(())
     }
@@ -1266,8 +1360,10 @@ impl PrefixCheckpointCache {
                 || (node.direct_pins == 0 && node.child_count == 1))
     }
 
-    fn eviction_candidates(&self) -> impl Iterator<Item = &Checkpoint> {
-        self.evictable.iter().map(|&(_, _, id)| &self.nodes[&id])
+    fn immediate_eviction_candidates(&self) -> impl Iterator<Item = &Checkpoint> {
+        self.immediate_evictable
+            .iter()
+            .map(|&(_, _, id)| &self.nodes[&id])
     }
 
     fn budget_cost_for(
@@ -1308,14 +1404,14 @@ impl PrefixCheckpointCache {
                 role: RetentionRole::Endpoint,
                 consumed_tokens: 0,
             };
-            for tier in 0u8..=2 {
+            for tier in 0u8..=Checkpoint::MAX_PROTECTION_TIER {
                 let start = (tier, min_rank, CheckpointId::new(0));
                 let end = (tier, rank, CheckpointId::new(self.next_id));
                 for &(_, _, id) in index.range(start..end) {
                     let node = &self.nodes[&id];
-                    if immediate && node.last_use.max(node.ready_after) > self.completed {
-                        continue;
-                    }
+                    debug_assert!(
+                        !immediate || node.last_use.max(node.ready_after) <= self.completed
+                    );
                     let role_preserving = track_role_preserving && self.is_role_preserving(node);
                     if let Some(cost) =
                         self.budget_cost_for(node, below, protected_token_budget, role_preserving)
@@ -1328,9 +1424,7 @@ impl PrefixCheckpointCache {
         } else {
             for &(_, _, id) in index {
                 let node = &self.nodes[&id];
-                if immediate && node.last_use.max(node.ready_after) > self.completed {
-                    continue;
-                }
+                debug_assert!(!immediate || node.last_use.max(node.ready_after) <= self.completed);
                 let role_preserving = track_role_preserving && self.is_role_preserving(node);
                 if let Some(cost) =
                     self.budget_cost_for(node, below, protected_token_budget, role_preserving)
@@ -1368,13 +1462,20 @@ impl PrefixCheckpointCache {
         protected_token_budget: Option<u64>,
         track_role_preserving: bool,
     ) -> impl Iterator<Item = (&Checkpoint, u64, bool)> {
-        self.eviction_candidates()
+        let index = if immediate {
+            &self.immediate_evictable
+        } else {
+            &self.evictable
+        };
+        index
+            .iter()
+            .map(|&(_, _, id)| &self.nodes[&id])
             .filter(move |node| {
+                debug_assert!(!immediate || node.last_use.max(node.ready_after) <= self.completed);
                 below.is_none_or(|rank| {
                     (node.retention_rank(), node.id.value()) < (rank, self.next_id)
                 })
             })
-            .filter(move |node| !immediate || node.last_use.max(node.ready_after) <= self.completed)
             .filter_map(move |node| {
                 let role_preserving = track_role_preserving && self.is_role_preserving(node);
                 let cost = match (below, protected_token_budget) {
@@ -1453,17 +1554,22 @@ impl PrefixCheckpointCache {
         immediate: bool,
         protected_token_budget: Option<u64>,
     ) -> Option<(CheckpointId, u64)> {
-        self.first_eligible_in_index(&self.evictable, below, immediate, protected_token_budget)
+        let index = if immediate {
+            &self.immediate_evictable
+        } else {
+            &self.evictable
+        };
+        self.first_eligible_in_index(index, below, immediate, protected_token_budget)
     }
 
     /// Selects a victim under dedicated (non-aliased) KV page pressure.
     ///
-    /// Prefers unpinned leaves owning KV tail pages (`evictable_page_leaves`, O(1)/O(log N)
-    /// in ascending `(protection_tier, retention_rank, id)` order, which matches
-    /// `page_pressure_victim_priority` for `can_free_page == true` leaves) over zero-page
-    /// leaves and single-child interior compactions. When `skip_pinned_ancestors` is true,
-    /// skips `pins > 0` single-child interior checkpoints that cannot free KV pages while
-    /// their pinned descendants remain active.
+    /// Prefers unpinned leaves owning KV tail pages (`evictable_page_leaves` or
+    /// `immediate_page_leaves`, O(log N) in ascending `(protection_tier, retention_rank, id)`
+    /// order, which matches `page_pressure_victim_priority` for `can_free_page == true` leaves)
+    /// over zero-page leaves and single-child interior compactions. When `skip_pinned_ancestors`
+    /// is true, skips `pins > 0` single-child interior checkpoints that cannot free KV pages
+    /// while their pinned descendants remain active.
     pub(crate) fn eviction_candidate_dedicated_page_pressure(
         &self,
         below: Option<RetentionRank>,
@@ -1471,12 +1577,14 @@ impl PrefixCheckpointCache {
         protected_token_budget: Option<u64>,
         skip_pinned_ancestors: bool,
     ) -> Option<(CheckpointId, u64)> {
-        if let Some(leaf) = self.first_eligible_in_index(
-            &self.evictable_page_leaves,
-            below,
-            immediate,
-            protected_token_budget,
-        ) {
+        let leaf_index = if immediate {
+            &self.immediate_page_leaves
+        } else {
+            &self.evictable_page_leaves
+        };
+        if let Some(leaf) =
+            self.first_eligible_in_index(leaf_index, below, immediate, protected_token_budget)
+        {
             return Some(leaf);
         }
         self.eligible_eviction_candidates(below, immediate, protected_token_budget, true)
@@ -1694,6 +1802,23 @@ impl PrefixCheckpointCache {
             return Err("completed GPU fence must not move backwards".into());
         }
         self.completed = completed;
+        while self
+            .pending_immediate
+            .first()
+            .is_some_and(|&(fence, _)| fence <= completed)
+        {
+            let (fence, id) = self.pending_immediate.pop_first().unwrap();
+            let node = &self.nodes[&id];
+            debug_assert!(Self::is_eviction_candidate(node));
+            debug_assert_eq!(node.last_use.max(node.ready_after), fence);
+            let key = Self::node_eviction_key(node);
+            let inserted = self.immediate_evictable.insert(key);
+            debug_assert!(inserted);
+            if Self::is_page_leaf_candidate(node) {
+                let inserted_leaf = self.immediate_page_leaves.insert(key);
+                debug_assert!(inserted_leaf);
+            }
+        }
         let mut update = CompletionUpdate::default();
         while self
             .pending_ready
@@ -1847,27 +1972,6 @@ impl PrefixCheckpointCache {
                 self.reused_by_node_epoch, expected_reused,
                 "reused_by_node_epoch drifted from protected checkpoints"
             );
-            let mut expected_evictable: BTreeSet<(u8, RetentionRank, CheckpointId)> =
-                BTreeSet::new();
-            let mut expected_page_leaves: BTreeSet<(u8, RetentionRank, CheckpointId)> =
-                BTreeSet::new();
-            for node in self.nodes.values() {
-                if Self::is_eviction_candidate(node) {
-                    let key = Self::node_eviction_key(node);
-                    expected_evictable.insert(key);
-                    if Self::is_page_leaf_candidate(node) {
-                        expected_page_leaves.insert(key);
-                    }
-                }
-            }
-            assert_eq!(
-                self.evictable, expected_evictable,
-                "evictable index drifted from cache nodes"
-            );
-            assert_eq!(
-                self.evictable_page_leaves, expected_page_leaves,
-                "evictable_page_leaves index drifted from cache nodes"
-            );
             for node in self.nodes.values() {
                 let expected = (node.child_count == 1).then(|| {
                     self.nodes
@@ -1882,6 +1986,57 @@ impl PrefixCheckpointCache {
                     node.id
                 );
             }
+        }
+        #[cfg(any(test, debug_assertions))]
+        {
+            let mut expected_evictable: BTreeSet<(u8, RetentionRank, CheckpointId)> =
+                BTreeSet::new();
+            let mut expected_page_leaves: BTreeSet<(u8, RetentionRank, CheckpointId)> =
+                BTreeSet::new();
+            let mut expected_immediate: BTreeSet<(u8, RetentionRank, CheckpointId)> =
+                BTreeSet::new();
+            let mut expected_immediate_leaves: BTreeSet<(u8, RetentionRank, CheckpointId)> =
+                BTreeSet::new();
+            let mut expected_pending_immediate: BTreeSet<(Fence, CheckpointId)> = BTreeSet::new();
+            for node in self.nodes.values() {
+                if Self::is_eviction_candidate(node) {
+                    let key = Self::node_eviction_key(node);
+                    let is_leaf = Self::is_page_leaf_candidate(node);
+                    expected_evictable.insert(key);
+                    if is_leaf {
+                        expected_page_leaves.insert(key);
+                    }
+                    let retire = node.last_use.max(node.ready_after);
+                    if retire <= self.completed {
+                        expected_immediate.insert(key);
+                        if is_leaf {
+                            expected_immediate_leaves.insert(key);
+                        }
+                    } else {
+                        expected_pending_immediate.insert((retire, node.id));
+                    }
+                }
+            }
+            assert_eq!(
+                self.evictable, expected_evictable,
+                "evictable index drifted from cache nodes"
+            );
+            assert_eq!(
+                self.evictable_page_leaves, expected_page_leaves,
+                "evictable_page_leaves index drifted from cache nodes"
+            );
+            assert_eq!(
+                self.immediate_evictable, expected_immediate,
+                "immediate_evictable index drifted from cache nodes"
+            );
+            assert_eq!(
+                self.immediate_page_leaves, expected_immediate_leaves,
+                "immediate_page_leaves index drifted from cache nodes"
+            );
+            assert_eq!(
+                self.pending_immediate, expected_pending_immediate,
+                "pending_immediate index drifted from cache nodes"
+            );
         }
         CacheStats {
             published_checkpoints: self.ready_checkpoints,

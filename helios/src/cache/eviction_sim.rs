@@ -23,6 +23,7 @@ pub(crate) struct EvictableEntry {
     pub(crate) protection_tier: u8,
     pub(crate) role_preserving: bool,
     pub(crate) has_leaf_pages: bool,
+    pub(crate) has_pins: bool,
     pub(crate) is_leaf_endpoint_with_parent: bool,
     pub(crate) leaf_tokens: u64,
 }
@@ -68,7 +69,9 @@ pub(crate) enum PageReleaseMode {
     /// Snapshot-only pressure: rank strictly by `(protection_tier, retention_rank, id)`.
     None,
     /// Dedicated (non-aliased) KV page pressure: only leaves with `tail_pages` free KV pages.
-    LeafOnly,
+    /// When `skip_pinned_ancestors` is true (`rows == 0`), skips `pins > 0` single-child interior
+    /// checkpoints that cannot free KV pages while their pinned descendants remain active.
+    LeafOnly { skip_pinned_ancestors: bool },
     /// Aliased KV page pressure where every snapshot row has an exclusive backing page.
     AllSnapshots,
     /// Aliased KV page pressure with shared backing ranges evaluated by `snap_can_free`.
@@ -97,13 +100,12 @@ pub(crate) struct EvictableCatalog {
 
 impl EvictableCatalog {
     pub(crate) fn build(cache: &PrefixCheckpointCache) -> Self {
-        let mut entries = Vec::with_capacity(cache.evictable.len());
-        let mut page_leaf_indices = Vec::with_capacity(cache.evictable_page_leaves.len());
-        // `cache.evictable` is already sorted ascending by `(protection_tier, retention_rank, id)`.
-        for node in cache.eviction_candidates() {
-            if node.last_use.max(node.ready_after) > cache.completed {
-                continue;
-            }
+        let mut entries = Vec::with_capacity(cache.immediate_evictable.len());
+        let mut page_leaf_indices = Vec::with_capacity(cache.immediate_page_leaves.len());
+        // `cache.immediate_evictable` is already sorted ascending by
+        // `(protection_tier, retention_rank, id)` and filtered to `retire <= completed`.
+        for node in cache.immediate_eviction_candidates() {
+            debug_assert!(node.last_use.max(node.ready_after) <= cache.completed);
             let role_preserving = cache.is_role_preserving(node);
             let parent_tokens = node
                 .parent
@@ -122,6 +124,7 @@ impl EvictableCatalog {
                 protection_tier: node.protection_tier(),
                 role_preserving,
                 has_leaf_pages,
+                has_pins: node.pins > 0,
                 is_leaf_endpoint_with_parent: node.child_count == 0
                     && node.role == RetentionRole::Endpoint
                     && node.parent.is_some(),
@@ -330,6 +333,7 @@ impl<'a> EvictionOverlay<'a> {
             protection_tier,
             role_preserving,
             has_leaf_pages: child_count == 0 && self.eff_tail_pages_len(node) != 0,
+            has_pins: node.pins > 0,
             is_leaf_endpoint_with_parent: child_count == 0
                 && node.role == RetentionRole::Endpoint
                 && parent.is_some(),
@@ -348,7 +352,7 @@ impl<'a> EvictionOverlay<'a> {
         mut f: impl FnMut(SnapshotId),
     ) -> usize {
         let mut count = 0usize;
-        for &(_, _, id) in &self.base.evictable {
+        for &(_, _, id) in &self.base.immediate_evictable {
             if self.is_evicted_or_patched(id) {
                 continue;
             }
@@ -410,7 +414,7 @@ impl<'a> EvictionOverlay<'a> {
                     }
                 }
             } else {
-                for &(_, _, id) in &self.base.evictable {
+                for &(_, _, id) in &self.base.immediate_evictable {
                     if self.is_evicted_or_patched(id) {
                         continue;
                     }
@@ -444,17 +448,23 @@ impl<'a> EvictionOverlay<'a> {
             let pk = e.page_pressure_key();
             (!can_free, pk.0, pk.1, pk.2, pk.3, pk.4, pk.5)
         };
+        let skip_pinned_ancestors = matches!(
+            mode,
+            PageReleaseMode::LeafOnly {
+                skip_pinned_ancestors: true
+            }
+        );
         let eval_can_free = |e: EvictableEntry, snap_fn: &mut dyn FnMut(SnapshotId) -> bool| -> bool {
             match mode {
                 PageReleaseMode::None => false,
-                PageReleaseMode::LeafOnly => e.has_leaf_pages,
+                PageReleaseMode::LeafOnly { .. } => e.has_leaf_pages,
                 PageReleaseMode::AllSnapshots => true,
                 PageReleaseMode::AliasedPredicate => e.has_leaf_pages || snap_fn(e.snapshot),
             }
         };
         let mut best: Option<(PressureKey, CheckpointId, u64)> = None;
         if let Some(cat) = catalog {
-            if mode == PageReleaseMode::LeafOnly {
+            if matches!(mode, PageReleaseMode::LeafOnly { .. }) {
                 for &idx in &cat.page_leaf_indices {
                     let e = cat.entries[idx as usize];
                     if self.is_evicted_or_patched(e.id) || cat.invalidated.contains(&e.id) {
@@ -466,6 +476,7 @@ impl<'a> EvictionOverlay<'a> {
                     let Some(cost) = e.budget_cost(below, protected_token_budget) else {
                         continue;
                     };
+                    debug_assert!(!e.has_pins);
                     best = Some((full_key(e, true), e.id, cost));
                     break;
                 }
@@ -473,6 +484,9 @@ impl<'a> EvictionOverlay<'a> {
                     for &idx in &cat.by_page_pressure_key {
                         let e = cat.entries[idx as usize];
                         if self.is_evicted_or_patched(e.id) || cat.invalidated.contains(&e.id) {
+                            continue;
+                        }
+                        if skip_pinned_ancestors && e.has_pins {
                             continue;
                         }
                         if below.is_some_and(|limit| (e.rank, e.id.value()) >= (limit, next_id)) {
@@ -514,6 +528,9 @@ impl<'a> EvictionOverlay<'a> {
                     && let Some((e, cost)) =
                         self.evaluate_node(node, below, protected_token_budget)
                 {
+                    if skip_pinned_ancestors && e.has_pins {
+                        continue;
+                    }
                     let can_free = eval_can_free(e, &mut snap_can_free);
                     let key = full_key(e, can_free);
                     if best.is_none_or(|(bk, _, _)| key < bk) {
@@ -522,8 +539,8 @@ impl<'a> EvictionOverlay<'a> {
                 }
             }
         } else {
-            if mode == PageReleaseMode::LeafOnly {
-                for &(_, _, id) in &self.base.evictable_page_leaves {
+            if matches!(mode, PageReleaseMode::LeafOnly { .. }) {
+                for &(_, _, id) in &self.base.immediate_page_leaves {
                     if self.is_evicted_or_patched(id) {
                         continue;
                     }
@@ -531,12 +548,13 @@ impl<'a> EvictionOverlay<'a> {
                     if let Some((e, cost)) =
                         self.evaluate_node(node, below, protected_token_budget)
                     {
+                        debug_assert!(!e.has_pins);
                         best = Some((full_key(e, true), e.id, cost));
                         break;
                     }
                 }
                 if best.is_none() {
-                    for &(_, _, id) in &self.base.evictable {
+                    for &(_, _, id) in &self.base.immediate_evictable {
                         if self.is_evicted_or_patched(id) {
                             continue;
                         }
@@ -544,6 +562,9 @@ impl<'a> EvictionOverlay<'a> {
                         if let Some((e, cost)) =
                             self.evaluate_node(node, below, protected_token_budget)
                         {
+                            if skip_pinned_ancestors && e.has_pins {
+                                continue;
+                            }
                             let key = full_key(e, e.has_leaf_pages);
                             if best.is_none_or(|(bk, _, _)| key < bk) {
                                 best = Some((key, e.id, cost));
@@ -552,7 +573,7 @@ impl<'a> EvictionOverlay<'a> {
                     }
                 }
             } else {
-                for &(_, _, id) in &self.base.evictable {
+                for &(_, _, id) in &self.base.immediate_evictable {
                     if self.is_evicted_or_patched(id) {
                         continue;
                     }
@@ -573,6 +594,9 @@ impl<'a> EvictionOverlay<'a> {
                     && let Some((e, cost)) =
                         self.evaluate_node(node, below, protected_token_budget)
                 {
+                    if skip_pinned_ancestors && e.has_pins {
+                        continue;
+                    }
                     let can_free = eval_can_free(e, &mut snap_can_free);
                     let key = full_key(e, can_free);
                     if best.is_none_or(|(bk, _, _)| key < bk) {
