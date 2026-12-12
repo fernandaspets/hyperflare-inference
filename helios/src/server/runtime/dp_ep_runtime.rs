@@ -4398,17 +4398,18 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     .proposal_confidence
                     .clone()
                     .ok_or("DP-EP hetero-split proposal completion lacks proposal_confidence")?;
-                let ceilings: Vec<usize> = plan.lanes.iter().map(|lane| lane.tokens).collect();
+                let lane_inputs = build_split_lane_inputs(&plan, &confidence);
                 let chosen = if let Some(split_ladder) = worker.split_catalog.ladder(
                     false,
                     batch_capacity,
                     token_capacity,
                     draft_tokens,
                 ) {
-                    // Maximize expected emitted tokens per total `HeteroSplit` wave makespan
-                    // `max(T_prop + T_verify(v), T_prop + T_sibling_prefill)`: rungs hidden behind
-                    // long sibling prefills upgrade freely, while rungs stretching past a short
-                    // sibling suffix prefill must beat the smaller rung's throughput rate.
+                    // Maximize calibrated causal expected emitted tokens per total `HeteroSplit`
+                    // wave makespan `max(T_prop + T_verify(v), T_prop + T_sibling_prefill)`:
+                    // rungs hidden behind long sibling prefills upgrade freely, while rungs
+                    // stretching past a short sibling suffix prefill must beat the smaller rung's
+                    // wave throughput rate under `\mathcal{F}_{P_u}`.
                     let prop_ns = prop_completion
                         .timing
                         .gpu_ns
@@ -4421,10 +4422,9 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     let prefill_wave_ns = coordinator
                         .hetero_split_prefill_floor_ns()
                         .map(|prefill_ns| prop_ns.saturating_add(prefill_ns));
-                    let entry = super::super::split_speculative::select_hetero_verify_entry(
+                    let entry = worker.split_depth.choose_hetero_verify_entry_causal(
                         split_ladder,
-                        &confidence,
-                        &ceilings,
+                        &lane_inputs,
                         verify_budget,
                         prefill_wave_ns,
                         |candidate| {
@@ -4449,6 +4449,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                             binds_packed_grammar_mask: entry.binds_packed_grammar_mask,
                         }
                     } else {
+                        let ceilings: Vec<usize> = plan.lanes.iter().map(|lane| lane.tokens).collect();
                         let demand = demanded_verify_tokens(&confidence, &ceilings, draft_tokens)
                             .max(plan.lanes.len());
                         ladder
@@ -4456,6 +4457,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                             .ok_or("DP-EP hetero-split verify budget cannot cover active lanes")?
                     }
                 } else {
+                    let ceilings: Vec<usize> = plan.lanes.iter().map(|lane| lane.tokens).collect();
                     let demand = demanded_verify_tokens(&confidence, &ceilings, draft_tokens)
                         .max(plan.lanes.len());
                     ladder
