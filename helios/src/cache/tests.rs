@@ -2300,3 +2300,706 @@ fn turnover_demotion_resets_shared_branch_tier_to_probationary() {
     cache.unpin(c1).unwrap();
     let _ = cache.stats();
 }
+
+#[test]
+fn cold_arrivals_under_shared_system_prompt_stay_probationary_and_protect_warm_sessions() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 128, 64, 64).unwrap();
+    let shared_hist = history(16, 0); // 1,024-token shared system prompt
+    let shared_pages: Vec<u32> = (0..16).collect();
+    let shared = cache
+        .publish_with_retention(
+            &shared_hist,
+            &proposal(None, 1024, &shared_pages, 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(shared, 2).unwrap();
+
+    // Two initial sessions attach beneath `shared`, promoting `shared` to Tier 2 (SharedBranch).
+    let mut s1_t0 = shared_hist.clone();
+    s1_t0.append(&[1001; 128], &[]).unwrap();
+    let s1_c0 = cache
+        .publish_with_retention(
+            &s1_t0,
+            &proposal(Some(shared), 1152, &[16, 17], 1, 0),
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+    let mut s2_t0 = shared_hist.clone();
+    s2_t0.append(&[2001; 128], &[]).unwrap();
+    let s2_c0 = cache
+        .publish_with_retention(
+            &s2_t0,
+            &proposal(Some(shared), 1152, &[18, 19], 2, 0),
+            RetentionRole::Endpoint,
+            4,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.checkpoint(shared).unwrap().protection_tier(), 2);
+
+    // Session 2 returns for Turn 1 and Turn 2: private continuations inherit Tier 1 protection.
+    cache.touch_hit(s2_c0, 5).unwrap();
+    let mut s2_t1 = s2_t0.clone();
+    s2_t1.append(&[2002; 128], &[]).unwrap();
+    let s2_c1 = cache
+        .publish_with_retention(
+            &s2_t1,
+            &proposal(Some(s2_c0), 1280, &[20, 21], 3, 0),
+            RetentionRole::Endpoint,
+            6,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.checkpoint(s2_c1).unwrap().protection_tier(), 1);
+    cache.touch_hit(s2_c1, 7).unwrap();
+    let mut s2_t2 = s2_t1.clone();
+    s2_t2.append(&[2003; 128], &[]).unwrap();
+    let s2_c2 = cache
+        .publish_with_retention(
+            &s2_t2,
+            &proposal(Some(s2_c1), 1408, &[22, 23], 4, 0),
+            RetentionRole::Endpoint,
+            8,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.checkpoint(s2_c2).unwrap().protection_tier(), 1);
+
+    // Brand-new one-shot cold arrivals attaching under `shared` with short tails
+    // (`tail_tokens = 128 << 2 * 1024`) must stay probationary (Tier 0) and evict before
+    // warm multi-turn sessions (`s2_c2`, `s1_c0`) despite newer epochs.
+    for i in 0..4u32 {
+        let mut cold_hist = shared_hist.clone();
+        cold_hist.append(&[5000 + i; 128], &[]).unwrap();
+        let cold = cache
+            .publish_with_retention(
+                &cold_hist,
+                &proposal(Some(shared), 1152, &[40 + i * 2, 41 + i * 2], 10 + i, 0),
+                RetentionRole::Endpoint,
+                20 + u64::from(i),
+            )
+            .unwrap()
+            .id();
+        assert_eq!(
+            cache.checkpoint(cold).unwrap().protection_tier(),
+            0,
+            "cold Turn-0 arrival beneath a shared branch root must stay probationary"
+        );
+        let reclaimable = cache.reclaimable_if_pinned(shared).unwrap();
+        let report = cache.evict(EvictionTarget {
+            pages: 1,
+            snapshots: 0,
+        });
+        assert_eq!(report.retired[0].checkpoint, cold);
+        assert!(reclaimable.pages.len() >= 2);
+        cache.advance_completed(Fence(0)).unwrap();
+    }
+
+    assert!(cache.checkpoint(shared).is_ok());
+    assert!(cache.checkpoint(s2_c2).is_ok());
+    assert!(cache.checkpoint(s1_c0).is_ok());
+
+    // Once a probationary cold arrival under `shared` receives a real second turn (hit + child),
+    // its continuation inherits Tier 1 protection cleanly.
+    let mut promote_t0 = shared_hist.clone();
+    promote_t0.append(&[9001; 128], &[]).unwrap();
+    let p0 = cache
+        .publish_with_retention(
+            &promote_t0,
+            &proposal(Some(shared), 1152, &[60, 61], 20, 0),
+            RetentionRole::Endpoint,
+            30,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.checkpoint(p0).unwrap().protection_tier(), 0);
+    cache.touch_hit(p0, 31).unwrap();
+    assert_eq!(cache.checkpoint(p0).unwrap().protection_tier(), 1);
+    let mut promote_t1 = promote_t0.clone();
+    promote_t1.append(&[9002; 128], &[]).unwrap();
+    let p1 = cache
+        .publish_with_retention(
+            &promote_t1,
+            &proposal(Some(p0), 1280, &[62, 63], 21, 0),
+            RetentionRole::Endpoint,
+            32,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.checkpoint(p1).unwrap().protection_tier(), 1);
+}
+
+/// Deterministic continuous cold-churn simulation modeling multi-turn agent sessions sharing a
+/// large system prompt under 20% continuous one-shot cold arrivals (`after-system` scope) on a
+/// tight KV pool. Verifies warm multi-turn sessions retain >95% cache hit rate while one-shot
+/// cold arrivals stay confined to the probationary tier.
+#[test]
+fn continuous_after_system_cold_churn_preserves_warm_multi_turn_sessions() {
+    let page_tokens = 64u32;
+    let shared_pages = 32u32; // 2,048-token shared system prompt
+    let warm_sessions = 32usize;
+    let warm_turn_pages = 2u32; // 128 tokens appended per turn
+    let cold_turn_pages = 4u32; // 256-token one-shot task under shared system prompt
+    let turns_per_session = 6usize;
+    // Tight pool: fits shared root (32) + 32 warm sessions at max depth (~32 * 12 = 384)
+    // + small probationary buffer (32), so continuous cold churn constantly triggers eviction.
+    let pool_pages = 460u32;
+    let pool_snapshots = 256u32;
+    let mut cache = PrefixCheckpointCache::new(
+        [7; 32],
+        pool_pages,
+        pool_snapshots,
+        page_tokens as usize,
+    )
+    .unwrap();
+
+    let mut free_pages: Vec<u32> = (0..pool_pages).rev().collect();
+    let mut free_snaps: Vec<u32> = (0..pool_snapshots).rev().collect();
+    let mut epoch = 1u64;
+    let mut fence = 1u64;
+
+    let alloc_pages = |free_pages: &mut Vec<u32>,
+                       free_snaps: &mut Vec<u32>,
+                       cache: &mut PrefixCheckpointCache,
+                       need_pages: usize,
+                       need_snaps: usize,
+                       fence: &mut u64| {
+        while free_pages.len() < need_pages || free_snaps.len() < need_snaps {
+            let target = EvictionTarget {
+                pages: need_pages.saturating_sub(free_pages.len()),
+                snapshots: need_snaps.saturating_sub(free_snaps.len()),
+            };
+            let report = cache.evict(target);
+            assert!(
+                !report.retired.is_empty(),
+                "eviction stalled: free_pages={} need={} free_snaps={} need={}",
+                free_pages.len(),
+                need_pages,
+                free_snaps.len(),
+                need_snaps
+            );
+            *fence += 1;
+            cache.advance_completed(Fence(*fence)).unwrap();
+            for ret in report.retired {
+                free_snaps.push(ret.snapshot.0);
+                for p in ret.pages {
+                    free_pages.push(p.0);
+                }
+            }
+        }
+        assert!(
+            free_pages.len() >= need_pages && free_snaps.len() >= need_snaps,
+            "pool exhausted: free_pages={} need={} free_snaps={} need={}",
+            free_pages.len(),
+            need_pages,
+            free_snaps.len(),
+            need_snaps
+        );
+        let pages: Vec<u32> = (0..need_pages).map(|_| free_pages.pop().unwrap()).collect();
+        let snap = free_snaps.pop().unwrap();
+        (pages, snap)
+    };
+
+    // Publish shared system prompt root.
+    let shared_hist = history(shared_pages, 0);
+    let (s_pages, s_snap) = alloc_pages(
+        &mut free_pages,
+        &mut free_snaps,
+        &mut cache,
+        shared_pages as usize,
+        1,
+        &mut fence,
+    );
+    let shared_id = cache
+        .publish_with_retention(
+            &shared_hist,
+            &proposal(
+                None,
+                u64::from(shared_pages * page_tokens),
+                &s_pages,
+                s_snap,
+                0,
+            ),
+            RetentionRole::Anchor,
+            epoch,
+        )
+        .unwrap()
+        .id();
+    epoch += 1;
+
+    struct SessionState {
+        hist: PrefixHistory,
+        turn: usize,
+        prev_tokens: u64,
+    }
+    let mut sessions: Vec<SessionState> = (0..warm_sessions)
+        .map(|i| {
+            let mut h = shared_hist.clone();
+            h.append(&[10_000 + i as u32; 128], &[]).unwrap();
+            SessionState {
+                hist: h,
+                turn: 0,
+                prev_tokens: 0,
+            }
+        })
+        .collect();
+
+    // Warm-up: run Turns 0 and 1 for all 32 sessions so every session is an active warm session.
+    for _warm_round in 0..2 {
+        for (i, s) in sessions.iter_mut().enumerate() {
+            let hit = cache.lookup(&s.hist).unwrap();
+            if let Some(id) = hit.checkpoint {
+                cache.touch_hit(id, epoch).unwrap();
+                epoch += 1;
+            }
+            let total_tokens = s.hist.token_count();
+            let delta_pages = ((total_tokens - hit.consumed_tokens) / u64::from(page_tokens)) as usize;
+            let (pages, snap) = alloc_pages(
+                &mut free_pages,
+                &mut free_snaps,
+                &mut cache,
+                delta_pages,
+                1,
+                &mut fence,
+            );
+            let _ = cache
+                .publish_with_retention(
+                    &s.hist,
+                    &proposal(hit.checkpoint, total_tokens, &pages, snap, 0),
+                    RetentionRole::Endpoint,
+                    epoch,
+                )
+                .unwrap();
+            epoch += 1;
+            s.prev_tokens = total_tokens;
+            s.turn += 1;
+            s.hist
+                .append(&[20_000 + (s.turn as u32) * 100 + i as u32; 128], &[])
+                .unwrap();
+        }
+    }
+    assert_eq!(cache.checkpoint(shared_id).unwrap().protection_tier(), 2);
+
+    // Steady-state measurement: 4 rounds of warm multi-turn continuations mixed with 20%
+    // continuous one-shot cold arrivals under `shared` (every 4 warm turns, 1 cold arrival).
+    let mut warm_returning = 0usize;
+    let mut warm_full_hits = 0usize;
+    let mut warm_expected_tokens = 0u64;
+    let mut warm_reused_tokens = 0u64;
+    let mut cold_seq = 0u32;
+
+    for round in 0..4 {
+        for (i, s) in sessions.iter_mut().enumerate() {
+            let hit = cache.lookup(&s.hist).unwrap();
+            warm_returning += 1;
+            warm_expected_tokens += s.prev_tokens;
+            warm_reused_tokens += hit.consumed_tokens;
+            if hit.consumed_tokens >= s.prev_tokens {
+                warm_full_hits += 1;
+            }
+            if let Some(id) = hit.checkpoint {
+                cache.touch_hit(id, epoch).unwrap();
+                epoch += 1;
+            }
+            let total_tokens = s.hist.token_count();
+            let delta_pages = ((total_tokens - hit.consumed_tokens) / u64::from(page_tokens)) as usize;
+            let (pages, snap) = alloc_pages(
+                &mut free_pages,
+                &mut free_snaps,
+                &mut cache,
+                delta_pages,
+                1,
+                &mut fence,
+            );
+            let _ = cache
+                .publish_with_retention(
+                    &s.hist,
+                    &proposal(hit.checkpoint, total_tokens, &pages, snap, 0),
+                    RetentionRole::Endpoint,
+                    epoch,
+                )
+                .unwrap();
+            epoch += 1;
+
+            s.turn += 1;
+            if s.turn >= turns_per_session {
+                // Replace completed session with a fresh multi-turn session.
+                let mut h = shared_hist.clone();
+                h.append(&[100_000 + (round as u32) * 100 + i as u32; 128], &[])
+                    .unwrap();
+                s.hist = h;
+                s.turn = 0;
+                s.prev_tokens = u64::from(shared_pages * page_tokens);
+            } else {
+                s.prev_tokens = total_tokens;
+                s.hist
+                    .append(&[30_000 + (round as u32) * 1000 + i as u32; 128], &[])
+                    .unwrap();
+            }
+
+            // Inject 20% continuous cold-arrival churn (1 one-shot every 4 warm turns).
+            if (round * warm_sessions + i) % 4 == 0 {
+                cold_seq += 1;
+                let mut cold_hist = shared_hist.clone();
+                let cold_tokens = vec![500_000 + cold_seq; (cold_turn_pages * page_tokens) as usize];
+                cold_hist.append(&cold_tokens, &[]).unwrap();
+                let c_hit = cache.lookup(&cold_hist).unwrap();
+                assert_eq!(c_hit.checkpoint, Some(shared_id));
+                cache.touch_hit(shared_id, epoch).unwrap();
+                epoch += 1;
+                let (c_pages, c_snap) = alloc_pages(
+                    &mut free_pages,
+                    &mut free_snaps,
+                    &mut cache,
+                    cold_turn_pages as usize,
+                    1,
+                    &mut fence,
+                );
+                let cold_id = cache
+                    .publish_with_retention(
+                        &cold_hist,
+                        &proposal(
+                            Some(shared_id),
+                            cold_hist.token_count(),
+                            &c_pages,
+                            c_snap,
+                            0,
+                        ),
+                        RetentionRole::Endpoint,
+                        epoch,
+                    )
+                    .unwrap()
+                    .id();
+                epoch += 1;
+                assert_eq!(
+                    cache.checkpoint(cold_id).unwrap().protection_tier(),
+                    0,
+                    "one-shot cold arrival under shared root must remain probationary"
+                );
+            }
+        }
+    }
+
+    let token_retention = warm_reused_tokens as f64 / warm_expected_tokens as f64;
+    assert!(
+        token_retention >= 0.99,
+        "warm multi-turn sessions must retain >=99% of expected prefix tokens under 20% after-system cold churn: got {:.2}% ({warm_full_hits}/{warm_returning} full hits, {warm_reused_tokens}/{warm_expected_tokens} tokens)",
+        token_retention * 100.0
+    );
+    assert!(
+        warm_full_hits == warm_returning,
+        "expected every returning warm session to preserve its exact previous-turn checkpoint ({warm_full_hits}/{warm_returning})"
+    );
+    let _ = (warm_turn_pages, cold_seq);
+}
+
+#[test]
+#[ignore = "report: multi-rung continuous cold-arrival churn A/B benchmark across C128-C1024 DP4 per-rank geometries"]
+fn bench_continuous_cold_churn_rungs() {
+    const PAGE_TOKENS: u32 = 128;
+    const SHARED_PAGES: u32 = 139; // 17,792-token shared system prompt (matches real agent traces)
+    const WARM_TURN_PAGES: u32 = 4; // 512 tokens appended per turn
+    const TURNS_PER_SESSION: usize = 6;
+    const ROUNDS: usize = 5;
+
+    println!(
+        "| sessions/rank | dp4_rung | scope | churn_pct | pool_pages | returning | full_hits | full_hit_pct | expected_tok | reused_tok | retained_pct | lost_tok |"
+    );
+    println!("|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+    for &(warm_sessions, cold_pages, scope, churn_every) in &[
+        (32usize, 8u32, "after-system", 5usize),  // ~17% churn
+        (32, 8, "after-system", 4),               // 20% churn
+        (32, 64, "full", 5),                      // ~17% full cold churn
+        (64, 8, "after-system", 5),               // C256 DP4, ~17%
+        (64, 8, "after-system", 4),               // C256 DP4, 20%
+        (64, 64, "full", 5),                      // C256 DP4, ~17% full
+        (128, 8, "after-system", 5),              // C512 DP4, ~17%
+        (128, 8, "after-system", 4),              // C512 DP4, 20%
+        (128, 64, "full", 5),                     // C512 DP4, ~17% full
+        (256, 8, "after-system", 5),              // C1024 DP4, ~17%
+        (256, 8, "after-system", 4),              // C1024 DP4, 20%
+        (256, 64, "full", 5),                     // C1024 DP4, ~17% full
+    ] {
+        // Tight pool: fits shared root + all warm sessions across their turns + small probationary headroom.
+        let warm_peak_pages =
+            SHARED_PAGES + (warm_sessions as u32) * WARM_TURN_PAGES * (TURNS_PER_SESSION as u32);
+        let pool_pages = warm_peak_pages + cold_pages * 4;
+        let pool_snapshots = (warm_sessions as u32) * (TURNS_PER_SESSION as u32 + 2) + 64;
+        let mut cache = PrefixCheckpointCache::new(
+            [7; 32],
+            pool_pages,
+            pool_snapshots,
+            PAGE_TOKENS as usize,
+        )
+        .unwrap();
+
+        let mut free_pages: Vec<u32> = (0..pool_pages).rev().collect();
+        let mut free_snaps: Vec<u32> = (0..pool_snapshots).rev().collect();
+        let mut epoch = 1u64;
+        let mut fence = 1u64;
+
+        let alloc = |free_pages: &mut Vec<u32>,
+                     free_snaps: &mut Vec<u32>,
+                     cache: &mut PrefixCheckpointCache,
+                     need_pages: usize,
+                     need_snaps: usize,
+                     fence: &mut u64| {
+            while free_pages.len() < need_pages || free_snaps.len() < need_snaps {
+                let target = EvictionTarget {
+                    pages: need_pages.saturating_sub(free_pages.len()),
+                    snapshots: need_snaps.saturating_sub(free_snaps.len()),
+                };
+                let report = cache.evict(target);
+                assert!(
+                    !report.retired.is_empty(),
+                    "eviction stalled: free_pages={} need={} free_snaps={} need={}",
+                    free_pages.len(),
+                    need_pages,
+                    free_snaps.len(),
+                    need_snaps
+                );
+                *fence += 1;
+                cache.advance_completed(Fence(*fence)).unwrap();
+                for ret in report.retired {
+                    free_snaps.push(ret.snapshot.0);
+                    for p in ret.pages {
+                        free_pages.push(p.0);
+                    }
+                }
+            }
+            let pages: Vec<u32> = (0..need_pages).map(|_| free_pages.pop().unwrap()).collect();
+            let snap = free_snaps.pop().unwrap();
+            (pages, snap)
+        };
+
+        let shared_hist = history(SHARED_PAGES * 2, 0); // 139 * 128 = 17,792 tokens (64-tok blocks -> 278 blocks)
+        let (s_pages, s_snap) = alloc(
+            &mut free_pages,
+            &mut free_snaps,
+            &mut cache,
+            SHARED_PAGES as usize,
+            1,
+            &mut fence,
+        );
+        let shared_id = cache
+            .publish_with_retention(
+                &shared_hist,
+                &proposal(None, shared_hist.token_count(), &s_pages, s_snap, 0),
+                RetentionRole::Anchor,
+                epoch,
+            )
+            .unwrap()
+            .id();
+        epoch += 1;
+
+        struct Sess {
+            hist: PrefixHistory,
+            turn: usize,
+            prev_tokens: u64,
+        }
+        let mut sessions: Vec<Sess> = (0..warm_sessions)
+            .map(|i| {
+                let mut h = shared_hist.clone();
+                h.append(
+                    &vec![10_000 + i as u32; (WARM_TURN_PAGES * PAGE_TOKENS) as usize],
+                    &[],
+                )
+                .unwrap();
+                Sess {
+                    hist: h,
+                    turn: 0,
+                    prev_tokens: 0,
+                }
+            })
+            .collect();
+
+        // Warm 2 turns per session so every session is an established multi-turn warm session.
+        for warm_round in 0..2u32 {
+            for (i, s) in sessions.iter_mut().enumerate() {
+                let hit = cache.lookup(&s.hist).unwrap();
+                if let Some(id) = hit.checkpoint {
+                    cache.touch_hit(id, epoch).unwrap();
+                    cache.pin(id).unwrap();
+                    epoch += 1;
+                }
+                let total_tokens = s.hist.token_count();
+                let delta_pages =
+                    ((total_tokens - hit.consumed_tokens) / u64::from(PAGE_TOKENS)) as usize;
+                let (pages, snap) = alloc(
+                    &mut free_pages,
+                    &mut free_snaps,
+                    &mut cache,
+                    delta_pages,
+                    1,
+                    &mut fence,
+                );
+                let _ = cache
+                    .publish_with_retention(
+                        &s.hist,
+                        &proposal(hit.checkpoint, total_tokens, &pages, snap, 0),
+                        RetentionRole::Endpoint,
+                        epoch,
+                    )
+                    .unwrap();
+                if let Some(id) = hit.checkpoint {
+                    cache.unpin(id).unwrap();
+                }
+                epoch += 1;
+                s.prev_tokens = total_tokens;
+                s.turn += 1;
+                s.hist
+                    .append(
+                        &vec![
+                            20_000 + warm_round * 1000 + i as u32;
+                            (WARM_TURN_PAGES * PAGE_TOKENS) as usize
+                        ],
+                        &[],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let mut returning = 0usize;
+        let mut full_hits = 0usize;
+        let mut expected_tok = 0u64;
+        let mut reused_tok = 0u64;
+        let mut cold_seq = 0u32;
+
+        for round in 0..ROUNDS {
+            for (i, s) in sessions.iter_mut().enumerate() {
+                let hit = cache.lookup(&s.hist).unwrap();
+                if s.turn > 0 {
+                    returning += 1;
+                    expected_tok += s.prev_tokens;
+                    reused_tok += hit.consumed_tokens.min(s.prev_tokens);
+                    if hit.consumed_tokens >= s.prev_tokens {
+                        full_hits += 1;
+                    }
+                }
+                if let Some(id) = hit.checkpoint {
+                    cache.touch_hit(id, epoch).unwrap();
+                    cache.pin(id).unwrap();
+                    epoch += 1;
+                }
+                let total_tokens = s.hist.token_count();
+                let delta_pages =
+                    ((total_tokens - hit.consumed_tokens) / u64::from(PAGE_TOKENS)) as usize;
+                let (pages, snap) = alloc(
+                    &mut free_pages,
+                    &mut free_snaps,
+                    &mut cache,
+                    delta_pages,
+                    1,
+                    &mut fence,
+                );
+                let _ = cache
+                    .publish_with_retention(
+                        &s.hist,
+                        &proposal(hit.checkpoint, total_tokens, &pages, snap, 0),
+                        RetentionRole::Endpoint,
+                        epoch,
+                    )
+                    .unwrap();
+                if let Some(id) = hit.checkpoint {
+                    cache.unpin(id).unwrap();
+                }
+                epoch += 1;
+
+                s.turn += 1;
+                if s.turn >= TURNS_PER_SESSION {
+                    let mut h = shared_hist.clone();
+                    h.append(
+                        &vec![
+                            100_000 + (round as u32) * 1000 + i as u32;
+                            (WARM_TURN_PAGES * PAGE_TOKENS) as usize
+                        ],
+                        &[],
+                    )
+                    .unwrap();
+                    s.hist = h;
+                    s.turn = 0;
+                    s.prev_tokens = shared_hist.token_count();
+                } else {
+                    s.prev_tokens = total_tokens;
+                    s.hist
+                        .append(
+                            &vec![
+                                30_000 + (round as u32) * 1000 + i as u32;
+                                (WARM_TURN_PAGES * PAGE_TOKENS) as usize
+                            ],
+                            &[],
+                        )
+                        .unwrap();
+                }
+
+                if (round * warm_sessions + i) % churn_every == 0 {
+                    cold_seq += 1;
+                    let (cold_hist, parent_id) = if scope == "after-system" {
+                        let mut h = shared_hist.clone();
+                        h.append(
+                            &vec![500_000 + cold_seq; (cold_pages * PAGE_TOKENS) as usize],
+                            &[],
+                        )
+                        .unwrap();
+                        let c_hit = cache.lookup(&h).unwrap();
+                        if let Some(id) = c_hit.checkpoint {
+                            cache.touch_hit(id, epoch).unwrap();
+                            cache.pin(id).unwrap();
+                            epoch += 1;
+                        }
+                        (h, c_hit.checkpoint)
+                    } else {
+                        let mut h = PrefixHistory::new([7; 32]);
+                        h.append(
+                            &vec![900_000 + cold_seq; (cold_pages * PAGE_TOKENS) as usize],
+                            &[],
+                        )
+                        .unwrap();
+                        (h, None)
+                    };
+                    let delta = if parent_id.is_some() {
+                        cold_pages as usize
+                    } else {
+                        (cold_hist.token_count() / u64::from(PAGE_TOKENS)) as usize
+                    };
+                    let (c_pages, c_snap) = alloc(
+                        &mut free_pages,
+                        &mut free_snaps,
+                        &mut cache,
+                        delta,
+                        1,
+                        &mut fence,
+                    );
+                    let _ = cache
+                        .publish_with_retention(
+                            &cold_hist,
+                            &proposal(parent_id, cold_hist.token_count(), &c_pages, c_snap, 0),
+                            RetentionRole::Endpoint,
+                            epoch,
+                        )
+                        .unwrap();
+                    if let Some(id) = parent_id {
+                        cache.unpin(id).unwrap();
+                    }
+                    epoch += 1;
+                }
+            }
+        }
+
+        let churn_pct = 100.0 / (churn_every as f64 + 1.0);
+        let full_hit_pct = 100.0 * full_hits as f64 / returning.max(1) as f64;
+        let retained_pct = 100.0 * reused_tok as f64 / expected_tok.max(1) as f64;
+        println!(
+            "| {warm_sessions} | C{} | {scope} | {churn_pct:.1}% | {pool_pages} | {returning} | {full_hits} | {full_hit_pct:.1}% | {expected_tok} | {reused_tok} | {retained_pct:.2}% | {} |",
+            warm_sessions * 4,
+            expected_tok.saturating_sub(reused_tok),
+        );
+        let _ = shared_id;
+    }
+}
