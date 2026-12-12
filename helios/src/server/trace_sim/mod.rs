@@ -1,0 +1,364 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+//! Deterministic CPU real-trace warm-rung predictor (`dp_ep_trace_sim`).
+//!
+//! Drives Helios's live `RequestScheduler`, `DpRouter`, `decide_dp_ep_wave`,
+//! `SplitDepthController`, and `DpEpSplitWorldController` on CPU against multi-turn
+//! agent trace workloads and calibrated hardware timing profiles.
+
+pub mod engine;
+pub mod input;
+pub mod metrics;
+pub mod timing;
+
+use std::io::Read;
+use std::path::PathBuf;
+
+use crate::Result;
+
+use engine::{run_simulation, SimConfig};
+use input::{prepare_workload, SimWorkload};
+use timing::{HardwareProfile, DEFAULT_HARDWARE_PROFILE, KNOWN_HARDWARE_PROFILES};
+
+fn usage() -> String {
+    format!(
+        "Usage: dp_ep_trace_sim --input <PATH|-> [OPTIONS]\n\
+         \n\
+         Options:\n\
+           --input <PATH|->                  Prepared SimWorkload JSON path (or '-' for stdin)\n\
+           --hardware-profile <NAME>         Profile ({profiles}) [default: {default}]\n\
+           --concurrency <N>                 Concurrent fleet client lanes [default: 512]\n\
+           --seconds <F>                     Measured window duration in simulated seconds [default: 90]\n\
+           --warm-turns <N>                  Warm turns per trace before measured window [default: 2]\n\
+           --warm-full-pool                  Replay every trace in the pool once to completion during warm pass\n\
+           --no-warm                         Skip warm pass (start measured window cold)\n\
+           --output-scale <F>                Scale factor for recorded turn output tokens [default: 1.0]\n\
+           --seed <U64>                      Deterministic RNG seed [default: 0]\n\
+           --max-concurrency-per-rank <N>    Override per-rank max_active capacity\n\
+           --kv-pages-per-rank <CSV>         Override per-rank KV page capacity (1 or W values)\n\
+           --snapshots-per-rank <N>          Override per-rank prefix snapshot slot capacity\n\
+           --no-split-spec                   Disable split W8/D7 speculative ladders\n\
+           --no-narrow                       Disable dual-catalog Narrow regime\n\
+           --no-coalesce                     Disable cold shared-head pioneer coalescing\n\
+           --json <PATH>                     Write JSON report to PATH instead of stdout\n\
+           -h, --help                        Print this help message",
+        profiles = KNOWN_HARDWARE_PROFILES.join(", "),
+        default = DEFAULT_HARDWARE_PROFILE,
+    )
+}
+
+/// CLI entry point for `dp_ep_trace_sim`.
+pub fn run_cli() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut input_path: Option<PathBuf> = None;
+    let mut hardware_profile = DEFAULT_HARDWARE_PROFILE.to_string();
+    let mut concurrency: usize = 512;
+    let mut window_seconds: f64 = 90.0;
+    let mut warm_turns_per_trace: usize = 2;
+    let mut warm_full_pool = false;
+    let mut skip_warm = false;
+    let mut output_scale: f64 = 1.0;
+    let mut seed: u64 = 0;
+    let mut max_active_per_rank_override: Option<usize> = None;
+    let mut kv_pages_override: Option<Vec<u32>> = None;
+    let mut snapshots_override: Option<u32> = None;
+    let mut enable_split_spec = true;
+    let mut enable_narrow = true;
+    let mut enable_coalesce = true;
+    let mut json_out: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return Ok(());
+            }
+            "--input" => {
+                i += 1;
+                let v = args.get(i).ok_or("--input requires a value")?;
+                input_path = Some(PathBuf::from(v));
+            }
+            "--hardware-profile" => {
+                i += 1;
+                hardware_profile = args
+                    .get(i)
+                    .ok_or("--hardware-profile requires a value")?
+                    .clone();
+            }
+            "--concurrency" => {
+                i += 1;
+                let v = args.get(i).ok_or("--concurrency requires a value")?;
+                concurrency = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --concurrency {v:?}"))?;
+            }
+            "--seconds" => {
+                i += 1;
+                let v = args.get(i).ok_or("--seconds requires a value")?;
+                window_seconds = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --seconds {v:?}"))?;
+            }
+            "--warm-turns" => {
+                i += 1;
+                let v = args.get(i).ok_or("--warm-turns requires a value")?;
+                warm_turns_per_trace = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --warm-turns {v:?}"))?;
+            }
+            "--warm-full-pool" => {
+                warm_full_pool = true;
+            }
+            "--no-warm" => {
+                skip_warm = true;
+            }
+            "--output-scale" => {
+                i += 1;
+                let v = args.get(i).ok_or("--output-scale requires a value")?;
+                output_scale = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --output-scale {v:?}"))?;
+            }
+            "--seed" => {
+                i += 1;
+                let v = args.get(i).ok_or("--seed requires a value")?;
+                seed = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --seed {v:?}"))?;
+            }
+            "--max-concurrency-per-rank" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--max-concurrency-per-rank requires a value")?;
+                max_active_per_rank_override = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --max-concurrency-per-rank {v:?}"))?,
+                );
+            }
+            "--kv-pages-per-rank" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--kv-pages-per-rank requires a value")?;
+                let mut pages = Vec::new();
+                for part in v.split(',') {
+                    let p = part
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid KV page count {part:?}"))?;
+                    pages.push(p);
+                }
+                kv_pages_override = Some(pages);
+            }
+            "--snapshots-per-rank" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--snapshots-per-rank requires a value")?;
+                snapshots_override = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("invalid --snapshots-per-rank {v:?}"))?,
+                );
+            }
+            "--no-split-spec" => {
+                enable_split_spec = false;
+            }
+            "--no-narrow" => {
+                enable_narrow = false;
+            }
+            "--no-coalesce" => {
+                enable_coalesce = false;
+            }
+            "--json" => {
+                i += 1;
+                let v = args.get(i).ok_or("--json requires a value")?;
+                json_out = Some(PathBuf::from(v));
+            }
+            other => {
+                return Err(format!("unknown argument {other:?}\n{}", usage()).into());
+            }
+        }
+        i += 1;
+    }
+
+    let input_path = input_path.ok_or_else(|| format!("missing --input\n{}", usage()))?;
+    if !output_scale.is_finite() || output_scale <= 0.0 {
+        return Err(format!("--output-scale must be finite and > 0 (got {output_scale})").into());
+    }
+
+    let profile = HardwareProfile::from_name(&hardware_profile)?;
+    let raw = if input_path.as_os_str() == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("reading workload from stdin: {e}"))?;
+        buf
+    } else {
+        std::fs::read_to_string(&input_path)
+            .map_err(|e| format!("reading {}: {e}", input_path.display()))?
+    };
+    let workload: SimWorkload =
+        serde_json::from_str(&raw).map_err(|e| format!("parsing workload JSON: {e}"))?;
+    let traces = prepare_workload(&workload, output_scale, profile.max_sequence_tokens);
+
+    let cfg = SimConfig {
+        concurrency,
+        window_seconds,
+        warm_turns_per_trace,
+        warm_full_pool,
+        skip_warm,
+        output_scale,
+        seed,
+        enable_split_spec,
+        enable_narrow,
+        enable_coalesce,
+        kv_pages_override,
+        snapshots_override,
+        max_active_per_rank_override,
+    };
+
+    let report = run_simulation(&traces, &profile, &cfg)?;
+    let json = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("serializing report JSON: {e}"))?;
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&path, format!("{json}\n"))
+            .map_err(|e| format!("writing {}: {e}", path.display()))?;
+    } else {
+        println!("{json}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::engine::{run_simulation, SimConfig};
+    use super::input::{prepare_workload, SimTrace, SimTurn, SimWorkload};
+    use super::timing::HardwareProfile;
+
+    fn synthetic_workload(num_traces: usize) -> SimWorkload {
+        let traces = (0..num_traces)
+            .map(|i| SimTrace {
+                id: format!("trace-{i:03}"),
+                source_session: format!("sess-{i:03}"),
+                replica_index: i / 16,
+                shared_head: true,
+                session_boundary: 2_048,
+                has_tools: true,
+                shared_prefix_key: None,
+                shared_prefix_tokens: 0,
+                turns: vec![
+                    SimTurn {
+                        turn_index: 0,
+                        prompt_tokens: 2_560 + (i % 4) * 128,
+                        output_tokens: 96,
+                        max_tokens: 1_024,
+                        think_ms: 0.0,
+                    },
+                    SimTurn {
+                        turn_index: 1,
+                        prompt_tokens: 3_072 + (i % 4) * 128,
+                        output_tokens: 112,
+                        max_tokens: 1_024,
+                        think_ms: 15.0,
+                    },
+                    SimTurn {
+                        turn_index: 2,
+                        prompt_tokens: 3_584 + (i % 4) * 128,
+                        output_tokens: 128,
+                        max_tokens: 1_024,
+                        think_ms: 15.0,
+                    },
+                ],
+            })
+            .collect();
+        SimWorkload {
+            page_tokens: 128,
+            shared_head_tokens: 2_048,
+            traces,
+        }
+    }
+
+    #[test]
+    fn dp_ep_trace_sim_runs_warm_and_window_deterministically_and_reuses_prefix_cache() {
+        let wl = synthetic_workload(32);
+        let profile = HardwareProfile::dsv41_export1f_240w();
+        let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
+        let cfg = SimConfig {
+            concurrency: 32,
+            window_seconds: 5.0,
+            warm_turns_per_trace: 2,
+            warm_full_pool: false,
+            skip_warm: false,
+            output_scale: 1.0,
+            seed: 42,
+            enable_split_spec: true,
+            enable_narrow: true,
+            enable_coalesce: true,
+            kv_pages_override: Some(vec![4_096; 4]),
+            snapshots_override: Some(512),
+            max_active_per_rank_override: Some(32),
+        };
+
+        let r1 = run_simulation(&traces, &profile, &cfg).expect("sim run 1");
+        let r2 = run_simulation(&traces, &profile, &cfg).expect("sim run 2");
+
+        assert!(r1.warm.turns > 0, "warm pass must execute turns");
+        assert!(r1.warm.cached_pct > 50.0, "expected shared-head prefix reuse in warm pass, got {:.1}%", r1.warm.cached_pct);
+        assert!(r1.window.output_tok_s > 0.0, "window throughput must be positive");
+        assert!(r1.window.turns_completed > 0, "window must complete turns");
+        assert_eq!(r1.window.output_tokens, r2.window.output_tokens, "must be bit-deterministic");
+        assert_eq!(r1.window.turns_completed, r2.window.turns_completed);
+        assert_eq!(
+            r1.window.output_tok_s.to_bits(),
+            r2.window.output_tok_s.to_bits(),
+            "output_tok_s must be identical across runs with same seed"
+        );
+    }
+
+    #[test]
+    fn dp_ep_trace_sim_450w_profile_beats_240w_profile_and_c1024_profile_builds_cleanly() {
+        let wl = synthetic_workload(64);
+        let p240 = HardwareProfile::dsv41_export1f_240w();
+        let p450 = HardwareProfile::dsv41_export1f_450w();
+        let traces = prepare_workload(&wl, 1.0, p240.max_sequence_tokens);
+        let cfg = SimConfig {
+            concurrency: 64,
+            window_seconds: 5.0,
+            warm_turns_per_trace: 1,
+            warm_full_pool: false,
+            skip_warm: false,
+            output_scale: 1.0,
+            seed: 7,
+            enable_split_spec: true,
+            enable_narrow: true,
+            enable_coalesce: true,
+            kv_pages_override: Some(vec![8_192; 4]),
+            snapshots_override: Some(512),
+            max_active_per_rank_override: Some(64),
+        };
+        let r240 = run_simulation(&traces, &p240, &cfg).expect("240w run");
+        let r450 = run_simulation(&traces, &p450, &cfg).expect("450w run");
+        assert!(
+            r450.window.output_tok_s > r240.window.output_tok_s * 1.4,
+            "450W ({:.1} tok/s) should significantly outperform 240W ({:.1} tok/s)",
+            r450.window.output_tok_s,
+            r240.window.output_tok_s
+        );
+
+        let p1024 = HardwareProfile::dsv41_c1024_240w();
+        let (_, cat1024) = p1024
+            .build_manifest_and_catalog(true, true)
+            .expect("C1024 catalog must validate");
+        assert!(cat1024.split_ladder(false, 256, 8, 7).is_some());
+        assert_eq!(cat1024.ep_hetero_recv_tokens, 12_288);
+    }
+}
