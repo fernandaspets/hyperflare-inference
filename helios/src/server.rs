@@ -24,6 +24,8 @@ pub use request::{PreparedRequest, prepare as prepare_request};
 mod runtime;
 mod split_speculative;
 mod stops;
+#[cfg(all(feature = "runtime-core", feature = "test-tools"))]
+pub mod trace_sim;
 mod websocket;
 #[cfg(feature = "runtime-core")]
 mod session;

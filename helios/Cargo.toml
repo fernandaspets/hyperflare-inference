@@ -123,6 +123,13 @@ test = false
 bench = false
 
 [[bin]]
+name = "dp_ep_trace_sim"
+path = "tests/tools/dp_ep_trace_sim.rs"
+required-features = ["runtime-core", "server", "test-tools"]
+test = false
+bench = false
+
+[[bin]]
 name = "test_deepseek4_images"
 path = "tests/tools/test_deepseek4_images.rs"
 required-features = ["server", "test-tools"]
