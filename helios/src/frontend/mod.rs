@@ -2420,6 +2420,13 @@ enum IncrementalDecoderBackend<'a> {
     },
 }
 
+/// Incremental UTF-8 token decoder backed either by [`vocabulary::ByteLevelDecoderTable`]
+/// (for pure `ByteLevel` decoders) or the generic `tokenizers::Tokenizer` stream decoder.
+///
+/// On the `ByteLevel` backend, decoding is strictly byte-concatenative and cannot produce
+/// the `DecodeStreamError::InvalidPrefix` or final-prefix mismatch errors that the generic
+/// backend may raise on non-monotonic decoders; `push` still returns an error if called
+/// after `finish`.
 pub struct IncrementalDecoder<'a> {
     backend: IncrementalDecoderBackend<'a>,
     skip_special_tokens: bool,
@@ -3888,6 +3895,113 @@ mod tests {
         assert!(meta_fe.byte_level_decoder().is_none());
         let none_fe = make_frontend(None);
         assert!(none_fe.byte_level_decoder().is_none());
+    }
+
+    #[test]
+    fn byte_level_decoder_matches_reference_for_normalized_added_and_special_tokens() {
+        use tokenizers::AddedToken;
+        use tokenizers::decoders::{DecoderWrapper, byte_level::ByteLevel as ByteLevelDecoder};
+        use tokenizers::models::bpe::{BPE, Vocab};
+        use tokenizers::normalizers::{ByteLevel as ByteLevelNormalizer, Lowercase, Sequence as NormSeq};
+
+        let build = |normalizer: tokenizers::NormalizerWrapper| -> (Frontend, Vec<u32>) {
+            let mut vocab: Vocab = Vocab::new();
+            vocab.insert("hello".to_owned(), 0);
+            vocab.insert("Ġworld".to_owned(), 1);
+            let mut tokenizer =
+                Tokenizer::new(BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap());
+            tokenizer.with_normalizer(Some(normalizer)).unwrap();
+            tokenizer.with_decoder(Some(DecoderWrapper::ByteLevel(ByteLevelDecoder::default())));
+            tokenizer
+                .add_tokens([
+                    AddedToken::from("café", false).normalized(true),
+                    AddedToken::from("Ġ", false).normalized(true),
+                    AddedToken::from("raw_unnorm", false).normalized(false),
+                ])
+                .unwrap();
+            tokenizer
+                .add_special_tokens([
+                    AddedToken::from("CAFÉ_SPEC", true).normalized(true),
+                    AddedToken::from("<|eos|>", true).normalized(false),
+                ])
+                .unwrap();
+            let ids: Vec<u32> = (0..=6).collect();
+            let frontend = Frontend {
+                prompt_encoder: PromptEncoder::Jinja,
+                image_placeholder_token_id: None,
+                ordinary_tokenizer: tokenizer.clone(),
+                controls: Default::default(),
+                spelled_image_placeholder: None,
+                template_encoding: TemplateEncoding::Text,
+                tokenizer,
+                template: None,
+                template_source: String::new(),
+                bos_token_id: None,
+                vocabulary_bytes: Default::default(),
+                byte_level_decoder: Default::default(),
+                effort_levels: Default::default(),
+                inline_system_messages: Default::default(),
+                defaults: Map::new(),
+                encode_threads: EncodeThreadBudget::new(1),
+            };
+            (frontend, ids)
+        };
+
+        for normalizer in [
+            tokenizers::NormalizerWrapper::ByteLevel(ByteLevelNormalizer::default()),
+            tokenizers::NormalizerWrapper::Sequence(NormSeq::new(vec![
+                Lowercase.into(),
+                ByteLevelNormalizer::default().into(),
+            ])),
+        ] {
+            let (frontend, ids) = build(normalizer);
+            assert!(
+                frontend.byte_level_decoder().is_some(),
+                "pure ByteLevel decoder with normalizer must engage fast table"
+            );
+            for skip_special in [false, true] {
+                // Single-ID exact parity (specifically catches normalized `café`, `Ġ`, and
+                // normalized special token `CAFÉ_SPEC`).
+                for &id in &ids {
+                    let ref_single = frontend.tokenizer.decode(&[id], skip_special).unwrap();
+                    let fast_single = frontend.decode(&[id], skip_special).unwrap();
+                    assert_eq!(
+                        fast_single, ref_single,
+                        "single-id mismatch for id={id} skip_special={skip_special}"
+                    );
+                }
+                // Full batch + incremental parity.
+                let ref_batch = frontend.tokenizer.decode(&ids, skip_special).unwrap();
+                let fast_batch = frontend.decode(&ids, skip_special).unwrap();
+                assert_eq!(fast_batch, ref_batch, "batch mismatch skip={skip_special}");
+
+                let mut fast = frontend.incremental_decoder(skip_special);
+                let mut ref_dec = IncrementalDecoder {
+                    backend: IncrementalDecoderBackend::Tokenizer {
+                        tokenizer: &frontend.tokenizer,
+                        ids: Vec::new(),
+                        prefix: String::new(),
+                        prefix_index: 0,
+                    },
+                    skip_special_tokens: skip_special,
+                    finished: false,
+                };
+                for &id in &ids {
+                    assert_eq!(
+                        fast.push(&[id]).unwrap(),
+                        ref_dec.push(&[id]).unwrap(),
+                        "incremental push mismatch id={id} skip={skip_special}"
+                    );
+                    #[cfg(feature = "server")]
+                    assert_eq!(
+                        fast.pending_text().unwrap(),
+                        ref_dec.pending_text().unwrap(),
+                        "pending_text mismatch id={id} skip={skip_special}"
+                    );
+                }
+                assert_eq!(fast.finish().unwrap(), ref_dec.finish().unwrap());
+            }
+        }
     }
 
     #[test]

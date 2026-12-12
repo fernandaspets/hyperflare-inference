@@ -56,7 +56,13 @@ impl ByteLevelDecoderTable {
             by_id[id as usize] = Some(token);
         }
         for (&id, added_tok) in added_decoder {
-            by_id[id as usize] = Some(added_tok.content.clone());
+            // Mirror `tokenizers::Tokenizer::decode`: resolve added tokens through
+            // `simple_id_to_token` so `normalized: true` added tokens use their cached
+            // normalized text for both GPT-2 byte decoding and `is_special_token` checks.
+            let resolved = added
+                .simple_id_to_token(id)
+                .unwrap_or_else(|| added_tok.content.clone());
+            by_id[id as usize] = Some(resolved);
         }
         let char_to_byte = build_byte_level_reverse_lut();
         let mut bytes = Vec::with_capacity(table_len.saturating_mul(6));
