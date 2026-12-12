@@ -7,13 +7,18 @@
 //! Native JSON-schema and llguidance Lark constraints over exact tokenizer bytes.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use llguidance::api::{GrammarWithLexer, ParserLimits, TopLevelGrammar};
 use llguidance::toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use llguidance::{Matcher, ParserFactory, token_bytes_from_tokenizer_json};
 use serde_json::Value;
 use tokenizers::Tokenizer;
+use twox_hash::XxHash3_64;
 
 use crate::{AdmissionError, Error, Failure, Result};
 
@@ -23,6 +28,127 @@ pub(crate) mod strict;
 const MAX_GRAMMAR_BYTES: usize = 262_144;
 const MAX_SCHEMA_NODES: usize = 8_192;
 const MAX_SCHEMA_DEPTH: usize = 64;
+const REQUEST_GRAMMAR_CACHE_CAP: usize = 256;
+const TEXT_GRAMMAR_CACHE_CAP: usize = 512;
+const MAX_CACHED_GRAMMAR_KEY_BYTES: usize = MAX_GRAMMAR_BYTES * 4;
+const MAX_REQUEST_CACHE_KEY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TEXT_CACHE_KEY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone)]
+struct GrammarCacheKey {
+    hash: u64,
+    bytes: Arc<[u8]>,
+}
+
+impl GrammarCacheKey {
+    fn from_grammar(grammar: &TopLevelGrammar) -> Option<Self> {
+        let bytes = serde_json::to_vec(grammar).ok()?;
+        if bytes.len() > MAX_CACHED_GRAMMAR_KEY_BYTES {
+            return None;
+        }
+        let hash = XxHash3_64::oneshot(&bytes);
+        Some(Self {
+            hash,
+            bytes: Arc::from(bytes),
+        })
+    }
+}
+
+impl PartialEq for GrammarCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.bytes.as_ref() == other.bytes.as_ref()
+    }
+}
+
+impl Eq for GrammarCacheKey {}
+
+impl Hash for GrammarCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
+    }
+}
+
+struct LruEntry<V> {
+    value: V,
+    last_used: u64,
+}
+
+struct BoundedGrammarLru<V> {
+    cap: usize,
+    max_key_bytes: usize,
+    key_bytes: usize,
+    clock: u64,
+    entries: HashMap<GrammarCacheKey, LruEntry<V>>,
+}
+
+impl<V: Clone> BoundedGrammarLru<V> {
+    fn new(cap: usize, max_key_bytes: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            max_key_bytes,
+            key_bytes: 0,
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, key: &GrammarCacheKey) -> Option<V> {
+        let now = self.tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = now;
+        Some(entry.value.clone())
+    }
+
+    fn insert(&mut self, key: GrammarCacheKey, value: V) {
+        let key_len = key.bytes.len();
+        if key_len > self.max_key_bytes {
+            return;
+        }
+        let now = self.tick();
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.last_used = now;
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.cap
+                || self.key_bytes.saturating_add(key_len) > self.max_key_bytes)
+        {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if self.entries.remove(&victim).is_some() {
+                self.key_bytes = self.key_bytes.saturating_sub(victim.bytes.len());
+            }
+        }
+        self.key_bytes = self.key_bytes.saturating_add(key_len);
+        self.entries.insert(
+            key,
+            LruEntry {
+                value,
+                last_used: now,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct GrammarCacheStats {
+    request_hits: AtomicU64,
+    request_misses: AtomicU64,
+    text_hits: AtomicU64,
+    text_misses: AtomicU64,
+}
 
 /// Assistant recipient framing and the registered tool recipient names.
 pub struct RecipientEnvelope {
@@ -79,6 +205,10 @@ pub struct GrammarCompiler {
     eos_ids: Arc<[u32]>,
     delimiters: Arc<[(u32, String)]>,
     special_tokens: Vec<(u32, String)>,
+    request_cache: Mutex<BoundedGrammarLru<Arc<RequestGrammar>>>,
+    text_cache: Mutex<BoundedGrammarLru<Arc<Matcher>>>,
+    #[cfg(test)]
+    cache_stats: GrammarCacheStats,
 }
 
 impl GrammarCompiler {
@@ -187,6 +317,16 @@ impl GrammarCompiler {
             special_tokens,
             eos_ids: eos_ids.into(),
             delimiters: delimiters.into(),
+            request_cache: Mutex::new(BoundedGrammarLru::new(
+                REQUEST_GRAMMAR_CACHE_CAP,
+                MAX_REQUEST_CACHE_KEY_BYTES,
+            )),
+            text_cache: Mutex::new(BoundedGrammarLru::new(
+                TEXT_GRAMMAR_CACHE_CAP,
+                MAX_TEXT_CACHE_KEY_BYTES,
+            )),
+            #[cfg(test)]
+            cache_stats: GrammarCacheStats::default(),
         })
     }
 
@@ -564,13 +704,16 @@ impl GrammarCompiler {
         self.compile_text_grammar(grammar, "custom tool grammar")
     }
 
-    fn compile_text_grammar(
+    fn compile_text_grammar_uncached(
         &self,
         grammar: TopLevelGrammar,
         description: &'static str,
     ) -> Result<TextGrammar> {
         let parser = self.factory.create_parser(grammar).map_err(|e| {
-            Error::admission(AdmissionError::Grammar, format!("invalid {description}: {e:#}"))
+            Error::admission(
+                AdmissionError::Grammar,
+                format!("invalid {description}: {e:#}"),
+            )
         })?;
         let mut matcher = Matcher::new(Ok(parser));
         let warnings = matcher.grammar_warnings();
@@ -583,10 +726,51 @@ impl GrammarCompiler {
                 ),
             ));
         }
-        Ok(TextGrammar { matcher, description })
+        Ok(TextGrammar {
+            matcher,
+            description,
+        })
     }
 
-    fn compile(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
+    fn compile_text_grammar(
+        &self,
+        grammar: TopLevelGrammar,
+        description: &'static str,
+    ) -> Result<TextGrammar> {
+        let key = GrammarCacheKey::from_grammar(&grammar);
+        if let Some(ref key) = key {
+            let hit = self
+                .text_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(key);
+            if let Some(template) = hit {
+                #[cfg(test)]
+                self.cache_stats.text_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(TextGrammar {
+                    matcher: template.deep_clone(),
+                    description,
+                });
+            }
+        }
+        #[cfg(test)]
+        self.cache_stats.text_misses.fetch_add(1, Ordering::Relaxed);
+        let compiled = self.compile_text_grammar_uncached(grammar, description)?;
+        if let Some(key) = key {
+            let template = Arc::new(compiled.matcher);
+            self.text_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key, Arc::clone(&template));
+            return Ok(TextGrammar {
+                matcher: template.deep_clone(),
+                description,
+            });
+        }
+        Ok(compiled)
+    }
+
+    fn compile_uncached(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
         let parser = self.factory.create_parser(grammar).map_err(|error| {
             Error::Admission(AdmissionError::Grammar(Failure::boxed(
                 format!("invalid grammar: {error:#}"),
@@ -616,6 +800,48 @@ impl GrammarCompiler {
         };
         request.refresh_mask()?;
         Ok(request)
+    }
+
+    fn compile(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
+        let key = GrammarCacheKey::from_grammar(&grammar);
+        if let Some(ref key) = key {
+            let hit = self
+                .request_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(key);
+            if let Some(template) = hit {
+                #[cfg(test)]
+                self.cache_stats
+                    .request_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(template.deep_clone());
+            }
+        }
+        #[cfg(test)]
+        self.cache_stats
+            .request_misses
+            .fetch_add(1, Ordering::Relaxed);
+        let request = self.compile_uncached(grammar)?;
+        if let Some(key) = key {
+            let template = Arc::new(request);
+            self.request_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key, Arc::clone(&template));
+            return Ok(template.deep_clone());
+        }
+        Ok(request)
+    }
+
+    #[cfg(test)]
+    fn cache_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.cache_stats.request_hits.load(Ordering::Relaxed),
+            self.cache_stats.request_misses.load(Ordering::Relaxed),
+            self.cache_stats.text_hits.load(Ordering::Relaxed),
+            self.cache_stats.text_misses.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -2183,6 +2409,306 @@ pub(crate) mod tests {
         assert_eq!(valid_eos, 1);
         assert_eq!(&eos_packed[..words], grammar.mask());
         assert!(eos_packed[words..].iter().all(|&w| w == -1));
+    }
+
+    #[test]
+    fn compiled_grammar_lru_cache_hits_bit_exact_and_isolates_concurrent_requests() {
+        let compiler =
+            Arc::new(GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap());
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "action": {"enum": ["read", "write", "search"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 64},
+                "path": {"type": "string", "minLength": 1, "maxLength": 32}
+            },
+            "required": ["action", "limit", "path"],
+            "additionalProperties": false
+        });
+
+        // 1. Cold miss followed by warm hit yields bit-identical initial mask and
+        //    identical token-by-token masks across full generation vs uncached compilation.
+        let mut uncached = compiler
+            .compile_uncached(TopLevelGrammar::from_json_schema(schema.clone()))
+            .unwrap();
+        let mut first = compiler.compile_json_schema(&schema).unwrap();
+        let mut second = compiler.compile_json_schema(&schema).unwrap();
+        assert_eq!(compiler.cache_stats(), (1, 1, 0, 0));
+        assert_eq!(first.mask(), uncached.mask());
+        assert_eq!(second.mask(), uncached.mask());
+
+        let valid_payload = br#"{"action":"search","limit":12,"path":"src/main.rs"}"#;
+        for &byte in valid_payload {
+            let tok = u32::from(byte);
+            uncached.advance(tok).unwrap();
+            first.advance(tok).unwrap();
+            second.advance(tok).unwrap();
+            assert_eq!(first.mask(), uncached.mask());
+            assert_eq!(second.mask(), uncached.mask());
+            assert_eq!(first.is_accepting(), uncached.is_accepting());
+            assert_eq!(second.is_accepting(), uncached.is_accepting());
+        }
+        uncached.advance(256).unwrap();
+        first.advance(256).unwrap();
+        second.advance(256).unwrap();
+        assert!(first.is_stopped() && second.is_stopped() && uncached.is_stopped());
+
+        // 2. TextGrammar cache hits and preserves exact validation across repeated calls.
+        let t1 = compiler.compile_json_schema_text(&schema).unwrap();
+        let t2 = compiler.compile_json_schema_text(&schema).unwrap();
+        assert_eq!(compiler.cache_stats(), (1, 1, 1, 1));
+        assert!(t1.validate(std::str::from_utf8(valid_payload).unwrap()).is_ok());
+        assert!(t2.validate(std::str::from_utf8(valid_payload).unwrap()).is_ok());
+        assert!(t2.validate(r#"{"action":"delete","limit":1,"path":"x"}"#).is_err());
+
+        // 3. Invalid grammars never poison or enter the cache.
+        let bad_lark = "start: missing_symbol";
+        assert!(compiler.compile_lark(bad_lark).is_err());
+        assert!(compiler.compile_lark(bad_lark).is_err());
+        assert_eq!(compiler.cache_stats(), (1, 3, 1, 1));
+
+        // 4. Multi-threaded isolation: one thread intentionally poisons its RequestGrammar
+        //    with a forbidden token while siblings advance cleanly through distinct paths.
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let comp = Arc::clone(&compiler);
+            let sch = schema.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut g = comp.compile_json_schema(&sch).unwrap();
+                if tid == 0 {
+                    assert!(g.advance(b'[' as u32).is_err());
+                    assert!(g.mask().iter().all(|&w| w == 0));
+                    return;
+                }
+                let action = match tid % 3 {
+                    0 => "read",
+                    1 => "write",
+                    _ => "search",
+                };
+                let body = format!(
+                    r#"{{"action":"{action}","limit":{},"path":"f{tid}.rs"}}"#,
+                    tid + 1
+                );
+                for &b in body.as_bytes() {
+                    g.advance(u32::from(b)).unwrap();
+                }
+                g.advance(256).unwrap();
+                assert!(g.is_stopped());
+
+                let tg = comp.compile_json_schema_text(&sch).unwrap();
+                assert!(tg.validate(&body).is_ok());
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Subsequent compile after thread 0 poisoned its clone must still succeed cleanly.
+        let mut after = compiler.compile_json_schema(&schema).unwrap();
+        assert_eq!(after.mask(), compiler.compile_uncached(TopLevelGrammar::from_json_schema(schema)).unwrap().mask());
+        for &b in valid_payload {
+            after.advance(u32::from(b)).unwrap();
+        }
+        after.advance(256).unwrap();
+        assert!(after.is_stopped());
+        assert_eq!(compiler.cache_stats(), (10, 3, 8, 1));
+    }
+
+    #[test]
+    fn bounded_grammar_lru_evicts_least_recently_used_and_enforces_byte_budget() {
+        let mk_key = |tag: &str, pad: usize| GrammarCacheKey {
+            hash: XxHash3_64::oneshot(tag.as_bytes()),
+            bytes: Arc::from(format!("{tag}:{}", "x".repeat(pad)).into_bytes()),
+        };
+
+        // Entry-count LRU eviction: touching k1 promotes it ahead of k2.
+        let mut lru = BoundedGrammarLru::new(2, 1024);
+        let k1 = mk_key("k1", 4);
+        let k2 = mk_key("k2", 4);
+        let k3 = mk_key("k3", 4);
+        lru.insert(k1.clone(), 1usize);
+        lru.insert(k2.clone(), 2usize);
+        assert_eq!(lru.get(&k1), Some(1));
+        lru.insert(k3.clone(), 3usize);
+        assert_eq!(lru.get(&k1), Some(1), "MRU k1 must survive eviction");
+        assert_eq!(lru.get(&k2), None, "LRU k2 must be evicted");
+        assert_eq!(lru.get(&k3), Some(3));
+
+        // Duplicate insert must not double-count key_bytes.
+        let before_bytes = lru.key_bytes;
+        lru.insert(k3.clone(), 3usize);
+        assert_eq!(lru.key_bytes, before_bytes);
+
+        // Byte-budget eviction + oversized-key bypass.
+        let mut tight = BoundedGrammarLru::new(16, 40);
+        let a = mk_key("a", 16); // 18 B
+        let b = mk_key("b", 16); // 18 B (total 36 <= 40)
+        let c = mk_key("c", 16); // 18 B (must evict a)
+        let huge = mk_key("huge", 64); // 69 B > 40 -> skipped cleanly
+        tight.insert(a.clone(), 10usize);
+        tight.insert(b.clone(), 20usize);
+        assert_eq!(tight.key_bytes, a.bytes.len() + b.bytes.len());
+        tight.insert(c.clone(), 30usize);
+        assert!(tight.key_bytes <= 40);
+        assert_eq!(tight.get(&a), None);
+        assert_eq!(tight.get(&b), Some(20));
+        assert_eq!(tight.get(&c), Some(30));
+        let bytes_before_huge = tight.key_bytes;
+        tight.insert(huge.clone(), 99usize);
+        assert_eq!(tight.get(&huge), None);
+        assert_eq!(tight.key_bytes, bytes_before_huge);
+
+        // Oversized TopLevelGrammar key (> MAX_CACHED_GRAMMAR_KEY_BYTES) bypasses cache key.
+        let huge_grammar =
+            TopLevelGrammar::from_lark("a".repeat(MAX_CACHED_GRAMMAR_KEY_BYTES + 16));
+        assert!(GrammarCacheKey::from_grammar(&huge_grammar).is_none());
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for 129,280-vocab multi-tool GrammarCompiler LRU cache"]
+    fn bench_grammar_compiler_lru_129k_vocab_agent_tools() {
+        // Build a synthetic 129,280-vocab ByteLevel tokenizer matching DeepSeek-V4.1-Flash's
+        // vocabulary geometry (256 byte tokens + 129,022 subword tokens + 2 special EOS tokens).
+        let mut vocab = serde_json::Map::with_capacity(129_278);
+        let mut extra = 256u32;
+        for byte in 0..=255_u32 {
+            let mapped = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+                byte
+            } else {
+                extra += 1;
+                extra - 1
+            };
+            vocab.insert(char::from_u32(mapped).unwrap().to_string(), json!(byte));
+        }
+        for id in 256..129_278u32 {
+            vocab.insert(format!("t{id}"), json!(id));
+        }
+        let added_tokens = vec![
+            json!({"id":129_278,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}),
+            json!({"id":129_279,"content":"<end>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}),
+        ];
+        let tok_json = json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": added_tokens,
+            "normalizer": null,
+            "pre_tokenizer": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "post_processor": null,
+            "decoder": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "model": {"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"vocab":vocab,"merges":[]}
+        });
+        let tokenizer = Tokenizer::from_bytes(tok_json.to_string()).unwrap();
+        let compiler =
+            GrammarCompiler::new(&tokenizer, 129_280, &[129_278, 129_279], &[]).unwrap();
+
+        // 11 realistic coding-agent tool schemas (matching real-01..82 Head #0 toolset count).
+        let tool_schemas: Vec<Value> = (0..11)
+            .map(|i| {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "mode": {"enum": ["read", "edit", "search", "exec"]},
+                        "start_line": {"type": "integer", "minimum": 1, "maximum": 100000},
+                        "end_line": {"type": "integer", "minimum": 1, "maximum": 100000},
+                        "query": {"type": "string", "maxLength": 512},
+                        "tool_slot": {"const": i}
+                    },
+                    "required": ["path", "mode", "tool_slot"],
+                    "additionalProperties": false
+                })
+            })
+            .collect();
+
+        let composite_schema = json!({
+            "type": "object",
+            "properties": {
+                "thought": {"type": "string", "maxLength": 256},
+                "tool": {"enum": ["read_file","edit_file","write_file","run_cmd","grep","find","git_status","git_diff","test","lint","web_search"]},
+                "args": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "line": {"type": "integer", "minimum": 1, "maximum": 100000},
+                        "pattern": {"type": "string", "maxLength": 256},
+                        "recursive": {"type": "boolean"}
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["tool", "args"],
+            "additionalProperties": false
+        });
+
+        let iters = 100usize;
+        // Warm cache once before measuring warm steady-state admission.
+        let _ = compiler.compile_json_schema(&composite_schema).unwrap();
+        for s in &tool_schemas {
+            let _ = compiler.compile_json_schema_text(s).unwrap();
+        }
+
+        // Baseline: uncached fresh compile (11 TextGrammar validators + 1 RequestGrammar + 129k mask).
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            for s in &tool_schemas {
+                let g = compiler
+                    .compile_text_grammar_uncached(
+                        TopLevelGrammar::from_json_schema(s.clone()),
+                        "strict tool JSON schema",
+                    )
+                    .unwrap();
+                std::hint::black_box(g);
+            }
+            let r = compiler
+                .compile_uncached(TopLevelGrammar::from_json_schema(composite_schema.clone()))
+                .unwrap();
+            std::hint::black_box(r);
+        }
+        let uncached_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // Cached: GrammarCompiler LRU cache (deep_clone template + cached 129k initial mask).
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            for s in &tool_schemas {
+                let g = compiler.compile_json_schema_text(s).unwrap();
+                std::hint::black_box(g);
+            }
+            let r = compiler.compile_json_schema(&composite_schema).unwrap();
+            std::hint::black_box(r);
+        }
+        let cached_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // Also benchmark RequestGrammar-only (structured output admission) separately.
+        let t2 = std::time::Instant::now();
+        for _ in 0..iters {
+            let r = compiler
+                .compile_uncached(TopLevelGrammar::from_json_schema(composite_schema.clone()))
+                .unwrap();
+            std::hint::black_box(r);
+        }
+        let req_uncached_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        let t3 = std::time::Instant::now();
+        for _ in 0..iters {
+            let r = compiler.compile_json_schema(&composite_schema).unwrap();
+            std::hint::black_box(r);
+        }
+        let req_cached_ms = t3.elapsed().as_secs_f64() * 1e3;
+
+        let (rh, rm, th, tm) = compiler.cache_stats();
+        eprintln!(
+            "BENCH_129K_11TOOL: iters={iters} uncached={:.3}ms ({:.3}ms/req) cached={:.3}ms ({:.3}ms/req) speedup={:.2}x | req_only: uncached={:.3}ms ({:.3}ms/req) cached={:.3}ms ({:.3}ms/req) speedup={:.2}x | stats=(rh={rh},rm={rm},th={th},tm={tm})",
+            uncached_ms,
+            uncached_ms / iters as f64,
+            cached_ms,
+            cached_ms / iters as f64,
+            uncached_ms / cached_ms.max(1e-6),
+            req_uncached_ms,
+            req_uncached_ms / iters as f64,
+            req_cached_ms,
+            req_cached_ms / iters as f64,
+            req_uncached_ms / req_cached_ms.max(1e-6),
+        );
+        assert!(cached_ms < uncached_ms);
     }
 }
 
