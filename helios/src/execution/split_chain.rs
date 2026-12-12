@@ -176,10 +176,14 @@ impl SplitChainTracker {
     }
 }
 
-/// Resolves the unique phase-2 plan for a Wide split ladder when either only one verifier
-/// exists or pre-wave active decode lane counts exclude every narrower rung
-/// (`packed_token_capacity < max_active_lanes`), using the exact heterogeneous/homogeneous
-/// idle-partner rule enforced by `DpEpCoordinator::agree_split_verify_causal`.
+/// Resolves a single-candidate chained phase-2 plan when only one verifier rung covers the
+/// fleet's active decode lanes (`packed_token_capacity >= max_active_lanes`), using the exact
+/// heterogeneous/homogeneous idle-partner rule enforced by `DpEpCoordinator::agree_split_verify_causal`.
+///
+/// Applying the unique covering rung to every active rank is coverage-safe (`plan_is_chain_safe`)
+/// and preserves emitted tokens because Phase 1 plans proposal lanes at `max_packed`, while
+/// unlocking wave-1 chaining without waiting for 3-wave warmup on ladders where narrow rungs
+/// cannot cover `max_active_lanes`.
 pub(crate) fn resolve_single_candidate_plan(
     catalog: &DpEpCatalog,
     ladder: &DpEpSplitLadder,

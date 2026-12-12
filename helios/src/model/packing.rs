@@ -1605,7 +1605,15 @@ fn stage_packed_grammar_row(
     row_bytes: usize,
     active: &[i32],
 ) {
-    let active_len = active.len();
+    debug_assert!(active.len() <= row_words);
+    debug_assert_eq!(row_bytes, row_words * size_of::<i32>());
+    let active_len = active.len().min(row_words);
+    let active = &active[..active_len];
+    if let PackedGrammarResident::Words { bits, .. } = resident
+        && bits.len() != row_words
+    {
+        *resident = PackedGrammarResident::Unknown;
+    }
     match resident {
         PackedGrammarResident::Unknown => {
             let Some((_, hi)) = non_ones_word_span(active) else {
@@ -2039,10 +2047,155 @@ mod unconstrained_mask_cache_tests {
                 leg_mib / new_mib.max(1e-6),
                 leg_ms / new_ms.max(1e-6),
             );
-            assert!(
-                diff_bytes * 4 < legacy_bytes,
-                "[{label}] resident diffing must cut staged H2D bytes by >4x (legacy={legacy_bytes}, diff={diff_bytes})"
+            // Verify the final round's staged resident-diff uploads produce the exact same
+            // simulated device buffer as the full-row legacy upload.
+            let mut sim_device_diff = vec![0xffu8; batch * row_bytes];
+            let mut sim_device_legacy = vec![0xffu8; batch * row_bytes];
+            // Replay all rounds' diff uploads from a fresh all-ones initial state on round 0..rounds.
+            let mut replay_res = vec![PackedGrammarResident::AllOnes; batch];
+            let mut replay_free = Vec::new();
+            let mut replay_staging = UploadBatch::default();
+            for r in 0..rounds {
+                replay_staging.clear();
+                for row in 0..constrained_lanes {
+                    let valid_pos = if row % 3 == 0 { 1 } else if row % 3 == 1 { 2 } else { 4 };
+                    let len = valid_pos * mask_words;
+                    let fill_val = if row % 2 == 0 {
+                        0x5555_5555
+                    } else {
+                        (0x1111_0000 + r as i32) | 1
+                    };
+                    let active_slice = vec![fill_val; len];
+                    stage_packed_grammar_row(
+                        &mut replay_staging,
+                        &mut replay_res[row],
+                        &mut replay_free,
+                        row * row_bytes,
+                        row_words,
+                        row_bytes,
+                        &active_slice,
+                    );
+                    if r + 1 == rounds {
+                        let mut full = vec![-1i32; row_words];
+                        full[..len].fill(fill_val);
+                        for (w, &val) in full.iter().enumerate() {
+                            let off = row * row_bytes + w * 4;
+                            sim_device_legacy[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                }
+                for up in replay_staging.uploads() {
+                    sim_device_diff[up.offset..up.offset + up.bytes.len()]
+                        .copy_from_slice(&up.bytes);
+                }
+            }
+            assert_eq!(
+                sim_device_diff, sim_device_legacy,
+                "[{label}] simulated device packed_grammar_mask diverged from full-row reference"
             );
+            assert!(
+                diff_bytes * 8 < legacy_bytes,
+                "[{label}] resident diffing must cut staged H2D bytes by >8x (legacy={legacy_bytes}, diff={diff_bytes})"
+            );
+        }
+    }
+
+    #[test]
+    fn packed_grammar_resident_diff_randomized_device_replay_matches_reference() {
+        use super::{
+            PackedGrammarResident, neutralize_packed_grammar_row, stage_packed_grammar_row,
+        };
+        use crate::model::inputs::UploadBatch;
+
+        let width = 8usize;
+        let mask_words = 19usize; // non-power-of-two vocab words stressing tail & word boundaries
+        let row_words = width * mask_words;
+        let row_bytes = row_words * size_of::<i32>();
+        let rows = 4usize;
+
+        for seed in 1u64..=6 {
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xd1b5_4a32_d192_ed03;
+            let mut next_u64 = || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+
+            let mut resident = vec![PackedGrammarResident::Unknown; rows];
+            let mut free_vecs = Vec::new();
+            let mut staging = UploadBatch::default();
+            let mut device = vec![0x00u8; rows * row_bytes];
+            let mut reference = vec![0x00u8; rows * row_bytes];
+
+            for round in 0..300usize {
+                staging.clear();
+                // Periodically simulate error-path cache invalidation (`Unknown`).
+                if round % 53 == 27 {
+                    for slot in &mut resident {
+                        *slot = PackedGrammarResident::Unknown;
+                    }
+                }
+                for row in 0..rows {
+                    let mode = next_u64() % 6;
+                    let base_off = row * row_bytes;
+                    if mode == 0 {
+                        // Neutralize unconstrained row.
+                        neutralize_packed_grammar_row(
+                            &mut staging,
+                            &mut resident[row],
+                            &mut free_vecs,
+                            base_off,
+                            row_bytes,
+                        );
+                        reference[base_off..base_off + row_bytes].fill(0xff);
+                    } else {
+                        let active_positions = ((next_u64() as usize) % width) + 1;
+                        let active_len = active_positions * mask_words;
+                        let mut active = vec![-1i32; active_len];
+                        if mode != 1 {
+                            // Mix full random words, sparse single-word edits, and partial all-ones tails.
+                            let non_ones_positions = ((next_u64() as usize) % active_positions) + 1;
+                            for p in 0..non_ones_positions {
+                                if mode == 2 {
+                                    let idx = p * mask_words + ((next_u64() as usize) % mask_words);
+                                    active[idx] = (next_u64() as i32) & !1;
+                                } else {
+                                    for w in 0..mask_words {
+                                        active[p * mask_words + w] = if (next_u64() & 3) == 0 {
+                                            -1
+                                        } else {
+                                            next_u64() as i32
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        stage_packed_grammar_row(
+                            &mut staging,
+                            &mut resident[row],
+                            &mut free_vecs,
+                            base_off,
+                            row_words,
+                            row_bytes,
+                            &active,
+                        );
+                        for w in 0..row_words {
+                            let val = if w < active_len { active[w] } else { -1i32 };
+                            let off = base_off + w * 4;
+                            reference[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                }
+                for up in staging.uploads() {
+                    assert_eq!(up.buffer, "packed_grammar_mask");
+                    device[up.offset..up.offset + up.bytes.len()].copy_from_slice(&up.bytes);
+                }
+                assert_eq!(
+                    device, reference,
+                    "seed={seed} round={round}: replayed packed_grammar_mask diverged from full-row reference"
+                );
+            }
         }
     }
 }
