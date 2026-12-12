@@ -2172,13 +2172,17 @@ fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut S
 enum NarrowAdmitOutcome {
     Admitted { owned_cache_delta: (u64, u64, u64) },
     CapacityDeferred,
+    PrefixDeferred,
     Rejected,
     EscalateToWide { deepest_ranks: Vec<usize> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NarrowRetryOutcome {
-    Completed { hit_capacity: bool },
+    Completed {
+        hit_capacity: bool,
+        has_blocked_prefix: bool,
+    },
     EscalateToWide { deepest_ranks: Vec<usize> },
 }
 
@@ -3587,6 +3591,12 @@ impl<'a> Worker<'a> {
         }
         self.parked.retain(|(incoming, _)| !incoming.shadow_replica);
         self.pending.retain(|incoming| !incoming.shadow_replica);
+        for (incoming, _) in &mut self.parked {
+            incoming.blocked = None;
+        }
+        for incoming in &mut self.pending {
+            incoming.blocked = None;
+        }
 
         let speculative = !self.config.speculative_widths.is_empty();
         let mut recovered = Vec::new();
@@ -3723,9 +3733,47 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    /// Returns `true` when `self.parked` is non-empty or `self.pending` contains any request
+    /// deferred for capacity rather than waiting on an in-flight Narrow prefix leader.
+    fn has_narrow_capacity_deferred(&self) -> bool {
+        !self.parked.is_empty()
+            || self
+                .pending
+                .iter()
+                .any(|incoming| !matches!(incoming.blocked, Some(AdmissionBlock::InFlightPrefix { .. })))
+    }
+
+    /// Returns `true` when `self.parked` is empty and at least one prefix-coalesced pending
+    /// Narrow request ahead of any capacity-deferred item has an unblocked leader.
+    ///
+    /// Called after `drain_narrow_local_snapshots_and_publish`, so active slot phases and
+    /// `consumed_tokens` are lockstep-identical across all ranks and this check returns the
+    /// same boolean unanimously without a barrier.
+    fn has_unblocked_narrow_prefix_waiter(&self) -> bool {
+        if !self.parked.is_empty() {
+            return false;
+        }
+        for incoming in &self.pending {
+            let Some(AdmissionBlock::InFlightPrefix {
+                leader,
+                target_tokens,
+            }) = incoming.blocked
+            else {
+                // A capacity-deferred request sits ahead of any remaining prefix waiters;
+                // wait for slot/snapshot progress instead of spinning RetryDeferred.
+                return false;
+            };
+            if !prefix_coalesce::leader_pending(&self.scheduler, leader, target_tokens) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Runs one bounded FIFO retry pass over `self.parked` and, once `self.parked` drains,
     /// over `self.pending`. Stops at the first `CapacityDeferred` entry without spinning so
-    /// active requests can step and free KV pages, or immediately returns
+    /// active requests can step and free KV pages, skips still-blocked in-flight prefix
+    /// waiters without head-of-line blocking unrelated prompts, or immediately returns
     /// [`NarrowRetryOutcome::EscalateToWide`] when a fresh pending request matches a
     /// Wide-warmed per-rank checkpoint (leaving that request at the front of `self.pending`).
     /// If a single request hits capacity while zero requests are active on the fleet, rejects
@@ -3737,6 +3785,7 @@ impl<'a> Worker<'a> {
         fleet_metrics: &dp_ep_runtime::DpEpFleetMetrics,
     ) -> Result<NarrowRetryOutcome> {
         let mut hit_capacity = false;
+        let mut has_blocked_prefix = false;
         let parked_len = self.parked.len();
         for _ in 0..parked_len {
             let Some((incoming, parked)) = self.parked.pop_front() else {
@@ -3747,6 +3796,9 @@ impl<'a> Worker<'a> {
                     fleet_metrics.record_owned_cache(owned_cache_delta);
                 }
                 NarrowAdmitOutcome::Rejected => {}
+                NarrowAdmitOutcome::PrefixDeferred => {
+                    has_blocked_prefix = true;
+                }
                 NarrowAdmitOutcome::EscalateToWide { deepest_ranks } => {
                     return Ok(NarrowRetryOutcome::EscalateToWide { deepest_ranks });
                 }
@@ -3768,14 +3820,28 @@ impl<'a> Worker<'a> {
         if !hit_capacity && self.parked.is_empty() {
             let pending_len = self.pending.len();
             for _ in 0..pending_len {
-                let Some(incoming) = self.pending.pop_front() else {
+                let Some(mut incoming) = self.pending.pop_front() else {
                     break;
                 };
+                if let Some(AdmissionBlock::InFlightPrefix {
+                    leader,
+                    target_tokens,
+                }) = incoming.blocked
+                    && prefix_coalesce::leader_pending(&self.scheduler, leader, target_tokens)
+                {
+                    self.pending.push_back(incoming);
+                    has_blocked_prefix = true;
+                    continue;
+                }
+                incoming.blocked = None;
                 match self.admit_narrow_item(rank, incoming, None, coordinator)? {
                     NarrowAdmitOutcome::Admitted { owned_cache_delta } => {
                         fleet_metrics.record_owned_cache(owned_cache_delta);
                     }
                     NarrowAdmitOutcome::Rejected => {}
+                    NarrowAdmitOutcome::PrefixDeferred => {
+                        has_blocked_prefix = true;
+                    }
                     NarrowAdmitOutcome::EscalateToWide { deepest_ranks } => {
                         return Ok(NarrowRetryOutcome::EscalateToWide { deepest_ranks });
                     }
@@ -3795,7 +3861,10 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        Ok(NarrowRetryOutcome::Completed { hit_capacity })
+        Ok(NarrowRetryOutcome::Completed {
+            hit_capacity,
+            has_blocked_prefix,
+        })
     }
 
     /// Lockstep Narrow-mode admission with unanimous cross-rank prefix-cache consensus.
@@ -3876,6 +3945,23 @@ impl<'a> Worker<'a> {
         {
             self.pending.push_front(incoming);
             return Ok(NarrowAdmitOutcome::EscalateToWide { deepest_ranks });
+        }
+        if parked.is_none()
+            && let Some((leader, target_tokens)) = prefix_coalesce::find_narrow_leader(
+                &self.active,
+                &self.scheduler,
+                self.config.contract.cache.page_tokens,
+                self.config.limits.snapshots,
+                &incoming.prompt,
+                common_prefix.unwrap_or(0) as usize,
+            )
+        {
+            incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
+                leader,
+                target_tokens,
+            });
+            self.pending.push_back(incoming);
+            return Ok(NarrowAdmitOutcome::PrefixDeferred);
         }
         let mut plan = plan_result.expect("Admit consensus guarantees local plan succeeded");
         if let Some(target_prefix) = common_prefix {

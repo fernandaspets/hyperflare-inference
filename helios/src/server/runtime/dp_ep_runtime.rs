@@ -1641,7 +1641,10 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             let parked_count = worker.parked.len();
             let pending_count = worker.pending.len();
             let has_deferred = parked_count > 0 || pending_count > 0;
-            let retry_deferred = has_deferred && (narrow_want_retry_deferred || active_count == 0);
+            let retry_deferred = has_deferred
+                && (narrow_want_retry_deferred
+                    || active_count == 0
+                    || worker.has_unblocked_narrow_prefix_waiter());
             let proposed_step = if rank == 0 {
                 if !pressure.finish_early_mask.is_empty() || pressure.starved {
                     Some(NarrowStep::Idle)
@@ -1739,8 +1742,11 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                     // Bounded pass-once FIFO retry executed unanimously by every rank so local
                     // snapshot drain or publication differences cannot split barrier participation.
                     match worker.retry_narrow_deferred_once(rank, coordinator, fleet_metrics)? {
-                        super::NarrowRetryOutcome::Completed { hit_capacity } => {
-                            narrow_want_retry_deferred = !hit_capacity;
+                        super::NarrowRetryOutcome::Completed {
+                            hit_capacity,
+                            has_blocked_prefix,
+                        } => {
+                            narrow_want_retry_deferred = !hit_capacity && !has_blocked_prefix;
                             fleet_metrics.update_worker(rank, worker, true);
                         }
                         super::NarrowRetryOutcome::EscalateToWide { deepest_ranks } => {
@@ -1769,8 +1775,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                         narrow_want_retry_deferred = true;
                     }
                     let batch = dual.take_narrow_batch(rank, count);
-                    let mut defer_tail =
-                        !worker.parked.is_empty() || !worker.pending.is_empty();
+                    let mut defer_tail = worker.has_narrow_capacity_deferred();
                     let mut escalated_to_wide = false;
                     let mut batch_iter = batch.into_iter();
                     while let Some(incoming) = batch_iter.next() {
@@ -1783,6 +1788,9 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                                 fleet_metrics.record_owned_cache(owned_cache_delta);
                             }
                             NarrowAdmitOutcome::Rejected => {}
+                            NarrowAdmitOutcome::PrefixDeferred => {
+                                narrow_want_retry_deferred = false;
+                            }
                             NarrowAdmitOutcome::EscalateToWide { deepest_ranks } => {
                                 let escalated = worker
                                     .pending
@@ -1866,9 +1874,9 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                             } else {
                                 prefill_wait_waves = 0;
                             }
-                            if offered_decode && !did_decode {
+                            if offered_decode && did_prefill {
                                 decode_wait_waves = decode_wait_waves.saturating_add(1);
-                            } else {
+                            } else if did_decode || !offered_decode {
                                 decode_wait_waves = 0;
                             }
                             let progressed = drain_narrow_local_snapshots_and_publish(
@@ -2252,11 +2260,24 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
     }
 }
 
+/// Maximum consecutive Narrow TP4 prefill steps allowed while ready decode lanes
+/// wait. Unlike Wide DP4-EP4 partial-fleet prefills (which idle sibling ranks),
+/// every GPU participates in Narrow TP4 prefill, so running newly arrived prefills
+/// immediately (up to 2 consecutive chunks per decode wave) prevents multi-wave
+/// TTFT queue backlogs and keeps narrow decode batches (`b16`/`b32`) filled while
+/// bounding worst-case decode ITL.
+const NARROW_MAX_PREFILL_STREAK: usize = 2;
+
+#[inline]
+fn should_choose_narrow_prefill(decode_wait_waves: usize) -> bool {
+    decode_wait_waves < NARROW_MAX_PREFILL_STREAK
+}
+
 fn plan_narrow_step<B: RankBackend>(
     worker: &Worker<'_>,
     backend: &B,
     catalog: &DpEpCatalog,
-    prefill_wait_waves: usize,
+    _prefill_wait_waves: usize,
     decode_wait_waves: usize,
 ) -> Result<NarrowStep> {
     // 1. Shared state maintenance (`Snapshot`, `Init`, `Restore`), excluding `Resume`.
@@ -2319,10 +2340,7 @@ fn plan_narrow_step<B: RankBackend>(
             (Some(_), None) => true,
             (None, Some(_)) => false,
             (None, None) => return Ok(NarrowStep::Idle),
-            (Some(_), Some(_)) => crate::execution::dp_ep::should_choose_prefill(
-                prefill_wait_waves,
-                decode_wait_waves,
-            ),
+            (Some(_), Some(_)) => should_choose_narrow_prefill(decode_wait_waves),
         };
         if choose_prefill {
             let (pf, plan) = prefill.unwrap();
@@ -13572,8 +13590,8 @@ mod tests {
 
         // 1. Identical-prefix cold stampede (4 x 1,800 tokens sharing the same first 1,300 tokens,
         //    <= narrow_lanes = 4): even as the leading request prefills multiple 256-token chunks,
-        //    hashing from stable `live.prefix_tokens` (0) keeps all 4 deduplicated to 1 owner so
-        //    the shared prefix warms once in Narrow lockstep without falsely escalating to Wide.
+        //    hashing from stable `live.reused_prompt_tokens()` (0) keeps all 4 deduplicated to 1
+        //    owner so the shared prefix warms once in Narrow lockstep without falsely escalating.
         let shared_head: Vec<u32> = (0..1_300).map(|i| 1_000 + (i % 199)).collect();
         let mut stampede_streams = Vec::new();
         for i in 0..4u32 {
@@ -13601,7 +13619,7 @@ mod tests {
 
         // 2. Warm cached multi-owner burst (4 distinct 768-token prompts warmed one-by-one in
         //    Narrow, followed by 4 concurrent follow-ups adding only 16 uncached tokens each):
-        //    parallelizable uncached work = 3 * 16 = 48 << 2048 -> stays Narrow.
+        //    parallelizable uncached work = 3 * 16 = 48 << 5,120 (5 * 4 * 256) -> stays Narrow.
         let warm_bases: Vec<Vec<u32>> = (0..4u32)
             .map(|i| (0..768).map(|j| 10_000 + i * 1_000 + j).collect())
             .collect();
@@ -18470,5 +18488,216 @@ mod tests {
             (true, 96),
             "Wide must keep packed w64 on concurrent short prompts"
         );
+    }
+
+    #[test]
+    fn narrow_step_prefers_prefill_up_to_streak_limit_and_yields_to_decode() {
+        assert!(should_choose_narrow_prefill(0));
+        assert!(should_choose_narrow_prefill(1));
+        assert!(!should_choose_narrow_prefill(NARROW_MAX_PREFILL_STREAK));
+        assert!(!should_choose_narrow_prefill(NARROW_MAX_PREFILL_STREAK + 1));
+
+        let (config, manifest, frontend) = dual_catalog_fixture(4);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let stop = AtomicBool::new(false);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let backend = MockRankBackend::new(0, manifest.clone(), &config, fabric, Vec::new());
+        let (scheduler, dual_cat) =
+            configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 16);
+        worker.dual_catalog = dual_cat;
+        sync_scheduler_mode(&mut worker, ExecutionMode::Narrow).unwrap();
+
+        // Admit slot 0 first and advance it into Decode, then admit slot 1 into Prefill.
+        let (inc0, _s0) = make_dual_incoming(plain_prompt(vec![11; 32], 4, None), metrics.clone());
+        let (inc1, _s1) = make_dual_incoming(plain_prompt(vec![22; 128], 4, None), metrics.clone());
+        let h0 = worker.scheduler.admit(inc0.spec(true)).unwrap();
+        let mut fence = 1u64;
+        let drain_rank_local = |worker: &mut Worker<'_>, fence: &mut u64| {
+            while let Some(plan) = worker.scheduler.plan_rank_local() {
+                worker.scheduler.commit(&plan, Fence(*fence)).unwrap();
+                let mut recs = vec![CompletionRecord::default(); config.limits.request_slots];
+                for lane in &plan.lanes {
+                    let req = worker.scheduler.request(lane.request).unwrap();
+                    recs[lane.request.slot as usize] = CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: *fence as i64,
+                        consumed_tokens: req.consumed_tokens as i64,
+                        generated_tokens: req.generated_tokens as i64,
+                        token_id: -1,
+                        status: 1,
+                        ..Default::default()
+                    };
+                }
+                worker
+                    .scheduler
+                    .complete(Fence(*fence), &recs, Default::default())
+                    .unwrap();
+                *fence += 1;
+            }
+        };
+        drain_rank_local(&mut worker, &mut fence);
+        // Complete prefill on slot 0 so slot 0 enters Decode.
+        let init_summary = worker.scheduler.dp_ep_ready_summary();
+        let (_pf_prop, pf_prop_plan) = worker
+            .scheduler
+            .with_checkpoint_planning_scope(|| {
+                select_best_prefill_proposal_family(&worker, &catalog, init_summary, true)
+            })
+            .expect("narrow prefill proposal for slot 0");
+        let pf0 = pf_prop_plan.into_scheduled_plan(&worker.scheduler);
+        assert_eq!(pf0.lanes.len(), 1);
+        assert_eq!(pf0.lanes[0].request, h0);
+        worker.scheduler.commit(&pf0, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); config.limits.request_slots];
+        recs[h0.slot as usize] = CompletionRecord {
+            generation: h0.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: 32,
+            generated_tokens: 1,
+            token_id: 7,
+            status: 1,
+            ..Default::default()
+        };
+        worker
+            .scheduler
+            .complete(Fence(fence), &recs, Default::default())
+            .unwrap();
+        fence += 1;
+        drain_rank_local(&mut worker, &mut fence);
+        // Now admit slot 1 and drain its Init so slot 1 is ready for Prefill while slot 0 decodes.
+        let _h1 = worker.scheduler.admit(inc1.spec(true)).unwrap();
+        drain_rank_local(&mut worker, &mut fence);
+
+        let summary = worker.scheduler.dp_ep_ready_summary();
+        assert_eq!(summary.ready_decode_lanes, 1);
+        assert_eq!(summary.ready_prefill_lanes, 1);
+
+        // Prefill-first at decode_wait_waves = 0 and 1 (even with prefill_wait_waves = 0).
+        for decode_wait in 0..NARROW_MAX_PREFILL_STREAK {
+            let step = plan_narrow_step(&worker, &backend, &catalog, 0, decode_wait).unwrap();
+            let NarrowStep::Compute { graph_index, .. } = step else {
+                panic!("expected Narrow prefill Compute at decode_wait={decode_wait}, got {step:?}");
+            };
+            assert!(
+                catalog.graph(graph_index).kind.is_prefill(),
+                "decode_wait={decode_wait} must run Narrow prefill immediately, got {:?}",
+                catalog.graph(graph_index).kind
+            );
+        }
+        // Once decode has waited NARROW_MAX_PREFILL_STREAK waves, yield to decode.
+        let decode_step =
+            plan_narrow_step(&worker, &backend, &catalog, 0, NARROW_MAX_PREFILL_STREAK).unwrap();
+        let is_decode = match decode_step {
+            NarrowStep::SplitSpeculative { .. } => true,
+            NarrowStep::Compute { graph_index, .. } => {
+                !catalog.graph(graph_index).kind.is_prefill()
+            }
+            _ => false,
+        };
+        assert!(
+            is_decode,
+            "decode_wait={NARROW_MAX_PREFILL_STREAK} must yield to Narrow decode"
+        );
+    }
+
+    #[test]
+    fn dp4_ep4_dual_mode_narrow_coalesces_cold_shared_prefix_without_hol_blocking() {
+        let (mut config, manifest, frontend) = dual_catalog_fixture(4);
+        config.limits.max_sequence_tokens = 2048;
+        config.limits.pages = 512;
+        config.limits.snapshots = 32;
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        let (coordinator, _router, dual_ingress, metrics, stop, _senders, threads) =
+            spawn_dual_mode_cluster(
+                config.clone(),
+                manifest,
+                frontend,
+                fabric.clone(),
+                vec![256],
+            );
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        // 3 concurrent cold requests sharing a 1,024-token system prompt boundary plus distinct
+        // 128-token user suffixes, followed by an unrelated 512-token prompt (4 total <= narrow=4).
+        // Only 1 leader should prefill the 1,024-token shared prefix (4 x 256-token chunks); the
+        // 2 followers must coalesce in pending, restore the published 1,024-token checkpoint, and
+        // prefill only their 128-token suffix, while the unrelated prompt finishes without HOL.
+        let shared_sys: Vec<u32> = (0..1_024).map(|i| 1_000 + (i % 197)).collect();
+        let mut streams = Vec::new();
+        for i in 0..3u32 {
+            let mut tokens = shared_sys.clone();
+            tokens.extend((0..128).map(|j| 4_000 + i * 256 + j));
+            let mut prompt = plain_prompt(tokens, 3, None);
+            prompt.message_boundaries = vec![1_024];
+            let (inc, stream) = make_dual_incoming(prompt, metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            streams.push(stream);
+        }
+        let unrelated_tokens: Vec<u32> = (0..512).map(|i| 9_000 + (i % 131)).collect();
+        let (unrelated_inc, unrelated_stream) =
+            make_dual_incoming(plain_prompt(unrelated_tokens, 3, None), metrics.clone());
+        dual_ingress.try_enqueue(vec![unrelated_inc]).unwrap();
+        streams.push(unrelated_stream);
+
+        coordinator.wake_all();
+        for stream in streams {
+            let (toks, _, _, _) = drain_generation(stream);
+            assert!(!toks.is_empty());
+        }
+        assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+        let launches = fabric.launches();
+        // Count rank-0 Narrow prefill and Restore launches:
+        // Without coalescing: 3 * 5 (shared + suffix) + 2 (unrelated) = 17 rank-0 prefill launches
+        // and 0 Restore launches.
+        // With Narrow prefix coalescing: 1 leader (5 prefill chunks) + 2 followers (1 suffix chunk
+        // each after Restore, or 1 packed wave) + 1 unrelated (2 chunks) <= 9 rank-0 prefills and
+        // >= 1 Restore launch across the 2 followers.
+        let r0_prefills = launches
+            .iter()
+            .filter(|(rank, _, kind, is_narrow, _)| *rank == 0 && *is_narrow && kind.is_prefill())
+            .count();
+        let r0_restores = launches
+            .iter()
+            .filter(|(rank, _, kind, _, _)| *rank == 0 && *kind == GraphKind::Restore)
+            .count();
+        let wide_compute = launches
+            .iter()
+            .filter(|(_, _, kind, is_narrow, _)| {
+                !*is_narrow
+                    && !matches!(
+                        kind,
+                        GraphKind::Init
+                            | GraphKind::Restore
+                            | GraphKind::Snapshot
+                            | GraphKind::Vision
+                    )
+            })
+            .count();
+        assert_eq!(wide_compute, 0, "cold shared burst <= narrow_lanes must stay Narrow");
+        assert!(
+            r0_restores >= 1,
+            "coalesced Narrow followers must restore the published shared checkpoint (restores={r0_restores}, prefills={r0_prefills})"
+        );
+        assert!(
+            r0_prefills <= 10,
+            "Narrow prefix coalescing must skip redundant 1,024-token follower prefills (got {r0_prefills} rank-0 prefills; uncoalesced would be ~17)"
+        );
+
+        stop.store(true, Ordering::Release);
+        coordinator.wake_all();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
     }
 }
