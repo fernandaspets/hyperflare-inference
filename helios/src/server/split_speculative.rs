@@ -2092,6 +2092,225 @@ pub(crate) fn fill_packed_grammar_for_lane(
     Err("grammar-constrained active lane lacks a grammar matcher".into())
 }
 
+/// Fills only the active positions `0..valid_positions` (`1..=prefix_limit.min(layout.width)`)
+/// of one constrained lane into `out[..valid_positions * layout.mask_words]`, returning
+/// `valid_positions`. Omitted trailing positions `valid_positions..layout.width` are implicitly
+/// neutral all-ones (`-1i32`).
+pub(crate) fn fill_packed_grammar_active_for_lane(
+    layout: PackedGrammarLayout,
+    grammar: Option<&mut crate::grammar::RequestGrammar>,
+    admission_mask: Option<&[i32]>,
+    draft_row: &[i32],
+    prefix_limit: usize,
+    out: &mut [i32],
+) -> Result<usize> {
+    if let Some(grammar) = grammar {
+        return grammar.fill_packed_masks_active(
+            draft_row,
+            prefix_limit,
+            layout.width,
+            layout.mask_words,
+            out,
+        );
+    }
+    if let Some(mask) = admission_mask {
+        let limit = prefix_limit.min(layout.width).max(1);
+        if layout.width == 0
+            || mask.len() > layout.mask_words
+            || out.len() < limit.saturating_mul(layout.mask_words)
+            || out.len() > layout.width.saturating_mul(layout.mask_words)
+        {
+            return Err("one-shot grammar mask exceeds packed grammar layout".into());
+        }
+        out[..mask.len()].copy_from_slice(mask);
+        out[mask.len()..layout.mask_words].fill(0);
+        return Ok(1);
+    }
+    Err("grammar-constrained active lane lacks a grammar matcher".into())
+}
+
+/// Minimum constrained active lanes in a single DP-EP split wave before fanning out
+/// `fill_packed_masks_active` across scoped worker threads.
+const PARALLEL_PACKED_GRAMMAR_MIN_LANES: usize = 4;
+/// Maximum scoped worker threads used per rank for midpoint packed-grammar mask generation.
+const PARALLEL_PACKED_GRAMMAR_MAX_WORKERS: usize = 4;
+
+/// Reusable per-rank flat staging scratch for active-prefix `packed_grammar_mask` generation,
+/// eliminating per-round `batch × width × mask_words` heap allocations and neutral tail fills.
+#[derive(Default)]
+pub(crate) struct PackedGrammarScratch {
+    words: Vec<i32>,
+    /// `(submission_row, word_offset, active_word_len)`
+    spans: Vec<(usize, usize, usize)>,
+    slot_to_job: Vec<Option<usize>>,
+}
+
+impl PackedGrammarScratch {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.spans.clear();
+    }
+
+    pub(crate) fn borrow_rows(&self) -> Vec<PackedGrammarRow<'_>> {
+        self.spans
+            .iter()
+            .map(|&(row, offset, len)| PackedGrammarRow {
+                row,
+                mask: &self.words[offset..offset + len],
+            })
+            .collect()
+    }
+
+    /// Computes active-prefix packed grammar slices for all grammar-constrained lanes in `step`,
+    /// reusing internal word capacity across rounds and fanning out wide constrained waves
+    /// (`>= 4` constrained lanes) across bounded scoped threads.
+    pub(crate) fn build_active<'a, I>(
+        &mut self,
+        layout: PackedGrammarLayout,
+        step: &ScheduledStep,
+        drafts: &[Vec<i32>],
+        admissions: &[Option<Admission>],
+        grammars_by_slot: I,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (usize, Option<&'a mut crate::grammar::RequestGrammar>)>,
+    {
+        self.spans.clear();
+        if self.slot_to_job.len() < admissions.len() {
+            self.slot_to_job.resize(admissions.len(), None);
+        }
+        let mut job_meta: Vec<(usize, usize, usize, usize, &[i32], Option<&[i32]>)> = Vec::new();
+        let mut total_words = 0usize;
+        for (row, lane) in step.lanes.iter().enumerate() {
+            let slot = lane.request.slot as usize;
+            let Some(admission_mask) = admissions
+                .get(slot)
+                .and_then(Option::as_ref)
+                .and_then(|admission| admission.grammar.mask())
+            else {
+                continue;
+            };
+            let draft_row = drafts
+                .get(row)
+                .ok_or("split proposal drafts do not cover active lane row")?;
+            let limit = lane.tokens.min(layout.width).max(1);
+            let slice_words = limit
+                .checked_mul(layout.mask_words)
+                .ok_or("packed grammar mask row extent overflow")?;
+            let offset = total_words;
+            total_words = total_words
+                .checked_add(slice_words)
+                .ok_or("packed grammar scratch extent overflow")?;
+            let job_idx = job_meta.len();
+            if slot < self.slot_to_job.len() {
+                self.slot_to_job[slot] = Some(job_idx);
+            }
+            job_meta.push((
+                row,
+                slot,
+                offset,
+                limit,
+                draft_row.as_slice(),
+                Some(admission_mask),
+            ));
+        }
+        if job_meta.is_empty() {
+            return Ok(());
+        }
+        if self.words.len() < total_words {
+            self.words.resize(total_words, 0);
+        }
+
+        struct Job<'a, 'b> {
+            row: usize,
+            offset: usize,
+            limit: usize,
+            draft_row: &'b [i32],
+            admission_mask: Option<&'b [i32]>,
+            grammar: Option<&'a mut crate::grammar::RequestGrammar>,
+            out: &'b mut [i32],
+            result: Result<usize>,
+        }
+
+        let mut jobs: Vec<Job<'a, '_>> = Vec::with_capacity(job_meta.len());
+        let mut rest = &mut self.words[..total_words];
+        for &(row, _, offset, limit, draft_row, admission_mask) in &job_meta {
+            let slice_words = limit * layout.mask_words;
+            let (out, tail) = rest.split_at_mut(slice_words);
+            rest = tail;
+            jobs.push(Job {
+                row,
+                offset,
+                limit,
+                draft_row,
+                admission_mask,
+                grammar: None,
+                out,
+                result: Ok(0),
+            });
+        }
+        for (slot, grammar) in grammars_by_slot {
+            if let Some(Some(job_idx)) = self.slot_to_job.get(slot).copied() {
+                jobs[job_idx].grammar = grammar;
+            }
+        }
+        for &(_, slot, _, _, _, _) in &job_meta {
+            if slot < self.slot_to_job.len() {
+                self.slot_to_job[slot] = None;
+            }
+        }
+
+        let workers = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
+                .min(jobs.len() / 2)
+        } else {
+            1
+        };
+
+        if workers >= 2 {
+            let chunk = jobs.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                for slice in jobs.chunks_mut(chunk) {
+                    scope.spawn(move || {
+                        for job in slice {
+                            job.result = fill_packed_grammar_active_for_lane(
+                                layout,
+                                job.grammar.as_deref_mut(),
+                                job.admission_mask,
+                                job.draft_row,
+                                job.limit,
+                                job.out,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for job in &mut jobs {
+                job.result = fill_packed_grammar_active_for_lane(
+                    layout,
+                    job.grammar.as_deref_mut(),
+                    job.admission_mask,
+                    job.draft_row,
+                    job.limit,
+                    job.out,
+                );
+            }
+        }
+
+        self.spans.reserve(jobs.len());
+        for job in jobs {
+            let valid_positions = job.result?;
+            self.spans
+                .push((job.row, job.offset, valid_positions * layout.mask_words));
+        }
+        Ok(())
+    }
+}
+
 /// Computes per-position `packed_grammar_mask` buffers for every active lane in `step` that
 /// enforces a grammar mask on device.
 pub(crate) fn build_packed_grammar_buffers<F>(
@@ -2129,6 +2348,7 @@ where
 }
 
 /// Borrows owned `(row, mask)` pairs as [`PackedGrammarRow`] slices for input staging.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn borrow_packed_grammar_rows(rows: &[(usize, Vec<i32>)]) -> Vec<PackedGrammarRow<'_>> {
     rows.iter()
         .map(|(row, mask)| PackedGrammarRow {
@@ -4894,6 +5114,181 @@ mod tests {
                 cau_p95_ms < leg_p95_ms * 0.90,
                 "[{label}] causal calibrated HeteroSplit must cut p95 wave makespan/ITL by >10% (leg={leg_p95_ms:.1}ms, cau={cau_p95_ms:.1}ms)"
             );
+        }
+    }
+
+    #[test]
+    fn packed_grammar_scratch_parallel_active_matches_legacy_buffers_bit_for_bit() {
+        use crate::execution::PackedGrammarLayout;
+        use crate::grammar::GrammarCompiler;
+        use serde_json::json;
+
+        let mut vocab = serde_json::Map::new();
+        for b in 0u32..256 {
+            let s = if (0x20..0x7f).contains(&b) {
+                char::from_u32(b).unwrap().to_string()
+            } else {
+                format!("<0x{b:02X}>")
+            };
+            vocab.insert(s, json!(b));
+        }
+        vocab.insert("<eos>".into(), json!(256));
+        let raw = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 256, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}]},
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
+        let tok = tokenizers::Tokenizer::from_bytes(raw.to_string().as_bytes()).unwrap();
+        let compiler = GrammarCompiler::new(&tok, 257, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "a": { "const": "ok" } },
+            "required": ["a"],
+            "additionalProperties": false
+        });
+        let layout = PackedGrammarLayout {
+            batch_capacity: 8,
+            width: 8,
+            draft_depth: 7,
+            mask_words: 9,
+        };
+
+        let mut legacy_grammars: Vec<Option<crate::grammar::RequestGrammar>> = Vec::new();
+        let mut active_grammars: Vec<Option<crate::grammar::RequestGrammar>> = Vec::new();
+        let mut admissions: Vec<Option<Admission>> = Vec::new();
+        let mut lanes: Vec<ScheduledLane> = Vec::new();
+        let mut drafts: Vec<Vec<i32>> = Vec::new();
+
+        // Mix 6 constrained lanes (including draft-0 allowed, draft-0 disallowed skipping deep_clone,
+        // draft-0 EOS, and one-shot mask) plus 2 unconstrained lanes so parallel scoped threads run.
+        let sample_drafts: [Vec<i32>; 8] = [
+            vec![b'{' as i32, b'"' as i32, b'a' as i32, b'"' as i32, b':' as i32, b'"' as i32, b'o' as i32],
+            vec![b'X' as i32, b'Y' as i32, b'Z' as i32, 0, 0, 0, 0], // draft 0 disallowed -> skips deep_clone
+            vec![256, b'{' as i32, 0, 0, 0, 0, 0],                  // draft 0 EOS -> skips deep_clone
+            vec![b'{' as i32, b'Z' as i32, 0, 0, 0, 0, 0],          // draft 0 ok, draft 1 disallowed
+            vec![b'{' as i32, b'"' as i32, 0, 0, 0, 0, 0],          // unconstrained
+            vec![b'{' as i32, b'"' as i32, b'a' as i32, 0, 0, 0, 0],// one-shot admission mask
+            vec![b'{' as i32, b'"' as i32, b'a' as i32, b'"' as i32, 0, 0, 0],
+            vec![0; 7],                                             // unconstrained
+        ];
+        let limits = [8usize, 6, 4, 5, 8, 3, 5, 4];
+
+        for slot in 0..8usize {
+            let handle = RequestHandle {
+                slot: slot as u32,
+                generation: 100 + slot as u64,
+            };
+            lanes.push(ScheduledLane {
+                request: handle,
+                start_position: 10,
+                tokens: limits[slot],
+            });
+            drafts.push(sample_drafts[slot].clone());
+            let (grammar, adm_grammar) = match slot {
+                4 | 7 => (None, AdmissionGrammar::Disabled),
+                5 => {
+                    let mut one_shot = vec![0i32; layout.mask_words];
+                    one_shot[0] = 0x00ff_00aa;
+                    (None, AdmissionGrammar::Masked(one_shot))
+                }
+                _ => {
+                    let g = compiler.compile_json_schema(&schema).unwrap();
+                    let mask = g.mask().to_vec();
+                    (Some(g), AdmissionGrammar::Masked(mask))
+                }
+            };
+            active_grammars.push(grammar.as_ref().map(|g| g.deep_clone()));
+            legacy_grammars.push(grammar);
+            admissions.push(Some(Admission {
+                handle,
+                sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
+                max_new_tokens: 32,
+                prompt: vec![1],
+                data: PromptData {
+                    positions: vec![[0; 3]],
+                    vision_token_indices: vec![-1],
+                    ..Default::default()
+                },
+                grammar: adm_grammar,
+                ignore_eos: false,
+                prompt_logprobs: false,
+            }));
+        }
+
+        let step = ScheduledStep {
+            kind: GraphKind::Speculative,
+            batch_capacity: 8,
+            token_capacity: 8,
+            draft_tokens: 7,
+            packed_token_capacity: 43,
+            mixed: None,
+            lanes,
+            requires_feedback: true,
+        };
+
+        let legacy = build_packed_grammar_buffers(
+            layout,
+            &step,
+            &drafts,
+            &admissions,
+            |slot, draft_row, prefix_limit, out| {
+                let admission_mask = admissions[slot]
+                    .as_ref()
+                    .and_then(|a| a.grammar.mask());
+                fill_packed_grammar_for_lane(
+                    layout,
+                    legacy_grammars[slot].as_mut(),
+                    admission_mask,
+                    draft_row,
+                    prefix_limit,
+                    out,
+                )
+            },
+        )
+        .unwrap();
+
+        let mut scratch = PackedGrammarScratch::default();
+        for round in 0..2 {
+            scratch
+                .build_active(
+                    layout,
+                    &step,
+                    &drafts,
+                    &admissions,
+                    active_grammars
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(slot, g)| (slot, g.as_mut())),
+                )
+                .unwrap();
+            let active_rows = scratch.borrow_rows();
+            assert_eq!(active_rows.len(), legacy.len(), "round {round} row count mismatch");
+            let row_words = layout.width * layout.mask_words;
+            for (active_row, (leg_idx, leg_mask)) in active_rows.iter().zip(&legacy) {
+                assert_eq!(active_row.row, *leg_idx);
+                let mut reconstructed = vec![-1i32; row_words];
+                reconstructed[..active_row.mask.len()].copy_from_slice(active_row.mask);
+                assert_eq!(
+                    reconstructed, *leg_mask,
+                    "round {round} row {} active-prefix mask diverged from full mask",
+                    active_row.row
+                );
+            }
+            // Draft-0 disallowed (row 1), draft-0 EOS (row 2), and one-shot (row 5) must emit
+            // strictly 1 active position (omitting 7 neutral tail positions).
+            for &single_row in &[1usize, 2, 5] {
+                let entry = active_rows.iter().find(|r| r.row == single_row).unwrap();
+                assert_eq!(entry.mask.len(), layout.mask_words);
+            }
         }
     }
 }

@@ -151,6 +151,51 @@ pub struct PackedGrammarRow<'a> {
     pub mask: &'a [i32],
 }
 
+/// Host shadow of one physical submission row in device `packed_grammar_mask`.
+#[derive(Clone, Debug, Default)]
+enum PackedGrammarResident {
+    #[default]
+    Unknown,
+    AllOnes,
+    /// `bits.len() == row_words`; words in `bits[tail_ones_from..row_words]` are guaranteed
+    /// neutral all-ones (`-1i32`) both in `bits` and on device.
+    Words {
+        bits: Vec<i32>,
+        tail_ones_from: usize,
+    },
+}
+
+#[inline]
+fn non_ones_word_span(words: &[i32]) -> Option<(usize, usize)> {
+    let lo = words.iter().position(|&w| w != -1)?;
+    let hi = words[lo..].iter().rposition(|&w| w != -1)? + lo + 1;
+    Some((lo, hi))
+}
+
+#[inline]
+fn recycle_packed_grammar_vec(
+    free_vecs: &mut Vec<Vec<i32>>,
+    mut bits: Vec<i32>,
+    tail_ones_from: usize,
+) {
+    let clear_end = tail_ones_from.min(bits.len());
+    bits[..clear_end].fill(-1);
+    free_vecs.push(bits);
+}
+
+#[inline]
+fn take_all_ones_packed_grammar_vec(free_vecs: &mut Vec<Vec<i32>>, row_words: usize) -> Vec<i32> {
+    if let Some(mut bits) = free_vecs.pop() {
+        if bits.len() == row_words {
+            return bits;
+        }
+        bits.resize(row_words, -1);
+        bits.fill(-1);
+        return bits;
+    }
+    vec![-1i32; row_words]
+}
+
 /// Per-buffer index of disjoint cached unconstrained grammar-mask byte spans `[offset, offset+len)`,
 /// providing O(log N) lookup and overlap eviction without O(N^2) per-lane string scans.
 #[derive(Default)]
@@ -221,8 +266,11 @@ pub struct Inputs {
     samples: Vec<i32>,
     /// Grammar-mask byte ranges per buffer that already hold an unconstrained mask.
     unconstrained_masks: UnconstrainedMaskCache,
-    /// Rows of `packed_grammar_mask` known to hold neutral all-ones (`0xff`) on device.
-    packed_grammar_neutral: Vec<bool>,
+    /// Resident device shadow per submission row of `packed_grammar_mask` for span diffing
+    /// and neutral all-ones (`0xff`) elision.
+    packed_grammar_resident: Vec<PackedGrammarResident>,
+    /// Recycled all-ones (`-1i32`) row shadow buffers to avoid repeated per-round allocations.
+    packed_grammar_free_vecs: Vec<Vec<i32>>,
     packed_grammar_written: Vec<bool>,
     /// Cached static zero-live uploads per graph index, keyed by request capacity.
     zero_live_templates: Vec<Option<(usize, Vec<OwnedUpload>)>>,
@@ -501,8 +549,6 @@ impl Inputs {
         let packed_grammar = manifest
             .packed_grammar_layout()
             .filter(|_| graphs.iter().any(|graph| graph.binds_packed_grammar_mask));
-        let packed_grammar_neutral =
-            vec![false; packed_grammar.map_or(0, |layout| layout.batch_capacity)];
         let core_parameter_capacity = if graphs.iter().flat_map(|graph| &graph.inputs).any(|input| {
             input.binding.source == ValueSource::CoreParameter
                 && input.binding.indexing == InputIndexing::SubmissionRow
@@ -534,7 +580,8 @@ impl Inputs {
             lookahead: vec![(0, 0); request_capacity],
             samples: Vec::with_capacity(request_capacity),
             unconstrained_masks: UnconstrainedMaskCache::default(),
-            packed_grammar_neutral,
+            packed_grammar_resident: vec![PackedGrammarResident::Unknown; packed_grammar_capacity],
+            packed_grammar_free_vecs: Vec::new(),
             packed_grammar_written: vec![false; packed_grammar_capacity],
             zero_live_templates: (0..graph_count).map(|_| None).collect(),
             integers: Vec::with_capacity(maximum),
@@ -561,11 +608,23 @@ impl Inputs {
         )
     }
 
+    fn reset_packed_grammar_resident(&mut self) {
+        for slot in &mut self.packed_grammar_resident {
+            if let PackedGrammarResident::Words {
+                bits,
+                tail_ones_from,
+            } = std::mem::take(slot)
+            {
+                recycle_packed_grammar_vec(&mut self.packed_grammar_free_vecs, bits, tail_ones_from);
+            }
+        }
+    }
+
     /// Invalidates host-side cached neutral grammar masks (`sampling_grammar_mask` and
     /// `packed_grammar_mask`) so the next pack re-uploads every active and neutral row.
     pub fn invalidate_mask_caches(&mut self) {
         self.unconstrained_masks.clear();
-        self.packed_grammar_neutral.fill(false);
+        self.reset_packed_grammar_resident();
     }
 
     pub fn completion_contract(
@@ -685,11 +744,11 @@ impl Inputs {
             Some(&frame.samples),
             frame.graph_index,
             &[],
+            true,
         );
         if result.is_err() {
             // A failed pack has not uploaded any of the staged mask bytes.
-            self.unconstrained_masks.clear();
-            self.packed_grammar_neutral.fill(false);
+            self.invalidate_mask_caches();
         }
         result
     }
@@ -708,10 +767,10 @@ impl Inputs {
             Some(&frame.samples),
             Some(graph_index),
             packed_grammar_rows,
+            true,
         );
         if result.is_err() {
-            self.unconstrained_masks.clear();
-            self.packed_grammar_neutral.fill(false);
+            self.invalidate_mask_caches();
         }
         result
     }
@@ -734,10 +793,39 @@ impl Inputs {
             None,
             graph_index,
             packed_grammar_rows,
+            true,
         );
         if result.is_err() {
-            self.unconstrained_masks.clear();
-            self.packed_grammar_neutral.fill(false);
+            self.invalidate_mask_caches();
+        }
+        result
+    }
+
+    /// Pack inputs for `graph_index` with active-prefix packed grammar rows whose omitted
+    /// trailing positions `mask.len()..width*mask_words` are implicitly neutral (`-1i32`).
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn pack_validated_step_active_grammar(
+        &mut self,
+        config: &ModelConfig,
+        scheduler: &RequestScheduler,
+        step: &ScheduledStep,
+        admissions: &[Option<Admission>],
+        graph_index: usize,
+        packed_grammar_rows: &[PackedGrammarRow<'_>],
+    ) -> Result<()> {
+        validate_step_samples(config, scheduler, step, admissions, &mut self.samples)?;
+        let result = self.pack_step_inner(
+            config,
+            scheduler,
+            step,
+            admissions,
+            None,
+            Some(graph_index),
+            packed_grammar_rows,
+            false,
+        );
+        if result.is_err() {
+            self.invalidate_mask_caches();
         }
         result
     }
@@ -749,8 +837,7 @@ impl Inputs {
     pub fn pack_zero_live(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
         let result = self.pack_zero_live_inner(graph_index, config);
         if result.is_err() {
-            self.unconstrained_masks.clear();
-            self.packed_grammar_neutral.fill(false);
+            self.invalidate_mask_caches();
         }
         result
     }
@@ -835,15 +922,13 @@ impl Inputs {
                 .checked_mul(size_of::<i32>())
                 .ok_or("packed grammar mask byte extent overflow")?;
             for row in 0..graph.batch.min(layout.batch_capacity) {
-                if !self.packed_grammar_neutral[row] {
-                    self.staging.put_fill(
-                        "packed_grammar_mask",
-                        row * row_bytes,
-                        0xff,
-                        row_bytes,
-                    );
-                    self.packed_grammar_neutral[row] = true;
-                }
+                neutralize_packed_grammar_row(
+                    &mut self.staging,
+                    &mut self.packed_grammar_resident[row],
+                    &mut self.packed_grammar_free_vecs,
+                    row * row_bytes,
+                    row_bytes,
+                );
             }
         }
         Ok(())
@@ -859,6 +944,7 @@ impl Inputs {
         external_samples: Option<&[i32]>,
         graph_index: Option<usize>,
         packed_grammar_rows: &[PackedGrammarRow<'_>],
+        require_full_row: bool,
     ) -> Result<()> {
         let graph = self.contract.resolve_graph(
             graph_index,
@@ -1430,34 +1516,215 @@ impl Inputs {
                 if entry.row >= graph.batch || entry.row >= layout.batch_capacity {
                     return Err("packed grammar row exceeds graph batch capacity".into());
                 }
-                if entry.mask.len() != row_words {
+                let active_len = entry.mask.len();
+                let valid_len = if require_full_row {
+                    active_len == row_words
+                } else {
+                    active_len > 0
+                        && active_len <= row_words
+                        && layout.mask_words > 0
+                        && active_len.is_multiple_of(layout.mask_words)
+                };
+                if !valid_len {
                     return Err("packed grammar row length differs from manifest layout".into());
                 }
                 if std::mem::replace(&mut written[entry.row], true) {
                     return Err("duplicate packed grammar row in submission".into());
                 }
-                self.staging.put_i32_slice(
-                    "packed_grammar_mask",
+                stage_packed_grammar_row(
+                    &mut self.staging,
+                    &mut self.packed_grammar_resident[entry.row],
+                    &mut self.packed_grammar_free_vecs,
                     entry.row * row_bytes,
+                    row_words,
+                    row_bytes,
                     entry.mask,
                 );
-                self.packed_grammar_neutral[entry.row] = false;
             }
             for (row, &was_written) in written.iter().enumerate() {
-                if !was_written && !self.packed_grammar_neutral[row] {
-                    self.staging.put_fill(
-                        "packed_grammar_mask",
+                if !was_written {
+                    neutralize_packed_grammar_row(
+                        &mut self.staging,
+                        &mut self.packed_grammar_resident[row],
+                        &mut self.packed_grammar_free_vecs,
                         row * row_bytes,
-                        0xff,
                         row_bytes,
                     );
-                    self.packed_grammar_neutral[row] = true;
                 }
             }
         } else if !packed_grammar_rows.is_empty() {
             return Err("packed grammar rows require a graph binding packed_grammar_mask".into());
         }
         Ok(())
+    }
+}
+
+fn neutralize_packed_grammar_row(
+    staging: &mut UploadBatch,
+    resident: &mut PackedGrammarResident,
+    free_vecs: &mut Vec<Vec<i32>>,
+    row_byte_off: usize,
+    row_bytes: usize,
+) {
+    match resident {
+        PackedGrammarResident::AllOnes => {}
+        PackedGrammarResident::Unknown => {
+            staging.put_fill("packed_grammar_mask", row_byte_off, 0xff, row_bytes);
+            *resident = PackedGrammarResident::AllOnes;
+        }
+        PackedGrammarResident::Words { .. } => {
+            let PackedGrammarResident::Words {
+                mut bits,
+                tail_ones_from,
+            } = std::mem::take(resident)
+            else {
+                unreachable!()
+            };
+            let bound = tail_ones_from.min(bits.len());
+            if let Some((lo, hi)) = non_ones_word_span(&bits[..bound]) {
+                staging.put_fill(
+                    "packed_grammar_mask",
+                    row_byte_off + lo * size_of::<i32>(),
+                    0xff,
+                    (hi - lo) * size_of::<i32>(),
+                );
+                bits[lo..hi].fill(-1);
+            }
+            free_vecs.push(bits);
+            *resident = PackedGrammarResident::AllOnes;
+        }
+    }
+}
+
+fn stage_packed_grammar_row(
+    staging: &mut UploadBatch,
+    resident: &mut PackedGrammarResident,
+    free_vecs: &mut Vec<Vec<i32>>,
+    row_byte_off: usize,
+    row_words: usize,
+    row_bytes: usize,
+    active: &[i32],
+) {
+    let active_len = active.len();
+    match resident {
+        PackedGrammarResident::Unknown => {
+            let Some((_, hi)) = non_ones_word_span(active) else {
+                staging.put_fill("packed_grammar_mask", row_byte_off, 0xff, row_bytes);
+                *resident = PackedGrammarResident::AllOnes;
+                return;
+            };
+            let mut bits = take_all_ones_packed_grammar_vec(free_vecs, row_words);
+            bits[..active_len].copy_from_slice(active);
+            if active_len == row_words {
+                staging.put_i32_slice("packed_grammar_mask", row_byte_off, &bits);
+            } else {
+                staging.put_i32_slice("packed_grammar_mask", row_byte_off, &bits[..active_len]);
+                staging.put_fill(
+                    "packed_grammar_mask",
+                    row_byte_off + active_len * size_of::<i32>(),
+                    0xff,
+                    (row_words - active_len) * size_of::<i32>(),
+                );
+            }
+            *resident = PackedGrammarResident::Words {
+                bits,
+                tail_ones_from: hi,
+            };
+        }
+        PackedGrammarResident::AllOnes => {
+            let Some((lo, hi)) = non_ones_word_span(active) else {
+                return;
+            };
+            let mut bits = take_all_ones_packed_grammar_vec(free_vecs, row_words);
+            bits[lo..hi].copy_from_slice(&active[lo..hi]);
+            staging.put_i32_slice(
+                "packed_grammar_mask",
+                row_byte_off + lo * size_of::<i32>(),
+                &bits[lo..hi],
+            );
+            *resident = PackedGrammarResident::Words {
+                bits,
+                tail_ones_from: hi,
+            };
+        }
+        PackedGrammarResident::Words {
+            bits,
+            tail_ones_from,
+        } => {
+            let old_tail = (*tail_ones_from).min(row_words);
+            let active_diff = bits[..active_len]
+                .iter()
+                .zip(active)
+                .position(|(a, b)| a != b)
+                .map(|lo| {
+                    let hi = bits[lo..active_len]
+                        .iter()
+                        .zip(&active[lo..active_len])
+                        .rposition(|(a, b)| a != b)
+                        .unwrap()
+                        + lo
+                        + 1;
+                    (lo, hi)
+                });
+            let tail_clear = if old_tail > active_len {
+                non_ones_word_span(&bits[active_len..old_tail])
+                    .map(|(lo, hi)| (active_len + lo, active_len + hi))
+            } else {
+                None
+            };
+            if active_diff.is_none() && tail_clear.is_none() {
+                return;
+            }
+            if let Some((lo, hi)) = active_diff {
+                bits[lo..hi].copy_from_slice(&active[lo..hi]);
+            }
+            if let Some((lo, hi)) = tail_clear {
+                bits[lo..hi].fill(-1);
+            }
+            let new_tail = non_ones_word_span(&bits[..active_len]).map_or(0, |(_, hi)| hi);
+            if new_tail == 0 {
+                let clear_lo = match (active_diff, tail_clear) {
+                    (Some((a, _)), Some((b, _))) => a.min(b),
+                    (Some((a, _)), None) => a,
+                    (None, Some((b, _))) => b,
+                    (None, None) => unreachable!(),
+                };
+                let clear_hi = match (active_diff, tail_clear) {
+                    (Some((_, a)), Some((_, b))) => a.max(b),
+                    (Some((_, a)), None) => a,
+                    (None, Some((_, b))) => b,
+                    (None, None) => unreachable!(),
+                };
+                staging.put_fill(
+                    "packed_grammar_mask",
+                    row_byte_off + clear_lo * size_of::<i32>(),
+                    0xff,
+                    (clear_hi - clear_lo) * size_of::<i32>(),
+                );
+                let PackedGrammarResident::Words { bits, .. } = std::mem::take(resident) else {
+                    unreachable!()
+                };
+                free_vecs.push(bits);
+                *resident = PackedGrammarResident::AllOnes;
+                return;
+            }
+            if let Some((lo, hi)) = active_diff {
+                staging.put_i32_slice(
+                    "packed_grammar_mask",
+                    row_byte_off + lo * size_of::<i32>(),
+                    &bits[lo..hi],
+                );
+            }
+            if let Some((lo, hi)) = tail_clear {
+                staging.put_fill(
+                    "packed_grammar_mask",
+                    row_byte_off + lo * size_of::<i32>(),
+                    0xff,
+                    (hi - lo) * size_of::<i32>(),
+                );
+            }
+            *tail_ones_from = new_tail;
+        }
     }
 }
 
@@ -1561,5 +1828,221 @@ mod unconstrained_mask_cache_tests {
 
         cache.clear();
         assert!(!cache.contains_exact("sampling_grammar_mask", 0, stride));
+    }
+
+    #[test]
+    fn packed_grammar_resident_diff_elides_unchanged_rows_and_neutral_tails() {
+        use super::{
+            PackedGrammarResident, neutralize_packed_grammar_row, stage_packed_grammar_row,
+        };
+        use crate::model::inputs::UploadBatch;
+
+        let width = 8usize;
+        let mask_words = 4040usize; // DSV41 129,280-token vocabulary
+        let row_words = width * mask_words;
+        let row_bytes = row_words * size_of::<i32>();
+        let mut staging = UploadBatch::default();
+        let mut resident = PackedGrammarResident::Unknown;
+        let mut free_vecs = Vec::new();
+
+        // 1. Unknown -> AllOnes via neutralize uploads full row once, then 0 bytes on repeat.
+        neutralize_packed_grammar_row(&mut staging, &mut resident, &mut free_vecs, 0, row_bytes);
+        assert_eq!(staging.uploads().len(), 1);
+        assert_eq!(staging.uploads()[0].bytes.len(), row_bytes);
+        assert!(staging.uploads()[0].bytes.iter().all(|&b| b == 0xff));
+        staging.clear();
+        neutralize_packed_grammar_row(&mut staging, &mut resident, &mut free_vecs, 0, row_bytes);
+        assert!(staging.uploads().is_empty());
+
+        // 2. AllOnes -> active 1-position prefix uploads ONLY 1 position (16,160 B instead of 129,280 B).
+        let mut pos1 = vec![0x5555_5555_i32; mask_words];
+        stage_packed_grammar_row(
+            &mut staging,
+            &mut resident,
+            &mut free_vecs,
+            0,
+            row_words,
+            row_bytes,
+            &pos1,
+        );
+        assert_eq!(staging.uploads().len(), 1);
+        assert_eq!(staging.uploads()[0].offset, 0);
+        assert_eq!(staging.uploads()[0].bytes.len(), mask_words * 4);
+        staging.clear();
+
+        // 3. Re-submitting the exact same active 1-position mask stages 0 bytes.
+        stage_packed_grammar_row(
+            &mut staging,
+            &mut resident,
+            &mut free_vecs,
+            0,
+            row_words,
+            row_bytes,
+            &pos1,
+        );
+        assert!(staging.uploads().is_empty());
+
+        // 4. Changing only 2 words in position 0 uploads ONLY those 8 bytes.
+        pos1[100] = 0x1234_5678;
+        pos1[101] = 0x0fed_cba9;
+        stage_packed_grammar_row(
+            &mut staging,
+            &mut resident,
+            &mut free_vecs,
+            0,
+            row_words,
+            row_bytes,
+            &pos1,
+        );
+        assert_eq!(staging.uploads().len(), 1);
+        assert_eq!(staging.uploads()[0].offset, 100 * 4);
+        assert_eq!(staging.uploads()[0].bytes.len(), 8);
+        staging.clear();
+
+        // 5. Extending to 3 active positions uploads ONLY positions 1..3; shrinking back to 1
+        //    position neutralizes ONLY positions 1..3 via fill(0xff).
+        let mut pos3 = vec![0x3333_3333_i32; 3 * mask_words];
+        pos3[..mask_words].copy_from_slice(&pos1);
+        stage_packed_grammar_row(
+            &mut staging,
+            &mut resident,
+            &mut free_vecs,
+            0,
+            row_words,
+            row_bytes,
+            &pos3,
+        );
+        assert_eq!(staging.uploads().len(), 1);
+        assert_eq!(staging.uploads()[0].offset, mask_words * 4);
+        assert_eq!(staging.uploads()[0].bytes.len(), 2 * mask_words * 4);
+        staging.clear();
+
+        stage_packed_grammar_row(
+            &mut staging,
+            &mut resident,
+            &mut free_vecs,
+            0,
+            row_words,
+            row_bytes,
+            &pos1,
+        );
+        assert_eq!(staging.uploads().len(), 1);
+        assert_eq!(staging.uploads()[0].offset, mask_words * 4);
+        assert_eq!(staging.uploads()[0].bytes.len(), 2 * mask_words * 4);
+        assert!(staging.uploads()[0].bytes.iter().all(|&b| b == 0xff));
+        staging.clear();
+
+        // 6. Neutralizing row clears ONLY the active 1-position prefix and recycles the Vec.
+        neutralize_packed_grammar_row(&mut staging, &mut resident, &mut free_vecs, 0, row_bytes);
+        assert_eq!(staging.uploads().len(), 1);
+        assert_eq!(staging.uploads()[0].offset, 0);
+        assert_eq!(staging.uploads()[0].bytes.len(), mask_words * 4);
+        assert!(staging.uploads()[0].bytes.iter().all(|&b| b == 0xff));
+        assert_eq!(free_vecs.len(), 1);
+        assert!(free_vecs[0].iter().all(|&w| w == -1));
+    }
+
+    #[test]
+    fn packed_grammar_staging_ab_c256_to_c2048_bytes_and_wall() {
+        use super::{
+            PackedGrammarResident, neutralize_packed_grammar_row, stage_packed_grammar_row,
+        };
+        use crate::model::inputs::UploadBatch;
+        use std::time::Instant;
+
+        let width = 8usize;
+        let mask_words = 4040usize;
+        let row_words = width * mask_words;
+        let row_bytes = row_words * size_of::<i32>();
+
+        // Model steady constrained rounds (e.g. tool-call bursts with 30% constrained lanes,
+        // average valid_positions = 2.5, half of constrained lanes holding same mask or
+        // single-position mask across rounds) across C256..C2048 per-rank batch widths.
+        for &(label, batch, constrained_lanes) in &[
+            ("C256-b64", 64usize, 20usize),
+            ("C512-b128", 128, 40),
+            ("C1024-b256", 256, 80),
+            ("C2048-b512", 512, 160),
+        ] {
+            let rounds = 8usize;
+            // Legacy path: fresh Vec<i32>(row_words) per constrained lane + full put_i32_slice.
+            let mut legacy_staging = UploadBatch::default();
+            let mut legacy_bytes = 0usize;
+            let t_leg = Instant::now();
+            for r in 0..rounds {
+                legacy_staging.clear();
+                for row in 0..constrained_lanes {
+                    let valid_pos = if row % 3 == 0 { 1 } else if row % 3 == 1 { 2 } else { 4 };
+                    let mut buf = vec![0i32; row_words];
+                    for p in 0..valid_pos {
+                        let base = p * mask_words;
+                        buf[base..base + mask_words].fill(if row % 2 == 0 {
+                            0x5555_5555
+                        } else {
+                            (0x1111_0000 + r as i32) | 1
+                        });
+                    }
+                    buf[valid_pos * mask_words..].fill(-1);
+                    legacy_staging.put_i32_slice("packed_grammar_mask", row * row_bytes, &buf);
+                }
+                legacy_bytes += legacy_staging.uploads().iter().map(|u| u.bytes.len()).sum::<usize>();
+            }
+            let leg_ms = t_leg.elapsed().as_secs_f64() * 1e3 / rounds as f64;
+
+            // New path: reusable flat scratch + active-prefix fill + resident diffing.
+            let mut resident = vec![PackedGrammarResident::AllOnes; batch];
+            let mut free_vecs = Vec::new();
+            let mut diff_staging = UploadBatch::default();
+            let mut flat_scratch = vec![0i32; constrained_lanes * 4 * mask_words];
+            let mut diff_bytes = 0usize;
+            // Warm up round 0 into resident shadows before timing steady rounds 1..rounds.
+            let t_new = Instant::now();
+            for r in 0..rounds {
+                diff_staging.clear();
+                let mut off = 0usize;
+                for row in 0..constrained_lanes {
+                    let valid_pos = if row % 3 == 0 { 1 } else if row % 3 == 1 { 2 } else { 4 };
+                    let len = valid_pos * mask_words;
+                    let slice = &mut flat_scratch[off..off + len];
+                    slice.fill(if row % 2 == 0 {
+                        0x5555_5555
+                    } else {
+                        (0x1111_0000 + r as i32) | 1
+                    });
+                    stage_packed_grammar_row(
+                        &mut diff_staging,
+                        &mut resident[row],
+                        &mut free_vecs,
+                        row * row_bytes,
+                        row_words,
+                        row_bytes,
+                        slice,
+                    );
+                    off += len;
+                }
+                for row in constrained_lanes..batch {
+                    neutralize_packed_grammar_row(
+                        &mut diff_staging,
+                        &mut resident[row],
+                        &mut free_vecs,
+                        row * row_bytes,
+                        row_bytes,
+                    );
+                }
+                diff_bytes += diff_staging.uploads().iter().map(|u| u.bytes.len()).sum::<usize>();
+            }
+            let new_ms = t_new.elapsed().as_secs_f64() * 1e3 / rounds as f64;
+            let leg_mib = legacy_bytes as f64 / (rounds as f64 * 1024.0 * 1024.0);
+            let new_mib = diff_bytes as f64 / (rounds as f64 * 1024.0 * 1024.0);
+            eprintln!(
+                "PackedGrammarDiff A/B [{label} ({constrained_lanes}/{batch} constrained)]: legacy={leg_mib:.2} MiB/rd ({leg_ms:.2} ms/rd) -> resident_diff={new_mib:.2} MiB/rd ({new_ms:.2} ms/rd) | bytes_ratio={:.2}x, speedup={:.2}x",
+                leg_mib / new_mib.max(1e-6),
+                leg_ms / new_ms.max(1e-6),
+            );
+            assert!(
+                diff_bytes * 4 < legacy_bytes,
+                "[{label}] resident diffing must cut staged H2D bytes by >4x (legacy={legacy_bytes}, diff={diff_bytes})"
+            );
+        }
     }
 }

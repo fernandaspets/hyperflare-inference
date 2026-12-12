@@ -758,6 +758,49 @@ impl RequestGrammar {
                 "packed grammar mask slice does not match vocabulary geometry",
             ));
         }
+        let valid_positions =
+            self.fill_packed_masks_active(drafts, prefix_limit, width, words, out)?;
+        if valid_positions < width {
+            out[valid_positions * words..].fill(-1);
+        }
+        Ok(valid_positions)
+    }
+
+    /// Computes only the active prefix positions `0..valid_positions`
+    /// (`1..=prefix_limit.min(width)`) into `out[..valid_positions * words]` without touching
+    /// trailing neutral positions `valid_positions..width`.
+    ///
+    /// Callers pairing this with resident neutral-tail diffing avoid writing and uploading
+    /// trailing all-ones (`-1i32`) words, and skip `matcher.deep_clone()` whenever draft 0 is
+    /// already disallowed, out of range, or a permitted EOS.
+    pub fn fill_packed_masks_active(
+        &mut self,
+        drafts: &[i32],
+        prefix_limit: usize,
+        width: usize,
+        words: usize,
+        out: &mut [i32],
+    ) -> Result<usize> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.stopped {
+            return Err(Error::admission(
+                AdmissionError::Grammar,
+                "grammar already consumed EOS",
+            ));
+        }
+        let limit = prefix_limit.min(width).max(1);
+        if width == 0
+            || words < self.mask.len()
+            || out.len() < limit.saturating_mul(words)
+            || out.len() > width.saturating_mul(words)
+        {
+            return Err(Error::admission(
+                AdmissionError::Grammar,
+                "packed grammar mask slice does not match vocabulary geometry",
+            ));
+        }
         if self.mask_dirty {
             self.sync_mask()?;
         }
@@ -765,10 +808,20 @@ impl RequestGrammar {
         out[..mask_words].copy_from_slice(&self.mask);
         out[mask_words..words].fill(0);
 
-        let limit = prefix_limit.min(width).max(1);
         let max_drafts = limit.saturating_sub(1).min(drafts.len());
         if max_drafts == 0 {
-            out[words..].fill(-1);
+            return Ok(1);
+        }
+
+        // Fast-path: check draft 0 against position 0's mask and EOS set before paying for
+        // `matcher.deep_clone()`.
+        let first_raw = drafts[0];
+        if first_raw < 0 || (first_raw as usize) >= self.tokenizer_vocab {
+            return Ok(1);
+        }
+        let first_token = first_raw as u32;
+        let first_word = out[first_token as usize / 32] as u32;
+        if first_word & (1_u32 << (first_token % 32)) == 0 || self.eos_ids.contains(&first_token) {
             return Ok(1);
         }
 
@@ -782,18 +835,23 @@ impl RequestGrammar {
         };
 
         for step in 0..max_drafts {
-            let raw = drafts[step];
-            if raw < 0 || (raw as usize) >= self.tokenizer_vocab {
-                break;
-            }
-            let token = raw as u32;
-            let prev_word = out[step * words + (token as usize / 32)] as u32;
-            if prev_word & (1_u32 << (token % 32)) == 0 {
-                break;
-            }
-            if self.eos_ids.contains(&token) {
-                break;
-            }
+            let token = if step == 0 {
+                first_token
+            } else {
+                let raw = drafts[step];
+                if raw < 0 || (raw as usize) >= self.tokenizer_vocab {
+                    break;
+                }
+                let token = raw as u32;
+                let prev_word = out[step * words + (token as usize / 32)] as u32;
+                if prev_word & (1_u32 << (token % 32)) == 0 {
+                    break;
+                }
+                if self.eos_ids.contains(&token) {
+                    break;
+                }
+                token
+            };
             if probe.consume_token(token).is_err() || !probe.stop_reason().is_ok() {
                 break;
             }
@@ -801,10 +859,12 @@ impl RequestGrammar {
                 break;
             };
             let dst = &mut out[(step + 1) * words..(step + 2) * words];
-            dst.fill(0);
-            for (destination, &word) in dst[..mask_words].iter_mut().zip(allowed.as_slice()) {
+            let allowed_words = allowed.as_slice();
+            let copied = mask_words.min(allowed_words.len());
+            for (destination, &word) in dst[..copied].iter_mut().zip(&allowed_words[..copied]) {
                 *destination = word as i32;
             }
+            dst[copied..words].fill(0);
             if tail_bits != 0 {
                 dst[self.tokenizer_vocab / 32] &= tail_mask;
             }
@@ -812,9 +872,6 @@ impl RequestGrammar {
                 break;
             }
             valid_positions = step + 2;
-        }
-        if valid_positions < width {
-            out[valid_positions * words..].fill(-1);
         }
         Ok(valid_positions)
     }

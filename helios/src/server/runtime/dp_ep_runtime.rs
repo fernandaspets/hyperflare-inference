@@ -49,8 +49,8 @@ use super::{
     validate_sampling_admissions,
 };
 use super::super::split_speculative::{
-    SplitCatalog, SplitLaneInput, SplitLaneOutcome, borrow_packed_grammar_rows,
-    build_packed_grammar_buffers, demanded_verify_tokens, merge_phase_timing, select_verify_entry,
+    PackedGrammarScratch, SplitCatalog, SplitLaneInput, SplitLaneOutcome, demanded_verify_tokens,
+    merge_phase_timing,
 };
 
 /// Minimal rank execution seam allowing production [`GraphExecutor`] execution and
@@ -1784,6 +1784,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
     let mut encoder_bypass_waves = 0usize;
     let mut decode_wait_waves = 0usize;
     let mut wide_wave_seq = 0u64;
+    let mut packed_grammar_scratch = PackedGrammarScratch::default();
     // Advisory local hint OR'd across all ranks inside `agree_narrow_cycle`; never branch on it
     // directly to enter an all-rank admission barrier.
     let mut narrow_want_retry_deferred = true;
@@ -2035,13 +2036,14 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                             let summary = worker.scheduler.dp_ep_ready_summary();
                             let offered_prefill = summary.ready_prefill_lanes > 0;
                             let offered_decode = summary.ready_decode_lanes > 0;
-                            let (did_prefill, did_decode) = execute_narrow_step(
+                            let (did_prefill, did_decode) = execute_narrow_step_with_scratch(
                                 rank,
                                 worker,
                                 backend,
                                 coordinator,
                                 Some(dual),
                                 other,
+                                &mut packed_grammar_scratch,
                             )?;
                             if offered_prefill && !did_prefill {
                                 prefill_wait_waves = prefill_wait_waves.saturating_add(1);
@@ -2309,6 +2311,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                     proposal_graph,
                     action,
                     &mut cached_prefill_plans,
+                    &mut packed_grammar_scratch,
                 )?;
                 let fallback =
                     matches!(action, DpEpRankAction::SpecWidthOne { .. }) && offered_multi_token_decode;
@@ -2371,6 +2374,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                         draft_tokens,
                         proposal_graph,
                         active_ranks[rank],
+                        &mut packed_grammar_scratch,
                     )?
                 };
                 (false, did, false, false, None)
@@ -2565,6 +2569,7 @@ fn plan_narrow_step<B: RankBackend>(
     })
 }
 
+#[cfg(test)]
 fn execute_narrow_step<B: RankBackend>(
     rank: usize,
     worker: &mut Worker<'_>,
@@ -2572,6 +2577,19 @@ fn execute_narrow_step<B: RankBackend>(
     coordinator: &DpEpCoordinator,
     dual: Option<&DualModeIngress>,
     step: NarrowStep,
+) -> Result<(bool, bool)> {
+    let mut scratch = PackedGrammarScratch::default();
+    execute_narrow_step_with_scratch(rank, worker, backend, coordinator, dual, step, &mut scratch)
+}
+
+fn execute_narrow_step_with_scratch<B: RankBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    backend: &mut B,
+    coordinator: &DpEpCoordinator,
+    dual: Option<&DualModeIngress>,
+    step: NarrowStep,
+    packed_grammar_scratch: &mut PackedGrammarScratch,
 ) -> Result<(bool, bool)> {
     let catalog = coordinator.catalog();
     let record_step_metrics = rank == 0;
@@ -2609,6 +2627,7 @@ fn execute_narrow_step<B: RankBackend>(
                 draft_tokens,
                 proposal_graph,
                 &plan,
+                packed_grammar_scratch,
             )?;
             return Ok((false, true));
         }
@@ -4428,6 +4447,16 @@ fn execute_prestaged_hetero_phase2<B: RankBackend>(
     }
 }
 
+struct PreStagedHeteroSplitVerify {
+    verify_plan: ScheduledPlan,
+    verify_fence: Fence,
+    agreed: DpEpVerifyEntry,
+    prop_completion: FrameCompletion,
+    confidence: Vec<Vec<f32>>,
+    requires_empty_queue: bool,
+    blocks_following: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_hetero_split_wave<B: RankBackend>(
     rank: usize,
@@ -4440,6 +4469,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
     proposal_graph: usize,
     action: DpEpRankAction,
     cached_prefill_plans: &mut CachedPrefillPlans,
+    packed_grammar_scratch: &mut PackedGrammarScratch,
 ) -> Result<(bool, bool)> {
     let ladder = coordinator
         .catalog()
@@ -4451,7 +4481,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
     // `SplitVerify` riders draft live while prefill/decode/idle peers run zero-live and
     // overlap Phase-2 staging (`commit` + `pack_inputs_for_graph`) behind Phase-1 GPU execution.
     let mut prestaged_phase2: Option<PreStagedHeteroPhase2> = None;
-    let phase1 = (|| -> Result<Option<(ScheduledPlan, FrameCompletion, Vec<Vec<f32>>, DpEpVerifyEntry)>> {
+    let phase1 = (|| -> Result<Option<PreStagedHeteroSplitVerify>> {
         if let DpEpRankAction::SplitVerify { verify_budget } = action {
             worker
                 .scheduler
@@ -4491,6 +4521,103 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     true,
                     false,
                 )?;
+
+                // When this rank has no active grammar mask and Phase 2's verifier is already
+                // uniquely determined under `verify_budget` (single eligible rung or host
+                // ceiling cap), pre-stage Phase 2 (`retarget` + `commit` + `pack`) in the shadow
+                // of Phase-1 GPU execution — exact mirror of `prestage_hetero_phase2`.
+                let has_constrained_lane = plan.lanes.iter().any(|lane| {
+                    worker
+                        .admissions
+                        .get(lane.request.slot as usize)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|admission| admission.grammar.mask().is_some())
+                });
+                let total_ceiling: usize = plan.lanes.iter().map(|lane| lane.tokens).sum();
+                let pre_chosen = if !has_constrained_lane {
+                    let mut eligible = ladder.verifiers.iter().copied().filter(|entry| {
+                        entry.packed_token_capacity >= plan.lanes.len()
+                            && entry.packed_token_capacity <= verify_budget
+                    });
+                    match (eligible.next(), eligible.next()) {
+                        (Some(first), None) => Some(first),
+                        (Some(first), Some(_))
+                            if total_ceiling <= first.packed_token_capacity =>
+                        {
+                            Some(first)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(agreed) = pre_chosen {
+                    let shadow_staged = (|| -> Result<(ScheduledPlan, Fence, bool, bool)> {
+                        let verify_plan = worker.scheduler.retarget_split_verify(
+                            &plan,
+                            batch_capacity,
+                            draft_tokens,
+                            agreed.packed_token_capacity,
+                        )?;
+                        let verify_fence = backend.next_fence()?;
+                        worker.scheduler.commit(&verify_plan, verify_fence)?;
+                        {
+                            let inputs = worker
+                                .inputs
+                                .as_mut()
+                                .expect("worker inputs initialized before submission");
+                            inputs.pack_validated_step_active_grammar(
+                                worker.config,
+                                &worker.scheduler,
+                                &verify_plan,
+                                &worker.admissions,
+                                agreed.graph_index,
+                                &[],
+                            )?;
+                        }
+                        let requires_empty_queue =
+                            worker.scheduler.plan_requires_empty_queue(&verify_plan);
+                        let blocks_following = worker
+                            .scheduler
+                            .submitted_step(verify_fence)?
+                            .requires_feedback;
+                        Ok((
+                            verify_plan,
+                            verify_fence,
+                            requires_empty_queue,
+                            blocks_following,
+                        ))
+                    })();
+                    let prop_completion =
+                        poll_until_fence(backend, fence, coordinator, worker.metrics)?;
+                    worker.check_async_transfers()?;
+                    for lane in &plan.lanes {
+                        let record = &prop_completion.records[lane.request.slot as usize];
+                        if record.status == 3 {
+                            return Err(ExecutionError::Device {
+                                code: record.error_code,
+                            }
+                            .into());
+                        }
+                    }
+                    let (verify_plan, verify_fence, requires_empty_queue, blocks_following) =
+                        shadow_staged?;
+                    let confidence = prop_completion
+                        .proposal_confidence
+                        .clone()
+                        .ok_or("DP-EP hetero-split proposal completion lacks proposal_confidence")?;
+                    return Ok(Some(PreStagedHeteroSplitVerify {
+                        verify_plan,
+                        verify_fence,
+                        agreed,
+                        prop_completion,
+                        confidence,
+                        requires_empty_queue,
+                        blocks_following,
+                    }));
+                }
+
                 let prop_completion =
                     poll_until_fence(backend, fence, coordinator, worker.metrics)?;
                 worker.check_async_transfers()?;
@@ -4573,7 +4700,54 @@ fn execute_hetero_split_wave<B: RankBackend>(
                         .verifier_for_demand_capped(demand, verify_budget)
                         .ok_or("DP-EP hetero-split verify budget cannot cover active lanes")?
                 };
-                return Ok(Some((plan, prop_completion, confidence, chosen)));
+                // Stage Phase 2 (`retarget` + active-prefix packed grammar + `commit` + `pack`)
+                // before `agree_hetero_split_phase2` so peer drain overlaps staging and every
+                // rank enters the Phase-2 `FullMainOnly` collective simultaneously.
+                let verify_plan = worker.scheduler.retarget_split_verify(
+                    &plan,
+                    batch_capacity,
+                    draft_tokens,
+                    chosen.packed_token_capacity,
+                )?;
+                fill_packed_grammar_for_verify(
+                    worker,
+                    chosen.binds_packed_grammar_mask,
+                    &verify_plan,
+                    prop_completion.packed_grammar_drafts.as_deref(),
+                    packed_grammar_scratch,
+                )?;
+                let verify_fence = backend.next_fence()?;
+                worker.scheduler.commit(&verify_plan, verify_fence)?;
+                {
+                    let inputs = worker
+                        .inputs
+                        .as_mut()
+                        .expect("worker inputs initialized before submission");
+                    let packed_rows = packed_grammar_scratch.borrow_rows();
+                    inputs.pack_validated_step_active_grammar(
+                        worker.config,
+                        &worker.scheduler,
+                        &verify_plan,
+                        &worker.admissions,
+                        chosen.graph_index,
+                        &packed_rows,
+                    )?;
+                }
+                let requires_empty_queue =
+                    worker.scheduler.plan_requires_empty_queue(&verify_plan);
+                let blocks_following = worker
+                    .scheduler
+                    .submitted_step(verify_fence)?
+                    .requires_feedback;
+                return Ok(Some(PreStagedHeteroSplitVerify {
+                    verify_plan,
+                    verify_fence,
+                    agreed: chosen,
+                    prop_completion,
+                    confidence,
+                    requires_empty_queue,
+                    blocks_following,
+                }));
             }
         }
         if !matches!(action, DpEpRankAction::SplitVerify { .. }) {
@@ -4639,41 +4813,26 @@ fn execute_hetero_split_wave<B: RankBackend>(
     // `Decode`, `SpecWidthOne`, and `ZeroLive` siblings.
     let phase2 = (|| -> Result<(bool, bool)> {
         if matches!(action, DpEpRankAction::SplitVerify { .. }) {
-            if let Some((plan, prop_completion, confidence, agreed)) = active_phase1 {
-                let verify_plan = worker.scheduler.retarget_split_verify(
-                    &plan,
-                    batch_capacity,
-                    draft_tokens,
-                    agreed.packed_token_capacity,
-                )?;
-                let packed_buffers = build_packed_grammar_for_verify(
-                    worker,
-                    agreed.binds_packed_grammar_mask,
-                    &verify_plan,
-                    prop_completion.packed_grammar_drafts.as_deref(),
-                )?;
-                let verify_fence = backend.next_fence()?;
-                worker.scheduler.commit(&verify_plan, verify_fence)?;
-                {
-                    let inputs = worker
-                        .inputs
-                        .as_mut()
-                        .expect("worker inputs initialized before submission");
-                    let packed_rows = borrow_packed_grammar_rows(&packed_buffers);
-                    crate::model::pack_inputs_for_graph_with_packed_grammar(
-                        inputs,
-                        worker.config,
-                        &worker.scheduler,
-                        &verify_plan,
-                        &worker.admissions,
-                        agreed.graph_index,
-                        &packed_rows,
-                    )?;
+            if let Some(PreStagedHeteroSplitVerify {
+                verify_plan,
+                verify_fence,
+                agreed,
+                prop_completion,
+                confidence,
+                requires_empty_queue,
+                blocks_following,
+            }) = active_phase1
+            {
+                let current_fence = backend.next_fence()?;
+                if current_fence != verify_fence {
+                    return Err(Error::execution(
+                        ExecutionError::State,
+                        format!(
+                            "pre-staged HeteroSplit verify fence {:?} diverged from backend fence {:?}",
+                            verify_fence, current_fence
+                        ),
+                    ));
                 }
-                let requires_empty_queue =
-                    worker.scheduler.plan_requires_empty_queue(&verify_plan);
-                let blocks_following =
-                    worker.scheduler.submitted_step(verify_fence)?.requires_feedback;
                 submit_staged_backend(
                     worker,
                     backend,
@@ -4793,14 +4952,16 @@ fn execute_homogeneous_wave<B: RankBackend>(
     }
 }
 
-fn build_packed_grammar_for_verify(
+fn fill_packed_grammar_for_verify(
     worker: &mut Worker<'_>,
     binds_packed_grammar_mask: bool,
     verify_plan: &ScheduledStep,
     drafts: Option<&[Vec<i32>]>,
-) -> Result<Vec<(usize, Vec<i32>)>> {
+    scratch: &mut PackedGrammarScratch,
+) -> Result<()> {
+    scratch.clear();
     if !binds_packed_grammar_mask {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let any_constrained = verify_plan.lanes.iter().any(|lane| {
         worker
@@ -4810,7 +4971,7 @@ fn build_packed_grammar_for_verify(
             .is_some_and(|admission| admission.grammar.mask().is_some())
     });
     if !any_constrained {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let layout = worker
         .split_catalog
@@ -4819,29 +4980,19 @@ fn build_packed_grammar_for_verify(
     let drafts = drafts.ok_or("DP-EP split proposal completion lacks packed_grammar_drafts")?;
     let active_slots = &mut worker.active;
     let admissions = &worker.admissions;
-    build_packed_grammar_buffers(
+    scratch.build_active(
         layout,
         verify_plan,
         drafts,
         admissions,
-        |slot, draft_row, prefix_limit, out| {
-            let grammar = active_slots
-                .get_mut(slot)
-                .and_then(Option::as_mut)
-                .and_then(|entry| entry.incoming.prompt.grammar.as_mut());
-            let admission_mask = admissions
-                .get(slot)
-                .and_then(Option::as_ref)
-                .and_then(|admission| admission.grammar.mask());
-            super::super::split_speculative::fill_packed_grammar_for_lane(
-                layout,
-                grammar,
-                admission_mask,
-                draft_row,
-                prefix_limit,
-                out,
+        active_slots.iter_mut().enumerate().map(|(slot, entry)| {
+            (
+                slot,
+                entry
+                    .as_mut()
+                    .and_then(|active| active.incoming.prompt.grammar.as_mut()),
             )
-        },
+        }),
     )
 }
 
@@ -4953,29 +5104,34 @@ fn observe_split_round(
     emitted_total
 }
 
-/// Collects `(has_active_grammar_mask, active_decode_lanes)` for [`DpEpSplitChain::record_pre_wave`]
-/// in a single scan over active request slots.
+/// Collects `(has_active_decode_grammar_mask, active_decode_lanes)` for
+/// [`DpEpSplitChain::record_pre_wave`] in a single scan over active decode request slots.
+///
+/// Checks `admission.grammar.mask().is_some()` strictly on `Decode`-phase slots so tool-calling
+/// requests in unconstrained reasoning (`AdmissionGrammar::Disabled`/`UnmaskedEnabled`) and
+/// unmasked decode cohorts co-resident with grammar-constrained `Prefill` slots remain eligible
+/// for zero-midpoint stream chaining, while any masked `Decode` lane immediately forces the
+/// midpoint-synced `packed_grammar_mask` path.
 fn pre_wave_split_chain_state(worker: &Worker<'_>) -> (bool, usize) {
     let mut active_decode = 0usize;
     let mut active_grammar = false;
     for active in worker.active.iter().flatten() {
-        if !active_grammar && active.incoming.prompt.grammar.is_some() {
-            active_grammar = true;
-        }
         if worker
             .scheduler
             .request(active.request)
             .is_ok_and(|req| req.phase == crate::scheduler::RequestPhase::Decode)
         {
             active_decode += 1;
+            if !active_grammar
+                && worker
+                    .admissions
+                    .get(active.request.slot as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|admission| admission.grammar.mask().is_some())
+            {
+                active_grammar = true;
+            }
         }
-    }
-    if !active_grammar {
-        active_grammar = worker
-            .admissions
-            .iter()
-            .flatten()
-            .any(|admission| admission.grammar.mask().is_some());
     }
     (active_grammar, active_decode)
 }
@@ -4992,6 +5148,7 @@ fn execute_split_speculative_wave<B: RankBackend>(
     draft_tokens: usize,
     proposal_graph: usize,
     active: bool,
+    packed_grammar_scratch: &mut PackedGrammarScratch,
 ) -> Result<bool> {
     let ladder = coordinator
         .catalog()
@@ -5123,11 +5280,12 @@ fn execute_split_speculative_wave<B: RankBackend>(
                     draft_tokens,
                     agreed.packed_token_capacity,
                 )?;
-                let packed_buffers = build_packed_grammar_for_verify(
+                fill_packed_grammar_for_verify(
                     worker,
                     agreed.binds_packed_grammar_mask,
                     &verify_plan,
                     prop_completion.packed_grammar_drafts.as_deref(),
+                    packed_grammar_scratch,
                 )?;
                 let verify_fence = backend.next_fence()?;
                 worker.scheduler.commit(&verify_plan, verify_fence)?;
@@ -5136,9 +5294,8 @@ fn execute_split_speculative_wave<B: RankBackend>(
                         .inputs
                         .as_mut()
                         .expect("worker inputs initialized before submission");
-                    let packed_rows = borrow_packed_grammar_rows(&packed_buffers);
-                    crate::model::pack_inputs_for_graph_with_packed_grammar(
-                        inputs,
+                    let packed_rows = packed_grammar_scratch.borrow_rows();
+                    inputs.pack_validated_step_active_grammar(
                         worker.config,
                         &worker.scheduler,
                         &verify_plan,
@@ -5466,6 +5623,9 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                     round_elapsed_ns,
                 );
                 let round_us = split_round_us(round_start, &verify_completion.timing);
+                // Wide election uses `DpEpSplitWorldController` exclusively; pass `steady = false`
+                // so Wide chained timings never pollute `worker.split_depth`'s Narrow timing maps
+                // while online confidence calibration still learns from every chained Wide wave.
                 let emitted_total = observe_split_round(
                     worker,
                     &verify_plan,
@@ -5477,7 +5637,7 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                     draft_tokens,
                     agreed.packed_token_capacity,
                     round_us,
-                    true,
+                    false,
                 );
                 if verify_completion.proposal_confidence.is_none() {
                     verify_completion.proposal_confidence = Some(confidence);
@@ -5619,6 +5779,7 @@ fn execute_narrow_split_speculative<B: RankBackend>(
     draft_tokens: usize,
     proposal_graph: usize,
     locked_plan: &crate::scheduler::LockedStepPlan,
+    packed_grammar_scratch: &mut PackedGrammarScratch,
 ) -> Result<()> {
     let ladder = coordinator
         .catalog()
@@ -5765,11 +5926,12 @@ fn execute_narrow_split_speculative<B: RankBackend>(
             agreed.entry.packed_token_capacity,
             &agreed.lane_tokens,
         )?;
-        let packed_buffers = build_packed_grammar_for_verify(
+        fill_packed_grammar_for_verify(
             worker,
             agreed.entry.binds_packed_grammar_mask,
             &verify_plan,
             agreed.packed_grammar_drafts.as_deref(),
+            packed_grammar_scratch,
         )?;
         let verify_fence = backend.next_fence()?;
         worker.scheduler.commit(&verify_plan, verify_fence)?;
@@ -5778,9 +5940,8 @@ fn execute_narrow_split_speculative<B: RankBackend>(
                 .inputs
                 .as_mut()
                 .expect("worker inputs initialized before submission");
-            let packed_rows = borrow_packed_grammar_rows(&packed_buffers);
-            crate::model::pack_inputs_for_graph_with_packed_grammar(
-                inputs,
+            let packed_rows = packed_grammar_scratch.borrow_rows();
+            inputs.pack_validated_step_active_grammar(
                 worker.config,
                 &worker.scheduler,
                 &verify_plan,
@@ -6471,6 +6632,7 @@ mod tests {
         fail_rank_at_wave: Option<(usize, usize)>,
         fail_proposal_rank: Option<(usize, bool)>,
         prefill_gpu_ns_by_rank: Option<Vec<u64>>,
+        graph_gpu_ns_by_name: Option<HashMap<String, u64>>,
         emit_forbidden_token_when_unmasked: Option<u32>,
         multi_token_grammar_verifies: AtomicUsize,
         zero_live_packed_verifies: AtomicUsize,
@@ -6494,6 +6656,7 @@ mod tests {
                 fail_rank_at_wave: None,
                 fail_proposal_rank: None,
                 prefill_gpu_ns_by_rank: None,
+                graph_gpu_ns_by_name: None,
                 emit_forbidden_token_when_unmasked: None,
                 multi_token_grammar_verifies: AtomicUsize::new(0),
                 zero_live_packed_verifies: AtomicUsize::new(0),
@@ -7546,6 +7709,10 @@ mod tests {
                 && let Some(by_rank) = &self.fabric.prefill_gpu_ns_by_rank
             {
                 by_rank[self.rank]
+            } else if let Some(by_name) = &self.fabric.graph_gpu_ns_by_name
+                && let Some(&ns) = by_name.get(&graph.name)
+            {
+                ns
             } else {
                 100_000
             };
@@ -7553,6 +7720,10 @@ mod tests {
                 && let Some(by_rank) = &self.fabric.prefill_gpu_ns_by_rank
             {
                 by_rank[self.rank]
+            } else if let Some(by_name) = &self.fabric.graph_gpu_ns_by_name
+                && let Some(&ns) = by_name.get(&graph.name)
+            {
+                ns
             } else {
                 120_000
             };
@@ -14425,19 +14596,23 @@ mod tests {
             let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
             let coordinator = Arc::new(DpEpCoordinator::new(catalog));
 
-            // Seed unskewed fleet durations for every wide prefill graph and every 1x8 verifier:
-            // tokens2 = 40ms, tokens4 = 80ms, tokens8 = 600ms (drastically slower than tokens4 so
-            // tokens4 dominates behind a 50ms short prefill, while tokens8 is hidden behind a
-            // 900ms long prefill and wins for free).
+            // Seed unskewed fleet durations AND lock the mock backend's reported GPU/wall
+            // durations to the exact same values so heavy parallel CPU load can never drift
+            // `coordinator`'s rolling graph-duration tracker before rank 0's prefills arrive.
+            let mut graph_gpu_ns_by_name = HashMap::new();
             for (idx, g) in manifest.graphs.iter().enumerate() {
                 if g.kind.is_prefill() {
                     coordinator.record_graph_duration_for_test(idx, prefill_duration_ns, true);
+                    graph_gpu_ns_by_name.insert(g.name.clone(), prefill_duration_ns);
                 } else if g.name == "packed-verify1x8-drafts7-tokens2" {
                     coordinator.record_graph_duration_for_test(idx, 40_000_000, true);
+                    graph_gpu_ns_by_name.insert(g.name.clone(), 40_000_000);
                 } else if g.name == "packed-verify1x8-drafts7-tokens4" {
                     coordinator.record_graph_duration_for_test(idx, 80_000_000, true);
+                    graph_gpu_ns_by_name.insert(g.name.clone(), 80_000_000);
                 } else if g.name == "packed-verify1x8-drafts7-tokens8" {
                     coordinator.record_graph_duration_for_test(idx, 600_000_000, true);
+                    graph_gpu_ns_by_name.insert(g.name.clone(), 600_000_000);
                 }
             }
 
@@ -14449,7 +14624,9 @@ mod tests {
             ));
             let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
             let stop = Arc::new(AtomicBool::new(false));
-            let fabric = Arc::new(MockEpFabric::new(4, 8192));
+            let mut fabric = MockEpFabric::new(4, 8192);
+            fabric.graph_gpu_ns_by_name = Some(graph_gpu_ns_by_name);
+            let fabric = Arc::new(fabric);
             let mut senders = Vec::new();
             let mut threads = Vec::new();
             for rank in 0..4usize {
@@ -14493,9 +14670,12 @@ mod tests {
                 }));
             }
 
-            // Start long decoding requests on ranks 1..3 (`max_new = 120`) and immediately feed
-            // staggered `FullMainOnly` terminal prefills (100 tokens <= prefill_chunk_size = 256)
-            // on rank 0 so `HeteroSplit` overlaps rank 0 prefill with ranks 1..3 1x8 verify.
+            // Enqueue long decoding requests on ranks 1..3 (`max_new = 120`, safely under
+            // `make_dual_incoming`'s 256-event channel capacity) and wait until all 3 have
+            // completed prefill and entered Decode, then enqueue 6 `FullMainOnly` terminal
+            // prefills (100 tokens <= prefill_chunk_size = 256) on rank 0 with zero wall-clock
+            // sleeps so `HeteroSplit` deterministically overlaps rank 0 prefill with ranks 1..3
+            // 1x8 verify under any host CPU load.
             let mut streams = Vec::new();
             for r in 1..4usize {
                 let (inc, stream) = make_dual_incoming(
@@ -14506,17 +14686,31 @@ mod tests {
                 streams.push(stream);
             }
             coordinator.wake_all();
-            let prefill_start = fabric.observed_waves.lock().unwrap().len();
-            for i in 0..6u32 {
-                thread::sleep(Duration::from_millis(1));
-                let (pf_inc, pf_stream) = make_dual_incoming(
-                    plain_prompt((0..100u32).map(|k| 1000 + i * 200 + k).collect(), 4, None),
-                    metrics.clone(),
-                );
-                senders[0].send(vec![pf_inc]).unwrap();
-                coordinator.wake_all();
-                streams.push(pf_stream);
-            }
+            let prefill_start = loop {
+                let waves = fabric.observed_waves.lock().unwrap();
+                let has_decode = waves.iter().any(|wave| {
+                    wave.iter().any(|&(_, _, g, live)| {
+                        live && manifest.graphs[g].name.starts_with("packed-verify1x8-")
+                    })
+                });
+                if has_decode {
+                    break waves.len();
+                }
+                drop(waves);
+                thread::yield_now();
+            };
+            let rank0_batch: Vec<Incoming> = (0..6u32)
+                .map(|i| {
+                    let (pf_inc, pf_stream) = make_dual_incoming(
+                        plain_prompt((0..100u32).map(|k| 1000 + i * 200 + k).collect(), 4, None),
+                        metrics.clone(),
+                    );
+                    streams.push(pf_stream);
+                    pf_inc
+                })
+                .collect();
+            senders[0].send(rank0_batch).unwrap();
+            coordinator.wake_all();
             for stream in streams {
                 let _ = drain_generation(stream);
             }
@@ -19298,5 +19492,138 @@ mod tests {
         assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 0);
         assert_eq!(dual.wide_queue_lens[0].load(Ordering::Acquire), 0);
         assert_eq!(dual.wide_queue_lens[1].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn pre_wave_split_chain_state_ignores_reasoning_disabled_and_prefill_only_grammars() {
+        let (config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(8);
+        let scheduler = configure_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+
+        let tok = byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "ok": { "const": true } },
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+
+        // Admit two requests carrying compiled grammars: slot 0 moves to Decode in reasoning mode
+        // (`AdmissionGrammar::Disabled`), slot 1 remains in Prefill with `AdmissionGrammar::Masked`.
+        let (inc0, _s0) = make_dual_incoming(
+            plain_prompt(vec![65, 66, 67, 68], 32, Some(compiler.compile_json_schema(&schema).unwrap())),
+            metrics.clone(),
+        );
+        let (inc1, _s1) = make_dual_incoming(
+            plain_prompt(vec![69, 70, 71, 72], 32, Some(compiler.compile_json_schema(&schema).unwrap())),
+            metrics.clone(),
+        );
+        worker.pending.push_back(inc0);
+        worker.pending.push_back(inc1);
+        let _ = worker.admit().unwrap();
+
+        let slot0 = worker.active[0].as_ref().unwrap().request;
+        let slot1 = worker.active[1].as_ref().unwrap().request;
+        // Complete rank-local Init maintenance so both admitted requests enter Prefill.
+        let init_step = worker.scheduler.plan_rank_local_maintenance().unwrap();
+        worker.scheduler.commit(&init_step, Fence(1)).unwrap();
+        let mut init_recs = vec![CompletionRecord::default(); config.limits.request_capacity()];
+        for lane in &init_step.lanes {
+            init_recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: 1,
+                consumed_tokens: 0,
+                generated_tokens: 0,
+                token_id: -1,
+                status: 1,
+                ..Default::default()
+            };
+        }
+        worker
+            .scheduler
+            .complete(Fence(1), &init_recs, ExecutionTiming::default())
+            .unwrap();
+        // Simulate terminal prefill completing on slot 0 and entering unconstrained reasoning.
+        let step0 = worker
+            .scheduler
+            .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+            .unwrap();
+        assert_eq!(step0.lanes[0].request, slot0);
+        worker.scheduler.commit(&step0, Fence(2)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); config.limits.request_capacity()];
+        recs[slot0.slot as usize] = CompletionRecord {
+            generation: slot0.generation as i64,
+            submission_sequence: 2,
+            consumed_tokens: 4,
+            generated_tokens: 1,
+            token_id: 65,
+            status: 1,
+            ..Default::default()
+        };
+        worker
+            .scheduler
+            .complete(Fence(2), &recs, ExecutionTiming::default())
+            .unwrap();
+        // Complete post-prefill Snapshot maintenance if scheduled so slot 0 transitions to Decode.
+        if let Some(snap_step) = worker.scheduler.plan_rank_local_maintenance() {
+            worker.scheduler.commit(&snap_step, Fence(3)).unwrap();
+            let mut snap_recs = vec![CompletionRecord::default(); config.limits.request_capacity()];
+            for lane in &snap_step.lanes {
+                snap_recs[lane.request.slot as usize] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: 3,
+                    consumed_tokens: 4,
+                    generated_tokens: 1,
+                    token_id: -1,
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            worker
+                .scheduler
+                .complete(Fence(3), &snap_recs, ExecutionTiming::default())
+                .unwrap();
+        }
+        worker.admissions[slot0.slot as usize]
+            .as_mut()
+            .unwrap()
+            .set_grammar(crate::model::AdmissionGrammar::Disabled);
+
+        // Slot 0 is in Decode with `prompt.grammar.is_some()` but `AdmissionGrammar::Disabled`;
+        // slot 1 is still in Prefill with `AdmissionGrammar::Masked`. Decode wave must allow chaining!
+        assert_eq!(
+            worker.scheduler.request(slot0).unwrap().phase,
+            crate::scheduler::RequestPhase::Decode
+        );
+        assert_eq!(
+            worker.scheduler.request(slot1).unwrap().phase,
+            crate::scheduler::RequestPhase::Prefill
+        );
+        assert!(worker.admissions[slot1.slot as usize].as_ref().unwrap().grammar.mask().is_some());
+        assert_eq!(pre_wave_split_chain_state(&worker), (false, 1));
+
+        // UnmaskedEnabled during reasoning must also stay chain-eligible.
+        worker.admissions[slot0.slot as usize]
+            .as_mut()
+            .unwrap()
+            .set_grammar(crate::model::AdmissionGrammar::UnmaskedEnabled);
+        assert_eq!(pre_wave_split_chain_state(&worker), (false, 1));
+
+        // The instant slot 0 transitions to Masked during Decode, chaining must disable immediately.
+        let mask_words = config.contract.vocabulary.div_ceil(32);
+        worker.admissions[slot0.slot as usize]
+            .as_mut()
+            .unwrap()
+            .set_grammar(crate::model::AdmissionGrammar::Masked(vec![0x55; mask_words]));
+        assert_eq!(pre_wave_split_chain_state(&worker), (true, 1));
     }
 }

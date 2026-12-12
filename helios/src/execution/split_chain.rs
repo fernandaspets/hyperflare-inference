@@ -176,17 +176,32 @@ impl SplitChainTracker {
     }
 }
 
-/// Resolves the unique phase-2 plan for a single-verifier Wide split ladder using the exact
-/// heterogeneous/homogeneous idle-partner rule enforced by `DpEpCoordinator::agree_split_verify_causal`.
+/// Resolves the unique phase-2 plan for a Wide split ladder when either only one verifier
+/// exists or pre-wave active decode lane counts exclude every narrower rung
+/// (`packed_token_capacity < max_active_lanes`), using the exact heterogeneous/homogeneous
+/// idle-partner rule enforced by `DpEpCoordinator::agree_split_verify_causal`.
 pub(crate) fn resolve_single_candidate_plan(
     catalog: &DpEpCatalog,
     ladder: &DpEpSplitLadder,
     active_ranks: &[bool],
+    batch_capacity: usize,
+    pre_wave_active_decode: &[usize],
 ) -> Option<SplitChainPlan> {
-    if ladder.verifiers.len() != 1 {
+    let max_active_lanes = active_ranks
+        .iter()
+        .zip(pre_wave_active_decode)
+        .map(|(&active, &lanes)| if active { lanes.min(batch_capacity) } else { 0 })
+        .max()
+        .unwrap_or(0);
+    let mut covering = ladder
+        .verifiers
+        .iter()
+        .copied()
+        .filter(|entry| entry.packed_token_capacity >= max_active_lanes);
+    let only = covering.next()?;
+    if covering.next().is_some() {
         return None;
     }
-    let only = ladder.verifiers[0];
     let active_count = active_ranks.iter().filter(|&&active| active).count();
     let agreed_info = catalog.graph(only.graph_index);
     let idle_graph = if active_count < catalog.world_size
@@ -568,7 +583,13 @@ impl DpEpSplitChain {
                 .sum();
             let load_bucket = spec_load_bucket(fleet_lanes, batch_capacity, catalog.world_size);
             let key = (false, batch_capacity, token_capacity, draft_tokens, load_bucket);
-            let single_candidate = resolve_single_candidate_plan(catalog, ladder, active_ranks);
+            let single_candidate = resolve_single_candidate_plan(
+                catalog,
+                ladder,
+                active_ranks,
+                batch_capacity,
+                &pre_wave_active,
+            );
             let predicted = inner
                 .tracker
                 .predict_chained(key, active_ranks, single_candidate)
@@ -786,5 +807,85 @@ mod tests {
         let mut nan_bids = high.clone();
         nan_bids[0].delta_e[dp_ep_split_pair_index(0, 1)] = f64::NAN;
         assert!(!retrospective_bids_support_packed(&ladder, 305, &nan_bids, high_base));
+    }
+
+    #[test]
+    fn resolve_single_candidate_plan_prunes_narrow_rungs_below_active_lanes() {
+        use crate::execution::dp_ep::DpEpGraphInfo;
+        let make_info = |index: usize, packed: usize| DpEpGraphInfo {
+            index,
+            kind: GraphKind::Speculative,
+            role: Some(SpeculativeRole::SplitVerify),
+            binds_packed_grammar_mask: false,
+            collective_class: CollectiveClass::FullMainOnly,
+            batch_capacity: 256,
+            token_capacity: 8,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            confidence_width: 0,
+            draft_tokens: 7,
+            effective_tokens: packed,
+            single_strip: true,
+            packed_prefill: false,
+            is_narrow: false,
+        };
+        let ladder = DpEpSplitLadder {
+            is_narrow: false,
+            batch_capacity: 256,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                DpEpVerifyEntry {
+                    graph_index: 0,
+                    packed_token_capacity: 128,
+                    binds_packed_grammar_mask: false,
+                },
+                DpEpVerifyEntry {
+                    graph_index: 1,
+                    packed_token_capacity: 256,
+                    binds_packed_grammar_mask: false,
+                },
+            ],
+        };
+        let catalog = DpEpCatalog {
+            world_size: 4,
+            ep_hetero_recv_tokens: 0,
+            ep_max_local_tokens: 0,
+            effective_ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+            graphs: vec![make_info(0, 128), make_info(1, 256)],
+            wide_indices: vec![0, 1],
+            narrow_indices: Vec::new(),
+            split_ladders: vec![ladder.clone()],
+            zero_live_full_main: None,
+            zero_live_encoder: None,
+            has_standalone_packed_prefill: false,
+            single_full_main_prefill_indices: Vec::new(),
+            single_encoder_prefill_indices: Vec::new(),
+            packed_full_main_prefill_indices: Vec::new(),
+            packed_encoder_prefill_indices: Vec::new(),
+            packed_prefill_indices: Vec::new(),
+            packed_terminal_prefill_indices: Vec::new(),
+            decode_indices: Vec::new(),
+            speculative_indices: vec![0, 1],
+            width_one_speculative_indices: Vec::new(),
+        };
+        let active = [true; 4];
+        // When max_active_lanes <= 128, both rungs cover -> not single-candidate.
+        assert!(
+            resolve_single_candidate_plan(&catalog, &ladder, &active, 256, &[100, 120, 110, 90])
+                .is_none()
+        );
+        // When any active rank exceeds 128 lanes, only P=256 covers -> immediate single-candidate chain.
+        let plan =
+            resolve_single_candidate_plan(&catalog, &ladder, &active, 256, &[100, 200, 110, 90])
+                .expect("only P=256 covers 200 active lanes");
+        assert_eq!(plan.agreed_packed, 256);
+        assert!(
+            plan.actions
+                .iter()
+                .all(|a| matches!(a, DpEpSplitVerifyAction::Verify(e) if e.packed_token_capacity == 256))
+        );
     }
 }
