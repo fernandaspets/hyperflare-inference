@@ -50,7 +50,9 @@ pub struct SimConfig {
     pub enable_coalesce: bool,
     pub kv_pages_override: Option<Vec<u32>>,
     pub snapshots_override: Option<u32>,
+    pub snapshot_alias_pages_override: Option<u32>,
     pub max_active_per_rank_override: Option<usize>,
+    pub draft_tokens_override: Option<usize>,
 }
 
 /// Fast deterministic xorshift64* PRNG for speculative draft confidences & acceptance.
@@ -136,16 +138,22 @@ impl RankState {
             .cloned()
             .collect();
 
+        let effective_snapshots = if profile.snapshot_alias_pages > 0 {
+            snapshots.min(kv_pages / profile.snapshot_alias_pages)
+        } else {
+            snapshots
+        };
         let limits = SchedulerLimits {
             max_active: max_active_per_rank,
             request_slots: max_active_per_rank,
             max_sequence_tokens: profile.max_sequence_tokens,
             prefill_chunk_size: profile.prefill_chunk_size,
             pages: kv_pages,
-            snapshots,
+            snapshots: effective_snapshots,
         };
+        let spec_width = profile.draft_tokens.clamp(1, 7) + 1;
         let capabilities = SchedulerCapabilities {
-            completion_token_capacity: 8,
+            completion_token_capacity: spec_width,
             vocabulary: 129_280,
             page_tokens: profile.page_tokens,
             vision: crate::model::VisionCapabilities::disabled(),
@@ -160,7 +168,14 @@ impl RankState {
         let mut scheduler = RequestScheduler::new([rank as u8; 32], limits, capabilities)?;
         scheduler.graph_durations(&wide_graphs)?;
         scheduler.configure_policy(PolicyConfig::default())?;
-        scheduler.enable_speculation(&[1, 8])?;
+        if profile.snapshot_alias_pages > 0 && effective_snapshots > 0 {
+            let stride = profile.snapshot_alias_pages;
+            let ranges: Vec<std::ops::Range<u32>> = (0..effective_snapshots)
+                .map(|s| (s * stride)..((s + 1) * stride))
+                .collect();
+            scheduler.share_snapshot_pages(&ranges)?;
+        }
+        scheduler.enable_speculation(&[1, spec_width])?;
 
         let mut prefill_caps: Vec<usize> = wide_graphs
             .iter()
@@ -259,6 +274,7 @@ fn snapshot_fleet_cache(ranks: &[RankState]) -> FleetCacheSnapshot {
         snap.kv_free_pages += s.free_pages;
         snap.kv_used_pages += cap.saturating_sub(s.free_pages);
         snap.cached_kv_pages += s.cached_pages;
+        snap.snapshot_backing_pages += s.snapshot_backing_pages;
         snap.snapshot_capacity += s.snapshot_capacity;
         snap.free_snapshots += s.free_snapshots;
         snap.cached_checkpoints += s.cached_checkpoints;
@@ -414,6 +430,7 @@ fn sample_lane_confidence(
 fn build_wide_proposal(
     rank: &RankState,
     catalog: &DpEpCatalog,
+    spec_width: usize,
     enable_split_spec: bool,
 ) -> DpEpRankProposal {
     let summary = rank.scheduler.dp_ep_ready_summary();
@@ -426,7 +443,7 @@ fn build_wide_proposal(
     if summary.ready_decode_lanes > 0 {
         let lanes = summary.ready_decode_lanes;
         if enable_split_spec
-            && let Some(ladder) = catalog.split_ladder_covering(false, lanes, 8)
+            && let Some(ladder) = catalog.split_ladder_covering(false, lanes, spec_width)
         {
             proposal.split_decode = Some(SplitDecodeProposal {
                 lanes,
@@ -584,9 +601,19 @@ pub fn run_simulation(
     if let Some(snaps) = cfg.snapshots_override {
         profile.snapshots_per_rank = snaps;
     }
+    if let Some(alias) = cfg.snapshot_alias_pages_override {
+        profile.snapshot_alias_pages = alias;
+    }
     if let Some(max_act) = cfg.max_active_per_rank_override {
         profile.max_active_per_rank = max_act;
     }
+    if let Some(d) = cfg.draft_tokens_override {
+        if !(1..=7).contains(&d) {
+            return Err(format!("--draft-tokens must be in 1..=7 (got {d})").into());
+        }
+        profile.draft_tokens = d;
+    }
+    let spec_width = profile.draft_tokens.clamp(1, 7) + 1;
 
     let (manifest, catalog) =
         profile.build_manifest_and_catalog(cfg.enable_split_spec, cfg.enable_narrow)?;
@@ -727,7 +754,7 @@ pub fn run_simulation(
                 turn_pos: lane.next_turn,
                 is_opening_turn: is_opening,
                 in_window,
-                started_ns: now_ns,
+                started_ns: lane.ready_at_ns.min(now_ns),
                 _load_guard: load_guard,
             });
         }
@@ -997,7 +1024,11 @@ pub fn run_simulation(
         // 6. Build per-rank proposals & elect fleet collective wave via live `decide_dp_ep_wave`.
         let proposals: Vec<DpEpRankProposal> = ranks
             .iter()
-            .map(|r| build_wide_proposal(r, &catalog, cfg.enable_split_spec))
+            .map(|r| {
+                r.scheduler.with_checkpoint_planning_scope(|| {
+                    build_wide_proposal(r, &catalog, spec_width, cfg.enable_split_spec)
+                })
+            })
             .collect();
         let decision = decide_dp_ep_wave(&catalog, &proposals, false);
 
@@ -1095,7 +1126,8 @@ pub fn run_simulation(
                 let max_packed = ladder.max_packed_token_capacity();
 
                 // Phase 1: proposal + live SplitDepthController midpoint bids.
-                let prop_gpu_ns = profile.split_proposal_gpu_ns(batch_capacity, use_narrow_timing);
+                let prop_gpu_ns =
+                    profile.split_proposal_gpu_ns(batch_capacity, draft_tokens, use_narrow_timing);
                 let mut bids = Vec::with_capacity(world_size);
                 let mut rank_confs: Vec<Vec<[f32; 7]>> = vec![Vec::new(); world_size];
                 let mut rank_plans: Vec<Option<ScheduledPlan>> = vec![None; world_size];
@@ -1138,7 +1170,7 @@ pub fn run_simulation(
                                 slot: l.request.slot as usize,
                                 generation: l.request.generation as i64,
                                 ceiling: l.tokens.max(1),
-                                confidence: &confs[i],
+                                confidence: &confs[i][..draft_tokens],
                             })
                             .collect();
                         let bid = ranks[r_idx].split_depth.build_dp_ep_bid(
@@ -1198,7 +1230,8 @@ pub fn run_simulation(
 
                     let slots = ranks[r_idx].max_active_per_rank;
                     let mut recs = vec![CompletionRecord::default(); slots];
-                    let mut conf_rows: Vec<Vec<f32>> = vec![vec![0.0; draft_tokens]; batch_capacity];
+                    let sidecar_cols = profile.draft_tokens.clamp(1, 7);
+                    let mut conf_rows: Vec<Vec<f32>> = vec![vec![0.0; sidecar_cols]; batch_capacity];
                     let mut outcomes: Vec<SplitLaneOutcome<'_>> = Vec::with_capacity(lanes_n);
                     let mut emitted_rank: usize = 0;
 
@@ -1338,7 +1371,8 @@ pub fn run_simulation(
                 actions,
                 ..
             } => {
-                let prop_gpu_ns = profile.split_proposal_gpu_ns(batch_capacity, false);
+                let prop_gpu_ns =
+                    profile.split_proposal_gpu_ns(batch_capacity, draft_tokens, false);
                 let mut phase2_max_ns: u64 = 0;
                 for (r_idx, action) in actions.iter().enumerate() {
                     match *action {
@@ -1545,6 +1579,12 @@ pub fn run_simulation(
             r.scheduler.advance_to(now_ns)?;
         }
     }
+    if iterations >= max_iterations {
+        return Err(format!(
+            "simulation hit safety iteration cap ({max_iterations}) before completing window"
+        )
+        .into());
+    }
 
     let cache_at_close = snapshot_fleet_cache(&ranks);
     let warm_wall_s = (window_open_ns as f64) / 1e9;
@@ -1712,7 +1752,8 @@ fn execute_spec_verify_on_rank(
     let avg_draft_share = (packed_token_capacity / lanes_n.max(1))
         .saturating_sub(1)
         .min(draft_tokens);
-    let mut conf_rows: Vec<Vec<f32>> = vec![vec![0.0; draft_tokens]; batch_capacity];
+    let sidecar_cols = profile.draft_tokens.clamp(1, 7);
+    let mut conf_rows: Vec<Vec<f32>> = vec![vec![0.0; sidecar_cols]; batch_capacity];
 
     for (i, lane) in plan.lanes.iter().enumerate() {
         let req = rank.scheduler.request(lane.request).unwrap();

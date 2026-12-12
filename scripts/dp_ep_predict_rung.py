@@ -303,10 +303,14 @@ def run_single_rung(
         cmd.append("--warm-full-pool")
     if args.max_concurrency_per_rank is not None:
         cmd.extend(["--max-concurrency-per-rank", str(args.max_concurrency_per_rank)])
+    if args.draft_tokens is not None:
+        cmd.extend(["--draft-tokens", str(args.draft_tokens)])
     if args.kv_pages_per_rank:
         cmd.extend(["--kv-pages-per-rank", args.kv_pages_per_rank])
     if args.snapshots_per_rank is not None:
         cmd.extend(["--snapshots-per-rank", str(args.snapshots_per_rank)])
+    if args.snapshot_alias_pages is not None:
+        cmd.extend(["--snapshot-alias-pages", str(args.snapshot_alias_pages)])
     if args.no_split_spec:
         cmd.append("--no-split-spec")
     if args.no_narrow:
@@ -397,8 +401,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--output-scale", type=float, default=1.0, help="Scale factor for turn output tokens")
     p.add_argument("--seed", type=int, default=0, help="Deterministic seed")
     p.add_argument("--max-concurrency-per-rank", type=int, default=None)
+    p.add_argument("--draft-tokens", type=int, default=None, help="Override speculative draft depth (1..=7)")
     p.add_argument("--kv-pages-per-rank", type=str, default=None)
     p.add_argument("--snapshots-per-rank", type=int, default=None)
+    p.add_argument("--snapshot-alias-pages", type=int, default=None, help="KV pages aliased per snapshot slot (0 = un-aliased)")
     p.add_argument("--no-split-spec", action="store_true")
     p.add_argument("--no-narrow", action="store_true")
     p.add_argument("--no-coalesce", action="store_true")
