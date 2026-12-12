@@ -135,11 +135,27 @@ record):
 
 - **Discrete GPUs:** disk intake targets
   `2 × max_active × row_slots + 2 × WINDOW_PAGES` slots (`WINDOW_PAGES = 64`),
-  typically using `0.5–8 GiB` depending on geometry and concurrency. If host
-  headroom cannot hold full intake, it shrinks toward the two-window floor
+  typically using `0.5–8 GiB` depending on geometry and concurrency. For
+  single-host DP-EP cores sharing one portable host prefix store across
+  `world_size` ranks (`prepare_shared_dp_ep_with_scan_progress` /
+  `open_shared_dp_ep`), disk intake scales with fleet active capacity
+  (`world_size × max_active`, clamped to the host memory budget) and
+  `DiskStore::set_max_inbound` scales concurrent inbound disk restores by
+  `world_size` (`RECORDS_IN_FLIGHT × world_size`) so `W` independent Wide ranks
+  keep full per-rank restore depth and Narrow `W`-rank fan-outs overlap cleanly.
+  If host headroom cannot hold full intake, it shrinks toward the two-window floor
   `2 × (WINDOW_PAGES + row_slots)` and logs one warning
   (`host prefix intake shrunk to N slots to fit the host budget`) stating the
   bytes needed for full intake.
+- **Single-host DP-EP shared store and upgrade cleanup:** single-host DP-EP
+  ranks share identical per-rank cache geometry and open one `MemoryStore`,
+  `DiskStore`, or `CompositeStore` wrapped in `SharedDpEpRankStore` under the
+  shared disk directory (rather than per-rank `dp-ep-rank-{r}` silos). Startup
+  verifies uniform `RowAddressResolver` presence and matching `page_capacity`,
+  `row_capacity`, and row byte stride across ranks. Operators upgrading from
+  earlier per-rank DP-EP disk layouts can reclaim space by removing obsolete
+  `dp-ep-rank-*` subdirectories under the configured disk cache path once no
+  older binary uses them.
 - **Integrated-memory devices (`CU_DEVICE_ATTRIBUTE_INTEGRATED`):** GPU and host
   share one physical pool, so disk-only retention avoids duplicating VRAM in
   host RAM while providing CPU-mapped `O_DIRECT` staging. Disk intake targets

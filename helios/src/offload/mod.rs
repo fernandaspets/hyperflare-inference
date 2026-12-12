@@ -452,7 +452,7 @@ mod shared_dp_ep_resolver_tests {
         );
 
         // 5. Mismatched host_rows across ranks fails closed.
-        let mut geoms_rows = vec![base; 2];
+        let mut geoms_rows = vec![base.clone(); 2];
         let r_small_rows: Option<Arc<dyn RowAddressResolver>> = Some(Arc::new(DummyResolver {
             execution_rows: 16,
             host_rows: 64,
@@ -466,6 +466,24 @@ mod shared_dp_ep_resolver_tests {
         .unwrap_err();
         assert!(
             err.to_string().contains("identical rank cache capacities"),
+            "unexpected error: {err}"
+        );
+
+        // 6. Mismatched row_bytes stride against prefix store geometry fails closed.
+        let mut geoms_stride = vec![base; 2];
+        let r_bad_stride: Option<Arc<dyn RowAddressResolver>> = Some(Arc::new(DummyResolver {
+            execution_rows: 16,
+            host_rows: 128,
+            usable_kv_pages: 500,
+            row_bytes: 4 << 20,
+        }));
+        let err = validate_and_apply_shared_dp_ep_resolvers(
+            &mut geoms_stride,
+            &[r_ok(), r_bad_stride],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("host snapshot row stride"),
             "unexpected error: {err}"
         );
     }

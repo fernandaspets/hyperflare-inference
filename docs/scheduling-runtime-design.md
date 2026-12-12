@@ -551,6 +551,15 @@ while synchronizing every cross-rank collective graph through
   Narrow-mode replicated admissions record fleet-wide residency in one pass via
   `route_replicated` / `route_group_replicated`, and multi-item groups (such as
   `/v1/completions` `n > 1`) route atomically to one rank via `route_group`.
+- **Shared single-host DP-EP prefix offload (`SharedDpEpRankStore`):** in Wide
+  mode, any rank publishes and restores checkpoints through the shared
+  single-host store (routing DMA exclusively to the calling rank's GPU); in
+  Narrow lockstep mode, only Rank 0 publishes checkpoints (`0×` duplicate D2H)
+  and performs host lookup, broadcasting any agreed hit via
+  `agree_narrow_host_hit` so all `W` GPUs restore the immutable host record in
+  parallel and commit lockstep once every rank completes (with a cycle-latched
+  `HostStore::has_records()` gate skipping the host-hit barrier completely while
+  the shared store is empty).
 - **Per-rank DP-EP planning (`helios/src/scheduler/policy.rs`):** rank-local
   steps (`Snapshot`, `Init`, `Restore`, `Vision`, `Resume`) run independently
   via `plan_rank_local` (yielding after one step whenever a sibling waits at
