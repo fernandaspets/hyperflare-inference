@@ -1931,3 +1931,83 @@ fn single_prefill_storm_interleaves_srpt_with_periodic_oldest_aged_rescue() {
         "on rescue waves (submitted % 3 == 0), oldest aged prompt must be promoted in FIFO order"
     );
 }
+
+#[test]
+fn single_prefill_unshared_cold_srpt_prefers_shortest_without_preempting_boundary_pioneer() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    let mut sched = scheduler(4, 512, 256);
+    sched.prefill_graphs(&[256, 512]).unwrap();
+    sched.terminal_prefill_graphs(&[256, 512]).unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 1, 512, 0));
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    // 1. Two unshared cold prompts (`prefix_tokens == 0`, no interior message boundaries)
+    //    both taking a full 512-token chunk: slot 0 is 2,000 tokens, slot 1 is 1,000 tokens.
+    let mut long_cold_spec = spec(2_000, 4);
+    long_cold_spec.prompt = (0..2_000u32).map(|t| 10_000 + t).collect();
+    let long_cold = sched.admit(long_cold_spec).unwrap();
+
+    sched.advance_to(100_000_000).unwrap();
+    let mut short_cold_spec = spec(1_000, 4);
+    short_cold_spec.prompt = (0..1_000u32).map(|t| 20_000 + t).collect();
+    let short_cold = sched.admit(short_cold_spec).unwrap();
+
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+
+    // Pre-8 s: equal-work unshared cold prompts select shortest-remaining first (SRPT).
+    sched.advance_to(1_000_000_000).unwrap();
+    let pick_unshared = sched.plan_single_prefill(GraphKind::Prefill, 512).unwrap();
+    assert_eq!(
+        pick_unshared.lanes[0].request, short_cold,
+        "pre-8 s equal-work unshared cold prefills must pick shortest remaining prompt"
+    );
+
+    // 2. Admit a longer cold prompt (1,800 tok) carrying an interior message boundary (1,024),
+    //    representing a shared-preamble pioneer. The boundary-bearing pioneer must NOT be
+    //    preempted by an unshared cold prompt even though `1,800 > 1,000`.
+    let mut pioneer_spec = spec(1_800, 4);
+    pioneer_spec.prompt = (0..1_800u32).map(|t| 30_000 + t).collect();
+    pioneer_spec.message_boundaries = vec![1_024];
+    let pioneer = sched.admit(pioneer_spec).unwrap();
+
+    let init2 = sched.plan_rank_local().unwrap();
+    sched.commit(&init2, Fence(2)).unwrap();
+    let recs2 = state_records(&sched, &init2, 2);
+    sched.complete(Fence(2), &recs2, Default::default()).unwrap();
+
+    let pick_pioneer = sched.plan_single_prefill(GraphKind::Prefill, 512).unwrap();
+    assert_eq!(
+        pick_pioneer.lanes[0].request, pioneer,
+        "shared-preamble boundary pioneer must stay ahead of unshared cold SRPT"
+    );
+
+    // 3. Once `long_cold` alone crosses the 8 s starvation threshold, oldest-first FIFO
+    //    starvation rescue promotes `long_cold` ahead of both `pioneer` and `short_cold`.
+    sched.advance_to(8_050_000_000).unwrap();
+    let pick_starved = sched.plan_single_prefill(GraphKind::Prefill, 512).unwrap();
+    assert_eq!(
+        pick_starved.lanes[0].request, long_cold,
+        "at >= 8 s wait, starvation rescue must still promote the oldest waiting prompt"
+    );
+}

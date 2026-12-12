@@ -2884,22 +2884,100 @@ fn try_decide_hetero_prefill_wave(
         }
     }
 
-    // Homogeneous rescue: a homogeneous launch on `win_prefill.graph_index` has a
+    // Homogeneous rescue: a homogeneous launch on a single prefill graph has a
     // `W * chunk` EP receive buffer (not capped to `ep_hetero_recv_tokens`). If
-    // same-graph prefill owners were parked by `ep_hetero_recv_tokens` and a
-    // homogeneous wave clears strictly more prefill tokens in one step, fall back
-    // to `Homogeneous` rather than splitting parallel DP attention across two waves.
+    // compatible prefill owners were parked by `ep_hetero_recv_tokens` and a
+    // homogeneous wave clears strictly more prefill tokens in one step (or clears
+    // equal `EncoderOnly` tokens across strictly more live ranks at a smaller
+    // chunk capacity), fall back to `Homogeneous` rather than parking DP ranks
+    // as `ZeroLive`.
+    //
+    // - For non-packed `TerminalPrefill` (`FullMainOnly`), any smaller-capacity
+    //   non-packed `TerminalPrefill` or standalone `FullMainOnly` `Prefill` (e.g.
+    //   `prefill256`) executes live inside the wider homogeneous `TerminalPrefill`.
+    let compatible_for_homog = |p: &DpEpRankProposal| -> Option<PrefillProposal> {
+        p.prefill_for_graph(win_prefill.graph_index).or_else(|| {
+            if win_info.kind != GraphKind::TerminalPrefill || win_info.packed_prefill {
+                return None;
+            }
+            p.prefills()
+                .filter(|pf| {
+                    let g = catalog.graph(pf.graph_index);
+                    !g.packed_prefill
+                        && matches!(g.kind, GraphKind::TerminalPrefill | GraphKind::Prefill)
+                        && g.collective_class == win_info.collective_class
+                        && g.token_capacity <= win_info.token_capacity
+                })
+                .max_by_key(|pf| pf.work_tokens)
+        })
+    };
     let parked_same_graph_owner = proposals.iter().enumerate().any(|(r, p)| {
-        actions[r].is_none() && p.prefill_for_graph(win_prefill.graph_index).is_some()
+        actions[r].is_none() && compatible_for_homog(p).is_some()
     });
     if parked_same_graph_owner {
         let homog_prefill_tokens: usize = proposals
             .iter()
-            .filter_map(|p| p.prefill_for_graph(win_prefill.graph_index))
+            .filter_map(compatible_for_homog)
             .map(|pf| pf.work_tokens.max(1))
             .fold(0usize, usize::saturating_add);
         if homog_prefill_tokens > hetero_prefill_tokens {
             return None;
+        }
+    }
+
+    // - For non-packed `EncoderOnly` (`GraphKind::Prefill`), a smaller offered
+    //   non-packed `EncoderOnly` chunk graph `g_cand` (`cap <= win_cap`) runs live
+    //   on every rank proposing an `EncoderOnly` graph with `cap >= g_cand.cap`
+    //   (since a prompt that does not finish at `cap_big` cannot finish at
+    //   `cap_small <= cap_big`), lifting parked `ZeroLive` peers into a full-fleet
+    //   homogeneous wave with `W * cap_small` receive capacity.
+    if win_class == CollectiveClass::EncoderOnly
+        && !win_info.packed_prefill
+        && prefill_candidates.iter().any(|&(r, _)| actions[r].is_none())
+    {
+        let hetero_active_ranks = actions.iter().filter(|a| a.is_some()).count();
+        let mut best_down_homog: Option<(usize, usize, usize, usize)> = None;
+        for &(_, cand_pf) in &prefill_candidates {
+            let cand_info = catalog.graph(cand_pf.graph_index);
+            if cand_info.packed_prefill
+                || cand_info.kind != win_info.kind
+                || cand_info.collective_class != CollectiveClass::EncoderOnly
+                || cand_info.token_capacity >= win_info.token_capacity
+            {
+                continue;
+            }
+            let cap = cand_info.token_capacity;
+            let mut total_toks = 0usize;
+            let mut active_ranks = 0usize;
+            for p in proposals {
+                if let Some(best_pf) = p
+                    .prefills()
+                    .filter(|pf| {
+                        let g = catalog.graph(pf.graph_index);
+                        !g.packed_prefill
+                            && g.kind == cand_info.kind
+                            && g.collective_class == CollectiveClass::EncoderOnly
+                            && g.token_capacity >= cap
+                    })
+                    .max_by_key(|pf| pf.work_tokens.min(cap))
+                {
+                    active_ranks += 1;
+                    total_toks = total_toks.saturating_add(best_pf.work_tokens.min(cap).max(1));
+                }
+            }
+            let beats_hetero = total_toks > hetero_prefill_tokens
+                || (total_toks == hetero_prefill_tokens && active_ranks > hetero_active_ranks);
+            if beats_hetero
+                && best_down_homog.is_none_or(|(b_toks, b_ranks, b_cap, _)| {
+                    (total_toks, active_ranks, std::cmp::Reverse(cap))
+                        > (b_toks, b_ranks, std::cmp::Reverse(b_cap))
+                })
+            {
+                best_down_homog = Some((total_toks, active_ranks, cap, cand_pf.graph_index));
+            }
+        }
+        if let Some((_, _, _, graph_index)) = best_down_homog {
+            return Some(DpEpWaveDecision::Homogeneous { graph_index });
         }
     }
 
@@ -3257,10 +3335,22 @@ fn is_full_fleet_prefill(
                 )
                 && proposals.iter().all(|p| {
                     p.prefills().any(|pf| {
+                        let g = catalog.graph(pf.graph_index);
                         pf.graph_index == *graph_index
                             || (info.packed_prefill
-                                && catalog.graph(pf.graph_index).collective_class
-                                    == info.collective_class)
+                                && g.collective_class == info.collective_class)
+                            || (info.kind == GraphKind::TerminalPrefill
+                                && !info.packed_prefill
+                                && !g.packed_prefill
+                                && matches!(g.kind, GraphKind::TerminalPrefill | GraphKind::Prefill)
+                                && g.collective_class == info.collective_class
+                                && g.token_capacity <= info.token_capacity)
+                            || (info.collective_class == CollectiveClass::EncoderOnly
+                                && !info.packed_prefill
+                                && !g.packed_prefill
+                                && g.kind == info.kind
+                                && g.collective_class == CollectiveClass::EncoderOnly
+                                && g.token_capacity >= info.token_capacity)
                     })
                 })
         }
@@ -3334,6 +3424,17 @@ pub(crate) fn decide_dp_ep_wave(
             };
             let full_fleet_prefill = full_speed_overlap_actions.is_none()
                 && is_full_fleet_prefill(catalog, proposals, &candidate_prefill_decision);
+            let fleet_ready_prefill: usize =
+                proposals.iter().map(|p| p.ready_prefill_lanes).sum();
+            let fleet_ready_decode: usize = proposals
+                .iter()
+                .map(|p| {
+                    p.split_decode
+                        .map(|s| s.lanes)
+                        .or_else(|| p.decode.map(|d| d.lanes))
+                        .unwrap_or(0)
+                })
+                .sum();
             if full_speed_overlap_actions.is_some() || full_fleet_prefill {
                 let any_active_prefill_owner_lacks_decode =
                     if let Some(actions) = full_speed_overlap_actions {
@@ -3352,17 +3453,6 @@ pub(crate) fn decide_dp_ep_wave(
                 } else {
                     1
                 };
-                let fleet_ready_prefill: usize =
-                    proposals.iter().map(|p| p.ready_prefill_lanes).sum();
-                let fleet_ready_decode: usize = proposals
-                    .iter()
-                    .map(|p| {
-                        p.split_decode
-                            .map(|s| s.lanes)
-                            .or_else(|| p.decode.map(|d| d.lanes))
-                            .unwrap_or(0)
-                    })
-                    .sum();
                 let storm_burst = !underfilled_short
                     && full_fleet_prefill
                     && fleet_ready_prefill > fleet_ready_decode
@@ -11577,6 +11667,258 @@ mod tests {
             decide_dp_ep_wave(&catalog, &make_props(4, 32, MAX_DECODE_WAIT_WAVES), false),
             DpEpWaveDecision::Homogeneous { graph_index: dec_idx },
             "steady-state decode-dominated regime must yield at MAX_DECODE_WAIT_WAVES"
+        );
+    }
+
+    #[test]
+    fn compatible_terminal_prefill_homogeneous_rescue_avoids_parking_smaller_peers() {
+        let mut manifest = dp_ep_manifest();
+        // Match Export 1f where `prefill256` is standalone FullMainOnly (no `terminal_prefill256`).
+        manifest.graphs.retain(|g| g.name != "terminal_prefill256");
+        manifest.graphs.push(graph(
+            "terminal_prefill2048",
+            GraphKind::TerminalPrefill,
+            1,
+            2048,
+            0,
+            0,
+        ));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let term4096 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill && !g.packed_prefill && g.token_capacity == 4096
+            })
+            .unwrap();
+        let term2048 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill && !g.packed_prefill && g.token_capacity == 2048
+            })
+            .unwrap();
+        let pf256 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::Prefill
+                    && !g.packed_prefill
+                    && g.collective_class == CollectiveClass::FullMainOnly
+                    && g.token_capacity == 256
+            })
+            .unwrap();
+        let dec = catalog
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 4 && g.token_capacity == 8)
+            .unwrap();
+
+        // Ranks 0 & 1 offer `terminal_prefill4096` (3800 + 3600 = 7400), rank 2 offers
+        // `terminal_prefill2048` (1900 — parked by `ep_hetero_recv_tokens = 8192`), and
+        // rank 3 offers standalone `FullMainOnly` `prefill256` (200). Homogeneous rescue
+        // on `terminal_prefill4096` clears all 4 ranks (9500 > 7600) with zero parked GPUs
+        // and qualifies as full-fleet prefill (launches at `prefill_wait_waves = 1`).
+        let props: Vec<DpEpRankProposal> = [
+            (term4096, 3800usize),
+            (term4096, 3600),
+            (term2048, 1900),
+            (pf256, 200),
+        ]
+        .into_iter()
+        .map(|(gi, work)| DpEpRankProposal {
+            prefill: Some(PrefillProposal {
+                graph_index: gi,
+                lanes: 1,
+                work_tokens: work,
+                packed: false,
+            }),
+            decode: Some(DecodeProposal {
+                graph_index: dec,
+                lanes: 4,
+            }),
+            prefill_wait_waves: 1,
+            decode_wait_waves: 0,
+            ..Default::default()
+        })
+        .collect();
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &props, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: term4096,
+            }
+        );
+        // Decode starvation guard remains strictly enforced.
+        let mut decode_starved = props;
+        for p in &mut decode_starved {
+            p.decode_wait_waves = MAX_DECODE_WAIT_WAVES;
+        }
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &decode_starved, false),
+            DpEpWaveDecision::Homogeneous { graph_index: dec }
+        );
+    }
+
+    #[test]
+    fn encoder_only_down_bucket_homogeneous_rescue_lifts_parked_zero_live_peers() {
+        let mut manifest = dp_ep_manifest();
+        manifest.graphs.push(graph(
+            "prefill2048",
+            GraphKind::Prefill,
+            1,
+            2048,
+            0,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "terminal_prefill2048",
+            GraphKind::TerminalPrefill,
+            1,
+            2048,
+            0,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "prefill3072",
+            GraphKind::Prefill,
+            1,
+            3072,
+            0,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "terminal_prefill3072",
+            GraphKind::TerminalPrefill,
+            1,
+            3072,
+            0,
+            0,
+        ));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let enc4096 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::Prefill
+                    && !g.packed_prefill
+                    && g.collective_class == CollectiveClass::EncoderOnly
+                    && g.token_capacity == 4096
+            })
+            .unwrap();
+        let enc3072 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::Prefill
+                    && !g.packed_prefill
+                    && g.collective_class == CollectiveClass::EncoderOnly
+                    && g.token_capacity == 3072
+            })
+            .unwrap();
+        let enc2048 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::Prefill
+                    && !g.packed_prefill
+                    && g.collective_class == CollectiveClass::EncoderOnly
+                    && g.token_capacity == 2048
+            })
+            .unwrap();
+        let dec = catalog
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 4 && g.token_capacity == 8)
+            .unwrap();
+
+        // 1. `[4096, 4096, 3072, 3072]` under `ep_hetero_recv_tokens = 8192`:
+        //    Hetero admits only 2x4096 = 8192 and parks ranks 2..3 as ZeroLive.
+        //    Down-bucket rescue elects `Homogeneous { prefill3072 }` (4x3072 = 12288 > 8192),
+        //    keeping all 4 GPUs live and launching at full-fleet `prefill_wait_waves = 1`.
+        let props_3072: Vec<DpEpRankProposal> = [
+            (enc4096, 4096usize),
+            (enc4096, 4096),
+            (enc3072, 3072),
+            (enc3072, 3072),
+        ]
+        .into_iter()
+        .map(|(gi, work)| DpEpRankProposal {
+            prefill: Some(PrefillProposal {
+                graph_index: gi,
+                lanes: 1,
+                work_tokens: work,
+                packed: false,
+            }),
+            decode: Some(DecodeProposal {
+                graph_index: dec,
+                lanes: 4,
+            }),
+            prefill_wait_waves: 1,
+            decode_wait_waves: 0,
+            ..Default::default()
+        })
+        .collect();
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &props_3072, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: enc3072,
+            }
+        );
+
+        // 2. `[4096, 4096, 2048, 2048]`: equal token total (4x2048 == 2x4096 == 8192)
+        //    lifts all 4 GPUs out of ZeroLive into faster `Homogeneous { prefill2048 }`.
+        let props_2048: Vec<DpEpRankProposal> = [
+            (enc4096, 4096usize),
+            (enc4096, 4096),
+            (enc2048, 2048),
+            (enc2048, 2048),
+        ]
+        .into_iter()
+        .map(|(gi, work)| DpEpRankProposal {
+            prefill: Some(PrefillProposal {
+                graph_index: gi,
+                lanes: 1,
+                work_tokens: work,
+                packed: false,
+            }),
+            decode: Some(DecodeProposal {
+                graph_index: dec,
+                lanes: 4,
+            }),
+            prefill_wait_waves: 1,
+            decode_wait_waves: 0,
+            ..Default::default()
+        })
+        .collect();
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &props_2048, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: enc2048,
+            }
         );
     }
 }
