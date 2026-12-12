@@ -3544,3 +3544,328 @@ fn bench_eviction_index_vs_linear_scan() {
         );
     }
 }
+
+/// Independent reference implementation of the legacy 5-HashMap fixpoint for
+/// `PrefixCheckpointCache::reclaimable_if_pinned` used as an oracle in randomized tests
+/// and apples-to-apples CPU microbenchmarks.
+pub(crate) fn reference_reclaimable_fixpoint(
+    cache: &PrefixCheckpointCache,
+    id: CheckpointId,
+) -> Result<Reclaimable> {
+    let chain = cache.chain(id)?;
+    let pinned = |node: &Checkpoint| node.pins + u64::from(chain.contains(&node.id));
+    let direct = |node: &Checkpoint| node.direct_pins + u64::from(chain.first() == Some(&node.id));
+    let mut live: HashMap<CheckpointId, usize> = HashMap::new();
+    let mut kids: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
+    let mut parent: HashMap<CheckpointId, Option<CheckpointId>> = HashMap::new();
+    for node in cache.nodes.values() {
+        live.insert(node.id, node.child_count);
+        parent.insert(node.id, node.parent);
+        if let Some(up) = node.parent {
+            kids.entry(up).or_default().push(node.id);
+        }
+    }
+    let mut absorbed: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
+    let mut removed = HashSet::new();
+    let mut out = Reclaimable::default();
+    let mut work: Vec<_> = cache.nodes.keys().copied().collect();
+    while let Some(next) = work.pop() {
+        if removed.contains(&next) {
+            continue;
+        }
+        let node = &cache.nodes[&next];
+        if !node.ready {
+            continue;
+        }
+        let children = live[&next];
+        if pinned(node) == 0 && children == 0 {
+            removed.insert(next);
+            out.snapshots.push(node.snapshot);
+            out.pages.extend_from_slice(&node.tail_pages);
+            for from in absorbed.remove(&next).unwrap_or_default() {
+                out.pages.extend_from_slice(&cache.nodes[&from].tail_pages);
+            }
+            if let Some(up) = parent[&next] {
+                *live.get_mut(&up).unwrap() -= 1;
+                work.push(up);
+            }
+        } else if direct(node) == 0 && children == 1 {
+            let heir = kids[&next]
+                .iter()
+                .copied()
+                .find(|child| !removed.contains(child) && parent[child] == Some(next))
+                .unwrap();
+            removed.insert(next);
+            out.snapshots.push(node.snapshot);
+            let mut moved = absorbed.remove(&next).unwrap_or_default();
+            moved.push(next);
+            absorbed.entry(heir).or_default().extend(moved);
+            let up = parent[&next];
+            parent.insert(heir, up);
+            if let Some(up) = up {
+                kids.entry(up).or_default().push(heir);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn reclaimable_if_pinned_and_counts_match_reference_fixpoint_under_random_trees() {
+    let mut rng = 0x5EED_FACE_CAFE_BABEu64;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    for trial in 0..120u32 {
+        let mut cache = PrefixCheckpointCache::new([7; 32], 512, 128, 64).unwrap();
+        let mut ids: Vec<(CheckpointId, Vec<u32>, u64)> = Vec::new();
+        let mut next_page = 0u32;
+        let mut next_snap = 0u32;
+        let target_nodes = 8 + (next_u64() % 24) as usize;
+
+        for step in 0..target_nodes {
+            let ready_parents: Vec<usize> = ids
+                .iter()
+                .enumerate()
+                .filter(|(_, (cid, _, _))| cache.checkpoint(*cid).is_ok_and(Checkpoint::ready))
+                .map(|(idx, _)| idx)
+                .collect();
+            let parent_choice = if !ready_parents.is_empty() && (next_u64() % 100) < 75 {
+                Some(ready_parents[(next_u64() as usize) % ready_parents.len()])
+            } else {
+                None
+            };
+            let (parent_id, mut tokens, parent_len) = match parent_choice {
+                Some(idx) => {
+                    let (pid, ref ptoks, plen) = ids[idx];
+                    (Some(pid), ptoks.clone(), plen)
+                }
+                None => (None, Vec::new(), 0),
+            };
+            let add_pages = (next_u64() % 3) as usize; // 0, 1, or 2 new full pages
+            let add_tokens = if add_pages == 0 {
+                let rem = 64 - (parent_len % 64);
+                if rem <= 1 {
+                    64
+                } else {
+                    1 + (next_u64() % (rem - 1))
+                }
+            } else {
+                (add_pages as u64) * 64
+            };
+            let salt = (trial as u32)
+                .wrapping_mul(10_000)
+                .wrapping_add(step as u32 * 100);
+            for k in 0..add_tokens {
+                tokens.push(salt.wrapping_add(k as u32));
+            }
+            let consumed = tokens.len() as u64;
+            let needed_pages = (consumed / 64 - parent_len / 64) as usize;
+            let tail_pages: Vec<PageId> = (0..needed_pages)
+                .map(|_| {
+                    let p = PageId(next_page);
+                    next_page += 1;
+                    p
+                })
+                .collect();
+            let snap = SnapshotId(next_snap);
+            next_snap += 1;
+            let mut h = PrefixHistory::new([7; 32]);
+            h.append(&tokens, &[]).unwrap();
+            let ready_after = if (next_u64() % 5) == 0 {
+                Fence(5)
+            } else {
+                Fence(0)
+            };
+            let id = match cache
+                .publish_with_retention(
+                    &h,
+                    &Publication {
+                        parent: parent_id,
+                        consumed_tokens: consumed,
+                        tail_pages,
+                        snapshot: StateSnapshot {
+                            id: snap,
+                            consumed_tokens: consumed,
+                        },
+                        ready_after,
+                    },
+                    RetentionRole::Endpoint,
+                    step as u64 + 1,
+                )
+                .unwrap()
+            {
+                PublishResult::Created { id, .. } => id,
+                other => panic!("unexpected publish result {other:?}"),
+            };
+            ids.push((id, tokens, consumed));
+        }
+
+        // Apply random direct pins (including nested ancestor+descendant pins and double pins).
+        for &(cid, _, _) in &ids {
+            if cache.checkpoint(cid).unwrap().ready() && (next_u64() % 4) == 0 {
+                cache.pin(cid).unwrap();
+                if (next_u64() % 3) == 0 {
+                    cache.pin(cid).unwrap();
+                }
+            }
+        }
+        // Perform a few random unpins/evictions to test mixed tree shapes and `direct_pinned` sync.
+        for &(cid, _, _) in &ids {
+            if cache.checkpoint(cid).is_ok_and(|n| n.direct_pin_count() > 0)
+                && (next_u64() % 3) == 0
+            {
+                cache.unpin(cid).unwrap();
+            }
+        }
+        let _ = cache.stats();
+
+        for &(cid, _, _) in &ids {
+            let expected = reference_reclaimable_fixpoint(&cache, cid).unwrap();
+            let actual = cache.reclaimable_if_pinned(cid).unwrap();
+            let (cnt_pages, cnt_snaps) = cache.reclaimable_counts_if_pinned(cid).unwrap();
+            assert_eq!(
+                sorted(actual.pages),
+                sorted(expected.pages.clone()),
+                "trial={trial} cid={cid:?} pages mismatch"
+            );
+            assert_eq!(
+                sorted(actual.snapshots),
+                sorted(expected.snapshots.clone()),
+                "trial={trial} cid={cid:?} snapshots mismatch"
+            );
+            assert_eq!(
+                (cnt_pages, cnt_snaps),
+                (expected.pages.len(), expected.snapshots.len()),
+                "trial={trial} cid={cid:?} counts mismatch"
+            );
+        }
+        assert!(cache.reclaimable_if_pinned(CheckpointId::new(999_999)).is_err());
+        assert!(
+            cache
+                .reclaimable_counts_if_pinned(CheckpointId::new(999_999))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_reclaimable_if_pinned_vs_reference_fixpoint() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    println!(
+        "| checkpoints | pinned | unready | ref_fixpoint_ns | reclaimable_ns | speedup | counts_ns | counts_speedup |"
+    );
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+    for &n in &[512usize, 2_048, 4_096, 8_192] {
+        let chains = n / 2;
+        let mut cache = PrefixCheckpointCache::new([7; 32], (n * 4) as u32, n as u32 + 16, 64)
+            .unwrap();
+        let mut next_page = 0u32;
+        let mut next_snap = 0u32;
+        let mut leaves = Vec::with_capacity(chains);
+        for chain in 0..chains {
+            let mut h = PrefixHistory::new([7; 32]);
+            let base = (chain as u32) * 256;
+            let tokens: Vec<u32> = (0..128).map(|i| base + i).collect();
+            h.append(&tokens, &[]).unwrap();
+            let anc_p = PageId(next_page);
+            next_page += 1;
+            let anc_s = SnapshotId(next_snap);
+            next_snap += 1;
+            let anc = match cache
+                .publish_with_retention(
+                    &h,
+                    &Publication {
+                        parent: None,
+                        consumed_tokens: 64,
+                        tail_pages: vec![anc_p],
+                        snapshot: StateSnapshot {
+                            id: anc_s,
+                            consumed_tokens: 64,
+                        },
+                        ready_after: Fence(0),
+                    },
+                    RetentionRole::Message,
+                    (chain as u64) * 2 + 1,
+                )
+                .unwrap()
+            {
+                PublishResult::Created { id, .. } => id,
+                other => panic!("unexpected {other:?}"),
+            };
+            let leaf_p = PageId(next_page);
+            next_page += 1;
+            let leaf_s = SnapshotId(next_snap);
+            next_snap += 1;
+            let ready_after = if chain < 8 { Fence(5) } else { Fence(0) };
+            let leaf = match cache
+                .publish_with_retention(
+                    &h,
+                    &Publication {
+                        parent: Some(anc),
+                        consumed_tokens: 128,
+                        tail_pages: vec![leaf_p],
+                        snapshot: StateSnapshot {
+                            id: leaf_s,
+                            consumed_tokens: 128,
+                        },
+                        ready_after,
+                    },
+                    RetentionRole::Endpoint,
+                    (chain as u64) * 2 + 2,
+                )
+                .unwrap()
+            {
+                PublishResult::Created { id, .. } => id,
+                other => panic!("unexpected {other:?}"),
+            };
+            leaves.push(leaf);
+        }
+        let pinned_count = 64usize.min(leaves.len().saturating_sub(16));
+        for &leaf in &leaves[8..8 + pinned_count] {
+            cache.pin(leaf).unwrap();
+        }
+        let target = *leaves.last().unwrap();
+        let ref_res = reference_reclaimable_fixpoint(&cache, target).unwrap();
+        let new_res = cache.reclaimable_if_pinned(target).unwrap();
+        let new_counts = cache.reclaimable_counts_if_pinned(target).unwrap();
+        assert_eq!(new_res.pages.len(), ref_res.pages.len());
+        assert_eq!(new_res.snapshots.len(), ref_res.snapshots.len());
+        assert_eq!(new_counts, (ref_res.pages.len(), ref_res.snapshots.len()));
+
+        let ref_iters = if n >= 4_096 { 200 } else { 800 };
+        let t0 = Instant::now();
+        for _ in 0..ref_iters {
+            black_box(reference_reclaimable_fixpoint(&cache, target).unwrap());
+        }
+        let ref_ns = t0.elapsed().as_nanos() as f64 / ref_iters as f64;
+
+        let new_iters = if n >= 4_096 { 1_000 } else { 4_000 };
+        let t1 = Instant::now();
+        for _ in 0..new_iters {
+            black_box(cache.reclaimable_if_pinned(target).unwrap());
+        }
+        let new_ns = t1.elapsed().as_nanos() as f64 / new_iters as f64;
+
+        let cnt_iters = 5_000;
+        let t2 = Instant::now();
+        for _ in 0..cnt_iters {
+            black_box(cache.reclaimable_counts_if_pinned(target).unwrap());
+        }
+        let cnt_ns = t2.elapsed().as_nanos() as f64 / cnt_iters as f64;
+
+        println!(
+            "| {n} | {pinned_count} | 8 | {ref_ns:.1} | {new_ns:.1} | {:.1}x | {cnt_ns:.1} | {:.1}x |",
+            ref_ns / new_ns.max(0.1),
+            ref_ns / cnt_ns.max(0.1),
+        );
+    }
+}

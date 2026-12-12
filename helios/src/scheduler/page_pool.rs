@@ -45,7 +45,8 @@ fn word_count_for_bits(bits: usize) -> usize {
 ///
 /// For a 92,387-page pool, the entire structure occupies ~23 KiB in contiguous
 /// vectors (L1d-resident) and supports O(1)-amortized insert/remove/pop_first/pop_last,
-/// O(1) isolated-singleton lookup, and best-fit buddy contiguous allocation without
+/// summary-bitmap isolated-singleton lookup (O(N/4096) worst-case summary words;
+/// 23 words for 92k pages), and best-fit buddy contiguous allocation without
 /// B-tree node chasing.
 #[derive(Clone, Default)]
 pub(crate) struct PagePool {
@@ -114,6 +115,8 @@ impl PagePool {
         if total == 1 {
             singleton_summary[0] = 1;
         }
+        // Bit `order` of `total` equals `floor(total / 2^order) - 2 * floor(total / 2^(order + 1))`,
+        // the exact count of uncoalesced aligned buddy blocks of size `2^order` in `[0..total)`.
         let isolated_counts: [usize; MAX_ORDER] = std::array::from_fn(|order| (total >> order) & 1);
         Self {
             words,
@@ -148,12 +151,16 @@ impl PagePool {
         self.len = 0;
     }
 
+    #[inline]
+    pub(crate) fn contains_raw(&self, page: usize) -> bool {
+        let w = page >> 6;
+        w < self.words.len() && (self.words[w] & (1u64 << (page & 63))) != 0
+    }
+
     #[cfg(test)]
     #[inline]
     pub(crate) fn contains(&self, page: &PageId) -> bool {
-        let p = page.0 as usize;
-        let w = p >> 6;
-        w < self.words.len() && (self.words[w] & (1u64 << (p & 63))) != 0
+        self.contains_raw(page.0 as usize)
     }
 
     fn ensure_capacity_for(&mut self, page: u32) {
@@ -496,9 +503,11 @@ impl PagePool {
     }
 
     /// Picks a single free page without splitting large contiguous runs: prefers a true
-    /// 1-page isolated hole (both neighbors occupied) via `singleton_summary` in O(1)
-    /// summary words, otherwise takes the left edge of the smallest uncoalesced buddy
-    /// block's run (skipping empty orders in O(1) via `isolated_counts`).
+    /// 1-page isolated hole (both neighbors occupied) via `singleton_summary` (scanning at
+    /// most `words.len().div_ceil(64)` = O(N/4096) summary words; 23 words at 92k pages),
+    /// otherwise takes the left edge of the smallest uncoalesced buddy block's run
+    /// (skipping empty orders in O(1) via `isolated_counts`; the `order == MAX_ORDER`
+    /// fallback scans `full[MAX_ORDER - 1]`).
     fn find_single_page(&self) -> Option<u32> {
         for (sw, &sword) in self.singleton_summary.iter().enumerate() {
             if sword != 0 {

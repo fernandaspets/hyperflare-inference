@@ -603,3 +603,209 @@ fn compaction_into_unready_or_deferred_heir_preserves_lineage_for_later_publicat
     assert_eq!(pub_d2.ancestors, [h.key_at(64).unwrap()]);
     assert_eq!(s2.compacted_ancestors(d2), [h.key_at(128).unwrap()]);
 }
+
+#[test]
+fn export_fits_fast_paths_cover_some_next_on_dedicated_and_aliased_pools() {
+    let h = history(2);
+
+    // 1. Dedicated pool: `export_fits(cp, Some(next))` takes the O(1) fast path without
+    //    allocating `ProjectionScratch` when free pages and free snapshots already suffice.
+    let mut dedicated = scheduler(2, 16, 4);
+    let cp = publish(&mut dedicated, &h, None, 128, &[0, 1], 0);
+    EXPORT_FITS_FAST_PATH_HITS.set(0);
+    assert!(dedicated.export_fits(cp, Some(next(4))));
+    assert!(!dedicated.export_fits(CheckpointId::new(999), Some(next(4))));
+    assert_eq!(EXPORT_FITS_FAST_PATH_HITS.get(), 2);
+    assert_eq!(dedicated.projection_scratch_available_capacity(), 0);
+
+    // Under tight dedicated KV (`free_pages = 11`, asking for `14` pages -> requires
+    // reclaiming another unpinned checkpoint, or failing if pinned):
+    let mut h2 = PrefixHistory::new([9; 32]);
+    h2.append(&(500..692).collect::<Vec<_>>(), &[]).unwrap();
+    let other = publish(&mut dedicated, &h2, None, 192, &[2, 3, 4], 0);
+    assert_eq!(dedicated.free_page_count(), 11);
+    // Asking for 14 pages fits because `other` (3 pages) is reclaimable.
+    assert!(dedicated.export_fits(cp, Some(next(14))));
+    // Asking for 15 pages fails because pinning `cp` protects its 2 pages (`11 + 3 = 14 < 15`).
+    assert!(!dedicated.export_fits(cp, Some(next(15))));
+    // Pinning `other` leaves only 11 free pages -> 12 no longer fits.
+    dedicated.cache.pin(other).unwrap();
+    assert!(!dedicated.export_fits(cp, Some(next(12))));
+    assert!(dedicated.export_fits(cp, Some(next(11))));
+    dedicated.cache.unpin(other).unwrap();
+
+    // 2. VMM-aliased pool: `export_fits(cp, Some(next))` takes the zero-scratch fast path
+    //    when an existing free snapshot fits with current `free_pages`.
+    let mut aliased = scheduler(2, 16, 3);
+    aliased.share_snapshot_pages(&[0..4, 4..8, 8..12]).unwrap();
+    let aliased_cp = publish(&mut aliased, &h, None, 64, &[12], 0);
+    // Snapshot 0 owns 0..4, page 12 is tail -> 11 free pages; snap 1 (4..8) costs 4 free pages.
+    EXPORT_FITS_FAST_PATH_HITS.set(0);
+    assert!(aliased.export_fits(aliased_cp, Some(next(7))));
+    assert_eq!(EXPORT_FITS_FAST_PATH_HITS.get(), 1);
+    assert_eq!(aliased.projection_scratch_available_capacity(), 0);
+    // Asking for 8 pages exceeds `11 - 4 = 7` immediately free budget; since `aliased_cp` is
+    // being pinned, its 0..4 backing is not reclaimable either -> false.
+    assert!(!aliased.export_fits(aliased_cp, Some(next(8))));
+}
+
+#[test]
+#[ignore]
+fn bench_export_fits_c1024_dedicated_and_vmm_aliased() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let total_pages = 92_387u32;
+    let total_snaps = 2_797u32;
+    let cached_chains = 1_200usize; // 2,400 cached checkpoints
+    let pinned_chains = 64usize;
+
+    let build_pool = |aliased: bool| -> (RequestScheduler, CheckpointId) {
+        let mut s = scheduler(256, total_pages, total_snaps);
+        if aliased {
+            let aliases: Vec<std::ops::Range<u32>> = (0..total_snaps)
+                .map(|i| {
+                    let start = i * 33;
+                    start..(start + 33).min(total_pages)
+                })
+                .collect();
+            s.share_snapshot_pages(&aliases).unwrap();
+        }
+        let mut leaves = Vec::with_capacity(cached_chains);
+        let mut next_page = if aliased { total_pages - 1 } else { 0 };
+        for chain in 0..cached_chains {
+            let mut h = PrefixHistory::new([9; 32]);
+            let base = (chain as u32) * 256;
+            let tokens: Vec<u32> = (0..128).map(|i| base + i).collect();
+            h.append(&tokens, &[]).unwrap();
+            let p0 = if aliased {
+                let p = next_page;
+                next_page -= 1;
+                p
+            } else {
+                let p = next_page;
+                next_page += 1;
+                p
+            };
+            let anc = publish(&mut s, &h, None, 64, &[p0], 0);
+            let p1 = if aliased {
+                let p = next_page;
+                next_page -= 1;
+                p
+            } else {
+                let p = next_page;
+                next_page += 1;
+                p
+            };
+            let leaf = publish(&mut s, &h, Some(anc), 128, &[p1], 0);
+            leaves.push(leaf);
+        }
+        for &leaf in &leaves[..pinned_chains] {
+            s.cache.pin(leaf).unwrap();
+        }
+        let target = *leaves.last().unwrap();
+        (s, target)
+    };
+
+    println!("| mode | scenario | legacy_ns | export_fits_ns | speedup |");
+    println!("|---|---|---:|---:|---:|");
+
+    let run_arm = |mode: &str,
+                   label: &str,
+                   s: &RequestScheduler,
+                   target: CheckpointId,
+                   adm: Option<NextAdmission>,
+                   expect_fast: bool| {
+        let (pages, snaps) = adm.map_or((0, 0), |n| {
+            (
+                s.admission_pages(n.prompt_tokens, n.max_new_tokens, n.growable, 0),
+                1,
+            )
+        });
+        assert_eq!(pages, 32, "{mode}/{label} expected 32 admission pages");
+        assert_eq!(
+            s.free_fits_immediately(pages, snaps),
+            expect_fast,
+            "{mode}/{label}"
+        );
+        let expected = {
+            let r = crate::cache::tests::reference_reclaimable_fixpoint(&s.cache, target).unwrap();
+            s.projected_fits_after_without_immediate_fast_path(&r, pages, snaps)
+        };
+        assert_eq!(
+            s.export_fits(target, adm),
+            expected,
+            "{mode}/{label} parity"
+        );
+
+        let legacy_iters = 200;
+        let t0 = Instant::now();
+        for _ in 0..legacy_iters {
+            let r = crate::cache::tests::reference_reclaimable_fixpoint(&s.cache, target).unwrap();
+            black_box(s.projected_fits_after_without_immediate_fast_path(&r, pages, snaps));
+        }
+        let legacy_ns = t0.elapsed().as_nanos() as f64 / legacy_iters as f64;
+
+        let new_iters = if expect_fast {
+            50_000
+        } else if s.snapshot_pages.is_empty() {
+            5_000
+        } else {
+            500
+        };
+        let t1 = Instant::now();
+        for _ in 0..new_iters {
+            black_box(s.export_fits(target, adm));
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / new_iters as f64;
+        println!(
+            "| {mode} | {label} | {legacy_ns:.1} | {fast_ns:.1} | {:.1}x |",
+            legacy_ns / fast_ns.max(0.1),
+        );
+    };
+
+    // 1. Dedicated comfortable & tight KV (drain free pages to 16 < 32 required by `next(32)`)
+    let (mut ded, ded_target) = build_pool(false);
+    let adm = Some(next(32));
+    run_arm(
+        "dedicated (92k pages, 2.4k ckpts)",
+        "comfortable",
+        &ded,
+        ded_target,
+        adm,
+        true,
+    );
+    while ded.free_page_count() > 16 {
+        ded.free_pages.pop_last().unwrap();
+    }
+    run_arm(
+        "dedicated (92k pages, 2.4k ckpts)",
+        "tight_kv (16 free < 32)",
+        &ded,
+        ded_target,
+        adm,
+        false,
+    );
+
+    // 2. VMM-aliased C1024 (33 pages/snapshot) comfortable & tight KV
+    let (mut vmm, vmm_target) = build_pool(true);
+    run_arm(
+        "VMM-aliased C1024 (33p/snap, 2.4k ckpts)",
+        "comfortable",
+        &vmm,
+        vmm_target,
+        adm,
+        true,
+    );
+    while vmm.free_page_count() > 16 {
+        vmm.free_pages.pop_last().unwrap();
+    }
+    run_arm(
+        "VMM-aliased C1024 (33p/snap, 2.4k ckpts)",
+        "tight_kv (16 free < 32)",
+        &vmm,
+        vmm_target,
+        adm,
+        false,
+    );
+}

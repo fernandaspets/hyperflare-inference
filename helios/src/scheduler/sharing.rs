@@ -248,10 +248,48 @@ impl RequestScheduler {
             (pages, 1)
         });
         let need_pages = decode + pages;
-        if snapshots == 0 && self.free_pages.len() >= need_pages {
+        if self.free_fits_immediately(need_pages, snapshots) {
             #[cfg(test)]
             EXPORT_FITS_FAST_PATH_HITS.set(EXPORT_FITS_FAST_PATH_HITS.get() + 1);
             return self.cache.checkpoint(id).is_ok();
+        }
+        if self.snapshot_pages.is_empty() {
+            let Ok((reclaim_pages, reclaim_snapshots)) =
+                self.cache.reclaimable_counts_if_pinned(id)
+            else {
+                return false;
+            };
+            let mut avail_pages = self.free_pages.len() + reclaim_pages;
+            let mut avail_snapshots = self.free_snapshots.len() + reclaim_snapshots;
+            for retirement in self.cache.pending_retirement() {
+                avail_pages += retirement.pages.len();
+                avail_snapshots += 1;
+            }
+            for retirement in &self.retired {
+                avail_pages += retirement.pages.len();
+                avail_snapshots += retirement.snapshots.iter().flatten().count();
+            }
+            let fits = avail_pages >= need_pages && avail_snapshots >= snapshots;
+            debug_assert_eq!(
+                fits,
+                self.cache.reclaimable_if_pinned(id).is_ok_and(
+                    |reclaimable| self.projected_fits_after(&reclaimable, need_pages, snapshots)
+                ),
+                "dedicated export_fits fast count diverged from full projection"
+            );
+            return fits;
+        }
+        if self.cache.checkpoint(id).is_err() {
+            return false;
+        }
+        if (!self.cache.pending_retirement().is_empty() || !self.retired.is_empty())
+            && self.projected_fits_after(
+                &crate::cache::Reclaimable::default(),
+                need_pages,
+                snapshots,
+            )
+        {
+            return true;
         }
         let Ok(reclaimable) = self.cache.reclaimable_if_pinned(id) else {
             return false;

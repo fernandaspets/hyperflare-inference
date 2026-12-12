@@ -107,6 +107,7 @@ impl Fixture {
                 tail_pages: cache.tail_pages,
                 ready_tail_pages: cache.ready_tail_pages,
                 direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
+                direct_pinned: cache.direct_pinned.clone(),
                 evicted_pages: cache.evicted_pages,
                 evicted_checkpoints: cache.evicted_checkpoints,
             },
