@@ -71,6 +71,24 @@ pub struct PhaseWaveStats {
     pub shape_gpu_ns: BTreeMap<String, u64>,
 }
 
+/// One 60-second time-series bucket captured during the warm-up pass so cold-storm
+/// prefill drain, decode ramp, and KV saturation / eviction onset are directly observable.
+#[derive(Debug, Clone, Serialize)]
+pub struct WarmMinuteSample {
+    pub minute: usize,
+    pub elapsed_s: f64,
+    pub prefill_tok_s: f64,
+    pub gen_tok_s: f64,
+    pub turns_completed: usize,
+    pub ttft_p50_ms: f64,
+    pub ttft_p95_ms: f64,
+    pub active_lanes: usize,
+    pub pending_lanes: usize,
+    pub kv_free_pct: f64,
+    pub snapshot_backing_pct: f64,
+    pub evictions_delta: u64,
+}
+
 /// Summary of the warm-pass phase.
 #[derive(Debug, Clone, Serialize)]
 pub struct WarmSummary {
@@ -95,6 +113,7 @@ pub struct WarmSummary {
     pub gpu_busy_pct: f64,
     pub cache_at_open: FleetCacheSnapshot,
     pub shape_counts: BTreeMap<String, u64>,
+    pub minutes: Vec<WarmMinuteSample>,
 }
 
 /// Summary of the fixed-duration measured window.
@@ -162,6 +181,7 @@ pub fn summarize_warm(
     turns: &[TurnRecord],
     waves: &PhaseWaveStats,
     cache_at_open: FleetCacheSnapshot,
+    minutes: Vec<WarmMinuteSample>,
 ) -> WarmSummary {
     let prompt_tokens: u64 = turns.iter().map(|t| t.prompt_tokens as u64).sum();
     let cached_tokens: u64 = turns.iter().map(|t| t.cached_tokens as u64).sum();
@@ -219,6 +239,7 @@ pub fn summarize_warm(
         gpu_busy_pct,
         cache_at_open,
         shape_counts: waves.shape_counts.clone(),
+        minutes,
     }
 }
 
