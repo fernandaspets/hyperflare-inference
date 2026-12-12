@@ -218,6 +218,14 @@ struct ConditionedWindow {
     patches: VecDeque<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AnchorPromoteState {
+    #[default]
+    Pending,
+    Promoted(CheckpointId),
+    AbsentAtPubGen(u64),
+}
+
 pub struct LiveRequest {
     pub image_slot: Option<usize>,
     conditioned_features: Option<Vec<std::ops::Range<usize>>>,
@@ -255,6 +263,7 @@ pub struct LiveRequest {
     message_boundaries: Vec<usize>,
     checkpoints: CheckpointAccounting,
     anchor_guard: Option<SnapshotId>,
+    anchor_promote: AnchorPromoteState,
     checkpoint_capture: Option<checkpoints::ArmedCapture>,
     checkpoint_copy_ns: u64,
     message_snapshot: Option<SnapshotId>,
@@ -452,6 +461,25 @@ pub struct ScheduledStep {
     pub requires_feedback: bool,
 }
 
+fn has_duplicate_slots(lanes: &[ScheduledLane]) -> bool {
+    let mut seen = LaneMask::EMPTY;
+    for (i, lane) in lanes.iter().enumerate() {
+        let slot = lane.request.slot as usize;
+        if slot < REQUEST_LANES {
+            if seen.contains(slot) {
+                return true;
+            }
+            seen.insert(slot);
+        } else if lanes[..i]
+            .iter()
+            .any(|other| other.request.slot == lane.request.slot)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl ScheduledStep {
     fn lane_advance_ceiling(&self, lane: &ScheduledLane) -> usize {
         if self.kind == GraphKind::Speculative {
@@ -469,7 +497,7 @@ impl ScheduledStep {
                 || !(1..=REQUEST_LANES).contains(&self.batch_capacity)
                 || self.lanes.is_empty() || self.lanes.len() > self.batch_capacity
                 || self.lanes.iter().any(|lane| !(1..=self.token_capacity.min(self.draft_tokens + 1)).contains(&lane.tokens))
-                || self.lanes.iter().enumerate().any(|(i, lane)| self.lanes[..i].iter().any(|other| other.request.slot == lane.request.slot)) {
+                || has_duplicate_slots(&self.lanes) {
                 return Err("speculative lanes exceed their captured geometry".into());
             }
         } else if self.draft_tokens != 0 {
@@ -495,11 +523,7 @@ impl ScheduledStep {
                     .iter()
                     .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))
                     .is_none_or(|sum| sum > self.packed_token_capacity)
-                || self.lanes.iter().enumerate().any(|(i, lane)| {
-                    self.lanes[..i]
-                        .iter()
-                        .any(|other| other.request.slot == lane.request.slot)
-                })
+                || has_duplicate_slots(&self.lanes)
             {
                 return Err("packed prefill lanes exceed their captured geometry".into());
             }
@@ -664,6 +688,7 @@ impl ScheduledPlan {
 
 struct Submission {
     step: ScheduledStep,
+    lane_mask: LaneMask,
     expected_finish_ns: u64,
     estimated_duration_ns: u64,
     participants: Vec<Option<service::ServiceParticipant>>,
@@ -804,6 +829,8 @@ pub struct RequestScheduler {
     mixed_catalog: Vec<(usize, usize, usize)>,
     forecasts: rounds::Forecasts,
     costs: cost::ActionCosts,
+    catalog_gen: u64,
+    service_rate_cache: std::cell::RefCell<service::ServiceRateCache>,
     snapshot_discovery: Option<RequestHandle>,
     refresh: refresh::RefreshState,
     tickets: HashMap<PrefixKey, Ticket>,
@@ -944,6 +971,10 @@ impl RequestScheduler {
             mixed_catalog: Vec::new(),
             forecasts,
             costs: cost::ActionCosts::default(),
+            catalog_gen: 0,
+            service_rate_cache: std::cell::RefCell::new(service::ServiceRateCache::with_slots(
+                limits.max_active,
+            )),
             snapshot_discovery: None,
             refresh: refresh::RefreshState::default(),
             tickets: HashMap::new(),
@@ -979,6 +1010,11 @@ impl RequestScheduler {
             .unwrap_or_else(|| self.execution_width())
     }
 
+    fn bump_catalog_gen(&mut self) {
+        self.catalog_gen = self.catalog_gen.wrapping_add(1);
+        self.service_rate_cache.borrow_mut().clear();
+    }
+
     pub fn prefill_graphs(&mut self, capacities: &[usize]) -> Result<()> {
         if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
             return Err("prefill graphs must be selected before admission".into());
@@ -995,6 +1031,7 @@ impl RequestScheduler {
         }
         self.prefill_catalog = catalog;
         self.recompute_terminal_prefill_window();
+        self.bump_catalog_gen();
         Ok(())
     }
 
@@ -1010,6 +1047,7 @@ impl RequestScheduler {
             return Err("scored prefill capacities must cover the chunk size".into());
         }
         self.scored_prefill_catalog = catalog;
+        self.bump_catalog_gen();
         Ok(())
     }
 
@@ -1030,6 +1068,7 @@ impl RequestScheduler {
         }
         self.terminal_prefill_catalog = catalog;
         self.recompute_terminal_prefill_window();
+        self.bump_catalog_gen();
         Ok(())
     }
 
@@ -1061,6 +1100,7 @@ impl RequestScheduler {
             );
         }
         self.packed_prefill_catalog = catalog;
+        self.bump_catalog_gen();
         Ok(())
     }
 
@@ -1406,6 +1446,7 @@ impl RequestScheduler {
                 || !shapes.iter().any(|&(b, w, _)| b == batch && w == fixed));
         }
         self.mixed_catalog = catalog;
+        self.bump_catalog_gen();
         Ok(())
     }
 
@@ -1424,6 +1465,7 @@ impl RequestScheduler {
             .unwrap_or_else(|| widths.last().copied().unwrap_or(1)))?;
         self.speculative_widths = widths.to_vec();
         self.refresh_speculative_catalog();
+        self.bump_catalog_gen();
         Ok(())
     }
     pub fn fixed_speculative_width(&mut self, width: Option<usize>) -> Result<()> {
@@ -1438,6 +1480,7 @@ impl RequestScheduler {
         }
         self.speculative_fixed_width = width;
         self.refresh_speculative_catalog();
+        self.bump_catalog_gen();
         Ok(())
     }
 
@@ -1477,6 +1520,7 @@ impl RequestScheduler {
             normalized.push((batch, drafts, width, packed, grammar_width));
         }
         self.packed_grammar_shapes = normalized;
+        self.bump_catalog_gen();
         Ok(())
     }
 
@@ -1554,6 +1598,7 @@ impl RequestScheduler {
             return Err("missing speculative graph for a runtime batch capacity".into());
         }
         self.speculative_catalog = catalog.into_iter().collect();
+        self.bump_catalog_gen();
         Ok(())
     }
 
@@ -1569,6 +1614,7 @@ impl RequestScheduler {
         if !self.speculative_widths.is_empty() && self.speculative_catalog.is_empty() {
             self.refresh_speculative_catalog();
         }
+        self.bump_catalog_gen();
         Ok(())
     }
 
@@ -1636,6 +1682,7 @@ impl RequestScheduler {
         self.candidates =
             std::cell::RefCell::new(Vec::with_capacity(self.costs.len() * self.slots.len()));
         *self.checkpoint_selections.borrow_mut() = None;
+        self.bump_catalog_gen();
         Ok(())
     }
 
@@ -2805,6 +2852,7 @@ impl RequestScheduler {
             message_boundaries,
             checkpoints,
             anchor_guard: None,
+            anchor_promote: AnchorPromoteState::Pending,
             checkpoint_capture: None,
             checkpoint_copy_ns: 0,
             message_snapshot: None,
@@ -3906,9 +3954,11 @@ impl RequestScheduler {
         if step.lanes.len() > step.batch_capacity {
             return Err("scheduled step exceeds batch capacity".into());
         }
-        let mut needed = Vec::new();
+        let mut needed = Vec::with_capacity(step.lanes.len());
+        let mut lane_mask = LaneMask::EMPTY;
         for lane in &step.lanes {
             let request = self.request(lane.request)?;
+            lane_mask.insert(lane.request.slot as usize);
             let through = lane
                 .start_position
                 .checked_add(lane.tokens as u64)
@@ -3927,8 +3977,7 @@ impl RequestScheduler {
         }
         let expected_lengths = (step.kind == GraphKind::Speculative && self.gpu_prefix_allocation(step.batch_capacity,
             step.draft_tokens, step.token_capacity, step.packed_token_capacity)).then(|| {
-            let mask: LaneMask = step.lanes.iter().map(|lane| lane.request.slot as usize).collect();
-            self.estimated_round_lengths(mask, step.batch_capacity, step.draft_tokens, step.token_capacity, step.packed_token_capacity, false)
+            self.estimated_round_lengths(lane_mask, step.batch_capacity, step.draft_tokens, step.token_capacity, step.packed_token_capacity, false)
         });
         let mut expected_tokens = vec![0.0; self.slots.len()];
         for (row, lane) in step.lanes.iter().enumerate() {
@@ -3956,7 +4005,40 @@ impl RequestScheduler {
                 _ => None,
             },
         };
-        for lane in &step.lanes { self.promote_request_anchor(lane.request)?; }
+        if self.limits.snapshots > 0 {
+            let pub_gen = self.stats.snapshot_publications;
+            for lane in &step.lanes {
+                let req = self.request(lane.request)?;
+                let skip = if req.consumed_tokens < req.prompt_tokens as u64 {
+                    false
+                } else {
+                    match req.anchor_promote {
+                        AnchorPromoteState::Promoted(id) => self.cache.checkpoint(id).is_ok(),
+                        AnchorPromoteState::AbsentAtPubGen(g) => g == pub_gen,
+                        AnchorPromoteState::Pending => false,
+                    }
+                };
+                if !skip {
+                    self.promote_request_anchor(lane.request)?;
+                    let req = self.request(lane.request)?;
+                    if req.consumed_tokens >= req.prompt_tokens as u64 {
+                        let next_state = match self
+                            .request_anchor_endpoint(req)
+                            .and_then(|anchor| req.history.key_at(anchor as u64))
+                            .and_then(|key| self.cache.ready_by_prefix(&key))
+                        {
+                            Some(id) => AnchorPromoteState::Promoted(id),
+                            None => AnchorPromoteState::AbsentAtPubGen(pub_gen),
+                        };
+                        self.slots[lane.request.slot as usize]
+                            .request
+                            .as_mut()
+                            .unwrap()
+                            .anchor_promote = next_state;
+                    }
+                }
+            }
+        }
         self.commit_checkpoint_plans(&plan.checkpoint_plans, fence)?;
         self.commit_checkpoint_copies(step)?;
         let non_terminal_prefill = self.is_non_terminal_prefill_step(
@@ -3965,12 +4047,20 @@ impl RequestScheduler {
             step.token_capacity,
             step.packed_token_capacity,
         );
+        {
+            let mut rate_cache = self.service_rate_cache.borrow_mut();
+            for lane in &step.lanes {
+                rate_cache.invalidate_slot(lane.request.slot as usize);
+            }
+        }
         for (handle, pages, next_consumed_ceiling) in needed {
             let request = self.request_mut(handle)?;
-            let allocated: Vec<_> = (0..pages)
-                .map(|_| request.reserved_pages.pop().unwrap())
-                .collect();
-            request.private_pages.extend(allocated);
+            request.private_pages.reserve(pages);
+            for _ in 0..pages {
+                request
+                    .private_pages
+                    .push(request.reserved_pages.pop().unwrap());
+            }
             request.scheduled_consumed = next_consumed_ceiling;
             if non_terminal_prefill {
                 request.deferred_prefill = true;
@@ -3996,6 +4086,7 @@ impl RequestScheduler {
             fence,
             Submission {
                 step: ScheduledStep { requires_feedback: feedback, ..step.clone() },
+                lane_mask,
                 expected_finish_ns,
                 estimated_duration_ns: plan.estimated_duration_ns,
                 participants,
@@ -4078,13 +4169,11 @@ impl RequestScheduler {
             return Err("completion fence must match the oldest submitted step".into());
         }
         let step = self.submissions.get(&fence).unwrap();
-        if records.iter().enumerate().any(|(slot, record)| {
-            record.status != 0
-                && !step
-                    .lanes
-                    .iter()
-                    .any(|lane| lane.request.slot as usize == slot)
-        }) {
+        if records
+            .iter()
+            .enumerate()
+            .any(|(slot, record)| record.status != 0 && !step.lane_mask.contains(slot))
+        {
             return Err(
                 "completion contains an active physical slot outside the submitted lanes".into(),
             );
@@ -4586,6 +4675,7 @@ impl RequestScheduler {
             request.prefix = Some(id);
             request.prefix_tokens = capture.consumed_tokens;
             request.prefix_snapshot = Some(capture.snapshot);
+            request.anchor_promote = AnchorPromoteState::Pending;
             self.stats.snapshot_publications += 1;
         } else {
             if let PublishResult::Existing { id, ready: true } = result {
@@ -4604,6 +4694,7 @@ impl RequestScheduler {
                 request.prefix_tokens = capture.consumed_tokens;
                 request.prefix_snapshot = Some(snapshot);
                 request.shared_pages = shared_pages;
+                request.anchor_promote = AnchorPromoteState::Pending;
             }
         }
         match capture.role {

@@ -115,6 +115,20 @@ impl PrefillPredictor {
         }
     }
 
+    fn bit_eq(self, other: Self) -> bool {
+        self.capacity == other.capacity
+            && self.constant_nanos == other.constant_nanos
+            && self.theta[0].to_bits() == other.theta[0].to_bits()
+            && self.theta[1].to_bits() == other.theta[1].to_bits()
+            && self.theta[2].to_bits() == other.theta[2].to_bits()
+            && self.pos_u_min.to_bits() == other.pos_u_min.to_bits()
+            && self.pos_u_max.to_bits() == other.pos_u_max.to_bits()
+            && self.t_at_umin.to_bits() == other.t_at_umin.to_bits()
+            && self.pos_t_at_umax.to_bits() == other.pos_t_at_umax.to_bits()
+            && self.has_zero_fill == other.has_zero_fill
+            && self.has_deep_context == other.has_deep_context
+    }
+
     pub fn is_constant(&self) -> bool {
         self.constant_nanos.is_some()
     }
@@ -712,11 +726,109 @@ pub(super) struct ActionCosts {
     scored_cold_seed: ColdSeedState,
     now_ns: u64,
     ttl_ns: u64,
+    prefill_cost_gen: u64,
+    decode_cost_gen: u64,
+    snapshot_cost_gen: u64,
+    min_decode_floor_ns: Option<u64>,
+    next_prefill_slope_expiry_ns: u64,
+    next_mixed_slope_expiry_ns: u64,
 }
 
 impl ActionCosts {
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[inline]
+    pub fn prefill_cost_gen(&self) -> u64 {
+        self.prefill_cost_gen
+    }
+
+    #[inline]
+    pub fn decode_cost_gen(&self) -> u64 {
+        self.decode_cost_gen
+    }
+
+    #[inline]
+    pub fn snapshot_cost_gen(&self) -> u64 {
+        self.snapshot_cost_gen
+    }
+
+    fn recompute_min_decode_floor(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .filter(|(k, e)| {
+                e.nanos > 0 && matches!(k.kind, GraphKind::Decode | GraphKind::Speculative)
+            })
+            .map(|(_, e)| e.nanos)
+            .min()
+    }
+
+    fn recompute_slope_expiries(&mut self) {
+        self.next_prefill_slope_expiry_ns = self
+            .prefill_context_slopes
+            .iter()
+            .flat_map(|list| list.iter())
+            .filter(|&&(_, slope, observed_at_ns)| {
+                slope > 0.0 && self.now_ns.saturating_sub(observed_at_ns) < self.ttl_ns
+            })
+            .map(|&(_, _, observed_at_ns)| observed_at_ns.saturating_add(self.ttl_ns))
+            .min()
+            .unwrap_or(u64::MAX);
+        self.next_mixed_slope_expiry_ns = self
+            .mixed_context_slopes
+            .iter()
+            .filter(|peer| {
+                peer.slope > 0.0 && self.now_ns.saturating_sub(peer.observed_at_ns) < self.ttl_ns
+            })
+            .map(|peer| peer.observed_at_ns.saturating_add(self.ttl_ns))
+            .min()
+            .unwrap_or(u64::MAX);
+    }
+
+    fn note_cost_update(&mut self, key: Key, old_nanos: u64, new_nanos: u64, model_changed: bool) {
+        match key.kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                if model_changed || old_nanos != new_nanos {
+                    self.prefill_cost_gen = self.prefill_cost_gen.wrapping_add(1);
+                }
+            }
+            GraphKind::Snapshot => {
+                if old_nanos != new_nanos {
+                    self.snapshot_cost_gen = self.snapshot_cost_gen.wrapping_add(1);
+                    self.prefill_cost_gen = self.prefill_cost_gen.wrapping_add(1);
+                }
+            }
+            GraphKind::Mixed => {
+                if model_changed || old_nanos != new_nanos {
+                    self.prefill_cost_gen = self.prefill_cost_gen.wrapping_add(1);
+                    self.decode_cost_gen = self.decode_cost_gen.wrapping_add(1);
+                }
+            }
+            GraphKind::Decode | GraphKind::Speculative => {
+                if old_nanos != new_nanos {
+                    self.decode_cost_gen = self.decode_cost_gen.wrapping_add(1);
+                    let prev_min = self.min_decode_floor_ns;
+                    let next_min = if new_nanos > 0 && prev_min.is_none_or(|m| new_nanos < m) {
+                        Some(new_nanos)
+                    } else if old_nanos > 0 && prev_min == Some(old_nanos) {
+                        self.recompute_min_decode_floor()
+                    } else {
+                        prev_min
+                    };
+                    if next_min != prev_min {
+                        self.min_decode_floor_ns = next_min;
+                        self.prefill_cost_gen = self.prefill_cost_gen.wrapping_add(1);
+                    }
+                }
+            }
+            GraphKind::Resume => {
+                if old_nanos != new_nanos {
+                    self.decode_cost_gen = self.decode_cost_gen.wrapping_add(1);
+                }
+            }
+            _ => {}
+        }
     }
 
     #[cfg(test)]
@@ -729,26 +841,42 @@ impl ActionCosts {
             prefill: step.prefill_capacity(),
             packed: step.packed_token_capacity,
         };
-        let was_measured = {
+        let (old_nanos, model_changed) = {
             let estimate = &mut self.entries[self.index[&key]].1;
-            let was = estimate.nanos > 0;
+            let old = estimate.nanos;
+            let old_pred = estimate.prefill.as_ref().and_then(|m| m.predictor);
+            let was_fresh = estimate.fresh(self.now_ns, self.ttl_ns);
             estimate.nanos = nanos;
             estimate.replays.observe(nanos, false);
             if let Some(model) = estimate.prefill.as_mut() {
                 model.reset_with_full(nanos);
             }
             estimate.observed_at_ns = self.now_ns;
-            was
+            let new_pred = estimate.prefill.as_ref().and_then(|m| m.predictor);
+            let pred_changed = match (old_pred, new_pred) {
+                (Some(a), Some(b)) => !a.bit_eq(b),
+                (None, None) => false,
+                _ => true,
+            };
+            let slope_revived = !was_fresh
+                && new_pred
+                    .and_then(PrefillPredictor::context_slope_per_token)
+                    .is_some();
+            (old, pred_changed || slope_revived)
         };
+        let was_measured = old_nanos > 0;
         let is_measured = nanos > 0;
         self.update_measured_counts(key, was_measured, is_measured);
         if is_measured {
             self.reset_cold_seed_for(key);
         }
-        self.refresh_packed_durations();
+        if key.kind == GraphKind::Speculative && key.packed != 0 && old_nanos != nanos {
+            self.refresh_packed_durations();
+        }
         if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
             self.refresh_prefill_context_slopes();
         }
+        self.note_cost_update(key, old_nanos, nanos, model_changed);
     }
 
     pub fn prepared(graphs: &[GraphDescriptor], token_capacity: usize) -> Result<Self> {
@@ -846,11 +974,18 @@ impl ActionCosts {
             list.dedup();
         }
         let max_batch = entries.iter().map(|(key, _)| key.batch).max().unwrap_or(0);
-        let mut costs = Self { entries, index, batches,
+        let mut costs = Self {
+            entries,
+            index,
+            batches,
             packed_round_durations: (0..=max_batch)
                 .map(|_| vec![None; token_capacity + 1])
                 .collect(),
-            ttl_ns: super::PolicyConfig::default().estimate_ttl_ns, ..Default::default() };
+            ttl_ns: super::PolicyConfig::default().estimate_ttl_ns,
+            next_prefill_slope_expiry_ns: u64::MAX,
+            next_mixed_slope_expiry_ns: u64::MAX,
+            ..Default::default()
+        };
         costs.refresh_packed_durations();
         Ok(costs)
     }
@@ -860,8 +995,21 @@ impl ActionCosts {
     }
 
     pub fn advance_to(&mut self, now_ns: u64, ttl_ns: u64) {
+        let ttl_changed = ttl_ns != self.ttl_ns;
         self.now_ns = now_ns;
         self.ttl_ns = ttl_ns;
+        let prefill_expired = ttl_changed || now_ns >= self.next_prefill_slope_expiry_ns;
+        let mixed_expired = ttl_changed || now_ns >= self.next_mixed_slope_expiry_ns;
+        if prefill_expired || mixed_expired {
+            if prefill_expired && self.prefill_context_slopes.iter().any(|l| !l.is_empty()) {
+                self.prefill_cost_gen = self.prefill_cost_gen.wrapping_add(1);
+            }
+            if mixed_expired && !self.mixed_context_slopes.is_empty() {
+                self.prefill_cost_gen = self.prefill_cost_gen.wrapping_add(1);
+                self.decode_cost_gen = self.decode_cost_gen.wrapping_add(1);
+            }
+            self.recompute_slope_expiries();
+        }
     }
 
     pub fn duration(&self, kind: GraphKind, batch: usize, tokens: usize) -> Option<u64> {
@@ -1048,6 +1196,10 @@ impl ActionCosts {
                     dst.replays = src.replays;
                     dst.observed_at_ns = src.observed_at_ns;
                     dst.last_attempt_ns = src.last_attempt_ns;
+                    if key.kind == GraphKind::Snapshot {
+                        self.snapshot_cost_gen = self.snapshot_cost_gen.wrapping_add(1);
+                        self.prefill_cost_gen = self.prefill_cost_gen.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -1453,6 +1605,7 @@ impl ActionCosts {
         }
         self.mixed_context_slopes
             .sort_unstable_by(|a, b| b.prefill.cmp(&a.prefill));
+        self.recompute_slope_expiries();
     }
 
     fn refresh_packed_durations(&mut self) {
@@ -1612,9 +1765,10 @@ impl ActionCosts {
             packed: step.packed_token_capacity,
         };
         if let Some(&index) = self.index.get(&key) {
-            let (was_measured, is_measured) = {
+            let (old_nanos, new_nanos, model_changed) = {
                 let estimate = &mut self.entries[index].1;
-                let was = estimate.nanos > 0;
+                let old = estimate.nanos;
+                let old_pred = estimate.prefill.as_ref().and_then(|m| m.predictor);
                 let fresh = estimate.fresh(self.now_ns, self.ttl_ns);
                 if let Some(model) = estimate.prefill.as_mut() {
                     let (work, start_position) = if step.kind == GraphKind::Mixed {
@@ -1637,16 +1791,31 @@ impl ActionCosts {
                     estimate.nanos = estimate.replays.observe(sample, fresh);
                 }
                 estimate.observed_at_ns = self.now_ns;
-                (was, estimate.nanos > 0)
+                let new_pred = estimate.prefill.as_ref().and_then(|m| m.predictor);
+                let pred_changed = match (old_pred, new_pred) {
+                    (Some(a), Some(b)) => !a.bit_eq(b),
+                    (None, None) => false,
+                    _ => true,
+                };
+                let slope_revived = !fresh
+                    && new_pred
+                        .and_then(PrefillPredictor::context_slope_per_token)
+                        .is_some();
+                (old, estimate.nanos, pred_changed || slope_revived)
             };
+            let was_measured = old_nanos > 0;
+            let is_measured = new_nanos > 0;
             self.update_measured_counts(key, was_measured, is_measured);
             if is_measured {
                 self.reset_cold_seed_for(key);
             }
-            self.refresh_packed_durations();
+            if key.kind == GraphKind::Speculative && key.packed != 0 && old_nanos != new_nanos {
+                self.refresh_packed_durations();
+            }
             if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
                 self.refresh_prefill_context_slopes();
             }
+            self.note_cost_update(key, old_nanos, new_nanos, model_changed);
         }
     }
 }
@@ -2788,5 +2957,75 @@ mod tests {
             Some(1_000_000),
             "copied ReplayTimes window must reject single post-swap outlier"
         );
+    }
+
+    #[test]
+    fn cost_generations_track_updates_and_slope_ttl_expiry() {
+        let graphs = vec![
+            make_test_graph("restore_b1", GraphKind::Restore, 1, 1),
+            make_test_graph("snap_b1", GraphKind::Snapshot, 1, 1),
+            make_test_graph("decode_b1", GraphKind::Decode, 1, 1),
+            make_test_graph("prefill_512", GraphKind::Prefill, 1, 512),
+            make_test_graph("prefill_2048", GraphKind::Prefill, 1, 2048),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        let ttl = 10_000_000_000u64;
+        costs.advance_to(1_000_000_000, ttl);
+        let timing_of = |ns: u64| {
+            let mut t = super::ExecutionTiming::default();
+            t.gpu_ns[0] = Some(ns);
+            t.wall_ns = ns;
+            t
+        };
+
+        let g0 = (
+            costs.prefill_cost_gen(),
+            costs.decode_cost_gen(),
+            costs.snapshot_cost_gen(),
+        );
+        // Restore observation must not bump prefill, decode, or snapshot generations.
+        let restore = make_test_step(GraphKind::Restore, 1, 1, 1);
+        costs.observe(&restore, timing_of(70_000));
+        assert_eq!(
+            (
+                costs.prefill_cost_gen(),
+                costs.decode_cost_gen(),
+                costs.snapshot_cost_gen()
+            ),
+            g0
+        );
+
+        // Snapshot observation bumps snapshot + prefill generations (checkpoint copy cost).
+        let snap = make_test_step(GraphKind::Snapshot, 1, 1, 1);
+        costs.observe(&snap, timing_of(500_000));
+        assert!(costs.snapshot_cost_gen() > g0.2);
+        assert!(costs.prefill_cost_gen() > g0.0);
+        assert_eq!(costs.decode_cost_gen(), g0.1);
+
+        // Decode floor change bumps decode + prefill generations; repeated identical median does not.
+        let g1 = (costs.prefill_cost_gen(), costs.decode_cost_gen());
+        let dec = make_test_step(GraphKind::Decode, 1, 1, 1);
+        costs.observe(&dec, timing_of(2_000_000));
+        assert!(costs.decode_cost_gen() > g1.1);
+        assert!(costs.prefill_cost_gen() > g1.0);
+        let g2 = (costs.prefill_cost_gen(), costs.decode_cost_gen());
+        costs.observe(&dec, timing_of(2_000_000));
+        assert_eq!((costs.prefill_cost_gen(), costs.decode_cost_gen()), g2);
+
+        // Prefill observations with a deep-context slope: unchanged predictor keeps prefill_cost_gen
+        // stable, while advancing past TTL expires the borrowed slope and bumps prefill_cost_gen.
+        let mut p_shallow = make_test_step(GraphKind::Prefill, 1, 2048, 2048);
+        p_shallow.lanes[0].start_position = 0;
+        let mut p_deep = make_test_step(GraphKind::Prefill, 1, 2048, 2048);
+        p_deep.lanes[0].start_position = 65_536;
+        costs.observe(&p_shallow, timing_of(10_000_000));
+        costs.observe(&p_deep, timing_of(25_000_000));
+        let gp_before = costs.prefill_cost_gen();
+        // Repeat exact same deep observation -> median unchanged -> prefill_cost_gen unchanged.
+        costs.observe(&p_deep, timing_of(25_000_000));
+        assert_eq!(costs.prefill_cost_gen(), gp_before);
+        // Advance clock past TTL -> borrowed context slope expires -> prefill_cost_gen bumps.
+        costs.advance_to(1_000_000_000 + ttl + 1, ttl);
+        assert!(costs.prefill_cost_gen() > gp_before);
     }
 }
