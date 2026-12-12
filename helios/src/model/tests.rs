@@ -481,7 +481,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
             .collect::<Vec<_>>();
         assert_eq!(
             uploads.len(),
-            if indexing == InputIndexing::SubmissionRow {
+            if matches!(indexing, InputIndexing::SubmissionRow | InputIndexing::ActiveRow) {
                 1
             } else {
                 2
@@ -556,10 +556,11 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
     });
     admissions[0].as_ref().unwrap().validate(&config).unwrap();
     let mut inputs = Inputs::new(&config, &manifest(&config)).unwrap();
+    let mut device_state_rows = vec![0xa5; config.limits.request_capacity() * 64];
     let step = scheduler.plan().unwrap();
     scheduler.commit(&step, Fence(1)).unwrap();
     crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
-    assert_state_bindings(&inputs, &scheduler, &step);
+    assert_state_bindings(&inputs, &scheduler, &step, &mut device_state_rows);
     let uploads = inputs.uploads();
     let seed = uploads
         .iter()
@@ -577,7 +578,11 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
     for ignore_eos in [false, true, false] {
         admissions[0].as_mut().unwrap().ignore_eos = ignore_eos;
         crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
-        assert_state_bindings(&inputs, &scheduler, &step);
+        assert!(
+            !inputs.uploads().iter().any(|u| u.buffer == "request_state_rows"),
+            "unchanged request_state_rows slot should be elided on repeat packs"
+        );
+        assert_state_bindings(&inputs, &scheduler, &step, &mut device_state_rows);
         let uploads = inputs.uploads();
         let count = uploads
             .iter()
@@ -611,7 +616,7 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
     let step = scheduler.plan().unwrap();
     scheduler.commit(&step, Fence(2)).unwrap();
     crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
-    assert_state_bindings(&inputs, &scheduler, &step);
+    assert_state_bindings(&inputs, &scheduler, &step, &mut device_state_rows);
     assert_eq!(
         inputs
             .uploads()
@@ -639,7 +644,8 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
     let step = scheduler.plan().unwrap();
     scheduler.commit(&step, Fence(4)).unwrap();
     crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
-    assert_state_bindings(&inputs, &scheduler, &step);
+    assert_state_bindings(&inputs, &scheduler, &step, &mut device_state_rows);
+    assert!(!inputs.uploads().iter().any(|u| u.buffer == "request_state_rows"));
     assert!(!inputs.uploads().iter().any(|u| u.buffer == "page_tables"));
     assert!(
         !inputs
@@ -716,6 +722,7 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
         .complete(Fence(1), &records, Default::default())
         .unwrap();
     let mut inputs = Inputs::new(&config, &manifest(&config)).unwrap();
+    let mut device_state_rows = vec![0xa5; config.limits.request_capacity() * 64];
     for (sequence, start, count, capacity) in [(2, 0, 4096, 4096), (3, 4096, 17, 4096)] {
         let step = scheduler.plan().unwrap();
         assert_eq!(
@@ -724,7 +731,7 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
         );
         scheduler.commit(&step, Fence(sequence)).unwrap();
         crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
-        assert_state_bindings(&inputs, &scheduler, &step);
+        assert_state_bindings(&inputs, &scheduler, &step, &mut device_state_rows);
         let uploads = inputs.uploads();
         let bytes = |name| {
             uploads
@@ -796,19 +803,20 @@ fn assert_state_bindings(
     inputs: &Inputs,
     scheduler: &RequestScheduler,
     step: &crate::scheduler::ScheduledStep,
+    device_state_rows: &mut [u8],
 ) {
-    let uploads = inputs.uploads();
+    for upload in inputs
+        .uploads()
+        .into_iter()
+        .filter(|upload| upload.buffer == "request_state_rows")
+    {
+        device_state_rows[upload.offset..upload.offset + upload.bytes.len()]
+            .copy_from_slice(upload.bytes);
+    }
     for lane in &step.lanes {
         let request = scheduler.request(lane.request).unwrap();
-        let binding = uploads
-            .iter()
-            .find(|upload| {
-                upload.buffer == "request_state_rows"
-                    && upload.offset == lane.request.slot as usize * 64
-            })
-            .unwrap();
-        let rows: Vec<_> = binding
-            .bytes
+        let start = lane.request.slot as usize * 64;
+        let rows: Vec<_> = device_state_rows[start..start + 64]
             .chunks_exact(8)
             .map(|bytes| i64::from_le_bytes(bytes.try_into().unwrap()))
             .collect();
@@ -1443,6 +1451,7 @@ fn state_transfer_and_resume_upload_fixture() {
     scheduler.prefill_graphs(&[config.limits.prefill_chunk_size]).unwrap();
     scheduler.measured_graph_durations(&manifest.graphs).unwrap();
     let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let mut device_state_rows = vec![0xa5; config.limits.request_capacity() * 64];
     for cycle in 0..2 {
         let prompt = vec![7; 64];
         let handle = scheduler
@@ -1499,7 +1508,7 @@ fn state_transfer_and_resume_upload_fixture() {
             scheduler.commit(&step, fence).unwrap();
             crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions)
                 .unwrap();
-            assert_state_bindings(&inputs, &scheduler, &step);
+            assert_state_bindings(&inputs, &scheduler, &step, &mut device_state_rows);
             assert!(!inputs.uploads().is_empty());
             if matches!(
                 kind,
@@ -4285,4 +4294,658 @@ fn pack_zero_live_cached_template_matches_fresh_pack_across_repeated_calls() {
         .collect();
     assert_eq!(first, expected);
     assert_eq!(second, expected);
+}
+
+#[test]
+fn state_row_cache_invalidates_on_missing_input_state_write_offset_change_and_pack_error() {
+    for mode in ["missing-input", "state-write", "offset-change"] {
+        let (mut config, manifest, scheduler, admissions, mut step) = grammar_packing_fixture();
+        let graph = config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == "Speculative-8-6")
+            .unwrap();
+        if mode == "missing-input" {
+            graph.inputs.retain(|b| b.buffer != "request_state_rows");
+        } else if mode == "state-write" {
+            graph.state.push(StateAccess {
+                view: StateView {
+                    buffer: "request_state_rows".into(),
+                    offset: 0,
+                    stride: 64,
+                    nbytes: 64,
+                },
+                access: StateAccessKind::Write,
+            });
+        } else {
+            graph
+                .inputs
+                .iter_mut()
+                .find(|b| b.buffer == "request_state_rows")
+                .unwrap()
+                .value_offset = 100;
+        }
+        step.lanes = vec![step.lanes[1].clone()];
+        let mut inputs = Inputs::new(&config, &manifest).unwrap();
+        let mut actual = vec![0xa5; 8 * 64];
+        let request = scheduler.request(step.lanes[0].request).unwrap();
+        for (round, kind) in [
+            GraphKind::Decode,
+            GraphKind::Decode,
+            GraphKind::Speculative,
+            GraphKind::Decode,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            step.kind = kind;
+            step.token_capacity = if kind == GraphKind::Speculative { 6 } else { 1 };
+            step.draft_tokens = if kind == GraphKind::Speculative { 5 } else { 0 };
+            step.packed_token_capacity = if kind == GraphKind::Speculative { 48 } else { 0 };
+            pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+            let state_uploads: Vec<_> = inputs
+                .uploads()
+                .into_iter()
+                .filter(|u| u.buffer == "request_state_rows")
+                .collect();
+            if round == 1 {
+                assert!(
+                    state_uploads.is_empty(),
+                    "{mode}: steady repeat Decode must elide unchanged request_state_rows"
+                );
+            } else if round == 3 {
+                assert!(
+                    !state_uploads.is_empty(),
+                    "{mode}: Decode after {mode} must re-upload request_state_rows"
+                );
+            }
+            for upload in state_uploads {
+                actual[upload.offset..upload.offset + upload.bytes.len()]
+                    .copy_from_slice(upload.bytes);
+            }
+            if kind == GraphKind::Decode {
+                let start = step.lanes[0].request.slot as usize * 64;
+                let rows: Vec<i64> = actual[start..start + 64]
+                    .chunks_exact(8)
+                    .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+                    .collect();
+                assert_eq!(rows[0], request.state_slot.0 as i64, "{mode} round {round}");
+            }
+            if kind == GraphKind::Speculative && mode != "offset-change" {
+                actual.fill(0);
+            }
+        }
+    }
+
+    // Failed pack + explicit invalidate_mask_caches() both clear cached request_state_rows.
+    let (config, manifest, scheduler, mut admissions, mut step) = grammar_packing_fixture();
+    let words = config.contract.vocabulary.div_ceil(32);
+    step.lanes = [0, 7].map(|slot| step.lanes[slot].clone()).into();
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    admissions[7].as_mut().unwrap().grammar = AdmissionGrammar::Masked(vec![0; words + 1]);
+    assert!(pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).is_err());
+    admissions[7].as_mut().unwrap().grammar = AdmissionGrammar::Disabled;
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let first_bytes: usize = inputs
+        .uploads()
+        .iter()
+        .filter(|u| u.buffer == "request_state_rows")
+        .map(|u| u.bytes.len())
+        .sum();
+    assert_eq!(first_bytes, 2 * 64, "failed pack must not cache unsubmitted state rows");
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    assert!(
+        !inputs.uploads().iter().any(|u| u.buffer == "request_state_rows"),
+        "second pack should elide cached state rows"
+    );
+    inputs.invalidate_mask_caches();
+    pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let after_inval: usize = inputs
+        .uploads()
+        .iter()
+        .filter(|u| u.buffer == "request_state_rows")
+        .map(|u| u.bytes.len())
+        .sum();
+    assert_eq!(after_inval, 2 * 64, "invalidate_mask_caches must force re-upload");
+}
+
+#[test]
+fn upload_batch_coalesces_contiguous_rows_and_rolls_back_on_error() {
+    use crate::model::inputs::UploadBatch;
+
+    let mut batch = UploadBatch::default();
+    batch.put_i32_slice("tokens", 0, &[10, 11]);
+    batch.put_i32_slice("tokens", 8, &[12, 13]);
+    batch.try_put_u32_as_i32("tokens", 16, &[14, 15]).unwrap();
+    assert_eq!(batch.uploads().len(), 1);
+    assert_eq!(batch.uploads()[0].offset, 0);
+    assert_eq!(batch.uploads()[0].bytes.len(), 24);
+
+    // Overflowing try_put_u32_as_i32 rolls back only the failed slice without touching prior coalesced bytes.
+    assert!(batch.try_put_u32_as_i32("tokens", 24, &[16, u32::MAX]).is_err());
+    assert_eq!(batch.uploads().len(), 1);
+    assert_eq!(batch.uploads()[0].bytes.len(), 24);
+    let words: Vec<i32> = batch.uploads()[0]
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(words, [10, 11, 12, 13, 14, 15]);
+
+    // Non-contiguous offset starts a new upload entry.
+    batch.put_i32_slice("tokens", 64, &[99]);
+    assert_eq!(batch.uploads().len(), 2);
+    assert_eq!(batch.uploads()[1].offset, 64);
+
+    // Oversized writes (> 256 KiB cap) stay separate instead of merging into a huge allocation.
+    batch.clear();
+    let big = 300 * 1024;
+    let s0 = batch.put_zeroed_mut("admission_histogram", 0, big);
+    s0[0] = 1;
+    let s1 = batch.put_zeroed_mut("admission_histogram", big, big);
+    s1[0] = 2;
+    assert_eq!(batch.uploads().len(), 2);
+    assert_eq!(batch.uploads()[0].bytes[0], 1);
+    assert_eq!(batch.uploads()[1].bytes[0], 2);
+}
+
+#[test]
+fn packed_prefill_and_batch_init_coalesce_contiguous_uploads_and_elide_steady_state_rows() {
+    use crate::scheduler::{ScheduledLane, ScheduledStep};
+
+    let mut cfg = config();
+    let lanes = 64usize;
+    cfg.prepared_sequence_tokens = 4096;
+    cfg.limits.request_slots = lanes;
+    cfg.limits.max_active = lanes;
+    cfg.limits.max_sequence_tokens = 4096;
+    cfg.limits.prefill_chunk_size = 4096;
+    cfg.limits.pages = 1024;
+    cfg.limits.snapshots = 128;
+    cfg.speculative_widths = vec![];
+    cfg.speculative_token_capacity = 0;
+    cfg.contract.vocabulary = 128;
+    cfg.contract.input_vocabulary = 128;
+    let extra: Vec<_> = cfg
+        .contract
+        .graphs
+        .iter()
+        .filter(|g| {
+            g.graph.split('-').nth(1) == Some("4")
+                && g.graph.split('-').nth(2) == Some("1")
+                && matches!(
+                    g.kind,
+                    GraphOperation::Init | GraphOperation::Decode | GraphOperation::Snapshot
+                )
+        })
+        .cloned()
+        .map(|mut g| {
+            let parts: Vec<_> = g.graph.split('-').collect();
+            g.graph = format!("{}-{lanes}-{}", parts[0], parts[2]);
+            g
+        })
+        .collect();
+    cfg.contract.graphs.extend(extra);
+    // Add a 64-lane packed prefill graph (4096 packed tokens).
+    let mut packed_prefill = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphOperation::Prefill)
+        .unwrap()
+        .clone();
+    packed_prefill.graph = "Prefill-64-1024-4096".into();
+    cfg.contract.graphs.push(packed_prefill);
+
+    let mut m = manifest(&cfg);
+    for (idx, g) in m.graphs.iter_mut().enumerate() {
+        g.handle = idx + 1;
+        if g.name == "Prefill-64-1024-4096" {
+            g.batch_capacity = lanes;
+            g.token_capacity = 1024;
+            g.packed_token_capacity = 4096;
+        }
+    }
+    m.validate().unwrap();
+    let mut inputs = Inputs::new(&cfg, &m).unwrap();
+    let mut scheduler = RequestScheduler::new(cfg.identity, cfg.limits, scheduler_capabilities(&cfg)).unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+    let mut admissions: Vec<Option<Admission>> = (0..lanes).map(|_| None).collect();
+    for i in 0..lanes {
+        let prompt: Vec<u32> = (0..64).map(|k| ((i + k) % 120) as u32).collect();
+        let handle = scheduler
+            .admit(RequestSpec {
+                message_boundaries: vec![],
+                prompt: prompt.clone(),
+                conditioning: vec![],
+                max_new_tokens: 4,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        admissions[handle.slot as usize] = Some(Admission {
+            handle,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 4,
+            prompt,
+            data: PromptData {
+                positions: (0..64).map(|p| [p as i64; 3]).collect(),
+                vision_token_indices: vec![-1; 64],
+                ..Default::default()
+            },
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: false,
+            prompt_logprobs: false,
+        });
+    }
+
+    // 1. Batch Init across all 64 slots: ActiveRow buffers coalesce into 1 upload each, and
+    //    adjacent slots 0..64 request_state_rows coalesce into 1 upload!
+    let init_step = scheduler.plan().unwrap();
+    assert_eq!(init_step.kind, GraphKind::Init);
+    assert_eq!(init_step.lanes.len(), lanes);
+    scheduler.commit(&init_step, Fence(1)).unwrap();
+    pack_inputs(&mut inputs, &cfg, &scheduler, &init_step, &admissions).unwrap();
+    for buf in [
+        "request_state_rows",
+        "admission_seed_bits",
+        "admission_parameters",
+        "admission_top_k",
+        "admission_max_new_tokens",
+        "admission_eos_token_ids",
+        "admission_eos_count",
+        "admission_grammar_enabled",
+    ] {
+        let count = inputs.uploads().iter().filter(|u| u.buffer == buf).count();
+        assert_eq!(count, 1, "64-lane Init must coalesce {buf} into 1 upload, got {count}");
+    }
+
+    // Complete Init, then test 64-lane Packed Prefill (64 × 64 = 4096 packed tokens).
+    let mut records = vec![CompletionRecord::default(); lanes];
+    for lane in &init_step.lanes {
+        records[lane.request.slot as usize] = CompletionRecord {
+            generation: lane.request.generation as i64,
+            submission_sequence: 1,
+            status: 1,
+            token_id: -1,
+            ..Default::default()
+        };
+    }
+    scheduler.complete(Fence(1), &records, Default::default()).unwrap();
+
+    let packed_lanes: Vec<ScheduledLane> = init_step
+        .lanes
+        .iter()
+        .map(|l| ScheduledLane {
+            request: l.request,
+            start_position: 0,
+            tokens: 64,
+        })
+        .collect();
+    let prefill_step = ScheduledStep {
+        kind: GraphKind::Prefill,
+        batch_capacity: lanes,
+        token_capacity: 1024,
+        packed_token_capacity: 4096,
+        draft_tokens: 0,
+        lanes: packed_lanes,
+        mixed: None,
+        requires_feedback: false,
+    };
+    let packed_idx = m.graphs.iter().position(|g| g.name == "Prefill-64-1024-4096").unwrap();
+    pack_inputs_for_graph(&mut inputs, &cfg, &scheduler, &prefill_step, &admissions, packed_idx)
+        .unwrap();
+    // request_state_rows already cached by Init -> 0 uploads!
+    assert!(
+        !inputs.uploads().iter().any(|u| u.buffer == "request_state_rows"),
+        "packed prefill must elide already-cached request_state_rows"
+    );
+    // Every PackedToken buffer must coalesce all 64 lanes into 1 contiguous upload!
+    for (buf, expected_bytes) in [
+        ("token_ids", 4096 * 8),
+        ("prefill_positions", 4096 * 3 * 8),
+        ("vision_token_indices", 4096 * 4),
+    ] {
+        let buf_uploads: Vec<_> = inputs
+            .uploads()
+            .into_iter()
+            .filter(|u| u.buffer == buf)
+            .collect();
+        assert_eq!(buf_uploads.len(), 1, "64-lane packed prefill must coalesce {buf} into 1 upload");
+        assert_eq!(buf_uploads[0].offset, 0);
+        assert_eq!(buf_uploads[0].bytes.len(), expected_bytes);
+    }
+    // Verify exact token values and neutral vision fill (-1).
+    let token_bytes = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "token_ids")
+        .unwrap()
+        .bytes;
+    let first_tok = i64::from_le_bytes(token_bytes[0..8].try_into().unwrap());
+    let last_tok = i64::from_le_bytes(token_bytes[4095 * 8..4096 * 8].try_into().unwrap());
+    assert_eq!(first_tok, 0);
+    assert_eq!(last_tok, ((63 + 63) % 120) as i64);
+    let vis_idx = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "vision_token_indices")
+        .unwrap()
+        .bytes;
+    assert!(vis_idx.iter().all(|&b| b == 0xff));
+}
+
+#[test]
+#[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+fn bench_c512_c1024_c2048_decode_packed_prefill_and_init_packing() {
+    use crate::scheduler::{ScheduledLane, ScheduledStep};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    for lanes in [128usize, 256, 512] {
+        let mut cfg = config();
+        cfg.limits.request_slots = lanes;
+        cfg.limits.max_active = lanes;
+        cfg.limits.pages = (lanes as u32) * 8;
+        cfg.limits.snapshots = (lanes as u32) * 2;
+        cfg.speculative_widths = vec![];
+        cfg.speculative_token_capacity = 0;
+        cfg.contract.vocabulary = 128;
+        cfg.contract.input_vocabulary = 128;
+        let extra: Vec<_> = cfg
+            .contract
+            .graphs
+            .iter()
+            .filter(|g| {
+                g.graph.split('-').nth(1) == Some("4")
+                    && g.graph.split('-').nth(2) == Some("1")
+                    && matches!(g.kind, GraphOperation::Init | GraphOperation::Decode)
+            })
+            .cloned()
+            .map(|mut g| {
+                let parts: Vec<_> = g.graph.split('-').collect();
+                g.graph = format!("{}-{lanes}-{}", parts[0], parts[2]);
+                g
+            })
+            .collect();
+        cfg.contract.graphs.extend(extra);
+        let mut m = manifest(&cfg);
+        for (idx, g) in m.graphs.iter_mut().enumerate() {
+            g.handle = idx + 1;
+        }
+        m.validate().unwrap();
+        let mut inputs = Inputs::new(&cfg, &m).unwrap();
+        let mut scheduler =
+            RequestScheduler::new(cfg.identity, cfg.limits, scheduler_capabilities(&cfg)).unwrap();
+        scheduler.measured_graph_durations(&m.graphs).unwrap();
+        let mut admissions: Vec<Option<Admission>> = (0..lanes).map(|_| None).collect();
+        for _ in 0..lanes {
+            let handle = scheduler
+                .admit(RequestSpec {
+                    message_boundaries: vec![],
+                    prompt: vec![7; 4],
+                    conditioning: vec![],
+                    max_new_tokens: 16,
+                    grammar_constrained: false,
+                    prompt_logprobs: false,
+                    growable_output: false,
+                    preserve_message_anchor: false,
+                })
+                .unwrap();
+            admissions[handle.slot as usize] = Some(Admission {
+                handle,
+                sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
+                max_new_tokens: 16,
+                prompt: vec![7; 4],
+                data: PromptData {
+                    positions: (0..4).map(|p| [p; 3]).collect(),
+                    vision_token_indices: vec![-1; 4],
+                    ..Default::default()
+                },
+                grammar: AdmissionGrammar::Disabled,
+                ignore_eos: false,
+                prompt_logprobs: false,
+            });
+        }
+        let init_step = scheduler.plan().unwrap();
+        scheduler.commit(&init_step, Fence(1)).unwrap();
+        pack_inputs(&mut inputs, &cfg, &scheduler, &init_step, &admissions).unwrap();
+        let init_uploads = inputs.uploads().len();
+        let init_bytes: usize = inputs.uploads().iter().map(|u| u.bytes.len()).sum();
+        const INIT_ITERS: usize = 2_000;
+        let t_init = Instant::now();
+        for _ in 0..INIT_ITERS {
+            inputs.invalidate_mask_caches();
+            pack_inputs(&mut inputs, &cfg, &scheduler, &init_step, &admissions).unwrap();
+            black_box(inputs.uploads().len());
+        }
+        let init_us = t_init.elapsed().as_secs_f64() * 1e6 / INIT_ITERS as f64;
+
+        let mut records = vec![CompletionRecord::default(); lanes];
+        for lane in &init_step.lanes {
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: 1,
+                status: 1,
+                token_id: -1,
+                ..Default::default()
+            };
+        }
+        scheduler.complete(Fence(1), &records, Default::default()).unwrap();
+
+        let decode_step = ScheduledStep {
+            kind: GraphKind::Decode,
+            batch_capacity: lanes,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            lanes: init_step
+                .lanes
+                .iter()
+                .map(|l| ScheduledLane {
+                    request: l.request,
+                    start_position: 4,
+                    tokens: 1,
+                })
+                .collect(),
+            mixed: None,
+            requires_feedback: false,
+        };
+        let decode_idx = m
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Decode && g.batch_capacity == lanes)
+            .unwrap();
+        // Warm cache once.
+        pack_inputs_for_graph(&mut inputs, &cfg, &scheduler, &decode_step, &admissions, decode_idx)
+            .unwrap();
+        let steady_uploads = inputs.uploads().len();
+        let steady_bytes: usize = inputs.uploads().iter().map(|u| u.bytes.len()).sum();
+
+        const ITERS: usize = 5_000;
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            pack_inputs_for_graph(
+                &mut inputs,
+                &cfg,
+                &scheduler,
+                &decode_step,
+                &admissions,
+                decode_idx,
+            )
+            .unwrap();
+            black_box(inputs.uploads().len());
+        }
+        let steady_us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..ITERS {
+            inputs.invalidate_mask_caches();
+            pack_inputs_for_graph(
+                &mut inputs,
+                &cfg,
+                &scheduler,
+                &decode_step,
+                &admissions,
+                decode_idx,
+            )
+            .unwrap();
+            black_box(inputs.uploads().len());
+        }
+        let uncached_us = t1.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+        let uncached_uploads = inputs.uploads().len();
+        let uncached_bytes: usize = inputs.uploads().iter().map(|u| u.bytes.len()).sum();
+
+        eprintln!(
+            "BENCH lanes={lanes} (fleet C{}): init={init_uploads} uploads ({init_bytes} B, {init_us:.2} us/wave) | decode_steady={steady_uploads} uploads ({steady_bytes} B, {steady_us:.2} us/wave) | decode_uncached={uncached_uploads} uploads ({uncached_bytes} B, {uncached_us:.2} us/wave)",
+            lanes * 4,
+        );
+    }
+
+    // Also benchmark 64-lane packed prefill (4096 packed tokens).
+    {
+        let lanes = 64usize;
+        let mut cfg = config();
+        cfg.limits.request_slots = lanes;
+        cfg.limits.max_active = lanes;
+        cfg.limits.max_sequence_tokens = 4096;
+        cfg.limits.prefill_chunk_size = 4096;
+        cfg.limits.pages = 1024;
+        cfg.limits.snapshots = 128;
+        cfg.speculative_widths = vec![];
+        cfg.speculative_token_capacity = 0;
+        cfg.contract.vocabulary = 128;
+        cfg.contract.input_vocabulary = 128;
+        let extra: Vec<_> = cfg
+            .contract
+            .graphs
+            .iter()
+            .filter(|g| {
+                g.graph.split('-').nth(1) == Some("4")
+                    && g.graph.split('-').nth(2) == Some("1")
+                    && matches!(g.kind, GraphOperation::Init | GraphOperation::Decode)
+            })
+            .cloned()
+            .map(|mut g| {
+                let parts: Vec<_> = g.graph.split('-').collect();
+                g.graph = format!("{}-{lanes}-{}", parts[0], parts[2]);
+                g
+            })
+            .collect();
+        cfg.contract.graphs.extend(extra);
+        let mut packed_prefill = cfg
+            .contract
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphOperation::Prefill)
+            .unwrap()
+            .clone();
+        packed_prefill.graph = "Prefill-64-1024-4096".into();
+        cfg.contract.graphs.push(packed_prefill);
+        let mut m = manifest(&cfg);
+        for (idx, g) in m.graphs.iter_mut().enumerate() {
+            g.handle = idx + 1;
+            if g.name == "Prefill-64-1024-4096" {
+                g.batch_capacity = lanes;
+                g.token_capacity = 1024;
+                g.packed_token_capacity = 4096;
+            }
+        }
+        m.validate().unwrap();
+        let mut inputs = Inputs::new(&cfg, &m).unwrap();
+        let mut scheduler =
+            RequestScheduler::new(cfg.identity, cfg.limits, scheduler_capabilities(&cfg)).unwrap();
+        scheduler.measured_graph_durations(&m.graphs).unwrap();
+        let mut admissions: Vec<Option<Admission>> = (0..lanes).map(|_| None).collect();
+        for i in 0..lanes {
+            let prompt: Vec<u32> = (0..64).map(|k| ((i + k) % 120) as u32).collect();
+            let handle = scheduler
+                .admit(RequestSpec {
+                    message_boundaries: vec![],
+                    prompt: prompt.clone(),
+                    conditioning: vec![],
+                    max_new_tokens: 4,
+                    grammar_constrained: false,
+                    prompt_logprobs: false,
+                    growable_output: false,
+                    preserve_message_anchor: false,
+                })
+                .unwrap();
+            admissions[handle.slot as usize] = Some(Admission {
+                handle,
+                sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
+                max_new_tokens: 4,
+                prompt,
+                data: PromptData {
+                    positions: (0..64).map(|p| [p as i64; 3]).collect(),
+                    vision_token_indices: vec![-1; 64],
+                    ..Default::default()
+                },
+                grammar: AdmissionGrammar::Disabled,
+                ignore_eos: false,
+                prompt_logprobs: false,
+            });
+        }
+        let init_step = scheduler.plan().unwrap();
+        scheduler.commit(&init_step, Fence(1)).unwrap();
+        pack_inputs(&mut inputs, &cfg, &scheduler, &init_step, &admissions).unwrap();
+        let mut records = vec![CompletionRecord::default(); lanes];
+        for lane in &init_step.lanes {
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: 1,
+                status: 1,
+                token_id: -1,
+                ..Default::default()
+            };
+        }
+        scheduler.complete(Fence(1), &records, Default::default()).unwrap();
+        let prefill_step = ScheduledStep {
+            kind: GraphKind::Prefill,
+            batch_capacity: lanes,
+            token_capacity: 1024,
+            packed_token_capacity: 4096,
+            draft_tokens: 0,
+            lanes: init_step
+                .lanes
+                .iter()
+                .map(|l| ScheduledLane {
+                    request: l.request,
+                    start_position: 0,
+                    tokens: 64,
+                })
+                .collect(),
+            mixed: None,
+            requires_feedback: false,
+        };
+        let packed_idx = m.graphs.iter().position(|g| g.name == "Prefill-64-1024-4096").unwrap();
+        pack_inputs_for_graph(&mut inputs, &cfg, &scheduler, &prefill_step, &admissions, packed_idx)
+            .unwrap();
+        let uploads = inputs.uploads().len();
+        let bytes: usize = inputs.uploads().iter().map(|u| u.bytes.len()).sum();
+        const PREFILL_ITERS: usize = 2_000;
+        let t0 = Instant::now();
+        for _ in 0..PREFILL_ITERS {
+            pack_inputs_for_graph(
+                &mut inputs,
+                &cfg,
+                &scheduler,
+                &prefill_step,
+                &admissions,
+                packed_idx,
+            )
+            .unwrap();
+            black_box(inputs.uploads().len());
+        }
+        let prefill_us = t0.elapsed().as_secs_f64() * 1e6 / PREFILL_ITERS as f64;
+        eprintln!(
+            "BENCH packed_prefill 64x64=4096 tokens: uploads={uploads} ({bytes} B, {prefill_us:.2} us/wave)"
+        );
+    }
 }

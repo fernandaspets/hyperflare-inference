@@ -177,6 +177,11 @@ pub fn append_pages(
     Ok(())
 }
 
+/// Upper bound on a single coalesced contiguous upload slice so adjacent `ActiveRow`,
+/// `PackedToken`, and `RequestRow` writes collapse into one copy descriptor without
+/// merging large per-request buffers (such as 512+ KiB `PromptHistogram` tables).
+const MAX_COALESCED_UPLOAD_BYTES: usize = 256 * 1024;
+
 /// Graph execution copies active staging bytes before submit returns.
 #[derive(Default)]
 pub struct UploadBatch {
@@ -189,7 +194,23 @@ impl UploadBatch {
         self.used = 0;
     }
 
-    fn alloc_slot(&mut self, name: &str, offset: usize) -> &mut Vec<u8> {
+    /// Prepares the target byte vector for a write of `incoming_len` bytes at `(name, offset)`.
+    ///
+    /// When the immediately preceding upload targets the same buffer and ends exactly at
+    /// `offset` within [`MAX_COALESCED_UPLOAD_BYTES`], appends directly to that upload so
+    /// contiguous `ActiveRow`, `PackedToken`, and adjacent `RequestRow` writes collapse into
+    /// a single host-to-device copy descriptor. Returns `(coalesced, prev_len)` so fallible
+    /// writers can roll back cleanly on error.
+    fn begin_slot(&mut self, name: &str, offset: usize, incoming_len: usize) -> (bool, usize) {
+        if self.used > 0 {
+            let prev = &self.uploads[self.used - 1];
+            if prev.buffer == name
+                && prev.offset.checked_add(prev.bytes.len()) == Some(offset)
+                && prev.bytes.len().saturating_add(incoming_len) <= MAX_COALESCED_UPLOAD_BYTES
+            {
+                return (true, prev.bytes.len());
+            }
+        }
         if self.used == self.uploads.len() {
             self.uploads.push(OwnedUpload {
                 buffer: String::new(),
@@ -203,52 +224,104 @@ impl UploadBatch {
         upload.offset = offset;
         upload.bytes.clear();
         self.used += 1;
-        &mut upload.bytes
+        (false, 0)
+    }
+
+    fn rollback_slot(&mut self, coalesced: bool, prev_len: usize) {
+        if coalesced {
+            self.uploads[self.used - 1].bytes.truncate(prev_len);
+        } else {
+            self.used -= 1;
+        }
     }
 
     #[allow(dead_code)]
     pub fn put(&mut self, name: &str, offset: usize, bytes: impl Iterator<Item = u8>) {
-        let buf = self.alloc_slot(name, offset);
-        buf.extend(bytes);
+        let incoming = bytes
+            .size_hint()
+            .1
+            .unwrap_or(MAX_COALESCED_UPLOAD_BYTES.saturating_add(1));
+        self.begin_slot(name, offset, incoming);
+        self.uploads[self.used - 1].bytes.extend(bytes);
     }
 
     pub fn put_bytes(&mut self, name: &str, offset: usize, bytes: &[u8]) {
-        let buf = self.alloc_slot(name, offset);
-        buf.extend_from_slice(bytes);
+        self.begin_slot(name, offset, bytes.len());
+        self.uploads[self.used - 1].bytes.extend_from_slice(bytes);
     }
 
     pub fn put_fill(&mut self, name: &str, offset: usize, byte: u8, len: usize) {
-        let buf = self.alloc_slot(name, offset);
-        buf.resize(len, byte);
+        let (_, prev_len) = self.begin_slot(name, offset, len);
+        self.uploads[self.used - 1].bytes.resize(prev_len + len, byte);
     }
 
     pub fn put_zeroed_mut(&mut self, name: &str, offset: usize, len: usize) -> &mut [u8] {
-        let buf = self.alloc_slot(name, offset);
-        buf.resize(len, 0);
-        buf.as_mut_slice()
+        let (_, prev_len) = self.begin_slot(name, offset, len);
+        let buf = &mut self.uploads[self.used - 1].bytes;
+        buf.resize(prev_len + len, 0);
+        &mut buf[prev_len..]
     }
 
     pub fn put_i32_slice(&mut self, name: &str, offset: usize, values: &[i32]) {
-        let buf = self.alloc_slot(name, offset);
-        buf.reserve(values.len().saturating_mul(size_of::<i32>()));
+        let incoming = values.len().saturating_mul(size_of::<i32>());
+        self.begin_slot(name, offset, incoming);
+        let buf = &mut self.uploads[self.used - 1].bytes;
+        buf.reserve(incoming);
         for &value in values {
             buf.extend_from_slice(&value.to_le_bytes());
         }
     }
 
     pub fn put_f32_slice(&mut self, name: &str, offset: usize, values: &[f32]) {
-        let buf = self.alloc_slot(name, offset);
-        buf.reserve(values.len().saturating_mul(size_of::<f32>()));
+        let incoming = values.len().saturating_mul(size_of::<f32>());
+        self.begin_slot(name, offset, incoming);
+        let buf = &mut self.uploads[self.used - 1].bytes;
+        buf.reserve(incoming);
         for &value in values {
             buf.extend_from_slice(&value.to_le_bytes());
         }
     }
 
     pub fn put_i64_slice(&mut self, name: &str, offset: usize, values: &[i64]) {
-        let buf = self.alloc_slot(name, offset);
-        buf.reserve(values.len().saturating_mul(size_of::<i64>()));
+        let incoming = values.len().saturating_mul(size_of::<i64>());
+        self.begin_slot(name, offset, incoming);
+        let buf = &mut self.uploads[self.used - 1].bytes;
+        buf.reserve(incoming);
         for &value in values {
             buf.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    pub(crate) fn try_put_u32_as_i32(
+        &mut self,
+        name: &str,
+        offset: usize,
+        values: &[u32],
+    ) -> Result<()> {
+        let incoming = values.len().saturating_mul(size_of::<i32>());
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
+        let result: Result<()> = (|| {
+            let buf = &mut self.uploads[self.used - 1].bytes;
+            buf.reserve(incoming);
+            for &value in values {
+                let narrowed = i32::try_from(value).map_err(|_| "input value exceeds int32")?;
+                buf.extend_from_slice(&narrowed.to_le_bytes());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.rollback_slot(coalesced, prev_len);
+        }
+        result
+    }
+
+    pub(crate) fn put_u32_as_i64(&mut self, name: &str, offset: usize, values: &[u32]) {
+        let incoming = values.len().saturating_mul(size_of::<i64>());
+        self.begin_slot(name, offset, incoming);
+        let buf = &mut self.uploads[self.used - 1].bytes;
+        buf.reserve(incoming);
+        for &value in values {
+            buf.extend_from_slice(&(value as i64).to_le_bytes());
         }
     }
 
@@ -259,9 +332,11 @@ impl UploadBatch {
         values: &[i64],
         value_offset: i64,
     ) -> Result<()> {
+        let incoming = values.len().saturating_mul(size_of::<i32>());
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let result: Result<()> = (|| {
-            let buf = self.alloc_slot(name, offset);
-            buf.reserve(values.len().saturating_mul(size_of::<i32>()));
+            let buf = &mut self.uploads[self.used - 1].bytes;
+            buf.reserve(incoming);
             for &value in values {
                 let shifted = value
                     .checked_add(value_offset)
@@ -272,7 +347,7 @@ impl UploadBatch {
             Ok(())
         })();
         if result.is_err() {
-            self.used -= 1;
+            self.rollback_slot(coalesced, prev_len);
         }
         result
     }
@@ -288,9 +363,11 @@ impl UploadBatch {
             self.put_i64_slice(name, offset, values);
             return Ok(());
         }
+        let incoming = values.len().saturating_mul(size_of::<i64>());
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let result: Result<()> = (|| {
-            let buf = self.alloc_slot(name, offset);
-            buf.reserve(values.len().saturating_mul(size_of::<i64>()));
+            let buf = &mut self.uploads[self.used - 1].bytes;
+            buf.reserve(incoming);
             for &value in values {
                 let shifted = value
                     .checked_add(value_offset)
@@ -300,7 +377,7 @@ impl UploadBatch {
             Ok(())
         })();
         if result.is_err() {
-            self.used -= 1;
+            self.rollback_slot(coalesced, prev_len);
         }
         result
     }
@@ -324,7 +401,14 @@ impl UploadBatch {
 
     pub fn i32(&mut self, name: &str, offset: usize, values: impl IntoIterator<Item = i32>) {
         let iter = values.into_iter();
-        let buf = self.alloc_slot(name, offset);
+        let incoming = iter
+            .size_hint()
+            .1
+            .map_or(MAX_COALESCED_UPLOAD_BYTES.saturating_add(1), |n| {
+                n.saturating_mul(size_of::<i32>())
+            });
+        self.begin_slot(name, offset, incoming);
+        let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(iter.size_hint().0.saturating_mul(size_of::<i32>()));
         for value in iter {
             buf.extend_from_slice(&value.to_le_bytes());
@@ -334,7 +418,14 @@ impl UploadBatch {
     #[allow(dead_code)]
     pub fn i64(&mut self, name: &str, offset: usize, values: impl IntoIterator<Item = i64>) {
         let iter = values.into_iter();
-        let buf = self.alloc_slot(name, offset);
+        let incoming = iter
+            .size_hint()
+            .1
+            .map_or(MAX_COALESCED_UPLOAD_BYTES.saturating_add(1), |n| {
+                n.saturating_mul(size_of::<i64>())
+            });
+        self.begin_slot(name, offset, incoming);
+        let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(iter.size_hint().0.saturating_mul(size_of::<i64>()));
         for value in iter {
             buf.extend_from_slice(&value.to_le_bytes());
