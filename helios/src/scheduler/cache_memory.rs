@@ -3638,6 +3638,86 @@ impl RequestScheduler {
         self.projected_fits_after(&Reclaimable::default(), pages, snapshots)
     }
 
+    #[cfg(test)]
+    pub(super) fn projection_scratch_available_capacity(&self) -> usize {
+        self.projection_scratch.borrow().available.capacity()
+    }
+
+    #[cfg(test)]
+    pub(super) fn projected_fits_after_without_immediate_fast_path(
+        &self,
+        extra: &Reclaimable,
+        pages: usize,
+        snapshots: usize,
+    ) -> bool {
+        let mut scratch = self.projection_scratch.borrow_mut();
+        let available_pages = self.fill_pending_backing(extra, &mut scratch);
+        self.projected_fits_from_scratch(&mut scratch, available_pages, pages, snapshots)
+    }
+
+    /// Whether current immediately free pages and free snapshots already satisfy
+    /// `(pages, snapshots)` without reclaiming cache checkpoints, waiting for
+    /// pending retirements, or touching `ProjectionScratch`.
+    ///
+    /// Because pending retirements and cache reclamation only add available pages
+    /// and snapshot candidates (preserving or improving every candidate's net free
+    /// page budget), returning `true` guarantees `projected_fits_after(extra, pages,
+    /// snapshots)` is also `true` for every valid `extra`. Returning `false` falls
+    /// through to the full projection.
+    pub(super) fn free_fits_immediately(&self, pages: usize, snapshots: usize) -> bool {
+        if self.free_pages.len() < pages {
+            return false;
+        }
+        if snapshots == 0 {
+            return true;
+        }
+        if self.free_snapshots.len() < snapshots {
+            return false;
+        }
+        if self.snapshot_pages.is_empty() {
+            return true;
+        }
+        if snapshots == 1 {
+            let budget = self.free_pages.len() - pages;
+            let mut direct_budget = (self.limits.pages as usize).min(4096);
+            for &id in &self.free_snapshots {
+                let range = self
+                    .snapshot_pages
+                    .get(id.0 as usize)
+                    .cloned()
+                    .unwrap_or(0..0);
+                if range.is_empty() {
+                    return true;
+                }
+                let start = range.start as usize;
+                let end = range.end as usize;
+                let len = end - start;
+                if len > direct_budget {
+                    return false;
+                }
+                let mut free_in_range = 0usize;
+                let mut rejected = false;
+                for page in start..end {
+                    direct_budget -= 1;
+                    if self.free_pages.contains_raw(page) {
+                        free_in_range += 1;
+                        if free_in_range > budget {
+                            rejected = true;
+                            break;
+                        }
+                    } else if self.page_snapshot_refs[page] == 0 {
+                        rejected = true;
+                        break;
+                    }
+                }
+                if !rejected {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Whether `pages` pages and `snapshots` snapshot ids are obtainable once every
     /// retired owner and `extra` reaches its fence, honouring snapshot aliases without
     /// cloning `page_snapshot_refs` or `free_snapshots` on the common paths.
@@ -3647,7 +3727,7 @@ impl RequestScheduler {
         pages: usize,
         snapshots: usize,
     ) -> bool {
-        if snapshots == 0 && self.free_pages.len() >= pages {
+        if self.free_fits_immediately(pages, snapshots) {
             return true;
         }
         if extra.pages.is_empty()
@@ -4505,31 +4585,43 @@ mod tests {
             let page_pressure = free_pages.len() < keep_pages;
             let id = if page_pressure {
                 if s.snapshot_pages.is_empty() {
-                    let skip_pinned_ancestors = rows == 0;
-                    let candidate = cache
-                        .eviction_candidate_with_priority(
-                            Some(rank),
-                            true,
-                            None,
-                            |node, role_preserving| {
-                                let can_free_page =
-                                    node.child_count() == 0 && !node.tail_pages().is_empty();
-                                (
-                                    skip_pinned_ancestors && node.pin_count() > 0,
-                                    !can_free_page,
-                                    node.protection_tier(),
-                                    node.retention_rank().use_epoch,
-                                    !role_preserving,
-                                )
-                            },
-                        )?
-                        .0;
-                    if skip_pinned_ancestors
-                        && cache.checkpoint(candidate).ok()?.pin_count() > 0
-                    {
-                        return None;
-                    }
-                    candidate
+                    // Independent raw-node oracle for dedicated page pressure: scans
+                    // `cache.checkpoints()` directly without calling production eviction
+                    // candidate helpers. Under pure page pressure (`rows == 0`), pinned
+                    // single-child ancestors cannot free KV pages while descendants stay
+                    // pinned and are excluded; when snapshot rows are also needed
+                    // (`rows > 0`), compacting a pinned ancestor still frees a snapshot.
+                    cache
+                        .checkpoints()
+                        .filter(|node| {
+                            node.ready()
+                                && node.retire_after() <= cache.completed()
+                                && node.retention_rank() <= rank
+                                && ((node.pin_count() == 0 && node.child_count() == 0)
+                                    || (node.direct_pin_count() == 0
+                                        && node.child_count() == 1
+                                        && (rows > 0 || node.pin_count() == 0)))
+                        })
+                        .min_by_key(|node| {
+                            let can_free_page =
+                                node.child_count() == 0 && !node.tail_pages().is_empty();
+                            let role_preserving = node.child_count() != 0
+                                && (node.role() == crate::cache::RetentionRole::Endpoint
+                                    || node
+                                        .only_child()
+                                        .and_then(|child_id| cache.checkpoint(child_id).ok())
+                                        .is_some_and(|child| child.role() >= node.role()));
+                            (
+                                !can_free_page,
+                                node.protection_tier(),
+                                node.retention_rank().use_epoch,
+                                !role_preserving,
+                                node.protection_tier(),
+                                node.retention_rank(),
+                                node.id(),
+                            )
+                        })?
+                        .id()
                 } else {
                     let evictable: BTreeSet<SnapshotId> = cache
                         .evictable_snapshots(Some(rank), true, None)

@@ -229,28 +229,50 @@ impl Checkpoint {
         self.reused
     }
 
-    /// Eviction protection tier (lower tier is evicted first):
-    /// - `0`: probationary (`!reused`: neither directly hit nor inherited protection)
-    /// - `1`: linear/speculative (`reused && published_children < 2`: inherited
+    /// Eviction protection tiers (lower tier is evicted first):
+    /// - [`Self::TIER_PROBATIONARY`] (`0`): `!reused` (neither directly hit nor
+    ///   inherited protection)
+    /// - [`Self::TIER_LINEAR`] (`1`): `reused && published_children < 2` (inherited
     ///   continuation or single-chain checkpoint)
-    /// - `2`: shared branch (`reused && published_children >= 2`: protected checkpoint
-    ///   that has served multiple distinct continuations)
+    /// - [`Self::TIER_SHARED_BRANCH`] (`2`): `reused && published_children >= 2`
+    ///   (protected checkpoint that has served multiple distinct continuations)
+    pub(crate) const TIER_PROBATIONARY: u8 = 0;
+    pub(crate) const TIER_LINEAR: u8 = 1;
+    pub(crate) const TIER_SHARED_BRANCH: u8 = 2;
+
+    /// Maximum protection tier returned by [`Self::protection_tier_for`].
+    pub(crate) const MAX_PROTECTION_TIER: u8 = Self::TIER_SHARED_BRANCH;
+
     pub(crate) fn protection_tier(&self) -> u8 {
         Self::protection_tier_for(self.reused, self.published_children)
     }
 
-    /// Maximum protection tier returned by [`Self::protection_tier_for`].
-    pub(crate) const MAX_PROTECTION_TIER: u8 = 2;
-
     #[inline]
     pub(crate) fn protection_tier_for(reused: bool, published_children: u8) -> u8 {
-        if !reused {
-            0
+        let tier = if !reused {
+            Self::TIER_PROBATIONARY
         } else if published_children >= 2 {
-            Self::MAX_PROTECTION_TIER
+            Self::TIER_SHARED_BRANCH
         } else {
-            1
-        }
+            Self::TIER_LINEAR
+        };
+        debug_assert!(tier <= Self::MAX_PROTECTION_TIER);
+        tier
+    }
+
+    #[cfg(test)]
+    pub(crate) fn direct_pin_count(&self) -> u64 {
+        self.direct_pins
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_after(&self) -> Fence {
+        self.last_use.max(self.ready_after)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn role(&self) -> RetentionRole {
+        self.role
     }
 
     fn bucket_key(&self) -> PrefixKey {
@@ -378,6 +400,8 @@ pub struct PrefixCheckpointCache {
     tail_pages: usize,
     ready_tail_pages: usize,
     direct_pinned_checkpoints: usize,
+    /// Checkpoints currently holding at least one direct pin (`direct_pins > 0`).
+    direct_pinned: HashSet<CheckpointId>,
     /// Cumulative ready pages and ready checkpoints (leaves and compacted ancestors)
     /// retired from the cache, used to age reuse protection across workload shifts
     /// without configuration knobs.
@@ -423,6 +447,7 @@ impl PrefixCheckpointCache {
             tail_pages: 0,
             ready_tail_pages: 0,
             direct_pinned_checkpoints: 0,
+            direct_pinned: HashSet::new(),
             evicted_pages: 0,
             evicted_checkpoints: 0,
         })
@@ -515,7 +540,12 @@ impl PrefixCheckpointCache {
     }
 
     pub(crate) fn has_pins(&self) -> bool {
-        self.direct_pinned_checkpoints != 0
+        !self.direct_pinned.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoints(&self) -> impl Iterator<Item = &Checkpoint> {
+        self.nodes.values()
     }
 
     pub(crate) fn reused_count(&self) -> usize {
@@ -615,7 +645,9 @@ impl PrefixCheckpointCache {
 
     #[inline]
     fn node_eviction_key(node: &Checkpoint) -> (u8, RetentionRank, CheckpointId) {
-        (node.protection_tier(), node.retention_rank(), node.id)
+        let tier = node.protection_tier();
+        debug_assert!(tier <= Checkpoint::MAX_PROTECTION_TIER);
+        (tier, node.retention_rank(), node.id)
     }
 
     #[inline]
@@ -1141,6 +1173,8 @@ impl PrefixCheckpointCache {
         let was_unpinned = self.nodes[&id].direct_pins == 0;
         if was_unpinned {
             self.direct_pinned_checkpoints += 1;
+            let inserted = self.direct_pinned.insert(id);
+            debug_assert!(inserted);
         }
         self.update_evictable_node(id, |node| {
             node.direct_pins += 1;
@@ -1162,6 +1196,8 @@ impl PrefixCheckpointCache {
         let now_unpinned = self.nodes[&id].direct_pins == 1;
         if now_unpinned {
             self.direct_pinned_checkpoints -= 1;
+            let removed = self.direct_pinned.remove(&id);
+            debug_assert!(removed);
         }
         self.update_evictable_node(id, |node| {
             node.direct_pins -= 1;
@@ -1723,71 +1759,128 @@ impl PrefixCheckpointCache {
         report
     }
 
+    /// Computes the set of checkpoints whose subtrees contain at least one immovable
+    /// node (`!ready`, `direct_pins > 0`, or the optional tentatively pinned `target`),
+    /// mapped to the number of direct children in that set.
+    ///
+    /// Every ready checkpoint absent from this map lies in a completely unpinned,
+    /// ready subtree and evaporates (reclaiming both its snapshot and its tail pages).
+    /// Every ready checkpoint present in this map retains its tail pages (directly or
+    /// compacted into a surviving descendant), and its snapshot is reclaimed via
+    /// ancestor compaction iff `direct_pins == 0 && Some(cid) != target && surviving_children == 1`.
+    fn surviving_children(&self, target: Option<CheckpointId>) -> HashMap<CheckpointId, u32> {
+        let seed_bound = self
+            .direct_pinned
+            .len()
+            .saturating_add(self.unready_checkpoints)
+            .saturating_add(usize::from(target.is_some()));
+        let mut surviving: HashMap<CheckpointId, u32> = HashMap::with_capacity(seed_bound);
+        let mut mark_immovable = |start: CheckpointId| {
+            if surviving.contains_key(&start) {
+                return;
+            }
+            surviving.insert(start, 0);
+            let mut cur = start;
+            while let Some(parent) = self.nodes[&cur].parent {
+                if let Some(count) = surviving.get_mut(&parent) {
+                    *count += 1;
+                    break;
+                }
+                surviving.insert(parent, 1);
+                cur = parent;
+            }
+        };
+        if let Some(id) = target {
+            mark_immovable(id);
+        }
+        for &pinned_id in &self.direct_pinned {
+            mark_immovable(pinned_id);
+        }
+        for ids in self.pending_ready.values() {
+            for &unready_id in ids {
+                mark_immovable(unready_id);
+            }
+        }
+        surviving
+    }
+
+    fn reclaimable_counts_from_surviving(
+        &self,
+        target: Option<CheckpointId>,
+        surviving: &HashMap<CheckpointId, u32>,
+    ) -> (usize, usize) {
+        let mut kept_ready_pages = 0usize;
+        let mut kept_ready_snapshots = 0usize;
+        for (&cid, &surviving_children) in surviving {
+            let node = &self.nodes[&cid];
+            if !node.ready {
+                continue;
+            }
+            kept_ready_pages += node.tail_pages.len();
+            if node.direct_pins > 0 || target == Some(cid) || surviving_children != 1 {
+                kept_ready_snapshots += 1;
+            }
+        }
+        debug_assert!(kept_ready_pages <= self.ready_tail_pages);
+        debug_assert!(kept_ready_snapshots <= self.ready_checkpoints);
+        (
+            self.ready_tail_pages - kept_ready_pages,
+            self.ready_checkpoints - kept_ready_snapshots,
+        )
+    }
+
+    /// Exact `(pages, snapshots)` that `evict` could retire if `pin(id)` had happened,
+    /// computed in `O(|surviving|)` without scanning unrelated cache entries or
+    /// allocating output vectors.
+    pub(crate) fn reclaimable_counts_if_pinned(&self, id: CheckpointId) -> Result<(usize, usize)> {
+        self.checkpoint(id)?;
+        let surviving = self.surviving_children(Some(id));
+        Ok(self.reclaimable_counts_from_surviving(Some(id), &surviving))
+    }
+
     /// What `evict` could retire if `pin(id)` had happened: both of its rules
     /// run to a fixpoint on the pin-adjusted counts, read-only. A node's
     /// unready children count as live; compaction keeps a node's pages (they
     /// move to its child and are reclaimed with it) and reclaims its snapshot.
     pub fn reclaimable_if_pinned(&self, id: CheckpointId) -> Result<Reclaimable> {
-        Ok(self.reclaimable(&self.chain(id)?))
+        self.checkpoint(id)?;
+        Ok(self.reclaimable_for_target(Some(id)))
     }
 
+    #[cfg(test)]
     fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
-        let pinned = |node: &Checkpoint| node.pins + u64::from(chain.contains(&node.id));
-        let direct =
-            |node: &Checkpoint| node.direct_pins + u64::from(chain.first() == Some(&node.id));
-        let mut live: HashMap<CheckpointId, usize> = HashMap::new();
-        let mut kids: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
-        let mut parent: HashMap<CheckpointId, Option<CheckpointId>> = HashMap::new();
-        for node in self.nodes.values() {
-            live.insert(node.id, node.child_count);
-            parent.insert(node.id, node.parent);
-            if let Some(up) = node.parent {
-                kids.entry(up).or_default().push(node.id);
-            }
+        self.reclaimable_for_target(chain.first().copied())
+    }
+
+    fn reclaimable_for_target(&self, target: Option<CheckpointId>) -> Reclaimable {
+        let surviving = self.surviving_children(target);
+        let (reclaim_pages, reclaim_snapshots) =
+            self.reclaimable_counts_from_surviving(target, &surviving);
+        let mut out = Reclaimable {
+            pages: Vec::with_capacity(reclaim_pages),
+            snapshots: Vec::with_capacity(reclaim_snapshots),
+        };
+        if reclaim_pages == 0 && reclaim_snapshots == 0 {
+            return out;
         }
-        // Nodes whose pages a node now holds because they were compacted into it.
-        let mut absorbed: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
-        let mut removed = HashSet::new();
-        let mut out = Reclaimable::default();
-        let mut work: Vec<_> = self.nodes.keys().copied().collect();
-        while let Some(next) = work.pop() {
-            if removed.contains(&next) {
-                continue;
-            }
-            let node = &self.nodes[&next];
+        for node in self.nodes.values() {
             if !node.ready {
                 continue;
             }
-            let children = live[&next];
-            if pinned(node) == 0 && children == 0 {
-                removed.insert(next);
-                out.snapshots.push(node.snapshot);
-                out.pages.extend_from_slice(&node.tail_pages);
-                for from in absorbed.remove(&next).unwrap_or_default() {
-                    out.pages.extend_from_slice(&self.nodes[&from].tail_pages);
+            match surviving.get(&node.id) {
+                None => {
+                    out.snapshots.push(node.snapshot);
+                    out.pages.extend_from_slice(&node.tail_pages);
                 }
-                if let Some(up) = parent[&next] {
-                    *live.get_mut(&up).unwrap() -= 1;
-                    work.push(up);
-                }
-            } else if direct(node) == 0 && children == 1 {
-                let heir = kids[&next]
-                    .iter()
-                    .copied()
-                    .find(|child| !removed.contains(child) && parent[child] == Some(next))
-                    .unwrap();
-                removed.insert(next);
-                out.snapshots.push(node.snapshot);
-                let mut moved = absorbed.remove(&next).unwrap_or_default();
-                moved.push(next);
-                absorbed.entry(heir).or_default().extend(moved);
-                let up = parent[&next];
-                parent.insert(heir, up);
-                if let Some(up) = up {
-                    kids.entry(up).or_default().push(heir);
+                Some(&surviving_children) => {
+                    if node.direct_pins == 0 && target != Some(node.id) && surviving_children == 1 {
+                        out.snapshots.push(node.snapshot);
+                    }
                 }
             }
         }
+        debug_assert_eq!(out.pages.len(), reclaim_pages);
+        debug_assert_eq!(out.snapshots.len(), reclaim_snapshots);
         out
     }
 
@@ -1875,7 +1968,9 @@ impl PrefixCheckpointCache {
     }
 
     pub fn stats(&self) -> CacheStats {
-        // Tests check the kept counts and secondary indices against a full scan on every read.
+        // Under `#[cfg(test)]`, verify kept counts and primary lookup indices against a full
+        // scan; under `#[cfg(any(test, debug_assertions))]`, verify protection-tier bounds,
+        // `direct_pinned`, and all five eviction indices on every read.
         #[cfg(test)]
         {
             assert_eq!(
@@ -1998,7 +2093,16 @@ impl PrefixCheckpointCache {
             let mut expected_immediate_leaves: BTreeSet<(u8, RetentionRank, CheckpointId)> =
                 BTreeSet::new();
             let mut expected_pending_immediate: BTreeSet<(Fence, CheckpointId)> = BTreeSet::new();
+            let mut expected_direct_pinned: HashSet<CheckpointId> = HashSet::new();
             for node in self.nodes.values() {
+                assert!(
+                    node.protection_tier() <= Checkpoint::MAX_PROTECTION_TIER,
+                    "protection_tier exceeded MAX_PROTECTION_TIER for checkpoint {:?}",
+                    node.id
+                );
+                if node.direct_pins != 0 {
+                    expected_direct_pinned.insert(node.id);
+                }
                 if Self::is_eviction_candidate(node) {
                     let key = Self::node_eviction_key(node);
                     let is_leaf = Self::is_page_leaf_candidate(node);
@@ -2037,6 +2141,15 @@ impl PrefixCheckpointCache {
                 self.pending_immediate, expected_pending_immediate,
                 "pending_immediate index drifted from cache nodes"
             );
+            assert_eq!(
+                self.direct_pinned, expected_direct_pinned,
+                "direct_pinned index drifted from cache nodes"
+            );
+            assert_eq!(
+                self.direct_pinned_checkpoints,
+                self.direct_pinned.len(),
+                "direct_pinned_checkpoints count drifted from direct_pinned set"
+            );
         }
         CacheStats {
             published_checkpoints: self.ready_checkpoints,
@@ -2055,7 +2168,7 @@ impl PrefixCheckpointCache {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod lifecycle_tests;
