@@ -1210,6 +1210,20 @@ impl RequestScheduler {
         if start < request.prompt_tokens && request.prompt_tokens != anchor {
             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
         }
+        // Under VMM pressure on cold prompts (`prefix_tokens == 0`), pick the earliest
+        // eligible interior `Message` boundary that satisfies `>= stride` so leading short
+        // boundaries below `stride` do not mask a deeper shared-prefix message boundary.
+        let earliest_vmm_msg = vmm_stride.and_then(|stride| {
+            (request.prefix_tokens == 0)
+                .then(|| {
+                    request.message_boundaries.iter().copied().find(|&b| {
+                        b < raw_anchor
+                            && (b as u64) >= stride
+                            && request.checkpoint_endpoint_eligible(b)
+                    })
+                })
+                .flatten()
+        });
         // The interval between accepted cuts is shared by every candidate inside it.
         let mut between: Option<((usize, usize), Option<u64>)> = None;
         for (endpoint, role) in candidates {
@@ -1226,16 +1240,10 @@ impl RequestScheduler {
                     }
                 } else {
                     // Under VMM pressure on cold prompts (`prefix_tokens == 0`), retain the
-                    // earliest shared-prefix `Message` (`>= stride`) and a trailing `Endpoint`
-                    // when it advances by at least `stride` beyond the retained anchor.
-                    let earliest_msg = request
-                        .message_boundaries
-                        .first()
-                        .copied()
-                        .filter(|&b| b < raw_anchor);
-                    let keep_msg = role == RetentionRole::Message
-                        && earliest_msg == Some(endpoint)
-                        && (endpoint as u64) >= stride;
+                    // earliest eligible shared-prefix `Message` (`>= stride`) and a trailing
+                    // `Endpoint` when it advances by at least `stride` beyond the retained anchor.
+                    let keep_msg =
+                        role == RetentionRole::Message && earliest_vmm_msg == Some(endpoint);
                     let keep_endpoint = role == RetentionRole::Endpoint
                         && (endpoint as u64).saturating_sub(accepted_anchor.unwrap_or(0))
                             >= stride;
@@ -7748,6 +7756,58 @@ mod tests {
         );
         assert_eq!(s.stats().snapshot_evictions, 0);
         s.cancel(h).unwrap();
+        for id in reserved_snaps {
+            s.release_snapshot(id);
+        }
+    }
+
+    #[test]
+    fn vmm_snapshot_stride_retains_earliest_eligible_message_at_or_above_stride() {
+        let mut s = super::super::tests::scheduler(2, 320, 16);
+        s.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+        let ranges: Vec<std::ops::Range<u32>> =
+            (0..16u32).map(|i| (i * 16)..((i + 1) * 16)).collect();
+        s.share_snapshot_pages(&ranges).unwrap();
+        linear_costs(&mut s);
+        let mut reserved_snaps = Vec::new();
+        for _ in 0..12 {
+            reserved_snaps.push(s.reserve_snapshot(0).unwrap());
+        }
+        assert_eq!(s.vmm_snapshot_stride_tokens(), Some(512));
+
+        // Leading short boundaries (< 512 stride, e.g. 112-token system header)
+        // must not prevent retaining the earliest shared-prefix boundary >= stride (640),
+        // while secondary interior boundaries (1024) remain skipped.
+        let cold_prompt: Vec<u32> = (60_000..61_536u32).collect();
+        let mut spec = super::super::tests::spec(cold_prompt.len(), 2);
+        spec.prompt = cold_prompt.clone();
+        spec.message_boundaries = vec![112, 640, 1024, 1536];
+        let h = s.admit(spec).unwrap();
+        let (sel, _, _) = s.checkpoint_selection(s.request(h).unwrap());
+        let cuts: Vec<_> = sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            cuts,
+            vec![(640, RetentionRole::Message), (1536, RetentionRole::Anchor)],
+            "must skip sub-stride boundary (112) and secondary boundary (1024), retaining 640 and 1536"
+        );
+        s.cancel(h).unwrap();
+
+        // When 640 falls inside an ineligible atomic prefill span, selection must advance
+        // cleanly to the next eligible boundary >= stride (1024).
+        let mut span_spec = super::super::tests::spec(cold_prompt.len(), 2);
+        span_spec.prompt = cold_prompt;
+        span_spec.message_boundaries = vec![112, 640, 1024, 1536];
+        let h_span = s.admit(span_spec).unwrap();
+        s.set_prefill_spans(h_span, &[600..700]).unwrap();
+        let (span_sel, _, _) = s.checkpoint_selection(s.request(h_span).unwrap());
+        let span_cuts: Vec<_> = span_sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            span_cuts,
+            vec![(1024, RetentionRole::Message), (1536, RetentionRole::Anchor)],
+            "ineligible boundary at 640 must advance VMM message retention to 1024"
+        );
+        s.cancel(h_span).unwrap();
+
         for id in reserved_snaps {
             s.release_snapshot(id);
         }
