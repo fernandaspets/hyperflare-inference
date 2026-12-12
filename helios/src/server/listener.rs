@@ -13,12 +13,34 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
 #[cfg(test)]
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
+const MIN_TCP_LISTEN_BACKLOG: usize = 1024;
+const MAX_TCP_LISTEN_BACKLOG: usize = 4096;
+
+/// Kernel listen backlog sized for opening bursts up to C2048 (`ingress_capacity <= 4096`).
+///
+/// `tokio::net::TcpListener::bind` hardcodes `1024`, which drops half of a simultaneous
+/// 2,048-client opening burst (C2048) before `accept()` drains the SYN/accept queue.
+pub(super) fn tcp_listen_backlog(ingress_capacity: usize) -> u32 {
+    u32::try_from(ingress_capacity.clamp(MIN_TCP_LISTEN_BACKLOG, MAX_TCP_LISTEN_BACKLOG))
+        .unwrap_or(MAX_TCP_LISTEN_BACKLOG as u32)
+}
+
+/// Bind a TCP listener with `SO_REUSEADDR` and an explicit listen `backlog`.
+pub(super) fn bind_tcp_listener(addr: SocketAddr, backlog: u32) -> io::Result<TcpListener> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(backlog.max(128))
+}
 
 pub(super) struct TrackedStream {
     inner: TcpStream,
@@ -167,5 +189,28 @@ mod tests {
         let (_accepted2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
             .await
             .expect("second accept should proceed once the first stream drops");
+    }
+
+    #[test]
+    fn tcp_listen_backlog_scales_to_c2048_ingress_and_preserves_floor() {
+        assert_eq!(tcp_listen_backlog(64), 1024);
+        assert_eq!(tcp_listen_backlog(1024), 1024);
+        assert_eq!(tcp_listen_backlog(2048), 2048);
+        assert_eq!(tcp_listen_backlog(4096), 4096);
+        assert_eq!(tcp_listen_backlog(16384), 4096);
+    }
+
+    #[tokio::test]
+    async fn bind_tcp_listener_accepts_connections_with_scaled_backlog() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let tcp = bind_tcp_listener(addr, tcp_listen_backlog(4096)).unwrap();
+        let bound = tcp.local_addr().unwrap();
+        let mut listener = HttpListener::with_limits(tcp, false, 64);
+        let client = TcpStream::connect(bound).await.unwrap();
+        let (accepted, peer) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("accept timed out");
+        assert_eq!(peer, client.local_addr().unwrap());
+        assert!(accepted.nodelay().unwrap());
     }
 }

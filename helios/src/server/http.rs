@@ -259,7 +259,7 @@ fn splice_responses_conversation(
 const MAX_HTTP_PREFIX_CACHE_ENTRIES: usize = 1_024;
 const MAX_HTTP_PREFIX_CACHE_ENTRIES_SCALED: usize = 8_192;
 const MAX_HTTP_PREFIX_CACHE_BYTES: usize = 192 * 1024 * 1024;
-const MAX_HTTP_PREFIX_CACHE_BYTES_SCALED: usize = 512 * 1024 * 1024;
+const MAX_HTTP_PREFIX_CACHE_BYTES_SCALED: usize = 1_024 * 1024 * 1024;
 const HTTP_PREFIX_CACHE_ENTRIES_PER_SLOT: usize = 4;
 const HTTP_PREFIX_CACHE_BYTES_PER_SLOT: usize = 512 * 1024;
 
@@ -1759,6 +1759,10 @@ mod tests {
         let c1024: RenderedPrefixCache<u32> = RenderedPrefixCache::for_fleet_slots(1_024);
         assert_eq!(c1024.max_entries, 4_096);
         assert_eq!(c1024.max_bytes, 512 * 1024 * 1024);
+
+        let c2048: RenderedPrefixCache<u32> = RenderedPrefixCache::for_fleet_slots(2_048);
+        assert_eq!(c2048.max_entries, 8_192);
+        assert_eq!(c2048.max_bytes, 1_024 * 1024 * 1024);
 
         // Exact O(log N) LRU order + shared Arc deduplication.
         let mut cache: RenderedPrefixCache<u32> = RenderedPrefixCache::with_limits(3, 1_000);

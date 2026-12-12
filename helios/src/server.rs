@@ -392,7 +392,8 @@ impl Server {
                         }
                     });
                     let router = router(state, &config.served_names, config.max_body_bytes);
-                    let listener = match tokio::net::TcpListener::bind(config.bind).await {
+                    let backlog = listener::tcp_listen_backlog(ingress_capacity);
+                    let listener = match listener::bind_tcp_listener(config.bind, backlog) {
                         Ok(listener) => listener,
                         Err(error) => {
                             let error = Error::Execution(ExecutionError::Worker(Failure::caused_by(format!("cannot bind HTTP listener: {error}"), error)));
@@ -1192,7 +1193,13 @@ fn http_worker_threads(available: usize, active_fleet_slots: usize, world_size: 
     if active_fleet_slots <= 256 {
         return available.clamp(2, 8);
     }
-    let ceiling = if active_fleet_slots >= 1024 { 24 } else { 16 };
+    let ceiling = if active_fleet_slots >= 2048 {
+        32
+    } else if active_fleet_slots >= 1024 {
+        24
+    } else {
+        16
+    };
     let headroom = available.saturating_sub(world_size).max(2);
     available.min(headroom).clamp(2, ceiling)
 }
@@ -1807,11 +1814,15 @@ mod observation_tests {
         // C512 scales up to 16 while preserving core headroom for GPU rank threads.
         assert_eq!(http_worker_threads(64, 512, 4), 16);
         assert_eq!(http_worker_threads(12, 512, 4), 8);
-        // C1024+ scales up to 24 on multi-core hosts without starving GPU rank threads on small hosts.
+        // C1024 scales up to 24 on multi-core hosts without starving GPU rank threads on small hosts.
         assert_eq!(http_worker_threads(64, 1024, 4), 24);
         assert_eq!(http_worker_threads(24, 1024, 4), 20);
         assert_eq!(http_worker_threads(8, 1024, 4), 4);
         assert_eq!(http_worker_threads(4, 1024, 4), 2);
+        // C2048+ scales up to 32 on high-core hosts while still preserving GPU rank headroom.
+        assert_eq!(http_worker_threads(64, 2048, 4), 32);
+        assert_eq!(http_worker_threads(32, 2048, 4), 28);
+        assert_eq!(http_worker_threads(16, 2048, 4), 12);
     }
 
     #[test]
