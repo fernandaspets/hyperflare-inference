@@ -2011,3 +2011,264 @@ fn single_prefill_unshared_cold_srpt_prefers_shortest_without_preempting_boundar
         "at >= 8 s wait, starvation rescue must still promote the oldest waiting prompt"
     );
 }
+
+#[test]
+fn dp_ep_homogeneous_rescue_plans_live_on_all_ranks_through_request_scheduler() {
+    use crate::{
+        execution::{
+            CollectiveClass, ExecutionManifest, GraphDescriptor, SamplingMode,
+            dp_ep::{
+                DpEpCatalog, DpEpRankProposal, DpEpWaveDecision, PrefillProposal, decide_dp_ep_wave,
+            },
+        },
+        model::ParallelismContract,
+    };
+
+    let make_desc = |handle: usize, name: &str, kind: GraphKind, cap: usize| GraphDescriptor {
+        name: name.to_string(),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle,
+        batch_capacity: 1,
+        token_capacity: cap,
+        prefill_capacity: 0,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+    let manifest = ExecutionManifest {
+        abi_version: 6,
+        context: 1,
+        device: 0,
+        max_active: 4,
+        graphs: vec![
+            make_desc(1, "prefill256", GraphKind::Prefill, 256),
+            make_desc(2, "prefill2048", GraphKind::Prefill, 2048),
+            make_desc(3, "prefill4096", GraphKind::Prefill, 4096),
+            make_desc(4, "terminal_prefill2048", GraphKind::TerminalPrefill, 2048),
+            make_desc(5, "terminal_prefill4096", GraphKind::TerminalPrefill, 4096),
+            make_desc(6, "decode1", GraphKind::Decode, 1),
+        ],
+        peer_copy_graphs: Vec::new(),
+        tuning_graphs: Vec::new(),
+        buffers: Vec::new(),
+        input_frame_bytes: 0,
+        async_transfer_channels: 0,
+        queued_upload_module: None,
+        completion_token_capacity: 8,
+        cache: None,
+        collectives: None,
+        async_transfers: None,
+        engram: None,
+        offload: None,
+        persistent_workers: Vec::new(),
+    };
+    let catalog = DpEpCatalog::from_manifest(
+        &manifest,
+        ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        },
+    )
+    .unwrap();
+    let pf256_idx = catalog
+        .graphs
+        .iter()
+        .position(|g| {
+            g.kind == GraphKind::Prefill
+                && g.collective_class == CollectiveClass::FullMainOnly
+                && g.token_capacity == 256
+        })
+        .unwrap();
+    let enc2048_idx = catalog
+        .graphs
+        .iter()
+        .position(|g| {
+            g.kind == GraphKind::Prefill
+                && g.collective_class == CollectiveClass::EncoderOnly
+                && g.token_capacity == 2048
+        })
+        .unwrap();
+    let enc4096_idx = catalog
+        .graphs
+        .iter()
+        .position(|g| {
+            g.kind == GraphKind::Prefill
+                && g.collective_class == CollectiveClass::EncoderOnly
+                && g.token_capacity == 4096
+        })
+        .unwrap();
+    let term2048_idx = catalog
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::TerminalPrefill && g.token_capacity == 2048)
+        .unwrap();
+    let term4096_idx = catalog
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::TerminalPrefill && g.token_capacity == 4096)
+        .unwrap();
+
+    let make_rank_sched_with_spans = |prompt_tokens: usize, spans: &[std::ops::Range<usize>]| {
+        let mut s = scheduler(4, 1024, 256);
+        s.limits.prefill_chunk_size = 4096;
+        s.limits.max_sequence_tokens = 16_384;
+        s.prefill_graphs(&[256, 2048, 4096]).unwrap();
+        s.terminal_prefill_graphs(&[2048, 4096]).unwrap();
+        let mut durations = manifest.graphs.clone();
+        durations.push(make_desc(7, "init", GraphKind::Init, 1));
+        s.measured_graph_durations(&durations).unwrap();
+        let mut sp = spec(prompt_tokens, 4);
+        sp.prompt = (0..prompt_tokens as u32).map(|t| 10_000 + t).collect();
+        let h = s.admit(sp).unwrap();
+        if !spans.is_empty() {
+            s.set_prefill_spans(h, spans).unwrap();
+        }
+        let init = s.plan_rank_local().unwrap();
+        s.commit(&init, Fence(1)).unwrap();
+        let recs = state_records(&s, &init, 1);
+        s.complete(Fence(1), &recs, Default::default()).unwrap();
+        (s, h)
+    };
+    let make_rank_sched = |prompt_tokens: usize| make_rank_sched_with_spans(prompt_tokens, &[]);
+
+    // 1. TerminalPrefill homogeneous rescue: ranks 0..1 on terminal_prefill4096 (3800, 3600),
+    //    rank 2 on terminal_prefill2048 (1900), rank 3 on standalone FullMainOnly prefill256 (200).
+    //    Wave election rescues all 4 ranks onto Homogeneous { terminal_prefill4096 }, and EVERY
+    //    rank's live `RequestScheduler::plan_single_prefill` returns Some (zero ZeroLive GPUs).
+    let term_prompts = [3800usize, 3600, 1900, 200];
+    let term_graphs = [term4096_idx, term4096_idx, term2048_idx, pf256_idx];
+    let mut term_scheds: Vec<RequestScheduler> = term_prompts
+        .iter()
+        .map(|&n| make_rank_sched(n).0)
+        .collect();
+    let term_props: Vec<DpEpRankProposal> = term_scheds
+        .iter()
+        .zip(term_graphs)
+        .map(|(s, gi)| {
+            let info = catalog.graph(gi);
+            let step = s
+                .plan_single_prefill_for_proposal(info.kind, info.token_capacity)
+                .expect("rank must plan its own native proposal");
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: gi,
+                    lanes: 1,
+                    work_tokens: step.lanes()[0].tokens,
+                    packed: false,
+                }),
+                has_prefill_spans: s.has_any_prefill_spans(),
+                ..Default::default()
+            }
+        })
+        .collect();
+    assert_eq!(
+        decide_dp_ep_wave(&catalog, &term_props, false),
+        DpEpWaveDecision::Homogeneous {
+            graph_index: term4096_idx,
+        }
+    );
+    let elected_term = catalog.graph(term4096_idx);
+    for (rank, (s, &expected_toks)) in term_scheds.iter_mut().zip(&term_prompts).enumerate() {
+        let step = s
+            .plan_single_prefill(elected_term.kind, elected_term.token_capacity)
+            .unwrap_or_else(|| panic!("rank {rank} unexpectedly fell back to ZeroLive"));
+        assert_eq!(step.lanes[0].tokens, expected_toks);
+    }
+
+    // 2. EncoderOnly down-bucket homogeneous rescue: ranks 0..1 on enc4096 (10k prompts),
+    //    ranks 2..3 on enc2048 (6k prompts). Wave election rescues all 4 ranks onto
+    //    Homogeneous { enc2048 }, and EVERY rank's live `plan_single_prefill(Prefill, 2048)`
+    //    returns Some with 2048 tokens (zero ZeroLive GPUs).
+    let enc_prompts = [10_000usize, 10_000, 6_000, 6_000];
+    let enc_graphs = [enc4096_idx, enc4096_idx, enc2048_idx, enc2048_idx];
+    let mut enc_scheds: Vec<(RequestScheduler, RequestHandle)> = enc_prompts
+        .iter()
+        .map(|&n| make_rank_sched(n))
+        .collect();
+    let enc_props: Vec<DpEpRankProposal> = enc_scheds
+        .iter()
+        .zip(enc_graphs)
+        .map(|((s, _), gi)| {
+            let info = catalog.graph(gi);
+            let step = s
+                .plan_single_prefill_for_proposal(info.kind, info.token_capacity)
+                .expect("rank must plan its own EncoderOnly proposal");
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: gi,
+                    lanes: 1,
+                    work_tokens: step.lanes()[0].tokens,
+                    packed: false,
+                }),
+                has_prefill_spans: s.has_any_prefill_spans(),
+                ..Default::default()
+            }
+        })
+        .collect();
+    assert_eq!(
+        decide_dp_ep_wave(&catalog, &enc_props, false),
+        DpEpWaveDecision::Homogeneous {
+            graph_index: enc2048_idx,
+        }
+    );
+    let elected_enc = catalog.graph(enc2048_idx);
+    for (rank, (s, _)) in enc_scheds.iter_mut().enumerate() {
+        let step = s
+            .plan_single_prefill(elected_enc.kind, elected_enc.token_capacity)
+            .unwrap_or_else(|| panic!("rank {rank} unexpectedly fell back to ZeroLive on enc2048"));
+        assert_eq!(step.lanes[0].tokens, 2048);
+    }
+
+    // 3. When ranks 0..1 carry an indivisible 3,000-token prefill span, `plan_single_prefill(Prefill, 2048)`
+    //    cannot advance that request (returns None), and `has_prefill_spans` blocks down-bucketing.
+    let mut span_scheds: Vec<(RequestScheduler, RequestHandle)> = enc_prompts
+        .iter()
+        .enumerate()
+        .map(|(r, &n)| {
+            if r < 2 {
+                make_rank_sched_with_spans(n, &[0..3000])
+            } else {
+                make_rank_sched(n)
+            }
+        })
+        .collect();
+    for (s, _) in &mut span_scheds[..2] {
+        assert!(s.has_any_prefill_spans());
+        assert!(
+            s.plan_single_prefill(GraphKind::Prefill, 2048).is_none(),
+            "3000-token indivisible span must yield None at cap=2048"
+        );
+    }
+    let span_props: Vec<DpEpRankProposal> = span_scheds
+        .iter()
+        .zip(enc_graphs)
+        .map(|((s, _), gi)| {
+            let info = catalog.graph(gi);
+            let step = s
+                .plan_single_prefill_for_proposal(info.kind, info.token_capacity)
+                .unwrap();
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: gi,
+                    lanes: 1,
+                    work_tokens: step.lanes()[0].tokens,
+                    packed: false,
+                }),
+                has_prefill_spans: s.has_any_prefill_spans(),
+                ..Default::default()
+            }
+        })
+        .collect();
+    assert_ne!(
+        decide_dp_ep_wave(&catalog, &span_props, false),
+        DpEpWaveDecision::Homogeneous {
+            graph_index: enc2048_idx,
+        }
+    );
+}

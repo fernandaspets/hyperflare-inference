@@ -3321,6 +3321,9 @@ fn build_rank_proposal_with_class_bypass(
         prefill_wait_waves,
         prefill_bypass_waves,
         decode_wait_waves,
+        has_prefill_spans: worker.scheduler.has_any_prefill_spans(),
+        kv_free_pages: worker.scheduler.free_page_count(),
+        kv_capacity_pages: worker.config.limits.pages as usize,
         ..Default::default()
     };
 
