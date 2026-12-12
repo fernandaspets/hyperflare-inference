@@ -1305,7 +1305,6 @@ pub(super) async fn start_generation(
     encoder.set_logprobs(
         decoded.request.options.logprobs.clone(),
         state.frontend.clone(),
-        decoded.stream,
     );
     if decoded.request.options.prompt_logprobs.is_some() {
         encoder.set_prompt_logprobs(
@@ -1371,7 +1370,7 @@ pub(super) async fn start_generation(
         }
         for mut frame in encoder.start() {
             if let Some(ids) = &prompt_ids {
-                frame.data["prompt_token_ids"] = json!(ids);
+                frame.data_mut()["prompt_token_ids"] = json!(ids);
             }
             yield Delivery::Frame(frame);
         }
@@ -1530,10 +1529,10 @@ pub(super) async fn start_generation(
                             if protocol == Protocol::Chat {
                                 for frame in &mut final_frames {
                                     if !frame.done
-                                        && frame.data["choices"][0]["finish_reason"].is_string()
+                                        && frame.data()["choices"][0]["finish_reason"].is_string()
                                     {
                                         observation.finish(
-                                            &mut frame.data,
+                                            frame.data_mut(),
                                             &encoder.usage_value(),
                                             reused_prompt_tokens,
                                             (ingress_ns, enqueue_ns),

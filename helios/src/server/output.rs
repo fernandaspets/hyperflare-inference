@@ -73,15 +73,25 @@ impl Accumulator {
     pub(crate) fn has_tools(&self) -> bool {
         !self.calls.is_empty()
     }
-    pub(crate) fn push_content(&mut self, text: &str) {
+    pub(crate) fn ensure_no_open_tool(&self) -> Result<()> {
+        if self.calls.last().is_some_and(|call| !call.ended) {
+            return Err("incomplete emitted tool call".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn push_content(&mut self, text: &str) -> Result<()> {
         if !text.is_empty() {
+            self.ensure_no_open_tool()?;
             self.content.push_str(text);
         }
+        Ok(())
     }
-    pub(crate) fn push_reasoning(&mut self, text: &str) {
+    pub(crate) fn push_reasoning(&mut self, text: &str) -> Result<()> {
         if !text.is_empty() {
+            self.ensure_no_open_tool()?;
             self.reasoning.push_str(text);
         }
+        Ok(())
     }
     pub(crate) fn record_tool_begin(
         &mut self,
@@ -100,6 +110,7 @@ impl Accumulator {
         if id.is_empty() || self.calls.iter().any(|call| call.id == id) {
             return Err("tool call IDs must be nonempty and unique".into());
         }
+        self.ensure_no_open_tool()?;
         self.calls.push(Call {
             id: id.clone(),
             name: name.to_owned(),
@@ -145,13 +156,13 @@ impl Accumulator {
                 Event::TokenLogprobs(_) | Event::ContentLogprobs(_) => {}
                 Event::Content(text) => {
                     if !text.is_empty() {
-                        self.content.push_str(&text);
+                        self.push_content(&text)?;
                         deltas.push(json!({"content":text}));
                     }
                 }
                 Event::Reasoning(text) => {
                     if !text.is_empty() {
-                        self.reasoning.push_str(&text);
+                        self.push_reasoning(&text)?;
                         deltas.push(json!({"reasoning_content":text}));
                     }
                 }

@@ -243,7 +243,7 @@ fn named_calls_strip_answer_text_and_validate_before_emitting_other_tools() {
             assert!(enc.outputs[0].blocks.iter().any(|b| matches!(b, Block::Reasoning(s) if s == "考え")));
             assert!(enc.outputs[0].blocks.iter().any(|b| matches!(b,
                 Block::Tool { name, arguments, .. } if name == "lookup" && arguments == "{\"query\":\"café\"}")));
-            for value in frames.iter().map(|f| &f.data).chain(std::iter::once(&enc.response())) {
+            for value in frames.iter().map(|f| f.data()).chain(std::iter::once(&enc.response())) {
                 let text = value.to_string();
                 assert!(!text.contains("Answer ✓") && !text.contains("Done"));
             }
@@ -284,8 +284,8 @@ fn named_calls_strip_answer_text_and_validate_before_emitting_other_tools() {
                 let failure = enc.failure(&error);
                 assert!(!failure.done);
                 if protocol == Protocol::Responses {
-                    assert_eq!(failure.data["type"], "response.failed");
-                    assert_eq!(failure.data["response"]["tool_choice"], json!({"type":"function","name":"lookup"}));
+                    assert_eq!(failure.data()["type"], "response.failed");
+                    assert_eq!(failure.data()["response"]["tool_choice"], json!({"type":"function","name":"lookup"}));
                 }
             }
         }
@@ -307,8 +307,8 @@ fn named_custom_tool_choice_preserves_input_and_response_metadata() {
         Event::ToolEnd { index: 0 },
     ]).unwrap();
     enc.finish(0, Termination::Eos, 12, 0, None).unwrap();
-    assert!(frames.iter().any(|f| f.data["type"] == "response.custom_tool_call_input.done"
-        && f.data["input"] == "exact\ntext"));
+    assert!(frames.iter().any(|f| f.data()["type"] == "response.custom_tool_call_input.done"
+        && f.data()["input"] == "exact\ntext"));
     let response = enc.response();
     assert_eq!(response["tool_choice"], json!({"type":"custom","name":"lookup"}));
     assert_eq!(response["output"].as_array().unwrap().len(), 1);
@@ -379,7 +379,7 @@ fn required_tool_choice_fails_without_a_completed_call_for_every_termination() {
                 assert!(!failure.done);
                 match protocol {
                     Protocol::Chat => {
-                        assert_eq!(failure.data["error"]["type"], "server_error");
+                        assert_eq!(failure.data()["error"]["type"], "server_error");
                         assert!(enc.response()["choices"][0]["finish_reason"].is_null());
                     }
                     Protocol::Messages => {
@@ -388,8 +388,8 @@ fn required_tool_choice_fails_without_a_completed_call_for_every_termination() {
                     }
                     Protocol::Responses => {
                         assert_eq!(failure.event.as_deref(), Some("response.failed"));
-                        assert_eq!(failure.data["response"]["status"], "failed");
-                        assert_eq!(failure.data["response"]["tool_choice"], "required");
+                        assert_eq!(failure.data()["response"]["status"], "failed");
+                        assert_eq!(failure.data()["response"]["tool_choice"], "required");
                     }
                     _ => unreachable!(),
                 }
@@ -409,9 +409,9 @@ fn required_tool_choice_accepts_complete_calls_and_rejects_unknown_or_unfinished
             Protocol::Chat => {
                 assert_eq!(enc.response()["choices"][0]["finish_reason"], "tool_calls")
             }
-            Protocol::Messages => assert_eq!(frames.last().unwrap().data["type"], "message_stop"),
+            Protocol::Messages => assert_eq!(frames.last().unwrap().data()["type"], "message_stop"),
             Protocol::Responses => {
-                assert_eq!(frames.last().unwrap().data["type"], "response.completed");
+                assert_eq!(frames.last().unwrap().data()["type"], "response.completed");
                 assert_eq!(enc.response()["tool_choice"], "required");
             }
             _ => unreachable!(),
@@ -578,7 +578,7 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                             expected
                         );
                         assert_eq!(response["choices"][0]["finish_reason"], "tool_calls");
-                        assert!(frames.iter().any(|f| f.data["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "missing__lookup"));
+                        assert!(frames.iter().any(|f| f.data()["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "missing__lookup"));
                         assert!(frames.last().unwrap().done);
                     }
                     Protocol::Messages => {
@@ -588,9 +588,9 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                         assert!(
                             frames
                                 .iter()
-                                .any(|f| f.data["content_block"]["name"] == "missing__lookup")
+                                .any(|f| f.data()["content_block"]["name"] == "missing__lookup")
                         );
-                        assert_eq!(frames.last().unwrap().data["type"], "message_stop");
+                        assert_eq!(frames.last().unwrap().data()["type"], "message_stop");
                     }
                     Protocol::Responses => {
                         let call = &response["output"][0];
@@ -606,9 +606,9 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                         assert!(
                             frames
                                 .iter()
-                                .any(|f| f.data["item"]["name"] == "missing__lookup")
+                                .any(|f| f.data()["item"]["name"] == "missing__lookup")
                         );
-                        assert_eq!(frames.last().unwrap().data["type"], "response.completed");
+                        assert_eq!(frames.last().unwrap().data()["type"], "response.completed");
                     }
                     _ => unreachable!(),
                 }
@@ -617,15 +617,15 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                         .iter()
                         .filter_map(|frame| {
                             match protocol {
-                                Protocol::Chat => frame.data["choices"][0]["delta"]["tool_calls"]
+                                Protocol::Chat => frame.data()["choices"][0]["delta"]["tool_calls"]
                                     [0]["function"]["arguments"]
                                     .as_str(),
-                                Protocol::Messages => frame.data["delta"]["partial_json"].as_str(),
+                                Protocol::Messages => frame.data()["delta"]["partial_json"].as_str(),
                                 Protocol::Responses
-                                    if frame.data["type"]
+                                    if frame.data()["type"]
                                         == "response.function_call_arguments.delta" =>
                                 {
-                                    frame.data["delta"].as_str()
+                                    frame.data()["delta"].as_str()
                                 }
                                 _ => None,
                             }
@@ -702,13 +702,13 @@ fn glm_arguments_that_mismatch_declared_types_complete_every_protocol() {
             }
             Protocol::Messages => {
                 assert_eq!(response["stop_reason"], "tool_use");
-                assert_eq!(frames.last().unwrap().data["type"], "message_stop");
+                assert_eq!(frames.last().unwrap().data()["type"], "message_stop");
                 assert_eq!(response["content"][0]["name"], "lookup");
                 response["content"][0]["input"].clone()
             }
             Protocol::Responses => {
                 assert_eq!(response["status"], "completed");
-                assert_eq!(frames.last().unwrap().data["type"], "response.completed");
+                assert_eq!(frames.last().unwrap().data()["type"], "response.completed");
                 let call = &response["output"][0];
                 assert_eq!(call["name"], "lookup");
                 serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap()
@@ -1144,7 +1144,7 @@ fn custom_tool_input_requires_a_string_before_completion() {
         } else {
             assert!(result.is_err());
             assert_eq!(
-                e.failure(&"invalid tool input".into()).data["type"],
+                e.failure(&"invalid tool input".into()).data()["type"],
                 "response.failed"
             );
         }
@@ -1179,11 +1179,11 @@ fn messages_stream_reconstructs_ordered_buffered_blocks() {
     assert_eq!(expected["usage"]["output_tokens"], 12);
     let mut blocks = vec![];
     for frame in &frames {
-        let i = frame.data["index"].as_u64().unwrap_or(0) as usize;
-        match frame.data["type"].as_str() {
-            Some("content_block_start") => blocks.push(frame.data["content_block"].clone()),
+        let i = frame.data()["index"].as_u64().unwrap_or(0) as usize;
+        match frame.data()["type"].as_str() {
+            Some("content_block_start") => blocks.push(frame.data()["content_block"].clone()),
             Some("content_block_delta") => {
-                let delta = &frame.data["delta"];
+                let delta = &frame.data()["delta"];
                 match delta["type"].as_str().unwrap() {
                     "text_delta" => {
                         let s = blocks[i]["text"].as_str().unwrap().to_owned()
@@ -1220,7 +1220,7 @@ fn messages_stream_reconstructs_ordered_buffered_blocks() {
         }
     }
     assert_eq!(json!(blocks), expected["content"]);
-    assert_eq!(frames.last().unwrap().data["type"], "message_stop");
+    assert_eq!(frames.last().unwrap().data()["type"], "message_stop");
 }
 #[test]
 fn chat_usage_reports_reasoning_tokens_and_completions_omits_them() {
@@ -1262,15 +1262,15 @@ fn responses_stream_has_stable_ids_sequence_and_terminal_output() {
     encoder.report_reasoning_tokens(0, 7);
     frames.extend(encoder.finish(0, Termination::Eos, 12, 3, None).unwrap());
     for (i, frame) in frames.iter().enumerate() {
-        assert_eq!(frame.data["sequence_number"], i as u64);
+        assert_eq!(frame.data()["sequence_number"], i as u64);
     }
     let done: Vec<_> = frames
         .iter()
-        .filter(|f| f.data["type"] == "response.output_item.done")
-        .map(|f| f.data["item"].clone())
+        .filter(|f| f.data()["type"] == "response.output_item.done")
+        .map(|f| f.data()["item"].clone())
         .collect();
     assert_eq!(json!(done), encoder.response()["output"]);
-    assert_eq!(frames.last().unwrap().data["response"], encoder.response());
+    assert_eq!(frames.last().unwrap().data()["response"], encoder.response());
     assert_eq!(
         encoder.response()["usage"]["input_tokens_details"]["cached_tokens"],
         3
@@ -1331,9 +1331,9 @@ fn usage_reports_uncached_partial_and_full_prefix_reuse() {
             let mut enc = encoder(protocol);
             let start = enc.start();
             if protocol == Protocol::Messages {
-                assert_eq!(start[0].data["message"]["usage"]["input_tokens"], 17);
+                assert_eq!(start[0].data()["message"]["usage"]["input_tokens"], 17);
                 assert_eq!(
-                    start[0].data["message"]["usage"]["cache_read_input_tokens"],
+                    start[0].data()["message"]["usage"]["cache_read_input_tokens"],
                     0
                 );
             }
@@ -1355,13 +1355,13 @@ fn usage_reports_uncached_partial_and_full_prefix_reuse() {
                         expected["completion_tokens_details"] = json!({"reasoning_tokens": 0});
                     }
                     assert_eq!(usage, &expected);
-                    assert_eq!(frames[frames.len() - 2].data["usage"], *usage);
-                    assert_eq!(frames[frames.len() - 2].data["choices"], json!([]));
+                    assert_eq!(frames[frames.len() - 2].data()["usage"], *usage);
+                    assert_eq!(frames[frames.len() - 2].data()["choices"], json!([]));
                     assert!(frames.last().unwrap().done);
                     assert!(
                         frames[..frames.len() - 2]
                             .iter()
-                            .all(|f| f.data["usage"].is_null())
+                            .all(|f| f.data()["usage"].is_null())
                     );
                 }
                 Protocol::Messages => {
@@ -1374,9 +1374,9 @@ fn usage_reports_uncached_partial_and_full_prefix_reuse() {
                     );
                     let delta = frames
                         .iter()
-                        .find(|f| f.data["type"] == "message_delta")
+                        .find(|f| f.data()["type"] == "message_delta")
                         .unwrap();
-                    assert_eq!(delta.data["usage"], *usage);
+                    assert_eq!(delta.data()["usage"], *usage);
                 }
                 Protocol::Responses => {
                     assert_eq!(
@@ -1388,7 +1388,7 @@ fn usage_reports_uncached_partial_and_full_prefix_reuse() {
                             "output_tokens_details":{"reasoning_tokens":0},
                         })
                     );
-                    assert_eq!(frames.last().unwrap().data["response"]["usage"], *usage);
+                    assert_eq!(frames.last().unwrap().data()["response"]["usage"], *usage);
                 }
             }
         }
@@ -1423,13 +1423,13 @@ fn image_usage_is_a_prompt_subset_and_stream_usage_remains_opt_in() {
         assert_eq!(enc.response()["usage"], expected);
         let usage_frames: Vec<_> = frames
             .iter()
-            .filter(|f| f.data["usage"].is_object())
+            .filter(|f| f.data()["usage"].is_object())
             .collect();
         if include_usage {
             assert_eq!(usage_frames.len(), 1);
-            assert_eq!(usage_frames[0].data["usage"], expected);
+            assert_eq!(usage_frames[0].data()["usage"], expected);
         } else {
-            assert!(frames.iter().all(|f| f.data.get("usage").is_none()));
+            assert!(frames.iter().all(|f| f.data().get("usage").is_none()));
         }
     }
 }
@@ -1445,15 +1445,15 @@ fn continuous_usage_counts_hidden_and_merged_tokens_without_extra_text_frames() 
         for _ in 0..3 { encoder.observe_generated_token(0); }
         let frames = encoder.apply(0, vec![Event::Content("€".into())]).unwrap();
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].data["usage"]["completion_tokens"], 3);
+        assert_eq!(frames[0].data()["usage"]["completion_tokens"], 3);
         // Structural tokens are counted even when the decoder produces no text.
         encoder.observe_generated_token(0);
         encoder.observe_generated_token(0);
         assert!(encoder.apply(0, vec![]).unwrap().is_empty());
         let terminal = encoder.finish(0, Termination::Eos, 5, 0, None).unwrap();
-        for frame in terminal.iter().filter(|frame| frame.data["usage"].is_object()) {
-            assert_eq!(frame.data["usage"]["completion_tokens"], 5);
-            assert_eq!(frame.data["usage"]["total_tokens"], 22);
+        for frame in terminal.iter().filter(|frame| frame.data()["usage"].is_object()) {
+            assert_eq!(frame.data()["usage"]["completion_tokens"], 5);
+            assert_eq!(frame.data()["usage"]["total_tokens"], 22);
         }
         assert_eq!(encoder.response()["usage"]["completion_tokens"], 5);
     }
@@ -1468,12 +1468,12 @@ fn continuous_usage_sums_choices_without_counting_finished_choices_twice() {
     for _ in 0..3 { encoder.observe_generated_token(0); }
     for _ in 0..2 { encoder.observe_generated_token(1); }
     let frames = encoder.apply(1, vec![Event::Content("second".into())]).unwrap();
-    assert_eq!(frames[0].data["choices"][0]["index"], 1);
-    assert_eq!(frames[0].data["usage"]["completion_tokens"], 5);
+    assert_eq!(frames[0].data()["choices"][0]["index"], 1);
+    assert_eq!(frames[0].data()["usage"]["completion_tokens"], 5);
     encoder.finish(0, Termination::Eos, 3, 9, None).unwrap();
     encoder.observe_generated_token(1);
     let frames = encoder.apply(1, vec![Event::Content(" choice".into())]).unwrap();
-    assert_eq!(frames[0].data["usage"]["completion_tokens"], 6);
+    assert_eq!(frames[0].data()["usage"]["completion_tokens"], 6);
     encoder.finish(1, Termination::OutputLimit, 3, 9, None).unwrap();
     assert_eq!(encoder.usage_value()["completion_tokens"], 6);
     assert_eq!(encoder.usage_value()["prompt_tokens"], 17);
@@ -1505,31 +1505,31 @@ fn continuous_usage_reports_cached_tokens_before_finish() {
             if protocol == Protocol::Chat {
                 assert_eq!(start.len(), 1);
                 assert_eq!(
-                    start[0].data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                    start[0].data()["usage"]["prompt_tokens_details"]["cached_tokens"],
                     cached
                 );
-                assert_eq!(start[0].data["usage"]["completion_tokens"], 0);
+                assert_eq!(start[0].data()["usage"]["completion_tokens"], 0);
             }
             encoder.observe_generated_token(0);
             let frames = encoder.apply(0, vec![Event::Content("hi".into())]).unwrap();
             assert_eq!(frames.len(), 1);
             assert_eq!(
-                frames[0].data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                frames[0].data()["usage"]["prompt_tokens_details"]["cached_tokens"],
                 cached
             );
-            assert_eq!(frames[0].data["usage"]["completion_tokens"], 1);
+            assert_eq!(frames[0].data()["usage"]["completion_tokens"], 1);
             let terminal = encoder.finish(0, Termination::Eos, 1, cached, None).unwrap();
             let usage_frames: Vec<_> = terminal
                 .iter()
-                .filter(|frame| frame.data["usage"].is_object())
+                .filter(|frame| frame.data()["usage"].is_object())
                 .collect();
             assert_eq!(usage_frames.len(), 2);
             for frame in usage_frames {
                 assert_eq!(
-                    frame.data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                    frame.data()["usage"]["prompt_tokens_details"]["cached_tokens"],
                     cached
                 );
-                assert_eq!(frame.data["usage"]["completion_tokens"], 1);
+                assert_eq!(frame.data()["usage"]["completion_tokens"], 1);
             }
         }
     }
@@ -1568,7 +1568,7 @@ fn continuous_usage_multi_choice_reports_first_choice_cached_tokens_per_prompt()
         .apply(1, vec![Event::Content("sibling".into())])
         .unwrap();
     assert_eq!(
-        frames[0].data["usage"]["prompt_tokens_details"]["cached_tokens"],
+        frames[0].data()["usage"]["prompt_tokens_details"]["cached_tokens"],
         8
     );
     for (choice, cached) in [(0, 5), (1, 9), (2, 3), (3, 7)] {
@@ -1577,10 +1577,10 @@ fn continuous_usage_multi_choice_reports_first_choice_cached_tokens_per_prompt()
             .unwrap();
         for frame in terminal
             .iter()
-            .filter(|frame| frame.data["usage"].is_object())
+            .filter(|frame| frame.data()["usage"].is_object())
         {
             assert_eq!(
-                frame.data["usage"]["prompt_tokens_details"]["cached_tokens"],
+                frame.data()["usage"]["prompt_tokens_details"]["cached_tokens"],
                 8
             );
         }
@@ -1615,14 +1615,14 @@ fn batch_stream_indices_echo_and_totals() {
         let frames = encoder
             .apply(i, vec![Event::Content(format!("choice{i}"))])
             .unwrap();
-        assert_eq!(frames[0].data["choices"][0]["index"], i);
+        assert_eq!(frames[0].data()["choices"][0]["index"], i);
         let frames = encoder
             .finish(i, Termination::OutputLimit, 2, [1, 3, 2, 4][i], None)
             .unwrap();
         if i == 1 {
             assert!(frames.last().unwrap().done);
             assert_eq!(
-                frames[frames.len() - 2].data["usage"],
+                frames[frames.len() - 2].data()["usage"],
                 encoder.response()["usage"]
             );
         } else {
@@ -1647,8 +1647,8 @@ fn failures_have_no_success_terminal_and_stops_remain_exact() {
         let frame = enc.failure(&"broken".into());
         assert!(!frame.done);
         if protocol == Protocol::Responses {
-            assert_eq!(frame.data["type"], "response.failed");
-            assert_eq!(frame.data["response"]["status"], "failed");
+            assert_eq!(frame.data()["type"], "response.failed");
+            assert_eq!(frame.data()["response"]["status"], "failed");
         }
     }
     let mut enc = encoder(Protocol::Messages);
@@ -1699,10 +1699,10 @@ fn stream_errors_preserve_typed_codes_and_protocol_envelopes() {
             assert!(!frame.done);
             let body = if protocol == Protocol::Responses {
                 assert_eq!(frame.event.as_deref(), Some("response.failed"));
-                assert_eq!(frame.data["response"]["status"], "failed");
-                &frame.data["response"]["error"]
+                assert_eq!(frame.data()["response"]["status"], "failed");
+                &frame.data()["response"]["error"]
             } else {
-                &frame.data["error"]
+                &frame.data()["error"]
             };
             assert_eq!(body["message"], error.to_string());
             if protocol == Protocol::Messages {
@@ -1746,8 +1746,8 @@ fn output_limit_marks_only_the_open_response_item_incomplete() {
     assert_eq!(response["output"][1]["status"], "incomplete");
     let done: Vec<_> = frames
         .iter()
-        .filter(|f| f.data["type"] == "response.output_item.done")
-        .map(|f| f.data["item"].clone())
+        .filter(|f| f.data()["type"] == "response.output_item.done")
+        .map(|f| f.data()["item"].clone())
         .collect();
     assert_eq!(json!(done), response["output"]);
 }
@@ -2649,7 +2649,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                     assert_eq!(response["content"][0]["text"], "Answer.", "{}", case.name);
                     assert_eq!(response["content"][1]["name"], "lookup", "{}", case.name);
                     assert_eq!(response["content"][1]["input"], expected);
-                    assert_eq!(frames.last().unwrap().data["type"], "message_stop");
+                    assert_eq!(frames.last().unwrap().data()["type"], "message_stop");
                 }
                 Protocol::Responses => {
                     assert_eq!(response["status"], "completed", "{}", case.name);
@@ -2660,21 +2660,21 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                         serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(),
                         expected
                     );
-                    assert_eq!(frames.last().unwrap().data["type"], "response.completed");
+                    assert_eq!(frames.last().unwrap().data()["type"], "response.completed");
                 }
                 _ => unreachable!(),
             }
             let streamed_arguments: String = frames
                 .iter()
                 .filter_map(|frame| match protocol {
-                    Protocol::Chat => frame.data["choices"][0]["delta"]["tool_calls"][0]
+                    Protocol::Chat => frame.data()["choices"][0]["delta"]["tool_calls"][0]
                         ["function"]["arguments"]
                         .as_str(),
-                    Protocol::Messages => frame.data["delta"]["partial_json"].as_str(),
+                    Protocol::Messages => frame.data()["delta"]["partial_json"].as_str(),
                     Protocol::Responses
-                        if frame.data["type"] == "response.function_call_arguments.delta" =>
+                        if frame.data()["type"] == "response.function_call_arguments.delta" =>
                     {
-                        frame.data["delta"].as_str()
+                        frame.data()["delta"].as_str()
                     }
                     _ => None,
                 })
@@ -2922,8 +2922,8 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
         for choice in 0..2 {
             let streamed_ids: Vec<String> = frames
                 .iter()
-                .filter(|f| f.data["choices"][0]["index"].as_u64() == Some(choice as u64))
-                .filter_map(|f| f.data["choices"][0]["delta"]["tool_calls"].as_array())
+                .filter(|f| f.data()["choices"][0]["index"].as_u64() == Some(choice as u64))
+                .filter_map(|f| f.data()["choices"][0]["delta"]["tool_calls"].as_array())
                 .flatten()
                 .filter_map(|call| call["id"].as_str().map(str::to_owned))
                 .collect();
@@ -3000,18 +3000,18 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
                     };
                     let added_ids: Vec<String> = frames
                         .iter()
-                        .filter(|f| f.data["type"] == "response.output_item.added")
+                        .filter(|f| f.data()["type"] == "response.output_item.added")
                         .map(|f| {
-                            assert_eq!(f.data["item"]["type"], expected_type);
-                            f.data["item"]["call_id"].as_str().unwrap().to_owned()
+                            assert_eq!(f.data()["item"]["type"], expected_type);
+                            f.data()["item"]["call_id"].as_str().unwrap().to_owned()
                         })
                         .collect();
                     let done_ids: Vec<String> = frames
                         .iter()
-                        .filter(|f| f.data["type"] == "response.output_item.done")
+                        .filter(|f| f.data()["type"] == "response.output_item.done")
                         .map(|f| {
-                            assert_eq!(f.data["item"]["type"], expected_type);
-                            f.data["item"]["call_id"].as_str().unwrap().to_owned()
+                            assert_eq!(f.data()["item"]["type"], expected_type);
+                            f.data()["item"]["call_id"].as_str().unwrap().to_owned()
                         })
                         .collect();
                     assert_eq!(added_ids, done_ids);
@@ -3029,10 +3029,10 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
                 Protocol::Messages => {
                     let streamed: Vec<String> = frames
                         .iter()
-                        .filter(|f| f.data["type"] == "content_block_start")
+                        .filter(|f| f.data()["type"] == "content_block_start")
                         .map(|f| {
-                            assert_eq!(f.data["content_block"]["type"], "tool_use");
-                            f.data["content_block"]["id"].as_str().unwrap().to_owned()
+                            assert_eq!(f.data()["content_block"]["type"], "tool_use");
+                            f.data()["content_block"]["id"].as_str().unwrap().to_owned()
                         })
                         .collect();
                     let buffered: Vec<String> = response["content"]
@@ -3136,7 +3136,7 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
             Protocol::Chat => (
                 frames
                     .iter()
-                    .filter_map(|f| f.data["choices"][0]["delta"]["tool_calls"].as_array())
+                    .filter_map(|f| f.data()["choices"][0]["delta"]["tool_calls"].as_array())
                     .flatten()
                     .find_map(|call| call["id"].as_str().map(str::to_owned))
                     .unwrap(),
@@ -3148,9 +3148,9 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
             Protocol::Responses => (
                 frames
                     .iter()
-                    .find(|f| f.data["type"] == "response.output_item.done")
+                    .find(|f| f.data()["type"] == "response.output_item.done")
                     .unwrap()
-                    .data["item"]["call_id"]
+                    .data()["item"]["call_id"]
                     .as_str()
                     .unwrap()
                     .to_owned(),
@@ -3492,8 +3492,8 @@ fn responses_tools_echo_and_round_trip_standalone_custom_and_namespaces() {
             json!({}),
         );
         let started = enc.start();
-        assert_eq!(started[0].data["response"]["tools"], expected_echoed);
-        assert_eq!(started[1].data["response"]["tools"], expected_echoed);
+        assert_eq!(started[0].data()["response"]["tools"], expected_echoed);
+        assert_eq!(started[1].data()["response"]["tools"], expected_echoed);
         assert_eq!(enc.response()["tools"], expected_echoed);
         assert_eq!(enc.response()["tool_choice"], expected_choice);
 
@@ -3774,11 +3774,11 @@ fn responses_text_format_validation_echo_and_grammar_exclusion() {
     let mut enc = encoder(Protocol::Responses);
     enc.set_text_format(full.text_format.clone());
     let started = enc.start();
-    assert_eq!(started[0].data["response"]["text"]["format"], expected_full);
-    assert_eq!(started[1].data["response"]["text"]["format"], expected_full);
+    assert_eq!(started[0].data()["response"]["text"]["format"], expected_full);
+    assert_eq!(started[1].data()["response"]["text"]["format"], expected_full);
     assert_eq!(enc.response()["text"]["format"], expected_full);
     let failed = enc.failure(&"boom".into());
-    assert_eq!(failed.data["response"]["text"]["format"], expected_full);
+    assert_eq!(failed.data()["response"]["text"]["format"], expected_full);
 
     // Invalid text and text.format shapes are rejected with clear errors.
     for (body, expected_error) in [
@@ -4019,19 +4019,19 @@ fn an_announced_call_is_omitted_when_the_response_truncates() {
                 assert_eq!(opening.len(), 1, "{protocol:?} opens a call with one frame");
                 match protocol {
                     Protocol::Chat => assert_eq!(
-                        opening[0].data["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+                        opening[0].data()["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
                         "lookup"
                     ),
                     Protocol::Messages => {
                         assert_eq!(opening[0].event.as_deref(), Some("content_block_start"));
-                        assert_eq!(opening[0].data["content_block"]["input"], json!({}));
+                        assert_eq!(opening[0].data()["content_block"]["input"], json!({}));
                     }
                     Protocol::Responses => {
                         assert_eq!(
                             opening[0].event.as_deref(),
                             Some("response.output_item.added")
                         );
-                        assert_eq!(opening[0].data["item"]["arguments"], "");
+                        assert_eq!(opening[0].data()["item"]["arguments"], "");
                     }
                     _ => unreachable!(),
                 }
@@ -4217,7 +4217,7 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
     for (at, character) in wire.char_indices() {
         let piece = &wire[at..at + character.len_utf8()];
         for frame in encoder.apply(0, parser.push(OutputInput::Text(piece)).unwrap()).unwrap() {
-            for call in frame.data["choices"][0]["delta"]["tool_calls"]
+            for call in frame.data()["choices"][0]["delta"]["tool_calls"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -4290,9 +4290,9 @@ fn a_truncated_custom_call_closes_incomplete_without_failing_the_request() {
                 .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
                 .collect();
             assert_eq!(done.len(), 1, "{cause:?} {partial:?}");
-            assert_eq!(done[0].data["item"]["type"], "custom_tool_call");
-            assert_eq!(done[0].data["item"]["status"], "incomplete");
-            assert_eq!(done[0].data["item"]["input"], "");
+            assert_eq!(done[0].data()["item"]["type"], "custom_tool_call");
+            assert_eq!(done[0].data()["item"]["status"], "incomplete");
+            assert_eq!(done[0].data()["item"]["input"], "");
             assert!(
                 !frames.iter().any(|frame| frame
                     .event
@@ -4339,9 +4339,9 @@ fn an_abandoned_function_call_reports_incomplete() {
             .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
             .collect();
         assert_eq!(done.len(), 1, "{cause:?}");
-        assert_eq!(done[0].data["item"]["type"], "function_call");
-        assert_eq!(done[0].data["item"]["status"], "incomplete");
-        assert_eq!(done[0].data["item"]["arguments"], r#"{"query":"par"#);
+        assert_eq!(done[0].data()["item"]["type"], "function_call");
+        assert_eq!(done[0].data()["item"]["status"], "incomplete");
+        assert_eq!(done[0].data()["item"]["arguments"], r#"{"query":"par"#);
         assert!(
             frames
                 .iter()

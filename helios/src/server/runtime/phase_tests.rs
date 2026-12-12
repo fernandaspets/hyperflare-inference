@@ -1073,22 +1073,22 @@ fn reasoning_budget_streams_reasoning_then_content_on_chat_and_messages() {
             (
                 frames
                     .iter()
-                    .filter_map(|f| f.data["choices"][0]["delta"]["reasoning_content"].as_str())
+                    .filter_map(|f| f.data()["choices"][0]["delta"]["reasoning_content"].as_str())
                     .collect::<String>(),
                 frames
                     .iter()
-                    .filter_map(|f| f.data["choices"][0]["delta"]["content"].as_str())
+                    .filter_map(|f| f.data()["choices"][0]["delta"]["content"].as_str())
                     .collect::<String>(),
             )
         } else {
             (
                 frames
                     .iter()
-                    .filter_map(|f| f.data["delta"]["thinking"].as_str())
+                    .filter_map(|f| f.data()["delta"]["thinking"].as_str())
                     .collect::<String>(),
                 frames
                     .iter()
-                    .filter_map(|f| f.data["delta"]["text"].as_str())
+                    .filter_map(|f| f.data()["delta"]["text"].as_str())
                     .collect::<String>(),
             )
         };
