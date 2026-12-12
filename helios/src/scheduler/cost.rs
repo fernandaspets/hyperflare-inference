@@ -6,6 +6,8 @@
 
 //! Retained duration estimates; zero denotes an unmeasured graph cost.
 
+pub(super) mod cache;
+
 use super::ScheduledStep;
 use crate::{
     Result,
@@ -262,6 +264,22 @@ impl<T: Copy + Default> Ring9<T> {
 
     fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    fn chronological(&self) -> ([T; 9], usize) {
+        let mut out = [T::default(); 9];
+        if self.len == 0 {
+            return (out, 0);
+        }
+        let start = if self.len == self.samples.len() {
+            self.next
+        } else {
+            0
+        };
+        for i in 0..self.len {
+            out[i] = self.samples[(start + i) % self.samples.len()];
+        }
+        (out, self.len)
     }
 
     fn sorted_by(&self, mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering) -> ([T; 9], usize) {
