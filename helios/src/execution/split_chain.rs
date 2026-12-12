@@ -46,6 +46,11 @@ pub(crate) struct SplitChainPlan {
 pub(crate) struct SplitChainRankAssignment {
     pub agreed_packed: usize,
     pub action: DpEpSplitVerifyAction,
+    /// `true` when this rank reported an active draft-dependent grammar mask before the wave
+    /// barrier: it still skips cross-rank midpoint consensus (`agree_split_verify_causal`) and
+    /// midpoint causal-matrix bidding, polling Phase 1 only to stage `packed_grammar_mask` before
+    /// immediately submitting Phase 2 and auditing retrospectively in Phase-2 GPU shadow.
+    pub masked_midpoint_defer: bool,
 }
 
 /// Fleet-summed marginal token-gain baseline captured on the last midpoint-synced wave that
@@ -381,9 +386,11 @@ struct SplitChainInner {
     prev_chained_bids: Vec<Option<DpEpSplitMidpointBid>>,
     resolved_wave_seq: Option<u64>,
     resolved_plan: Option<SplitChainPlan>,
+    resolved_masked_ranks: Vec<bool>,
     tracker: SplitChainTracker,
     midpoint_waves: u64,
     chained_waves: u64,
+    masked_deferred_waves: u64,
     disagreement_fallbacks: u64,
 }
 
@@ -413,9 +420,11 @@ impl DpEpSplitChain {
                 prev_chained_bids: vec![None; world_size],
                 resolved_wave_seq: None,
                 resolved_plan: None,
+                resolved_masked_ranks: vec![false; world_size],
                 tracker: SplitChainTracker::default(),
                 midpoint_waves: 0,
                 chained_waves: 0,
+                masked_deferred_waves: 0,
                 disagreement_fallbacks: 0,
             }),
         }
@@ -492,6 +501,7 @@ impl DpEpSplitChain {
             return inner.resolved_plan.as_ref().map(|plan| SplitChainRankAssignment {
                 agreed_packed: plan.agreed_packed,
                 action: plan.actions[rank],
+                masked_midpoint_defer: inner.resolved_masked_ranks[rank],
             });
         }
 
@@ -564,19 +574,19 @@ impl DpEpSplitChain {
             inner.prev_chained_bids.fill(None);
         }
 
-        let any_grammar = inner.pre_wave_grammar.iter().any(|&active| active);
+        let pre_wave_grammar = inner.pre_wave_grammar.clone();
+        let any_grammar = pre_wave_grammar.iter().any(|&active| active);
         let pre_wave_active = inner.pre_wave_active.clone();
         inner.pre_wave_grammar.fill(false);
         inner.pre_wave_active.fill(0);
 
-        let resolved = if !any_grammar
-            && let DpEpWaveDecision::SplitSpeculative {
-                batch_capacity,
-                token_capacity,
-                draft_tokens,
-                ref active_ranks,
-                ..
-            } = *decision
+        let resolved = if let DpEpWaveDecision::SplitSpeculative {
+            batch_capacity,
+            token_capacity,
+            draft_tokens,
+            ref active_ranks,
+            ..
+        } = *decision
             && let Some(ladder) =
                 catalog.split_ladder(false, batch_capacity, token_capacity, draft_tokens)
         {
@@ -600,16 +610,26 @@ impl DpEpSplitChain {
                 .filter(|plan| plan_is_chain_safe(catalog, plan, batch_capacity, &pre_wave_active));
             if let Some(ref plan) = predicted {
                 inner.prev_chained_active = Some((key, plan.agreed_packed));
-                inner.chained_waves += 1;
+                if any_grammar {
+                    inner.masked_deferred_waves += 1;
+                } else {
+                    inner.chained_waves += 1;
+                }
             }
             predicted
         } else {
             None
         };
 
+        inner.resolved_masked_ranks = if resolved.is_some() {
+            pre_wave_grammar
+        } else {
+            vec![false; inner.world_size]
+        };
         let mine = resolved.as_ref().map(|plan| SplitChainRankAssignment {
             agreed_packed: plan.agreed_packed,
             action: plan.actions[rank],
+            masked_midpoint_defer: inner.resolved_masked_ranks[rank],
         });
         inner.resolved_wave_seq = Some(wave_seq);
         inner.resolved_plan = resolved;
@@ -624,6 +644,14 @@ impl DpEpSplitChain {
             inner.chained_waves,
             inner.disagreement_fallbacks,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn masked_deferred_waves(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .masked_deferred_waves
     }
 }
 
@@ -891,5 +919,122 @@ mod tests {
                 .iter()
                 .all(|a| matches!(a, DpEpSplitVerifyAction::Verify(e) if e.packed_token_capacity == 256))
         );
+    }
+
+    #[test]
+    fn resolve_wave_defers_masked_ranks_while_peers_stream_chain_and_recovers_on_shift() {
+        use crate::execution::dp_ep::DpEpGraphInfo;
+        let make_info = |index: usize, packed: usize| DpEpGraphInfo {
+            index,
+            kind: GraphKind::Speculative,
+            role: Some(SpeculativeRole::SplitVerify),
+            binds_packed_grammar_mask: true,
+            collective_class: CollectiveClass::FullMainOnly,
+            batch_capacity: 64,
+            token_capacity: 8,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            confidence_width: 0,
+            draft_tokens: 7,
+            effective_tokens: packed,
+            single_strip: true,
+            packed_prefill: false,
+            is_narrow: false,
+        };
+        let ladder = DpEpSplitLadder {
+            is_narrow: false,
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                DpEpVerifyEntry {
+                    graph_index: 1,
+                    packed_token_capacity: 182,
+                    binds_packed_grammar_mask: true,
+                },
+                DpEpVerifyEntry {
+                    graph_index: 2,
+                    packed_token_capacity: 305,
+                    binds_packed_grammar_mask: true,
+                },
+            ],
+        };
+        let catalog = DpEpCatalog {
+            world_size: 4,
+            ep_hetero_recv_tokens: 0,
+            ep_max_local_tokens: 0,
+            effective_ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+            graphs: vec![make_info(0, 0), make_info(1, 182), make_info(2, 305)],
+            wide_indices: vec![0, 1, 2],
+            narrow_indices: Vec::new(),
+            split_ladders: vec![ladder.clone()],
+            zero_live_full_main: None,
+            zero_live_encoder: None,
+            has_standalone_packed_prefill: false,
+            single_full_main_prefill_indices: Vec::new(),
+            single_encoder_prefill_indices: Vec::new(),
+            packed_full_main_prefill_indices: Vec::new(),
+            packed_encoder_prefill_indices: Vec::new(),
+            packed_prefill_indices: Vec::new(),
+            packed_terminal_prefill_indices: Vec::new(),
+            decode_indices: Vec::new(),
+            speculative_indices: vec![1, 2],
+            width_one_speculative_indices: Vec::new(),
+        };
+        let decision = DpEpWaveDecision::SplitSpeculative {
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            active_ranks: vec![true; 4],
+        };
+        let chain = DpEpSplitChain::new(4);
+        let high_bid = bid(64, 512, 128, true, 12.0);
+        let action305 = DpEpSplitVerifyAction::Verify(ladder.verifiers[1]);
+
+        // Warm up 3 identical midpoint waves (even while rank 0 is grammar-masked).
+        for wave in 1..=3u64 {
+            for r in 0..4 {
+                chain.record_pre_wave(r, r == 0, 64);
+            }
+            for r in 0..4 {
+                assert!(chain.resolve_wave(wave, r, &catalog, &decision).is_none());
+            }
+            for r in 0..4 {
+                chain.record_midpoint_action(r, (false, 64, 8, 7), 305, action305, high_bid.clone());
+            }
+        }
+
+        // Wave 4 (mixed: rank 0 masked, ranks 1..3 unmasked): settles! Rank 0 gets
+        // `masked_midpoint_defer = true` while ranks 1..3 get `masked_midpoint_defer = false`
+        // so unmasked peers continue full zero-midpoint stream chaining.
+        for r in 0..4 {
+            chain.record_pre_wave(r, r == 0, 64);
+        }
+        for r in 0..4 {
+            let assigned = chain
+                .resolve_wave(4, r, &catalog, &decision)
+                .expect("settled mixed masked wave should resolve without midpoint barrier");
+            assert_eq!(assigned.agreed_packed, 305);
+            assert_eq!(assigned.masked_midpoint_defer, r == 0);
+        }
+        assert_eq!(chain.masked_deferred_waves(), 1);
+        assert_eq!(chain.stats().1, 0);
+
+        // Publish a sharp confidence-collapse retrospective bid from wave 4.
+        let low_bid = bid(64, 512, 128, true, 0.5);
+        for r in 0..4 {
+            chain.record_chained_bid(r, low_bid.clone());
+        }
+        // Wave 5 must immediately fall back to midpoint re-election (1-wave recovery).
+        for r in 0..4 {
+            chain.record_pre_wave(r, r == 0, 64);
+        }
+        for r in 0..4 {
+            assert!(chain.resolve_wave(5, r, &catalog, &decision).is_none());
+        }
+        assert_eq!(chain.stats().2, 1);
     }
 }

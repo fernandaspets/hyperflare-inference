@@ -356,6 +356,9 @@ const HETERO_PRESTAGE_AUDIT_INTERVAL: u8 = 15;
 /// not thrash settled `HeteroSplit` pre-staging keys while genuinely different prefill regimes
 /// (e.g., short 50 ms suffix vs 700 ms cold chunk) stay cleanly separated.
 const HETERO_PREFILL_FLOOR_BUCKET_NS: u64 = 10_000_000;
+/// Hard upper bound on distinct settled `HeteroSplit` pre-staging buckets retained per rank so
+/// long-lived Wide servers never accumulate unbounded state across prefill-floor regimes.
+const MAX_HETERO_PRESTAGE_ENTRIES: usize = 256;
 
 type HeteroPrestageKey = (usize, usize, usize, usize, u64);
 
@@ -1466,7 +1469,7 @@ impl SplitDepthController {
             return None;
         }
         let target_packed = state.packed;
-        let chosen = ladder
+        let Some(chosen) = ladder
             .verifiers
             .iter()
             .filter(|entry| {
@@ -1474,9 +1477,31 @@ impl SplitDepthController {
                     && entry.packed_token_capacity <= verify_budget
             })
             .take(MAX_DP_EP_SPLIT_RUNGS)
-            .find(|entry| entry.packed_token_capacity == target_packed)?;
+            .find(|entry| entry.packed_token_capacity == target_packed)
+        else {
+            *state = HeteroPrestageEntry::default();
+            return None;
+        };
         state.prestaged_since_audit = state.prestaged_since_audit.saturating_add(1);
         Some((chosen, true))
+    }
+
+    /// Invalidates any settled `HeteroSplit` pre-staging entry for `(ladder, verify_budget,
+    /// prefill_floor_ns)` (for example when the causal selector falls through to the demand
+    /// fallback).
+    pub(crate) fn invalidate_hetero_prestage(
+        &mut self,
+        ladder: &SplitLadder,
+        verify_budget: usize,
+        prefill_floor_ns: Option<u64>,
+    ) {
+        let key = Self::hetero_prestage_key(ladder, verify_budget, prefill_floor_ns);
+        self.hetero_prestage.remove(&key);
+    }
+
+    /// Clears all settled `HeteroSplit` pre-staging state across Narrow↔Wide mode transitions.
+    pub(crate) fn clear_hetero_prestage(&mut self) {
+        self.hetero_prestage.clear();
     }
 
     /// Records a causal midpoint `HeteroSplit` verifier election to warm up or maintain settled
@@ -1489,6 +1514,16 @@ impl SplitDepthController {
         chosen_packed: usize,
     ) {
         let key = Self::hetero_prestage_key(ladder, verify_budget, prefill_floor_ns);
+        if !self.hetero_prestage.contains_key(&key)
+            && self.hetero_prestage.len() >= MAX_HETERO_PRESTAGE_ENTRIES
+            && let Some(evict_key) = self
+                .hetero_prestage
+                .iter()
+                .min_by_key(|&(&k, e)| (!e.pending_disagreement, e.streak, k))
+                .map(|(&k, _)| k)
+        {
+            self.hetero_prestage.remove(&evict_key);
+        }
         let state = self.hetero_prestage.entry(key).or_default();
         state.pending_disagreement = false;
         state.prestaged_since_audit = 0;
@@ -2318,11 +2353,35 @@ impl PackedGrammarScratch {
     /// Computes active-prefix packed grammar slices for all grammar-constrained lanes in `step`,
     /// reusing internal word capacity across rounds and fanning out wide constrained waves
     /// (`>= 4` constrained lanes) across bounded scoped threads.
+    #[cfg(test)]
     pub(crate) fn build_active<'a, I>(
         &mut self,
         layout: PackedGrammarLayout,
         step: &ScheduledStep,
         drafts: &[Vec<i32>],
+        admissions: &[Option<Admission>],
+        grammars_by_slot: I,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = (usize, Option<&'a mut crate::grammar::RequestGrammar>)>,
+    {
+        self.build_active_with_optional_drafts(
+            layout,
+            step,
+            Some(drafts),
+            admissions,
+            grammars_by_slot,
+        )
+    }
+
+    /// Like [`Self::build_active`], allowing `drafts = None` when every grammar-constrained lane
+    /// in `step` is provably draft-independent (`limit <= 1` or one-shot `admission_mask` with no
+    /// streaming `RequestGrammar`). Any draft-dependent lane with `drafts = None` fails closed.
+    pub(crate) fn build_active_with_optional_drafts<'a, I>(
+        &mut self,
+        layout: PackedGrammarLayout,
+        step: &ScheduledStep,
+        drafts: Option<&[Vec<i32>]>,
         admissions: &[Option<Admission>],
         grammars_by_slot: I,
     ) -> Result<()>
@@ -2345,9 +2404,13 @@ impl PackedGrammarScratch {
             else {
                 continue;
             };
-            let draft_row = drafts
-                .get(row)
-                .ok_or("split proposal drafts do not cover active lane row")?;
+            let draft_row: &[i32] = match drafts {
+                Some(rows) => rows
+                    .get(row)
+                    .ok_or("split proposal drafts do not cover active lane row")?
+                    .as_slice(),
+                None => &[],
+            };
             let limit = lane.tokens.min(layout.width).max(1);
             let slice_words = limit
                 .checked_mul(layout.mask_words)
@@ -2365,7 +2428,7 @@ impl PackedGrammarScratch {
                 slot,
                 offset,
                 limit,
-                draft_row.as_slice(),
+                draft_row,
                 Some(admission_mask),
             ));
         }
@@ -2413,6 +2476,13 @@ impl PackedGrammarScratch {
             if slot < self.slot_to_job.len() {
                 self.slot_to_job[slot] = None;
             }
+        }
+        if drafts.is_none()
+            && jobs
+                .iter()
+                .any(|job| job.limit > 1 && job.grammar.is_some())
+        {
+            return Err("DP-EP split proposal completion lacks packed_grammar_drafts".into());
         }
 
         let workers = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
@@ -5815,6 +5885,522 @@ mod tests {
             assert!(
                 recovered_wave.is_some_and(|w| w <= 61),
                 "[{label}] expected 1-wave recovery at wave 60 or 61, got {recovered_wave:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hetero_prestage_resets_stale_entry_on_lookup_miss_and_demand_fallback() {
+        let ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                SplitVerifyEntry {
+                    graph_index: 1,
+                    packed_token_capacity: 64,
+                    binds_packed_grammar_mask: true,
+                },
+                SplitVerifyEntry {
+                    graph_index: 2,
+                    packed_token_capacity: 128,
+                    binds_packed_grammar_mask: true,
+                },
+                SplitVerifyEntry {
+                    graph_index: 3,
+                    packed_token_capacity: 256,
+                    binds_packed_grammar_mask: true,
+                },
+            ],
+        };
+        let mut ctrl = SplitDepthController::default();
+        let verify_budget = 256;
+        let floor = Some(100_000_000u64);
+
+        // Warm up 3 waves settling on `packed = 64`.
+        for _ in 0..3 {
+            ctrl.observe_hetero_midpoint(&ladder, verify_budget, floor, 64);
+        }
+        assert_eq!(
+            ctrl.predict_hetero_prestage(&ladder, 32, 256, verify_budget, floor)
+                .map(|(e, a)| (e.packed_token_capacity, a)),
+            Some((64, true))
+        );
+
+        // Now `live_lanes = 96` excludes `packed = 64` from eligible rungs: lookup miss must reset
+        // the stale settled state so returning to `live_lanes = 32` does not reuse stale `64`.
+        assert!(
+            ctrl.predict_hetero_prestage(&ladder, 96, 512, verify_budget, floor)
+                .is_none()
+        );
+        assert!(
+            ctrl.predict_hetero_prestage(&ladder, 32, 256, verify_budget, floor)
+                .is_none(),
+            "stale settled entry must be cleared on eligible-lookup miss"
+        );
+
+        // Re-settle on `packed = 128`, then invalidate via demand-fallback hook.
+        for _ in 0..3 {
+            ctrl.observe_hetero_midpoint(&ladder, verify_budget, floor, 128);
+        }
+        assert_eq!(
+            ctrl.predict_hetero_prestage(&ladder, 32, 256, verify_budget, floor)
+                .map(|(e, a)| (e.packed_token_capacity, a)),
+            Some((128, true))
+        );
+        ctrl.invalidate_hetero_prestage(&ladder, verify_budget, floor);
+        assert!(
+            ctrl.predict_hetero_prestage(&ladder, 32, 256, verify_budget, floor)
+                .is_none(),
+            "demand fallback must invalidate settled hetero_prestage entry"
+        );
+    }
+
+    #[test]
+    fn hetero_prestage_map_is_bounded_and_clears_on_mode_transition() {
+        let ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                SplitVerifyEntry {
+                    graph_index: 1,
+                    packed_token_capacity: 128,
+                    binds_packed_grammar_mask: true,
+                },
+                SplitVerifyEntry {
+                    graph_index: 2,
+                    packed_token_capacity: 256,
+                    binds_packed_grammar_mask: true,
+                },
+            ],
+        };
+        let mut ctrl = SplitDepthController::default();
+        // Settle bucket 0 (`streak = 3`) first, then flood `MAX_HETERO_PRESTAGE_ENTRIES + 64`
+        // distinct unsettled buckets (`streak = 1`).
+        for _ in 0..3 {
+            ctrl.observe_hetero_midpoint(&ladder, 256, Some(0), 256);
+        }
+        for b in 1..=(MAX_HETERO_PRESTAGE_ENTRIES + 64) {
+            let floor_ns = Some((b as u64) * HETERO_PREFILL_FLOOR_BUCKET_NS);
+            ctrl.observe_hetero_midpoint(&ladder, 256, floor_ns, 128);
+        }
+        assert_eq!(ctrl.hetero_prestage.len(), MAX_HETERO_PRESTAGE_ENTRIES);
+        assert!(
+            ctrl.predict_hetero_prestage(&ladder, 32, 256, 256, Some(0))
+                .is_some(),
+            "settled entry (streak=3) must survive eviction ahead of unsettled entries (streak=1)"
+        );
+        ctrl.clear_hetero_prestage();
+        assert!(ctrl.hetero_prestage.is_empty());
+        assert!(
+            ctrl.predict_hetero_prestage(&ladder, 32, 256, 256, Some(0))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn packed_grammar_scratch_allows_none_drafts_for_draft_independent_lanes_and_rejects_streaming()
+    {
+        use crate::execution::GraphKind;
+        use crate::model::{Admission, AdmissionGrammar, CoreParameters, PromptData};
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+        use serde_json::json;
+
+        let tok = crate::grammar::GrammarCompiler::new(
+            &tokenizers::Tokenizer::from_bytes(
+                json!({
+                    "version": "1.0",
+                    "model": {
+                        "type": "BPE",
+                        "vocab": { "a": 0, "b": 1, "{": 2, "}": 3, "<eos>": 4 },
+                        "merges": []
+                    },
+                    "added_tokens": [
+                        { "id": 4, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+                    ],
+                    "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false }
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap(),
+            32,
+            &[4],
+            &[],
+        )
+        .unwrap();
+        let mut grammar = tok.compile_lark("start: \"a\" \"b\"").unwrap();
+        let mask_words = 1usize;
+        let layout = PackedGrammarLayout {
+            batch_capacity: 2,
+            width: 8,
+            draft_depth: 7,
+            mask_words,
+        };
+        let make_admission = |slot: u32, mask: Vec<i32>| {
+            Some(Admission {
+                handle: RequestHandle { slot, generation: 1 },
+                sampling: Default::default(),
+                core_parameters: CoreParameters::default(),
+                max_new_tokens: 8,
+                prompt: vec![0],
+                data: PromptData::default(),
+                grammar: AdmissionGrammar::Masked(mask),
+                ignore_eos: false,
+                prompt_logprobs: false,
+            })
+        };
+        let admissions = vec![
+            make_admission(0, vec![0b0001]),
+            make_admission(1, vec![0b0010]),
+        ];
+
+        // Case 1: slot 0 is a streaming grammar with `lane.tokens == 1` (draft-independent);
+        // slot 1 is a one-shot admission mask (`grammar = None`) with `lane.tokens == 8`
+        // (draft-independent). `drafts = None` must succeed with exact position-0 masks.
+        let step_ok = ScheduledStep {
+            kind: GraphKind::Speculative,
+            batch_capacity: 2,
+            token_capacity: 8,
+            draft_tokens: 7,
+            packed_token_capacity: 16,
+            mixed: None,
+            lanes: vec![
+                ScheduledLane {
+                    request: RequestHandle { slot: 0, generation: 1 },
+                    start_position: 1,
+                    tokens: 1,
+                },
+                ScheduledLane {
+                    request: RequestHandle { slot: 1, generation: 1 },
+                    start_position: 1,
+                    tokens: 8,
+                },
+            ],
+            requires_feedback: true,
+        };
+        let mut scratch = PackedGrammarScratch::default();
+        scratch
+            .build_active_with_optional_drafts(
+                layout,
+                &step_ok,
+                None,
+                &admissions,
+                [(0usize, Some(&mut grammar)), (1usize, None)],
+            )
+            .expect("draft-independent lanes must build active masks with drafts = None");
+        let rows = scratch.borrow_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].row, 0);
+        assert_eq!(rows[0].mask, grammar.mask());
+        assert_eq!(rows[1].row, 1);
+        assert_eq!(rows[1].mask, &[0b0010]);
+
+        // Case 2: slot 0 has streaming grammar with `lane.tokens == 4` (>1) -> `drafts = None`
+        // must fail closed.
+        let mut step_dep = step_ok;
+        step_dep.lanes[0].tokens = 4;
+        let err = scratch
+            .build_active_with_optional_drafts(
+                layout,
+                &step_dep,
+                None,
+                &admissions,
+                [(0usize, Some(&mut grammar)), (1usize, None)],
+            )
+            .expect_err("draft-dependent streaming grammar lane must reject drafts = None");
+        assert!(err.to_string().contains("packed_grammar_drafts"), "{err}");
+    }
+
+    #[test]
+    fn masked_settled_dp_ep_and_hetero_offcard_midpoint_deferral_ab_c256_to_c2048() {
+        use crate::execution::dp_ep::{
+            DpEpCatalog, DpEpGraphInfo, DpEpSplitLadder, DpEpSplitVerifyAction, DpEpVerifyEntry,
+            DpEpWaveDecision,
+        };
+        use crate::execution::{CollectiveClass, GraphKind, SpeculativeRole};
+        use crate::execution::split_chain::DpEpSplitChain;
+
+        let high_conf = [0.92f32, 0.88, 0.84, 0.78, 0.72, 0.65, 0.58];
+        let low_conf = [0.18f32, 0.12, 0.08, 0.05, 0.04, 0.03, 0.02];
+
+        for &(label, batch, packeds) in &[
+            ("C256-b64", 64usize, [128usize, 256, 384, 512]),
+            ("C512-b128", 128, [256, 512, 768, 1024]),
+            ("C1024-b256", 256, [512, 768, 1024, 1536]),
+            ("C2048-b512", 512, [1024, 1280, 1536, 2048]),
+        ] {
+            // --- Part 1: Masked DP-EP SplitSpeculative via DpEpSplitChain ---
+            let make_info = |index: usize, packed: usize| DpEpGraphInfo {
+                index,
+                kind: GraphKind::Speculative,
+                role: Some(SpeculativeRole::SplitVerify),
+                binds_packed_grammar_mask: true,
+                collective_class: CollectiveClass::FullMainOnly,
+                batch_capacity: batch,
+                token_capacity: 8,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                confidence_width: 0,
+                draft_tokens: 7,
+                effective_tokens: packed,
+                single_strip: true,
+                packed_prefill: false,
+                is_narrow: false,
+            };
+            let dp_ladder = DpEpSplitLadder {
+                is_narrow: false,
+                batch_capacity: batch,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: 0,
+                verifiers: packeds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &p)| DpEpVerifyEntry {
+                        graph_index: i + 1,
+                        packed_token_capacity: p,
+                        binds_packed_grammar_mask: true,
+                    })
+                    .collect(),
+            };
+            let mut graphs = vec![make_info(0, 0)];
+            for (i, &p) in packeds.iter().enumerate() {
+                graphs.push(make_info(i + 1, p));
+            }
+            let catalog = DpEpCatalog {
+                world_size: 4,
+                ep_hetero_recv_tokens: 0,
+                ep_max_local_tokens: 0,
+                effective_ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+                graphs,
+                wide_indices: (0..=4).collect(),
+                narrow_indices: Vec::new(),
+                split_ladders: vec![dp_ladder.clone()],
+                zero_live_full_main: None,
+                zero_live_encoder: None,
+                has_standalone_packed_prefill: false,
+                single_full_main_prefill_indices: Vec::new(),
+                single_encoder_prefill_indices: Vec::new(),
+                packed_full_main_prefill_indices: Vec::new(),
+                packed_encoder_prefill_indices: Vec::new(),
+                packed_prefill_indices: Vec::new(),
+                packed_terminal_prefill_indices: Vec::new(),
+                decode_indices: Vec::new(),
+                speculative_indices: (1..=4).collect(),
+                width_one_speculative_indices: Vec::new(),
+            };
+            let decision = DpEpWaveDecision::SplitSpeculative {
+                batch_capacity: batch,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: 0,
+                active_ranks: vec![true; 4],
+            };
+            let ctrl = SplitDepthController::default();
+            let chain = DpEpSplitChain::new(4);
+            let mut baseline_mid_ns = 0u128;
+            let mut deferred_mid_ns = 0u128;
+            let mut midpoint_barriers = 0usize;
+            let mut deferred_waves = 0usize;
+
+            for wave in 0..120usize {
+                let conf = if wave < 60 { &high_conf } else { &low_conf };
+                let lanes: Vec<SplitLaneInput<'_>> = (0..batch)
+                    .map(|s| SplitLaneInput {
+                        slot: s,
+                        generation: 1,
+                        ceiling: 8,
+                        confidence: conf,
+                    })
+                    .collect();
+
+                // Baseline: 100% of grammar-masked waves compute bid at midpoint + block on barrier.
+                let t0 = std::time::Instant::now();
+                let base_bid = ctrl.build_dp_ep_bid(batch, 8, 7, packeds[3], &lanes, &packeds);
+                baseline_mid_ns += t0.elapsed().as_nanos();
+
+                // Mixed grammar wave: rank 0 grammar-masked, ranks 1..3 unmasked.
+                for r in 0..4 {
+                    chain.record_pre_wave(r, r == 0, batch);
+                }
+                let seq = (wave + 1) as u64;
+                if let Some(assigned) = chain.resolve_wave(seq, 0, &catalog, &decision) {
+                    assert!(assigned.masked_midpoint_defer);
+                    for r in 1..4 {
+                        let peer = chain.resolve_wave(seq, r, &catalog, &decision).unwrap();
+                        assert!(!peer.masked_midpoint_defer);
+                    }
+                    deferred_waves += 1;
+                    // Zero midpoint bid CPU & zero cross-rank midpoint barrier; retrospective bid
+                    // runs in Phase-2 GPU shadow.
+                    for r in 0..4 {
+                        chain.record_chained_bid(r, base_bid.clone());
+                    }
+                } else {
+                    for r in 1..4 {
+                        assert!(chain.resolve_wave(seq, r, &catalog, &decision).is_none());
+                    }
+                    midpoint_barriers += 1;
+                    let t1 = std::time::Instant::now();
+                    let live_bid = ctrl.build_dp_ep_bid(batch, 8, 7, packeds[3], &lanes, &packeds);
+                    deferred_mid_ns += t1.elapsed().as_nanos();
+                    let chosen_idx = if wave < 60 { 2 } else { 0 };
+                    let action = DpEpSplitVerifyAction::Verify(dp_ladder.verifiers[chosen_idx]);
+                    for r in 0..4 {
+                        chain.record_midpoint_action(
+                            r,
+                            (false, batch, 8, 7),
+                            packeds[chosen_idx],
+                            action,
+                            live_bid.clone(),
+                        );
+                    }
+                }
+            }
+            let (_, _, dp_fallbacks) = chain.stats();
+            let base_us = baseline_mid_ns as f64 / (120.0 * 1_000.0);
+            let new_us = deferred_mid_ns as f64 / (120.0 * 1_000.0);
+            let dp_pct = 100.0 * deferred_waves as f64 / 120.0;
+            eprintln!(
+                "Flare Masked DP-EP Midpoint Deferral A/B [{label}]: deferred={deferred_waves}/120 ({dp_pct:.1}%), midpoint_barriers=120->{midpoint_barriers}, midpoint_causal_cpu={base_us:.1}->{new_us:.1} us/wave, regime_fallbacks={dp_fallbacks}"
+            );
+            assert!(
+                deferred_waves >= 100,
+                "[{label}] expected >=100/120 deferred masked DP-EP waves, got {deferred_waves}"
+            );
+            assert!(
+                dp_fallbacks >= 1,
+                "[{label}] expected retrospective audit to catch wave-60 regime shift"
+            );
+
+            // --- Part 2: Masked HeteroSplit Midpoint Deferral ---
+            let h_ladder = SplitLadder {
+                is_narrow: false,
+                batch_capacity: batch,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: 0,
+                verifiers: packeds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &p)| SplitVerifyEntry {
+                        graph_index: i + 1,
+                        packed_token_capacity: p,
+                        binds_packed_grammar_mask: true,
+                    })
+                    .collect(),
+            };
+            let verify_budget = packeds[3];
+            let prefill_floor_ns = Some(140_000_000u64);
+            let prefill_wave_ns = Some(175_000_000u64);
+            let duration_for = |e: &SplitVerifyEntry| {
+                let frac = e.packed_token_capacity as f64 / batch as f64;
+                Some((35_000_000.0 + 60_000_000.0 * frac) as u64)
+            };
+            let mut h_ctrl = SplitDepthController::default();
+            let mut h_base_ns = 0u128;
+            let mut h_mid_ns = 0u128;
+            let mut h_deferred = 0usize;
+            let mut h_midpoint = 0usize;
+            let mut h_fallbacks = 0usize;
+            let mut h_recovered = None;
+            let mut h_expected_low = None;
+
+            for wave in 0..120usize {
+                let conf = if wave < 60 { &high_conf } else { &low_conf };
+                let lanes: Vec<SplitLaneInput<'_>> = (0..batch)
+                    .map(|s| SplitLaneInput {
+                        slot: s,
+                        generation: 1,
+                        ceiling: 8,
+                        confidence: conf,
+                    })
+                    .collect();
+                let t0 = std::time::Instant::now();
+                let base_choice = h_ctrl.choose_hetero_verify_entry_causal(
+                    &h_ladder,
+                    &lanes,
+                    verify_budget,
+                    prefill_wave_ns,
+                    duration_for,
+                );
+                h_base_ns += t0.elapsed().as_nanos();
+                if wave == 60 {
+                    h_expected_low = Some(base_choice.packed_token_capacity);
+                }
+
+                if let Some((entry, needs_audit)) = h_ctrl.predict_hetero_prestage(
+                    &h_ladder,
+                    batch,
+                    batch * 8,
+                    verify_budget,
+                    prefill_floor_ns,
+                ) {
+                    assert!(needs_audit);
+                    let chosen_packed = entry.packed_token_capacity;
+                    h_deferred += 1;
+                    // Midpoint causal CPU = 0 ns; retrospective audit runs in Phase-2 shadow.
+                    if !h_ctrl.observe_hetero_prestage_retrospective(
+                        &h_ladder,
+                        &lanes,
+                        verify_budget,
+                        prefill_floor_ns,
+                        prefill_wave_ns,
+                        chosen_packed,
+                        duration_for,
+                    ) {
+                        h_fallbacks += 1;
+                    }
+                } else {
+                    h_midpoint += 1;
+                    let t1 = std::time::Instant::now();
+                    let chosen = h_ctrl.choose_hetero_verify_entry_causal(
+                        &h_ladder,
+                        &lanes,
+                        verify_budget,
+                        prefill_wave_ns,
+                        duration_for,
+                    );
+                    h_mid_ns += t1.elapsed().as_nanos();
+                    let chosen_packed = chosen.packed_token_capacity;
+                    if wave >= 60
+                        && h_recovered.is_none()
+                        && Some(chosen_packed) == h_expected_low
+                    {
+                        h_recovered = Some(wave);
+                    }
+                    h_ctrl.observe_hetero_midpoint(
+                        &h_ladder,
+                        verify_budget,
+                        prefill_floor_ns,
+                        chosen_packed,
+                    );
+                }
+            }
+            let h_pct = 100.0 * h_deferred as f64 / 120.0;
+            let h_base_us = h_base_ns as f64 / (120.0 * 1_000.0);
+            let h_new_us = h_mid_ns as f64 / (120.0 * 1_000.0);
+            eprintln!(
+                "Flare Masked HeteroSplit Midpoint Deferral A/B [{label}]: deferred={h_deferred}/120 ({h_pct:.1}%), midpoint_causal=120->{h_midpoint}, midpoint_causal_cpu={h_base_us:.1}->{h_new_us:.1} us/wave, regime_fallbacks={h_fallbacks}, recovered_wave={h_recovered:?}"
+            );
+            assert!(
+                h_deferred >= 100,
+                "[{label}] expected >=100/120 deferred masked HeteroSplit waves, got {h_deferred}"
+            );
+            assert!(
+                h_fallbacks <= 1,
+                "[{label}] expected <=1 regime fallback on wave-60 shift, got {h_fallbacks}"
+            );
+            assert!(
+                h_recovered.is_some_and(|w| w <= 61),
+                "[{label}] expected 1-wave recovery at wave 60 or 61, got {h_recovered:?}"
             );
         }
     }
