@@ -1241,7 +1241,11 @@ pub(super) fn plan_prefix_cache_overhead(
             if data_parallel_shared { 1 } else { rank_count },
             &layout,
             crate::offload::PrepareInputs {
-                max_active: active,
+                max_active: if data_parallel_shared {
+                    active.saturating_mul(rank_count.max(1))
+                } else {
+                    active
+                },
                 input_staging: staging,
                 shard,
                 integrated,
@@ -3355,11 +3359,33 @@ mod tests {
             |_| Ok(256 << 30),
         )
         .unwrap();
+        let single_rank_disk = plan_prefix_cache_overhead(
+            &with_disk,
+            &geometry[..1],
+            1,
+            false,
+            64,
+            0,
+            0,
+            None,
+            false,
+            NonZeroU64::new(2048),
+            2048,
+            |_| Ok(256 << 30),
+        )
+        .unwrap();
         // With disk enabled, shared DP-EP sizes intake slots against the 1-rank record layout
-        // rather than a 4-rank TP record layout.
+        // scaled by fleet concurrency (`rank_count * active`), which exceeds a single-rank store's
+        // intake while remaining strictly below a 4-rank TP record layout's intake.
+        assert!(
+            dp_ep_disk.tier_host > single_rank_disk.tier_host,
+            "expected shared DP-EP fleet disk intake > single-rank intake: dp_ep={} single={}",
+            dp_ep_disk.tier_host,
+            single_rank_disk.tier_host,
+        );
         assert!(
             dp_ep_disk.tier_host < tp_disk.tier_host,
-            "expected shared DP-EP 1-rank disk intake < 4-rank TP intake: dp_ep={} tp={}",
+            "expected shared DP-EP 1-rank fleet disk intake < 4-rank TP intake: dp_ep={} tp={}",
             dp_ep_disk.tier_host,
             tp_disk.tier_host,
         );

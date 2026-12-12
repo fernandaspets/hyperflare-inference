@@ -788,14 +788,7 @@ fn prepare_inner(
         rank.placement = options.compression;
     }
     if data_parallel_shared {
-        for (idx, rank) in geometry.iter().enumerate().skip(1) {
-            if !rank.same_layout(&geometry[0]) {
-                return Err(format!(
-                    "shared DP-EP host prefix store requires identical rank cache layouts; rank {idx} differs from rank 0"
-                )
-                .into());
-            }
-        }
+        validate_shared_dp_ep_geometry(&geometry)?;
     }
     let record_geometry: &[CacheGeometry] = if data_parallel_shared {
         &geometry[..1]
@@ -849,9 +842,18 @@ fn prepare_inner(
         disk_limit: Some(disk_limit),
         ..options.clone()
     };
-    let sized_concurrency = if integrated { 1 } else { max_active };
+    let fleet_max_active = if data_parallel_shared {
+        max_active.saturating_mul(contexts.len().max(1))
+    } else {
+        max_active
+    };
+    let effective_inputs = PrepareInputs {
+        max_active: fleet_max_active,
+        ..inputs
+    };
+    let sized_concurrency = if integrated { 1 } else { fleet_max_active };
     let required_intake = if directory.is_some() {
-        target_intake_slots(&layout, max_active, integrated)
+        target_intake_slots(&layout, fleet_max_active, integrated)
     } else {
         0
     };
@@ -876,7 +878,7 @@ fn prepare_inner(
                 contexts.len()
             },
             &layout,
-            inputs,
+            effective_inputs,
             local_pages,
             host_budget,
         )?;
@@ -1425,5 +1427,122 @@ impl Startup {
         self.shared.take();
         self.per_rank.clear();
         self.pool.take();
+    }
+}
+
+/// Validates that every rank sharing one portable single-host DP-EP prefix store
+/// declares identical cache layout, page capacity, and state-row capacity so
+/// startup fails closed rather than rejecting an out-of-range page/row id mid-serve.
+fn validate_shared_dp_ep_geometry(geometry: &[CacheGeometry]) -> Result<()> {
+    let Some(first) = geometry.first() else {
+        return Err("shared DP-EP host prefix store requires at least one rank geometry".into());
+    };
+    for (idx, rank) in geometry.iter().enumerate().skip(1) {
+        if !rank.same_layout(first) {
+            return Err(format!(
+                "shared DP-EP host prefix store requires identical rank cache layouts; rank {idx} differs from rank 0"
+            )
+            .into());
+        }
+        if rank.page_capacity != first.page_capacity || rank.row_capacity != first.row_capacity {
+            return Err(format!(
+                "shared DP-EP host prefix store requires identical rank cache capacities; rank {idx} has ({} pages, {} rows) while rank 0 has ({} pages, {} rows)",
+                rank.page_capacity, rank.row_capacity, first.page_capacity, first.row_capacity
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod shared_dp_ep_parity_tests {
+    use super::*;
+
+    #[test]
+    fn shared_dp_ep_geometry_rejects_page_or_row_capacity_mismatch() {
+        let base = crate::testing::geometry(64, &[("kv", 32 << 20)], 8 << 20);
+        validate_shared_dp_ep_geometry(&[base.clone(), base.clone()]).unwrap();
+
+        let mut fewer_pages = base.clone();
+        fewer_pages.page_capacity = base.page_capacity - 1;
+        let err = validate_shared_dp_ep_geometry(&[base.clone(), fewer_pages]).unwrap_err();
+        assert!(
+            err.to_string().contains("identical rank cache capacities"),
+            "unexpected error: {err}"
+        );
+
+        let mut fewer_rows = base.clone();
+        fewer_rows.row_capacity = base.row_capacity - 1;
+        let err = validate_shared_dp_ep_geometry(&[base, fewer_rows]).unwrap_err();
+        assert!(
+            err.to_string().contains("identical rank cache capacities"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn prepare_shared_dp_ep_scales_disk_intake_with_world_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "selene-shared-dp-ep-intake-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let geom = crate::testing::geometry(64, &[("kv", 4 << 20)], 1 << 20);
+        let options = PrefixCacheOffload {
+            memory_bytes: Some(0),
+            disk: Some(dir.clone()),
+            disk_limit: Some(64 << 20),
+            ..Default::default()
+        };
+        let inputs = PrepareInputs {
+            max_active: 8,
+            input_staging: 0,
+            shard: None,
+            integrated: false,
+            max_sequence_pages: None,
+        };
+        let single = prepare_shared_dp_ep_with_scan_progress(
+            &options,
+            [0x55; 32],
+            vec![geom.clone()],
+            vec![(1, 0)],
+            inputs,
+            None,
+            &crate::testing::IdentityRegistrar,
+            |_| {},
+            None,
+        )
+        .unwrap();
+        let single_prep = match single {
+            Preparation::Store(p) => p,
+            Preparation::None(note) => panic!("expected Store, got None({note})"),
+        };
+        let layout = Layout::new(&single_prep.geometry[..1]).unwrap();
+        assert_eq!(single_prep.required_intake, intake_slots(&layout, 8));
+        assert_eq!(single_prep.sized_concurrency, 8);
+        drop(single_prep);
+
+        let four = prepare_shared_dp_ep_with_scan_progress(
+            &options,
+            [0x55; 32],
+            vec![geom; 4],
+            vec![(1, 0), (2, 1), (3, 2), (4, 3)],
+            inputs,
+            None,
+            &crate::testing::IdentityRegistrar,
+            |_| {},
+            None,
+        )
+        .unwrap();
+        let four_prep = match four {
+            Preparation::Store(p) => p,
+            Preparation::None(note) => panic!("expected Store, got None({note})"),
+        };
+        assert_eq!(four_prep.required_intake, intake_slots(&layout, 32));
+        assert_eq!(four_prep.sized_concurrency, 32);
+        drop(four_prep);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
