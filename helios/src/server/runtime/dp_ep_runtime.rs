@@ -2978,6 +2978,17 @@ fn best_speculative_graph_family(
 /// inside `ep_hetero_recv_tokens`.
 const WIDE_JOINER_PREFILL_CHUNK_CAP: usize = 2048;
 
+/// Minimum queued `EncoderOnly` prefill lanes on a rank at which continuous cold-arrival
+/// churn lifts [`WIDE_JOINER_PREFILL_CHUNK_CAP`] back to `prefill_chunk_size`.
+///
+/// `EncoderOnly` chunks cannot overlap sibling decoders in `HeteroSplit`
+/// (`dp_ep::try_decide_hetero_prefill_wave` pass 2 is `FullMainOnly`-only). Keeping a
+/// single sporadic `EncoderOnly` joiner capped at 2,048 tokens protects low-concurrency
+/// decode inter-token latency, whereas lifting the cap once two or more `EncoderOnly`
+/// lanes queue on a rank doubles per-wave `EncoderOnly` token throughput under sustained
+/// churn without relaxing the `FullMainOnly` cap used for `HeteroSplit` overlap.
+const WIDE_ENCODER_BACKLOG_UNCAP_LANES: usize = 2;
+
 #[derive(Clone, Copy, Debug)]
 struct PackedPrefillCandidateScore {
     graph_index: usize,
@@ -3546,11 +3557,16 @@ fn select_wide_prefill_for_class(
 ) -> Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> {
     worker.scheduler.with_checkpoint_planning_scope(|| {
         // Apply `WIDE_JOINER_PREFILL_CHUNK_CAP` when active decoders match or exceed
-        // queued prefill lanes (steady-state serving & continuous churn), protecting decode
-        // ITL; lift the cap to full `prefill_chunk_size` when queued prefills strictly
-        // outnumber decoders during a cold arrival storm.
+        // queued prefill lanes, protecting decode ITL and preserving `ep_hetero_recv_tokens`
+        // headroom for `HeteroSplit` overlap. Lift the cap to full `prefill_chunk_size`
+        // when queued prefills outnumber decoders (cold arrival storm) or when >= 2
+        // `EncoderOnly` lanes queue on this rank (continuous cold churn, where `EncoderOnly`
+        // cannot overlap sibling decoders anyway).
+        let encoder_backlog = class == crate::execution::CollectiveClass::EncoderOnly
+            && summary.ready_encoder_prefill_lanes >= WIDE_ENCODER_BACKLOG_UNCAP_LANES;
         let joiner_active = summary.ready_decode_lanes > 0
-            && summary.ready_decode_lanes >= summary.ready_prefill_lanes;
+            && summary.ready_decode_lanes >= summary.ready_prefill_lanes
+            && !encoder_backlog;
         let joiner_cap = if joiner_active {
             worker
                 .config
@@ -11566,6 +11582,244 @@ mod tests {
             "live work_tokens (256) exceeding joiner_cap (128) must still pick 4x128"
         );
         assert_eq!(long_prop.work_tokens, 128);
+    }
+
+    #[test]
+    fn encoder_only_backlog_lifts_joiner_chunk_cap_while_preserving_full_main_cap() {
+        let (mut config, mut manifest, frontend) = dp_ep_test_config_and_manifest();
+        config.prepared_sequence_tokens = 16_384;
+        config.limits.request_slots = 16;
+        config.limits.max_active = 16;
+        config.limits.max_sequence_tokens = 16_384;
+        config.limits.prefill_chunk_size = 4_096;
+        config.limits.pages = 4_096;
+        config.limits.snapshots = 32;
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 12_288,
+            ep_max_local_tokens: 4_096,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+
+        let base_pf = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+            .expect("single-lane prefill fixture")
+            .clone();
+        let base_pf_sem = config
+            .contract
+            .graphs
+            .iter()
+            .find(|g| g.graph == base_pf.name)
+            .expect("single-lane prefill contract")
+            .clone();
+
+        manifest.graphs.retain(|g| !g.kind.is_prefill());
+        config
+            .contract
+            .graphs
+            .retain(|g| manifest.graphs.iter().any(|mg| mg.name == g.graph));
+
+        for cap in [256usize, 512, 1024, 2048, 4096] {
+            for (kind, name) in [
+                (GraphKind::Prefill, format!("prefill{cap}")),
+                (GraphKind::TerminalPrefill, format!("terminal_prefill{cap}")),
+            ] {
+                let mut g = base_pf.clone();
+                g.name = name.clone();
+                g.kind = kind;
+                g.batch_capacity = 1;
+                g.token_capacity = cap;
+                g.packed_token_capacity = 0;
+                g.estimated_duration_ns = (cap as u64) * 50_000;
+                manifest.graphs.push(g);
+                let mut cg = base_pf_sem.clone();
+                cg.graph = name;
+                config.contract.graphs.push(cg);
+            }
+        }
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let idx_enc_2048 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "prefill2048")
+            .unwrap();
+        let idx_enc_4096 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "prefill4096")
+            .unwrap();
+        let idx_term_2048 = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "terminal_prefill2048")
+            .unwrap();
+
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+        let router = Arc::new(DpRouter::new(4, config.limits.max_active));
+        let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 64);
+
+        let mut gens = Vec::new();
+        let mut fence = 1u64;
+        let mut seed = 1u32;
+        let admit_and_init = |worker: &mut Worker<'_>,
+                              tx: &mpsc::SyncSender<Vec<Incoming>>,
+                              router: &Arc<DpRouter>,
+                              metrics: &Arc<super::super::super::metrics::Metrics>,
+                              gens: &mut Vec<crate::server::runtime::Generation>,
+                              fence: &mut u64,
+                              seed: &mut u32,
+                              prompt_len: usize| {
+            let s = *seed;
+            *seed += 1;
+            let prompt: Vec<u32> = (0..prompt_len as u32)
+                .map(|k| 10 + ((s * 31 + k) % 240))
+                .collect();
+            let p = plain_prompt(prompt, 16, None);
+            let (_, guard) = router.route(&p.tokens);
+            let (inc, gen_rx) = make_incoming(p, metrics.clone(), guard);
+            gens.push(gen_rx);
+            tx.send(vec![inc]).unwrap();
+            let _ = worker.admit().unwrap();
+            while let Some(init_plan) = worker.scheduler.plan_rank_local() {
+                let f = *fence;
+                *fence += 1;
+                worker
+                    .scheduler
+                    .commit(&init_plan, crate::cache::Fence(f))
+                    .unwrap();
+                let mut records =
+                    vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+                for lane in &init_plan.lanes {
+                    let req = worker.scheduler.request(lane.request).unwrap();
+                    records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: f as i64,
+                        consumed_tokens: req.consumed_tokens as i64,
+                        generated_tokens: req.generated_tokens as i64,
+                        token_id: -1,
+                        status: 1,
+                        ..Default::default()
+                    };
+                }
+                let mut timing = crate::execution::ExecutionTiming::default();
+                timing.gpu_ns[0] = Some(100_000);
+                worker
+                    .scheduler
+                    .complete(crate::cache::Fence(f), &records, timing)
+                    .unwrap();
+            }
+        };
+
+        // 1. Advance 4 short prompts into active decode so ready_decode_lanes == 4.
+        for _ in 0..4 {
+            admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut seed, 200);
+            let plan = worker
+                .scheduler
+                .plan_single_prefill_for_proposal(GraphKind::TerminalPrefill, 256)
+                .expect("short terminal prefill")
+                .into_scheduled_plan(&worker.scheduler);
+            let f = fence;
+            fence += 1;
+            worker
+                .scheduler
+                .commit(&plan, crate::cache::Fence(f))
+                .unwrap();
+            let mut records =
+                vec![crate::execution::CompletionRecord::default(); config.limits.request_slots];
+            for lane in &plan.lanes {
+                records[lane.request.slot as usize] = crate::execution::CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: f as i64,
+                    consumed_tokens: (lane.start_position as usize + lane.tokens) as i64,
+                    generated_tokens: 1,
+                    token_id: 7,
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            let mut timing = crate::execution::ExecutionTiming::default();
+            timing.gpu_ns[0] = Some(10_000_000);
+            worker
+                .scheduler
+                .complete(crate::cache::Fence(f), &records, timing)
+                .unwrap();
+        }
+
+        // 2. Single sporadic EncoderOnly joiner while 4 lanes decode (4 >= 1): stays capped at 2,048.
+        admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut seed, 8_192);
+        let summary_one = worker.scheduler.dp_ep_ready_summary();
+        assert_eq!(summary_one.ready_decode_lanes, 4);
+        assert_eq!(summary_one.ready_encoder_prefill_lanes, 1);
+        let (one_enc, _) = select_wide_prefill_for_class(
+            &worker,
+            &catalog,
+            summary_one,
+            crate::execution::CollectiveClass::EncoderOnly,
+        )
+        .expect("single joiner encoder proposal");
+        assert_eq!(
+            one_enc.graph_index, idx_enc_2048,
+            "lone EncoderOnly joiner must stay capped at 2048 to protect decode ITL"
+        );
+        assert_eq!(one_enc.work_tokens, 2_048);
+
+        // 3. Second EncoderOnly lane queues under continuous churn (4 decoders >= 2 prefills):
+        //    EncoderOnly lifts to 4,096 while FullMainOnly stays capped at 2,048 for HeteroSplit.
+        admit_and_init(&mut worker, &tx, &router, &metrics, &mut gens, &mut fence, &mut seed, 8_192);
+        let summary_two = worker.scheduler.dp_ep_ready_summary();
+        assert_eq!(summary_two.ready_decode_lanes, 4);
+        assert_eq!(summary_two.ready_encoder_prefill_lanes, 2);
+        let (two_enc, _) = select_wide_prefill_for_class(
+            &worker,
+            &catalog,
+            summary_two,
+            crate::execution::CollectiveClass::EncoderOnly,
+        )
+        .expect("backlog encoder proposal");
+        assert_eq!(
+            two_enc.graph_index, idx_enc_4096,
+            "queued EncoderOnly backlog (>= 2 lanes) must lift cap to prefill4096"
+        );
+        assert_eq!(two_enc.work_tokens, 4_096);
+
+        let (two_fm, _) = select_wide_prefill_for_class(
+            &worker,
+            &catalog,
+            summary_two,
+            crate::execution::CollectiveClass::FullMainOnly,
+        )
+        .expect("full-main proposal under encoder backlog");
+        assert_eq!(
+            two_fm.graph_index, idx_term_2048,
+            "FullMainOnly must keep the 2048 joiner cap while decoders outnumber prefills"
+        );
+        assert_eq!(two_fm.work_tokens, 2_048);
+
+        // 4. Pure cold ramp (0 active decoders, 1 long 8,192-token prompt): EncoderOnly uses 4,096.
+        let mut cold_summary = summary_one;
+        cold_summary.ready_decode_lanes = 0;
+        let (cold_enc, _) = select_wide_prefill_for_class(
+            &worker,
+            &catalog,
+            cold_summary,
+            crate::execution::CollectiveClass::EncoderOnly,
+        )
+        .expect("cold ramp encoder proposal");
+        assert_eq!(cold_enc.graph_index, idx_enc_4096);
+        assert_eq!(cold_enc.work_tokens, 4_096);
     }
 
     #[test]
