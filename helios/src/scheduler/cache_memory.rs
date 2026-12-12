@@ -1104,6 +1104,7 @@ fn select_from_candidates_with_prefix(
 #[derive(Clone, Debug, Default)]
 pub(super) struct SnapshotAliasIndex {
     pub(super) ranges_disjoint: bool,
+    pub(super) max_alias_pages: usize,
     page_offsets: Vec<u32>,
     page_snaps: Vec<u32>,
     overlap_offsets: Vec<u32>,
@@ -1118,11 +1119,13 @@ impl SnapshotAliasIndex {
             return Self::default();
         }
         let ranges_disjoint = ranges_are_disjoint(ranges);
+        let max_alias_pages = ranges.iter().map(|r| r.len()).max().unwrap_or(0);
         let total_span: usize = ranges.iter().map(|r| r.len()).sum();
         let max_page_csr = num_pages.saturating_mul(8).max(4096);
         if total_span > max_page_csr {
             return Self {
                 ranges_disjoint,
+                max_alias_pages,
                 ..Self::default()
             };
         }
@@ -1220,6 +1223,7 @@ impl SnapshotAliasIndex {
 
         Self {
             ranges_disjoint,
+            max_alias_pages,
             page_offsets,
             page_snaps,
             overlap_offsets,
