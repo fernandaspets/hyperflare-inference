@@ -6,6 +6,8 @@
 
 //! Resolve prepared value bindings once and pack bounded host uploads for each submission.
 
+use std::collections::{BTreeMap, HashMap};
+
 use crate::{
     Result,
     execution::{
@@ -149,14 +151,76 @@ pub struct PackedGrammarRow<'a> {
     pub mask: &'a [i32],
 }
 
+/// Per-buffer index of disjoint cached unconstrained grammar-mask byte spans `[offset, offset+len)`,
+/// providing O(log N) lookup and overlap eviction without O(N^2) per-lane string scans.
+#[derive(Default)]
+struct UnconstrainedMaskCache {
+    buffers: HashMap<String, BTreeMap<usize, usize>>,
+}
+
+impl UnconstrainedMaskCache {
+    #[inline]
+    fn clear(&mut self) {
+        self.buffers.clear();
+    }
+
+    #[inline]
+    fn retain_buffers(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.buffers.retain(|name, _| keep(name.as_str()));
+    }
+
+    #[inline]
+    fn contains_exact(&self, buffer: &str, offset: usize, bytes: usize) -> bool {
+        self.buffers
+            .get(buffer)
+            .and_then(|spans| spans.get(&offset))
+            .is_some_and(|&cached_bytes| cached_bytes == bytes)
+    }
+
+    /// Removes every cached span `[off, off + len)` in `buffer` overlapping `[write_offset, write_end)`.
+    /// Because stored spans within each buffer are maintained pairwise disjoint, at most one span
+    /// starting before `write_offset` can overlap it.
+    fn evict_overlapping(&mut self, buffer: &str, write_offset: usize, write_end: usize) {
+        let Some(spans) = self.buffers.get_mut(buffer) else {
+            return;
+        };
+        if let Some((&prev_off, &prev_len)) = spans.range(..write_offset).next_back()
+            && prev_off.saturating_add(prev_len) > write_offset
+        {
+            spans.remove(&prev_off);
+        }
+        let mut to_remove = Vec::new();
+        for (&off, _) in spans.range(write_offset..write_end) {
+            to_remove.push(off);
+        }
+        for off in to_remove {
+            spans.remove(&off);
+        }
+    }
+
+    /// Records an unconstrained span `[offset, offset + bytes)` after evicting any overlapping span
+    /// so the disjointness invariant always holds.
+    fn insert(&mut self, buffer: &str, offset: usize, bytes: usize) {
+        let end = offset.saturating_add(bytes);
+        if self.buffers.contains_key(buffer) {
+            self.evict_overlapping(buffer, offset, end);
+            self.buffers.get_mut(buffer).unwrap().insert(offset, bytes);
+        } else {
+            let mut spans = BTreeMap::new();
+            spans.insert(offset, bytes);
+            self.buffers.insert(buffer.to_owned(), spans);
+        }
+    }
+}
+
 pub struct Inputs {
     contract: BoundContract,
     staging: UploadBatch,
     pages: Vec<Vec<(u64, usize)>>,
     lookahead: Vec<(usize, usize)>,
     samples: Vec<i32>,
-    /// Grammar-mask byte ranges (buffer, offset, length) that already hold an unconstrained mask.
-    unconstrained_masks: Vec<(String, usize, usize)>,
+    /// Grammar-mask byte ranges per buffer that already hold an unconstrained mask.
+    unconstrained_masks: UnconstrainedMaskCache,
     /// Rows of `packed_grammar_mask` known to hold neutral all-ones (`0xff`) on device.
     packed_grammar_neutral: Vec<bool>,
     packed_grammar_written: Vec<bool>,
@@ -469,7 +533,7 @@ impl Inputs {
             ],
             lookahead: vec![(0, 0); request_capacity],
             samples: Vec::with_capacity(request_capacity),
-            unconstrained_masks: Vec::new(),
+            unconstrained_masks: UnconstrainedMaskCache::default(),
             packed_grammar_neutral,
             packed_grammar_written: vec![false; packed_grammar_capacity],
             zero_live_templates: (0..graph_count).map(|_| None).collect(),
@@ -568,8 +632,12 @@ impl Inputs {
         // Only retain cached bytes while this graph treats the same registered
         // buffer as a read-only mask input. Other bindings, graph state writes,
         // and graphs without that input may replace its contents.
-        self.unconstrained_masks.retain(|(name, _, _)|
-            graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
+        self.unconstrained_masks.retain_buffers(|name| {
+            graph
+                .inputs
+                .iter()
+                .any(|input| input.cache_mask && input.binding.buffer == name)
+        });
         for input in &graph.inputs {
             match input.binding.source {
                 ValueSource::RequestSlot => {
@@ -697,11 +765,11 @@ impl Inputs {
             return Err("zero-live staging does not support scored prefill graphs".into());
         }
         self.staging.clear();
-        self.unconstrained_masks.retain(|(name, _, _)| {
+        self.unconstrained_masks.retain_buffers(|name| {
             graph
                 .inputs
                 .iter()
-                .any(|input| input.cache_mask && input.binding.buffer == *name)
+                .any(|input| input.cache_mask && input.binding.buffer == name)
         });
         let request_capacity = config.limits.request_capacity();
         if let Some((cached_capacity, template)) = self.zero_live_templates[graph_index].as_ref()
@@ -842,8 +910,12 @@ impl Inputs {
         // Only retain cached bytes while this graph treats the same registered
         // buffer as a read-only mask input. Other bindings, graph state writes,
         // and graphs without that input may replace its contents.
-        self.unconstrained_masks.retain(|(name, _, _)|
-            graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
+        self.unconstrained_masks.retain_buffers(|name| {
+            graph
+                .inputs
+                .iter()
+                .any(|input| input.cache_mask && input.binding.buffer == name)
+        });
         let lanes = step.lanes.len();
         if self.lookahead.len() < lanes {
             self.lookahead.resize(lanes, (0, 0));
@@ -1055,29 +1127,29 @@ impl Inputs {
                     let write_end = write_offset + write_bytes;
                     if let Some(mask) = mask {
                         // Evict only cached unconstrained spans overlapping this written range.
-                        self.unconstrained_masks.retain(|(name, offset, bytes)| {
-                            *name != binding.buffer
-                                || *offset + *bytes <= write_offset
-                                || write_end <= *offset
-                        });
+                        self.unconstrained_masks.evict_overlapping(
+                            &binding.buffer,
+                            write_offset,
+                            write_end,
+                        );
                         self.staging
                             .put_i32_slice(&binding.buffer, write_offset, mask);
                     } else if !input.cache_mask
-                        || !self.unconstrained_masks.iter().any(|(name, offset, bytes)| {
-                            *name == binding.buffer
-                                && *offset == write_offset
-                                && *bytes == write_bytes
-                        })
+                        || !self.unconstrained_masks.contains_exact(
+                            &binding.buffer,
+                            write_offset,
+                            write_bytes,
+                        )
                     {
                         // Cache only rows whose graph contract preserves the uploaded mask.
                         self.staging
                             .put_fill(&binding.buffer, write_offset, 0xff, write_bytes);
                         if input.cache_mask {
-                            self.unconstrained_masks.push((
-                                binding.buffer.clone(),
+                            self.unconstrained_masks.insert(
+                                &binding.buffer,
                                 write_offset,
                                 write_bytes,
-                            ));
+                            );
                         }
                     }
                     continue;
@@ -1440,5 +1512,54 @@ fn write_integers_offset(
         Dtype::Int64 => staging.try_put_i64_offset(&input.binding.buffer, byte_offset, values, value_offset),
         Dtype::Int32 => staging.try_put_i32_from_i64(&input.binding.buffer, byte_offset, values, value_offset),
         _ => Err("integer source requires an integer input buffer".into()),
+    }
+}
+
+#[cfg(test)]
+mod unconstrained_mask_cache_tests {
+    use super::UnconstrainedMaskCache;
+
+    #[test]
+    fn unconstrained_mask_cache_tracks_exact_hits_overlap_eviction_and_buffer_retention() {
+        let mut cache = UnconstrainedMaskCache::default();
+        // Populate 256 disjoint C1024-width slots (16 KiB stride) on two buffers.
+        let stride = 16_384;
+        for slot in 0..256 {
+            cache.insert("sampling_grammar_mask", slot * stride, stride);
+        }
+        cache.insert("aux_mask", 0, 4096);
+        assert!(cache.contains_exact("sampling_grammar_mask", 0, stride));
+        assert!(cache.contains_exact("sampling_grammar_mask", 255 * stride, stride));
+        assert!(!cache.contains_exact("sampling_grammar_mask", 0, stride / 2));
+
+        // Partial overlap across the boundary of slots 3 and 4 evicts both and leaves 2 and 5 intact.
+        cache.evict_overlapping(
+            "sampling_grammar_mask",
+            3 * stride + 100,
+            4 * stride + 100,
+        );
+        assert!(cache.contains_exact("sampling_grammar_mask", 2 * stride, stride));
+        assert!(!cache.contains_exact("sampling_grammar_mask", 3 * stride, stride));
+        assert!(!cache.contains_exact("sampling_grammar_mask", 4 * stride, stride));
+        assert!(cache.contains_exact("sampling_grammar_mask", 5 * stride, stride));
+
+        // Inserting a wider overlapping span preserves disjointness by evicting covered spans.
+        cache.insert("sampling_grammar_mask", 10 * stride, 2 * stride);
+        assert!(cache.contains_exact("sampling_grammar_mask", 10 * stride, 2 * stride));
+        assert!(!cache.contains_exact("sampling_grammar_mask", 11 * stride, stride));
+        cache.evict_overlapping(
+            "sampling_grammar_mask",
+            11 * stride + 8,
+            11 * stride + 16,
+        );
+        assert!(!cache.contains_exact("sampling_grammar_mask", 10 * stride, 2 * stride));
+
+        // Buffer retention drops only non-retained buffers.
+        cache.retain_buffers(|name| name == "sampling_grammar_mask");
+        assert!(cache.contains_exact("sampling_grammar_mask", 0, stride));
+        assert!(!cache.contains_exact("aux_mask", 0, 4096));
+
+        cache.clear();
+        assert!(!cache.contains_exact("sampling_grammar_mask", 0, stride));
     }
 }

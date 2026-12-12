@@ -183,7 +183,10 @@ pub const BATCH_BYTES: usize = 16 << 20;
 pub const BATCH_ENTRIES: usize = 4096;
 
 struct Driver {
+    #[cfg(not(test))]
     _library: Library,
+    #[cfg(test)]
+    _library: Option<Library>,
     get_context: GetContext,
     set_context: SetContext,
     get_device: GetDevice,
@@ -333,7 +336,10 @@ impl Driver {
                 memset_d8: symbol!("cuMemsetD8Async"),
                 copy_dtod: symbol!("cuMemcpyDtoDAsync_v2"),
                 copy_async: symbol!("cuMemcpyAsync"),
+                #[cfg(not(test))]
                 _library: library,
+                #[cfg(test)]
+                _library: Some(library),
             }))
         }
     }
@@ -1456,19 +1462,34 @@ pub(crate) struct Event {
     handle: usize,
 }
 
+/// Convert a `cuEventElapsedTime` millisecond reading into positive nanoseconds.
+///
+/// Returns `None` when the sample is non-finite, non-positive, rounds to zero,
+/// or exceeds `u64` nanosecond range so callers omit the timing sample instead
+/// of poisoning execution.
+pub(crate) fn elapsed_millis_to_ns(millis: f32) -> Option<u64> {
+    if !millis.is_finite() || millis <= 0.0 {
+        return None;
+    }
+    let nanos = (f64::from(millis) * 1_000_000.0).round();
+    if !nanos.is_finite() || nanos < 1.0 || nanos >= u64::MAX as f64 {
+        return None;
+    }
+    Some(nanos as u64)
+}
+
 impl Event {
-    pub(crate) fn elapsed_ns(&self, start: &Event) -> Result<u64> {
+    /// Elapsed GPU time from `start` to `self` in nanoseconds.
+    ///
+    /// Propagates CUDA driver errors from `cuEventElapsedTime`; returns `Ok(None)`
+    /// when the driver succeeds with a non-finite, non-positive, sub-nanosecond,
+    /// or out-of-range duration sample.
+    pub(crate) fn elapsed_ns(&self, start: &Event) -> Result<Option<u64>> {
         let mut millis = 0.0;
         self.driver.check("cuEventElapsedTime", unsafe {
             (self.driver.event_elapsed)(&mut millis, start.handle as Handle, self.handle as Handle)
         })?;
-        if !millis.is_finite() || millis <= 0.0 {
-            return Err(Error::execution(
-                ExecutionError::Completion,
-                "invalid speculative CUDA event duration",
-            ));
-        }
-        Ok((f64::from(millis) * 1_000_000.0).round() as u64)
+        Ok(elapsed_millis_to_ns(millis))
     }
 
     /// Block the calling thread until the event's work completes. The thread
@@ -1569,8 +1590,461 @@ impl Drop for Stream {
 }
 
 #[cfg(test)]
+pub(crate) mod test_driver {
+    use super::*;
+    use std::{
+        alloc::{Layout, alloc_zeroed, dealloc},
+        cell::RefCell,
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+
+    type LaunchHook = Box<dyn FnMut(usize)>;
+
+    struct State {
+        integrated: bool,
+        next_handle: usize,
+        event_elapsed: std::result::Result<f32, c_int>,
+        on_launch: Option<LaunchHook>,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            Self {
+                integrated: false,
+                next_handle: 1,
+                event_elapsed: Ok(1.0),
+                on_launch: None,
+            }
+        }
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    fn allocations() -> &'static Mutex<HashMap<usize, Layout>> {
+        static ALLOCATIONS: OnceLock<Mutex<HashMap<usize, Layout>>> = OnceLock::new();
+        ALLOCATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Thread-scoped synthetic CUDA driver state for off-card `Event` and `GraphExecutor` tests.
+    pub(crate) struct Scope {
+        _private: (),
+    }
+
+    impl Scope {
+        pub(crate) fn new(integrated: bool) -> Self {
+            STATE.with(|state| {
+                *state.borrow_mut() = State {
+                    integrated,
+                    ..State::default()
+                };
+            });
+            Self { _private: () }
+        }
+
+        pub(crate) fn set_elapsed_ms(&self, millis: f32) {
+            STATE.with(|state| state.borrow_mut().event_elapsed = Ok(millis));
+        }
+
+        pub(crate) fn set_elapsed_error(&self, code: c_int) {
+            STATE.with(|state| state.borrow_mut().event_elapsed = Err(code));
+        }
+
+        pub(crate) fn set_launch_hook(&self, hook: impl FnMut(usize) + 'static) {
+            STATE.with(|state| state.borrow_mut().on_launch = Some(Box::new(hook)));
+        }
+
+        pub(crate) fn stream(&self, context: usize) -> Stream {
+            let handle = STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                let handle = state.next_handle;
+                state.next_handle += 1;
+                handle
+            });
+            Stream {
+                driver: driver(),
+                context,
+                handle,
+                is_green_ctx: false,
+            }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            STATE.with(|state| {
+                *state.borrow_mut() = State::default();
+            });
+        }
+    }
+
+    unsafe extern "C" fn get_context(out: *mut Handle) -> c_int {
+        unsafe { *out = 0x1000 as Handle };
+        0
+    }
+    unsafe extern "C" fn set_context(_ctx: Handle) -> c_int {
+        0
+    }
+    unsafe extern "C" fn get_device(out: *mut c_int) -> c_int {
+        unsafe { *out = 0 };
+        0
+    }
+    unsafe extern "C" fn stream_create(out: *mut Handle, _flags: c_uint) -> c_int {
+        let handle = STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            let handle = state.next_handle;
+            state.next_handle += 1;
+            handle
+        });
+        unsafe { *out = handle as Handle };
+        0
+    }
+    unsafe extern "C" fn ok_handle(_handle: Handle) -> c_int {
+        0
+    }
+    unsafe extern "C" fn graph_launch(graph: Handle, _stream: Handle) -> c_int {
+        let mut hook = STATE.with(|state| state.borrow_mut().on_launch.take());
+        if let Some(callback) = hook.as_mut() {
+            callback(graph as usize);
+        }
+        STATE.with(|state| {
+            if state.borrow().on_launch.is_none() {
+                state.borrow_mut().on_launch = hook;
+            }
+        });
+        0
+    }
+    unsafe extern "C" fn error_name(code: c_int, out: *mut *const c_char) -> c_int {
+        let name = match code {
+            600 => c"CUDA_ERROR_NOT_READY",
+            719 => c"CUDA_ERROR_LAUNCH_FAILED",
+            _ => c"CUDA_ERROR_TEST",
+        };
+        unsafe { *out = name.as_ptr() };
+        0
+    }
+    unsafe extern "C" fn error_string(_code: c_int, out: *mut *const c_char) -> c_int {
+        unsafe { *out = c"simulated CUDA driver error".as_ptr() };
+        0
+    }
+    unsafe extern "C" fn host_alloc(out: *mut Handle, nbytes: usize, _flags: c_uint) -> c_int {
+        let layout = Layout::from_size_align(nbytes.max(1), 64).unwrap();
+        let ptr = unsafe { alloc_zeroed(layout) };
+        assert!(!ptr.is_null(), "test host allocation failed");
+        allocations().lock().unwrap().insert(ptr as usize, layout);
+        unsafe { *out = ptr.cast() };
+        0
+    }
+    unsafe extern "C" fn host_free(handle: Handle) -> c_int {
+        if let Some(layout) = allocations().lock().unwrap().remove(&(handle as usize)) {
+            unsafe { dealloc(handle.cast(), layout) };
+        }
+        0
+    }
+    unsafe extern "C" fn upload(
+        dst: u64,
+        src: *const c_void,
+        nbytes: usize,
+        _stream: Handle,
+    ) -> c_int {
+        if nbytes > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst as *mut u8, nbytes) };
+        }
+        0
+    }
+    unsafe extern "C" fn download(dst: Handle, src: u64, nbytes: usize, _stream: Handle) -> c_int {
+        if nbytes > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst.cast::<u8>(), nbytes) };
+        }
+        0
+    }
+    unsafe extern "C" fn download_2d(_copy: *const Copy2D, _stream: Handle) -> c_int {
+        unreachable!("unexpected cuMemcpy2DAsync_v2 in test driver")
+    }
+    unsafe extern "C" fn event_create(out: *mut Handle, _flags: c_uint) -> c_int {
+        let handle = STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            let handle = state.next_handle;
+            state.next_handle += 1;
+            handle
+        });
+        unsafe { *out = handle as Handle };
+        0
+    }
+    unsafe extern "C" fn event_record(_event: Handle, _stream: Handle) -> c_int {
+        0
+    }
+    unsafe extern "C" fn event_elapsed(out: *mut f32, _start: Handle, _end: Handle) -> c_int {
+        match STATE.with(|state| state.borrow().event_elapsed) {
+            Ok(millis) => {
+                unsafe { *out = millis };
+                0
+            }
+            Err(code) => code,
+        }
+    }
+    unsafe extern "C" fn stream_wait(_stream: Handle, _event: Handle, _flags: c_uint) -> c_int {
+        0
+    }
+    unsafe extern "C" fn wait_or_write_value(
+        _stream: Handle,
+        _addr: u64,
+        _value: u32,
+        _flags: c_uint,
+    ) -> c_int {
+        0
+    }
+    unsafe extern "C" fn host_pointer(out: *mut u64, handle: Handle, _flags: c_uint) -> c_int {
+        unsafe { *out = handle as u64 };
+        0
+    }
+    unsafe extern "C" fn pointer_attribute(
+        data: *mut c_void,
+        attribute: c_int,
+        _pointer: u64,
+    ) -> c_int {
+        if attribute == 2 {
+            // CU_MEMORYTYPE_DEVICE so Readback::new exercises the copy-stream readback path.
+            unsafe { *(data as *mut c_int) = 2 };
+            0
+        } else {
+            1
+        }
+    }
+    unsafe extern "C" fn stream_create_priority(
+        _out: *mut Handle,
+        _flags: c_uint,
+        _priority: c_int,
+    ) -> c_int {
+        unreachable!("unexpected cuStreamCreateWithPriority in test driver")
+    }
+    unsafe extern "C" fn priority_range(_least: *mut c_int, _greatest: *mut c_int) -> c_int {
+        unreachable!("unexpected cuCtxGetStreamPriorityRange in test driver")
+    }
+    unsafe extern "C" fn host_register(_ptr: Handle, _bytes: usize, _flags: c_uint) -> c_int {
+        unreachable!("unexpected cuMemHostRegister_v2 in test driver")
+    }
+    #[cfg(feature = "runtime-core")]
+    unsafe extern "C" fn device_uuid(_out: *mut [u8; 16], _device: c_int) -> c_int {
+        unreachable!("unexpected cuDeviceGetUuid in test driver")
+    }
+    unsafe extern "C" fn device_attribute(
+        out: *mut c_int,
+        attribute: c_int,
+        _device: c_int,
+    ) -> c_int {
+        let value = if attribute == ATTRIBUTE_INTEGRATED {
+            i32::from(STATE.with(|state| state.borrow().integrated))
+        } else {
+            0
+        };
+        unsafe { *out = value };
+        0
+    }
+    unsafe extern "C" fn address_reserve(
+        _ptr: *mut u64,
+        _size: usize,
+        _align: usize,
+        _addr: u64,
+        _flags: u64,
+    ) -> c_int {
+        unreachable!("unexpected cuMemAddressReserve in test driver")
+    }
+    unsafe extern "C" fn address_free(_ptr: u64, _size: usize) -> c_int {
+        unreachable!("unexpected cuMemAddressFree in test driver")
+    }
+    unsafe extern "C" fn memory_create(
+        _handle: *mut u64,
+        _size: usize,
+        _prop: *const AllocationProperties,
+        _flags: u64,
+    ) -> c_int {
+        unreachable!("unexpected cuMemCreate in test driver")
+    }
+    unsafe extern "C" fn memory_release(_handle: u64) -> c_int {
+        unreachable!("unexpected cuMemRelease in test driver")
+    }
+    unsafe extern "C" fn memory_map(
+        _ptr: u64,
+        _size: usize,
+        _offset: usize,
+        _handle: u64,
+        _flags: u64,
+    ) -> c_int {
+        unreachable!("unexpected cuMemMap in test driver")
+    }
+    unsafe extern "C" fn memory_unmap(_ptr: u64, _size: usize) -> c_int {
+        unreachable!("unexpected cuMemUnmap in test driver")
+    }
+    unsafe extern "C" fn memory_access(
+        _ptr: u64,
+        _size: usize,
+        _desc: *const AccessDescriptor,
+        _count: usize,
+    ) -> c_int {
+        unreachable!("unexpected cuMemSetAccess in test driver")
+    }
+    unsafe extern "C" fn granularity(
+        _out: *mut usize,
+        _prop: *const AllocationProperties,
+        _option: c_int,
+    ) -> c_int {
+        unreachable!("unexpected cuMemGetAllocationGranularity in test driver")
+    }
+    unsafe extern "C" fn module_load_data(_module: *mut Handle, _image: *const c_void) -> c_int {
+        unreachable!("unexpected cuModuleLoadData in test driver")
+    }
+    unsafe extern "C" fn module_get_function(
+        _func: *mut Handle,
+        _module: Handle,
+        _name: *const c_char,
+    ) -> c_int {
+        unreachable!("unexpected cuModuleGetFunction in test driver")
+    }
+    unsafe extern "C" fn func_set_attribute(_func: Handle, _attr: c_int, _value: c_int) -> c_int {
+        unreachable!("unexpected cuFuncSetAttribute in test driver")
+    }
+    unsafe extern "C" fn launch_kernel(
+        _f: Handle,
+        _gx: c_uint,
+        _gy: c_uint,
+        _gz: c_uint,
+        _bx: c_uint,
+        _by: c_uint,
+        _bz: c_uint,
+        _shared: c_uint,
+        _stream: Handle,
+        _params: *mut *mut c_void,
+        _extra: *mut *mut c_void,
+    ) -> c_int {
+        unreachable!("unexpected cuLaunchKernel in test driver")
+    }
+    unsafe extern "C" fn mem_alloc(_ptr: *mut u64, _size: usize) -> c_int {
+        unreachable!("unexpected cuMemAlloc_v2 in test driver")
+    }
+    unsafe extern "C" fn memset_d8(_dst: u64, _val: u8, _n: usize, _stream: Handle) -> c_int {
+        unreachable!("unexpected cuMemsetD8Async in test driver")
+    }
+    unsafe extern "C" fn copy_mem(dst: u64, src: u64, nbytes: usize, _stream: Handle) -> c_int {
+        if nbytes > 0 {
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, nbytes) };
+        }
+        0
+    }
+
+    fn driver() -> Arc<Driver> {
+        Arc::new(Driver {
+            _library: None,
+            get_context,
+            set_context,
+            get_device,
+            stream_create,
+            stream_synchronize: ok_handle,
+            stream_destroy: ok_handle,
+            graph_launch,
+            error_name,
+            error_string,
+            host_alloc,
+            host_free,
+            upload,
+            download,
+            download_2d,
+            event_create,
+            event_record,
+            event_elapsed,
+            event_query: ok_handle,
+            event_destroy: ok_handle,
+            stream_wait,
+            wait_value: wait_or_write_value,
+            write_value: wait_or_write_value,
+            host_pointer,
+            pointer_attribute,
+            stream_create_priority,
+            priority_range,
+            host_register,
+            host_unregister: ok_handle,
+            device_attribute,
+            #[cfg(target_os = "linux")]
+            device_pci_bus_id: None,
+            #[cfg(feature = "runtime-core")]
+            device_uuid,
+            event_synchronize: ok_handle,
+            memcpy_batch: None,
+            stream_get_green_ctx: None,
+            address_reserve,
+            address_free,
+            memory_create,
+            memory_release,
+            memory_map,
+            memory_unmap,
+            memory_access,
+            granularity,
+            module_load_data,
+            module_unload: ok_handle,
+            module_get_function,
+            func_set_attribute,
+            launch_kernel,
+            mem_alloc,
+            mem_free: memory_release,
+            memset_d8,
+            copy_dtod: copy_mem,
+            copy_async: copy_mem,
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elapsed_millis_conversion_omits_non_positive_non_finite_and_overflowing_samples() {
+        assert_eq!(elapsed_millis_to_ns(0.0), None);
+        assert_eq!(elapsed_millis_to_ns(-0.0), None);
+        assert_eq!(elapsed_millis_to_ns(-0.001), None);
+        assert_eq!(elapsed_millis_to_ns(f32::NAN), None);
+        assert_eq!(elapsed_millis_to_ns(f32::INFINITY), None);
+        assert_eq!(elapsed_millis_to_ns(f32::NEG_INFINITY), None);
+        assert_eq!(elapsed_millis_to_ns(1e-7), None);
+        assert_eq!(elapsed_millis_to_ns(f32::MAX), None);
+        assert_eq!(elapsed_millis_to_ns(1e-6), Some(1));
+        assert_eq!(elapsed_millis_to_ns(0.0005), Some(500));
+        assert_eq!(elapsed_millis_to_ns(1.25), Some(1_250_000));
+    }
+
+    #[test]
+    fn event_elapsed_ns_omits_bad_samples_and_propagates_driver_errors() {
+        let scope = test_driver::Scope::new(false);
+        let stream = scope.stream(0x1000);
+        let start = stream.event_with_timing(true).unwrap();
+        let end = stream.event_with_timing(true).unwrap();
+
+        for bad in [
+            0.0,
+            -0.0,
+            -0.25,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-7,
+            f32::MAX,
+        ] {
+            scope.set_elapsed_ms(bad);
+            assert_eq!(end.elapsed_ns(&start).unwrap(), None, "millis={bad:?}");
+        }
+
+        scope.set_elapsed_ms(2.5);
+        assert_eq!(end.elapsed_ns(&start).unwrap(), Some(2_500_000));
+
+        scope.set_elapsed_error(719);
+        let err = end.elapsed_ns(&start).unwrap_err();
+        assert!(
+            matches!(err, Error::Execution(ExecutionError::Driver(ref cuda)) if cuda.code == 719),
+            "expected driver error 719, got {err:?}"
+        );
+    }
 
     #[test]
     fn copy_attributes_match_the_driver_layout() {
