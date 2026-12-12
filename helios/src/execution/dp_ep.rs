@@ -67,6 +67,13 @@ const ROUTER_COLD_PREFILL_CHUNK_TOKENS: u64 = 2_048;
 /// Maximum within-bucket active-slot slack permitted when steering a heavy fresh cold
 /// arrival away from a rank already carrying deep in-flight uncached prefill work.
 const ROUTER_COLD_PREFILL_MAX_LOAD_SLACK: usize = 4;
+/// Quantization step (in active KV tokens) for dual-dimension decode load balancing
+/// (`active_seqs` + `active_kv_tokens`) so fresh cold arrivals spread long-context KV
+/// volume evenly across ranks without oscillating on small turn-length jitter.
+const ROUTER_KV_LEN_QUANTUM_TOKENS: u64 = 65_536;
+/// Maximum within-bucket active-slot slack permitted when steering fresh cold arrivals
+/// away from a rank under high/critical KV-pool pressure (`<20%` free) toward a healthier rank.
+const ROUTER_KV_PRESSURE_MAX_LOAD_SLACK: usize = 4;
 /// Maximum consecutive waves a ready prefill may be deferred behind decode.
 pub(crate) const MAX_PREFILL_WAIT_WAVES: usize = 2;
 /// Maximum consecutive waves ready decode may be deferred behind prefill.
@@ -1777,19 +1784,25 @@ impl PrefixDirectory {
     }
 
     #[inline]
-    fn evict_one(&mut self) {
+    fn evict_one(&mut self) -> bool {
         let victim = if self.tail[DIR_TIER_PROBATIONARY as usize] != DIR_NONE {
             self.tail[DIR_TIER_PROBATIONARY as usize]
         } else {
             self.tail[DIR_TIER_PROTECTED as usize]
         };
         if victim == DIR_NONE {
-            return;
+            debug_assert!(
+                self.index.is_empty(),
+                "PrefixDirectory tier lists empty with {} live index entries",
+                self.index.len()
+            );
+            return false;
         }
         self.unlink(victim);
         let key = self.slots[victim as usize].key;
         self.index.remove(&key);
         self.free_list.push(victim);
+        true
     }
 
     fn touch_or_insert(
@@ -1817,14 +1830,13 @@ impl PrefixDirectory {
             while self.tier_len[DIR_TIER_PROTECTED as usize] > protected_cap {
                 self.demote_protected_tail();
             }
-            while self.index.len() > max_entries {
-                self.evict_one();
-            }
             return;
         }
 
         while self.index.len() >= max_entries {
-            self.evict_one();
+            if !self.evict_one() {
+                break;
+            }
         }
         let mut ranks = RankMask::empty(world_size);
         match rank {
@@ -1920,6 +1932,12 @@ pub(crate) struct DpRouter {
     max_active_per_rank: usize,
     /// Sorted unique manifest-derived wide decode batch capacities (empty if unspecified).
     decode_batch_capacities: Vec<usize>,
+    /// Lock-free per-rank live KV telemetry (`free_kv_pages`, `total_kv_pages`,
+    /// `active_kv_tokens`). When `total_kv_pages == 0`, KV-pressure steering stays
+    /// neutral so callers without live telemetry preserve exact baseline routing.
+    rank_free_kv_pages: Vec<AtomicU64>,
+    rank_total_kv_pages: Vec<AtomicU64>,
+    rank_active_kv_tokens: Vec<AtomicU64>,
     state: Mutex<RouterState>,
 }
 
@@ -1968,6 +1986,9 @@ impl DpRouter {
             world_size,
             max_active_per_rank,
             decode_batch_capacities,
+            rank_free_kv_pages: (0..world_size).map(|_| AtomicU64::new(0)).collect(),
+            rank_total_kv_pages: (0..world_size).map(|_| AtomicU64::new(0)).collect(),
+            rank_active_kv_tokens: (0..world_size).map(|_| AtomicU64::new(0)).collect(),
             state: Mutex::new(RouterState {
                 loads: vec![0; world_size],
                 inflight_uncached_tokens: vec![0; world_size],
@@ -1976,6 +1997,61 @@ impl DpRouter {
                 directory: PrefixDirectory::new(),
             }),
         }
+    }
+
+    /// Publishes lock-free per-rank live KV-pool telemetry so fresh cold arrivals steer away
+    /// from KV-tight ranks and balance active KV token volume across ranks.
+    ///
+    /// Passing `total_kv_pages == 0` disables KV-pressure adjustment for `rank`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn update_rank_kv_state(
+        &self,
+        rank: usize,
+        free_kv_pages: usize,
+        total_kv_pages: usize,
+        active_kv_tokens: u64,
+    ) {
+        if rank >= self.world_size {
+            return;
+        }
+        self.rank_free_kv_pages[rank].store(free_kv_pages as u64, Ordering::Relaxed);
+        self.rank_total_kv_pages[rank].store(total_kv_pages as u64, Ordering::Relaxed);
+        self.rank_active_kv_tokens[rank].store(active_kv_tokens, Ordering::Relaxed);
+    }
+
+    /// Coarse KV pressure tier for `rank`: `0` (healthy / unreported, `>=35%` free),
+    /// `1` (moderate, `20-34%` free), `2` (high, `10-19%` free), `3` (critical, `<10%` free).
+    #[inline]
+    fn rank_kv_pressure_bucket(&self, rank: usize) -> u8 {
+        let total = self.rank_total_kv_pages[rank].load(Ordering::Relaxed);
+        if total == 0 {
+            return 0;
+        }
+        let free = self.rank_free_kv_pages[rank]
+            .load(Ordering::Relaxed)
+            .min(total);
+        let free_pct = free.saturating_mul(100) / total;
+        if free_pct < 10 {
+            3
+        } else if free_pct < 20 {
+            2
+        } else if free_pct < 35 {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn rank_kv_len_bucket(&self, rank: usize) -> u64 {
+        self.rank_active_kv_tokens[rank].load(Ordering::Relaxed) / ROUTER_KV_LEN_QUANTUM_TOKENS
+    }
+
+    #[inline]
+    fn has_kv_telemetry(&self) -> bool {
+        self.rank_total_kv_pages
+            .iter()
+            .any(|total| total.load(Ordering::Relaxed) > 0)
     }
 
     #[cfg(test)]
@@ -2082,6 +2158,55 @@ impl DpRouter {
             && self.decode_bucket(min_load.saturating_add(count)) <= fleet_bucket;
         let queue_slack = self.deep_prefix_queue_slack(record_all);
         let relaxed_load_cap = self.max_active_per_rank.saturating_add(queue_slack);
+        let has_kv = self.has_kv_telemetry();
+        let mut pressures = [0u8; 64];
+        let mut kv_lens = [0u64; 64];
+        let mut wide_pressures: Vec<u8> = Vec::new();
+        let mut wide_kv_lens: Vec<u64> = Vec::new();
+        let (min_pressure, max_pressure) = if has_kv {
+            let mut min_p = u8::MAX;
+            let mut max_p = 0u8;
+            if self.world_size <= 64 {
+                for r in 0..self.world_size {
+                    let p = self.rank_kv_pressure_bucket(r);
+                    pressures[r] = p;
+                    kv_lens[r] = self.rank_kv_len_bucket(r);
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                }
+            } else {
+                wide_pressures.resize(self.world_size, 0);
+                wide_kv_lens.resize(self.world_size, 0);
+                for r in 0..self.world_size {
+                    let p = self.rank_kv_pressure_bucket(r);
+                    wide_pressures[r] = p;
+                    wide_kv_lens[r] = self.rank_kv_len_bucket(r);
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                }
+            }
+            (min_p, max_p)
+        } else {
+            (0u8, 0u8)
+        };
+        let rank_pressure = |r: usize| -> u8 {
+            if !has_kv {
+                0
+            } else if self.world_size <= 64 {
+                pressures[r]
+            } else {
+                wide_pressures[r]
+            }
+        };
+        let rank_kv_len = |r: usize| -> u64 {
+            if !has_kv {
+                0
+            } else if self.world_size <= 64 {
+                kv_lens[r]
+            } else {
+                wide_kv_lens[r]
+            }
+        };
 
         // Scan deepest -> shallowest for the deepest cached prefix held by a strict subset
         // of ranks. On the fast path (a warm rank is within load-skew, bucket-cliff, and
@@ -2124,6 +2249,7 @@ impl DpRouter {
                 } else if !record_all
                     && new_load <= relaxed_load_cap
                     && load <= max_deep_affinity_load
+                    && !(has_kv && rank_pressure(candidate) >= 3 && min_pressure <= 1)
                 {
                     let cliff_gain =
                         self.deep_prefix_required_gain(fleet_bucket, new_load, guard_bucket_cliff);
@@ -2168,12 +2294,14 @@ impl DpRouter {
         let (chosen, matched_len) = match chosen {
             Some(pair) => pair,
             None => {
-                // Prefer least-loaded rank with capacity headroom; for heavy fresh cold arrivals
-                // (>= 2,048 uncached tokens), spread across ranks within a small same-bucket load
-                // slack by fewest in-flight uncached prefill chunks to minimize per-rank cold
-                // skew and sibling `ZeroLive` waste during `EncoderOnly` waves. On equal loads,
-                // break ties by `(inflight_uncached_chunks, assigned_fresh)` so both heterogeneous
-                // cold ramps and equal-length conversation bursts balance evenly across all ranks.
+                // Prefer least-loaded rank with capacity headroom; when live KV telemetry
+                // shows uneven KV-pool pressure across ranks, steer fresh cold arrivals off
+                // KV-tight ranks within a bounded same-bucket load slack (`kv_load_slack`),
+                // breaking ties by `(pressure, inflight_uncached_chunks, active_kv_len_bucket,
+                // load, assigned_fresh)` to jointly balance active sequences, cold prefill
+                // backlog, and active KV cache length. For heavy fresh cold arrivals
+                // (>= 2,048 uncached tokens) when KV pressure is uniform, spread across ranks
+                // within `cold_load_slack` by fewest in-flight uncached prefill chunks.
                 let uncached_fresh = prompt_tokens.len().saturating_sub(alt_len) as u64;
                 let is_heavy_cold =
                     !record_all && uncached_fresh >= ROUTER_COLD_PREFILL_CHUNK_TOKENS;
@@ -2182,29 +2310,58 @@ impl DpRouter {
                 } else {
                     0
                 };
-                let mut best_cold: Option<(usize, (u64, usize, u64))> = None;
-                let mut best_with_headroom: Option<(usize, (usize, u64, u64))> = None;
-                let mut best_any: Option<(usize, (usize, u64, u64))> = None;
+                let kv_skew_active =
+                    has_kv && !record_all && max_pressure >= 2 && max_pressure > min_pressure;
+                let kv_load_slack = if kv_skew_active {
+                    (min_load / 16).clamp(2, ROUTER_KV_PRESSURE_MAX_LOAD_SLACK)
+                } else {
+                    0
+                };
+                let use_kv_len = has_kv && max_pressure >= 1;
+                type ColdPressureKey = (u8, u64, u64, usize, u64);
+                type RankBalanceKey = (usize, u8, u64, u64, u64);
+                let mut best_kv_relief: Option<(usize, ColdPressureKey)> = None;
+                let mut best_cold: Option<(usize, ColdPressureKey)> = None;
+                let mut best_with_headroom: Option<(usize, RankBalanceKey)> = None;
+                let mut best_any: Option<(usize, RankBalanceKey)> = None;
                 for offset in 0..self.world_size {
                     let candidate = (tie_rank + offset) % self.world_size;
                     let load = state.loads[candidate];
+                    let pressure = rank_pressure(candidate);
+                    let kv_len = if use_kv_len {
+                        rank_kv_len(candidate)
+                    } else {
+                        0
+                    };
                     let cold_chunks = state.inflight_uncached_tokens[candidate]
                         / ROUTER_COLD_PREFILL_CHUNK_TOKENS;
                     let fresh = state.assigned_fresh[candidate];
                     let new_load = load.saturating_add(count);
                     let has_headroom = new_load <= self.max_active_per_rank;
+                    let within_cliff =
+                        !guard_bucket_cliff || self.decode_bucket(new_load) <= fleet_bucket;
+                    if kv_skew_active
+                        && has_headroom
+                        && load <= min_load.saturating_add(kv_load_slack)
+                        && within_cliff
+                    {
+                        let kv_key = (pressure, cold_chunks, kv_len, load, fresh);
+                        if best_kv_relief.is_none_or(|(_, best_key)| kv_key < best_key) {
+                            best_kv_relief = Some((candidate, kv_key));
+                        }
+                    }
                     if is_heavy_cold
                         && cold_load_slack > 0
                         && has_headroom
                         && load <= min_load.saturating_add(cold_load_slack)
-                        && (!guard_bucket_cliff || self.decode_bucket(new_load) <= fleet_bucket)
+                        && within_cliff
                     {
-                        let cold_key = (cold_chunks, load, fresh);
+                        let cold_key = (pressure, cold_chunks, kv_len, load, fresh);
                         if best_cold.is_none_or(|(_, best_key)| cold_key < best_key) {
                             best_cold = Some((candidate, cold_key));
                         }
                     }
-                    let rank_key = (load, cold_chunks, fresh);
+                    let rank_key = (load, pressure, cold_chunks, kv_len, fresh);
                     if has_headroom
                         && best_with_headroom.is_none_or(|(_, best_key)| rank_key < best_key)
                     {
@@ -2214,15 +2371,23 @@ impl DpRouter {
                         best_any = Some((candidate, rank_key));
                     }
                 }
-                let rank = best_cold
+                let rank = best_kv_relief
                     .map(|(r, _)| r)
+                    .or_else(|| best_cold.map(|(r, _)| r))
                     .or_else(|| best_with_headroom.map(|(r, _)| r))
                     .unwrap_or_else(|| best_any.unwrap().0);
                 (rank, alt_len)
             }
         };
 
-        let uncached_tokens = prompt_tokens.len().saturating_sub(matched_len) as u64;
+        // Replicated admission executes the prefill identically across every rank, so
+        // charging `uncached_tokens` to only `chosen` would skew cold-spreading against
+        // one rank relative to its siblings.
+        let uncached_tokens = if record_all {
+            0
+        } else {
+            prompt_tokens.len().saturating_sub(matched_len) as u64
+        };
         state.loads[chosen] = state.loads[chosen].saturating_add(count);
         state.inflight_uncached_tokens[chosen] = state.inflight_uncached_tokens[chosen]
             .saturating_add(uncached_tokens);
@@ -2319,23 +2484,25 @@ impl DpRouter {
         (chosen, guards)
     }
 
-    /// Selects a Narrow-mode owner rank and reserves its load count without mutating the
-    /// prefix directory. Replicated residency is recorded only after Narrow checkpoints
-    /// actually publish, preventing aborted/escalated Narrow admissions or dropped shadow
-    /// replicas from poisoning Wide prefix affinity.
-    fn reserve_narrow_owner_only(&self, prompt_tokens: &[u32], count: usize) -> usize {
+    /// Selects a Narrow-mode owner rank and reserves its load count and uncached prefill
+    /// backlog without mutating the prefix directory. Replicated residency is recorded only
+    /// after Narrow checkpoints actually publish, preventing aborted/escalated Narrow
+    /// admissions or dropped shadow replicas from poisoning Wide prefix affinity.
+    fn reserve_narrow_owner_only(&self, prompt_tokens: &[u32], count: usize) -> (usize, u64) {
         let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
         let tie_rank = (full_hash as usize) % self.world_size;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let min_load = *state.loads.iter().min().unwrap();
         let max_affinity_load = min_load.saturating_add(ROUTER_MAX_SKEW);
 
-        let mut chosen = None;
+        let mut chosen: Option<(usize, usize)> = None;
+        let mut alt_len = 0usize;
         for &key in fingerprints.iter().rev() {
             let Some(ranks) = state.directory.get_ranks(&key) else {
                 continue;
             };
             if ranks.len() >= self.world_size {
+                alt_len = key.0;
                 break;
             }
             let mut best: Option<(usize, usize)> = None;
@@ -2353,12 +2520,12 @@ impl DpRouter {
                 }
             }
             if let Some((rank, _)) = best {
-                chosen = Some(rank);
+                chosen = Some((rank, key.0));
                 break;
             }
         }
 
-        let chosen = chosen.unwrap_or_else(|| {
+        let (chosen, matched_len) = chosen.unwrap_or_else(|| {
             let mut best_with_headroom: Option<(usize, usize)> = None;
             let mut best_any: Option<(usize, usize)> = None;
             for offset in 0..self.world_size {
@@ -2373,24 +2540,27 @@ impl DpRouter {
                     best_any = Some((candidate, load));
                 }
             }
-            best_with_headroom.or(best_any).unwrap().0
+            (best_with_headroom.or(best_any).unwrap().0, alt_len)
         });
 
+        let uncached_tokens = prompt_tokens.len().saturating_sub(matched_len) as u64;
         state.loads[chosen] = state.loads[chosen].saturating_add(count);
-        chosen
+        state.inflight_uncached_tokens[chosen] = state.inflight_uncached_tokens[chosen]
+            .saturating_add(uncached_tokens);
+        (chosen, uncached_tokens)
     }
 
     /// Routes one request for tentative Narrow admission without recording phantom
     /// fleet-wide residency before Narrow execution publishes checkpoints.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub fn route_narrow(self: &Arc<Self>, prompt_tokens: &[u32]) -> (usize, RankLoadGuard) {
-        let chosen = self.reserve_narrow_owner_only(prompt_tokens, 1);
+        let (chosen, uncached_tokens) = self.reserve_narrow_owner_only(prompt_tokens, 1);
         (
             chosen,
             RankLoadGuard {
                 router: Arc::clone(self),
                 rank: chosen,
-                uncached_tokens: 0,
+                uncached_tokens,
             },
         )
     }
@@ -2403,12 +2573,22 @@ impl DpRouter {
         prompt_tokens: &[u32],
         count: usize,
     ) -> (usize, Vec<RankLoadGuard>) {
-        let chosen = self.reserve_narrow_owner_only(prompt_tokens, count);
+        let (chosen, uncached_tokens) = self.reserve_narrow_owner_only(prompt_tokens, count);
+        let per_guard = if count > 0 {
+            uncached_tokens / (count as u64)
+        } else {
+            0
+        };
+        let rem = if count > 0 {
+            uncached_tokens % (count as u64)
+        } else {
+            0
+        };
         let guards = (0..count)
-            .map(|_| RankLoadGuard {
+            .map(|i| RankLoadGuard {
                 router: Arc::clone(self),
                 rank: chosen,
-                uncached_tokens: 0,
+                uncached_tokens: per_guard + if i == 0 { rem } else { 0 },
             })
             .collect();
         (chosen, guards)
@@ -2448,14 +2628,28 @@ impl DpRouter {
             drop(state);
             return self.route(prompt_tokens);
         };
+        let matched_len = fingerprints
+            .iter()
+            .rev()
+            .find_map(|key| {
+                state
+                    .directory
+                    .get_ranks(key)
+                    .filter(|ranks| ranks.contains(chosen))
+                    .map(|_| key.0)
+            })
+            .unwrap_or(0);
+        let uncached_tokens = prompt_tokens.len().saturating_sub(matched_len) as u64;
         state.loads[chosen] = state.loads[chosen].saturating_add(1);
+        state.inflight_uncached_tokens[chosen] = state.inflight_uncached_tokens[chosen]
+            .saturating_add(uncached_tokens);
         state.record_rank(self.world_size, &fingerprints, chosen);
         (
             chosen,
             RankLoadGuard {
                 router: Arc::clone(self),
                 rank: chosen,
-                uncached_tokens: 0,
+                uncached_tokens,
             },
         )
     }
@@ -6321,6 +6515,7 @@ mod tests {
         //      onto a 0-cold peer instead of stacking 40k of cold prefill on rank 0.
         let mut steady_guards = Vec::new();
         let warm_seed: Vec<u32> = (1u32..=128).collect();
+        router.record_replicated_prefix(&warm_seed);
         for (rank, target) in [58usize, 62, 62, 62].into_iter().enumerate() {
             for _ in 0..target {
                 let (_, g) = router.reserve_among(&[rank], &warm_seed);
@@ -6429,6 +6624,167 @@ mod tests {
             hits, 32,
             "all 32 warm multi-turn sessions must keep affinity across 3.9x-capacity cold churn"
         );
+    }
+
+    #[test]
+    fn router_steers_fresh_cold_arrivals_away_from_kv_tight_and_heavy_kv_ranks() {
+        let router = Arc::new(DpRouter::with_batch_capacities(
+            4,
+            128,
+            vec![16, 32, 64, 128],
+        ));
+        let mut held = Vec::new();
+        let seed: Vec<u32> = vec![1, 2, 3, 4];
+        router.record_replicated_prefix(&seed);
+        // Put rank 0 slightly lighter in active count (36) than ranks 1..3 (38), so
+        // without KV telemetry a fresh request would land on rank 0.
+        for r in 0..4usize {
+            let count = if r == 0 { 36 } else { 38 };
+            for _ in 0..count {
+                let (_, g) = router.reserve_among(&[r], &seed);
+                held.push(g);
+            }
+        }
+
+        // Report rank 0 at critical KV pressure (5% free), rank 1 high (15% free),
+        // rank 2 moderate (25% free), rank 3 healthy (60% free).
+        router.update_rank_kv_state(0, 5_000, 100_000, 3_000_000);
+        router.update_rank_kv_state(1, 15_000, 100_000, 2_000_000);
+        router.update_rank_kv_state(2, 25_000, 100_000, 1_500_000);
+        router.update_rank_kv_state(3, 60_000, 100_000, 500_000);
+
+        // Fresh cold arrival must bypass KV-tight rank 0 (despite lower load 36 < 38)
+        // and land on healthy rank 3 within same-bucket slack (38 <= 36 + 2, B=64).
+        let fresh_a: Vec<u32> = (0u32..4096).map(|j| 610_000_000 + j).collect();
+        let (chosen_a, guard_a) = router.route(&fresh_a);
+        assert_eq!(
+            chosen_a, 3,
+            "fresh cold arrival should steer to healthy KV rank 3 instead of KV-tight rank 0"
+        );
+        drop(guard_a);
+
+        // Dual-dimension KV-length tie-break: when all 4 ranks have identical load (40)
+        // and identical moderate KV pressure tier (25% free, pressure == 1), steer to the
+        // rank carrying the fewest active KV tokens (rank 2).
+        for _ in 0..4 {
+            let (_, g) = router.reserve_among(&[0], &seed);
+            held.push(g);
+        }
+        for r in 1..4usize {
+            for _ in 0..2 {
+                let (_, g) = router.reserve_among(&[r], &seed);
+                held.push(g);
+            }
+        }
+        assert_eq!(router.loads(), vec![40, 40, 40, 40]);
+        router.update_rank_kv_state(0, 25_000, 100_000, 2_500_000);
+        router.update_rank_kv_state(1, 25_000, 100_000, 1_800_000);
+        router.update_rank_kv_state(2, 25_000, 100_000, 300_000);
+        router.update_rank_kv_state(3, 25_000, 100_000, 1_200_000);
+
+        let fresh_b: Vec<u32> = (0u32..4096).map(|j| 620_000_000 + j).collect();
+        let (chosen_b, guard_b) = router.route(&fresh_b);
+        assert_eq!(
+            chosen_b, 2,
+            "on equal load and KV pressure tier, fresh arrival should steer to lowest active KV length"
+        );
+        drop(guard_b);
+
+        // Bucket-cliff guard still holds under KV skew: put rank 3 at B=64 edge (64) and
+        // rank 0..2 at 60 (critical KV). Rank 3 would spill B=64 -> B=128, so fresh cold
+        // arrival must NOT break the fleet decode bucket cliff onto rank 3.
+        held.clear();
+        for r in 0..4usize {
+            let count = if r == 3 { 64 } else { 60 };
+            for _ in 0..count {
+                let (_, g) = router.reserve_among(&[r], &seed);
+                held.push(g);
+            }
+        }
+        router.update_rank_kv_state(0, 5_000, 100_000, 3_000_000);
+        router.update_rank_kv_state(1, 5_000, 100_000, 3_000_000);
+        router.update_rank_kv_state(2, 5_000, 100_000, 3_000_000);
+        router.update_rank_kv_state(3, 80_000, 100_000, 200_000);
+        let fresh_c: Vec<u32> = (0u32..4096).map(|j| 630_000_000 + j).collect();
+        let (chosen_c, guard_c) = router.route(&fresh_c);
+        assert_ne!(
+            chosen_c, 3,
+            "KV-pressure steering must not cross a decode bucket cliff onto rank 3 (64 -> 65)"
+        );
+        drop(guard_c);
+
+        // Critical-KV deep-skew guard: warm owner rank 0 at skewed load (58 vs 40) with
+        // critical KV (<10% free) while rank 1..3 are healthy (>=50% free) must NOT relax
+        // skew past `max_affinity_load` (50).
+        held.clear();
+        let deep_prompt: Vec<u32> = (0u32..8192).map(|j| 640_000_000 + j).collect();
+        router.record_rank_prefix(0, &deep_prompt);
+        for r in 0..4usize {
+            let count = if r == 0 { 58 } else { 40 };
+            for _ in 0..count {
+                let (_, g) = router.reserve_among(&[r], &seed);
+                held.push(g);
+            }
+        }
+        router.update_rank_kv_state(0, 4_000, 100_000, 3_500_000);
+        router.update_rank_kv_state(1, 60_000, 100_000, 500_000);
+        router.update_rank_kv_state(2, 60_000, 100_000, 500_000);
+        router.update_rank_kv_state(3, 60_000, 100_000, 500_000);
+        let (chosen_d, guard_d) = router.route(&deep_prompt);
+        assert_ne!(
+            chosen_d, 0,
+            "deep-prefix skew relaxation must not overload a rank under critical KV pressure (<10% free)"
+        );
+        drop(guard_d);
+        drop(held);
+    }
+
+    #[test]
+    fn router_tracks_uncached_backlog_on_narrow_and_reserve_among_without_replicated_skew() {
+        let router = Arc::new(DpRouter::with_batch_capacities(
+            4,
+            128,
+            vec![16, 32, 64, 128],
+        ));
+        let prompt: Vec<u32> = (0u32..8192).map(|j| 700_000_000 + j).collect();
+
+        // 1. `route_replicated` must not skew a single rank's uncached backlog since all
+        //    ranks execute the replicated prefill identically.
+        let (rep_rank, rep_guard) = router.route_replicated(&prompt);
+        assert_eq!(
+            router.inflight_uncached_tokens(),
+            vec![0, 0, 0, 0],
+            "replicated admission on rank {rep_rank} must not skew single-rank uncached backlog"
+        );
+        drop(rep_guard);
+
+        // 2. `route_narrow` tracks uncached prefill tokens on its owner rank and releases on drop.
+        let narrow_prompt: Vec<u32> = (0u32..4096).map(|j| 710_000_000 + j).collect();
+        let (narrow_rank, narrow_guard) = router.route_narrow(&narrow_prompt);
+        let mut expected = vec![0u64; 4];
+        expected[narrow_rank] = 4096;
+        assert_eq!(router.inflight_uncached_tokens(), expected);
+        drop(narrow_guard);
+        assert_eq!(router.inflight_uncached_tokens(), vec![0, 0, 0, 0]);
+
+        // 3. `route_group_narrow` splits uncached tokens across returned guards cleanly.
+        let (grp_rank, grp_guards) = router.route_group_narrow(&narrow_prompt, 3);
+        let mut expected_grp = vec![0u64; 4];
+        expected_grp[grp_rank] = 4096;
+        assert_eq!(router.inflight_uncached_tokens(), expected_grp);
+        drop(grp_guards);
+        assert_eq!(router.inflight_uncached_tokens(), vec![0, 0, 0, 0]);
+
+        // 4. `reserve_among` accounts only for uncached suffix tokens past verified residency.
+        let prefix: Vec<u32> = (0u32..2048).map(|j| 720_000_000 + j).collect();
+        router.record_rank_prefix(2, &prefix);
+        let mut extended = prefix;
+        extended.extend((0u32..1024).map(|j| 730_000_000 + j));
+        let (res_rank, res_guard) = router.reserve_among(&[2], &extended);
+        assert_eq!(res_rank, 2);
+        assert_eq!(router.inflight_uncached_tokens(), vec![0, 0, 1024, 0]);
+        drop(res_guard);
+        assert_eq!(router.inflight_uncached_tokens(), vec![0, 0, 0, 0]);
     }
 
     #[test]

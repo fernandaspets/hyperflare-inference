@@ -1252,6 +1252,19 @@ pub fn run_simulation(
         }
 
         // 2. Dispatch ready client lanes into rank pending queues.
+        //    Publish lock-free per-rank KV headroom and active KV token volume before routing
+        //    so `DpRouter` steers fresh cold arrivals away from KV-tight ranks and balances
+        //    active KV volume across ranks.
+        for r in &ranks {
+            let s = r.scheduler.stats();
+            let active_kv_tokens: u64 = r.live.values().map(|m| m.prompt_tokens as u64).sum();
+            router.update_rank_kv_state(
+                r.rank,
+                s.free_pages,
+                r.kv_pages as usize,
+                active_kv_tokens,
+            );
+        }
         //    In Narrow mode (`<= narrow_max_fleet` total active+pending lanes), all ranks execute
         //    the same Narrow catalog in lockstep (modeled on rank 0); crossing `narrow_max_fleet`
         //    escalates zero-copy into Wide DP-EP routing via live `DpRouter`.
