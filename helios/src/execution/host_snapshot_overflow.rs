@@ -218,12 +218,25 @@ impl HostSnapshotPlan {
             return None;
         }
 
-        // Resolve input bindings for every `Snapshot` and `Restore` graph in the manifest.
+        // Inspect every graph in the manifest:
+        // - Resolve input bindings for `Snapshot` and `Restore`.
+        // - Fail closed (`None`) if any OTHER graph kind declares `PrefixStateRow` or
+        //   `SnapshotStateRow`, because only `Snapshot` and `Restore` rewrite virtual host
+        //   snapshot row IDs before `cuGraphLaunch`.
         let mut bindings = HashMap::new();
         let mut snapshot_batches = Vec::new();
         let mut restore_batches = Vec::new();
         for (graph_index, graph) in manifest.graphs.iter().enumerate() {
             if !matches!(graph.kind, GraphKind::Snapshot | GraphKind::Restore) {
+                let semantics = config.contract.graph(&graph.name).ok()?;
+                if semantics.inputs.iter().any(|input| {
+                    matches!(
+                        input.source,
+                        ValueSource::PrefixStateRow | ValueSource::SnapshotStateRow
+                    )
+                }) {
+                    return None;
+                }
                 continue;
             }
             let resolved = resolve_snapshot_graph_binding(config, manifest, graph)?;
@@ -376,6 +389,20 @@ fn resolve_snapshot_graph_binding(
     if !matches!(state_buf.dtype, Dtype::Int32 | Dtype::Int64)
         || !matches!(live_buf.dtype, Dtype::Int32 | Dtype::Int64)
     {
+        return None;
+    }
+    // Enforce unit-width per submission row on `state_row` and scalar 1-element `live_rows`
+    // so the rewriter's element stride matches the buffer contract exactly.
+    let state_width = match state_buf.shape.as_slice() {
+        [rows] if *rows >= graph.batch_capacity => 1,
+        [rows, width] if *rows >= graph.batch_capacity => *width,
+        _ => return None,
+    };
+    let live_elements = live_buf
+        .shape
+        .iter()
+        .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))?;
+    if state_width != 1 || live_elements != 1 {
         return None;
     }
     let state_binding = graph
@@ -626,6 +653,71 @@ impl HostSnapshotRewriter {
     }
 }
 
+/// CUDA driver status codes representing pinned host memory or OS memlock exhaustion.
+const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
+const CUDA_ERROR_OPERATING_SYSTEM: i32 = 304;
+
+#[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+fn is_pinned_alloc_limit_error(error: &Error) -> bool {
+    match error {
+        Error::Execution(ExecutionError::Capacity(_)) => true,
+        Error::Execution(ExecutionError::Driver(cuda)) => {
+            cuda.operation == "cuMemHostAlloc"
+                && matches!(
+                    cuda.code,
+                    CUDA_ERROR_OUT_OF_MEMORY | CUDA_ERROR_OPERATING_SYSTEM
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Allocates up to `target_rows` rows in chunks of `chunk_rows * row_bytes` via `alloc`.
+///
+/// Stops gracefully on pinned-memory / OS memlock exhaustion (`is_pinned_alloc_limit_error`),
+/// returning `Ok(None)` if fewer than [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`] rows fit. Fatal CUDA
+/// driver or context errors propagate immediately as `Err`.
+#[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+fn allocate_chunks_with<B>(
+    target_rows: u32,
+    row_bytes: usize,
+    mut alloc: impl FnMut(usize) -> Result<B>,
+) -> Result<Option<(usize, u32, Vec<B>)>> {
+    let target = target_rows as usize;
+    let chunk_rows = HOST_ALLOC_CHUNK_ROWS.min(target).max(1);
+    let mut chunks = Vec::with_capacity(target.div_ceil(chunk_rows));
+    let mut allocated_rows = 0usize;
+
+    while allocated_rows < target {
+        let rows_this_chunk = (target - allocated_rows).min(chunk_rows);
+        let nbytes = rows_this_chunk
+            .checked_mul(row_bytes)
+            .ok_or_else(|| Error::execution(ExecutionError::Capacity, "host snapshot byte overflow"))?;
+        match alloc(nbytes) {
+            Ok(buf) => {
+                chunks.push(buf);
+                allocated_rows += rows_this_chunk;
+            }
+            Err(err) if is_pinned_alloc_limit_error(&err) => break,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let actual_host_rows = u32::try_from(allocated_rows).unwrap_or(u32::MAX);
+    if actual_host_rows < MIN_HOST_SNAPSHOT_ROWS_PER_RANK {
+        return Ok(None);
+    }
+    Ok(Some((chunk_rows, actual_host_rows, chunks)))
+}
+
+#[inline]
+fn chunk_location(host_slot: u32, chunk_rows: usize, row_bytes: usize) -> (usize, usize) {
+    let slot = host_slot as usize;
+    let chunk_idx = slot / chunk_rows;
+    let offset = (slot % chunk_rows) * row_bytes;
+    (chunk_idx, offset)
+}
+
 /// Active per-rank pinned host-DRAM state-snapshot pool owned by [`super::GraphExecutor`].
 ///
 /// Stored inside `GraphExecutor::Resources` so normal `close()` drains all CUDA streams
@@ -641,33 +733,17 @@ impl HostSnapshotOverflow {
     /// Allocates chunked pinned host-DRAM snapshot storage for `plan` on the current CUDA
     /// context. If pinned allocation hits host memory or memlock limits partway through,
     /// retains the completed chunks (or returns `Ok(None)` to fall back to the GPU VMM path
-    /// if fewer than [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`] rows could be allocated).
+    /// if fewer than [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`] rows could be allocated). Fatal
+    /// CUDA driver or context errors are propagated as `Err`.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn allocate(stream: &Stream, plan: &HostSnapshotPlan) -> Result<Option<Self>> {
-        let target = plan.target_host_rows as usize;
-        let row_bytes = plan.row_bytes;
-        let chunk_rows = HOST_ALLOC_CHUNK_ROWS.min(target).max(1);
-        let mut chunks = Vec::with_capacity(target.div_ceil(chunk_rows));
-        let mut allocated_rows = 0usize;
-
-        while allocated_rows < target {
-            let rows_this_chunk = (target - allocated_rows).min(chunk_rows);
-            let nbytes = rows_this_chunk
-                .checked_mul(row_bytes)
-                .ok_or_else(|| Error::execution(ExecutionError::Capacity, "host snapshot byte overflow"))?;
-            match stream.host_buffer(nbytes) {
-                Ok(buf) => {
-                    chunks.push(buf);
-                    allocated_rows += rows_this_chunk;
-                }
-                Err(_) => break,
-            }
-        }
-
-        let actual_host_rows = u32::try_from(allocated_rows).unwrap_or(u32::MAX);
-        if actual_host_rows < MIN_HOST_SNAPSHOT_ROWS_PER_RANK {
+        let Some((chunk_rows, actual_host_rows, chunks)) =
+            allocate_chunks_with(plan.target_host_rows, plan.row_bytes, |nbytes| {
+                stream.host_buffer(nbytes)
+            })?
+        else {
             return Ok(None);
-        }
+        };
 
         Ok(Some(Self {
             rewriter: HostSnapshotRewriter::from_plan(plan, actual_host_rows),
@@ -700,9 +776,8 @@ impl HostSnapshotOverflow {
     }
 
     pub(crate) fn host_location(&self, host_slot: u32) -> (&PinnedHost, usize) {
-        let slot = host_slot as usize;
-        let chunk_idx = slot / self.chunk_rows;
-        let offset = (slot % self.chunk_rows) * self.rewriter.row_bytes();
+        let (chunk_idx, offset) =
+            chunk_location(host_slot, self.chunk_rows, self.rewriter.row_bytes());
         (&self.chunks[chunk_idx], offset)
     }
 
@@ -1130,5 +1205,113 @@ mod tests {
         let rank_cfg = plan.rank_model_config(&config, 256);
         assert_eq!(rank_cfg.limits.pages, plan.usable_kv_pages);
         assert_eq!(rank_cfg.limits.snapshots, 256);
+    }
+
+    #[test]
+    fn plan_declines_non_snapshot_graph_binding_prefix_or_snapshot_row() {
+        let (mut config, manifest) = dp_ep_fixture(8, 4096, 64, 16, 64, false);
+        assert!(HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).is_some());
+
+        // Inject a `PrefixStateRow` input onto a Decode graph -> planner must decline (`None`).
+        let decode_contract = config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == crate::model::contract::GraphOperation::Decode)
+            .unwrap();
+        decode_contract.inputs.push(testing::binding(
+            "state_source_slots",
+            ValueSource::PrefixStateRow,
+            InputIndexing::SubmissionRow,
+            0,
+            0,
+        ));
+        assert!(HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).is_none());
+    }
+
+    #[test]
+    fn plan_declines_non_unit_width_state_row_binding() {
+        let (config, mut manifest) = dp_ep_fixture(8, 4096, 64, 16, 64, false);
+        assert!(HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).is_some());
+
+        // Widen `state_source_slots` to width 2 -> planner must fail closed (`None`).
+        let buf = manifest
+            .buffers
+            .iter_mut()
+            .find(|b| b.name == "state_source_slots")
+            .unwrap();
+        buf.shape = vec![8, 2];
+        buf.strides = vec![2, 1];
+        buf.nbytes = 8 * 2 * buf.dtype.size();
+        assert!(HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).is_none());
+    }
+
+    #[test]
+    fn allocate_chunks_handles_partial_oom_fallback_and_propagates_driver_errors() {
+        let row_bytes = 128;
+
+        // 1. Full allocation across multiple chunks + tail chunk, verifying `chunk_location`.
+        let (chunk_rows, actual, chunks) =
+            allocate_chunks_with(150, row_bytes, |nbytes| Ok(vec![0u8; nbytes]))
+                .unwrap()
+                .expect("full allocation should succeed");
+        assert_eq!(chunk_rows, HOST_ALLOC_CHUNK_ROWS);
+        assert_eq!(actual, 150);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 64 * row_bytes);
+        assert_eq!(chunks[1].len(), 64 * row_bytes);
+        assert_eq!(chunks[2].len(), 22 * row_bytes);
+        for slot in 0..actual {
+            let (c_idx, off) = chunk_location(slot, chunk_rows, row_bytes);
+            assert!(off + row_bytes <= chunks[c_idx].len());
+        }
+        assert_eq!(chunk_location(0, chunk_rows, row_bytes), (0, 0));
+        assert_eq!(chunk_location(64, chunk_rows, row_bytes), (1, 0));
+        assert_eq!(chunk_location(149, chunk_rows, row_bytes), (2, 21 * row_bytes));
+
+        // 2. Partial OOM after 2 chunks (128 >= MIN 64) retains completed chunks cleanly.
+        let mut calls = 0usize;
+        let oom_err = || {
+            Error::from(ExecutionError::Driver(crate::CudaError {
+                operation: "cuMemHostAlloc".into(),
+                code: CUDA_ERROR_OUT_OF_MEMORY,
+                name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
+                description: "out of memory".into(),
+            }))
+        };
+        let (_, partial_rows, partial_chunks) = allocate_chunks_with(256, row_bytes, |nbytes| {
+            calls += 1;
+            if calls <= 2 {
+                Ok(vec![0u8; nbytes])
+            } else {
+                Err(oom_err())
+            }
+        })
+        .unwrap()
+        .expect("128 allocated rows should stay active");
+        assert_eq!(partial_rows, 128);
+        assert_eq!(partial_chunks.len(), 2);
+
+        // 3. Immediate OS memlock limit (0 chunks < MIN 64) degrades gracefully to Ok(None).
+        let memlock_err = Error::from(ExecutionError::Driver(crate::CudaError {
+            operation: "cuMemHostAlloc".into(),
+            code: CUDA_ERROR_OPERATING_SYSTEM,
+            name: "CUDA_ERROR_OPERATING_SYSTEM".into(),
+            description: "memlock limit".into(),
+        }));
+        assert!(
+            allocate_chunks_with::<Vec<u8>>(256, row_bytes, |_| Err(memlock_err.clone()))
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. Fatal non-OOM driver error (e.g. invalid context) propagates as Err (fail-closed).
+        let ctx_err = Error::from(ExecutionError::Driver(crate::CudaError {
+            operation: "cuCtxGetCurrent".into(),
+            code: 201,
+            name: "CUDA_ERROR_INVALID_CONTEXT".into(),
+            description: "invalid device context".into(),
+        }));
+        assert!(allocate_chunks_with::<Vec<u8>>(256, row_bytes, |_| Err(ctx_err.clone())).is_err());
     }
 }

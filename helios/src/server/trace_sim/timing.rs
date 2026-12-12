@@ -296,10 +296,22 @@ impl HardwareProfile {
     }
 
     /// Builds an [`ExecutionManifest`] + [`DpEpCatalog`] matching this profile's graph ladders.
+    #[cfg(test)]
     pub(crate) fn build_manifest_and_catalog(
         &self,
         enable_split_spec: bool,
         enable_narrow: bool,
+    ) -> Result<(ExecutionManifest, DpEpCatalog)> {
+        self.build_manifest_and_catalog_with_options(enable_split_spec, enable_narrow, false)
+    }
+
+    /// Builds an [`ExecutionManifest`] + [`DpEpCatalog`] with optional candidate mid-width
+    /// packed terminal prefill shapes (`--wide-packed-prefill`).
+    pub(crate) fn build_manifest_and_catalog_with_options(
+        &self,
+        enable_split_spec: bool,
+        enable_narrow: bool,
+        enable_wide_packed_prefill: bool,
     ) -> Result<(ExecutionManifest, DpEpCatalog)> {
         let mut graphs = Vec::new();
         let mut next_handle = 1usize;
@@ -401,13 +413,23 @@ impl HardwareProfile {
             }
         }
 
-        // Compact packed terminal prefill graphs (matches Export 1f).
-        for &(b, w, p) in &[
-            (4usize, 128usize, 512usize),
+        // Compact packed terminal prefill graphs (matches Export 1f), plus optional
+        // mid-width candidate shapes when `--wide-packed-prefill` is enabled.
+        let mut packed_terminal_shapes: Vec<(usize, usize, usize)> = vec![
+            (4, 128, 512),
             (8, 128, 1024),
             (16, 128, 1024),
             (16, 128, 2048),
-        ] {
+        ];
+        if enable_wide_packed_prefill {
+            packed_terminal_shapes.extend_from_slice(&[
+                (8, 256, 2048),
+                (4, 512, 2048),
+                (8, 512, 4096),
+                (4, 1024, 4096),
+            ]);
+        }
+        for &(b, w, p) in &packed_terminal_shapes {
             if b <= self.max_active_per_rank && p <= self.prefill_chunk_size {
                 let est = self.prefill_gpu_ns(p, b, 16_384, false);
                 push(
