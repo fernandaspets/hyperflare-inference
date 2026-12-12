@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use crate::Result;
 
-use engine::{run_simulation, SimConfig};
+use engine::{run_simulation, ColdChurnScope, SimConfig};
 use input::{prepare_workload, SimWorkload};
 use timing::{HardwareProfile, DEFAULT_HARDWARE_PROFILE, KNOWN_HARDWARE_PROFILES};
 
@@ -43,9 +43,13 @@ fn usage() -> String {
            --snapshots-per-rank <N>          Override per-rank prefix snapshot slot capacity\n\
            --snapshot-alias-pages <N>        Override KV pages aliased per snapshot slot (0 = un-aliased)\n\
            --host-snapshot-rows <N>          Model DP-EP host-DRAM state-snapshot overflow with N host rows/rank\n\
+           --cold-churn-rate <F>             Fraction of lanes rotated to cold salted sessions per period [default: 0.0]\n\
+           --cold-churn-period-s <F>         Cold-churn rotation refill period in seconds [default: 60]\n\
+           --cold-churn-scope <full|user>    Cold-churn salting scope (full = token 0, user = after system head) [default: full]\n\
            --no-split-spec                   Disable split W8/D7 speculative ladders\n\
            --no-narrow                       Disable dual-catalog Narrow regime\n\
            --no-coalesce                     Disable cold shared-head pioneer coalescing\n\
+           --wide-packed-prefill             Add candidate mid-width packed TerminalPrefill shapes ((8,256,2048),(4,512,2048),(8,512,4096),(4,1024,4096))\n\
            --json <PATH>                     Write JSON report to PATH instead of stdout\n\
            -h, --help                        Print this help message",
         profiles = KNOWN_HARDWARE_PROFILES.join(", "),
@@ -71,9 +75,13 @@ pub fn run_cli() -> Result<()> {
     let mut snapshots_override: Option<u32> = None;
     let mut snapshot_alias_pages_override: Option<u32> = None;
     let mut host_snapshot_rows_override: Option<u32> = None;
+    let mut cold_churn_rate: f64 = 0.0;
+    let mut cold_churn_period_s: f64 = 60.0;
+    let mut cold_churn_scope = ColdChurnScope::Full;
     let mut enable_split_spec = true;
     let mut enable_narrow = true;
     let mut enable_coalesce = true;
+    let mut enable_wide_packed_prefill = false;
     let mut json_out: Option<PathBuf> = None;
 
     let mut i = 0usize;
@@ -199,6 +207,45 @@ pub fn run_cli() -> Result<()> {
                         .map_err(|_| format!("invalid --host-snapshot-rows {v:?}"))?,
                 );
             }
+            "--cold-churn-rate" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--cold-churn-rate requires a value")?;
+                cold_churn_rate = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --cold-churn-rate {v:?}"))?;
+                if !cold_churn_rate.is_finite() || !(0.0..=1.0).contains(&cold_churn_rate) {
+                    return Err(format!("--cold-churn-rate must be in 0.0..=1.0 (got {cold_churn_rate})").into());
+                }
+            }
+            "--cold-churn-period-s" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--cold-churn-period-s requires a value")?;
+                cold_churn_period_s = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --cold-churn-period-s {v:?}"))?;
+                if !cold_churn_period_s.is_finite() || cold_churn_period_s <= 0.0 {
+                    return Err(format!("--cold-churn-period-s must be > 0 (got {cold_churn_period_s})").into());
+                }
+            }
+            "--cold-churn-scope" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--cold-churn-scope requires a value")?;
+                cold_churn_scope = match v.as_str() {
+                    "full" => ColdChurnScope::Full,
+                    "user" => ColdChurnScope::User,
+                    other => {
+                        return Err(
+                            format!("invalid --cold-churn-scope {other:?} (expected 'full' or 'user')").into(),
+                        );
+                    }
+                };
+            }
             "--no-split-spec" => {
                 enable_split_spec = false;
             }
@@ -207,6 +254,9 @@ pub fn run_cli() -> Result<()> {
             }
             "--no-coalesce" => {
                 enable_coalesce = false;
+            }
+            "--wide-packed-prefill" => {
+                enable_wide_packed_prefill = true;
             }
             "--json" => {
                 i += 1;
@@ -251,12 +301,16 @@ pub fn run_cli() -> Result<()> {
         enable_split_spec,
         enable_narrow,
         enable_coalesce,
+        enable_wide_packed_prefill,
         kv_pages_override,
         snapshots_override,
         snapshot_alias_pages_override,
         host_snapshot_rows_override,
         max_active_per_rank_override,
         draft_tokens_override,
+        cold_churn_rate,
+        cold_churn_period_s,
+        cold_churn_scope,
     };
 
     let report = run_simulation(&traces, &profile, &cfg)?;
@@ -277,7 +331,7 @@ pub fn run_cli() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::engine::{run_simulation, SimConfig};
+    use super::engine::{run_simulation, ColdChurnScope, SimConfig};
     use super::input::{prepare_workload, SimTrace, SimTurn, SimWorkload};
     use super::timing::HardwareProfile;
 
@@ -340,12 +394,16 @@ mod tests {
             enable_split_spec: true,
             enable_narrow: true,
             enable_coalesce: true,
+            enable_wide_packed_prefill: false,
             kv_pages_override: Some(vec![4_096; 4]),
             snapshots_override: Some(512),
             snapshot_alias_pages_override: Some(0),
             host_snapshot_rows_override: None,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
+            cold_churn_rate: 0.0,
+            cold_churn_period_s: 60.0,
+            cold_churn_scope: ColdChurnScope::Full,
         };
 
         let r1 = run_simulation(&traces, &profile, &cfg).expect("sim run 1");
@@ -381,12 +439,16 @@ mod tests {
             enable_split_spec: true,
             enable_narrow: true,
             enable_coalesce: true,
+            enable_wide_packed_prefill: false,
             kv_pages_override: Some(vec![8_192; 4]),
             snapshots_override: Some(512),
             snapshot_alias_pages_override: Some(8),
             host_snapshot_rows_override: None,
             max_active_per_rank_override: Some(64),
             draft_tokens_override: None,
+            cold_churn_rate: 0.0,
+            cold_churn_period_s: 60.0,
+            cold_churn_scope: ColdChurnScope::Full,
         };
         let r240 = run_simulation(&traces, &p240, &cfg).expect("240w run");
         let r450 = run_simulation(&traces, &p450, &cfg).expect("450w run");
@@ -432,12 +494,16 @@ mod tests {
             enable_split_spec: true,
             enable_narrow: true,
             enable_coalesce: true,
+            enable_wide_packed_prefill: false,
             kv_pages_override: Some(vec![8_192; 4]),
             snapshots_override: Some(256),
             snapshot_alias_pages_override: Some(8),
             host_snapshot_rows_override: None,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
+            cold_churn_rate: 0.0,
+            cold_churn_period_s: 60.0,
+            cold_churn_scope: ColdChurnScope::Full,
         };
         let report = run_simulation(&traces, &profile, &cfg).expect("C8 Narrow run");
         assert!(
@@ -476,12 +542,16 @@ mod tests {
             enable_split_spec: true,
             enable_narrow: false,
             enable_coalesce: true,
+            enable_wide_packed_prefill: false,
             kv_pages_override: Some(vec![4_096; 4]),
             snapshots_override: Some(128),
             snapshot_alias_pages_override: Some(33),
             host_snapshot_rows_override: None,
             max_active_per_rank_override: Some(32),
             draft_tokens_override: None,
+            cold_churn_rate: 0.0,
+            cold_churn_period_s: 60.0,
+            cold_churn_scope: ColdChurnScope::Full,
         };
         let host_cfg = SimConfig {
             host_snapshot_rows_override: Some(512),
@@ -493,5 +563,90 @@ mod tests {
         assert_eq!(host.window.cache_at_close.snapshot_backing_pages, 0);
         assert_eq!(host.window.cache_at_close.snapshot_capacity, 4 * 512);
         assert!(host.window.output_tok_s > 0.0);
+
+        // Enforce 1/8 KV-exclusion validation matching `HostSnapshotPlan::plan`:
+        // 200 KV pages with 33 alias pages/slot cannot exclude even 1 row (33 > 200/8 = 25).
+        let invalid_cfg = SimConfig {
+            kv_pages_override: Some(vec![200; 4]),
+            host_snapshot_rows_override: Some(512),
+            ..base_cfg
+        };
+        assert!(run_simulation(&traces, &profile, &invalid_cfg).is_err());
+    }
+
+    #[test]
+    fn dp_ep_trace_sim_cold_churn_emits_salted_turn0_and_usability_buckets() {
+        let wl = synthetic_workload(32);
+        let profile = HardwareProfile::dsv41_export1f_240w();
+        let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
+        let cfg = SimConfig {
+            concurrency: 32,
+            window_seconds: 15.0,
+            warm_turns_per_trace: 2,
+            warm_full_pool: false,
+            skip_warm: false,
+            output_scale: 1.0,
+            seed: 5,
+            enable_split_spec: true,
+            enable_narrow: false,
+            enable_coalesce: true,
+            enable_wide_packed_prefill: false,
+            kv_pages_override: Some(vec![8_192; 4]),
+            snapshots_override: Some(256),
+            snapshot_alias_pages_override: Some(0),
+            host_snapshot_rows_override: None,
+            max_active_per_rank_override: Some(32),
+            draft_tokens_override: None,
+            cold_churn_rate: 0.25,
+            cold_churn_period_s: 10.0,
+            cold_churn_scope: ColdChurnScope::Full,
+        };
+        let report = run_simulation(&traces, &profile, &cfg).expect("cold-churn run");
+        let buckets = &report.window.usability_buckets;
+        assert!(
+            buckets.cold_churn_turn0.count > 0,
+            "expected salted Turn-0 cold-churn completions"
+        );
+        assert!(
+            buckets.fully_cold.count >= buckets.cold_churn_turn0.count,
+            "Full-scope cold-churn Turn-0 sessions must arrive completely uncached"
+        );
+        assert!(
+            buckets.warm_all.count > 0,
+            "warm sessions must continue completing alongside cold churn"
+        );
+        assert!(
+            !report.window.minutes.is_empty(),
+            "measured window must emit rolling minute usability slices"
+        );
+    }
+
+    #[test]
+    fn dp_ep_trace_sim_wide_packed_prefill_toggle_adds_mid_width_terminal_shapes() {
+        let profile = HardwareProfile::dsv41_c1024_240w();
+        let (default_manifest, _) = profile
+            .build_manifest_and_catalog_with_options(true, true, false)
+            .expect("default catalog must validate");
+        let (wide_manifest, _) = profile
+            .build_manifest_and_catalog_with_options(true, true, true)
+            .expect("wide packed prefill catalog must validate");
+
+        let expected = [
+            "packed-terminal-prefill-b8-w256-p2048",
+            "packed-terminal-prefill-b4-w512-p2048",
+            "packed-terminal-prefill-b8-w512-p4096",
+            "packed-terminal-prefill-b4-w1024-p4096",
+        ];
+        for name in expected {
+            assert!(
+                !default_manifest.graphs.iter().any(|g| g.name == name),
+                "default catalog must not include opt-in wide packed shape {name}"
+            );
+            assert!(
+                wide_manifest.graphs.iter().any(|g| g.name == name),
+                "opt-in wide packed prefill catalog must include {name}"
+            );
+        }
+        assert_eq!(wide_manifest.graphs.len(), default_manifest.graphs.len() + expected.len());
     }
 }

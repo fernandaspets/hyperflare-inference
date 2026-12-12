@@ -27,7 +27,90 @@ pub struct TurnRecord {
     pub end_to_end_ms: f64,
     pub lane_decode_tok_s: f64,
     pub is_opening_turn: bool,
+    pub is_cold_churn: bool,
     pub over_window: bool,
+}
+
+/// Summary TTFT percentiles for one uncached-prompt or arrival-class bucket.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TtftBucket {
+    pub count: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+}
+
+/// Per-uncached-length and cold-churn usability TTFT breakdown matching live ladder buckets.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UsabilityBuckets {
+    pub le_128: TtftBucket,
+    pub b_129_512: TtftBucket,
+    pub b_513_2048: TtftBucket,
+    pub b_2049_4096: TtftBucket,
+    pub b_4097_32768: TtftBucket,
+    pub gt_32768: TtftBucket,
+    pub fully_cold: TtftBucket,
+    pub cold_churn_turn0: TtftBucket,
+    pub cold_churn_all: TtftBucket,
+    pub warm_all: TtftBucket,
+}
+
+fn summarize_bucket(mut values: Vec<f64>) -> TtftBucket {
+    let count = values.len();
+    TtftBucket {
+        count,
+        p50_ms: percentile(&mut values, 0.50),
+        p95_ms: percentile(&mut values, 0.95),
+        p99_ms: percentile(&mut values, 0.99),
+    }
+}
+
+pub fn summarize_usability_buckets<'a>(turns: impl IntoIterator<Item = &'a TurnRecord>) -> UsabilityBuckets {
+    let mut le_128 = Vec::new();
+    let mut b_129_512 = Vec::new();
+    let mut b_513_2048 = Vec::new();
+    let mut b_2049_4096 = Vec::new();
+    let mut b_4097_32768 = Vec::new();
+    let mut gt_32768 = Vec::new();
+    let mut fully_cold = Vec::new();
+    let mut cold_churn_turn0 = Vec::new();
+    let mut cold_churn_all = Vec::new();
+    let mut warm_all = Vec::new();
+
+    for t in turns {
+        match t.uncached_tokens {
+            0..=128 => le_128.push(t.ttft_ms),
+            129..=512 => b_129_512.push(t.ttft_ms),
+            513..=2048 => b_513_2048.push(t.ttft_ms),
+            2049..=4096 => b_2049_4096.push(t.ttft_ms),
+            4097..=32768 => b_4097_32768.push(t.ttft_ms),
+            _ => gt_32768.push(t.ttft_ms),
+        }
+        if t.cached_tokens == 0 {
+            fully_cold.push(t.ttft_ms);
+        }
+        if t.is_cold_churn {
+            cold_churn_all.push(t.ttft_ms);
+            if t.is_opening_turn {
+                cold_churn_turn0.push(t.ttft_ms);
+            }
+        } else {
+            warm_all.push(t.ttft_ms);
+        }
+    }
+
+    UsabilityBuckets {
+        le_128: summarize_bucket(le_128),
+        b_129_512: summarize_bucket(b_129_512),
+        b_513_2048: summarize_bucket(b_513_2048),
+        b_2049_4096: summarize_bucket(b_2049_4096),
+        b_4097_32768: summarize_bucket(b_4097_32768),
+        gt_32768: summarize_bucket(gt_32768),
+        fully_cold: summarize_bucket(fully_cold),
+        cold_churn_turn0: summarize_bucket(cold_churn_turn0),
+        cold_churn_all: summarize_bucket(cold_churn_all),
+        warm_all: summarize_bucket(warm_all),
+    }
 }
 
 /// Fleet-wide scheduler cache and page-pool counters at a phase boundary.
@@ -113,6 +196,7 @@ pub struct WarmSummary {
     pub gpu_busy_pct: f64,
     pub cache_at_open: FleetCacheSnapshot,
     pub shape_counts: BTreeMap<String, u64>,
+    pub usability_buckets: UsabilityBuckets,
     pub minutes: Vec<WarmMinuteSample>,
 }
 
@@ -145,6 +229,8 @@ pub struct WindowSummary {
     pub snapshot_evictions_delta: u64,
     pub cache_at_close: FleetCacheSnapshot,
     pub shape_counts: BTreeMap<String, u64>,
+    pub usability_buckets: UsabilityBuckets,
+    pub minutes: Vec<WarmMinuteSample>,
 }
 
 /// Complete JSON report emitted by `dp_ep_trace_sim`.
@@ -239,6 +325,7 @@ pub fn summarize_warm(
         gpu_busy_pct,
         cache_at_open,
         shape_counts: waves.shape_counts.clone(),
+        usability_buckets: summarize_usability_buckets(turns.iter()),
         minutes,
     }
 }
@@ -249,6 +336,7 @@ pub fn summarize_window(
     waves: &PhaseWaveStats,
     cache_at_open: &FleetCacheSnapshot,
     cache_at_close: FleetCacheSnapshot,
+    minutes: Vec<WarmMinuteSample>,
 ) -> WindowSummary {
     let completed: Vec<&TurnRecord> = turns.iter().filter(|t| !t.over_window).collect();
     let prompt_tokens: u64 = completed.iter().map(|t| t.prompt_tokens as u64).sum();
@@ -323,5 +411,7 @@ pub fn summarize_window(
             .saturating_sub(cache_at_open.snapshot_evictions),
         cache_at_close,
         shape_counts: waves.shape_counts.clone(),
+        usability_buckets: summarize_usability_buckets(completed.iter().copied()),
+        minutes,
     }
 }

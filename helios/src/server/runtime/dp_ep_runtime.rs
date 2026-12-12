@@ -1580,7 +1580,8 @@ fn run_dp_ep_rank_thread(
             // confirms all rank streams have drained; this rank thread exclusively owns `executor`.
             let mut exec = unsafe { GraphExecutor::new_unstarted(manifest) }?;
             if let Some(plan) = host_plan.as_ref() {
-                exec.enable_host_snapshot_overflow(plan)?;
+                let enabled = exec.enable_host_snapshot_overflow(plan)?;
+                debug_assert_eq!(enabled, exec.host_snapshot_overflow_info().is_some());
             }
             Ok(exec)
         },

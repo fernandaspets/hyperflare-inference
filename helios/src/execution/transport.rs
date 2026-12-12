@@ -1284,8 +1284,15 @@ impl GraphExecutor {
             Error::execution(ExecutionError::State, "graph index out of range")
         })?;
         let is_split_proposal = self.manifest.is_split_proposal(graph);
-        let blocks_following = blocks_following || !graph.kind.pipelines() || is_split_proposal;
+        let has_host_snapshot_step = self
+            .resources
+            .as_ref()
+            .is_some_and(|resources| resources.host_snapshots.is_some())
+            && matches!(graph.kind, GraphKind::Restore | GraphKind::Snapshot);
+        let blocks_following =
+            blocks_following || !graph.kind.pipelines() || is_split_proposal || has_host_snapshot_step;
         let must_be_empty = is_split_proposal
+            || has_host_snapshot_step
             || super::threaded::protocol::step_requires_empty_queue(
                 graph.kind,
                 requires_empty_queue,

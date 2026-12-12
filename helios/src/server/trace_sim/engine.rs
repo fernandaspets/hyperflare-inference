@@ -34,6 +34,16 @@ use super::metrics::{
 };
 use super::timing::HardwareProfile;
 
+/// Scope of cold-session salting during continuous churn in the measured window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColdChurnScope {
+    /// Salt from token 0 so Turn 0 of every rotated session misses all prefix cache (`cached = 0`).
+    #[default]
+    Full,
+    /// Salt after `session_boundary` so Turn 0 reuses any shared system prompt but misses user history.
+    User,
+}
+
 /// Simulation configuration passed to [`run_simulation`].
 #[derive(Debug, Clone)]
 pub struct SimConfig {
@@ -49,16 +59,26 @@ pub struct SimConfig {
     pub enable_split_spec: bool,
     pub enable_narrow: bool,
     pub enable_coalesce: bool,
+    /// When true, adds candidate mid-width packed `TerminalPrefill` shapes
+    /// (`(8,256,2048)`, `(4,512,2048)`, `(8,512,4096)`, `(4,1024,4096)`) to the simulated catalog.
+    pub enable_wide_packed_prefill: bool,
     pub kv_pages_override: Option<Vec<u32>>,
     pub snapshots_override: Option<u32>,
     pub snapshot_alias_pages_override: Option<u32>,
     /// When `Some(n)` with `n > 0`, models the DP-EP host-DRAM state-snapshot overflow tier:
-    /// carves `<= 32` top-of-pool GPU transfer rows (`32 * snapshot_alias_pages` KV pages),
+    /// carves up to `32` top-of-pool GPU transfer rows bounded by `kv_pages / 8` KV exclusion,
     /// exposes `n` un-aliased host snapshot rows per rank, caps `Snapshot`/`Restore` batch
-    /// shapes to `<= 32`, and adds `60 µs/lane` PCIe Gen5 DMA overhead per `Snapshot`/`Restore`.
+    /// shapes to the carved transfer count, and adds `60 µs/lane` PCIe Gen5 DMA overhead.
     pub host_snapshot_rows_override: Option<u32>,
     pub max_active_per_rank_override: Option<usize>,
     pub draft_tokens_override: Option<usize>,
+    /// Fraction of concurrent lanes rotated into brand-new salted cold sessions each
+    /// `cold_churn_period_s` during the measured window (`0.0` = disabled).
+    pub cold_churn_rate: f64,
+    /// Rotation refill period in simulated seconds for continuous cold churn (default `60.0`).
+    pub cold_churn_period_s: f64,
+    /// Whether cold-churn salting invalidates the full prompt (`Full`) or only user turns (`User`).
+    pub cold_churn_scope: ColdChurnScope,
 }
 
 /// Fast deterministic xorshift64* PRNG for speculative draft confidences & acceptance.
@@ -93,6 +113,8 @@ struct PendingTurn {
     trace_idx: usize,
     turn_pos: usize,
     is_opening_turn: bool,
+    is_cold_churn: bool,
+    session_salt: u64,
     in_window: bool,
     started_ns: u64,
     _load_guard: Option<RankLoadGuard>,
@@ -103,6 +125,8 @@ struct LiveTurnMeta {
     trace_idx: usize,
     turn_pos: usize,
     is_opening_turn: bool,
+    is_cold_churn: bool,
+    session_salt: u64,
     in_window: bool,
     prompt_tokens: usize,
     cached_tokens: usize,
@@ -139,8 +163,42 @@ impl RankState {
         host_snapshot_rows: Option<u32>,
     ) -> Result<Self> {
         let host_overflow_rows = host_snapshot_rows.filter(|&n| n > 0);
-        let max_snap_restore_batch = host_overflow_rows
-            .map(|_| crate::execution::host_snapshot_overflow::MAX_TRANSFER_ROWS);
+        // Mirror `HostSnapshotPlan::plan`: shrink carved transfer rows from `MAX_TRANSFER_ROWS`
+        // down to 1 until excluded aliased KV pages fit within `kv_pages / 8` and leave at least
+        // `max_active_per_rank` usable pages, failing closed if even 1 transfer row does not fit.
+        let (usable_kv_pages, effective_snapshots, use_aliases, max_snap_restore_batch) =
+            if let Some(host_rows) = host_overflow_rows {
+                let max_excluded = kv_pages / 8;
+                let max_cap = crate::execution::host_snapshot_overflow::MAX_TRANSFER_ROWS;
+                let carved = (1..=max_cap).rev().find(|&count| {
+                    let excluded = (count as u32).saturating_mul(profile.snapshot_alias_pages);
+                    excluded <= max_excluded
+                        && (kv_pages.saturating_sub(excluded) as usize) >= max_active_per_rank
+                });
+                let Some(transfer_rows) = carved else {
+                    return Err(format!(
+                        "--host-snapshot-rows {host_rows} cannot carve even 1 transfer row within 1/8 KV exclusion bound (kv_pages={kv_pages}, alias_pages={})",
+                        profile.snapshot_alias_pages
+                    )
+                    .into());
+                };
+                let excluded = (transfer_rows as u32).saturating_mul(profile.snapshot_alias_pages);
+                (
+                    kv_pages.saturating_sub(excluded),
+                    host_rows,
+                    false,
+                    Some(transfer_rows),
+                )
+            } else if profile.snapshot_alias_pages > 0 {
+                (
+                    kv_pages,
+                    snapshots.min(kv_pages / profile.snapshot_alias_pages),
+                    true,
+                    None,
+                )
+            } else {
+                (kv_pages, snapshots, false, None)
+            };
         let wide_graphs: Vec<_> = manifest
             .graphs
             .iter()
@@ -182,20 +240,6 @@ impl RankState {
             }
         }
 
-        let (usable_kv_pages, effective_snapshots, use_aliases) =
-            if let Some(host_rows) = host_overflow_rows {
-                let transfer_rows = crate::execution::host_snapshot_overflow::MAX_TRANSFER_ROWS as u32;
-                let excluded = transfer_rows.saturating_mul(profile.snapshot_alias_pages);
-                (kv_pages.saturating_sub(excluded), host_rows, false)
-            } else if profile.snapshot_alias_pages > 0 {
-                (
-                    kv_pages,
-                    snapshots.min(kv_pages / profile.snapshot_alias_pages),
-                    true,
-                )
-            } else {
-                (kv_pages, snapshots, false)
-            };
         let limits = SchedulerLimits {
             max_active: max_active_per_rank,
             request_slots: max_active_per_rank,
@@ -316,6 +360,37 @@ struct ClientLane {
     ready_at_ns: u64,
     in_flight: bool,
     done_warm: bool,
+    is_cold_churn: bool,
+    session_salt: u64,
+}
+
+fn build_turn_prompt(
+    trace: &PreparedTrace,
+    prompt_tokens: usize,
+    session_salt: u64,
+    scope: ColdChurnScope,
+) -> Vec<u32> {
+    let mut prompt = trace.full_tokens[..prompt_tokens].to_vec();
+    if session_salt == 0 || prompt.is_empty() {
+        return prompt;
+    }
+    let start = match scope {
+        ColdChurnScope::Full => 0,
+        ColdChurnScope::User => {
+            if trace.session_boundary > 0 && trace.session_boundary < prompt.len() {
+                trace.session_boundary
+            } else {
+                0
+            }
+        }
+    };
+    let s0 = 100_000u32 + ((session_salt as u32) % 20_000);
+    let s1 = 80_000u32 + (((session_salt >> 14) as u32) % 20_000);
+    prompt[start] = s0;
+    if start + 1 < prompt.len() {
+        prompt[start + 1] = s1;
+    }
+    prompt
 }
 
 fn snapshot_fleet_cache(ranks: &[RankState]) -> FleetCacheSnapshot {
@@ -704,8 +779,11 @@ pub fn run_simulation(
     }
     let spec_width = profile.draft_tokens.clamp(1, 7) + 1;
 
-    let (manifest, catalog) =
-        profile.build_manifest_and_catalog(cfg.enable_split_spec, cfg.enable_narrow)?;
+    let (manifest, catalog) = profile.build_manifest_and_catalog_with_options(
+        cfg.enable_split_spec,
+        cfg.enable_narrow,
+        cfg.enable_wide_packed_prefill,
+    )?;
     let world_size = profile.world_size;
     let max_active_per_rank = profile.max_active_per_rank;
 
@@ -743,10 +821,22 @@ pub fn run_simulation(
             ready_at_ns: 0,
             in_flight: false,
             done_warm: cfg.skip_warm || (!cfg.warm_full_pool && cfg.warm_turns_per_trace == 0),
+            is_cold_churn: false,
+            session_salt: 0,
         })
         .collect();
     let mut warm_next_trace = cfg.concurrency.min(traces.len());
     let mut next_trace_cursor = cfg.concurrency % traces.len();
+    let churn_enabled = cfg.cold_churn_rate > 0.0 && cfg.cold_churn_period_s > 0.0;
+    let churn_period_ns = (cfg.cold_churn_period_s.max(1.0) * 1e9) as u64;
+    let churn_rotations_per_period = if churn_enabled {
+        ((cfg.concurrency as f64) * cfg.cold_churn_rate.clamp(0.0, 1.0)).round() as usize
+    } else {
+        0
+    };
+    let mut churn_budget_remaining: usize = 0;
+    let mut next_churn_refill_ns: u64 = u64::MAX;
+    let mut next_churn_salt: u64 = 0;
 
     let mut now_ns: u64 = 0;
     let mut wave_step: u64 = 0;
@@ -754,16 +844,25 @@ pub fn run_simulation(
     let mut window_open_ns: u64 = 0;
     let window_duration_ns: u64 = (cfg.window_seconds * 1e9) as u64;
     let mut window_deadline_ns: u64 = if in_window { window_duration_ns } else { u64::MAX };
+    if in_window && churn_rotations_per_period > 0 {
+        churn_budget_remaining = churn_rotations_per_period;
+        next_churn_refill_ns = churn_period_ns;
+    }
 
     let mut warm_waves = PhaseWaveStats::default();
     let mut window_waves = PhaseWaveStats::default();
     let mut warm_turns: Vec<TurnRecord> = Vec::new();
     let mut window_turns: Vec<TurnRecord> = Vec::new();
     let mut warm_minutes: Vec<WarmMinuteSample> = Vec::new();
+    let mut window_minutes: Vec<WarmMinuteSample> = Vec::new();
     let mut next_warm_sample_ns: u64 = 60_000_000_000;
     let mut last_warm_sample_ns: u64 = 0;
     let mut last_warm_turn_idx: usize = 0;
     let mut last_warm_evictions: u64 = 0;
+    let mut next_window_sample_ns: u64 = if in_window { 60_000_000_000 } else { u64::MAX };
+    let mut last_window_sample_ns: u64 = 0;
+    let mut last_window_turn_idx: usize = 0;
+    let mut last_window_evictions: u64 = 0;
     let mut cache_at_open = boot_cache.clone();
 
     let narrow_max_fleet = if cfg.enable_narrow {
@@ -821,6 +920,14 @@ pub fn run_simulation(
                 window_open_ns = now_ns;
                 window_deadline_ns = now_ns.saturating_add(window_duration_ns);
                 cache_at_open = snapshot_fleet_cache(&ranks);
+                last_window_sample_ns = now_ns;
+                last_window_turn_idx = 0;
+                last_window_evictions = cache_at_open.snapshot_evictions;
+                next_window_sample_ns = now_ns.saturating_add(60_000_000_000);
+                if churn_rotations_per_period > 0 {
+                    churn_budget_remaining = churn_rotations_per_period;
+                    next_churn_refill_ns = now_ns.saturating_add(churn_period_ns);
+                }
                 // Reset lanes cleanly to the ordered pool head for the measured window,
                 // matching the real warm-rung benchmark protocol.
                 for (lane_idx, c) in client_lanes.iter_mut().enumerate() {
@@ -828,11 +935,20 @@ pub fn run_simulation(
                     c.next_turn = 0;
                     c.ready_at_ns = now_ns;
                     c.in_flight = false;
+                    c.is_cold_churn = false;
+                    c.session_salt = 0;
                 }
                 next_trace_cursor = cfg.concurrency % traces.len();
             }
         } else if now_ns >= window_deadline_ns {
             break;
+        } else if churn_rotations_per_period > 0 && now_ns >= next_churn_refill_ns {
+            while next_churn_refill_ns <= now_ns {
+                churn_budget_remaining = churn_budget_remaining
+                    .saturating_add(churn_rotations_per_period)
+                    .min(cfg.concurrency);
+                next_churn_refill_ns = next_churn_refill_ns.saturating_add(churn_period_ns);
+            }
         }
 
         // 2. Dispatch ready client lanes into rank pending queues.
@@ -872,7 +988,19 @@ pub fn run_simulation(
                     lane.trace_idx = next_trace_cursor;
                     next_trace_cursor = (next_trace_cursor + 1) % traces.len();
                     lane.next_turn = 0;
+                    lane.is_cold_churn = false;
+                    lane.session_salt = 0;
                 }
+            }
+            if in_window && churn_budget_remaining > 0 && !lane.is_cold_churn {
+                // Rotate this lane into a brand-new salted cold session at Turn 0.
+                churn_budget_remaining -= 1;
+                next_churn_salt += 1;
+                lane.trace_idx = next_trace_cursor;
+                next_trace_cursor = (next_trace_cursor + 1) % traces.len();
+                lane.next_turn = 0;
+                lane.is_cold_churn = true;
+                lane.session_salt = next_churn_salt;
             }
             if !in_window && !cfg.warm_full_pool && lane.next_turn >= cfg.warm_turns_per_trace {
                 lane.done_warm = true;
@@ -881,7 +1009,14 @@ pub fn run_simulation(
 
             let trace = &traces[lane.trace_idx];
             let turn = &trace.turns[lane.next_turn];
-            let prompt_slice = &trace.full_tokens[..turn.prompt_tokens];
+            let salted_prompt;
+            let prompt_slice: &[u32] = if lane.session_salt != 0 {
+                salted_prompt =
+                    build_turn_prompt(trace, turn.prompt_tokens, lane.session_salt, cfg.cold_churn_scope);
+                &salted_prompt
+            } else {
+                &trace.full_tokens[..turn.prompt_tokens]
+            };
             let (rank_idx, load_guard) = if in_narrow_mode && narrow_max_fleet > 0 {
                 (0usize, None)
             } else {
@@ -896,6 +1031,8 @@ pub fn run_simulation(
                 trace_idx: lane.trace_idx,
                 turn_pos: lane.next_turn,
                 is_opening_turn: is_opening,
+                is_cold_churn: lane.is_cold_churn,
+                session_salt: lane.session_salt,
                 in_window,
                 started_ns: lane.ready_at_ns.min(now_ns),
                 _load_guard: load_guard,
@@ -915,6 +1052,7 @@ pub fn run_simulation(
                     && trace.shared_head
                     && trace.session_boundary > 0
                     && !r.shared_head_cached
+                    && !(pt.session_salt != 0 && cfg.cold_churn_scope == ColdChurnScope::Full)
                 {
                     if let Some(pioneer) = r.cold_head_pioneer_handle {
                         if r.live.contains_key(&pioneer) {
@@ -925,8 +1063,10 @@ pub fn run_simulation(
                     }
                 }
 
+                let prompt =
+                    build_turn_prompt(trace, turn.prompt_tokens, pt.session_salt, cfg.cold_churn_scope);
                 let spec = RequestSpec {
-                    prompt: trace.full_tokens[..turn.prompt_tokens].to_vec(),
+                    prompt,
                     message_boundaries: turn.message_boundaries.clone(),
                     conditioning: Vec::new(),
                     max_new_tokens: turn.output_tokens as u32,
@@ -946,6 +1086,7 @@ pub fn run_simulation(
                         if cfg.enable_coalesce
                             && trace.shared_head
                             && trace.session_boundary > 0
+                            && !(pt.session_salt != 0 && cfg.cold_churn_scope == ColdChurnScope::Full)
                             && cached_tokens < trace.session_boundary
                             && r.cold_head_pioneer_handle.is_none()
                         {
@@ -953,6 +1094,7 @@ pub fn run_simulation(
                         }
                         if trace.shared_head
                             && trace.session_boundary > 0
+                            && !(pt.session_salt != 0 && cfg.cold_churn_scope == ColdChurnScope::Full)
                             && cached_tokens >= trace.session_boundary
                         {
                             r.shared_head_cached = true;
@@ -964,6 +1106,8 @@ pub fn run_simulation(
                                 trace_idx: pt.trace_idx,
                                 turn_pos: pt.turn_pos,
                                 is_opening_turn: pt.is_opening_turn,
+                                is_cold_churn: pt.is_cold_churn,
+                                session_salt: pt.session_salt,
                                 in_window: pt.in_window,
                                 prompt_tokens: turn.prompt_tokens,
                                 cached_tokens,
@@ -1104,10 +1248,20 @@ pub fn run_simulation(
                 }
                 if let Some(meta) = r.live.remove(&handle) {
                     let trace = &traces[meta.trace_idx];
-                    let prompt = &trace.full_tokens[..meta.prompt_tokens];
-                    router.record_rank_prefix(r.rank, prompt);
-                    if trace.shared_head && trace.session_boundary > 0 {
-                        r.shared_head_cached = true;
+                    if meta.session_salt != 0 {
+                        let salted = build_turn_prompt(
+                            trace,
+                            meta.prompt_tokens,
+                            meta.session_salt,
+                            cfg.cold_churn_scope,
+                        );
+                        router.record_rank_prefix(r.rank, &salted);
+                    } else {
+                        let prompt = &trace.full_tokens[..meta.prompt_tokens];
+                        router.record_rank_prefix(r.rank, prompt);
+                        if trace.shared_head && trace.session_boundary > 0 {
+                            r.shared_head_cached = true;
+                        }
                     }
                     let finish_ns = now_ns + rank_local_ns;
                     let first_ns = meta.first_output_ns.unwrap_or(finish_ns);
@@ -1135,6 +1289,7 @@ pub fn run_simulation(
                         end_to_end_ms: e2e_ms,
                         lane_decode_tok_s,
                         is_opening_turn: meta.is_opening_turn,
+                        is_cold_churn: meta.is_cold_churn,
                         over_window: in_window && finish_ns > window_deadline_ns,
                     };
                     if meta.in_window {
@@ -1780,6 +1935,40 @@ pub fn run_simulation(
             while next_warm_sample_ns <= now_ns {
                 next_warm_sample_ns = next_warm_sample_ns.saturating_add(60_000_000_000);
             }
+        } else if in_window && now_ns >= next_window_sample_ns {
+            let snap = snapshot_fleet_cache(&ranks);
+            let dt_s = ((now_ns.saturating_sub(last_window_sample_ns)) as f64 / 1e9).max(1e-6);
+            let slice = &window_turns[last_window_turn_idx..];
+            let pf_toks: u64 = slice.iter().map(|t| t.uncached_tokens as u64).sum();
+            let gen_toks: u64 = slice.iter().map(|t| t.output_tokens as u64).sum();
+            let mut ttfts: Vec<f64> = slice.iter().map(|t| t.ttft_ms).collect();
+            let backing_pct = if snap.kv_capacity_pages > 0 {
+                (snap.snapshot_backing_pages as f64) * 100.0 / (snap.kv_capacity_pages as f64)
+            } else {
+                0.0
+            };
+            window_minutes.push(WarmMinuteSample {
+                minute: window_minutes.len() + 1,
+                elapsed_s: (now_ns.saturating_sub(window_open_ns) as f64) / 1e9,
+                prefill_tok_s: (pf_toks as f64) / dt_s,
+                gen_tok_s: (gen_toks as f64) / dt_s,
+                turns_completed: slice.len(),
+                ttft_p50_ms: percentile(&mut ttfts, 0.50),
+                ttft_p95_ms: percentile(&mut ttfts, 0.95),
+                active_lanes: ranks.iter().map(|r| r.live.len()).sum(),
+                pending_lanes: ranks.iter().map(|r| r.pending.len()).sum(),
+                kv_free_pct: snap.kv_free_pct,
+                snapshot_backing_pct: backing_pct,
+                evictions_delta: snap
+                    .snapshot_evictions
+                    .saturating_sub(last_window_evictions),
+            });
+            last_window_sample_ns = now_ns;
+            last_window_turn_idx = window_turns.len();
+            last_window_evictions = snap.snapshot_evictions;
+            while next_window_sample_ns <= now_ns {
+                next_window_sample_ns = next_window_sample_ns.saturating_add(60_000_000_000);
+            }
         }
     }
     if iterations >= max_iterations {
@@ -1790,6 +1979,35 @@ pub fn run_simulation(
     }
 
     let cache_at_close = snapshot_fleet_cache(&ranks);
+    if in_window && (now_ns > last_window_sample_ns || window_turns.len() > last_window_turn_idx) {
+        let dt_s = ((now_ns.saturating_sub(last_window_sample_ns)) as f64 / 1e9).max(1e-6);
+        let slice = &window_turns[last_window_turn_idx..];
+        let pf_toks: u64 = slice.iter().map(|t| t.uncached_tokens as u64).sum();
+        let gen_toks: u64 = slice.iter().map(|t| t.output_tokens as u64).sum();
+        let mut ttfts: Vec<f64> = slice.iter().map(|t| t.ttft_ms).collect();
+        let backing_pct = if cache_at_close.kv_capacity_pages > 0 {
+            (cache_at_close.snapshot_backing_pages as f64) * 100.0
+                / (cache_at_close.kv_capacity_pages as f64)
+        } else {
+            0.0
+        };
+        window_minutes.push(WarmMinuteSample {
+            minute: window_minutes.len() + 1,
+            elapsed_s: (now_ns.saturating_sub(window_open_ns) as f64) / 1e9,
+            prefill_tok_s: (pf_toks as f64) / dt_s,
+            gen_tok_s: (gen_toks as f64) / dt_s,
+            turns_completed: slice.len(),
+            ttft_p50_ms: percentile(&mut ttfts, 0.50),
+            ttft_p95_ms: percentile(&mut ttfts, 0.95),
+            active_lanes: ranks.iter().map(|r| r.live.len()).sum(),
+            pending_lanes: ranks.iter().map(|r| r.pending.len()).sum(),
+            kv_free_pct: cache_at_close.kv_free_pct,
+            snapshot_backing_pct: backing_pct,
+            evictions_delta: cache_at_close
+                .snapshot_evictions
+                .saturating_sub(last_window_evictions),
+        });
+    }
     let warm_wall_s = (window_open_ns as f64) / 1e9;
     let actual_window_s = if in_window {
         (now_ns.saturating_sub(window_open_ns) as f64) / 1e9
@@ -1810,6 +2028,7 @@ pub fn run_simulation(
         &window_waves,
         &cache_at_open,
         cache_at_close,
+        window_minutes,
     );
 
     Ok(SimReport {

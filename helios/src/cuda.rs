@@ -1168,6 +1168,17 @@ impl Stream {
         offset: usize,
         nbytes: usize,
     ) -> Result<()> {
+        if offset
+            .checked_add(nbytes)
+            .is_none_or(|end| end > host.nbytes)
+        {
+            return Err(Error::execution(
+                ExecutionError::Upload,
+                "pinned host upload exceeds allocation bounds",
+            ));
+        }
+        // SAFETY: Bounds were verified above; caller guarantees stream-ordered lifetime of
+        // both `host` and `device`.
         self.driver.check("cuMemcpyHtoDAsync_v2", unsafe {
             (self.driver.upload)(
                 device as u64,

@@ -284,6 +284,10 @@ pub(super) struct Metrics {
     host_retirement_buckets: [AtomicU64; 8],
     host_retirement_pinned: AtomicU64,
     host_restores_by_tier: [AtomicU64; 3],
+    /// Monotonic counter for DP-EP pinned host-DRAM state-snapshot restores, folded into
+    /// `flare_host_cache_restores_total{tier="dram"}` at render time so periodic `Metrics::store`
+    /// snapshots cannot overwrite or regress it.
+    host_snapshot_overflow_restores: AtomicU64,
     host_lookup_outcomes: [AtomicU64; 5],
     host_store_reasons: [AtomicU64; 7],
     pub(super) host_retry_success: AtomicU64,
@@ -631,7 +635,8 @@ impl Metrics {
 
     pub(super) fn record_host_dram_restores(&self, count: u64) {
         if count != 0 {
-            self.host_restores_by_tier[1].fetch_add(count, Ordering::Relaxed);
+            self.host_snapshot_overflow_restores
+                .fetch_add(count, Ordering::Relaxed);
         }
     }
 
@@ -829,14 +834,18 @@ impl Metrics {
                 let _ = writeln!(text, "flare_kv_codec_verification_failures_total{{stage=\"{stage}\"}} {value}");
             }
         }
-        for (tier, count) in ["gpu", "dram", "nvme"]
+        let dram_overflow = self.host_snapshot_overflow_restores.load(Ordering::Relaxed);
+        for (idx, (tier, count)) in ["gpu", "dram", "nvme"]
             .iter()
             .zip(&self.host_restores_by_tier)
+            .enumerate()
         {
+            let value = count
+                .load(Ordering::Relaxed)
+                .saturating_add(if idx == 1 { dram_overflow } else { 0 });
             let _ = writeln!(
                 text,
-                "flare_host_cache_restores_total{{tier=\"{tier}\"}} {}",
-                count.load(Ordering::Relaxed)
+                "flare_host_cache_restores_total{{tier=\"{tier}\"}} {value}"
             );
         }
         let _ = writeln!(text, "# TYPE flare_host_cache_retirement_seconds histogram");
@@ -2403,6 +2412,34 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing rendered line {expected}\n{text}");
         }
+    }
+
+    #[test]
+    fn host_dram_snapshot_restores_survive_store_overwrites_monotonically() {
+        let metrics = Metrics::new(64, 64, 0, 8);
+        metrics.record_host_dram_restores(7);
+        assert!(
+            metrics
+                .render()
+                .contains("flare_host_cache_restores_total{tier=\"dram\"} 7\n")
+        );
+
+        let mut stats = flare_selene::StoreStats::default();
+        stats.restores_by_tier = [2, 3, 1];
+        metrics.store(stats);
+        let text = metrics.render();
+        assert!(text.contains("flare_host_cache_restores_total{tier=\"gpu\"} 2\n"));
+        assert!(text.contains("flare_host_cache_restores_total{tier=\"dram\"} 10\n"));
+        assert!(text.contains("flare_host_cache_restores_total{tier=\"nvme\"} 1\n"));
+
+        // Even if store resets to zero, overflow counter stays monotonic.
+        metrics.store(flare_selene::StoreStats::default());
+        metrics.record_host_dram_restores(5);
+        assert!(
+            metrics
+                .render()
+                .contains("flare_host_cache_restores_total{tier=\"dram\"} 12\n")
+        );
     }
 }
 
