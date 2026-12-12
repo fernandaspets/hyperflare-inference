@@ -4467,6 +4467,7 @@ impl RequestScheduler {
         let prompt_tokens = request.prompt_tokens as u64;
         let preserve_message_anchor = request.preserve_message_anchor;
         let raw_anchor = request.checkpoint_anchor() as u64;
+        let admission_reused_tokens = request.admission_reused_tokens;
         let result = self.cache.publish_with_retention(&history, &proposal, capture.role, request.checkpoints.demand_epoch)?;
         if capture.consumed_tokens == prompt_tokens
             && let Some(published_id) = match result {
@@ -4482,6 +4483,7 @@ impl RequestScheduler {
                     .record_suppressed(published_id, skipped_key, prompt_tokens);
             } else if preserve_message_anchor
                 && capture.role == RetentionRole::Endpoint
+                && admission_reused_tokens < raw_anchor
                 && raw_anchor < prompt_tokens
                 && prompt_tokens.saturating_sub(raw_anchor) < self.capabilities.page_tokens as u64
                 && let Some(parent_id) = proposal.parent
