@@ -423,9 +423,21 @@ impl Bootstrap {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .ok_or("adaptive verification alpha must be finite and greater than zero")?;
         }
+        let cost_cache_path = match object.get("cost_cache_path") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) if !raw.trim().is_empty() => {
+                Some(std::path::PathBuf::from(raw))
+            }
+            Some(_) => {
+                return Err(
+                    "server configuration cost_cache_path must be a non-empty string".into(),
+                );
+            }
+        };
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
+            cost_cache_path,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()
@@ -1010,7 +1022,7 @@ mod tests {
 
         // Preloading a config that omits `template_defaults` must not cause a cache hit when a
         // subsequent load passes an explicit `"template_defaults": null`.
-        let mut omitted = declared;
+        let mut omitted = declared.clone();
         omitted.as_object_mut().unwrap().remove("template_defaults");
         let preloaded = preload_frontend(&omitted).unwrap();
         let mut with_null = omitted.clone();
@@ -1043,5 +1055,26 @@ mod tests {
             .expect("Bootstrap::load must validate ParallelismContract")
             .to_string();
         assert!(err.contains("at least two ranks"), "{err}");
+
+        // Bootstrap::load parses optional cost_cache_path and rejects empty or non-string values.
+        let mut with_cache = declared;
+        with_cache["cost_cache_path"] = json!("/var/cache/flare/cost-curves");
+        let loaded = Bootstrap::load(&with_cache.to_string(), &manifest).unwrap();
+        assert_eq!(
+            loaded.server.cost_cache_path,
+            Some(std::path::PathBuf::from("/var/cache/flare/cost-curves"))
+        );
+        with_cache["cost_cache_path"] = json!("   ");
+        let empty_err = Bootstrap::load(&with_cache.to_string(), &manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(empty_err.contains("cost_cache_path"), "{empty_err}");
+        with_cache["cost_cache_path"] = json!(123);
+        let type_err = Bootstrap::load(&with_cache.to_string(), &manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(type_err.contains("cost_cache_path"), "{type_err}");
     }
 }
