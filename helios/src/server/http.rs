@@ -263,22 +263,149 @@ const MAX_HTTP_PREFIX_CACHE_BYTES_SCALED: usize = 512 * 1024 * 1024;
 const HTTP_PREFIX_CACHE_ENTRIES_PER_SLOT: usize = 4;
 const HTTP_PREFIX_CACHE_BYTES_PER_SLOT: usize = 512 * 1024;
 
+const TIER_PROBATIONARY: u8 = 0;
+const TIER_PROTECTED: u8 = 1;
+/// Cap the protected SLRU tier at 75% of cache capacity (entries and bytes) so
+/// stale warm sessions demote cleanly back to probationary instead of pinning
+/// capacity forever under turnover.
+const PROTECTED_CAP_NUM: usize = 3;
+const PROTECTED_CAP_DEN: usize = 4;
+/// Upper bound a sibling worker waits on an in-flight `sys_key` pioneer before
+/// falling back to independent rendering.
+const SINGLE_FLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum SingleFlightState<V> {
+    Pending,
+    Ready(Arc<V>),
+    Failed,
+}
+
+struct SingleFlightCell<V> {
+    state: Mutex<SingleFlightState<V>>,
+    cv: std::sync::Condvar,
+}
+
+impl<V> SingleFlightCell<V> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SingleFlightState::Pending),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> Option<Arc<V>> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        while matches!(*guard, SingleFlightState::Pending) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next, res) = self
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        match &*guard {
+            SingleFlightState::Ready(v) => Some(v.clone()),
+            SingleFlightState::Pending | SingleFlightState::Failed => None,
+        }
+    }
+
+    fn complete(&self, value: Option<Arc<V>>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, SingleFlightState::Pending) {
+            *guard = match value {
+                Some(v) => SingleFlightState::Ready(v),
+                None => SingleFlightState::Failed,
+            };
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// RAII pioneer lease for a cold `sys_key` render. Publishes the rendered
+/// prefix into the cache and wakes all coalesced sibling waiters; if dropped
+/// without publishing (error or panic), removes the inflight entry and wakes
+/// waiters so no sibling stalls.
+struct PrefixFlightGuard<'a, V> {
+    cache: &'a Mutex<RenderedPrefixCache<V>>,
+    sys_key: u64,
+    cell: Arc<SingleFlightCell<V>>,
+    finished: bool,
+}
+
+impl<V> PrefixFlightGuard<'_, V> {
+    fn publish_sized(
+        mut self,
+        keys: &[u64],
+        prefix: Arc<V>,
+        bytes: usize,
+        matched_key: Option<u64>,
+    ) {
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.publish_keys_sized(keys, prefix.clone(), bytes, matched_key);
+            cache.clear_inflight_if_same(self.sys_key, &self.cell);
+        }
+        self.cell.complete(Some(prefix));
+        self.finished = true;
+    }
+}
+
+impl PrefixFlightGuard<'_, crate::frontend::RenderedPrefix> {
+    fn publish(
+        self,
+        keys: &[u64],
+        prefix: Arc<crate::frontend::RenderedPrefix>,
+        matched_key: Option<u64>,
+    ) {
+        let bytes = prefix.estimated_bytes();
+        self.publish_sized(keys, prefix, bytes, matched_key);
+    }
+}
+
+impl<V> Drop for PrefixFlightGuard<'_, V> {
+    fn drop(&mut self) {
+        if !self.finished {
+            {
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.clear_inflight_if_same(self.sys_key, &self.cell);
+            }
+            self.cell.complete(None);
+        }
+    }
+}
+
 struct CachedPrefixEntry<V> {
     prefix: Arc<V>,
     last_used: u64,
+    tier: u8,
+    estimated_bytes: usize,
 }
 
-/// Bounded O(log N) LRU cache of [`crate::frontend::RenderedPrefix`] handles keyed by incremental
-/// conversation-prefix fingerprints so stateless multi-turn HTTP requests skip re-tokenizing
-/// unchanged system prompts and prior conversation turns.
+/// Bounded O(log N) 2-tier scan-resistant SLRU cache of [`crate::frontend::RenderedPrefix`]
+/// handles keyed by incremental conversation-prefix fingerprints, with single-flight
+/// coalescing on shared `sys_key` (`keys[0]`) cold-arrival bursts so concurrent requests
+/// skip redundant prefix tokenization and 1-hit cold-churn sessions never evict hot
+/// multi-turn warm sessions or shared system prompts.
 pub(super) struct RenderedPrefixCache<V = crate::frontend::RenderedPrefix> {
     entries: std::collections::HashMap<u64, CachedPrefixEntry<V>>,
-    /// Exact LRU order (`last_used -> key`) for O(log N) eviction under the HTTP prefix mutex.
-    lru_order: std::collections::BTreeMap<u64, u64>,
+    /// Exact 2-tier SLRU order (`(tier, last_used) -> key`): probationary (`0`) entries
+    /// always sort ahead of protected (`1`) entries for O(log N) scan-resistant eviction.
+    lru_order: std::collections::BTreeMap<(u8, u64), u64>,
     /// Tracks `(ref_count_in_cache, bytes)` per unique `Arc<V>` allocation so
     /// storing the same prefix under both `full_key` and `sys_key` counts its bytes once.
     arc_counts: std::collections::HashMap<usize, (usize, usize)>,
+    /// Active cold-arrival `sys_key` renders being coalesced across frontend workers.
+    inflight: std::collections::HashMap<u64, Arc<SingleFlightCell<V>>>,
     total_bytes: usize,
+    protected_entries: usize,
+    protected_bytes: usize,
     tick: u64,
     max_entries: usize,
     max_bytes: usize,
@@ -309,26 +436,205 @@ impl<V> RenderedPrefixCache<V> {
             entries: std::collections::HashMap::new(),
             lru_order: std::collections::BTreeMap::new(),
             arc_counts: std::collections::HashMap::new(),
+            inflight: std::collections::HashMap::new(),
             total_bytes: 0,
+            protected_entries: 0,
+            protected_bytes: 0,
             tick: 0,
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(2),
         }
     }
 
-    fn lookup_deepest(&mut self, keys: &[u64]) -> Option<Arc<V>> {
-        for &key in keys.iter().rev() {
-            if let Some(entry) = self.entries.get_mut(&key) {
-                let old_stamp = entry.last_used;
-                self.tick = self.tick.wrapping_add(1);
-                let new_stamp = self.tick;
+    fn next_stamp(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn clear_inflight_if_same(&mut self, sys_key: u64, cell: &Arc<SingleFlightCell<V>>) {
+        if self
+            .inflight
+            .get(&sys_key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, cell))
+        {
+            self.inflight.remove(&sys_key);
+        }
+    }
+
+    /// Sets `key`'s tier and refreshes its recency stamp, returning a clone of its prefix.
+    fn set_tier_and_touch(&mut self, key: u64, new_tier: u8) -> Option<Arc<V>> {
+        let new_stamp = self.next_stamp();
+        let entry = self.entries.get_mut(&key)?;
+        let old_tier = entry.tier;
+        let old_stamp = entry.last_used;
+        self.lru_order.remove(&(old_tier, old_stamp));
+        if old_tier != new_tier {
+            if new_tier == TIER_PROTECTED {
+                self.protected_entries = self.protected_entries.saturating_add(1);
+                self.protected_bytes = self.protected_bytes.saturating_add(entry.estimated_bytes);
+            } else {
+                self.protected_entries = self.protected_entries.saturating_sub(1);
+                self.protected_bytes = self.protected_bytes.saturating_sub(entry.estimated_bytes);
+            }
+            entry.tier = new_tier;
+        }
+        entry.last_used = new_stamp;
+        self.lru_order.insert((new_tier, new_stamp), key);
+        Some(entry.prefix.clone())
+    }
+
+    /// Refreshes `key`'s recency stamp within its existing tier without promoting
+    /// a soon-to-be-superseded parent turn key into the protected tier.
+    fn touch_keep_tier(&mut self, key: u64) -> Option<Arc<V>> {
+        let new_stamp = self.next_stamp();
+        let entry = self.entries.get_mut(&key)?;
+        let tier = entry.tier;
+        let old_stamp = entry.last_used;
+        self.lru_order.remove(&(tier, old_stamp));
+        entry.last_used = new_stamp;
+        self.lru_order.insert((tier, new_stamp), key);
+        Some(entry.prefix.clone())
+    }
+
+    /// Demotes the stalest protected entries back to the probationary tier when
+    /// the protected tier exceeds 75% of cache capacity, preserving room for
+    /// newly arriving multi-turn sessions while keeping dead sessions reclaimable.
+    fn demote_protected_if_needed(&mut self) {
+        let max_prot_entries = (self.max_entries.saturating_mul(PROTECTED_CAP_NUM)
+            / PROTECTED_CAP_DEN)
+            .min(self.max_entries.saturating_sub(1));
+        let max_prot_bytes =
+            self.max_bytes.saturating_mul(PROTECTED_CAP_NUM) / PROTECTED_CAP_DEN;
+        while self.protected_entries > max_prot_entries
+            || (self.protected_entries > 1 && self.protected_bytes > max_prot_bytes)
+        {
+            let Some((&(tier, old_stamp), &victim)) =
+                self.lru_order.range((TIER_PROTECTED, 0)..).next()
+            else {
+                break;
+            };
+            debug_assert_eq!(tier, TIER_PROTECTED);
+            self.lru_order.remove(&(tier, old_stamp));
+            let new_stamp = self.next_stamp();
+            if let Some(entry) = self.entries.get_mut(&victim) {
+                entry.tier = TIER_PROBATIONARY;
                 entry.last_used = new_stamp;
-                self.lru_order.remove(&old_stamp);
-                self.lru_order.insert(new_stamp, key);
-                return Some(entry.prefix.clone());
+                self.protected_entries = self.protected_entries.saturating_sub(1);
+                self.protected_bytes = self.protected_bytes.saturating_sub(entry.estimated_bytes);
+                self.lru_order.insert((TIER_PROBATIONARY, new_stamp), victim);
             }
         }
+    }
+
+    fn lookup_deepest_with_key(&mut self, keys: &[u64]) -> Option<(u64, Arc<V>)> {
+        for (idx, &key) in keys.iter().enumerate().rev() {
+            if !self.entries.contains_key(&key) {
+                continue;
+            }
+            let prefix = if idx == 0 {
+                // Direct reuse of `keys[0]` (shared `sys_key` across sessions, or
+                // single-key lookup): promote and keep protected.
+                self.set_tier_and_touch(key, TIER_PROTECTED)?
+            } else {
+                // Deeper multi-turn hit: keep the matched parent in its current tier
+                // (it will be superseded and demoted once the new turn publishes) while
+                // keeping the shared root `sys_key` (`keys[0]`) warm and protected.
+                let prefix = self.touch_keep_tier(key)?;
+                let _ = self.set_tier_and_touch(keys[0], TIER_PROTECTED);
+                prefix
+            };
+            self.demote_protected_if_needed();
+            return Some((key, prefix));
+        }
         None
+    }
+
+    #[cfg(test)]
+    fn lookup_deepest(&mut self, keys: &[u64]) -> Option<Arc<V>> {
+        self.lookup_deepest_with_key(keys).map(|(_, p)| p)
+    }
+
+    /// Look up the deepest cached prefix or coalesce concurrent cold arrivals
+    /// sharing `keys[0]` behind one pioneer render (`PrefixFlightGuard`).
+    /// Returns `(matched_key_and_prefix, optional_pioneer_guard)`.
+    fn begin_lookup<'a>(
+        cache_mutex: &'a Mutex<Self>,
+        keys: &[u64],
+    ) -> (Option<(u64, Arc<V>)>, Option<PrefixFlightGuard<'a, V>>) {
+        let waiter = {
+            let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.lookup_deepest_with_key(keys) {
+                return (Some(hit), None);
+            }
+            if keys.len() <= 1 {
+                return (None, None);
+            }
+            let sys_key = keys[0];
+            if let Some(existing) = cache.inflight.get(&sys_key) {
+                (sys_key, existing.clone())
+            } else {
+                let cell = Arc::new(SingleFlightCell::new());
+                cache.inflight.insert(sys_key, cell.clone());
+                return (
+                    None,
+                    Some(PrefixFlightGuard {
+                        cache: cache_mutex,
+                        sys_key,
+                        cell,
+                        finished: false,
+                    }),
+                );
+            }
+        };
+        let (sys_key, cell) = waiter;
+        let waited = cell.wait(SINGLE_FLIGHT_WAIT_TIMEOUT);
+        if let Some(prefix) = waited {
+            let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.set_tier_and_touch(sys_key, TIER_PROTECTED).is_some() {
+                cache.demote_protected_if_needed();
+            }
+            (Some((sys_key, prefix)), None)
+        } else {
+            (None, None)
+        }
+    }
+
+    /// Continuation-aware SLRU publish:
+    /// - A proven multi-turn continuation (`matched_key` is a deeper prior turn
+    ///   key, not just `sys_key`) inserts its new live head directly into
+    ///   `TIER_PROTECTED` and demotes the superseded parent key back to
+    ///   `TIER_PROBATIONARY` so dead prior turns never evict live sessions.
+    /// - A cold first turn (`matched_key` is `None` or only `sys_key`) inserts
+    ///   into `TIER_PROBATIONARY` so continuous one-shot cold-arrival churn
+    ///   evicts itself before touching warm multi-turn sessions.
+    fn publish_keys_sized(
+        &mut self,
+        keys: &[u64],
+        prefix: Arc<V>,
+        bytes: usize,
+        matched_key: Option<u64>,
+    ) {
+        let sys_key = (keys.len() > 1).then(|| keys[0]);
+        let is_continuation = matched_key.is_some() && matched_key != sys_key;
+        if let Some(&full_key) = keys.last() {
+            if is_continuation
+                && let Some(parent) = matched_key
+                && parent != full_key
+            {
+                let _ = self.set_tier_and_touch(parent, TIER_PROBATIONARY);
+            }
+            let tier = if is_continuation {
+                TIER_PROTECTED
+            } else {
+                TIER_PROBATIONARY
+            };
+            self.insert_sized_with_tier(full_key, prefix.clone(), bytes, tier);
+        }
+        if let Some(sk) = sys_key
+            && !self.entries.contains_key(&sk)
+        {
+            self.insert_sized_with_tier(sk, prefix, bytes, TIER_PROBATIONARY);
+        }
     }
 
     fn release_arc_bytes(&mut self, prefix: &Arc<V>) {
@@ -357,25 +663,50 @@ impl<V> RenderedPrefixCache<V> {
         }
     }
 
+    #[cfg(test)]
     fn insert_sized(&mut self, key: u64, prefix: Arc<V>, estimated_bytes: usize) {
+        self.insert_sized_with_tier(key, prefix, estimated_bytes, TIER_PROBATIONARY);
+    }
+
+    fn insert_sized_with_tier(
+        &mut self,
+        key: u64,
+        prefix: Arc<V>,
+        estimated_bytes: usize,
+        tier: u8,
+    ) {
         let bytes = estimated_bytes.max(1);
         if bytes > self.max_bytes / 2 {
             return;
         }
-        self.tick = self.tick.wrapping_add(1);
-        let stamp = self.tick;
+        let stamp = self.next_stamp();
         let ptr = Arc::as_ptr(&prefix) as usize;
         if let Some(existing) = self.entries.get_mut(&key) {
+            let old_tier = existing.tier;
             let old_stamp = existing.last_used;
+            let old_bytes = existing.estimated_bytes;
+            let eff_tier = old_tier.max(tier);
             let old = std::mem::replace(&mut existing.prefix, prefix);
             existing.last_used = stamp;
-            self.lru_order.remove(&old_stamp);
-            self.lru_order.insert(stamp, key);
+            existing.tier = eff_tier;
+            existing.estimated_bytes = bytes;
+            self.lru_order.remove(&(old_tier, old_stamp));
+            self.lru_order.insert((eff_tier, stamp), key);
+            if old_tier == TIER_PROTECTED {
+                self.protected_bytes = self.protected_bytes.saturating_sub(old_bytes);
+            }
+            if eff_tier == TIER_PROTECTED {
+                if old_tier != TIER_PROTECTED {
+                    self.protected_entries = self.protected_entries.saturating_add(1);
+                }
+                self.protected_bytes = self.protected_bytes.saturating_add(bytes);
+            }
             if Arc::as_ptr(&old) as usize != ptr {
                 let new_arc = existing.prefix.clone();
                 self.release_arc_bytes(&old);
                 self.track_arc_bytes(&new_arc, bytes);
             }
+            self.demote_protected_if_needed();
             return;
         }
         let added_bytes = if self.arc_counts.contains_key(&ptr) {
@@ -391,6 +722,11 @@ impl<V> RenderedPrefixCache<V> {
                 break;
             };
             if let Some(removed) = self.entries.remove(&victim) {
+                if removed.tier == TIER_PROTECTED {
+                    self.protected_entries = self.protected_entries.saturating_sub(1);
+                    self.protected_bytes =
+                        self.protected_bytes.saturating_sub(removed.estimated_bytes);
+                }
                 self.release_arc_bytes(&removed.prefix);
             }
         }
@@ -400,16 +736,28 @@ impl<V> RenderedPrefixCache<V> {
             CachedPrefixEntry {
                 prefix,
                 last_used: stamp,
+                tier,
+                estimated_bytes: bytes,
             },
         );
-        self.lru_order.insert(stamp, key);
+        self.lru_order.insert((tier, stamp), key);
+        if tier == TIER_PROTECTED {
+            self.protected_entries = self.protected_entries.saturating_add(1);
+            self.protected_bytes = self.protected_bytes.saturating_add(bytes);
+            self.demote_protected_if_needed();
+        }
     }
 }
 
 impl RenderedPrefixCache<crate::frontend::RenderedPrefix> {
-    fn insert(&mut self, key: u64, prefix: Arc<crate::frontend::RenderedPrefix>) {
+    fn publish_keys(
+        &mut self,
+        keys: &[u64],
+        prefix: Arc<crate::frontend::RenderedPrefix>,
+        matched_key: Option<u64>,
+    ) {
         let bytes = prefix.estimated_bytes();
-        self.insert_sized(key, prefix, bytes);
+        self.publish_keys_sized(keys, prefix, bytes, matched_key);
     }
 }
 
@@ -744,14 +1092,18 @@ pub(super) async fn start_generation(
         } else {
             None
         };
+        let mut flight_guard = None;
+        let mut matched_prefix_key = None;
         if previous_prefix.is_none()
             && let Some(keys) = http_prefix_keys.as_deref()
         {
-            previous_prefix = prepare_state
-                .prefix_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .lookup_deepest(keys);
+            let (hit, guard) =
+                RenderedPrefixCache::begin_lookup(&prepare_state.prefix_cache, keys);
+            if let Some((key, prefix)) = hit {
+                matched_prefix_key = Some(key);
+                previous_prefix = Some(prefix);
+            }
+            flight_guard = guard;
         }
         let capture_prefix = capture_state || http_prefix_keys.is_some();
         let mut prepared = Vec::with_capacity(size);
@@ -776,6 +1128,25 @@ pub(super) async fn start_generation(
                 .map_err(preparation_error)?,
             );
         }
+        let captured_prefix = prepared
+            .first_mut()
+            .and_then(|p| p.prefix.take())
+            .map(Arc::new);
+        if let (Some(keys), Some(prefix)) = (http_prefix_keys.as_deref(), captured_prefix.as_ref())
+        {
+            if let Some(guard) = flight_guard.take() {
+                guard.publish(keys, prefix.clone(), matched_prefix_key);
+            } else {
+                prepare_state
+                    .prefix_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .publish_keys(keys, prefix.clone(), matched_prefix_key);
+            }
+        }
+        // Any remaining `flight_guard` (when `captured_prefix` is `None`) drops
+        // here, clearing `inflight` and waking coalesced siblings cleanly.
+        drop(flight_guard);
         Ok((
             decoded,
             prepared,
@@ -784,19 +1155,19 @@ pub(super) async fn start_generation(
             strict_validators,
             canonical_conversation,
             capture_state,
-            http_prefix_keys,
+            captured_prefix,
         ))
     })
     .await;
     let (
         decoded,
-        mut prepared,
+        prepared,
         extra,
         tool_grammars,
         strict_validators,
         mut canonical_conversation,
         capture_state,
-        http_prefix_keys,
+        captured_prefix,
     ) = match preparation {
         Ok(Ok(v)) => v,
         Ok(Err(err)) => {
@@ -817,22 +1188,6 @@ pub(super) async fn start_generation(
     };
     if count {
         return StartGenerationResult::Count(prepared[0].prompt.tokens.len());
-    }
-    let captured_prefix = prepared
-        .first_mut()
-        .and_then(|p| p.prefix.take())
-        .map(Arc::new);
-    if let (Some(keys), Some(prefix)) = (http_prefix_keys.as_deref(), captured_prefix.as_ref()) {
-        let mut cache = state.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&full_key) = keys.last() {
-            cache.insert(full_key, prefix.clone());
-        }
-        if keys.len() > 1 {
-            let sys_key = keys[0];
-            if !cache.entries.contains_key(&sys_key) {
-                cache.insert(sys_key, prefix.clone());
-            }
-        }
     }
     let prompt_usage = prepared
         .iter()
@@ -1788,5 +2143,187 @@ mod tests {
         assert_eq!(byte_cache.entries.len(), 2);
         assert_eq!(byte_cache.lru_order.len(), 2);
         assert_eq!(byte_cache.total_bytes, 200);
+    }
+
+    #[test]
+    fn rendered_prefix_cache_single_flight_coalesces_cold_arrival_storm() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        const WORKERS: usize = 64;
+        const SYS_KEY: u64 = 0x5150_0001;
+        let cache = Arc::new(Mutex::new(RenderedPrefixCache::<u32>::with_limits(
+            256, 1_000_000,
+        )));
+        let barrier = Arc::new(Barrier::new(WORKERS));
+        let pioneers = Arc::new(AtomicUsize::new(0));
+        let coalesced_hits = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for i in 0..WORKERS {
+                let cache = Arc::clone(&cache);
+                let barrier = Arc::clone(&barrier);
+                let pioneers = Arc::clone(&pioneers);
+                let coalesced_hits = Arc::clone(&coalesced_hits);
+                scope.spawn(move || {
+                    let keys = [SYS_KEY, 10_000 + i as u64];
+                    barrier.wait();
+                    let (hit, guard) = RenderedPrefixCache::begin_lookup(&cache, &keys);
+                    if let Some(guard) = guard {
+                        pioneers.fetch_add(1, Ordering::SeqCst);
+                        // Hold briefly so all 63 siblings collide on `SYS_KEY`.
+                        std::thread::sleep(Duration::from_millis(20));
+                        guard.publish_sized(&keys, Arc::new(42u32), 100, None);
+                    } else {
+                        let (matched_key, got) =
+                            hit.expect("coalesced sibling must receive pioneer prefix");
+                        assert_eq!(matched_key, SYS_KEY);
+                        assert_eq!(*got, 42u32);
+                        coalesced_hits.fetch_add(1, Ordering::SeqCst);
+                        cache.lock().unwrap().publish_keys_sized(
+                            &keys,
+                            Arc::new(100 + i as u32),
+                            100,
+                            Some(matched_key),
+                        );
+                    }
+                });
+            }
+        });
+
+        assert_eq!(
+            pioneers.load(Ordering::SeqCst),
+            1,
+            "exactly one pioneer must render shared sys_key during cold storm"
+        );
+        assert_eq!(coalesced_hits.load(Ordering::SeqCst), WORKERS - 1);
+        let guard = cache.lock().unwrap();
+        assert!(guard.inflight.is_empty());
+        assert_eq!(guard.entries.get(&SYS_KEY).unwrap().tier, TIER_PROTECTED);
+        assert_eq!(guard.entries.len(), guard.lru_order.len());
+    }
+
+    #[test]
+    fn rendered_prefix_cache_single_flight_wakes_waiters_on_pioneer_drop() {
+        const SYS_KEY: u64 = 0x5150_0002;
+        let cache = Arc::new(Mutex::new(RenderedPrefixCache::<u32>::with_limits(
+            64, 1_000_000,
+        )));
+
+        let (hit0, guard0) = RenderedPrefixCache::begin_lookup(&cache, &[SYS_KEY, 1]);
+        assert!(hit0.is_none());
+        let guard0 = guard0.expect("first caller claims pioneer guard");
+
+        let cache_w = Arc::clone(&cache);
+        let waiter = std::thread::spawn(move || {
+            let (hit, guard) = RenderedPrefixCache::begin_lookup(&cache_w, &[SYS_KEY, 2]);
+            (hit, guard.is_some())
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        // Simulate error/panic: drop pioneer guard without publishing.
+        drop(guard0);
+
+        let (waiter_hit, waiter_was_pioneer) = waiter.join().unwrap();
+        assert!(waiter_hit.is_none());
+        assert!(!waiter_was_pioneer);
+        assert!(cache.lock().unwrap().inflight.is_empty());
+
+        // Subsequent arrival cleanly acquires leadership and publishes.
+        let (hit1, guard1) = RenderedPrefixCache::begin_lookup(&cache, &[SYS_KEY, 3]);
+        assert!(hit1.is_none());
+        guard1
+            .expect("new arrival can claim pioneer after failed pioneer")
+            .publish_sized(&[SYS_KEY, 3], Arc::new(99u32), 100, None);
+        assert_eq!(*cache.lock().unwrap().lookup_deepest(&[SYS_KEY, 4]).unwrap(), 99);
+    }
+
+    #[test]
+    fn rendered_prefix_cache_slru_protects_warm_sessions_and_sys_key_under_cold_churn() {
+        const SYS_KEY: u64 = 0x5150_0003;
+        const WARM_SESSIONS: usize = 128;
+        const CACHE_CAP: usize = 256;
+        let mut cache = RenderedPrefixCache::<u32>::with_limits(CACHE_CAP, CACHE_CAP * 1_000);
+
+        // 1. Seed shared sys_key + 128 warm multi-turn sessions (turn 0 -> turn 1).
+        let mut warm_last_key: Vec<u64> = Vec::with_capacity(WARM_SESSIONS);
+        for s in 0..WARM_SESSIONS {
+            let t0 = 1_000_000 + (s as u64) * 1_000;
+            let hit = cache.lookup_deepest_with_key(&[SYS_KEY, t0]).map(|(k, _)| k);
+            cache.publish_keys_sized(&[SYS_KEY, t0], Arc::new(s as u32), 500, hit);
+            warm_last_key.push(t0);
+        }
+        // Turn 1 hits each session's turn-0 key: turn-1 head enters protected,
+        // superseded turn-0 parent demotes to probationary, SYS_KEY stays protected.
+        for s in 0..WARM_SESSIONS {
+            let prev = warm_last_key[s];
+            let t1 = prev + 1;
+            let matched = cache
+                .lookup_deepest_with_key(&[SYS_KEY, prev, t1])
+                .map(|(k, _)| k);
+            assert_eq!(matched, Some(prev), "warm session {s} must hit turn 0");
+            cache.publish_keys_sized(&[SYS_KEY, prev, t1], Arc::new(s as u32), 500, matched);
+            assert_eq!(cache.entries.get(&t1).unwrap().tier, TIER_PROTECTED);
+            assert_eq!(cache.entries.get(&prev).unwrap().tier, TIER_PROBATIONARY);
+            warm_last_key[s] = t1;
+        }
+
+        // 2. Multi-turn advancing sessions (turn 2..10!) interleaved with 1,000
+        //    one-shot full-salted cold-churn arrivals (~4x cache capacity).
+        //    This directly tests that advancing turn keys stay protected while
+        //    superseded prior turns and one-shot cold arrivals evict cleanly.
+        let mut warm_deep_hits = 0usize;
+        let mut warm_total = 0usize;
+        for step in 0..1_000u64 {
+            let cold_sys = 9_000_000 + step * 2;
+            let cold_t0 = cold_sys + 1;
+            let ch = cache
+                .lookup_deepest_with_key(&[cold_sys, cold_t0])
+                .map(|(k, _)| k);
+            cache.publish_keys_sized(&[cold_sys, cold_t0], Arc::new(u32::MAX), 500, ch);
+
+            let s = (step as usize) % WARM_SESSIONS;
+            let prev = warm_last_key[s];
+            let next = prev + 1;
+            let matched = cache
+                .lookup_deepest_with_key(&[SYS_KEY, prev, next])
+                .map(|(k, _)| k);
+            warm_total += 1;
+            if matched == Some(prev) {
+                warm_deep_hits += 1;
+            }
+            cache.publish_keys_sized(&[SYS_KEY, prev, next], Arc::new(s as u32), 500, matched);
+            warm_last_key[s] = next;
+            assert!(
+                cache.entries.contains_key(&SYS_KEY),
+                "shared sys_key evicted at churn step {step}"
+            );
+        }
+
+        // All 128 advancing warm sessions fit inside the 75% protected tier (192 slots)
+        // and must maintain 100% deep continuation hit rate across 8 advancing turns each
+        // despite 4x-capacity continuous cold-arrival churn.
+        assert_eq!(warm_deep_hits, warm_total);
+        assert_eq!(cache.entries.len(), cache.lru_order.len());
+        assert!(cache.entries.len() <= CACHE_CAP);
+        assert!(cache.protected_entries <= (CACHE_CAP * PROTECTED_CAP_NUM) / PROTECTED_CAP_DEN);
+
+        // 3. Verify turnover: a brand-new set of 200 genuinely reused sessions cleanly
+        //    demotes dead old warm sessions out of the protected tier instead of pinning forever.
+        for n in 0..200u64 {
+            let k0 = 50_000_000 + n * 2;
+            let k1 = k0 + 1;
+            cache.publish_keys_sized(&[SYS_KEY, k0], Arc::new(n as u32), 500, Some(SYS_KEY));
+            let m = cache
+                .lookup_deepest_with_key(&[SYS_KEY, k0, k1])
+                .map(|(k, _)| k);
+            assert_eq!(m, Some(k0));
+            cache.publish_keys_sized(&[SYS_KEY, k0, k1], Arc::new(n as u32), 500, m);
+        }
+        assert!(cache.entries.len() <= CACHE_CAP);
+        assert_eq!(cache.entries.len(), cache.lru_order.len());
+        assert!(
+            cache.entries.contains_key(&(50_000_000 + 199 * 2 + 1)),
+            "new active multi-turn sessions must replace dead warm sessions"
+        );
     }
 }
