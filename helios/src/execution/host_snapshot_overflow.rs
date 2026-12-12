@@ -480,16 +480,22 @@ pub(crate) struct HostSnapshotRewriter {
     scratch_unique_slots: Vec<u32>,
     scratch_copies: Vec<RowTransfer>,
     scratch_runs: Vec<RowTransferRun>,
+    /// Pre-validated `(frame_input_offset, encoded_le_bytes)` writes populated
+    /// before Pass 2 mutates `frame_input`, making `prepare_step` strictly atomic
+    /// against any offset or integer-width error.
+    scratch_encoded_writes: Vec<(usize, [u8; 8])>,
 }
 
 impl HostSnapshotRewriter {
-    pub(crate) fn from_plan(plan: &HostSnapshotPlan, actual_host_rows: u32) -> Self {
+    pub(crate) fn from_plan(
+        plan: &HostSnapshotPlan,
+        actual_host_rows: u32,
+        chunk_rows: usize,
+    ) -> Self {
+        assert!(chunk_rows > 0, "host snapshot chunk_rows must be nonzero");
         let cap = plan.transfer_state_rows.len();
         let mut transfer_state_rows = plan.transfer_state_rows.clone();
         transfer_state_rows.sort_unstable();
-        let chunk_rows = HOST_ALLOC_CHUNK_ROWS
-            .min(actual_host_rows as usize)
-            .max(1);
         Self {
             state_pool_address: plan.state_pool_address,
             row_bytes: plan.row_bytes,
@@ -504,6 +510,7 @@ impl HostSnapshotRewriter {
             scratch_unique_slots: Vec::with_capacity(cap),
             scratch_copies: Vec::with_capacity(cap),
             scratch_runs: Vec::with_capacity(cap),
+            scratch_encoded_writes: Vec::with_capacity(cap),
         }
     }
 
@@ -605,6 +612,7 @@ impl HostSnapshotRewriter {
         self.scratch_unique_slots.clear();
         self.scratch_copies.clear();
         self.scratch_runs.clear();
+        self.scratch_encoded_writes.clear();
 
         let direction = match kind {
             GraphKind::Restore => HostTransferDirection::HostToDevice,
@@ -703,8 +711,9 @@ impl HostSnapshotRewriter {
             }
         }
 
-        // Pass 2: rewrite each lane's staged state-row slot to its assigned
-        // physical carved GPU transfer row.
+        // Precompute and validate every Pass-2 write (offset bounds and integer
+        // width encoding) BEFORE mutating any staged `frame_input` byte so any
+        // error leaves `frame_input` completely unmodified.
         for (lane, &host_slot) in self.scratch_lane_slots.iter().enumerate() {
             let idx = self
                 .scratch_unique_slots
@@ -712,12 +721,25 @@ impl HostSnapshotRewriter {
                 .expect("validated host_slot must exist in scratch_unique_slots");
             let gpu_state_row = self.transfer_state_rows[idx];
             let offset = binding.state_row_host_offset + lane * state_elem_size;
-            write_int_le(
-                frame_input,
-                offset,
-                binding.state_row_dtype,
-                i64::from(gpu_state_row),
-            )?;
+            let end = offset.checked_add(state_elem_size).ok_or_else(|| {
+                Error::execution(ExecutionError::Upload, "staged input offset overflow")
+            })?;
+            if end > frame_input.len() {
+                return Err(Error::execution(
+                    ExecutionError::Upload,
+                    "staged input offset out of bounds",
+                ));
+            }
+            let (encoded, encoded_len) =
+                encode_int_le(binding.state_row_dtype, i64::from(gpu_state_row))?;
+            debug_assert_eq!(encoded_len, state_elem_size);
+            self.scratch_encoded_writes.push((offset, encoded));
+        }
+
+        // Pass 2 (infallible): apply all pre-validated lane rewrites in place.
+        for &(offset, ref encoded) in &self.scratch_encoded_writes {
+            frame_input[offset..offset + state_elem_size]
+                .copy_from_slice(&encoded[..state_elem_size]);
         }
 
         Ok(PreparedHostTransfer {
@@ -791,6 +813,60 @@ fn chunk_location(host_slot: u32, chunk_rows: usize, row_bytes: usize) -> (usize
     let chunk_idx = slot / chunk_rows;
     let offset = (slot % chunk_rows) * row_bytes;
     (chunk_idx, offset)
+}
+
+/// Resolves a coalesced [`RowTransferRun`] into `(chunk_idx, byte_offset, nbytes)`
+/// and enforces in both debug and release builds that the run stays strictly inside
+/// one pinned host chunk.
+#[inline]
+fn host_run_bounds(
+    run: RowTransferRun,
+    chunk_rows: usize,
+    row_bytes: usize,
+) -> (usize, usize, usize) {
+    assert!(
+        run.row_count > 0,
+        "coalesced host snapshot run must cover at least one row"
+    );
+    assert!(chunk_rows > 0, "host snapshot chunk_rows must be nonzero");
+    let (chunk_idx, offset) = chunk_location(run.host_slot, chunk_rows, row_bytes);
+    let last_slot = (run.host_slot as usize)
+        .checked_add(run.row_count - 1)
+        .expect("host snapshot run slot overflow");
+    assert_eq!(
+        last_slot / chunk_rows,
+        chunk_idx,
+        "coalesced host snapshot run crosses a PinnedHost chunk boundary \
+         (slot={}, row_count={}, chunk_rows={chunk_rows})",
+        run.host_slot,
+        run.row_count,
+    );
+    let nbytes = run
+        .row_count
+        .checked_mul(row_bytes)
+        .expect("host snapshot run byte size overflow");
+    (chunk_idx, offset, nbytes)
+}
+
+/// Formats a diagnostic warning when pinned host-snapshot allocation stopped early
+/// below `target_host_rows` (e.g. under tight `RLIMIT_MEMLOCK` or host RAM pressure).
+#[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+fn format_partial_allocation_warning(
+    actual_host_rows: u32,
+    target_host_rows: u32,
+    row_bytes: usize,
+) -> Option<String> {
+    if actual_host_rows >= target_host_rows {
+        return None;
+    }
+    let mib = 1024.0 * 1024.0;
+    let actual_mib = (actual_host_rows as f64 * row_bytes as f64) / mib;
+    let target_mib = (target_host_rows as f64 * row_bytes as f64) / mib;
+    Some(format!(
+        "host snapshot overflow allocated {actual_host_rows}/{target_host_rows} rows \
+         ({actual_mib:.1}/{target_mib:.1} MiB) due to pinned host memory / RLIMIT_MEMLOCK \
+         pressure; continuing with reduced host-snapshot capacity"
+    ))
 }
 
 fn resolve_host_snapshot_device_address(
@@ -926,9 +1002,16 @@ impl HostSnapshotOverflow {
         };
         let device_addresses = chunks.iter().map(|c| c.device_address).collect();
         let restore_ready = stream.event()?;
+        if let Some(warning) = format_partial_allocation_warning(
+            actual_host_rows,
+            plan.target_host_rows,
+            plan.row_bytes,
+        ) {
+            eprintln!("warning: {warning}");
+        }
 
         Ok(Some(Self {
-            rewriter: HostSnapshotRewriter::from_plan(plan, actual_host_rows),
+            rewriter: HostSnapshotRewriter::from_plan(plan, actual_host_rows, chunk_rows),
             chunks: Arc::new(HostSnapshotChunks {
                 chunk_rows,
                 row_bytes: plan.row_bytes,
@@ -973,16 +1056,14 @@ impl HostSnapshotOverflow {
     }
 
     pub(crate) fn host_run_location(&self, run: RowTransferRun) -> (&PinnedHost, usize, usize) {
-        debug_assert!(run.row_count > 0);
+        debug_assert_eq!(self.rewriter.chunk_rows, self.chunks.chunk_rows);
         let row_bytes = self.rewriter.row_bytes();
-        let (chunk_idx, offset) = chunk_location(run.host_slot, self.chunks.chunk_rows, row_bytes);
-        let nbytes = run.row_count * row_bytes;
+        let (chunk_idx, offset, nbytes) = host_run_bounds(run, self.chunks.chunk_rows, row_bytes);
         let host = &self.chunks.chunks[chunk_idx].host;
-        debug_assert!(
-            ((run.host_slot as usize) + run.row_count - 1) / self.chunks.chunk_rows == chunk_idx,
-            "coalesced host snapshot run must not cross a PinnedHost chunk boundary"
+        assert!(
+            offset + nbytes <= host.bytes().len(),
+            "coalesced host snapshot run exceeds PinnedHost chunk length"
         );
-        debug_assert!(offset + nbytes <= host.bytes().len());
         (host, offset, nbytes)
     }
 
@@ -1019,22 +1100,19 @@ fn read_int_le(bytes: &[u8], offset: usize, dtype: Dtype) -> Result<i64> {
     }
 }
 
-fn write_int_le(bytes: &mut [u8], offset: usize, dtype: Dtype, value: i64) -> Result<()> {
-    let size = dtype.size();
-    let slice = bytes
-        .get_mut(offset..offset.saturating_add(size))
-        .ok_or_else(|| Error::execution(ExecutionError::Upload, "staged input offset out of bounds"))?;
+fn encode_int_le(dtype: Dtype, value: i64) -> Result<([u8; 8], usize)> {
+    let mut out = [0u8; 8];
     match dtype {
         Dtype::Int32 => {
             let v = i32::try_from(value).map_err(|_| {
                 Error::execution(ExecutionError::Upload, "physical state row exceeds i32")
             })?;
-            slice.copy_from_slice(&v.to_le_bytes());
-            Ok(())
+            out[..4].copy_from_slice(&v.to_le_bytes());
+            Ok((out, 4))
         }
         Dtype::Int64 => {
-            slice.copy_from_slice(&value.to_le_bytes());
-            Ok(())
+            out.copy_from_slice(&value.to_le_bytes());
+            Ok((out, 8))
         }
         _ => Err(Error::execution(
             ExecutionError::State,
@@ -1211,7 +1289,7 @@ mod tests {
         let row_bytes = 64;
         let (config, manifest) = dp_ep_fixture(8, 4096, 64, 16, row_bytes, false);
         let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
-        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 128);
+        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 128, HOST_ALLOC_CHUNK_ROWS);
 
         let snap_idx = manifest
             .graphs
@@ -1333,7 +1411,7 @@ mod tests {
     fn rewriter_rejects_out_of_range_and_duplicate_snapshot_destinations() {
         let (config, manifest) = dp_ep_fixture(8, 4096, 64, 16, 64, false);
         let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
-        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 128);
+        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 128, HOST_ALLOC_CHUNK_ROWS);
         let snap_idx = manifest
             .graphs
             .iter()
@@ -1664,7 +1742,7 @@ mod tests {
         let (config, manifest) = dp_ep_fixture(64, 4096, 64, 16, row_bytes, true);
         let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
         assert_eq!(plan.transfer_state_rows.len(), MAX_TRANSFER_ROWS);
-        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 256);
+        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 256, HOST_ALLOC_CHUNK_ROWS);
 
         let snap_idx = manifest
             .graphs
@@ -1799,7 +1877,8 @@ mod tests {
         aliases[14] = 0..0;
         aliases[15] = 0..0;
         let gap_plan = HostSnapshotPlan::plan(&cfg_gap, &man_gap, Some(64u64 << 30)).unwrap();
-        let mut gap_rewriter = HostSnapshotRewriter::from_plan(&gap_plan, 128);
+        let mut gap_rewriter =
+            HostSnapshotRewriter::from_plan(&gap_plan, 128, HOST_ALLOC_CHUNK_ROWS);
         let g_snap_idx = man_gap
             .graphs
             .iter()
@@ -1868,6 +1947,285 @@ mod tests {
         assert_eq!(
             err_frame, before,
             "failed prepare_step must not partially rewrite earlier lanes in frame_input"
+        );
+    }
+
+    #[test]
+    fn coalesced_runs_roundtrip_preserves_bytes_across_chunk_boundaries_and_custom_chunk_widths() {
+        let row_bytes = 64usize;
+        let (config, manifest) = dp_ep_fixture(64, 4096, 64, 16, row_bytes, true);
+        let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
+
+        let snap_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Snapshot && g.batch_capacity == 64)
+            .unwrap();
+        let rest_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Restore && g.batch_capacity == 64)
+            .unwrap();
+        let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
+        let rest_live_buf = plan.bindings[&rest_idx].live_rows_buffer.as_str();
+        let s_live_bind = manifest.graphs[snap_idx]
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == snap_live_buf)
+            .unwrap();
+        let s_dest_bind = manifest.graphs[snap_idx]
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == "state_destination_slots")
+            .unwrap();
+        let r_live_bind = manifest.graphs[rest_idx]
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == rest_live_buf)
+            .unwrap();
+        let r_src_bind = manifest.graphs[rest_idx]
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == "state_source_slots")
+            .unwrap();
+
+        // Allocate real chunked host backing via `allocate_chunks_with` and pass the
+        // authoritative `chunk_rows` directly into `HostSnapshotRewriter::from_plan`.
+        let (chunk_rows, actual_host_rows, mut host_chunks) =
+            allocate_chunks_with(256, row_bytes, |nbytes| Ok(vec![0u8; nbytes]))
+                .unwrap()
+                .unwrap();
+        assert_eq!(chunk_rows, HOST_ALLOC_CHUNK_ROWS);
+        assert_eq!(actual_host_rows, 256);
+        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, actual_host_rows, chunk_rows);
+        let mut gpu_state_pool = vec![0u8; plan.physical_rows as usize * row_bytes];
+
+        // Snapshot 10 scrambled slots spanning chunk 0/1 boundary (62..66) + chunk 1 run (100..106).
+        let snap_slots = [65u32, 105, 62, 100, 64, 102, 63, 101, 103, 104];
+        let patterns: HashMap<u32, Vec<u8>> = snap_slots
+            .iter()
+            .map(|&slot| {
+                let bytes: Vec<u8> = (0..row_bytes)
+                    .map(|b| ((slot as usize).wrapping_mul(31) ^ b.wrapping_mul(17) ^ 0x5A) as u8)
+                    .collect();
+                (slot, bytes)
+            })
+            .collect();
+
+        let mut sframe = vec![0u8; manifest.input_frame_bytes];
+        let slive = (snap_slots.len() as i32).to_le_bytes();
+        let sdest: Vec<u8> = snap_slots
+            .iter()
+            .flat_map(|&s| i64::from(plan.execution_rows + s).to_le_bytes())
+            .collect();
+        sframe[s_live_bind.host_offset..s_live_bind.host_offset + 4].copy_from_slice(&slive);
+        sframe[s_dest_bind.host_offset..s_dest_bind.host_offset + sdest.len()]
+            .copy_from_slice(&sdest);
+        let suploads = [
+            Upload {
+                buffer: snap_live_buf,
+                offset: 0,
+                bytes: &slive,
+            },
+            Upload {
+                buffer: "state_destination_slots",
+                offset: 0,
+                bytes: &sdest,
+            },
+        ];
+        let sxfer = rewriter
+            .prepare_step(snap_idx, GraphKind::Snapshot, &suploads, &mut sframe)
+            .unwrap();
+        let sruns = sxfer.runs.to_vec();
+        assert_eq!(
+            sruns.len(),
+            3,
+            "62..64 + 64..66 + 100..106 = 3 coalesced runs"
+        );
+
+        // Simulate Snapshot graph writing each lane's pattern into its rewritten carved GPU row.
+        for (lane, &slot) in snap_slots.iter().enumerate() {
+            let gpu_row = i64::from_le_bytes(
+                sframe
+                    [s_dest_bind.host_offset + lane * 8..s_dest_bind.host_offset + (lane + 1) * 8]
+                    .try_into()
+                    .unwrap(),
+            ) as u32;
+            let dst_off = gpu_row as usize * row_bytes;
+            gpu_state_pool[dst_off..dst_off + row_bytes].copy_from_slice(&patterns[&slot]);
+        }
+
+        // Execute flattened `row_count * row_bytes` DtoH transfers strictly through `sxfer.runs`
+        // + `host_run_bounds` (the exact arithmetic used by `HostSnapshotOverflow::host_run_location`).
+        for &run in &sruns {
+            let (chunk_idx, host_off, nbytes) = host_run_bounds(run, chunk_rows, row_bytes);
+            let gpu_off = rewriter.device_row_address(run.gpu_state_row) - plan.state_pool_address;
+            host_chunks[chunk_idx][host_off..host_off + nbytes]
+                .copy_from_slice(&gpu_state_pool[gpu_off..gpu_off + nbytes]);
+        }
+
+        // Poison GPU state pool so Restore must reconstruct every byte from `host_chunks`.
+        gpu_state_pool.fill(0xEE);
+
+        // Restore in a different scrambled order with duplicates across both chunks.
+        let rest_slots = [104u32, 64, 62, 100, 65, 62, 102, 63, 105, 101, 103, 100];
+        let mut rframe = vec![0u8; manifest.input_frame_bytes];
+        let rlive = (rest_slots.len() as i32).to_le_bytes();
+        let rsrc: Vec<u8> = rest_slots
+            .iter()
+            .flat_map(|&s| i64::from(plan.execution_rows + s).to_le_bytes())
+            .collect();
+        rframe[r_live_bind.host_offset..r_live_bind.host_offset + 4].copy_from_slice(&rlive);
+        rframe[r_src_bind.host_offset..r_src_bind.host_offset + rsrc.len()].copy_from_slice(&rsrc);
+        let ruploads = [
+            Upload {
+                buffer: rest_live_buf,
+                offset: 0,
+                bytes: &rlive,
+            },
+            Upload {
+                buffer: "state_source_slots",
+                offset: 0,
+                bytes: &rsrc,
+            },
+        ];
+        let rxfer = rewriter
+            .prepare_step(rest_idx, GraphKind::Restore, &ruploads, &mut rframe)
+            .unwrap();
+        let rruns = rxfer.runs.to_vec();
+        assert_eq!(rruns.len(), 3);
+
+        for &run in &rruns {
+            let (chunk_idx, host_off, nbytes) = host_run_bounds(run, chunk_rows, row_bytes);
+            let gpu_off = rewriter.device_row_address(run.gpu_state_row) - plan.state_pool_address;
+            gpu_state_pool[gpu_off..gpu_off + nbytes]
+                .copy_from_slice(&host_chunks[chunk_idx][host_off..host_off + nbytes]);
+        }
+        for (lane, &slot) in rest_slots.iter().enumerate() {
+            let gpu_row = i64::from_le_bytes(
+                rframe[r_src_bind.host_offset + lane * 8..r_src_bind.host_offset + (lane + 1) * 8]
+                    .try_into()
+                    .unwrap(),
+            ) as u32;
+            let gpu_off = gpu_row as usize * row_bytes;
+            assert_eq!(
+                &gpu_state_pool[gpu_off..gpu_off + row_bytes],
+                patterns[&slot].as_slice(),
+                "coalesced roundtrip corrupted bytes for lane {lane} (host slot {slot})"
+            );
+        }
+
+        // Non-default authoritative chunk width (chunk_rows = 3) must split runs at multiples of 3
+        // and pass `host_run_bounds` with zero boundary crossings.
+        let mut custom_rewriter = HostSnapshotRewriter::from_plan(&plan, 64, 3);
+        let custom_slots = [1u32, 2, 3, 4, 5, 6];
+        let mut cframe = vec![0u8; manifest.input_frame_bytes];
+        let clive = (custom_slots.len() as i32).to_le_bytes();
+        let cdest: Vec<u8> = custom_slots
+            .iter()
+            .flat_map(|&s| i64::from(plan.execution_rows + s).to_le_bytes())
+            .collect();
+        cframe[s_live_bind.host_offset..s_live_bind.host_offset + 4].copy_from_slice(&clive);
+        cframe[s_dest_bind.host_offset..s_dest_bind.host_offset + cdest.len()]
+            .copy_from_slice(&cdest);
+        let cuploads = [
+            Upload {
+                buffer: snap_live_buf,
+                offset: 0,
+                bytes: &clive,
+            },
+            Upload {
+                buffer: "state_destination_slots",
+                offset: 0,
+                bytes: &cdest,
+            },
+        ];
+        let cxfer = custom_rewriter
+            .prepare_step(snap_idx, GraphKind::Snapshot, &cuploads, &mut cframe)
+            .unwrap();
+        assert_eq!(
+            cxfer
+                .runs
+                .iter()
+                .map(|r| (r.host_slot, r.row_count))
+                .collect::<Vec<_>>(),
+            vec![(1, 2), (3, 3), (6, 1)],
+            "rewriter must split strictly on the authoritative chunk_rows boundary"
+        );
+        for &run in cxfer.runs {
+            let _ = host_run_bounds(run, 3, row_bytes);
+        }
+    }
+
+    #[test]
+    fn partial_allocation_warning_and_pass2_i32_overflow_atomicity() {
+        // 1. Partial allocation warning stays silent when target is met and reports shortfall
+        //    clearly when memlock / pinned allocation stops early.
+        let row_bytes = 2_900_000usize;
+        assert!(format_partial_allocation_warning(256, 256, row_bytes).is_none());
+        let warning = format_partial_allocation_warning(128, 256, row_bytes)
+            .expect("partial allocation must produce an actionable warning");
+        assert!(warning.contains("128/256"), "{warning}");
+        assert!(warning.contains("RLIMIT_MEMLOCK"), "{warning}");
+
+        // 2. Pass-2 encoding failure (i32 overflow in lane 1 after valid lane 0) must fail
+        //    before mutating lane 0 in `frame_input`.
+        let (config, manifest) = dp_ep_fixture(8, 256, 16, 16, 64, false);
+        let mut plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
+        let snap_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Snapshot && g.batch_capacity == 4)
+            .unwrap();
+        plan.bindings.get_mut(&snap_idx).unwrap().state_row_dtype = Dtype::Int32;
+        plan.transfer_state_rows[1] = u32::MAX;
+        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 128, HOST_ALLOC_CHUNK_ROWS);
+        let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
+        let s_live_bind = manifest.graphs[snap_idx]
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == snap_live_buf)
+            .unwrap();
+        let s_dest_bind = manifest.graphs[snap_idx]
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == "state_destination_slots")
+            .unwrap();
+
+        let mut frame = vec![0u8; manifest.input_frame_bytes];
+        let live = 2i32.to_le_bytes();
+        let dest: Vec<u8> = [
+            i32::try_from(plan.execution_rows + 1).unwrap(),
+            i32::try_from(plan.execution_rows + 2).unwrap(),
+        ]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+        frame[s_live_bind.host_offset..s_live_bind.host_offset + 4].copy_from_slice(&live);
+        frame[s_dest_bind.host_offset..s_dest_bind.host_offset + dest.len()].copy_from_slice(&dest);
+        let before = frame.clone();
+        let uploads = [
+            Upload {
+                buffer: snap_live_buf,
+                offset: 0,
+                bytes: &live,
+            },
+            Upload {
+                buffer: "state_destination_slots",
+                offset: 0,
+                bytes: &dest,
+            },
+        ];
+        let err = rewriter
+            .prepare_step(snap_idx, GraphKind::Snapshot, &uploads, &mut frame)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("exceeds i32"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            frame, before,
+            "pass-2 encoding failure must leave lane 0 in frame_input bit-for-bit unmodified"
         );
     }
 }
