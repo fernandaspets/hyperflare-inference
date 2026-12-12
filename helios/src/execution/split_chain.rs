@@ -246,22 +246,29 @@ pub(crate) fn resolve_single_candidate_plan(
 /// Verifies that every rank's phase-2 graph in `plan` has zero proposal-confidence writeback
 /// (`SplitVerify`, width-1 `Speculative`, or non-speculative `Decode`/`Prefill`/`TerminalPrefill`)
 /// so phase-2 execution on `resources.model` cannot race with phase-1 `proposal_confidence` D2H on
-/// `resources.copy`, and that every active rank's pre-wave active count fits within its verifier.
+/// `resources.copy`, that every active rank's pre-wave active count fits within its verifier, and
+/// that every rank with draft-dependent grammar masking binds `packed_grammar_mask` on its
+/// resolved verifier.
 fn plan_is_chain_safe(
     catalog: &DpEpCatalog,
     plan: &SplitChainPlan,
     batch_capacity: usize,
     pre_wave_active_decode: &[usize],
+    pre_wave_grammar: &[bool],
 ) -> bool {
-    if plan.actions.len() != pre_wave_active_decode.len() {
+    if plan.actions.len() != pre_wave_active_decode.len()
+        || plan.actions.len() != pre_wave_grammar.len()
+    {
         return false;
     }
     plan.actions
         .iter()
         .zip(pre_wave_active_decode)
-        .all(|(action, &active_decode)| match *action {
+        .zip(pre_wave_grammar)
+        .all(|((action, &active_decode), &grammar_active)| match *action {
             DpEpSplitVerifyAction::Verify(entry) => {
                 entry.packed_token_capacity >= active_decode.min(batch_capacity)
+                    && (!grammar_active || entry.binds_packed_grammar_mask)
             }
             DpEpSplitVerifyAction::ZeroLive { graph_index } => {
                 let info = catalog.graph(graph_index);
@@ -430,8 +437,9 @@ impl DpEpSplitChain {
         }
     }
 
-    /// Publishes whether `rank` currently has any active grammar mask (streaming matcher or
-    /// one-shot mask) and its active request count before entering the wave barrier.
+    /// Publishes whether `rank` currently has at least one draft-dependent grammar-masked `Decode`
+    /// lane (streaming `RequestGrammar` matcher with effective token budget `> 1`) and its active
+    /// `Decode` request count before entering the wave barrier.
     pub(crate) fn record_pre_wave(
         &self,
         rank: usize,
@@ -445,8 +453,10 @@ impl DpEpSplitChain {
         }
     }
 
-    /// Clears settled Wide tracking across `ReturnToNarrow -> TransitionToWide` transitions so
-    /// stale Wide entries do not persist across idle Narrow regimes.
+    /// Clears settled Wide tracking and transient resolved-wave state across
+    /// `ReturnToNarrow -> TransitionToWide` transitions so stale Wide entries and wave caches do
+    /// not persist across idle Narrow regimes. Lifetime counters (`midpoint_waves`,
+    /// `chained_waves`, `masked_deferred_waves`, `disagreement_fallbacks`) remain monotonic.
     pub(crate) fn clear_settled(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.tracker.entries.clear();
@@ -455,6 +465,9 @@ impl DpEpSplitChain {
         inner.prev_midpoint_bids.fill(None);
         inner.prev_chained_active = None;
         inner.prev_chained_bids.fill(None);
+        inner.resolved_wave_seq = None;
+        inner.resolved_plan = None;
+        inner.resolved_masked_ranks.fill(false);
     }
 
     /// Publishes `rank`'s agreed phase-2 action and causal bid from a midpoint-synced split wave
@@ -607,7 +620,15 @@ impl DpEpSplitChain {
             let predicted = inner
                 .tracker
                 .predict_chained(key, active_ranks, single_candidate)
-                .filter(|plan| plan_is_chain_safe(catalog, plan, batch_capacity, &pre_wave_active));
+                .filter(|plan| {
+                    plan_is_chain_safe(
+                        catalog,
+                        plan,
+                        batch_capacity,
+                        &pre_wave_active,
+                        &pre_wave_grammar,
+                    )
+                });
             if let Some(ref plan) = predicted {
                 inner.prev_chained_active = Some((key, plan.agreed_packed));
                 if any_grammar {
@@ -1036,5 +1057,137 @@ mod tests {
             assert!(chain.resolve_wave(5, r, &catalog, &decision).is_none());
         }
         assert_eq!(chain.stats().2, 1);
+    }
+
+    #[test]
+    fn resolve_wave_refuses_masked_chaining_without_grammar_binding_and_clear_settled_resets_cache() {
+        use crate::execution::dp_ep::DpEpGraphInfo;
+        let make_info = |index: usize, packed: usize, binds_mask: bool| DpEpGraphInfo {
+            index,
+            kind: GraphKind::Speculative,
+            role: Some(if packed == 0 {
+                SpeculativeRole::SplitProposal
+            } else {
+                SpeculativeRole::SplitVerify
+            }),
+            binds_packed_grammar_mask: binds_mask,
+            collective_class: CollectiveClass::FullMainOnly,
+            batch_capacity: 64,
+            token_capacity: 8,
+            packed_token_capacity: packed,
+            prefill_capacity: 0,
+            confidence_width: 0,
+            draft_tokens: 7,
+            effective_tokens: packed,
+            single_strip: true,
+            packed_prefill: false,
+            is_narrow: false,
+        };
+        let make_catalog = |binds_mask: bool| {
+            let ladder = DpEpSplitLadder {
+                is_narrow: false,
+                batch_capacity: 64,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: 0,
+                verifiers: vec![DpEpVerifyEntry {
+                    graph_index: 1,
+                    packed_token_capacity: 182,
+                    binds_packed_grammar_mask: binds_mask,
+                }],
+            };
+            DpEpCatalog {
+                world_size: 4,
+                ep_hetero_recv_tokens: 0,
+                ep_max_local_tokens: 0,
+                effective_ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+                graphs: vec![
+                    make_info(0, 0, false),
+                    make_info(1, 182, binds_mask),
+                ],
+                wide_indices: vec![0, 1],
+                narrow_indices: Vec::new(),
+                split_ladders: vec![ladder],
+                zero_live_full_main: None,
+                zero_live_encoder: None,
+                has_standalone_packed_prefill: false,
+                single_full_main_prefill_indices: Vec::new(),
+                single_encoder_prefill_indices: Vec::new(),
+                packed_full_main_prefill_indices: Vec::new(),
+                packed_encoder_prefill_indices: Vec::new(),
+                packed_prefill_indices: Vec::new(),
+                packed_terminal_prefill_indices: Vec::new(),
+                decode_indices: Vec::new(),
+                speculative_indices: vec![1],
+                width_one_speculative_indices: Vec::new(),
+            }
+        };
+        let decision = DpEpWaveDecision::SplitSpeculative {
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            active_ranks: vec![true; 4],
+        };
+
+        // 1. Verifier without `binds_packed_grammar_mask` chains when unmasked, but
+        //    refuses chaining/deferral (`None`) when any active rank has a draft-dependent mask.
+        let unmasked_only_catalog = make_catalog(false);
+        let chain = DpEpSplitChain::new(4);
+        for r in 0..4 {
+            chain.record_pre_wave(r, r == 0, 64);
+        }
+        for r in 0..4 {
+            assert!(
+                chain.resolve_wave(1, r, &unmasked_only_catalog, &decision).is_none(),
+                "masked rank must not chain into a verifier that does not bind packed_grammar_mask"
+            );
+        }
+        assert_eq!(chain.masked_deferred_waves(), 0);
+        for r in 0..4 {
+            chain.record_pre_wave(r, false, 64);
+        }
+        for r in 0..4 {
+            let assigned = chain
+                .resolve_wave(2, r, &unmasked_only_catalog, &decision)
+                .expect("unmasked wave may still chain on a non-binding verifier");
+            assert!(!assigned.masked_midpoint_defer);
+        }
+        assert_eq!(chain.stats().1, 1);
+
+        // 2. Verifier binding `packed_grammar_mask` resolves masked deferral, and `clear_settled()`
+        //    clears `resolved_wave_seq`, `resolved_plan`, and `resolved_masked_ranks` so reusing a
+        //    wave sequence after a regime transition never serves stale cached state.
+        let masked_catalog = make_catalog(true);
+        let chain2 = DpEpSplitChain::new(4);
+        for r in 0..4 {
+            chain2.record_pre_wave(r, r == 1, 64);
+        }
+        let wave1 = chain2
+            .resolve_wave(1, 1, &masked_catalog, &decision)
+            .expect("binding single-candidate verifier defers masked midpoint");
+        assert!(wave1.masked_midpoint_defer);
+        assert_eq!(chain2.masked_deferred_waves(), 1);
+
+        chain2.clear_settled();
+        {
+            let inner = chain2.inner.lock().unwrap();
+            assert_eq!(inner.resolved_wave_seq, None);
+            assert!(inner.resolved_plan.is_none());
+            assert!(inner.resolved_masked_ranks.iter().all(|&m| !m));
+            // Lifetime counter stays monotonic across transitions.
+            assert_eq!(inner.masked_deferred_waves, 1);
+        }
+        for r in 0..4 {
+            chain2.record_pre_wave(r, false, 64);
+        }
+        let reused_seq = chain2
+            .resolve_wave(1, 1, &masked_catalog, &decision)
+            .expect("re-resolving wave_seq=1 after clear_settled computes fresh state");
+        assert!(
+            !reused_seq.masked_midpoint_defer,
+            "stale resolved_masked_ranks must not leak after clear_settled()"
+        );
     }
 }

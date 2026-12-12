@@ -5799,6 +5799,9 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     (false, pred)
                 };
 
+                let pre_chosen = pre_chosen
+                    .filter(|(agreed, _)| !has_any_constrained_lane || agreed.binds_packed_grammar_mask);
+
                 if let Some((agreed, needs_retro_audit)) = pre_chosen {
                     worker.metrics.record_hetero_split_prestage_hit();
                     if !has_draft_dependent_lane {
@@ -6360,12 +6363,38 @@ fn execute_homogeneous_wave<B: RankBackend>(
     }
 }
 
+fn effective_grammar_token_budget(worker: &Worker<'_>, raw_token_budget: usize) -> usize {
+    let grammar_width = worker
+        .split_catalog
+        .packed_grammar_layout()
+        .map_or(1, |layout| layout.width.max(1));
+    raw_token_budget.min(grammar_width)
+}
+
+fn decode_grammar_token_budget(
+    worker: &Worker<'_>,
+    max_new_tokens: u32,
+    req: &crate::scheduler::LiveRequest,
+) -> usize {
+    let pending_ceiling = req
+        .scheduled_consumed()
+        .saturating_sub(req.consumed_tokens) as usize;
+    let remaining = (max_new_tokens.saturating_sub(req.generated_tokens) as usize)
+        .saturating_sub(pending_ceiling);
+    let seq_remaining = worker
+        .config
+        .limits
+        .max_sequence_tokens
+        .saturating_sub(req.scheduled_consumed() as usize);
+    effective_grammar_token_budget(worker, remaining.min(seq_remaining))
+}
+
 fn slot_has_draft_dependent_grammar_mask(
     worker: &Worker<'_>,
     slot: usize,
-    token_budget: usize,
+    raw_token_budget: usize,
 ) -> bool {
-    if token_budget <= 1 {
+    if effective_grammar_token_budget(worker, raw_token_budget) <= 1 {
         return false;
     }
     let has_mask = worker
@@ -6378,7 +6407,7 @@ fn slot_has_draft_dependent_grammar_mask(
     }
     // One-shot admission masks (`prompt.grammar.is_none()`) never inspect phase-1 drafts in
     // `fill_packed_grammar_active_for_lane`; only streaming `RequestGrammar` matchers with
-    // `token_budget > 1` depend on phase-1 drafts.
+    // effective `token_budget > 1` depend on phase-1 drafts.
     worker
         .active
         .get(slot)
@@ -6569,17 +6598,11 @@ fn pre_wave_split_chain_state(worker: &Worker<'_>) -> (bool, usize) {
         {
             active_decode += 1;
             if !active_grammar {
-                let remaining = active
-                    .incoming
-                    .prompt
-                    .max_new_tokens
-                    .saturating_sub(req.generated_tokens) as usize;
-                let seq_remaining = worker
-                    .config
-                    .limits
-                    .max_sequence_tokens
-                    .saturating_sub(req.prompt_tokens.saturating_add(req.generated_tokens as usize));
-                let token_budget = remaining.min(seq_remaining);
+                let token_budget = decode_grammar_token_budget(
+                    worker,
+                    active.incoming.prompt.max_new_tokens,
+                    req,
+                );
                 if slot_has_draft_dependent_grammar_mask(
                     worker,
                     active.request.slot as usize,
@@ -6987,6 +7010,16 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                     draft_tokens,
                     agreed.packed_token_capacity,
                 )?;
+
+                // Fail closed if a draft-dependent grammar lane reaches chained verification on a
+                // verifier that does not bind `packed_grammar_mask` (`plan_is_chain_safe` already
+                // prevents this for pre-wave masked ranks; this prevents silently dropping masks).
+                if has_draft_dependent_mask && !agreed.binds_packed_grammar_mask {
+                    return Err(
+                        "chained split verifier does not bind packed_grammar_mask for draft-dependent grammar lane"
+                            .into(),
+                    );
+                }
 
                 // Settled masked midpoint deferral (and safe non-fatal fallback if a masked lane
                 // ever appears unexpectedly): poll Phase 1 for `packed_grammar_drafts`, bypass
@@ -21003,16 +21036,19 @@ mod tests {
     }
 
     #[test]
-    fn dp4_ep4_chained_split_speculative_bypasses_when_grammar_mask_active() {
+    fn dp4_ep4_chained_split_speculative_stays_midpoint_during_grammar_warmup_and_defers_once_settled() {
         let (config, manifest, frontend) = dual_catalog_split_only_fixture(2);
         let config = Arc::new(config);
         let frontend = Arc::new(frontend);
         let fabric = Arc::new(MockEpFabric::new(4, 1024));
         fabric.set_confidence_override(Some(0.95));
-        let mut grammar_target: Vec<u32> = b"{\"status\":\"ok\"}"
-            .iter()
-            .map(|&b| b as u32)
-            .collect();
+        // 133-byte JSON target (~17 decode waves at width 8): a short `max_new_tokens = 12` burst
+        // finishes in 2 waves (< SPLIT_CHAIN_WARMUP_STREAK = 3) so warmup stays midpoint-synced,
+        // while a full-length atomic burst settles after warmup and defers midpoints on subsequent
+        // waves.
+        let long_status = "a".repeat(120);
+        let expected_json = format!("{{\"status\":\"{long_status}\"}}");
+        let mut grammar_target: Vec<u32> = expected_json.bytes().map(u32::from).collect();
         grammar_target.push(256);
         let (coordinator, split_chain, router, dual_ingress, metrics, stop, senders, threads) =
             spawn_dual_mode_cluster_with_chain(
@@ -21028,24 +21064,67 @@ mod tests {
             GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
         let schema = json!({
             "type": "object",
-            "properties": { "status": { "const": "ok" } },
+            "properties": { "status": { "const": long_status } },
             "required": ["status"],
             "additionalProperties": false
         });
 
-        // 8 concurrent grammar-constrained requests in Wide mode: must never chain while masked.
-        let mut streams = Vec::new();
+        // Phase 1 (warmup): `max_new_tokens = 12` finishes in 2 split waves (< 3-wave warmup),
+        // keeping grammar-constrained waves midpoint-synced with 0 chained and 0 deferred waves.
+        let mut warmup_batch = Vec::with_capacity(8);
+        let mut warmup_streams = Vec::with_capacity(8);
         for i in 0..8u32 {
             let prompt: Vec<u32> = (0..10).map(|k| 70 + i * 9 + (k % 6)).collect();
             let matcher = compiler.compile_json_schema(&schema).unwrap();
             let (inc, s) =
-                make_dual_incoming(plain_prompt(prompt, 32, Some(matcher)), metrics.clone());
-            dual_ingress.try_enqueue(vec![inc]).unwrap();
-            streams.push(s);
+                make_dual_incoming(plain_prompt(prompt, 12, Some(matcher)), metrics.clone());
+            warmup_batch.push(inc);
+            warmup_streams.push(s);
         }
+        dual_ingress.try_enqueue(warmup_batch).unwrap();
         coordinator.wake_all();
 
-        for s in streams {
+        for s in warmup_streams {
+            let (toks, _, reason, _) = drain_generation(s);
+            assert_eq!(reason, "length");
+            let out: String = toks
+                .iter()
+                .filter(|&&t| t < 256)
+                .map(|&t| t as u8 as char)
+                .collect();
+            assert_eq!(out, &expected_json[..12]);
+        }
+        assert_eq!(
+            fabric.chained_proposals.load(Ordering::Relaxed),
+            0,
+            "grammar-constrained waves must stay midpoint-synced during warmup"
+        );
+        assert_eq!(
+            split_chain.masked_deferred_waves(),
+            0,
+            "short masked burst finishing before warmup must not defer midpoints"
+        );
+        assert!(
+            fabric.multi_token_grammar_verifies.load(Ordering::Relaxed) >= 1,
+            "packed grammar verification must execute normally"
+        );
+
+        // Phase 2 (settled masked deferral): atomic 8-request 133-byte JSON burst completes the
+        // 3-wave warmup in lockstep (2 per rank) and defers midpoints on subsequent waves while
+        // preserving exact JSON output.
+        let mut settled_batch = Vec::with_capacity(8);
+        let mut settled_masked = Vec::with_capacity(8);
+        for i in 0..8u32 {
+            let prompt: Vec<u32> = (0..10).map(|k| 130 + i * 5 + (k % 4)).collect();
+            let matcher = compiler.compile_json_schema(&schema).unwrap();
+            let (inc, s) =
+                make_dual_incoming(plain_prompt(prompt, 160, Some(matcher)), metrics.clone());
+            settled_batch.push(inc);
+            settled_masked.push(s);
+        }
+        dual_ingress.try_enqueue(settled_batch).unwrap();
+        coordinator.wake_all();
+        for s in settled_masked {
             let (toks, _, reason, _) = drain_generation(s);
             assert_eq!(reason, "stop");
             let out: String = toks
@@ -21053,26 +21132,19 @@ mod tests {
                 .filter(|&&t| t < 256)
                 .map(|&t| t as u8 as char)
                 .collect();
-            assert_eq!(out, "{\"status\":\"ok\"}");
+            assert_eq!(out, expected_json);
         }
-        assert_eq!(
-            fabric.chained_proposals.load(Ordering::Relaxed),
-            0,
-            "grammar-constrained waves must stay on the midpoint-synced path"
-        );
-        assert!(
-            fabric.multi_token_grammar_verifies.load(Ordering::Relaxed) >= 1,
-            "packed grammar verification must execute normally"
-        );
 
-        // Follow-up unmasked burst in Wide mode chains cleanly once grammar lanes drain.
-        let mut unmasked = Vec::new();
+        // Phase 3 (unmasked chaining): atomic follow-up unmasked burst stream-chains cleanly.
+        let mut unmasked_batch = Vec::with_capacity(8);
+        let mut unmasked = Vec::with_capacity(8);
         for i in 0..8u32 {
             let prompt: Vec<u32> = (0..10).map(|k| 110 + i * 7 + (k % 5)).collect();
             let (inc, s) = make_dual_incoming(plain_prompt(prompt, 160, None), metrics.clone());
-            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            unmasked_batch.push(inc);
             unmasked.push(s);
         }
+        dual_ingress.try_enqueue(unmasked_batch).unwrap();
         coordinator.wake_all();
         for s in unmasked {
             let (toks, _, reason, _) = drain_generation(s);
@@ -21091,7 +21163,15 @@ mod tests {
         let (_, chained_waves, _) = split_chain.stats();
         assert!(
             chained_waves >= 1,
-            "unmasked waves following grammar drain must resume stream chaining"
+            "unmasked waves following grammar warmup must stream chain"
+        );
+        assert!(
+            split_chain.masked_deferred_waves() >= 2,
+            "settled masked burst must defer midpoints after warmup"
+        );
+        assert!(
+            metrics.split_masked_midpoint_deferrals() >= 2,
+            "deferred masked waves must increment Prometheus deferral metric"
         );
     }
 
@@ -22141,7 +22221,7 @@ mod tests {
 
     #[test]
     fn pre_wave_split_chain_state_ignores_reasoning_disabled_and_prefill_only_grammars() {
-        let (config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        let (config, manifest, frontend) = dual_catalog_split_only_fixture(2);
         let metrics = Arc::new(super::super::super::metrics::Metrics::new(
             config.limits.pages,
             config.contract.cache.page_tokens,
@@ -22152,6 +22232,7 @@ mod tests {
         let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(8);
         let scheduler = configure_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
         let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+        worker.split_catalog = SplitCatalog::from_manifest(&manifest);
 
         let tok = byte_tokenizer();
         let compiler = GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
@@ -22297,6 +22378,62 @@ mod tests {
                 .mask()
                 .is_none()
         );
+
+        // Verify shared token-budget parity between `pre_wave_split_chain_state` and
+        // `lane_has_draft_dependent_grammar_mask`: when remaining output budget drops to 1
+        // (either via `max_new_tokens - generated_tokens == 1` or via an in-flight pending
+        // submission), both agree the lane is draft-independent (`false`).
+        worker.admissions[slot0.slot as usize]
+            .as_mut()
+            .unwrap()
+            .set_grammar(crate::model::AdmissionGrammar::Masked(vec![0x55; mask_words]));
+        assert_eq!(pre_wave_split_chain_state(&worker), (true, 1));
+        assert!(lane_has_draft_dependent_grammar_mask(&worker, &spec_plan.lanes[0]));
+        worker.active[slot0.slot as usize]
+            .as_mut()
+            .unwrap()
+            .incoming
+            .prompt
+            .max_new_tokens = 2; // generated_tokens == 1 -> remaining == 1
+        assert_eq!(pre_wave_split_chain_state(&worker), (false, 1));
+        let mut narrow_lane = spec_plan.lanes[0].clone();
+        narrow_lane.tokens = 1;
+        assert!(!lane_has_draft_dependent_grammar_mask(&worker, &narrow_lane));
+
+        // Verify `effective_grammar_token_budget` caps at 1 when no packed grammar layout exists.
+        worker.active[slot0.slot as usize]
+            .as_mut()
+            .unwrap()
+            .incoming
+            .prompt
+            .max_new_tokens = 32;
+        assert_eq!(pre_wave_split_chain_state(&worker), (true, 1));
+        let saved_catalog = std::mem::take(&mut worker.split_catalog);
+        assert_eq!(pre_wave_split_chain_state(&worker), (false, 1));
+        assert!(!lane_has_draft_dependent_grammar_mask(&worker, &spec_plan.lanes[0]));
+        worker.split_catalog = saved_catalog;
+
+        // With `max_new_tokens = generated_tokens + pending_tokens + 1`, raw remaining exceeds 1
+        // before commit (`true`), then once `spec_plan` is in flight (`scheduled_consumed -
+        // consumed_tokens == spec_plan.lanes[0].tokens`), `decode_grammar_token_budget` subtracts
+        // the exact scheduler `pending_ceiling` (`remaining - pending_ceiling == 1`) so
+        // `pre_wave_split_chain_state` agrees the lane is draft-independent (`false`).
+        let planned_tokens = spec_plan.lanes[0].tokens as u32;
+        assert!(planned_tokens >= 2);
+        worker.active[slot0.slot as usize]
+            .as_mut()
+            .unwrap()
+            .incoming
+            .prompt
+            .max_new_tokens = 1 + planned_tokens + 1;
+        assert_eq!(pre_wave_split_chain_state(&worker), (true, 1));
+        worker.scheduler.commit(&spec_plan, Fence(99)).unwrap();
+        let live0 = worker.scheduler.request(slot0).unwrap();
+        assert_eq!(
+            (live0.scheduled_consumed() - live0.consumed_tokens) as u32,
+            planned_tokens
+        );
+        assert_eq!(pre_wave_split_chain_state(&worker), (false, 1));
     }
 
     #[test]
