@@ -108,8 +108,8 @@ impl TrailingAnchorGate {
         self.deferred_since_probe = 0;
     }
 
-    pub(super) fn is_probed_anchor(&self, id: CheckpointId) -> bool {
-        self.probed_anchors.contains(&id)
+    pub(super) fn take_probed_anchor(&mut self, id: CheckpointId) -> bool {
+        self.probed_anchors.remove(&id)
     }
 
     pub(super) fn record_probed_anchor(&mut self, anchor_id: CheckpointId) {
@@ -786,7 +786,7 @@ impl RequestScheduler {
             .baseline_interval
             .filter(|&(_, end)| end == request.prompt_tokens)
             .map_or(request.admission_reused_tokens as usize, |(start, _)| start)
-            .max(request.prefix_tokens as usize)
+            .max(request.admission_reused_tokens as usize)
     }
 
     /// Whether `raw_anchor` advances the request's cached prefix by less than one KV page
@@ -824,7 +824,7 @@ impl RequestScheduler {
     fn suppress_trailing_interior_anchor(&self, request: &LiveRequest, raw_anchor: usize) -> bool {
         request.suppressed_trailing_anchor == Some(raw_anchor)
             && raw_anchor < request.prompt_tokens
-            && request.prefix_tokens < raw_anchor as u64
+            && request.admission_reused_tokens < raw_anchor as u64
     }
 
     /// Update `trailing_anchor_gate` from a fresh open-reasoning admission lookup and decide
@@ -883,10 +883,10 @@ impl RequestScheduler {
             let role = cp.retention_rank().role;
             let page_u64 = page_tokens as u64;
             if role == RetentionRole::Anchor
-                && self.trailing_anchor_gate.is_probed_anchor(id)
                 && self
                     .cache
                     .has_ready_subpage_endpoint_child(id, page_u64, query_len)
+                && self.trailing_anchor_gate.take_probed_anchor(id)
             {
                 self.trailing_anchor_gate.note_stripped();
             } else if self.trailing_anchor_gate.is_suppressed_endpoint(id) {
@@ -7231,7 +7231,7 @@ mod tests {
         // 4. Admit an unrelated sibling Trace B Turn 0 sharing the same system prompt (256)
         //    with a different user message (256 + 90 + 2 = 348). Matching Anchor 256 must NOT
         //    falsely trigger `note_stripped()` and reset `probe_stride()` back to 1.
-        let mut trace_b = system_prompt;
+        let mut trace_b = system_prompt.clone();
         trace_b.extend((0..90).map(|i| 4_000 + i));
         trace_b.extend([9_901, 9_902]);
         let (reused_b, _) = run_to_decode(&mut scheduler, &trace_b, &[256, 346], &mut fence);
@@ -7240,5 +7240,174 @@ mod tests {
             scheduler.trailing_anchor_gate.probe_stride() >= stride_before,
             "sibling Turn 0 branching off shared system Anchor must not reset TrailingAnchorGate"
         );
+
+        // 5. Coalesced Turn-0 follower whose sole message boundary IS the restored shared system
+        //    anchor (`boundaries = [256]`, `prompt_len = 298`, `admission_reused_tokens == 256 ==
+        //    raw_anchor`) never paid a probe split at 256 and must not mark Anchor(256) as probed
+        //    when publishing its sub-page Endpoint(298) child.
+        let mut trace_c = system_prompt.clone();
+        trace_c.extend((0..42).map(|i| 5_000 + i));
+        let (reused_c, suppressed_c) = run_to_decode(&mut scheduler, &trace_c, &[256], &mut fence);
+        assert_eq!(reused_c, 256);
+        assert_eq!(suppressed_c, None);
+        let mut trace_d = system_prompt;
+        trace_d.extend((0..96).map(|i| 6_000 + i));
+        let (reused_d, _) = run_to_decode(&mut scheduler, &trace_d, &[256], &mut fence);
+        assert_eq!(reused_d, 256);
+        assert!(
+            scheduler.trailing_anchor_gate.probe_stride() >= stride_before,
+            "restored sub-page Turn-0 follower at raw_anchor must not poison TrailingAnchorGate"
+        );
+    }
+
+    #[test]
+    fn probed_endpoint_stays_endpoint_across_decode_and_arms_trailing_anchor_gate() {
+        // Production-like 5% work budget where splitting a 256-token continuation at
+        // `raw_anchor = prompt_len - 2` costs +91% extra prefill work (110 + 100 - 110 = 100 vs
+        // 110). Running Decode calls `promote_request_anchor`; `anchor_baseline_start` must not
+        // use `prefix_tokens` after `Endpoint(prompt_len)` publishes, otherwise
+        // `sub_page_interior_anchor` flips true on Decode step 1, promotes `Endpoint(prompt_len)`
+        // to `RetentionRole::Anchor`, and silently breaks both `note_unstripped()` and
+        // `has_ready_subpage_endpoint_child()` on every turn under ~2,500 tokens.
+        let mut scheduler = super::super::tests::scheduler(2, 256, 64);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        for (tokens, nanos) in [(128, 100), (256, 110), (512, 200)] {
+            measure(&mut scheduler, GraphKind::Prefill, tokens, nanos);
+        }
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 5);
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.05,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut fence = 1u64;
+        let run_through_decode = |scheduler: &mut RequestScheduler,
+                                  prompt: &[u32],
+                                  boundaries: &[usize],
+                                  fence: &mut u64|
+         -> (usize, u64, u64, Option<usize>, Option<usize>, RetentionRole) {
+            let mut spec = super::super::tests::spec(prompt.len(), 3);
+            spec.prompt = prompt.to_vec();
+            spec.message_boundaries = boundaries.to_vec();
+            spec.preserve_message_anchor = true;
+            let h = scheduler.admit(spec).unwrap();
+            let req = scheduler.request(h).unwrap();
+            let suppressed = req.suppressed_trailing_anchor;
+            let reused = req.admission_reused_tokens;
+            let snaps_before = scheduler.stats().snapshot_publications;
+            let mut prefills = 0usize;
+            while scheduler.request(h).unwrap().phase != RequestPhase::Decode {
+                let step = scheduler.plan().unwrap();
+                if step.kind.is_prefill() {
+                    prefills += 1;
+                }
+                let dur = if step.kind == GraphKind::Snapshot { 5 } else { 110 };
+                scheduler.commit(&step, Fence(*fence)).unwrap();
+                complete_test_step(scheduler, &step, Fence(*fence), dur);
+                *fence += 1;
+            }
+            // Execute one Decode step so `commit` runs `promote_request_anchor` after
+            // `Endpoint(prompt_len)` has advanced `request.prefix_tokens == prompt_len`.
+            let dec = scheduler.plan().unwrap();
+            assert_eq!(dec.kind, GraphKind::Decode);
+            scheduler.commit(&dec, Fence(*fence)).unwrap();
+            complete_test_step(scheduler, &dec, Fence(*fence), 20);
+            *fence += 1;
+
+            let req = scheduler.request(h).unwrap();
+            let anchor_after_decode = scheduler.request_anchor_endpoint(req);
+            let prompt_cp_id = req.prefix.expect("prompt checkpoint must be published");
+            let prompt_role = scheduler
+                .cache
+                .checkpoint(prompt_cp_id)
+                .unwrap()
+                .retention_rank()
+                .role;
+            let snaps_added = scheduler.stats().snapshot_publications - snaps_before;
+            scheduler.cancel(h).unwrap();
+            (prefills, snaps_added, reused, suppressed, anchor_after_decode, prompt_role)
+        };
+
+        let mut prompt: Vec<u32> = Vec::new();
+        let mut boundaries: Vec<usize> = Vec::new();
+        let append_turn = |prompt: &mut Vec<u32>, boundaries: &mut Vec<usize>, tag: u32| {
+            let base = prompt.len();
+            prompt.extend((0..254).map(|i| tag * 1_000 + i as u32));
+            boundaries.push(base + 254);
+            prompt.extend([9_901, 9_902]);
+        };
+
+        for turn in 0..=4u32 {
+            append_turn(&mut prompt, &mut boundaries, turn + 1);
+            let prev_len = (prompt.len() - 256) as u64;
+            let raw_anchor = prompt.len() - 2;
+            let (prefills, snaps, reused, suppressed, anchor_after_decode, prompt_role) =
+                run_through_decode(&mut scheduler, &prompt, &boundaries, &mut fence);
+            assert_eq!(reused, prev_len, "turn {turn} must hit previous prompt end");
+            if turn < 4 {
+                assert_eq!(suppressed, None, "turn {turn} must stay in stride-1 warmup");
+                assert_eq!(prefills, 2, "turn {turn} probed split expects 2 prefill steps");
+                assert_eq!(snaps, 2, "turn {turn} probed split expects anchor + endpoint");
+                assert_eq!(
+                    anchor_after_decode,
+                    Some(raw_anchor),
+                    "Decode must keep raw_anchor as the request anchor on probed turn {turn}"
+                );
+                assert_eq!(
+                    prompt_role,
+                    RetentionRole::Endpoint,
+                    "promote_request_anchor on Decode must not promote probed Endpoint to Anchor on turn {turn}"
+                );
+            } else {
+                assert_eq!(
+                    suppressed,
+                    Some(raw_anchor),
+                    "turn 4 must suppress trailing sub-page anchor once BACKOFF_START is reached"
+                );
+                assert_eq!(prefills, 1, "suppressed turn 4 must run in 1 prefill step");
+                assert_eq!(snaps, 1, "suppressed turn 4 must publish 1 snapshot");
+                assert_eq!(
+                    anchor_after_decode,
+                    Some(prompt.len()),
+                    "suppressed turn 4 must keep prompt_tokens as anchor across Decode"
+                );
+                assert_eq!(prompt_role, RetentionRole::Anchor);
+            }
+        }
+
+        // Turn 5 (forced probe slot + Decode): probed Endpoint stays Endpoint so a stripped
+        // continuation branching off `probed_raw_anchor` still sees `has_ready_subpage_endpoint_child`
+        // and resets `probe_stride()` back to 1.
+        append_turn(&mut prompt, &mut boundaries, 6);
+        let probed_raw_anchor = prompt.len() - 2;
+        scheduler.trailing_anchor_gate.deferred_since_probe = 3;
+        let (_, _, _, suppressed_5, anchor_5, role_5) =
+            run_through_decode(&mut scheduler, &prompt, &boundaries, &mut fence);
+        assert_eq!(suppressed_5, None);
+        assert_eq!(anchor_5, Some(probed_raw_anchor));
+        assert_eq!(role_5, RetentionRole::Endpoint);
+        assert!(scheduler.trailing_anchor_gate.probe_stride() > 1);
+
+        let mut stripped = prompt[..probed_raw_anchor].to_vec();
+        stripped.extend((0..256).map(|i| 88_000 + i));
+        let mut stripped_bounds = boundaries;
+        stripped_bounds.push(stripped.len() - 2);
+        let mut spec_s = super::super::tests::spec(stripped.len(), 3);
+        spec_s.prompt = stripped;
+        spec_s.message_boundaries = stripped_bounds;
+        spec_s.preserve_message_anchor = true;
+        let hs = scheduler.admit(spec_s).unwrap();
+        assert_eq!(
+            scheduler.request(hs).unwrap().admission_reused_tokens,
+            probed_raw_anchor as u64
+        );
+        assert_eq!(
+            scheduler.trailing_anchor_gate.probe_stride(),
+            1,
+            "stripped continuation against post-Decode probed Anchor must reset probe_stride to 1"
+        );
+        scheduler.cancel(hs).unwrap();
     }
 }
