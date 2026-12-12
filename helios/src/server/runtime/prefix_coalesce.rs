@@ -372,6 +372,7 @@ mod tests {
                 };
             }
             scheduler.measured_graph_durations(&graphs).unwrap();
+            let (_admin_tx, admin_rx) = mpsc::channel();
             let mut worker = Worker::new(
                 &self.config,
                 &self.frontend,
@@ -379,6 +380,9 @@ mod tests {
                 &self.metrics,
                 scheduler,
                 rx,
+                admin_rx,
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
                 self.config.limits.max_active,
             );
             worker.inputs = Some(crate::model::Inputs::new(&self.config, &manifest).unwrap());
@@ -424,6 +428,7 @@ mod tests {
                         grammar: None,
                         grammar_reasoning: None,
                         tml_guard: None,
+                        dsml_guard: None,
                     },
                     events,
                     admission: Mutex::new(Some(admission)),

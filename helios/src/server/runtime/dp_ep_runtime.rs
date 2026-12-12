@@ -8207,7 +8207,7 @@ mod tests {
             threads.push(thread::spawn(move || {
                 let scheduler =
                     configure_scheduler(&cfg, &man, PolicyConfig::default()).unwrap();
-                let mut worker = Worker::new(&cfg, &fe, &st, &m, scheduler, rx, 16);
+                let mut worker = new_dp_ep_worker(&cfg, &fe, &st, &m, scheduler, rx, 16);
                 worker.inputs = Some(crate::model::Inputs::new(&cfg, &man).unwrap());
                 let mut backend = MockRankBackend::new(rank, man, &cfg, fab, tgt);
                 let res = run_dp_ep_rank(rank, &mut worker, &mut backend, &coord, &fm);
@@ -9884,7 +9884,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let (tx, rx) = mpsc::sync_channel(8);
         let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
         worker.inputs = Some(crate::model::Inputs::new(&config, &manifest).unwrap());
 
         let router = Arc::new(DpRouter::new(4, config.limits.max_active));
@@ -10764,7 +10764,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(32);
         let router = Arc::new(DpRouter::new(4, config.limits.max_active));
         let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 32);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 32);
 
         let mut gens = Vec::new();
         let mut fence = 1u64;
@@ -10973,7 +10973,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
         let router = Arc::new(DpRouter::new(4, config.limits.max_active));
         let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 64);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 64);
 
         let mut gens = Vec::new();
         let mut fence = 1u64;
@@ -11294,7 +11294,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
         let router = Arc::new(DpRouter::new(4, config.limits.max_active));
         let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-        let mut worker = Worker::new(&config, &frontend, &stop, &metrics, scheduler, rx, 64);
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 64);
 
         let mut gens = Vec::new();
         let mut fence = 1u64;
@@ -14108,7 +14108,7 @@ mod tests {
                     let scheduler =
                         configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
                     let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
-                    let mut worker = Worker::new(
+                    let mut worker = new_dp_ep_worker(
                         &r_cfg,
                         &r_fe,
                         &r_stop,
@@ -17409,7 +17409,7 @@ mod tests {
                     configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
                 let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
                 let mut worker =
-                    Worker::new(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 64);
+                    new_dp_ep_worker(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 64);
                 worker.inputs = Some(inputs);
                 let mock = MockRankBackend::new(
                     rank,
@@ -17698,7 +17698,7 @@ mod tests {
                     configure_dual_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
                 let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
                 let mut worker =
-                    Worker::new(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 32);
+                    new_dp_ep_worker(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 32);
                 worker.inputs = Some(inputs);
                 worker.dual_catalog = dual_catalog_state;
                 r_fleet.update_worker(rank, &worker, r_coord.mode() == ExecutionMode::Narrow);
@@ -17997,7 +17997,7 @@ mod tests {
                     configure_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
                 let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
                 let mut worker =
-                    Worker::new(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 32);
+                    new_dp_ep_worker(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 32);
                 worker.inputs = Some(inputs);
                 let mut backend =
                     MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, Vec::new());
