@@ -102,6 +102,10 @@ pub(super) struct FirstResponse {
     recorded: bool,
 }
 impl FirstResponse {
+    #[inline]
+    pub(super) fn is_recorded(&self) -> bool {
+        self.recorded
+    }
     pub(super) fn output(&mut self) {
         if !self.recorded {
             let mut samples = self.samples.0.lock().unwrap_or_else(|e| e.into_inner());

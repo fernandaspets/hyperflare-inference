@@ -351,18 +351,18 @@ async fn handle_text_frame(
                         pending_cache = Some(cached);
                     }
                     Some(http::Delivery::Frame(frame)) => {
-                        if super::latency::stream_text(&frame.data) {
+                        if !first_response.is_recorded() && frame.has_stream_text() {
                             first_response.output();
                         }
-                        if let Some(seq) = frame.data.get("sequence_number").and_then(Value::as_u64) {
+                        if let Some(seq) = frame.sequence_number() {
                             next_sequence = seq.saturating_add(1);
                         }
                         let terminal = matches!(
-                            frame.data.get("type").and_then(Value::as_str),
+                            frame.event_type(),
                             Some("response.completed" | "response.incomplete")
                         );
                         if socket
-                            .send(Message::Text(frame.data.to_string().into()))
+                            .send(Message::Text(frame.into_json_text().into()))
                             .await
                             .is_err()
                         {
@@ -386,7 +386,7 @@ async fn handle_text_frame(
                         }
                         drop(delivery);
                         return socket
-                            .send(Message::Text(frame.data.to_string().into()))
+                            .send(Message::Text(frame.into_json_text().into()))
                             .await
                             .is_ok();
                     }

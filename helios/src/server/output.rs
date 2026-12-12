@@ -70,15 +70,79 @@ impl Accumulator {
             calls: Vec::new(),
         }
     }
-    #[cfg(test)]
     pub(crate) fn has_tools(&self) -> bool {
         !self.calls.is_empty()
+    }
+    pub(crate) fn push_content(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.content.push_str(text);
+        }
+    }
+    pub(crate) fn push_reasoning(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.reasoning.push_str(text);
+        }
+    }
+    pub(crate) fn record_tool_begin(
+        &mut self,
+        index: usize,
+        name: &str,
+        id: Option<&str>,
+    ) -> Result<String> {
+        if index != self.calls.len() || name.is_empty() {
+            return Err(
+                "tool call must begin once with a sequential index and nonempty name".into(),
+            );
+        }
+        let id = id
+            .map(str::to_owned)
+            .unwrap_or_else(|| synthesize_tool_call_id(&self.id, index));
+        if id.is_empty() || self.calls.iter().any(|call| call.id == id) {
+            return Err("tool call IDs must be nonempty and unique".into());
+        }
+        self.calls.push(Call {
+            id: id.clone(),
+            name: name.to_owned(),
+            arguments: String::new(),
+            ended: false,
+        });
+        Ok(id)
+    }
+    pub(crate) fn push_tool_arguments(&mut self, index: usize, text: &str) -> Result<()> {
+        let call = self
+            .calls
+            .get_mut(index)
+            .filter(|call| !call.ended)
+            .ok_or("tool arguments require an open call")?;
+        if call.arguments.len().saturating_add(text.len()) > 8 * 1024 * 1024 {
+            return Err("tool arguments exceed the 8 MiB response bound".into());
+        }
+        call.arguments.push_str(text);
+        Ok(())
+    }
+    pub(crate) fn record_tool_end(&mut self, index: usize) -> Result<()> {
+        let call = self
+            .calls
+            .get_mut(index)
+            .filter(|call| !call.ended)
+            .ok_or("tool end requires an open call")?;
+        let value: Value = serde_json::from_str(&call.arguments).map_err(|error| {
+            crate::ExecutionError::State(crate::Failure::caused_by(
+                format!("tool arguments are not valid JSON: {error}"),
+                error,
+            ))
+        })?;
+        if !value.is_object() {
+            return Err("tool arguments must encode a JSON object".into());
+        }
+        call.ended = true;
+        Ok(())
     }
     pub(crate) fn apply(&mut self, events: Vec<Event>) -> Result<Vec<Value>> {
         let mut deltas: Vec<Value> = Vec::new();
         for event in events {
             match event {
-                Event::TokenLogprobs(_) | Event::ContentLogprobs(_) => {},
+                Event::TokenLogprobs(_) | Event::ContentLogprobs(_) => {}
                 Event::Content(text) => {
                     if !text.is_empty() {
                         self.content.push_str(&text);
@@ -92,34 +156,11 @@ impl Accumulator {
                     }
                 }
                 Event::ToolBegin { index, name, id } => {
-                    if index != self.calls.len() || name.is_empty() {
-                        return Err(
-                            "tool call must begin once with a sequential index and nonempty name"
-                                .into(),
-                        );
-                    }
-                    let id = id.unwrap_or_else(|| synthesize_tool_call_id(&self.id, index));
-                    if id.is_empty() || self.calls.iter().any(|call| call.id == id) {
-                        return Err("tool call IDs must be nonempty and unique".into());
-                    }
-                    self.calls.push(Call {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments: String::new(),
-                        ended: false,
-                    });
+                    let id = self.record_tool_begin(index, &name, id.as_deref())?;
                     deltas.push(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}}]}));
                 }
                 Event::ToolArguments { index, text } => {
-                    let call = self
-                        .calls
-                        .get_mut(index)
-                        .filter(|call| !call.ended)
-                        .ok_or("tool arguments require an open call")?;
-                    if call.arguments.len().saturating_add(text.len()) > 8 * 1024 * 1024 {
-                        return Err("tool arguments exceed the 8 MiB response bound".into());
-                    }
-                    call.arguments.push_str(&text);
+                    self.push_tool_arguments(index, &text)?;
                     if let Some(previous) = deltas
                         .last_mut()
                         .and_then(|v| v.get_mut("tool_calls"))
@@ -140,21 +181,7 @@ impl Accumulator {
                     }
                 }
                 Event::ToolEnd { index } => {
-                    let call = self
-                        .calls
-                        .get_mut(index)
-                        .filter(|call| !call.ended)
-                        .ok_or("tool end requires an open call")?;
-                    let value: Value = serde_json::from_str(&call.arguments).map_err(|error| {
-                        crate::ExecutionError::State(crate::Failure::caused_by(
-                            format!("tool arguments are not valid JSON: {error}"),
-                            error,
-                        ))
-                    })?;
-                    if !value.is_object() {
-                        return Err("tool arguments must encode a JSON object".into());
-                    }
-                    call.ended = true;
+                    self.record_tool_end(index)?;
                 }
             }
         }
