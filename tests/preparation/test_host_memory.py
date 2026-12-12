@@ -11,7 +11,7 @@ from ignition.preparation import host_memory
 from ignition.preparation.host_memory import worker_limit
 
 
-def _cgroup_files(tmp_path, *, group="/tenant/ranks/job", mount_root="/tenant", limits=None):
+def _cgroup_files(tmp_path, *, group="/tenant/ranks/job", mount_root="/tenant", limits=None, stats=None):
     mount = tmp_path / "cgroup mount"
     mount.mkdir()
     for name, (maximum, current) in (limits or {}).items():
@@ -19,6 +19,10 @@ def _cgroup_files(tmp_path, *, group="/tenant/ranks/job", mount_root="/tenant", 
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "memory.max").write_text(str(maximum))
         (directory / "memory.current").write_text(str(current))
+    for name, content in (stats or {}).items():
+        directory = mount / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "memory.stat").write_text(content)
     cgroups, mounts = tmp_path / "cgroup", tmp_path / "mountinfo"
     cgroups.write_text(f"0::{group}\n")
     escaped = str(mount).replace(" ", r"\040")
@@ -30,6 +34,86 @@ def test_cgroup_memory_uses_tightest_remaining_ancestor_allowance(tmp_path):
     files = _cgroup_files(tmp_path, limits={"": (1000, 700), "ranks": (700, 500),
                                           "ranks/job": ("max", 100)})
     assert host_memory._cgroup_available_bytes(*files) == 200
+
+
+@pytest.mark.parametrize(
+    ("maximum", "current", "stat_text", "expected"),
+    [
+        # Clean inactive file cache is credited; active_file and shmem are not.
+        (1000, 950, "anon 200\nactive_file 250\nshmem 150\ninactive_file 350\n", 400),
+        # Dirty and writeback file bytes reduce the credited inactive_file total.
+        (1000, 950, "inactive_file 400\nfile_dirty 100\nfile_writeback 50\n", 300),
+        # Dirty/writeback exceeding inactive_file clamps reclaimable credit at zero.
+        (1000, 950, "inactive_file 100\nfile_dirty 120\nfile_writeback 30\n", 50),
+        # Skew between non-atomic memory.current and memory.stat reads never exceeds memory.max.
+        (1000, 800, "inactive_file 1200\n", 1000),
+        # Exceeded memory.current stays zero when clean cache does not bring working set under limit.
+        (1000, 1100, "inactive_file 50\n", 0),
+        # Exceeded memory.current recovers positive allowance once clean cache clears the limit.
+        (1000, 1100, "inactive_file 300\n", 200),
+        # Present memory.stat without inactive_file adds zero credit.
+        (1000, 700, "anon 700\n", 300),
+    ],
+)
+def test_cgroup_memory_credits_only_clean_inactive_file_cache(tmp_path, maximum, current, stat_text, expected):
+    files = _cgroup_files(
+        tmp_path,
+        limits={"ranks/job": (maximum, current)},
+        stats={"ranks/job": stat_text},
+    )
+    assert host_memory._cgroup_available_bytes(*files) == expected
+
+
+def test_cgroup_memory_picks_tightest_ancestor_after_reclaimable_credit(tmp_path):
+    files = _cgroup_files(
+        tmp_path,
+        limits={"": (1000, 920), "ranks": (700, 600), "ranks/job": ("max", 100)},
+        stats={"": "inactive_file 500\n", "ranks": "inactive_file 150\nfile_dirty 50\n"},
+    )
+    # Root working set = 420 (remaining 580); parent working set = 500 (remaining 200).
+    assert host_memory._cgroup_available_bytes(*files) == 200
+
+
+@pytest.mark.parametrize("bad_stat", ["inactive_file 100 extra\n", "inactive_file -1\n", "file_dirty nan\n"])
+def test_cgroup_memory_rejects_malformed_reclaimable_stat_entries(tmp_path, bad_stat):
+    files = _cgroup_files(
+        tmp_path,
+        limits={"ranks/job": (1000, 500)},
+        stats={"ranks/job": bad_stat},
+    )
+    with pytest.raises(ValueError):
+        host_memory._cgroup_available_bytes(*files)
+
+
+def test_available_bytes_and_forward_worker_admission_reflect_clean_cgroup_cache(tmp_path, monkeypatch):
+    from pathlib import Path
+    from ignition.preparation.compile_pool import CompilerResources, allocate_workers
+
+    gib = 1 << 30
+    files = _cgroup_files(
+        tmp_path,
+        limits={"ranks/job": (256 * gib, 252 * gib)},
+        stats={"ranks/job": f"anon {52 * gib}\ninactive_file {200 * gib}\nfile_dirty {2 * gib}\n"},
+    )
+    read_text = Path.read_text
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda path, *args, **kwargs: (
+            f"MemAvailable: {180 * (1 << 20)} kB\n"
+            if str(path) == "/proc/meminfo"
+            else read_text(path, *args, **kwargs)
+        ),
+    )
+    real_cgroup_available = host_memory._cgroup_available_bytes
+    monkeypatch.setattr(host_memory, "_cgroup_available_bytes", lambda: real_cgroup_available(*files))
+    # Cgroup allowance is 202 GiB (working set 54 GiB), clamped to host MemAvailable (180 GiB).
+    available = host_memory.available_bytes()
+    assert available == 180 * gib
+    resources = [CompilerResources(capacity=4, available=available, limit=8,
+                                   worker_bytes=host_memory.FORWARD_WORKER_BYTES,
+                                   headroom=host_memory._HEADROOM_BYTES) for _ in range(2)]
+    assert sum(allocate_workers(resources, [4, 4], ["node0", "node0"])) == 5
 
 
 @pytest.mark.parametrize("maximum,current,expected", [(1000, 500, 500), (1000, 1100, 0), ("max", 100, None)])

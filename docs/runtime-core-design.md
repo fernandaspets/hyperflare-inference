@@ -197,7 +197,10 @@ provenance fields (`version`, `recipe`, `source_identity`,
 `PreparationParameterScope`:
 
 - `DEPLOYMENT`: deployment-local options (capacities, compiler, transport,
-  tuning, speculative shapes); ignored by combination and cached-weight reuse.
+  tuning, speculative shapes, and optional signed DP-EP topology parameters
+  `dp_ep`, `ep_hetero_recv_tokens`, and `ep_max_local_tokens`); ignored by
+  combination and cached-weight reuse except that `dp_ep` parallelism mode
+  (and rank count when combining DP-EP deployments) must match.
 - `COMBINE`: shared semantics (`language_model_only`, `mla_compute_mode`,
   `speculation.vocabulary_parallel_sampling`) that must agree across combined
   deployments without constraining target-only weight reuse.
@@ -230,8 +233,14 @@ deployment or bounded `--unverified` primary metadata) and per-rank
 `RebuildWeights` or `PreparedWeightCatalog` catalogs) for both logical-resource
 and payload cores within the selected-rank metadata budget, failing loudly on
 overflow (narrow with `--tensor-parallel` / `--rank`) or corrupt/conflicting
-catalogs rather than reporting `null`. Helios ignores preparation and rebuild
-metadata during loading and replay.
+catalogs rather than reporting `null`. During loading, budgeting, cache naming,
+and inspection, Helios reads the signed `DEPLOYMENT`-scoped `dp_ep`,
+`ep_hetero_recv_tokens`, and `ep_max_local_tokens` parameters into
+`ParallelismContract::DpEp` (defaulting absent preparation metadata or
+`dp_ep = false` to tensor parallelism `Tp`, failing closed to homogeneous waves
+when `ep_max_local_tokens` is absent or zero, and rejecting malformed values);
+all other preparation and rebuild metadata fields are ignored during loading
+and replay.
 
 ### Publisher authentication and executable access
 

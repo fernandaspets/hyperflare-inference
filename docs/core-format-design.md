@@ -477,8 +477,15 @@ unreferenced blobs and abandoned staging trees whose locks are free.
 ### Entry names and publication rules
 
 Published entries use `<platform>-tp<N>-<UTC timestamp>` (minute resolution),
-joining multi-TP selections ascending (`gb202-tp1+tp2-202610170923`, or
-`unknown-device-...` without authenticated `hardware_identity`). Same-minute
+or `<platform>-dp<N>ep<N>-<UTC timestamp>` (`N >= 2`) when the signed `dp_ep`
+preparation parameter is true (for example `gb202-dp4ep4-202612050943`, across
+direct cache export, core conversion, Hub acquisition, Orbit agent installation,
+and peer distribution receiver staging), joining multi-TP
+selections ascending (`gb202-tp1+tp2-202610170923`, or `unknown-device-...`
+without authenticated `hardware_identity`). Default single-host DP-EP
+deployment IDs use `<hardware>-dp<N>ep<N>` (with `-pool` when dynamic extents
+are present) and non-LCM weight archives use `weights/dp<N>ep<N>/rank-<R>/...`,
+while wire `DeploymentBody.tensor_parallel` retains the rank count `N`. Same-minute
 collisions reserve suffixes `-2`, `-3`, and so on in the cache before staging
 begins; reusing an existing entry keeps its original timestamp. Within one rank
 deployment, residual initial state and locally staged module globals use

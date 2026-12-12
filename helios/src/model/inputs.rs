@@ -8,7 +8,7 @@
 
 use crate::{
     Result,
-    execution::{GraphKind, OwnedUpload, REQUEST_LANES, Upload},
+    execution::{GraphKind, LaneMask, OwnedUpload, Upload},
     model::{Admission, ModelConfig},
     scheduler::{LiveRequest, RequestScheduler, ScheduledStep},
 };
@@ -17,11 +17,12 @@ pub struct InputStep<'a> {
     pub config: &'a ModelConfig,
     pub scheduler: &'a RequestScheduler,
     pub step: &'a ScheduledStep,
+    pub graph_index: Option<usize>,
     pub admissions: &'a [Option<Admission>],
-    pub slots: [i32; REQUEST_LANES],
-    pub generations: [i64; REQUEST_LANES],
-    pub lengths: [i32; REQUEST_LANES],
-    pub samples: [i32; REQUEST_LANES],
+    pub slots: Vec<i32>,
+    pub generations: Vec<i64>,
+    pub lengths: Vec<i32>,
+    pub samples: Vec<i32>,
 }
 
 /// Pack after the scheduler reserves every page referenced by the submission.
@@ -31,6 +32,59 @@ pub fn pack_inputs(
     scheduler: &RequestScheduler,
     step: &ScheduledStep,
     admissions: &[Option<Admission>],
+) -> Result<()> {
+    inputs.pack_validated_step(config, scheduler, step, admissions, None, &[])
+}
+
+/// Pack inputs bound explicitly to `graph_index` in `manifest.graphs`.
+///
+/// Required whenever a manifest carries equal-shape wide and `narrow-*` graphs so input
+/// staging and mask-cache invalidation always follow the selected graph's own contract.
+pub fn pack_inputs_for_graph(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    graph_index: usize,
+) -> Result<()> {
+    pack_inputs_for_graph_with_packed_grammar(
+        inputs,
+        config,
+        scheduler,
+        step,
+        admissions,
+        graph_index,
+        &[],
+    )
+}
+
+/// Pack inputs bound explicitly to `graph_index` with optional per-position packed grammar rows.
+pub fn pack_inputs_for_graph_with_packed_grammar(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    graph_index: usize,
+    packed_grammar_rows: &[crate::model::PackedGrammarRow<'_>],
+) -> Result<()> {
+    inputs.pack_validated_step(
+        config,
+        scheduler,
+        step,
+        admissions,
+        Some(graph_index),
+        packed_grammar_rows,
+    )
+}
+
+pub(crate) fn validate_step_samples(
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    samples: &mut Vec<i32>,
 ) -> Result<()> {
     step.validate_mixed()?;
     if let Some(mixed) = &step.mixed {
@@ -46,25 +100,18 @@ pub fn pack_inputs(
     {
         return Err("invalid model lane count".into());
     }
-    let mut frame = InputStep {
-        config,
-        scheduler,
-        step,
-        admissions,
-        slots: [-1; REQUEST_LANES],
-        generations: [0; REQUEST_LANES],
-        lengths: [0; REQUEST_LANES],
-        samples: [0; REQUEST_LANES],
-    };
-    let mut seen = [false; REQUEST_LANES];
+    samples.clear();
+    samples.resize(step.lanes.len(), 0);
+    let mut seen = LaneMask::EMPTY;
     for (row, lane) in step.lanes.iter().enumerate() {
         let slot = lane.request.slot as usize;
         if slot >= config.limits.max_active
             || slot >= admissions.len()
-            || std::mem::replace(&mut seen[slot], true)
+            || seen.contains(slot)
         {
             return Err("model rows require unique physical slots".into());
         }
+        seen.insert(slot);
         admissions[slot]
             .as_ref()
             .filter(|admission| admission.handle == lane.request)
@@ -80,17 +127,14 @@ pub fn pack_inputs(
         {
             return Err("mixed row phase does not match its request".into());
         }
-        frame.slots[row] = slot as i32;
-        frame.generations[row] = lane.request.generation as i64;
-        frame.lengths[row] =
-            i32::try_from(lane.tokens).map_err(|_| "model row exceeds token capacity")?;
-        frame.samples[row] = i32::from(
+        i32::try_from(lane.tokens).map_err(|_| "model row exceeds token capacity")?;
+        samples[row] = i32::from(
             !step.lane_kind(row).is_prefill()
                 || lane.start_position.checked_add(lane.tokens as u64)
                     == Some(live.prompt_tokens as u64),
         );
     }
-    inputs.pack(&frame)
+    Ok(())
 }
 
 pub fn append_pages(
@@ -144,7 +188,8 @@ impl UploadBatch {
     pub fn clear(&mut self) {
         self.used = 0;
     }
-    pub fn put(&mut self, name: &str, offset: usize, bytes: impl Iterator<Item = u8>) {
+
+    fn alloc_slot(&mut self, name: &str, offset: usize) -> &mut Vec<u8> {
         if self.used == self.uploads.len() {
             self.uploads.push(OwnedUpload {
                 buffer: String::new(),
@@ -157,15 +202,145 @@ impl UploadBatch {
         upload.buffer.push_str(name);
         upload.offset = offset;
         upload.bytes.clear();
-        upload.bytes.extend(bytes);
         self.used += 1;
+        &mut upload.bytes
     }
+
+    #[allow(dead_code)]
+    pub fn put(&mut self, name: &str, offset: usize, bytes: impl Iterator<Item = u8>) {
+        let buf = self.alloc_slot(name, offset);
+        buf.extend(bytes);
+    }
+
+    pub fn put_bytes(&mut self, name: &str, offset: usize, bytes: &[u8]) {
+        let buf = self.alloc_slot(name, offset);
+        buf.extend_from_slice(bytes);
+    }
+
+    pub fn put_fill(&mut self, name: &str, offset: usize, byte: u8, len: usize) {
+        let buf = self.alloc_slot(name, offset);
+        buf.resize(len, byte);
+    }
+
+    pub fn put_zeroed_mut(&mut self, name: &str, offset: usize, len: usize) -> &mut [u8] {
+        let buf = self.alloc_slot(name, offset);
+        buf.resize(len, 0);
+        buf.as_mut_slice()
+    }
+
+    pub fn put_i32_slice(&mut self, name: &str, offset: usize, values: &[i32]) {
+        let buf = self.alloc_slot(name, offset);
+        buf.reserve(values.len().saturating_mul(size_of::<i32>()));
+        for &value in values {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    pub fn put_f32_slice(&mut self, name: &str, offset: usize, values: &[f32]) {
+        let buf = self.alloc_slot(name, offset);
+        buf.reserve(values.len().saturating_mul(size_of::<f32>()));
+        for &value in values {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    pub fn put_i64_slice(&mut self, name: &str, offset: usize, values: &[i64]) {
+        let buf = self.alloc_slot(name, offset);
+        buf.reserve(values.len().saturating_mul(size_of::<i64>()));
+        for &value in values {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    pub(crate) fn try_put_i32_from_i64(
+        &mut self,
+        name: &str,
+        offset: usize,
+        values: &[i64],
+        value_offset: i64,
+    ) -> Result<()> {
+        let result: Result<()> = (|| {
+            let buf = self.alloc_slot(name, offset);
+            buf.reserve(values.len().saturating_mul(size_of::<i32>()));
+            for &value in values {
+                let shifted = value
+                    .checked_add(value_offset)
+                    .ok_or("input value overflow")?;
+                let narrowed = i32::try_from(shifted).map_err(|_| "input value exceeds int32")?;
+                buf.extend_from_slice(&narrowed.to_le_bytes());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.used -= 1;
+        }
+        result
+    }
+
+    pub(crate) fn try_put_i64_offset(
+        &mut self,
+        name: &str,
+        offset: usize,
+        values: &[i64],
+        value_offset: i64,
+    ) -> Result<()> {
+        if value_offset == 0 {
+            self.put_i64_slice(name, offset, values);
+            return Ok(());
+        }
+        let result: Result<()> = (|| {
+            let buf = self.alloc_slot(name, offset);
+            buf.reserve(values.len().saturating_mul(size_of::<i64>()));
+            for &value in values {
+                let shifted = value
+                    .checked_add(value_offset)
+                    .ok_or("input value overflow")?;
+                buf.extend_from_slice(&shifted.to_le_bytes());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.used -= 1;
+        }
+        result
+    }
+
+    pub(crate) fn put_owned_slice(&mut self, templates: &[OwnedUpload]) {
+        for template in templates {
+            self.put_bytes(&template.buffer, template.offset, &template.bytes);
+        }
+    }
+
+    pub(crate) fn snapshot_owned(&self) -> Vec<OwnedUpload> {
+        self.uploads[..self.used]
+            .iter()
+            .map(|upload| OwnedUpload {
+                buffer: upload.buffer.clone(),
+                offset: upload.offset,
+                bytes: upload.bytes.clone(),
+            })
+            .collect()
+    }
+
     pub fn i32(&mut self, name: &str, offset: usize, values: impl IntoIterator<Item = i32>) {
-        self.put(name, offset, values.into_iter().flat_map(i32::to_le_bytes));
+        let iter = values.into_iter();
+        let buf = self.alloc_slot(name, offset);
+        buf.reserve(iter.size_hint().0.saturating_mul(size_of::<i32>()));
+        for value in iter {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
     }
+
+    #[allow(dead_code)]
     pub fn i64(&mut self, name: &str, offset: usize, values: impl IntoIterator<Item = i64>) {
-        self.put(name, offset, values.into_iter().flat_map(i64::to_le_bytes));
+        let iter = values.into_iter();
+        let buf = self.alloc_slot(name, offset);
+        buf.reserve(iter.size_hint().0.saturating_mul(size_of::<i64>()));
+        for value in iter {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
     }
+
     pub fn uploads(&self) -> Vec<Upload<'_>> {
         self.uploads[..self.used]
             .iter()

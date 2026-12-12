@@ -87,6 +87,59 @@ impl ModelCatalog {
                 })
             })
             .collect();
+        let (max_concurrency, max_concurrency_per_rank) = match model.parallelism {
+            crate::model::ParallelismContract::DpEp { world_size, .. } => (
+                model.limits.max_active.saturating_mul(world_size),
+                Some(model.limits.max_active),
+            ),
+            crate::model::ParallelismContract::Tp => (model.limits.max_active, None),
+        };
+        let mut flare_fields = serde_json::Map::new();
+        flare_fields.insert("vocab_size".into(), json!(model.contract.vocabulary));
+        flare_fields.insert("max_top_logprobs".into(), json!(model.max_top_logprobs));
+        flare_fields.insert("max_concurrency".into(), json!(max_concurrency));
+        if let Some(per_rank) = max_concurrency_per_rank {
+            flare_fields.insert("max_concurrency_per_rank".into(), json!(per_rank));
+        }
+        flare_fields.insert("prefill_chunk_size".into(), json!(model.limits.prefill_chunk_size));
+        flare_fields.insert("default_max_tokens".into(), json!(model.max_new_tokens));
+        flare_fields.insert("sampling_defaults".into(), json!(model.sampling_defaults));
+        flare_fields.insert("thinking_token_budget".into(), json!(thinking_token_budget));
+        flare_fields.insert("sampling_ranges".into(), json!(model.sampling_ranges));
+        flare_fields.insert("core_parameters".into(), json!(core_parameters));
+        flare_fields.insert(
+            "max_images_per_prompt".into(),
+            json!(limits.map_or(0, |l| l.max_images)),
+        );
+        flare_fields.insert(
+            "max_image_tokens_per_prompt".into(),
+            json!(limits.map_or(0, |l| l.max_image_tokens_per_prompt())),
+        );
+        flare_fields.insert(
+            "image_feature_window_tokens".into(),
+            json!(model.contract.vision.features_per_request),
+        );
+        flare_fields.insert(
+            "max_image_tokens_per_image".into(),
+            json!(limits.map_or(0, |l| l.max_image_tokens_per_image())),
+        );
+        flare_fields.insert(
+            "max_image_pixels".into(),
+            json!(limits.map_or(0, |l| l.max_input_pixels)),
+        );
+        flare_fields.insert(
+            "max_image_bytes".into(),
+            json!(limits.map_or(0, |l| l.max_encoded_bytes)),
+        );
+        flare_fields.insert(
+            "input_modalities".into(),
+            json!(if model.contract.vision.enabled() {
+                vec!["text", "image"]
+            } else {
+                vec!["text"]
+            }),
+        );
+        flare_fields.insert("output_modalities".into(), json!(["text"]));
         // Match vLLM's ModelCard / ModelPermission wire fields while
         // advertising only features supported by this server.
         let card = json!({
@@ -111,29 +164,7 @@ impl ModelCatalog {
                 "group": null,
                 "is_blocking": false,
             }],
-            "flare": {
-                "vocab_size": model.contract.vocabulary,
-                "max_top_logprobs": model.max_top_logprobs,
-                "max_concurrency": model.limits.max_active,
-                "prefill_chunk_size": model.limits.prefill_chunk_size,
-                "default_max_tokens": model.max_new_tokens,
-                "sampling_defaults": model.sampling_defaults,
-                "thinking_token_budget": thinking_token_budget,
-                "sampling_ranges": model.sampling_ranges,
-                "core_parameters": core_parameters,
-                "max_images_per_prompt": limits.map_or(0, |l| l.max_images),
-                "max_image_tokens_per_prompt": limits.map_or(0, |l| l.max_image_tokens_per_prompt()),
-                "image_feature_window_tokens": model.contract.vision.features_per_request,
-                "max_image_tokens_per_image": limits.map_or(0, |l| l.max_image_tokens_per_image()),
-                "max_image_pixels": limits.map_or(0, |l| l.max_input_pixels),
-                "max_image_bytes": limits.map_or(0, |l| l.max_encoded_bytes),
-                "input_modalities": if model.contract.vision.enabled() {
-                    vec!["text", "image"]
-                } else {
-                    vec!["text"]
-                },
-                "output_modalities": ["text"],
-            },
+            "flare": Value::Object(flare_fields),
         });
         let mut capabilities = vec!["completion"];
         if model.contract.vision.enabled() {
@@ -318,6 +349,7 @@ mod tests {
             speculative_fixed_width: None,
             speculative_token_capacity: 512,
             decode_weight_bytes: 0,
+            parallelism: Default::default(),
         }
     }
 
@@ -629,6 +661,8 @@ mod tests {
             assert_eq!(card["root"], "organization/model");
             assert_eq!(card.get("parent"), Some(&Value::Null));
             assert_eq!(card["max_model_len"], 8192);
+            assert_eq!(card["flare"]["max_concurrency"], 3);
+            assert!(card["flare"].get("max_concurrency_per_rank").is_none());
             assert_eq!(card["flare"]["thinking_token_budget"], 1536);
             assert_eq!(card["permission"][0]["object"], "model_permission");
             for path in [
@@ -649,6 +683,32 @@ mod tests {
                 assert_eq!(error["error"]["param"], "model");
                 assert_eq!(error["error"]["code"], "model_not_found");
             }
+        })
+        .await;
+        serving.abort();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dp_ep_model_card_reports_fleet_and_per_rank_concurrency() {
+        let mut cfg = config();
+        cfg.limits.max_active = 64;
+        cfg.parallelism = crate::model::ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let router = router::<()>(&cfg, &["dp-ep-alias".into()], None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::task::spawn_blocking(move || {
+            let (status, list) = get(address, "/v1/models");
+            assert_eq!(status, 200);
+            let card = &list["data"][0];
+            assert_eq!(card["flare"]["max_concurrency"], 256);
+            assert_eq!(card["flare"]["max_concurrency_per_rank"], 64);
         })
         .await;
         serving.abort();

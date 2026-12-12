@@ -105,8 +105,9 @@ impl RuntimeSettings {
         if self.prefix_cache_disk.len() > 32768 || self.prefix_cache_disk.contains('\0') {
             return Err("Prefix cache directory is invalid or too long".into());
         }
-        if self.max_concurrency.is_some_and(|n| !(1..=64).contains(&n)) {
-            return Err("Maximum concurrency must be 1 through 64, or automatic".into());
+        let max_lanes = flare_helios::execution::REQUEST_LANES;
+        if self.max_concurrency.is_some_and(|n| !(1..=max_lanes).contains(&n)) {
+            return Err(format!("Maximum concurrency must be 1 through {max_lanes}, or automatic"));
         }
         if !self.memory_limit.trim().is_empty() {
             base.memory_limit = Some(self.memory_limit.parse::<MemoryLimit>()?);
@@ -306,6 +307,18 @@ mod tests {
                 .disk,
             None
         );
+        for lanes in [64usize, 128, 256, 512] {
+            let wide = RuntimeSettings {
+                max_concurrency: Some(lanes),
+                ..Default::default()
+            };
+            assert_eq!(
+                wide.apply(Default::default(), "fallback".into())
+                    .unwrap()
+                    .max_concurrency,
+                Some(lanes)
+            );
+        }
     }
     #[test]
     fn malformed_limits_hosts_and_embedding_combinations_are_rejected() {
@@ -335,7 +348,7 @@ mod tests {
                 ..Default::default()
             },
             RuntimeSettings {
-                max_concurrency: Some(65),
+                max_concurrency: Some(flare_helios::execution::REQUEST_LANES + 1),
                 ..Default::default()
             },
             RuntimeSettings {

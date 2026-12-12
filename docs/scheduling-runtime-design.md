@@ -531,6 +531,48 @@ collectives, sampling); Helios never synthesizes mixed steps. With
 batch `>= 2` with every prompt bucket at width one and one multiplicative-midpoint
 anchor prompt bucket per wider width inside the target-token envelope.
 
+## DP-EP wave election and routing
+
+For single-host data-parallel / expert-parallel (`ParallelismContract::DpEp`)
+cores, each rank thread owns an independent `RequestScheduler` and KV pool
+while synchronizing every cross-rank collective graph through
+[`helios/src/execution/dp_ep.rs`](../helios/src/execution/dp_ep.rs) and
+[`helios/src/server/runtime/dp_ep_runtime.rs`](../helios/src/server/runtime/dp_ep_runtime.rs):
+
+- **Prefix-affinity routing (`DpRouter`):** computes chained `XxHash3_64`
+  fingerprints at 64-token (`HASH_BLOCK_TOKENS`) boundaries plus the exact
+  prompt length into a bounded LRU prefix directory
+  (`ROUTER_MAX_DIRECTORY_ENTRIES = 65_536`). On routing, it scans deepest to
+  shallowest for the deepest cached prefix held by a strict subset of ranks
+  within `min_load + ROUTER_MAX_SKEW` (`ROUTER_MAX_SKEW = 2`) and per-rank
+  `max_active`; when every rank already holds the deepest matching prefix (for
+  example, a shared system prompt) or no warm rank is eligible, it selects a
+  least-loaded rank with zero skew tie-broken by the full-prompt hash.
+  Narrow-mode replicated admissions record fleet-wide residency in one pass via
+  `route_replicated` / `route_group_replicated`, and multi-item groups (such as
+  `/v1/completions` `n > 1`) route atomically to one rank via `route_group`.
+- **Per-rank DP-EP planning (`helios/src/scheduler/policy.rs`):** rank-local
+  steps (`Snapshot`, `Init`, `Restore`, `Vision`, `Resume`) run independently
+  via `plan_rank_local` (yielding after one step whenever a sibling waits at
+  the collective barrier). Collective proposals read one `dp_ep_ready_summary`
+  snapshot per wave and plan candidate cohorts through `plan_packed_prefill`,
+  `plan_single_prefill`, `plan_speculative_shape`, and `plan_decode_shape`.
+  Idle peers in a collective wave stage `live_rows = 0` via
+  `Inputs::pack_zero_live` (`ScoredPrefill` / `prompt_logprobs` is rejected at
+  admission).
+- **Deterministic wave election (`decide_dp_ep_wave`):** elects `Stop`, `Idle`,
+  same-`CollectiveClass` single-strip `Hetero` waves (gated strictly on
+  `ep_max_local_tokens > 0` and fleet effective tokens `<= ep_hetero_recv_tokens`,
+  failing closed to `Homogeneous` when `ep_max_local_tokens == 0`), or
+  `Homogeneous` waves. Bounded starvation guards (`should_choose_prefill`, shared
+  with Narrow mode) prefer decode while `max_prefill_wait < MAX_PREFILL_WAIT_WAVES`
+  (`2`) and yield to prefill once prefill reaches that bound while
+  `max_decode_wait < MAX_DECODE_WAIT_WAVES` (`1`), keeping `decode_wait_waves`
+  incrementing when `SpecWidthOne` runs as a fallback for a proposed multi-token
+  decode graph and ranking `FullMainOnly` prefills ahead of `work_tokens` among
+  non-starved proposals while wait-age ordering prevents starvation across
+  incompatible prefill classes.
+
 ## Verification
 
 CPU unit/phase tests and live HTTP integration against an idle 4-slot /

@@ -636,11 +636,24 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         if reader.0.len() != self.local.manifest().completion_bytes() {
                             return Err(invalid("rank completion size differs from its ABI"));
                         }
+                        let is_split_proposal = self
+                            .local
+                            .manifest()
+                            .graphs
+                            .get(graph)
+                            .is_some_and(|g| self.local.manifest().is_split_proposal(g));
                         let completion = FrameCompletion {
                             logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
+                            packed_grammar_drafts: None,
                             fence, graph_index: graph, timing,
-                            records: super::transport::decode_records(reader.0, fence,
-                                self.local.manifest().request_capacity(), self.local.manifest().completion_fields())?,
+                            records: super::transport::decode_frame_records(
+                                is_split_proposal,
+                                reader.0,
+                                fence,
+                                self.local.manifest().request_capacity(),
+                                self.local.manifest().completion_fields(),
+                                self.local.manifest().completion_token_capacity,
+                            )?,
                         };
                         protocol::record_peer_completion(&mut self.pending, index, completion)?;
                         self.watchdog_state.record_progress();

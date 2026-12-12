@@ -937,6 +937,17 @@ impl Archive {
             crate::os::release_page_cache(&file.file);
         }
     }
+    pub fn release_page_cache_except(&self, skip: &std::collections::BTreeSet<usize>) {
+        if skip.is_empty() {
+            self.release_page_cache();
+            return;
+        }
+        for (idx, file) in self.files.values().enumerate() {
+            if !skip.contains(&idx) {
+                crate::os::release_page_cache(&file.file);
+            }
+        }
+    }
     fn reader(&self, core: &Core, key: &str) -> Result<ResourceReader> {
         let span = self.span(core, key)?;
         let (source, offset) = self.source(span)?;
@@ -1125,6 +1136,9 @@ impl super::payload::Files for Archive {
     }
     fn release_page_cache(&self) {
         Archive::release_page_cache(self)
+    }
+    fn release_page_cache_except(&self, skip: &std::collections::BTreeSet<usize>) {
+        Archive::release_page_cache_except(self, skip)
     }
     fn direct_files(&self) -> Box<dyn Iterator<Item = Result<Arc<File>>> + '_> {
         Box::new(self.files.values().map(|file| file.direct()))

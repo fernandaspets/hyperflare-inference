@@ -14,7 +14,7 @@ use std::{
 
 use crate::{
     cache::Fence,
-    execution::{ExecutionTiming, GraphDescriptor, GraphKind, REQUEST_LANES},
+    execution::{ExecutionTiming, GraphDescriptor, GraphKind},
     scheduler::{RequestHandle, RequestPhase, ScheduledPlan, ScheduledStep, SubmittedTiming},
 };
 
@@ -29,7 +29,7 @@ pub(in crate::server) struct GraphLabel {
     pub packed: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(in crate::server) struct GraphSample {
     pub at_ns: u64,
     pub fence: Fence,
@@ -39,7 +39,7 @@ pub(in crate::server) struct GraphSample {
     pub queued: bool,
     pub selection: SubmittedTiming,
     pub credit_after_ns: f64,
-    pub generations: [u64; REQUEST_LANES],
+    pub generations: Vec<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -63,21 +63,11 @@ pub(in crate::server) struct RequestDetail {
     pub published_deliveries: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 pub(in crate::server) struct SchedulerDetail {
     pub at_ns: u64,
     pub outstanding: usize,
-    pub requests: [Option<RequestDetail>; REQUEST_LANES],
-}
-
-impl Default for SchedulerDetail {
-    fn default() -> Self {
-        Self {
-            at_ns: 0,
-            outstanding: 0,
-            requests: [None; REQUEST_LANES],
-        }
-    }
+    pub requests: Vec<Option<RequestDetail>>,
 }
 
 struct TraceBuffer {
@@ -181,7 +171,13 @@ impl SchedulerMetrics {
         self.execution_ns[reason].fetch_add(duration, Ordering::Relaxed);
         self.executions[reason].fetch_add(1, Ordering::Relaxed);
         self.write(|trace| {
-            let mut generations = [0; REQUEST_LANES];
+            let len = step
+                .lanes
+                .iter()
+                .map(|lane| lane.request.slot as usize + 1)
+                .max()
+                .unwrap_or(0);
+            let mut generations = vec![0; len];
             for lane in &step.lanes {
                 generations[lane.request.slot as usize] = lane.request.generation;
             }
@@ -229,7 +225,7 @@ impl SchedulerMetrics {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::swap(samples, &mut trace.samples);
-        let result = (trace.detail, trace.dispatch);
+        let result = (trace.detail.clone(), trace.dispatch);
         self.detail_requested.store(true, Ordering::Relaxed);
         result
     }

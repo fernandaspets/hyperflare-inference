@@ -2904,18 +2904,30 @@ fn acquisition_model_key(
 
 fn signed_hardware(
     source: &flare_helios::core::cache::CoreSource<'_>,
-) -> Result<(Option<String>, Vec<u32>)> {
+) -> Result<(Option<String>, Vec<u32>, bool)> {
     use flare_helios::core::naming;
     let mut sizes = std::collections::BTreeSet::new();
     let mut core_platform: Option<&str> = None;
     let mut conventional_platform: Option<&str> = None;
     let mut conventional = true;
+    let mut dp_ep_count = 0usize;
+    let mut tp_count = 0usize;
     for verified in source.verified() {
         let deployment = verified
             .deployment()
             .ok_or("selected deployment lacks an authenticated deployment body")?;
         let tp = flare_helios::core::schema::effective_tensor_parallel(deployment)
             .ok_or("signed deployment has a zero tensor-parallel size")?;
+        let parallelism = flare_helios::runtime_core::parallelism_from_preparation(
+            deployment.preparation.as_ref(),
+            tp as usize,
+        )?;
+        let is_dp_ep = parallelism.is_dp_ep();
+        if is_dp_ep {
+            dp_ep_count += 1;
+        } else {
+            tp_count += 1;
+        }
         sizes.insert(tp);
 
         let signed_platform = verified.core().hardware_identity.as_str();
@@ -2932,8 +2944,11 @@ fn signed_hardware(
             }
         }
 
-        let parsed = deployment
+        let base_id = deployment
             .deployment_id
+            .strip_suffix("-pool")
+            .unwrap_or(&deployment.deployment_id);
+        let parsed = base_id
             .rsplit_once("-tp")
             .and_then(|(device, suffix)| {
                 if !naming::PLATFORMS.contains(&device) {
@@ -2941,6 +2956,19 @@ fn signed_hardware(
                 }
                 let tensor_parallel = suffix.parse::<u32>().ok()?;
                 (tensor_parallel == tp).then_some(device)
+            })
+            .or_else(|| {
+                base_id.rsplit_once("-dp").and_then(|(device, suffix)| {
+                    if !naming::PLATFORMS.contains(&device) {
+                        return None;
+                    }
+                    let (dp, ep) = suffix.split_once("ep")?;
+                    if dp != ep {
+                        return None;
+                    }
+                    let ranks = dp.parse::<u32>().ok()?;
+                    (ranks >= 2 && ranks == tp).then_some(device)
+                })
             });
         match parsed {
             Some(device) => {
@@ -2958,22 +2986,40 @@ fn signed_hardware(
     if sizes.is_empty() {
         return Err("selected core lacks an authenticated tensor-parallel size".into());
     }
+    if dp_ep_count > 0 && (tp_count > 0 || sizes.len() != 1) {
+        return Err(
+            "selected cores cannot combine DP-EP with other deployment layouts or sizes".into(),
+        );
+    }
     let platform =
         core_platform.or_else(|| conventional.then_some(conventional_platform).flatten());
-    Ok((platform.map(str::to_owned), sizes.into_iter().collect()))
+    Ok((
+        platform.map(str::to_owned),
+        sizes.into_iter().collect(),
+        dp_ep_count > 0,
+    ))
 }
 
 fn acquisition_candidate(
     platform: Option<&str>,
     sizes: &[u32],
+    dp_ep: bool,
     rank: Option<u32>,
 ) -> Result<String> {
-    let base = flare_helios::core::naming::deployment_candidate(
-        platform,
-        sizes,
-        std::time::SystemTime::now(),
-    )
-    .ok_or_else(|| "acquisition naming requires at least one non-zero TP size")?;
+    let base = if dp_ep {
+        let [ranks] = sizes else {
+            return Err("DP-EP acquisition naming requires a single rank count >= 2".into());
+        };
+        flare_helios::core::naming::dp_ep_candidate(platform, *ranks, std::time::SystemTime::now())
+            .ok_or_else(|| "DP-EP acquisition naming requires at least two ranks")?
+    } else {
+        flare_helios::core::naming::deployment_candidate(
+            platform,
+            sizes,
+            std::time::SystemTime::now(),
+        )
+        .ok_or_else(|| "acquisition naming requires at least one non-zero TP size")?
+    };
     let Some(rank) = rank else {
         return Ok(base);
     };
@@ -3202,7 +3248,7 @@ fn plan_payload_acquisition<'a>(
         .map_err(|error| error.to_string())?;
         let model_key = acquisition_model_key(&source, repository)?;
         let store = cache::Root::open(model_root)?;
-        let (platform, signed_sizes) = signed_hardware(&source)?;
+        let (platform, signed_sizes, dp_ep) = signed_hardware(&source)?;
         let lookup_sizes = if sizes.is_empty() {
             signed_sizes.as_slice()
         } else {
@@ -3241,7 +3287,8 @@ fn plan_payload_acquisition<'a>(
             }
         }
 
-        let candidate = acquisition_candidate(platform.as_deref(), &signed_sizes, options.rank)?;
+        let candidate =
+            acquisition_candidate(platform.as_deref(), &signed_sizes, dp_ep, options.rank)?;
         let staging = store.stage_named(&model_key, &candidate)?;
         let plan = store.plan_acquisition_for_model(
             source,
@@ -3443,13 +3490,17 @@ fn install_ready(
             enforce_legacy_tensor_parallel(&verified, &sizes)?;
         }
         let signed = verified.identity().map_err(|error| error.to_string())?;
+        let dp_ep = verified
+            .parallelism()
+            .map_err(|error| error.to_string())?
+            .is_dp_ep();
         let platform =
             if flare_helios::core::naming::PLATFORMS.contains(&signed.hardware.as_str()) {
                 Some(signed.hardware.as_str())
             } else {
                 None
             };
-        let candidate = acquisition_candidate(platform, &[signed.tensor_parallel], None)?;
+        let candidate = acquisition_candidate(platform, &[signed.tensor_parallel], dp_ep, None)?;
         let store = cache::Root::open(model_root).map_err(|error| error.to_string())?;
         let model_key = legacy_key(repository)?;
         // Existing legacy entries keep their historical core-hash names.
@@ -9843,25 +9894,27 @@ pub(crate) mod tests {
 
     #[test]
     fn multi_tp_entry_names_are_readable() {
-        let name = acquisition_candidate(Some("gb202"), &[1, 2], None).unwrap();
+        let name = acquisition_candidate(Some("gb202"), &[1, 2], false, None).unwrap();
         assert!(name.starts_with("gb202-tp1+tp2-"), "{name}");
         assert!(!name.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
-        let single = acquisition_candidate(Some("gb10"), &[1], None).unwrap();
+        let single = acquisition_candidate(Some("gb10"), &[1], false, None).unwrap();
         assert!(single.starts_with("gb10-tp1-"), "{single}");
-        let rank_only = acquisition_candidate(Some("gb202"), &[4], Some(2)).unwrap();
+        let rank_only = acquisition_candidate(Some("gb202"), &[4], false, Some(2)).unwrap();
         assert!(rank_only.starts_with("gb202-tp4-rank2-"), "{rank_only}");
-        let deduplicated = acquisition_candidate(Some("gb202"), &[2, 1, 2], None).unwrap();
+        let deduplicated = acquisition_candidate(Some("gb202"), &[2, 1, 2], false, None).unwrap();
         assert!(
             deduplicated.starts_with("gb202-tp1+tp2-"),
             "shared naming must deduplicate and sort union labels: {deduplicated}"
         );
-        let unknown = acquisition_candidate(None, &[2, 1], None).unwrap();
+        let unknown = acquisition_candidate(None, &[2, 1], false, None).unwrap();
         assert!(
             unknown.starts_with("unknown-device-tp1+tp2-"),
             "signed-device fallback must use the shared unknown-device union: {unknown}"
         );
-        assert!(acquisition_candidate(Some("gb202"), &[], None).is_err());
-        assert!(acquisition_candidate(Some("gb202"), &[0], None).is_err());
+        assert!(acquisition_candidate(Some("gb202"), &[], false, None).is_err());
+        assert!(acquisition_candidate(Some("gb202"), &[0], false, None).is_err());
+        assert!(acquisition_candidate(Some("gb202"), &[1], true, None).is_err());
+        assert!(acquisition_candidate(Some("gb202"), &[2, 4], true, None).is_err());
     }
 
     fn inverse_tp_core(
@@ -17525,13 +17578,209 @@ pub(crate) mod tests {
             None,
         )
         .unwrap();
-        let (platform, sizes) = signed_hardware(&source).unwrap();
+        let (platform, sizes, dp_ep) = signed_hardware(&source).unwrap();
         assert_eq!(platform.as_deref(), Some("gb202"));
         assert_eq!(sizes, vec![2]);
+        assert!(!dp_ep);
         let (_digest, resolved_sizes) = source_envelope_and_sizes(&source).unwrap();
         assert_eq!(resolved_sizes, vec![2]);
-        let candidate = acquisition_candidate(platform.as_deref(), &sizes, Some(1)).unwrap();
+        let candidate = acquisition_candidate(platform.as_deref(), &sizes, dp_ep, Some(1)).unwrap();
         assert!(candidate.starts_with("gb202-tp2-rank1-"), "{candidate}");
+    }
+
+    #[test]
+    fn signed_hardware_and_acquisition_candidate_name_dp_ep_cores() {
+        use flare_helios::core::{
+            PayloadId,
+            container::{self, Source, Writer},
+            protection::{EnvelopeBuilder, compress, sha256},
+            reader,
+            schema::{self, wire},
+        };
+        use flare_helios::runtime_core::wire as rwire;
+        use prost::Message;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = flare_helios::runtime_core::Publisher {
+            name: "test".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let (graph_stored, graph_meta) = compress(b"graph-bytes").unwrap();
+        let graph_id = PayloadId::of(&graph_stored);
+        let mut rank_bodies = Vec::new();
+        let mut commitments = Vec::new();
+        for rank in 0..4u32 {
+            let rb = wire::RankBody {
+                rank,
+                deployment_id: "gb202-dp4ep4".into(),
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: format!("device-{rank}"),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    ..Default::default()
+                }],
+                resources: vec![wire::ExecutableResource {
+                    resource_id: rank as u64 + 1,
+                    kind: wire::ExecutableKind::Graph as i32,
+                    stored: Some(wire::PayloadSlice {
+                        payload_id: graph_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: graph_stored.len() as u64,
+                    }),
+                    decoded_nbytes: 11,
+                    chunk_nbytes: schema::MAX_CHUNK as u32,
+                    chunk_sha256: graph_meta.chunk_sha256.clone(),
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                payloads: vec![wire::PayloadDescriptor {
+                    id: graph_id.as_bytes().to_vec(),
+                    nbytes: graph_stored.len() as u64,
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            commitments.push(wire::RankCommitment {
+                rank,
+                body_digest: sha256(&rb).to_vec(),
+            });
+            rank_bodies.push(rb);
+        }
+        let dep = wire::DeploymentBody {
+            deployment_id: "gb202-dp4ep4".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 4,
+            contract: Some(Default::default()),
+            preparation: Some(rwire::PreparationManifest {
+                version: 1,
+                parameters: vec![rwire::PreparationParameter {
+                    key: "dp_ep".into(),
+                    scope: rwire::PreparationParameterScope::Deployment as i32,
+                    value: Some(rwire::PreparationValue {
+                        value: Some(rwire::preparation_value::Value::BoolValue(true)),
+                    }),
+                }],
+                ..Default::default()
+            }),
+            ranks: commitments,
+            payloads: vec![wire::PayloadDescriptor {
+                id: graph_id.as_bytes().to_vec(),
+                nbytes: graph_stored.len() as u64,
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let core = wire::CoreBody {
+            format_version: schema::FORMAT_VERSION,
+            core_id: vec![0x79; 32],
+            model_identity: "owner/dp-ep-hub".into(),
+            // Use non-platform hardware_identity to exercise the `-dp4ep4` deployment_id fallback.
+            hardware_identity: "sm120".into(),
+            frontend: Some(Default::default()),
+            sampling_defaults: Some(Default::default()),
+            publisher: Some(wire::PublisherMetadata {
+                namespace: "local-development".into(),
+                official_source: "local-development".into(),
+                development: true,
+                ..Default::default()
+            }),
+            deployments: vec![wire::DeploymentCommitment {
+                deployment_id: "gb202-dp4ep4".into(),
+                body_digest: sha256(&dep).to_vec(),
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut builder = EnvelopeBuilder::new(core, public_key, [0x79; 32]).unwrap();
+        builder.deployment(0, dep).unwrap();
+        for (rank, rb) in rank_bodies.into_iter().enumerate() {
+            builder.rank(0, rank as u32, rb).unwrap();
+        }
+        let envelope = builder.sign(&key).unwrap();
+        let locations = wire::LocationSet {
+            version: schema::FORMAT_VERSION,
+            locations: vec![wire::PayloadLocation {
+                payload_id: graph_id.as_bytes().to_vec(),
+                file: "graph.safetensors".into(),
+                tensor: container::COMPANION_TENSOR.into(),
+                external_repository_id: 0,
+            }],
+            available_deployments: vec!["gb202-dp4ep4".into()],
+            external_repositories: vec![],
+        }
+        .encode_to_vec();
+        let primary = temp.path().join("model.safetensors");
+        {
+            let mut out = std::fs::File::create(&primary).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+                .unwrap();
+            writer
+                .add(reader::LOCATIONS, locations.len() as u64, Source::Bytes(locations))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let metadata = reader::Metadata::open(&primary).unwrap();
+        let source = crate::cache_support::select_core_source_with_rank(
+            metadata,
+            std::slice::from_ref(&publisher),
+            &[4],
+            None,
+        )
+        .unwrap();
+        let (platform, sizes, dp_ep) = signed_hardware(&source).unwrap();
+        assert_eq!(platform.as_deref(), Some("gb202"));
+        assert_eq!(sizes, vec![4]);
+        assert!(dp_ep);
+        let full = acquisition_candidate(platform.as_deref(), &sizes, dp_ep, None).unwrap();
+        assert!(full.starts_with("gb202-dp4ep4-"), "{full}");
+        let rank_only = acquisition_candidate(platform.as_deref(), &sizes, dp_ep, Some(2)).unwrap();
+        assert!(rank_only.starts_with("gb202-dp4ep4-rank2-"), "{rank_only}");
+
+        {
+            let mut out = std::fs::File::create(temp.path().join("graph.safetensors")).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    container::COMPANION_TENSOR,
+                    graph_stored.len() as u64,
+                    Source::Bytes(graph_stored),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let model_root = temp.path().join("models");
+        let options = HubOptions {
+            core_cache: Some(model_root.clone()),
+            ..Default::default()
+        };
+        let installed = install_ready(
+            "publisher/dp-ep-model",
+            &primary,
+            &options,
+            &model_root,
+            0,
+            std::slice::from_ref(&publisher),
+        )
+        .unwrap();
+        assert!(
+            installed.id().starts_with("gb202-dp4ep4-"),
+            "{}",
+            installed.id()
+        );
     }
 }
 

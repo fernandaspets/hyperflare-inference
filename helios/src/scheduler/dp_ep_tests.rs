@@ -1,0 +1,1852 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+use super::tests::{scheduler, spec};
+use super::*;
+
+fn records(
+    handle: RequestHandle,
+    fence: u64,
+    consumed: i64,
+    generated: i64,
+    token: i64,
+    status: i64,
+) -> Vec<CompletionRecord> {
+    let mut records = vec![CompletionRecord::default(); 4];
+    records[handle.slot as usize] = CompletionRecord {
+        generation: handle.generation as i64,
+        submission_sequence: fence as i64,
+        consumed_tokens: consumed,
+        generated_tokens: generated,
+        token_id: token,
+        status,
+        error_code: 0,
+        reserved: 0,
+        vector: None,
+    };
+    records
+}
+
+fn state_records(
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    fence: u64,
+) -> Vec<CompletionRecord> {
+    let mut output = vec![CompletionRecord::default(); 4];
+    for lane in &step.lanes {
+        let request = scheduler.request(lane.request).unwrap();
+        let slot = lane.request.slot as usize;
+        output[slot] = records(
+            lane.request,
+            fence,
+            request.consumed_tokens as i64,
+            request.generated_tokens as i64,
+            -1,
+            1,
+        )[slot]
+            .clone();
+    }
+    output
+}
+
+fn init(scheduler: &mut RequestScheduler, fence: u64) {
+    let step = scheduler.plan().unwrap();
+    assert!(matches!(step.kind, GraphKind::Init | GraphKind::Restore));
+    scheduler.commit(&step, Fence(fence)).unwrap();
+    let completions = state_records(scheduler, &step, fence);
+    scheduler
+        .complete(Fence(fence), &completions, Default::default())
+        .unwrap();
+}
+
+fn freeze(scheduler: &mut RequestScheduler, handle: RequestHandle, fence: u64) {
+    assert!(scheduler.finish(handle).is_err());
+    let step = scheduler.phase_plan(GraphKind::Snapshot, Some(handle));
+    assert_eq!(step.kind, GraphKind::Snapshot);
+    scheduler.commit(&step, Fence(fence)).unwrap();
+    assert!(scheduler.finish(handle).is_err());
+    let completions = state_records(scheduler, &step, fence);
+    scheduler
+        .complete(Fence(fence), &completions, Default::default())
+        .unwrap();
+}
+
+#[test]
+fn plan_rank_local_resume_and_vision_use_zero_consumed_tokens() {
+    // Device Resume samples token 0 from the restored hidden state without advancing
+    // consumed_tokens, so lane.tokens must be 0 matching materialize().
+    let mut s = scheduler(2, 16, 2);
+    let seed = s.admit(spec(64, 1)).unwrap();
+    init(&mut s, 1);
+    let prefill = s.plan().unwrap();
+    s.commit(&prefill, Fence(2)).unwrap();
+    s.complete(
+        Fence(2),
+        &records(seed, 2, 64, 1, 99, 2),
+        Default::default(),
+    )
+    .unwrap();
+    freeze(&mut s, seed, 3);
+    let _checkpoint = s.finish(seed).unwrap().unwrap();
+
+    let hit = s.admit(spec(64, 4)).unwrap();
+    let restore = s.plan_rank_local().unwrap();
+    assert_eq!(restore.kind, GraphKind::Restore);
+    assert_eq!(restore.lanes[0].tokens, 0);
+    s.commit(&restore, Fence(4)).unwrap();
+    s.complete(
+        Fence(4),
+        &records(hit, 4, 64, 0, -1, 1),
+        Default::default(),
+    )
+    .unwrap();
+
+    let tp_resume = s.plan().unwrap();
+    let local_resume = s.plan_rank_local().unwrap();
+    assert_eq!(tp_resume.kind, GraphKind::Resume);
+    assert_eq!(local_resume.kind, GraphKind::Resume);
+    assert_eq!(tp_resume.lanes[0].tokens, 0);
+    assert_eq!(local_resume.lanes[0].tokens, 0);
+    assert_eq!(local_resume.lanes[0].start_position, 64);
+    s.commit(&local_resume, Fence(5)).unwrap();
+    assert_eq!(s.request(hit).unwrap().scheduled_consumed, 64);
+    s.complete(
+        Fence(5),
+        &records(hit, 5, 64, 1, 77, 1),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(s.request(hit).unwrap().phase, RequestPhase::Decode);
+    assert_eq!(s.request(hit).unwrap().consumed_tokens, 64);
+    s.cancel(hit).unwrap();
+
+    // Vision runs image encoding before prompt tokens are consumed, so lane.tokens must be 0.
+    let mut v = scheduler(1, 8, 2);
+    v.capabilities.vision.features_per_request = 5 * 64;
+    let vh = v.admit(spec(65, 2)).unwrap();
+    v.set_vision_images(vh, &[256]).unwrap();
+    init(&mut v, 1);
+    let tp_vis = v.plan().unwrap();
+    let local_vis = v.plan_rank_local().unwrap();
+    assert_eq!(
+        (tp_vis.kind, tp_vis.token_capacity),
+        (GraphKind::Vision, 256)
+    );
+    assert_eq!(
+        (local_vis.kind, local_vis.token_capacity),
+        (GraphKind::Vision, 256)
+    );
+    assert_eq!(tp_vis.lanes[0].tokens, 0);
+    assert_eq!(local_vis.lanes[0].tokens, 0);
+    v.commit(&local_vis, Fence(2)).unwrap();
+    assert_eq!(v.request(vh).unwrap().scheduled_consumed, 0);
+    v.complete(Fence(2), &records(vh, 2, 0, 0, -1, 1), Default::default())
+        .unwrap();
+    assert_eq!(v.request(vh).unwrap().phase, RequestPhase::Prefill);
+}
+
+#[test]
+fn plan_packed_prefill_uses_packed_catalog_twin_and_terminal_only_semantics() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_packed_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| {
+        GraphDescriptor {
+            name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            prefill_capacity: 0,
+            packed_token_capacity: packed,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        }
+    };
+
+    // Case A: Packed (Prefill | TerminalPrefill, 4, 256, 512) pair exists, while single-lane
+    // terminal_prefill_catalog contains ONLY 512 (not 256). A 128-token prompt finishing in one
+    // step must NOT be scheduled onto non-terminal encoder-only packed Prefill.
+    let mut s = scheduler(4, 64, 4);
+    s.prefill_graphs(&[256, 512]).unwrap();
+    s.terminal_prefill_graphs(&[512]).unwrap();
+    s.packed_prefill_graphs(&[
+        (GraphKind::Prefill, 4, 256, 512),
+        (GraphKind::TerminalPrefill, 4, 256, 512),
+    ])
+    .unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    graphs.push(make_packed_graph(GraphKind::Prefill, 4, 256, 512));
+    graphs.push(make_packed_graph(GraphKind::TerminalPrefill, 4, 256, 512));
+    s.measured_graph_durations(&graphs).unwrap();
+
+    let h = s.admit(spec(128, 4)).unwrap();
+    init(&mut s, 1);
+    assert!(s.is_non_terminal_prefill_step(GraphKind::Prefill, 4, 256, 512));
+    assert!(
+        s.plan_packed_prefill(GraphKind::Prefill, 4, 256, 512)
+            .is_none(),
+        "finishing prompt must not run on non-terminal packed Prefill when packed twin exists"
+    );
+    let term_plan = s
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 256, 512)
+        .expect("finishing prompt must schedule on packed TerminalPrefill twin");
+    assert_eq!(term_plan.kind, GraphKind::TerminalPrefill);
+    assert_eq!(term_plan.lanes.len(), 1);
+    assert_eq!(term_plan.lanes[0].request, h);
+    assert_eq!(term_plan.lanes[0].tokens, 128);
+
+    // Case B (converse): Standalone packed (Prefill, 4, 256, 512) with NO packed TerminalPrefill
+    // twin, even though single-lane terminal_prefill_catalog contains 256. Finishing prompt MUST
+    // be accepted on the standalone packed Prefill graph.
+    let mut standalone = scheduler(4, 64, 4);
+    standalone.prefill_graphs(&[256, 512]).unwrap();
+    standalone.terminal_prefill_graphs(&[256, 512]).unwrap();
+    standalone
+        .packed_prefill_graphs(&[(GraphKind::Prefill, 4, 256, 512)])
+        .unwrap();
+    let mut standalone_graphs = tests::duration_graphs(4);
+    standalone_graphs.push(make_packed_graph(GraphKind::Prefill, 4, 256, 512));
+    standalone
+        .measured_graph_durations(&standalone_graphs)
+        .unwrap();
+    let hs = standalone.admit(spec(128, 4)).unwrap();
+    init(&mut standalone, 1);
+    assert!(!standalone.is_non_terminal_prefill_step(GraphKind::Prefill, 4, 256, 512));
+    let standalone_plan = standalone
+        .plan_packed_prefill(GraphKind::Prefill, 4, 256, 512)
+        .expect("standalone packed Prefill without packed twin must accept finishing prompt");
+    assert_eq!(standalone_plan.lanes[0].request, hs);
+    assert_eq!(standalone_plan.lanes[0].tokens, 128);
+
+    // Case C: Non-terminal prompt chunk where single-lane terminal_prefill_catalog = [1024] or
+    // remaining <= terminal_prefill_window forces terminal-only completion via
+    // prefill_requires_terminal_completion. With single-lane prefill [256, 512] and terminal [512],
+    // terminal_prefill_window is 256; a 384-token prompt taking 256 leaves 128 <= 256, so
+    // non-terminal packed Prefill must reject it.
+    let mut w = scheduler(4, 64, 4);
+    w.prefill_graphs(&[256, 512]).unwrap();
+    w.terminal_prefill_graphs(&[512]).unwrap();
+    w.packed_prefill_graphs(&[
+        (GraphKind::Prefill, 4, 256, 512),
+        (GraphKind::TerminalPrefill, 4, 256, 512),
+    ])
+    .unwrap();
+    w.measured_graph_durations(&graphs).unwrap();
+    let _hw = w.admit(spec(384, 4)).unwrap();
+    init(&mut w, 1);
+    assert!(
+        w.plan_packed_prefill(GraphKind::Prefill, 4, 256, 512)
+            .is_none(),
+        "prompt ending within terminal_prefill_window must not run on non-terminal packed Prefill"
+    );
+    assert!(
+        w.plan_packed_prefill(GraphKind::TerminalPrefill, 4, 256, 512)
+            .is_some()
+    );
+}
+
+#[test]
+fn plan_decode_shape_rotates_slots_by_last_use_without_starving_high_slots() {
+    let mut s = scheduler(3, 64, 0);
+    let h0 = s.admit(spec(64, 8)).unwrap();
+    let h1 = s.admit(spec(64, 8)).unwrap();
+    let h2 = s.admit(spec(64, 8)).unwrap();
+    let mut fence = 1u64;
+    for h in [h0, h1, h2] {
+        let step = s.phase_plan(GraphKind::Init, Some(h));
+        s.commit(&step, Fence(fence)).unwrap();
+        let recs = state_records(&s, &step, fence);
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+        let pf = s.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+        s.commit(&pf, Fence(fence)).unwrap();
+        s.complete(
+            Fence(fence),
+            &records(pf.lanes[0].request, fence, 64, 1, 10, 1),
+            Default::default(),
+        )
+        .unwrap();
+        fence += 1;
+    }
+    assert_eq!(s.request(h0).unwrap().phase, RequestPhase::Decode);
+    assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Decode);
+    assert_eq!(s.request(h2).unwrap().phase, RequestPhase::Decode);
+    let mut counts = [0usize; 3];
+    for _ in 0..6 {
+        let dec = s.plan_decode_shape(2).unwrap();
+        assert_eq!(dec.lanes.len(), 2);
+        // Lanes remain sorted in ascending slot order.
+        assert!(dec.lanes[0].request.slot < dec.lanes[1].request.slot);
+        s.commit(&dec, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        for lane in &dec.lanes {
+            let slot = lane.request.slot as usize;
+            counts[slot] += 1;
+            let req = s.request(lane.request).unwrap();
+            recs[slot] = records(
+                lane.request,
+                fence,
+                (req.consumed_tokens + 1) as i64,
+                (req.generated_tokens + 1) as i64,
+                11,
+                1,
+            )[slot]
+                .clone();
+        }
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+    }
+    assert_eq!(counts, [4, 4, 4], "every decode slot must make equal progress");
+}
+
+#[test]
+fn plan_single_prefill_guards_standalone_full_main_and_prioritizes_prompt_completion() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_single = |kind: GraphKind, width: usize| GraphDescriptor {
+        name: format!("{kind:?}-1x{width}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    // Catalog with standalone FullMainOnly Prefill(256) + paired Prefill/TerminalPrefill(512),
+    // matching `scheduler()`'s `prefill_chunk_size = 512`.
+    let mut s = scheduler(4, 256, 8);
+    s.prefill_graphs(&[256, 512]).unwrap();
+    s.terminal_prefill_graphs(&[512]).unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    for (kind, width) in [
+        (GraphKind::Prefill, 256),
+        (GraphKind::Prefill, 512),
+        (GraphKind::TerminalPrefill, 512),
+    ] {
+        if !graphs.iter().any(|g| {
+            g.kind == kind
+                && g.batch_capacity == 1
+                && g.token_capacity == width
+                && g.packed_token_capacity == 0
+        }) {
+            graphs.push(make_single(kind, width));
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+
+    // 1. Slot 0 has a 900-token prompt (needs EncoderOnly Prefill(512) since 900 - 512 = 388 > 256);
+    //    Slot 1 has a 180-token prompt fitting standalone FullMainOnly Prefill(256).
+    //    `plan_single_prefill(Prefill, 256)` must select Slot 1 (180 tokens) rather than slicing
+    //    a 256-token sliver off Slot 0.
+    let h_long = s.admit(spec(900, 4)).unwrap();
+    let h_short = s.admit(spec(180, 4)).unwrap();
+    init(&mut s, 1);
+    let summary = s.dp_ep_ready_summary();
+    assert_eq!(summary.ready_encoder_prefill_lanes, 1);
+    assert_eq!(summary.max_encoder_single_prefill_tokens, 512);
+    assert_eq!(summary.ready_terminal_prefill_lanes, 1);
+    assert_eq!(summary.max_terminal_single_prefill_tokens, 180);
+
+    let p256 = s
+        .plan_single_prefill(GraphKind::Prefill, 256)
+        .expect("standalone Prefill(256) must select fitting 180-token prompt");
+    assert_eq!(p256.lanes[0].request, h_short);
+    assert_eq!(p256.lanes[0].tokens, 180);
+
+    // 2. When Slot 1 completes and only Slot 0 (900 tokens) remains, standalone Prefill(256)
+    //    must refuse to slice Slot 0 because larger Prefill(512) covers more work.
+    s.commit(&p256, Fence(2)).unwrap();
+    s.complete(
+        Fence(2),
+        &records(h_short, 2, 180, 1, 7, 1),
+        Default::default(),
+    )
+    .unwrap();
+    assert!(
+        s.plan_single_prefill(GraphKind::Prefill, 256).is_none(),
+        "standalone FullMainOnly Prefill(256) must not chop partial chunks off a 900-token prompt"
+    );
+    let p512 = s
+        .plan_single_prefill(GraphKind::Prefill, 512)
+        .expect("EncoderOnly Prefill(512) must cover the 900-token prompt");
+    assert_eq!(p512.lanes[0].request, h_long);
+    assert_eq!(p512.lanes[0].tokens, 512);
+    // Advance h_long by 512 tokens so `deferred_prefill = true` with 388 tokens remaining, then
+    // verify `deferred_prefill` tail is still rejected by Prefill(256) and uses TerminalPrefill(512).
+    s.commit(&p512, Fence(3)).unwrap();
+    s.complete(
+        Fence(3),
+        &records(h_long, 3, 512, 0, -1, 1),
+        Default::default(),
+    )
+    .unwrap();
+    assert!(s.request(h_long).unwrap().deferred_prefill);
+    assert!(s.plan_single_prefill(GraphKind::Prefill, 256).is_none());
+    let term_tail = s
+        .plan_single_prefill(GraphKind::TerminalPrefill, 512)
+        .expect("deferred_prefill tail must still use TerminalPrefill");
+    assert_eq!(term_tail.lanes[0].request, h_long);
+    assert_eq!(term_tail.lanes[0].tokens, 388);
+    s.cancel(h_long).unwrap();
+    s.cancel(h_short).unwrap();
+
+    // 3. Prompt completion priority: when Slot 0 has a larger non-prompt-completing chunk
+    //    (`prompt = 700`, `work = 512`, `prefers = true` for TerminalPrefill since 700 - 512 <= 256,
+    //    `completes_prompt = false`) and Slot 1 has only a 2-token prompt-completing tail
+    //    (`prompt = 514`, `consumed = 512`, `work = 2`, `completes_prompt = true`),
+    //    `plan_single_prefill` must finish Slot 1 first so it enters Decode immediately.
+    let h_mid = s.admit(spec(700, 4)).unwrap();
+    let h_tail = s.admit(spec(514, 4)).unwrap();
+    init(&mut s, 4);
+    // Advance h_tail by 512 tokens first so only 2 tokens remain before prompt completion.
+    let tail_chunk0 = ScheduledPlan {
+        step: ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::TerminalPrefill,
+            batch_capacity: 1,
+            token_capacity: 512,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: h_tail,
+                start_position: 0,
+                tokens: 512,
+            }],
+            requires_feedback: true,
+        },
+        ..s.plan_single_prefill(GraphKind::TerminalPrefill, 512).unwrap()
+    };
+    let mut tail_chunk0 = tail_chunk0;
+    tail_chunk0.epochs = vec![s.request(h_tail).unwrap().epoch];
+    s.commit(&tail_chunk0, Fence(5)).unwrap();
+    s.complete(
+        Fence(5),
+        &records(h_tail, 5, 512, 0, -1, 1),
+        Default::default(),
+    )
+    .unwrap();
+
+    let next = s
+        .plan_single_prefill(GraphKind::TerminalPrefill, 512)
+        .expect("expected TerminalPrefill plan");
+    assert_eq!(
+        next.lanes[0].request, h_tail,
+        "2-token prompt-completing tail must beat larger non-prompt-completing chunk on {h_mid:?}"
+    );
+    assert_eq!(next.lanes[0].tokens, 2);
+}
+
+
+#[test]
+fn multi_chunk_deferred_prefill_stays_encoder_only_until_terminal_chunk() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_single = |kind: GraphKind, width: usize| GraphDescriptor {
+        name: format!("{kind:?}-1x{width}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    // Case A: Paired single-lane Prefill and TerminalPrefill at [256, 512].
+    // A 1,600-token prompt spans four chunks (512, 512, 512, 64). Setting
+    // `deferred_prefill = true` after chunk 0 must keep non-terminal chunks 1 and 2
+    // on EncoderOnly `GraphKind::Prefill` until chunk 3 fits in `max_terminal = 512`.
+    let mut s = scheduler(2, 256, 0);
+    s.prefill_graphs(&[256, 512]).unwrap();
+    s.terminal_prefill_graphs(&[256, 512]).unwrap();
+    let mut graphs = tests::duration_graphs(2);
+    for width in [256, 512] {
+        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+            if !graphs.iter().any(|g| {
+                g.kind == kind
+                    && g.batch_capacity == 1
+                    && g.token_capacity == width
+                    && g.packed_token_capacity == 0
+            }) {
+                graphs.push(make_single(kind, width));
+            }
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+
+    let h = s.admit(spec(1600, 4)).unwrap();
+    init(&mut s, 1);
+
+    let mut fence = 2u64;
+    for chunk_idx in 0..3 {
+        let summary = s.dp_ep_ready_summary();
+        assert_eq!(
+            summary.ready_encoder_prefill_lanes, 1,
+            "chunk {chunk_idx} should be classified as encoder-only prefill (deferred_prefill={})",
+            s.request(h).unwrap().deferred_prefill
+        );
+        assert_eq!(
+            summary.ready_terminal_prefill_lanes, 0,
+            "chunk {chunk_idx} must not be forced onto terminal prefill"
+        );
+        let plan = s
+            .plan_single_prefill(GraphKind::Prefill, 512)
+            .unwrap_or_else(|| {
+                panic!(
+                    "chunk {chunk_idx} should schedule on non-terminal Prefill(512) (deferred_prefill={})",
+                    s.request(h).unwrap().deferred_prefill
+                )
+            });
+        assert_eq!(plan.kind, GraphKind::Prefill);
+        assert_eq!(plan.lanes[0].tokens, 512);
+        s.commit(&plan, Fence(fence)).unwrap();
+        let consumed = ((chunk_idx + 1) * 512) as i64;
+        s.complete(
+            Fence(fence),
+            &records(h, fence, consumed, 0, -1, 1),
+            Default::default(),
+        )
+        .unwrap();
+        assert!(
+            s.request(h).unwrap().deferred_prefill,
+            "non-terminal chunk {chunk_idx} should leave deferred_prefill set"
+        );
+        fence += 1;
+    }
+
+    // Final chunk (64 tokens remaining <= max_terminal 512) requires TerminalPrefill.
+    let final_summary = s.dp_ep_ready_summary();
+    assert_eq!(final_summary.ready_encoder_prefill_lanes, 0);
+    assert_eq!(final_summary.ready_terminal_prefill_lanes, 1);
+    assert!(
+        s.plan_single_prefill(GraphKind::Prefill, 256).is_none(),
+        "final chunk must not schedule on non-terminal Prefill"
+    );
+    let final_plan = s
+        .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+        .expect("final chunk must schedule on TerminalPrefill(256)");
+    assert_eq!(final_plan.lanes[0].tokens, 64);
+
+    // Case B: Unpaired standalone Prefill (no TerminalPrefill twin) is FullMainOnly,
+    // so dp_ep_ready_summary must not classify it into ready_encoder_prefill_*.
+    let mut standalone = scheduler(2, 256, 0);
+    standalone.prefill_graphs(&[256, 512]).unwrap();
+    standalone.measured_graph_durations(&graphs).unwrap();
+    let _hs = standalone.admit(spec(1600, 4)).unwrap();
+    init(&mut standalone, 1);
+    let standalone_summary = standalone.dp_ep_ready_summary();
+    assert_eq!(standalone_summary.ready_encoder_prefill_lanes, 0);
+    assert_eq!(standalone_summary.ready_terminal_prefill_lanes, 1);
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn coordinated_early_finish_mask_covers_slots_above_64() {
+    use crate::execution::{GraphDescriptor, LaneMask, SamplingMode};
+
+    let page_tokens = 4usize;
+    let total_pages = 74u32;
+    let limits = SchedulerLimits {
+        request_slots: 128,
+        max_active: 128,
+        max_sequence_tokens: 512,
+        prefill_chunk_size: 64,
+        pages: total_pages,
+        snapshots: 0,
+    };
+    let mut caps = scheduler(2, 16, 0).capabilities;
+    caps.page_tokens = page_tokens;
+    caps.completion_token_capacity = 1;
+    let mut s = RequestScheduler::new([7u8; 32], limits, caps).unwrap();
+    let graphs = vec![
+        GraphDescriptor {
+            name: "init-128".into(),
+            kind: GraphKind::Init,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 128,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        },
+        GraphDescriptor {
+            name: "prefill-64".into(),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            handle: 2,
+            batch_capacity: 1,
+            token_capacity: 64,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        },
+        GraphDescriptor {
+            name: "decode-1".into(),
+            kind: GraphKind::Decode,
+            sampling_mode: SamplingMode::General,
+            handle: 3,
+            batch_capacity: 1,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        },
+    ];
+    s.graph_durations(&graphs).unwrap();
+    s.prefill_graphs(&[64]).unwrap();
+
+    // Occupy slots 0..70 so the target growable decode request lands in slot 70 (> 64).
+    let mut placeholders = Vec::with_capacity(70);
+    for _ in 0..70 {
+        placeholders.push(s.admit(spec(1, 1)).unwrap());
+    }
+    let mut target_spec = spec(1, total_pages * (page_tokens as u32) + 8);
+    target_spec.growable_output = true;
+    let target = s.admit(target_spec).unwrap();
+    assert_eq!(target.slot, 70);
+    for h in placeholders {
+        s.cancel(h).unwrap();
+    }
+
+    // Initialize and prefill slot 70, then decode under coordinated preemption until its next
+    // decode horizon exceeds `limits.pages`.
+    let make_records = |handle: RequestHandle, fence: u64, consumed: i64, generated: i64, token: i64| {
+        let mut out = vec![CompletionRecord::default(); 128];
+        out[handle.slot as usize] = CompletionRecord {
+            generation: handle.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: consumed,
+            generated_tokens: generated,
+            token_id: token,
+            status: 1,
+            error_code: 0,
+            reserved: 0,
+            vector: None,
+        };
+        out
+    };
+    let mut fence = 1u64;
+    let init_step = s.plan_rank_local().unwrap();
+    s.commit(&init_step, Fence(fence)).unwrap();
+    s.complete(Fence(fence), &make_records(target, fence, 0, 0, -1), Default::default())
+        .unwrap();
+    fence += 1;
+
+    let pf = s.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+    s.commit(&pf, Fence(fence)).unwrap();
+    s.complete(Fence(fence), &make_records(target, fence, 1, 1, 42), Default::default())
+        .unwrap();
+    fence += 1;
+
+    s.set_coordinated_preemption(true).unwrap();
+    let mut consumed = 1i64;
+    let mut generated = 1i64;
+    let pressure = loop {
+        let pressure = s.inspect_reservation_pressure().unwrap();
+        if !pressure.finish_early_mask.is_empty() {
+            break pressure;
+        }
+        let step = s.plan_decode_shape(1).unwrap();
+        s.commit(&step, Fence(fence)).unwrap();
+        consumed += 1;
+        generated += 1;
+        s.complete(
+            Fence(fence),
+            &make_records(target, fence, consumed, generated, 42),
+            Default::default(),
+        )
+        .unwrap();
+        fence += 1;
+        assert!(
+            consumed <= (total_pages as i64) * (page_tokens as i64) + 4,
+            "expected finish_early_mask once slot 70 exceeds total_pages"
+        );
+    };
+    assert_eq!(pressure.finish_early_mask, LaneMask::default().with(70));
+    s.apply_coordinated_pressure(pressure.finish_early_mask, None)
+        .unwrap();
+    assert_eq!(s.request(target).unwrap().phase, RequestPhase::Finishing);
+    assert_eq!(s.stats().preemptions, 0);
+}
+
+#[test]
+fn split_speculative_packed_grammar_width_swap_prepare_pages_and_retarget() {
+    let make_graph = |name: &str, kind: GraphKind, b: usize, w: usize, p: usize, d: usize, conf: usize| {
+        crate::execution::GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: w,
+            prefill_capacity: 0,
+            packed_token_capacity: p,
+            draft_tokens: d,
+            confidence_width: conf,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_graph("init", GraphKind::Init, 1, 1, 0, 0, 0),
+        make_graph("snapshot", GraphKind::Snapshot, 1, 1, 0, 0, 0),
+        make_graph("prefill64", GraphKind::Prefill, 1, 64, 0, 0, 0),
+        make_graph("speculative1x1", GraphKind::Speculative, 1, 1, 1, 0, 0),
+        make_graph("packed-proposal1x8-drafts7", GraphKind::Speculative, 1, 8, 1, 7, 7),
+        make_graph("packed-verify1x8-drafts7-tokens2", GraphKind::Speculative, 1, 8, 2, 7, 0),
+        make_graph("packed-verify1x8-drafts7-tokens8", GraphKind::Speculative, 1, 8, 8, 7, 0),
+    ];
+
+    let limits = SchedulerLimits {
+        request_slots: 2,
+        max_active: 2,
+        max_sequence_tokens: 256,
+        prefill_chunk_size: 64,
+        pages: 16,
+        snapshots: 2,
+    };
+    let mut caps = scheduler(2, 16, 2).capabilities;
+    caps.completion_token_capacity = 8;
+    caps.vocabulary = 128;
+    caps.page_tokens = 8;
+    caps.vision = crate::model::VisionCapabilities::disabled();
+    caps.draft_pages_per_request = 1;
+    caps.completion_inputs = Vec::new();
+    caps.speculative_allocations = vec![
+        (1, 7, 8, 2, crate::execution::PrefixAllocation::Gpu),
+        (1, 7, 8, 8, crate::execution::PrefixAllocation::Gpu),
+    ];
+    caps.state_rows_per_request = Some(1);
+    caps.core_parameters = Vec::new();
+
+    let mut wide = RequestScheduler::new([1u8; 32], limits, caps.clone()).unwrap();
+    wide.graph_durations(&graphs).unwrap();
+    wide.enable_speculation(&[1, 8]).unwrap();
+    wide.prefill_graphs(&[64]).unwrap();
+    wide.speculative_graphs(&[(1, 1), (1, 8)]).unwrap();
+    assert!(wide.set_packed_grammar_shapes(&[(1, 7, 8, 8, 9)]).is_err());
+    assert!(wide.set_packed_grammar_shapes(&[(1, 7, 8, 8, 0)]).is_err());
+    assert!(
+        wide.set_packed_grammar_shapes(&[(1, 7, 8, 8, 4), (1, 7, 8, 8, 8)])
+            .is_err()
+    );
+    wide.set_packed_grammar_shapes(&[(1, 7, 8, 2, 8), (1, 7, 8, 8, 8)])
+        .unwrap();
+    assert_eq!(wide.packed_grammar_width_for_shape(1, 7, 8, 8), 8);
+    assert_eq!(wide.packed_grammar_width_for_shape(1, 7, 8, 2), 8);
+    assert_eq!(wide.packed_grammar_width_for_shape(2, 7, 8, 16), 0);
+
+    let mut narrow = RequestScheduler::new([1u8; 32], limits, caps).unwrap();
+    narrow.graph_durations(&graphs).unwrap();
+    narrow.enable_speculation(&[1, 8]).unwrap();
+    narrow.prefill_graphs(&[64]).unwrap();
+    narrow.speculative_graphs(&[(1, 1), (1, 8)]).unwrap();
+    narrow.set_packed_grammar_shapes(&[]).unwrap();
+    assert_eq!(narrow.packed_grammar_width_for_shape(1, 7, 8, 8), 0);
+
+    let mut narrow_cat = narrow.into_catalog();
+    wide.swap_catalog(&mut narrow_cat).unwrap();
+    assert_eq!(wide.packed_grammar_width_for_shape(1, 7, 8, 8), 0);
+    wide.swap_catalog(&mut narrow_cat).unwrap();
+    assert_eq!(wide.packed_grammar_width_for_shape(1, 7, 8, 8), 8);
+
+    // Admit a grammar-constrained request positioned at a page boundary (15 tokens, page_tokens=8
+    // -> 2 pages initially, 8-token decode horizon reaches 23 -> requires promoting 1 extra page).
+    let mut gspec = spec(15, 16);
+    gspec.grammar_constrained = true;
+    let handle = wide.admit(gspec).unwrap();
+    assert!(
+        wide.set_packed_grammar_shapes(&[(1, 7, 8, 8, 4)]).is_err(),
+        "cannot change packed grammar shapes post-admission"
+    );
+    init(&mut wide, 1);
+    let pf = wide.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+    wide.commit(&pf, Fence(2)).unwrap();
+    wide.complete(Fence(2), &records(handle, 2, 15, 1, 7, 1), Default::default()).unwrap();
+    let mut next_fence = 3u64;
+    while let Some(local) = wide.plan_rank_local() {
+        wide.commit(&local, Fence(next_fence)).unwrap();
+        let recs = state_records(&wide, &local, next_fence);
+        wide.complete(Fence(next_fence), &recs, Default::default()).unwrap();
+        next_fence += 1;
+    }
+
+    // With packed_grammar_width = 8, grammar lane lifts to width 8; swapping to narrow (width = 0)
+    // clamps grammar lane back to width 1 without leaking state.
+    let summary_wide = wide.dp_ep_ready_summary();
+    assert_eq!(summary_wide.max_decode_width, 8);
+    wide.swap_catalog(&mut narrow_cat).unwrap();
+    assert_eq!(wide.dp_ep_ready_summary().max_decode_width, 1);
+    wide.swap_catalog(&mut narrow_cat).unwrap();
+    assert_eq!(wide.dp_ep_ready_summary().max_decode_width, 8);
+
+    // Plan for max verifier (packed=8), promote pages ahead of SplitProposal, then retarget to packed=2.
+    let mut plan = wide.plan_speculative_shape(1, 8, 7, 8).unwrap();
+    assert_eq!(plan.lanes[0].tokens, 8);
+    let pages_before = wide.request(handle).unwrap().private_pages.len();
+    wide.prepare_step_pages(&mut plan).unwrap();
+    let pages_after = wide.request(handle).unwrap().private_pages.len();
+    assert!(pages_after > pages_before, "prepare_step_pages must promote page for 8-token horizon");
+
+    let verify_plan = wide.retarget_split_verify(&plan, 1, 7, 2).unwrap();
+    assert_eq!(verify_plan.packed_token_capacity, 2);
+    assert!(verify_plan.requires_feedback);
+    assert!(wide.speculative_duration_ns(1, 8, 7, 2).is_some());
+    assert!(wide.retarget_split_verify(&plan, 1, 7, 99).is_err());
+
+    wide.commit(&verify_plan, Fence(next_fence)).unwrap();
+    assert_eq!(
+        wide.request(handle).unwrap().private_pages.len(),
+        pages_after,
+        "commit after prepare_step_pages must not double-allocate pages"
+    );
+}
+
+#[test]
+fn retarget_split_verify_locked_enforces_agreed_lengths_and_host_budget() {
+    let make_graph = |name: &str, kind: GraphKind, b: usize, w: usize, p: usize, d: usize, conf: usize| {
+        crate::execution::GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: w,
+            prefill_capacity: 0,
+            packed_token_capacity: p,
+            draft_tokens: d,
+            confidence_width: conf,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_graph("init", GraphKind::Init, 2, 1, 0, 0, 0),
+        make_graph("snapshot", GraphKind::Snapshot, 2, 1, 0, 0, 0),
+        make_graph("prefill64", GraphKind::Prefill, 1, 64, 0, 0, 0),
+        make_graph("speculative2x1", GraphKind::Speculative, 2, 1, 2, 0, 0),
+        make_graph("packed-proposal2x8-drafts7", GraphKind::Speculative, 2, 8, 2, 7, 7),
+        make_graph("packed-verify2x8-drafts7-tokens4", GraphKind::Speculative, 2, 8, 4, 7, 0),
+        make_graph("packed-verify2x8-drafts7-tokens16", GraphKind::Speculative, 2, 8, 16, 7, 0),
+    ];
+    let limits = SchedulerLimits {
+        request_slots: 2,
+        max_active: 2,
+        max_sequence_tokens: 256,
+        prefill_chunk_size: 64,
+        pages: 16,
+        snapshots: 2,
+    };
+    let mut caps = scheduler(2, 16, 2).capabilities;
+    caps.completion_token_capacity = 8;
+    caps.vocabulary = 128;
+    caps.page_tokens = 8;
+    caps.vision = crate::model::VisionCapabilities::disabled();
+    caps.draft_pages_per_request = 1;
+    caps.completion_inputs = Vec::new();
+    // P=4 uses Host allocation (sum <= 4); P=16 uses Gpu allocation (per-lane ceilings allowed).
+    caps.speculative_allocations = vec![
+        (2, 7, 8, 4, crate::execution::PrefixAllocation::Host),
+        (2, 7, 8, 16, crate::execution::PrefixAllocation::Gpu),
+    ];
+    caps.state_rows_per_request = Some(1);
+    caps.core_parameters = Vec::new();
+
+    let mut sched = RequestScheduler::new([1u8; 32], limits, caps).unwrap();
+    sched.graph_durations(&graphs).unwrap();
+    sched.enable_speculation(&[1, 8]).unwrap();
+    sched.prefill_graphs(&[64]).unwrap();
+    sched.speculative_graphs(&[(2, 1), (2, 8)]).unwrap();
+
+    let h0 = sched.admit(spec(8, 16)).unwrap();
+    let h1 = sched.admit(spec(8, 16)).unwrap();
+    init(&mut sched, 1);
+    let mut fence = 2u64;
+    for h in [h0, h1] {
+        let pf = sched.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+        sched.commit(&pf, Fence(fence)).unwrap();
+        sched
+            .complete(Fence(fence), &records(h, fence, 8, 1, 7, 1), Default::default())
+            .unwrap();
+        fence += 1;
+        while let Some(local) = sched.plan_rank_local() {
+            sched.commit(&local, Fence(fence)).unwrap();
+            let recs = state_records(&sched, &local, fence);
+            sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+            fence += 1;
+        }
+    }
+
+    let mut plan = sched.plan_speculative_shape(2, 8, 7, 16).unwrap();
+    assert_eq!(plan.lanes.len(), 2);
+    assert_eq!(plan.lanes[0].tokens, 8);
+    assert_eq!(plan.lanes[1].tokens, 8);
+    sched.prepare_step_pages(&mut plan).unwrap();
+
+    // Host allocation: exact agreed lengths within packed capacity succeed without recomputing.
+    let locked_host = sched
+        .retarget_split_verify_locked(&plan, 2, 7, 4, &[1, 3])
+        .unwrap();
+    assert_eq!(locked_host.lanes[0].tokens, 1);
+    assert_eq!(locked_host.lanes[1].tokens, 3);
+
+    // Reject mismatched lane count, zero length, > ceiling, and Host sum > packed_token_capacity.
+    assert!(sched.retarget_split_verify_locked(&plan, 2, 7, 4, &[2]).is_err());
+    assert!(sched.retarget_split_verify_locked(&plan, 2, 7, 4, &[0, 4]).is_err());
+    assert!(sched.retarget_split_verify_locked(&plan, 2, 7, 16, &[9, 1]).is_err());
+    assert!(sched.retarget_split_verify_locked(&plan, 2, 7, 4, &[3, 2]).is_err());
+
+    // Gpu allocation: per-lane ceilings summing up to 2 * 8 succeed.
+    let locked_gpu = sched
+        .retarget_split_verify_locked(&plan, 2, 7, 16, &[8, 8])
+        .unwrap();
+    assert_eq!(locked_gpu.lanes[0].tokens, 8);
+    assert_eq!(locked_gpu.lanes[1].tokens, 8);
+}
+
+#[test]
+fn retarget_split_verify_and_packed_grammar_cover_slots_above_64() {
+    let make_graph =
+        |name: &str, kind: GraphKind, b: usize, w: usize, p: usize, d: usize, conf: usize| {
+            crate::execution::GraphDescriptor {
+                name: name.into(),
+                kind,
+                sampling_mode: crate::execution::SamplingMode::General,
+                handle: 1,
+                batch_capacity: b,
+                token_capacity: w,
+                prefill_capacity: 0,
+                packed_token_capacity: p,
+                draft_tokens: d,
+                confidence_width: conf,
+                estimated_duration_ns: 1_000,
+                input_bindings: Vec::new(),
+                tuned_bindings: Vec::new(),
+            }
+        };
+    let graphs = vec![
+        make_graph("init", GraphKind::Init, 128, 1, 0, 0, 0),
+        make_graph("snapshot", GraphKind::Snapshot, 128, 1, 0, 0, 0),
+        make_graph("prefill64", GraphKind::Prefill, 1, 64, 0, 0, 0),
+        make_graph("speculative2x1", GraphKind::Speculative, 2, 1, 2, 0, 0),
+        make_graph(
+            "speculative128x1",
+            GraphKind::Speculative,
+            128,
+            1,
+            128,
+            0,
+            0,
+        ),
+        make_graph(
+            "packed-proposal2x8-drafts7",
+            GraphKind::Speculative,
+            2,
+            8,
+            2,
+            7,
+            7,
+        ),
+        make_graph(
+            "packed-verify2x8-drafts7-tokens4",
+            GraphKind::Speculative,
+            2,
+            8,
+            4,
+            7,
+            0,
+        ),
+        make_graph(
+            "packed-verify2x8-drafts7-tokens12",
+            GraphKind::Speculative,
+            2,
+            8,
+            12,
+            7,
+            0,
+        ),
+        make_graph(
+            "packed-verify2x8-drafts7-tokens16",
+            GraphKind::Speculative,
+            2,
+            8,
+            16,
+            7,
+            0,
+        ),
+        make_graph(
+            "packed-proposal128x8-drafts7",
+            GraphKind::Speculative,
+            128,
+            8,
+            128,
+            7,
+            7,
+        ),
+        make_graph(
+            "packed-verify128x8-drafts7-tokens256",
+            GraphKind::Speculative,
+            128,
+            8,
+            256,
+            7,
+            0,
+        ),
+    ];
+    let limits = SchedulerLimits {
+        request_slots: 128,
+        max_active: 128,
+        max_sequence_tokens: 256,
+        prefill_chunk_size: 64,
+        pages: 512,
+        snapshots: 0,
+    };
+    let mut caps = scheduler(2, 16, 0).capabilities;
+    caps.completion_token_capacity = 8;
+    caps.vocabulary = 128;
+    caps.page_tokens = 8;
+    caps.vision = crate::model::VisionCapabilities::disabled();
+    caps.draft_pages_per_request = 1;
+    caps.completion_inputs = Vec::new();
+    // P=4 and P=12 use Host prefix allocation; P=16 uses Gpu allocation.
+    caps.speculative_allocations = vec![
+        (2, 7, 8, 4, crate::execution::PrefixAllocation::Host),
+        (2, 7, 8, 12, crate::execution::PrefixAllocation::Host),
+        (2, 7, 8, 16, crate::execution::PrefixAllocation::Gpu),
+        (128, 7, 8, 256, crate::execution::PrefixAllocation::Host),
+    ];
+    caps.state_rows_per_request = Some(1);
+    caps.core_parameters = Vec::new();
+
+    let mut sched = RequestScheduler::new([2u8; 32], limits, caps).unwrap();
+    sched.graph_durations(&graphs).unwrap();
+    sched.enable_speculation(&[1, 8]).unwrap();
+    sched.prefill_graphs(&[64]).unwrap();
+    sched
+        .speculative_graphs(&[(2, 1), (2, 8), (128, 1), (128, 8)])
+        .unwrap();
+    // Bind packed_grammar_mask on B=2 P=4, P=16 and B=128 P=256 (> 64 batch), leaving B=2 P=12 unbound.
+    sched
+        .set_packed_grammar_shapes(&[(2, 7, 8, 4, 8), (2, 7, 8, 16, 8), (128, 7, 8, 256, 8)])
+        .unwrap();
+    assert_eq!(sched.packed_grammar_width_for_shape(128, 7, 8, 256), 8);
+
+    // Occupy slots 0..70, then admit plain slot 70 and grammar-constrained slot 71, then cancel 0..70
+    // so only slots >= 64 participate in split verification retargeting.
+    let mut placeholders = Vec::new();
+    for _ in 0..70 {
+        placeholders.push(sched.admit(spec(8, 16)).unwrap());
+    }
+    let plain = sched.admit(spec(8, 16)).unwrap();
+    let mut gspec = spec(8, 16);
+    gspec.grammar_constrained = true;
+    let grammar = sched.admit(gspec).unwrap();
+    assert_eq!(plain.slot, 70);
+    assert_eq!(grammar.slot, 71);
+    for h in placeholders {
+        sched.cancel(h).unwrap();
+    }
+
+    let make_records =
+        |handle: RequestHandle, fence: u64, consumed: i64, generated: i64, token: i64| {
+            let mut out = vec![CompletionRecord::default(); 128];
+            out[handle.slot as usize] = CompletionRecord {
+                generation: handle.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: consumed,
+                generated_tokens: generated,
+                token_id: token,
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+            out
+        };
+
+    let mut fence = 1u64;
+    let init_step = sched.plan_rank_local().unwrap();
+    sched.commit(&init_step, Fence(fence)).unwrap();
+    let mut init_recs = vec![CompletionRecord::default(); 128];
+    for h in [plain, grammar] {
+        init_recs[h.slot as usize] = CompletionRecord {
+            generation: h.generation as i64,
+            submission_sequence: fence as i64,
+            consumed_tokens: 0,
+            generated_tokens: 0,
+            token_id: -1,
+            status: 1,
+            error_code: 0,
+            reserved: 0,
+            vector: None,
+        };
+    }
+    sched
+        .complete(Fence(fence), &init_recs, Default::default())
+        .unwrap();
+    fence += 1;
+
+    for h in [plain, grammar] {
+        let pf = sched.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+        sched.commit(&pf, Fence(fence)).unwrap();
+        sched
+            .complete(
+                Fence(fence),
+                &make_records(h, fence, 8, 1, 7),
+                Default::default(),
+            )
+            .unwrap();
+        fence += 1;
+        while let Some(local) = sched.plan_rank_local() {
+            sched.commit(&local, Fence(fence)).unwrap();
+            let recs = state_records(&sched, &local, fence);
+            sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+            fence += 1;
+        }
+    }
+
+    let mut plan = sched.plan_speculative_shape(2, 8, 7, 16).unwrap();
+    assert_eq!(plan.lanes.len(), 2);
+    assert_eq!(plan.lanes[0].request, plain);
+    assert_eq!(plan.lanes[1].request, grammar);
+    assert_eq!(plan.lanes[0].tokens, 8);
+    assert_eq!(plan.lanes[1].tokens, 8);
+    sched.prepare_step_pages(&mut plan).unwrap();
+
+    // Tight Host-allocated bound shape (P=4 < 8+8): forces prefix_lengths_with_values across
+    // LaneMask bits 70 & 71 without u64 shift overflow, allocating exact budget 4 across both.
+    let retarget_tight = sched.retarget_split_verify(&plan, 2, 7, 4).unwrap();
+    assert_eq!(
+        retarget_tight.lanes[0].tokens + retarget_tight.lanes[1].tokens,
+        4
+    );
+    assert!(retarget_tight.lanes[0].tokens >= 1 && retarget_tight.lanes[1].tokens >= 1);
+
+    // Host-allocated unbound shape (P=12): grammar slot 71 clamps back to 1 while plain slot 70 stays 8.
+    let retarget_unbound = sched.retarget_split_verify(&plan, 2, 7, 12).unwrap();
+    assert_eq!(retarget_unbound.lanes[0].tokens, 8);
+    assert_eq!(retarget_unbound.lanes[1].tokens, 1);
+
+    // Host-allocated B=128 bound shape (P=256): both slots >= 64 retain width 8.
+    let retarget_wide = sched.retarget_split_verify(&plan, 128, 7, 256).unwrap();
+    assert_eq!(retarget_wide.lanes[0].tokens, 8);
+    assert_eq!(retarget_wide.lanes[1].tokens, 8);
+
+    // Locked retarget on slots >= 64 enforces agreed lengths, Host budget, and per-shape grammar caps.
+    let locked_bound = sched
+        .retarget_split_verify_locked(&plan, 2, 7, 4, &[1, 3])
+        .unwrap();
+    assert_eq!(locked_bound.lanes[0].tokens, 1);
+    assert_eq!(locked_bound.lanes[1].tokens, 3);
+    assert!(
+        sched
+            .retarget_split_verify_locked(&plan, 2, 7, 12, &[5, 3])
+            .is_err(),
+        "unbound shape must reject grammar length > 1 on slot 71"
+    );
+    let locked_unbound = sched
+        .retarget_split_verify_locked(&plan, 2, 7, 12, &[8, 1])
+        .unwrap();
+    assert_eq!(locked_unbound.lanes[0].tokens, 8);
+    assert_eq!(locked_unbound.lanes[1].tokens, 1);
+}
+
+#[test]
+fn cold_burst_late_prefix_rebind_skips_duplicate_prefill_and_frees_pages() {
+    let make_graph = |name: &str, kind: GraphKind, b: usize, w: usize, p: usize| {
+        crate::execution::GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: 1,
+            batch_capacity: b,
+            token_capacity: w,
+            prefill_capacity: 0,
+            packed_token_capacity: p,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 1_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        }
+    };
+    let graphs = vec![
+        make_graph("init", GraphKind::Init, 16, 1, 0),
+        make_graph("restore", GraphKind::Restore, 16, 1, 0),
+        make_graph("snapshot", GraphKind::Snapshot, 16, 1, 0),
+        make_graph("prefill64", GraphKind::Prefill, 1, 64, 0),
+        make_graph("prefill256", GraphKind::Prefill, 1, 256, 0),
+        make_graph("packed-prefill4x64-tokens256", GraphKind::Prefill, 4, 64, 256),
+        make_graph("decode16", GraphKind::Decode, 16, 1, 0),
+    ];
+    let limits = SchedulerLimits {
+        request_slots: 16,
+        max_active: 16,
+        max_sequence_tokens: 512,
+        prefill_chunk_size: 256,
+        pages: 256,
+        snapshots: 8,
+    };
+    let mut caps = scheduler(2, 16, 2).capabilities;
+    caps.page_tokens = 64;
+    caps.vision = crate::model::VisionCapabilities::disabled();
+    caps.draft_pages_per_request = 0;
+    caps.completion_inputs = Vec::new();
+    caps.speculative_allocations = Vec::new();
+    caps.packed_prefill_query_limits = Vec::new();
+    caps.state_rows_per_request = Some(1);
+    caps.core_parameters = Vec::new();
+
+    let mut sched = RequestScheduler::new([7u8; 32], limits, caps).unwrap();
+    super::tests::permissive_checkpoint_costs(&mut sched, 16, None);
+    sched.graph_durations(&graphs).unwrap();
+    sched.prefill_graphs(&[64, 256]).unwrap();
+
+    let make_prompt = |prefix_seed: u32, user_seed: u32| -> RequestSpec {
+        let mut prompt: Vec<u32> = (0..192u32).map(|i| prefix_seed + i).collect();
+        prompt.extend((0..64u32).map(|i| 10_000 + user_seed * 100 + i));
+        RequestSpec {
+            prompt,
+            conditioning: Vec::new(),
+            message_boundaries: vec![192],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        }
+    };
+
+    // Admit 8 cold requests sharing the same 192-token system prompt + 1 unrelated-prefix peer.
+    let mut shared = Vec::new();
+    for i in 0..8u32 {
+        shared.push(sched.admit(make_prompt(100, i)).unwrap());
+    }
+    let unrelated = sched.admit(make_prompt(50_000, 99)).unwrap();
+
+    let mut fence = 1u64;
+    let complete_step = |s: &mut RequestScheduler, step: &ScheduledPlan, fence: u64| {
+        let mut recs = vec![CompletionRecord::default(); 16];
+        for lane in &step.lanes {
+            let r = s.request(lane.request).unwrap();
+            let end = lane.start_position + lane.tokens as u64;
+            let emitted = usize::from(step.kind == GraphKind::Prefill && end == r.prompt_tokens as u64);
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: end as i64,
+                generated_tokens: (r.generated_tokens as usize + emitted) as i64,
+                token_id: if emitted > 0 { 42 } else { -1 },
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+        }
+        s.complete(Fence(fence), &recs, Default::default()).unwrap();
+    };
+
+    // All 9 cold sessions run Init together (matching production DP-EP cold-burst arrival).
+    let init_plan = sched.plan_rank_local().unwrap();
+    assert_eq!(init_plan.kind, GraphKind::Init);
+    assert_eq!(init_plan.lanes.len(), 9);
+    sched.commit(&init_plan, Fence(fence)).unwrap();
+    complete_step(&mut sched, &init_plan, fence);
+    fence += 1;
+
+    // On chunk 1 (0..64 < cut 192), packed prefill selects the shared-prefix leader (slot 0)
+    // and the distinct-prefix peer (slot 8), deferring all 7 unstarted duplicate followers.
+    let packed = sched
+        .plan_packed_prefill(GraphKind::Prefill, 4, 64, 256)
+        .unwrap();
+    let packed_handles: Vec<RequestHandle> = packed.lanes.iter().map(|l| l.request).collect();
+    assert_eq!(packed_handles, vec![shared[0], unrelated]);
+
+    // Drive shared[0] alone through its 3 prefix chunks (0..64, 64..128, 128..192); verify
+    // plan_single_prefill keeps selecting in-progress shared[0] on every chunk.
+    for expected_start in [0u64, 64, 128] {
+        let step = sched.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+        assert_eq!(step.lanes[0].request, shared[0]);
+        assert_eq!(step.lanes[0].start_position, expected_start);
+        assert_eq!(step.lanes[0].tokens, 64);
+        sched.commit(&step, Fence(fence)).unwrap();
+        complete_step(&mut sched, &step, fence);
+        fence += 1;
+    }
+
+    // Leader now captures its 192-token message boundary snapshot.
+    let free_before_publish = sched.free_page_count();
+    let snap = sched.plan_rank_local().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    assert_eq!(snap.lanes[0].request, shared[0]);
+    sched.commit(&snap, Fence(fence)).unwrap();
+    complete_step(&mut sched, &snap, fence);
+    fence += 1;
+
+    // All 7 unstarted duplicate-prefix followers immediately rebind to Restore at 192 tokens,
+    // releasing 3 reserved KV pages each (21 pages total) back to free_pages.
+    let boundary_id = sched.request(shared[0]).unwrap().prefix().unwrap();
+    assert_eq!(sched.free_page_count(), free_before_publish + 7 * 3);
+    assert_eq!(sched.stats().cache_hits, 7);
+    assert_eq!(sched.stats().reused_tokens, 7 * 192);
+    for &follower in &shared[1..] {
+        let req = sched.request(follower).unwrap();
+        assert_eq!(req.phase, RequestPhase::Restore);
+        assert_eq!(req.prefix(), Some(boundary_id));
+        assert_eq!(req.prefix_tokens, 192);
+        assert_eq!(req.consumed_tokens, 192);
+        assert_eq!(req.scheduled_consumed, 192);
+        assert_eq!(req.reused_prompt_tokens(), 192);
+    }
+    // Unrelated-prefix peer was untouched.
+    let unrel_req = sched.request(unrelated).unwrap();
+    assert_eq!(unrel_req.phase, RequestPhase::Prefill);
+    assert_eq!(unrel_req.prefix(), None);
+    assert_eq!(unrel_req.consumed_tokens, 0);
+
+    // Batch-restore all 7 followers in one Restore wave, then verify they pack together
+    // cleanly for their distinct 64-token user suffixes (192..256).
+    let restore = sched.plan_rank_local().unwrap();
+    assert_eq!(restore.kind, GraphKind::Restore);
+    assert_eq!(restore.lanes.len(), 7);
+    sched.commit(&restore, Fence(fence)).unwrap();
+    complete_step(&mut sched, &restore, fence);
+    fence += 1;
+
+    let suffix_packed = sched
+        .plan_packed_prefill(GraphKind::Prefill, 4, 64, 256)
+        .unwrap();
+    assert_eq!(suffix_packed.lanes.len(), 4);
+    assert!(suffix_packed.lanes.iter().all(|l| l.start_position == 192 && l.tokens == 64));
+    let _ = fence;
+}
+
+#[test]
+fn late_prefix_rebind_guards_coordinated_preemption_and_ineligible_slots() {
+    let mut sched = scheduler(4, 64, 4);
+    super::tests::permissive_checkpoint_costs(&mut sched, 4, None);
+    let make_req = |prompt_len: usize, boundary: usize, logprobs: bool| RequestSpec {
+        prompt: (0..prompt_len as u32).collect(),
+        conditioning: Vec::new(),
+        message_boundaries: vec![boundary],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: logprobs,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+
+    // Under coordinated_preemption (Narrow DP-EP lockstep), rank-local rebinding stays disabled.
+    sched.set_coordinated_preemption(true).unwrap();
+    let leader = sched.admit(make_req(128, 64, false)).unwrap();
+    let narrow_peer = sched.admit(make_req(128, 64, false)).unwrap();
+    let mut fence = 1u64;
+    let init_step = sched.plan_rank_local().unwrap();
+    sched.commit(&init_step, Fence(fence)).unwrap();
+    let recs = state_records(&sched, &init_step, fence);
+    sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+    fence += 1;
+
+    let pf = sched.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+    assert_eq!(pf.lanes[0].request, leader);
+    sched.commit(&pf, Fence(fence)).unwrap();
+    sched
+        .complete(
+            Fence(fence),
+            &records(leader, fence, 64, 0, -1, 1),
+            Default::default(),
+        )
+        .unwrap();
+    fence += 1;
+
+    let snap = sched.plan_rank_local().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    sched.commit(&snap, Fence(fence)).unwrap();
+    let recs = state_records(&sched, &snap, fence);
+    sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+    assert_eq!(sched.request(narrow_peer).unwrap().phase, RequestPhase::Prefill);
+    assert_eq!(sched.request(narrow_peer).unwrap().prefix(), None);
+    assert_eq!(sched.stats().cache_hits, 0);
+
+    // Disable coordinated_preemption; verify prompt_logprobs and exact-length prompts never rebind,
+    // while an eligible strict-prefix peer DOES rebind on terminal retirement.
+    let mut wide = scheduler(4, 64, 4);
+    let chunk = wide.limits.prefill_chunk_size;
+    wide.scored_prefill_graphs(&[64, chunk]).unwrap();
+    wide.capabilities.completion_inputs = Vec::new();
+    let mut scored_spec = make_req(128, 64, true);
+    scored_spec.prompt_logprobs = true;
+    let l = wide.admit(make_req(64, 64, false)).unwrap();
+    let exact_peer = wide.admit(make_req(64, 64, false)).unwrap();
+    let scored_peer = wide.admit(scored_spec).unwrap();
+    let longer_peer = wide.admit(make_req(128, 64, false)).unwrap();
+
+    let mut f = 1u64;
+    let init_step = wide.plan_rank_local().unwrap();
+    wide.commit(&init_step, Fence(f)).unwrap();
+    let recs = state_records(&wide, &init_step, f);
+    wide.complete(Fence(f), &recs, Default::default()).unwrap();
+    f += 1;
+
+    // Finish `l` (prompt 64 -> terminal checkpoint at 64).
+    let pf = wide.plan_single_prefill(GraphKind::Prefill, 64).unwrap();
+    assert_eq!(pf.lanes[0].request, l);
+    wide.commit(&pf, Fence(f)).unwrap();
+    wide.complete(Fence(f), &records(l, f, 64, 1, 7, 2), Default::default())
+        .unwrap();
+    f += 1;
+    freeze(&mut wide, l, f);
+    let terminal_id = wide.finish(l).unwrap().unwrap();
+
+    // `longer_peer` (128 > 64) rebounds; `exact_peer` (64 == 64) and `scored_peer` do NOT.
+    assert_eq!(wide.request(longer_peer).unwrap().phase, RequestPhase::Restore);
+    assert_eq!(wide.request(longer_peer).unwrap().prefix(), Some(terminal_id));
+    assert_eq!(wide.request(longer_peer).unwrap().reused_prompt_tokens(), 64);
+    assert_eq!(wide.request(exact_peer).unwrap().phase, RequestPhase::Prefill);
+    assert_eq!(wide.request(exact_peer).unwrap().prefix(), None);
+    assert_eq!(wide.request(scored_peer).unwrap().phase, RequestPhase::Prefill);
+    assert_eq!(wide.request(scored_peer).unwrap().prefix(), None);
+}
+
+#[test]
+fn late_prefix_rebind_triggers_on_finish_inbound() {
+    let mut sched = scheduler(4, 32, 4);
+    let mut inbound_spec = spec(128, 2);
+    inbound_spec.prompt = (0..128u32).collect();
+    let mut waiting_spec = spec(128, 2);
+    waiting_spec.prompt = (0..128u32).collect();
+    waiting_spec.prompt[100] = 9999;
+
+    // Admit cold waiting follower first, then admit a second request via host inbound restore at 64.
+    let follower = sched.admit(waiting_spec).unwrap();
+    let plan = sched.plan_admission(&inbound_spec).unwrap();
+    let key = plan.history.key_at(64).unwrap();
+    let inbound = InboundRequest {
+        key,
+        consumed_tokens: 64,
+        pages: 1,
+    };
+    let admitted = sched.admit_planned(inbound_spec, plan, Some(inbound)).unwrap();
+    let ticket = admitted.ticket.unwrap();
+    assert_eq!(sched.request(follower).unwrap().phase, RequestPhase::Initialize);
+
+    // Completing inbound restore publishes the 64-token GPU checkpoint and immediately rebinds
+    // the cold waiting follower to Restore with 1 freed KV page.
+    let free_before = sched.free_page_count();
+    let failed = sched.finish_inbound(ticket.key, true).unwrap();
+    assert!(failed.is_empty());
+    let cp_id = sched.request(admitted.handle).unwrap().prefix().unwrap();
+    let f_req = sched.request(follower).unwrap();
+    assert_eq!(f_req.phase, RequestPhase::Restore);
+    assert_eq!(f_req.prefix(), Some(cp_id));
+    assert_eq!(f_req.prefix_tokens, 64);
+    assert_eq!(f_req.reused_prompt_tokens(), 64);
+    assert_eq!(sched.free_page_count(), free_before + 1);
+    assert_eq!(sched.stats().cache_hits, 1);
+    assert_eq!(sched.stats().reused_tokens, 64);
+}
+
+#[test]
+fn prefill_proposal_plans_defer_checkpoint_quoting_and_match_eager_plans() {
+    let mut sched = scheduler(4, 128, 8);
+    let ranges: Vec<std::ops::Range<u32>> = (0..8).map(|i| (i * 4)..((i + 1) * 4)).collect();
+    sched.share_snapshot_pages(&ranges).unwrap();
+    sched
+        .packed_prefill_graphs(&[
+            (GraphKind::Prefill, 2, 64, 128),
+            (GraphKind::TerminalPrefill, 2, 64, 128),
+            (GraphKind::Prefill, 4, 128, 512),
+            (GraphKind::TerminalPrefill, 4, 128, 512),
+        ])
+        .unwrap();
+    super::tests::permissive_checkpoint_costs(&mut sched, 4, None);
+
+    for i in 0..4u32 {
+        let mut s = spec(128, 4);
+        s.prompt = (0..128u32).map(|t| 1000 * (i + 1) + t).collect();
+        s.message_boundaries = vec![64];
+        sched.admit(s).unwrap();
+    }
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+
+    // Exact parity between eager plan_packed_prefill / plan_single_prefill and
+    // proposal + into_scheduled_plan.
+    for (kind, batch, tok, packed) in [
+        (GraphKind::Prefill, 2, 64, 128),
+        (GraphKind::TerminalPrefill, 2, 64, 128),
+        (GraphKind::Prefill, 4, 128, 512),
+    ] {
+        let eager = sched.plan_packed_prefill(kind, batch, tok, packed);
+        let lazy = sched
+            .plan_packed_prefill_for_proposal(kind, batch, tok, packed)
+            .map(|p| p.into_scheduled_plan(&sched));
+        match (eager, lazy) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.step, b.step);
+                assert_eq!(a.epochs, b.epochs);
+                assert_eq!(a.estimated_duration_ns(), b.estimated_duration_ns());
+                assert_eq!(a.checkpoint_plans.len(), b.checkpoint_plans.len());
+                for (ca, cb) in a.checkpoint_plans.iter().zip(&b.checkpoint_plans) {
+                    assert_eq!(ca.quote(), cb.quote());
+                    assert_eq!(ca.wait_snapshots(), cb.wait_snapshots());
+                    assert_eq!(ca.requires_feedback(), cb.requires_feedback());
+                }
+            }
+            (None, None) => {}
+            (a, b) => panic!("eager ({}) vs lazy ({}) mismatch", a.is_some(), b.is_some()),
+        }
+    }
+    for (kind, cap) in [(GraphKind::Prefill, 64), (GraphKind::TerminalPrefill, 256)] {
+        let eager = sched.plan_single_prefill(kind, cap);
+        let lazy = sched
+            .plan_single_prefill_for_proposal(kind, cap)
+            .map(|p| p.into_scheduled_plan(&sched));
+        match (eager, lazy) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.step, b.step);
+                assert_eq!(a.checkpoint_plans.len(), b.checkpoint_plans.len());
+                for (ca, cb) in a.checkpoint_plans.iter().zip(&b.checkpoint_plans) {
+                    assert_eq!(ca.quote(), cb.quote());
+                }
+            }
+            (None, None) => {}
+            (a, b) => panic!("single eager ({}) vs lazy ({}) mismatch", a.is_some(), b.is_some()),
+        }
+    }
+}
+
+#[test]
+fn wave_checkpoint_planning_scope_shares_selections_and_avoids_proposal_pool_clones() {
+    let mut sched = scheduler(4, 256, 8);
+    let ranges: Vec<std::ops::Range<u32>> = (0..8).map(|i| (i * 8)..((i + 1) * 8)).collect();
+    sched.share_snapshot_pages(&ranges).unwrap();
+    sched
+        .packed_prefill_graphs(&[
+            (GraphKind::Prefill, 2, 64, 128),
+            (GraphKind::TerminalPrefill, 2, 64, 128),
+            (GraphKind::Prefill, 4, 64, 256),
+            (GraphKind::TerminalPrefill, 4, 64, 256),
+            (GraphKind::Prefill, 4, 128, 512),
+            (GraphKind::TerminalPrefill, 4, 128, 512),
+        ])
+        .unwrap();
+    super::tests::permissive_checkpoint_costs(&mut sched, 4, None);
+
+    for i in 0..4u32 {
+        let mut s = spec(128, 4);
+        s.prompt = (0..128u32).map(|t| 2000 * (i + 1) + t).collect();
+        s.message_boundaries = vec![64];
+        sched.admit(s).unwrap();
+    }
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+
+    // Inside one wave-level scope, the selection cache stays active across summary + all
+    // candidate shapes (never cleared by nested scopes) and proposal-only planning triggers
+    // zero SnapshotQuotePool clones and zero redundant storage simulations.
+    super::cache_memory::SNAPSHOT_POOL_CLONES.set(0);
+    super::cache_memory::STORAGE_SIMULATIONS.set(0);
+    sched.with_checkpoint_planning_scope(|| {
+        assert!(sched.checkpoint_selections.borrow().is_some());
+        let _ = sched.dp_ep_ready_summary();
+        super::cache_memory::STORAGE_SIMULATIONS.set(0);
+        sched.with_checkpoint_planning_scope(|| {
+            let _ = sched.plan_packed_prefill_for_proposal(GraphKind::Prefill, 2, 64, 128);
+        });
+        assert!(
+            sched.checkpoint_selections.borrow().is_some(),
+            "nested with_checkpoint_planning_scope must not clear the outer wave scope"
+        );
+        let _ = sched.plan_packed_prefill_for_proposal(GraphKind::Prefill, 4, 64, 256);
+        let _ = sched.plan_packed_prefill_for_proposal(GraphKind::Prefill, 4, 128, 512);
+        assert_eq!(
+            super::cache_memory::STORAGE_SIMULATIONS.get(),
+            0,
+            "nested plan_packed_prefill_for_proposal calls must reuse the outer wave scope"
+        );
+    });
+    assert!(
+        sched.checkpoint_selections.borrow().is_none(),
+        "outer wave planning scope must clear cache on drop"
+    );
+    assert_eq!(
+        super::cache_memory::SNAPSHOT_POOL_CLONES.get(),
+        0,
+        "proposal-only packed prefill must not run multi-lane SnapshotQuotePool"
+    );
+}
+
+#[test]
+fn packed_and_single_prefill_promote_starved_longer_prompts_in_fifo_order() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    let mut sched = scheduler(4, 256, 8);
+    sched.prefill_graphs(&[256, 512]).unwrap();
+    sched.terminal_prefill_graphs(&[256, 512]).unwrap();
+    sched
+        .packed_prefill_graphs(&[
+            (GraphKind::Prefill, 4, 256, 256),
+            (GraphKind::TerminalPrefill, 4, 256, 256),
+        ])
+        .unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 1, 256, 0));
+    graphs.push(make_graph(GraphKind::Prefill, 4, 256, 256));
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 4, 256, 256));
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    // Admit two longer prompts at t = 0 and a fresh short prompt at t = 1.0 s.
+    let mut long_a_spec = spec(220, 4);
+    long_a_spec.prompt = (0..220u32).map(|t| 10_000 + t).collect();
+    let long_a = sched.admit(long_a_spec).unwrap();
+
+    let mut long_b_spec = spec(200, 4);
+    long_b_spec.prompt = (0..200u32).map(|t| 20_000 + t).collect();
+    let _long_b = sched.admit(long_b_spec).unwrap();
+
+    sched.advance_to(1_000_000_000).unwrap();
+    let mut short_spec = spec(64, 4);
+    short_spec.prompt = (0..64u32).map(|t| 30_000 + t).collect();
+    let short_fresh = sched.admit(short_spec).unwrap();
+
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+
+    // Before the 2.0 s starvation age threshold (at t = 1.5 s), SJF still packs the
+    // shortest prompt (`short_fresh`, 64 tok) first.
+    sched.advance_to(1_500_000_000).unwrap();
+    let sjf = sched
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 256, 256)
+        .unwrap();
+    assert_eq!(
+        sjf.lanes[0].request, short_fresh,
+        "below starvation threshold, packed prefill must preserve SJF order"
+    );
+
+    // Once `long_a` and `_long_b` reach 2.0 s wait without progress (t = 2.1 s), while
+    // `short_fresh` has waited only 1.1 s, the oldest starved prompt (`long_a`, admitted
+    // before `_long_b`) must jump ahead of both `short_fresh` and `_long_b` in FIFO order.
+    sched.advance_to(2_100_000_000).unwrap();
+    let aged_packed = sched
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 256, 256)
+        .unwrap();
+    assert_eq!(
+        aged_packed.lanes[0].request, long_a,
+        "aged prompt must preempt fresh short arrival in FIFO admission order"
+    );
+    let aged_single = sched
+        .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+        .unwrap();
+    assert_eq!(
+        aged_single.lanes[0].request, long_a,
+        "single-lane prefill must also promote the oldest aged prompt first"
+    );
+}
+
+#[test]
+fn packed_prefill_reserves_single_aged_lane_and_fills_rest_sjf() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    let mut sched = scheduler(8, 512, 8);
+    sched.prefill_graphs(&[256, 512]).unwrap();
+    sched.terminal_prefill_graphs(&[256, 512]).unwrap();
+    sched
+        .packed_prefill_graphs(&[
+            (GraphKind::Prefill, 4, 384, 384),
+            (GraphKind::TerminalPrefill, 4, 384, 384),
+        ])
+        .unwrap();
+    let mut graphs = tests::duration_graphs(8);
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 1, 256, 0));
+    graphs.push(make_graph(GraphKind::Prefill, 4, 384, 384));
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 4, 384, 384));
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    // Admit three longer prompts first, then three shorter prompts 0.5 s later.
+    let admit_unique = |s: &mut RequestScheduler, len: usize, base: u32| {
+        let mut sp = spec(len, 4);
+        sp.prompt = (0..len as u32).map(|t| base + t).collect();
+        s.admit(sp).unwrap()
+    };
+    let long_a = admit_unique(&mut sched, 200, 10_000);
+    let _long_b = admit_unique(&mut sched, 180, 20_000);
+    let _long_c = admit_unique(&mut sched, 170, 30_000);
+
+    sched.advance_to(500_000_000).unwrap();
+    let short_3 = admit_unique(&mut sched, 60, 40_000);
+    let short_1 = admit_unique(&mut sched, 40, 50_000);
+    let short_2 = admit_unique(&mut sched, 50, 60_000);
+
+    let mut fence = 1u64;
+    while let Some(init_step) = sched.plan_rank_local() {
+        sched.commit(&init_step, Fence(fence)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 8];
+        for lane in &init_step.lanes {
+            let req = sched.request(lane.request).unwrap();
+            recs[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: req.consumed_tokens as i64,
+                generated_tokens: req.generated_tokens as i64,
+                token_id: -1,
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+        }
+        sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+    }
+
+    // Advance to t = 5.0 s so EVERY waiting prompt exceeds the 2.0 s packed starvation
+    // threshold. Under all-aged FIFO, `[long_a (200), long_b (180)]` would fill 380/384
+    // tokens and lock out all three short turns; reserving at most one oldest aged lane
+    // (`long_a`) and filling the rest by SJF must pack `[long_a, short_1, short_2, short_3]`.
+    sched.advance_to(5_000_000_000).unwrap();
+    let plan = sched
+        .plan_packed_prefill(GraphKind::TerminalPrefill, 4, 384, 384)
+        .unwrap();
+    let packed_reqs: Vec<_> = plan.lanes.iter().map(|l| l.request).collect();
+    assert_eq!(
+        packed_reqs,
+        vec![long_a, short_1, short_2, short_3],
+        "packed wave must reserve lane 0 for oldest aged prompt and fill remaining lanes by SJF"
+    );
+}
+
+#[test]
+fn single_prefill_waits_for_single_starvation_threshold_before_fifo_promotion() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    let mut sched = scheduler(4, 256, 8);
+    sched.prefill_graphs(&[256, 512]).unwrap();
+    sched.terminal_prefill_graphs(&[256, 512]).unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 1, 256, 0));
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    let mut older_small_spec = spec(100, 4);
+    older_small_spec.prompt = (0..100u32).map(|t| 10_000 + t).collect();
+    let older_small = sched.admit(older_small_spec).unwrap();
+
+    sched.advance_to(1_000_000_000).unwrap();
+    let mut newer_big_spec = spec(220, 4);
+    newer_big_spec.prompt = (0..220u32).map(|t| 20_000 + t).collect();
+    let newer_big = sched.admit(newer_big_spec).unwrap();
+
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+
+    // At t = 3.0 s (> 2 s packed threshold, < 8 s single-lane threshold), single-lane
+    // prefill still prefers the larger throughput-maximal work (`newer_big`, 220 tok).
+    sched.advance_to(3_000_000_000).unwrap();
+    let mid = sched
+        .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+        .unwrap();
+    assert_eq!(
+        mid.lanes[0].request, newer_big,
+        "below 8 s single-lane starvation threshold, larger work must remain preferred"
+    );
+
+    // At t = 8.1 s (>= 8 s single-lane starvation threshold), `older_small` is promoted.
+    sched.advance_to(8_100_000_000).unwrap();
+    let aged = sched
+        .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+        .unwrap();
+    assert_eq!(
+        aged.lanes[0].request, older_small,
+        "at >= 8 s wait, single-lane prefill must promote the oldest starved prompt"
+    );
+}

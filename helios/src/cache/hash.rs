@@ -33,7 +33,44 @@ pub struct PrefixHistory {
     events: Vec<ConditioningEvent>,
 }
 
+#[inline]
+fn update_tokens_le(hash: &mut Blake2b<U16>, tokens: &[u32]) {
+    let mut buf = [0u8; HASH_BLOCK_TOKENS * 4];
+    for chunk in tokens.chunks(HASH_BLOCK_TOKENS) {
+        for (dst, token) in buf.chunks_exact_mut(4).zip(chunk.iter()) {
+            dst.copy_from_slice(&token.to_le_bytes());
+        }
+        hash.update(&buf[..chunk.len() * 4]);
+    }
+}
+
 impl PrefixHistory {
+    fn push_block_boundary(
+        identity: [u8; 32],
+        boundaries: &mut Vec<PrefixKey>,
+        block_tokens: &[u32],
+        block_events: &[ConditioningEvent],
+    ) {
+        debug_assert_eq!(block_tokens.len(), HASH_BLOCK_TOKENS);
+        let parent = *boundaries.last().unwrap();
+        let consumed_tokens = parent.consumed_tokens + HASH_BLOCK_TOKENS as u64;
+        let mut hash = Blake2b::<U16>::new();
+        hash.update(b"flare-prefix-block-v1\0");
+        hash.update(identity);
+        hash.update(parent.digest);
+        hash.update(consumed_tokens.to_le_bytes());
+        update_tokens_le(&mut hash, block_tokens);
+        hash.update((block_events.len() as u64).to_le_bytes());
+        for event in block_events {
+            hash.update(event.position.to_le_bytes());
+            hash.update(event.identity);
+        }
+        boundaries.push(PrefixKey {
+            consumed_tokens,
+            digest: hash.finalize().into(),
+        });
+    }
+
     pub fn new(identity: [u8; 32]) -> Self {
         Self::with_core_parameters(identity, std::iter::empty::<(&str, f32)>())
     }
@@ -88,9 +125,7 @@ impl PrefixHistory {
         hash.update(self.identity);
         hash.update(parent.digest);
         hash.update(consumed_tokens.to_le_bytes());
-        for token in &self.tokens[start..end] {
-            hash.update(token.to_le_bytes());
-        }
+        update_tokens_le(&mut hash, &self.tokens[start..end]);
         let first = self.events.partition_point(|e| e.position < start as u64);
         let last = self
             .events
@@ -108,6 +143,11 @@ impl PrefixHistory {
 
     pub fn aligned_boundaries(&self) -> &[PrefixKey] {
         &self.boundaries[1..]
+    }
+
+    /// All aligned hash-block boundaries starting from the root boundary at token 0.
+    pub(super) fn bucket_boundaries(&self) -> &[PrefixKey] {
+        &self.boundaries
     }
 
     /// Digest of the aligned boundary at or below `consumed_tokens`, which keys
@@ -133,6 +173,29 @@ impl PrefixHistory {
         }
         self.tokens.extend_from_slice(tokens);
         self.events.extend_from_slice(events);
+        self.boundaries
+            .reserve((self.tail.len() + tokens.len()) / HASH_BLOCK_TOKENS);
+        if events.is_empty() && self.tail_events.is_empty() {
+            let mut rest = tokens;
+            if !self.tail.is_empty() {
+                let need = HASH_BLOCK_TOKENS - self.tail.len();
+                if rest.len() < need {
+                    self.tail.extend_from_slice(rest);
+                    return Ok(());
+                }
+                let (head, tail_rest) = rest.split_at(need);
+                self.tail.extend_from_slice(head);
+                Self::push_block_boundary(self.identity, &mut self.boundaries, &self.tail, &[]);
+                self.tail.clear();
+                rest = tail_rest;
+            }
+            let mut chunks = rest.chunks_exact(HASH_BLOCK_TOKENS);
+            for block in &mut chunks {
+                Self::push_block_boundary(self.identity, &mut self.boundaries, block, &[]);
+            }
+            self.tail.extend_from_slice(chunks.remainder());
+            return Ok(());
+        }
         let mut event_index = 0;
         for (index, token) in tokens.iter().enumerate() {
             let position = start + index as u64;
@@ -142,25 +205,12 @@ impl PrefixHistory {
             }
             self.tail.push(*token);
             if self.tail.len() == HASH_BLOCK_TOKENS {
-                let parent = *self.boundaries.last().unwrap();
-                let consumed_tokens = parent.consumed_tokens + HASH_BLOCK_TOKENS as u64;
-                let mut hash = Blake2b::<U16>::new();
-                hash.update(b"flare-prefix-block-v1\0");
-                hash.update(self.identity);
-                hash.update(parent.digest);
-                hash.update(consumed_tokens.to_le_bytes());
-                for token in &self.tail {
-                    hash.update(token.to_le_bytes());
-                }
-                hash.update((self.tail_events.len() as u64).to_le_bytes());
-                for event in &self.tail_events {
-                    hash.update(event.position.to_le_bytes());
-                    hash.update(event.identity);
-                }
-                self.boundaries.push(PrefixKey {
-                    consumed_tokens,
-                    digest: hash.finalize().into(),
-                });
+                Self::push_block_boundary(
+                    self.identity,
+                    &mut self.boundaries,
+                    &self.tail,
+                    &self.tail_events,
+                );
                 self.tail.clear();
                 self.tail_events.clear();
             }
@@ -180,5 +230,166 @@ impl flare_selene::History for PrefixHistory {
 
     fn aligned_boundaries(&self) -> &[PrefixKey] {
         PrefixHistory::aligned_boundaries(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_key_at(
+        identity: [u8; 32],
+        tokens: &[u32],
+        events: &[ConditioningEvent],
+        consumed_tokens: u64,
+    ) -> PrefixKey {
+        let mut root = Blake2b::<U16>::new();
+        root.update(b"flare-prefix-root-v1\0");
+        root.update(identity);
+        let mut boundaries = vec![PrefixKey {
+            consumed_tokens: 0,
+            digest: root.finalize().into(),
+        }];
+        let end = consumed_tokens as usize;
+        let full_blocks = end / HASH_BLOCK_TOKENS;
+        for block_idx in 0..full_blocks {
+            let start = block_idx * HASH_BLOCK_TOKENS;
+            let block_end = start + HASH_BLOCK_TOKENS;
+            let parent = *boundaries.last().unwrap();
+            let mut hash = Blake2b::<U16>::new();
+            hash.update(b"flare-prefix-block-v1\0");
+            hash.update(identity);
+            hash.update(parent.digest);
+            hash.update((block_end as u64).to_le_bytes());
+            for token in &tokens[start..block_end] {
+                hash.update(token.to_le_bytes());
+            }
+            let block_events: Vec<_> = events
+                .iter()
+                .filter(|e| e.position >= start as u64 && e.position < block_end as u64)
+                .collect();
+            hash.update((block_events.len() as u64).to_le_bytes());
+            for event in block_events {
+                hash.update(event.position.to_le_bytes());
+                hash.update(event.identity);
+            }
+            boundaries.push(PrefixKey {
+                consumed_tokens: block_end as u64,
+                digest: hash.finalize().into(),
+            });
+        }
+        let parent = *boundaries.last().unwrap();
+        if end.is_multiple_of(HASH_BLOCK_TOKENS) {
+            return parent;
+        }
+        let tail_start = full_blocks * HASH_BLOCK_TOKENS;
+        let mut hash = Blake2b::<U16>::new();
+        hash.update(b"flare-prefix-tail-v1\0");
+        hash.update(identity);
+        hash.update(parent.digest);
+        hash.update(consumed_tokens.to_le_bytes());
+        for token in &tokens[tail_start..end] {
+            hash.update(token.to_le_bytes());
+        }
+        let tail_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.position >= tail_start as u64 && e.position < consumed_tokens)
+            .collect();
+        hash.update((tail_events.len() as u64).to_le_bytes());
+        for event in tail_events {
+            hash.update(event.position.to_le_bytes());
+            hash.update(event.identity);
+        }
+        PrefixKey {
+            consumed_tokens,
+            digest: hash.finalize().into(),
+        }
+    }
+
+    #[test]
+    fn chunked_append_matches_reference_across_split_boundaries_and_events() {
+        let identity = [0x5Au8; 32];
+        let tokens: Vec<u32> = (0..(HASH_BLOCK_TOKENS * 8 + 19))
+            .map(|i| (i as u32).wrapping_mul(2654435761) ^ 0x1357_9BDF)
+            .collect();
+
+        // 1. Single bulk append (fast path from empty tail).
+        let mut bulk = PrefixHistory::new(identity);
+        bulk.append(&tokens, &[]).unwrap();
+
+        // 2. Multi-chunk append crossing partial tails and exact block boundaries.
+        let mut chunked = PrefixHistory::new(identity);
+        for split in [0usize, 13, 64, 65, 191, 256, 333, tokens.len()]
+            .windows(2)
+        {
+            chunked.append(&tokens[split[0]..split[1]], &[]).unwrap();
+        }
+
+        // 3. One-token-at-a-time append.
+        let mut single = PrefixHistory::new(identity);
+        for &tok in &tokens {
+            single.append(&[tok], &[]).unwrap();
+        }
+
+        assert_eq!(bulk.token_count(), tokens.len() as u64);
+        assert_eq!(bulk.aligned_boundaries(), chunked.aligned_boundaries());
+        assert_eq!(bulk.aligned_boundaries(), single.aligned_boundaries());
+        for pos in [
+            0u64,
+            1,
+            13,
+            63,
+            64,
+            65,
+            128,
+            191,
+            256,
+            (tokens.len() - 1) as u64,
+            tokens.len() as u64,
+        ] {
+            let expected = reference_key_at(identity, &tokens, &[], pos);
+            assert_eq!(bulk.key_at(pos), Some(expected), "bulk mismatch at {pos}");
+            assert_eq!(
+                chunked.key_at(pos),
+                Some(expected),
+                "chunked mismatch at {pos}"
+            );
+            assert_eq!(
+                single.key_at(pos),
+                Some(expected),
+                "single mismatch at {pos}"
+            );
+        }
+
+        // 4. Conditioning event in a partial tail followed by an event-free bulk append
+        //    must not drop `tail_events` via the event-free fast path.
+        let events = vec![
+            ConditioningEvent {
+                position: 5,
+                identity: [0xA1; 32],
+            },
+            ConditioningEvent {
+                position: 5,
+                identity: [0xB2; 32],
+            },
+            ConditioningEvent {
+                position: 64,
+                identity: [0xC3; 32],
+            },
+        ];
+        let mut with_events = PrefixHistory::new(identity);
+        with_events.append(&tokens[..20], &events[..2]).unwrap();
+        with_events.append(&tokens[20..64], &[]).unwrap();
+        with_events.append(&tokens[64..200], &events[2..]).unwrap();
+        with_events.append(&tokens[200..], &[]).unwrap();
+
+        for pos in [0u64, 5, 20, 64, 65, 128, 200, tokens.len() as u64] {
+            let expected = reference_key_at(identity, &tokens, &events, pos);
+            assert_eq!(
+                with_events.key_at(pos),
+                Some(expected),
+                "event mismatch at {pos}"
+            );
+        }
     }
 }

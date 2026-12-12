@@ -115,6 +115,10 @@ pub(super) trait Files: Sync {
     /// A filesystem path a child process or Windows API can open for this resource.
     fn asset_path(&self, span: &wire::Span) -> crate::Result<std::path::PathBuf>;
     fn release_page_cache(&self);
+    /// Drop cached file pages except for container indices listed in `skip`.
+    fn release_page_cache_except(&self, _skip: &std::collections::BTreeSet<usize>) {
+        self.release_page_cache();
+    }
     /// Files whose unbuffered read exclusion must outlive the model.
     fn retained_files(&self) -> crate::Result<Vec<std::sync::Arc<std::fs::File>>>;
     /// Direct-I/O handles for this source's containers, used by embedding readers.

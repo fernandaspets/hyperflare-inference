@@ -529,7 +529,20 @@ impl DeploymentCapabilities {
             });
         }
 
-        let engram = extract_engram_profile(deployment.engram.as_ref(), ranks, &mut rank_profiles)?;
+        let world_size = crate::core::schema::effective_tensor_parallel(deployment)
+            .map(|w| w as usize)
+            .unwrap_or(ranks.len());
+        let per_rank_engram_delivery = super::preparation::parallelism_from_preparation(
+            deployment.preparation.as_ref(),
+            world_size,
+        )?
+        .is_dp_ep();
+        let engram = extract_engram_profile(
+            deployment.engram.as_ref(),
+            ranks,
+            &mut rank_profiles,
+            per_rank_engram_delivery,
+        )?;
 
         let tensor_parallel = if deployment.tensor_parallel == 0 {
             ranks.len() as u32
@@ -1138,20 +1151,17 @@ fn extract_engram_profile(
     engram: Option<&pwire::Engram>,
     ranks: &[pwire::RankBody],
     rank_profiles: &mut [RankMemoryProfile],
+    per_rank_delivery: bool,
 ) -> Result<EngramMemoryProfile> {
     let Some(catalog) = engram.filter(|e| !e.tables.is_empty()) else {
         return Ok(EngramMemoryProfile::default());
     };
-    let partitioned = catalog.tables.iter().any(|t| !t.shards.is_empty());
     let mut profile = EngramMemoryProfile {
         has_tables: true,
         ..Default::default()
     };
-    let max_tokens_all_ranks = ranks
-        .iter()
-        .map(rank_engram_max_tokens)
-        .max()
-        .unwrap_or(0);
+    let rank_max_tokens: Vec<u64> = ranks.iter().map(rank_engram_max_tokens).collect();
+    let max_tokens_all_ranks = rank_max_tokens.iter().copied().max().unwrap_or(0);
 
     for table in &catalog.tables {
         let (weight_row_bytes, scale_row_bytes) =
@@ -1179,7 +1189,7 @@ fn extract_engram_profile(
             None => 0,
         };
 
-        if !partitioned {
+        if table.shards.is_empty() {
             profile.shared_weight_bytes = profile
                 .shared_weight_bytes
                 .checked_add(unpartitioned_weight)
@@ -1188,7 +1198,34 @@ fn extract_engram_profile(
                 .shared_scale_bytes
                 .checked_add(unpartitioned_scale)
                 .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
-            if let Some(first_rank) = ranks.first() {
+            if per_rank_delivery {
+                for ((rank, &max_tokens), rank_profile) in ranks
+                    .iter()
+                    .zip(&rank_max_tokens)
+                    .zip(rank_profiles.iter_mut())
+                {
+                    let heads = rank_engram_heads(rank, table);
+                    let staging = table_staging_bytes(
+                        weight_row_bytes,
+                        scale_row_bytes,
+                        heads,
+                        max_tokens,
+                    )?;
+                    rank_profile.engram.staging_bytes = rank_profile
+                        .engram
+                        .staging_bytes
+                        .checked_add(staging)
+                        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+                    let prefetch = table_prefetch_queue_bytes(rank, table)?;
+                    rank_profile.engram.prefetch_queue_bytes = rank_profile
+                        .engram
+                        .prefetch_queue_bytes
+                        .checked_add(prefetch)
+                        .ok_or_else(|| {
+                            invalid("embedding prefetch queue exceeds the memory budget")
+                        })?;
+                }
+            } else if let Some(first_rank) = ranks.first() {
                 let heads = rank_engram_heads(first_rank, table);
                 let staging = table_staging_bytes(
                     weight_row_bytes,
@@ -1207,39 +1244,39 @@ fn extract_engram_profile(
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))?;
             }
         } else {
-            for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
-                let (rank_weight, rank_scale) = if table.shards.is_empty() {
-                    (unpartitioned_weight, unpartitioned_scale)
-                } else {
-                    let mut raw_weight = 0u64;
-                    let mut raw_scale = 0u64;
-                    for shard in table.shards.iter().filter(|s| s.rank == rank.rank) {
-                        let w = shard
-                            .weights
+            for ((rank, &tokens), rank_profile) in ranks
+                .iter()
+                .zip(&rank_max_tokens)
+                .zip(rank_profiles.iter_mut())
+            {
+                let mut raw_weight = 0u64;
+                let mut raw_scale = 0u64;
+                for shard in table.shards.iter().filter(|s| s.rank == rank.rank) {
+                    let w = shard
+                        .weights
+                        .as_ref()
+                        .and_then(|u| u.slice.as_ref())
+                        .map(|s| s.nbytes)
+                        .unwrap_or_else(|| shard.rows.saturating_mul(weight_row_bytes));
+                    raw_weight = raw_weight.checked_add(w).ok_or_else(|| {
+                        invalid("resident embedding tables exceed the memory budget")
+                    })?;
+                    if let Some(sr) = scale_row_bytes {
+                        let s = shard
+                            .scales
                             .as_ref()
                             .and_then(|u| u.slice.as_ref())
                             .map(|s| s.nbytes)
-                            .unwrap_or_else(|| shard.rows.saturating_mul(weight_row_bytes));
-                        raw_weight = raw_weight.checked_add(w).ok_or_else(|| {
+                            .unwrap_or_else(|| shard.rows.saturating_mul(sr));
+                        raw_scale = raw_scale.checked_add(s).ok_or_else(|| {
                             invalid("resident embedding tables exceed the memory budget")
                         })?;
-                        if let Some(sr) = scale_row_bytes {
-                            let s = shard
-                                .scales
-                                .as_ref()
-                                .and_then(|u| u.slice.as_ref())
-                                .map(|s| s.nbytes)
-                                .unwrap_or_else(|| shard.rows.saturating_mul(sr));
-                            raw_scale = raw_scale.checked_add(s).ok_or_else(|| {
-                                invalid("resident embedding tables exceed the memory budget")
-                            })?;
-                        }
                     }
-                    (
-                        aligned_engram_plane_bytes(raw_weight)?,
-                        aligned_engram_plane_bytes(raw_scale)?,
-                    )
-                };
+                }
+                let (rank_weight, rank_scale) = (
+                    aligned_engram_plane_bytes(raw_weight)?,
+                    aligned_engram_plane_bytes(raw_scale)?,
+                );
                 rank_profile.engram.weight_bytes = rank_profile
                     .engram
                     .weight_bytes
@@ -1251,7 +1288,6 @@ fn extract_engram_profile(
                     .checked_add(rank_scale)
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
                 let heads = rank_engram_heads(rank, table);
-                let tokens = rank_engram_max_tokens(rank);
                 let staging = table_staging_bytes(weight_row_bytes, scale_row_bytes, heads, tokens)?;
                 rank_profile.engram.staging_bytes = rank_profile
                     .engram
@@ -4228,5 +4264,160 @@ mod tests {
         let mut layout_v2 = layout_v1;
         layout_v2.revision = 2;
         assert!(rank_codec_fields(&rev2_rank, &layout_v2).is_none());
+    }
+
+    #[test]
+    fn dp_ep_engram_profile_budgets_per_rank_delivery_rejects_malformed_prep_and_dedups_mixed_tables() {
+        let make_rank = |rank: u32| pwire::RankBody {
+            rank,
+            execution: Some(rwire::Execution {
+                max_active: 16,
+                buffers: vec![
+                    rwire::Buffer {
+                        name: "hash".into(),
+                        dtype: "int64".into(),
+                        shape: vec![512, 8],
+                        strides: vec![8, 1],
+                        nbytes: 512 * 8 * 8,
+                        reference: None,
+                    },
+                    rwire::Buffer {
+                        name: "prefetch".into(),
+                        dtype: "int64".into(),
+                        shape: vec![1026],
+                        strides: vec![1],
+                        nbytes: 1026 * 8,
+                        reference: None,
+                    },
+                ],
+                graphs: vec![rwire::ExecutionGraph {
+                    name: "prefill".into(),
+                    kind: "prefill".into(),
+                    batch_capacity: 1,
+                    token_capacity: 512,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let unpartitioned_table = pwire::EngramTable {
+            layer: 1,
+            rows: 1024,
+            embedding_width: 512,
+            scale_block: 16,
+            encoding: pwire::engram_table::Encoding::Nvfp4E4m3Global as i32,
+            hash_buffer: "hash".into(),
+            prefetch_buffer: "prefetch".into(),
+            ..Default::default()
+        };
+        let base_dep = |preparation| pwire::DeploymentBody {
+            deployment_id: "gb202-tp4".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 4,
+            preparation,
+            engram: Some(pwire::Engram {
+                compressed_vocabulary: 1024,
+                pad_token_id: 0,
+                token_map: vec![],
+                tables: vec![unpartitioned_table.clone()],
+            }),
+            ..Default::default()
+        };
+        let ranks: Vec<_> = (0..4).map(make_rank).collect();
+
+        // 1. DP-EP keeps shared weights/scales 1x while charging staging + prefetch per rank.
+        let dp_ep_prep = Some(rwire::PreparationManifest {
+            version: 1,
+            parameters: vec![rwire::PreparationParameter {
+                key: "dp_ep".into(),
+                scope: rwire::PreparationParameterScope::Deployment as i32,
+                value: Some(rwire::PreparationValue {
+                    value: Some(rwire::preparation_value::Value::BoolValue(true)),
+                }),
+            }],
+            ..Default::default()
+        });
+        let tp_caps = DeploymentCapabilities::from_bodies(0, "gb202", &base_dep(None), &ranks).unwrap();
+        let dp_caps =
+            DeploymentCapabilities::from_bodies(0, "gb202", &base_dep(dp_ep_prep.clone()), &ranks)
+                .unwrap();
+        assert_eq!(dp_caps.engram.shared_weight_bytes, tp_caps.engram.shared_weight_bytes);
+        assert_eq!(dp_caps.engram.shared_scale_bytes, tp_caps.engram.shared_scale_bytes);
+        assert!(tp_caps.engram.shared_staging_bytes > 0);
+        assert!(tp_caps.engram.shared_prefetch_queue_bytes > 0);
+        assert_eq!(dp_caps.engram.shared_staging_bytes, 0);
+        assert_eq!(dp_caps.engram.shared_prefetch_queue_bytes, 0);
+        for rank in &dp_caps.ranks {
+            assert_eq!(rank.engram.staging_bytes, tp_caps.engram.shared_staging_bytes);
+            assert_eq!(
+                rank.engram.prefetch_queue_bytes,
+                tp_caps.engram.shared_prefetch_queue_bytes
+            );
+        }
+
+        // 2. Malformed `dp_ep` preparation metadata must fail instead of silently budgeting as TP.
+        let malformed_prep = Some(rwire::PreparationManifest {
+            version: 1,
+            parameters: vec![rwire::PreparationParameter {
+                key: "dp_ep".into(),
+                scope: rwire::PreparationParameterScope::Deployment as i32,
+                value: Some(rwire::PreparationValue {
+                    value: Some(rwire::preparation_value::Value::StringValue("true".into())),
+                }),
+            }],
+            ..Default::default()
+        });
+        assert!(
+            DeploymentCapabilities::from_bodies(0, "gb202", &base_dep(malformed_prep), &ranks)
+                .is_err(),
+            "DeploymentCapabilities::from_bodies must propagate malformed dp_ep errors"
+        );
+
+        // 3. Mixed partitioned + unpartitioned tables share the unpartitioned table once
+        //    instead of multiplying its weight/scale bytes across every rank.
+        let partitioned_table = pwire::EngramTable {
+            layer: 2,
+            rows: 1024,
+            embedding_width: 512,
+            scale_block: 16,
+            encoding: pwire::engram_table::Encoding::Nvfp4E4m3Global as i32,
+            hash_buffer: "hash".into(),
+            prefetch_buffer: "prefetch".into(),
+            shards: (0..4)
+                .map(|rank| pwire::EngramTableShard {
+                    rank,
+                    first_row: u64::from(rank) * 256,
+                    rows: 256,
+                    weights: None,
+                    scales: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut mixed_dep = base_dep(dp_ep_prep);
+        mixed_dep
+            .engram
+            .as_mut()
+            .unwrap()
+            .tables
+            .push(partitioned_table);
+        let mixed_caps =
+            DeploymentCapabilities::from_bodies(0, "gb202", &mixed_dep, &ranks).unwrap();
+        assert_eq!(
+            mixed_caps.engram.shared_weight_bytes,
+            tp_caps.engram.shared_weight_bytes
+        );
+        assert_eq!(
+            mixed_caps.engram.shared_scale_bytes,
+            tp_caps.engram.shared_scale_bytes
+        );
+        // Each rank should only carry its 256-row shard weight/scale bytes, not the unpartitioned table.
+        let expected_shard_weight = aligned_engram_plane_bytes(256 * 256).unwrap();
+        let expected_shard_scale = aligned_engram_plane_bytes(256 * 32).unwrap();
+        for rank in &mixed_caps.ranks {
+            assert_eq!(rank.engram.weight_bytes, expected_shard_weight);
+            assert_eq!(rank.engram.scale_bytes, expected_shard_scale);
+        }
     }
 }

@@ -244,3 +244,1332 @@ fn loaded_round_row_budget_can_be_smaller_than_verification_width() {
         assert!(catalog::validate(&config, &manifest).is_err());
     }
 }
+
+#[test]
+fn pack_zero_live_stages_zero_live_rows_and_contract_padding() {
+    let config = config();
+    let manifest = testing::manifest(&config);
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let decode_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Decode || g.kind == GraphKind::Speculative)
+        .expect("manifest has a decode or speculative graph");
+    inputs.pack_zero_live(decode_idx, &config).unwrap();
+    let uploads = inputs.uploads();
+    assert!(!uploads.is_empty());
+    let live_upload = uploads
+        .iter()
+        .find(|u| u.buffer == "live_rows")
+        .expect("zero-live graph stages live_rows");
+    assert_eq!(live_upload.offset, 0);
+    assert_eq!(
+        i32::from_le_bytes(live_upload.bytes[..4].try_into().unwrap()),
+        0
+    );
+    assert!(inputs.pack_zero_live(manifest.graphs.len(), &config).is_err());
+}
+
+#[test]
+fn pack_zero_live_applies_constant_value_offset_once() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    let mut config = config();
+    let mut manifest = testing::manifest(&config);
+    let decode_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Decode || g.kind == GraphKind::Speculative)
+        .expect("manifest has a decode or speculative graph");
+    let graph_name = manifest.graphs[decode_idx].name.clone();
+    let address = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(8);
+    manifest.buffers.push(BufferDescriptor {
+        name: "const_scalar".into(),
+        address,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    manifest.graphs[decode_idx]
+        .input_bindings
+        .push(InputBinding {
+            buffer_name: "const_scalar".into(),
+            host_offset: manifest.input_frame_bytes,
+            nbytes: 4,
+        });
+    manifest.input_frame_bytes += 4;
+    let semantics = config
+        .contract
+        .graphs
+        .iter_mut()
+        .find(|g| g.graph == graph_name)
+        .unwrap();
+    semantics.inputs.push(ValueBinding {
+        buffer: "const_scalar".into(),
+        source: ValueSource::Constant,
+        indexing: InputIndexing::Scalar,
+        value_offset: 7,
+        padding: 0,
+        tensor: "const_scalar".into(),
+        parameter: String::new(),
+    });
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    inputs.pack_zero_live(decode_idx, &config).unwrap();
+    let upload = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "const_scalar")
+        .expect("zero-live graph stages scalar constant");
+    assert_eq!(
+        i32::from_le_bytes(upload.bytes[..4].try_into().unwrap()),
+        7,
+        "scalar ValueSource::Constant must apply value_offset exactly once"
+    );
+}
+
+#[test]
+fn pack_zero_live_rejects_scored_prefill_graph() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    let mut config = config();
+    let mut manifest = testing::manifest(&config);
+    let prefill_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+        .expect("manifest has a single-lane prefill graph");
+    let mut scored_desc = manifest.graphs[prefill_idx].clone();
+    let base_name = scored_desc.name.clone();
+    scored_desc.name = "scored_prefill_zero_live_test".into();
+    scored_desc.kind = GraphKind::ScoredPrefill;
+    scored_desc.handle = manifest.graphs.len() + 1;
+    let token_cap = scored_desc.token_capacity;
+    let target_bytes = token_cap * 4;
+    let address = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(8);
+    manifest.buffers.push(BufferDescriptor {
+        name: "prompt_target_tokens".into(),
+        address,
+        nbytes: target_bytes,
+        dtype: Dtype::Int32,
+        shape: vec![token_cap],
+        strides: vec![1],
+    });
+    let output_fields = crate::execution::PROMPT_FIELDS;
+    manifest.buffers.push(BufferDescriptor {
+        name: "prompt_logprobs".into(),
+        address: address + target_bytes,
+        nbytes: 2 * token_cap * output_fields * 4,
+        dtype: Dtype::Int32,
+        shape: vec![2, token_cap, output_fields],
+        strides: vec![token_cap * output_fields, output_fields, 1],
+    });
+    scored_desc.input_bindings.push(InputBinding {
+        buffer_name: "prompt_target_tokens".into(),
+        host_offset: manifest.input_frame_bytes,
+        nbytes: target_bytes,
+    });
+    manifest.input_frame_bytes += target_bytes;
+    let scored_idx = manifest.graphs.len();
+    manifest.graphs.push(scored_desc);
+
+    let mut scored_sem = config
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.graph == base_name)
+        .unwrap()
+        .clone();
+    scored_sem.graph = "scored_prefill_zero_live_test".into();
+    scored_sem.kind = GraphOperation::ScoredPrefill;
+    scored_sem.inputs.push(ValueBinding {
+        buffer: "prompt_target_tokens".into(),
+        source: ValueSource::PromptTargetToken,
+        indexing: InputIndexing::PackedToken,
+        value_offset: 0,
+        padding: -1,
+        tensor: "prompt_target_tokens".into(),
+        parameter: String::new(),
+    });
+    config.contract.graphs.push(scored_sem);
+
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let err = inputs
+        .pack_zero_live(scored_idx, &config)
+        .expect_err("zero-live staging must explicitly reject ScoredPrefill graphs");
+    assert!(
+        err.to_string().contains("scored prefill"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn dual_catalog_completion_contract_does_not_depend_on_manifest_order() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    for narrow_first in [false, true] {
+        let mut config = config();
+        config.parallelism = crate::model::ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 2,
+        };
+        let mut manifest = testing::manifest(&config);
+        let base_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap()
+            .next_multiple_of(8);
+        manifest.buffers.push(BufferDescriptor {
+            name: "wide_only_const".into(),
+            address: base_addr,
+            nbytes: 4,
+            dtype: Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "narrow_only_const".into(),
+            address: base_addr + 8,
+            nbytes: 4,
+            dtype: Dtype::Int32,
+            shape: vec![1],
+            strides: vec![1],
+        });
+        let prefill_pos = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Prefill && g.batch_capacity == 1)
+            .unwrap();
+        let wide_desc = manifest.graphs[prefill_pos].clone();
+        let mut narrow_desc = wide_desc.clone();
+        narrow_desc.name = format!("narrow-{}", wide_desc.name);
+        let wide_host_off = manifest.input_frame_bytes;
+        manifest.input_frame_bytes += 4;
+        let narrow_host_off = manifest.input_frame_bytes;
+        manifest.input_frame_bytes += 4;
+        manifest.graphs[prefill_pos]
+            .input_bindings
+            .push(InputBinding {
+                buffer_name: "wide_only_const".into(),
+                host_offset: wide_host_off,
+                nbytes: 4,
+            });
+        narrow_desc.input_bindings.push(InputBinding {
+            buffer_name: "narrow_only_const".into(),
+            host_offset: narrow_host_off,
+            nbytes: 4,
+        });
+        let wide_sem = config
+            .contract
+            .graphs
+            .iter_mut()
+            .find(|g| g.graph == wide_desc.name)
+            .unwrap();
+        let mut narrow_sem = wide_sem.clone();
+        wide_sem.inputs.push(ValueBinding {
+            buffer: "wide_only_const".into(),
+            source: ValueSource::Constant,
+            indexing: InputIndexing::Scalar,
+            value_offset: 11,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+        narrow_sem.graph = narrow_desc.name.clone();
+        narrow_sem.inputs.push(ValueBinding {
+            buffer: "narrow_only_const".into(),
+            source: ValueSource::Constant,
+            indexing: InputIndexing::Scalar,
+            value_offset: 22,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+        config.contract.graphs.push(narrow_sem);
+        if narrow_first {
+            manifest.graphs.insert(0, narrow_desc.clone());
+        } else {
+            manifest.graphs.push(narrow_desc.clone());
+        }
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let wide_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == wide_desc.name)
+            .unwrap();
+        let narrow_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == narrow_desc.name)
+            .unwrap();
+        let other_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Init && g.batch_capacity == 1)
+            .unwrap();
+
+        let caps = crate::model::scheduler_capabilities_with_manifest(&config, &manifest).unwrap();
+        let mut scheduler =
+            crate::scheduler::RequestScheduler::new(config.identity, config.limits, caps).unwrap();
+        let tokens = vec![10u32; 8];
+        let handle = scheduler
+            .admit(RequestSpec {
+                prompt_logprobs: false,
+                message_boundaries: Vec::new(),
+                prompt: tokens.clone(),
+                conditioning: Vec::new(),
+                max_new_tokens: 4,
+                grammar_constrained: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let mut admissions: Vec<Option<Admission>> =
+            (0..config.limits.max_active).map(|_| None).collect();
+        admissions[handle.slot as usize] = Some(Admission {
+            prompt_logprobs: false,
+            handle,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 4,
+            prompt: tokens,
+            data: PromptData {
+                positions: (0..8).map(|i| [i; 3]).collect(),
+                vision_token_indices: vec![-1; 8],
+                ..Default::default()
+            },
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: true,
+        });
+        let step = crate::scheduler::ScheduledStep {
+            draft_tokens: wide_desc.draft_tokens,
+            kind: wide_desc.kind,
+            batch_capacity: wide_desc.batch_capacity,
+            token_capacity: wide_desc.token_capacity,
+            packed_token_capacity: wide_desc.packed_token_capacity,
+            mixed: None,
+            lanes: vec![crate::scheduler::ScheduledLane {
+                request: handle,
+                start_position: 0,
+                tokens: 8,
+            }],
+            requires_feedback: true,
+        };
+        let mut inputs = Inputs::new(&config, &manifest).unwrap();
+        // Unindexed lookup rejects ambiguous equal-shape wide/narrow contracts.
+        assert!(inputs.completion_contract(&step).is_err());
+        assert!(pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).is_err());
+        // Indexed lookup resolves the exact target family regardless of manifest order.
+        assert_eq!(
+            inputs
+                .completion_contract_for_graph(wide_idx, &step)
+                .unwrap()
+                .graph,
+            wide_desc.name
+        );
+        assert_eq!(
+            inputs
+                .completion_contract_for_graph(narrow_idx, &step)
+                .unwrap()
+                .graph,
+            narrow_desc.name
+        );
+        assert!(inputs.completion_contract_for_graph(other_idx, &step).is_err());
+
+        crate::model::pack_inputs_for_graph(
+            &mut inputs,
+            &config,
+            &scheduler,
+            &step,
+            &admissions,
+            wide_idx,
+        )
+        .unwrap();
+        let wide_val = inputs
+            .uploads()
+            .into_iter()
+            .find(|u| u.buffer == "wide_only_const")
+            .map(|u| i32::from_le_bytes(u.bytes[..4].try_into().unwrap()));
+        assert_eq!(wide_val, Some(11));
+        assert!(
+            inputs
+                .uploads()
+                .into_iter()
+                .all(|u| u.buffer != "narrow_only_const")
+        );
+
+        crate::model::pack_inputs_for_graph(
+            &mut inputs,
+            &config,
+            &scheduler,
+            &step,
+            &admissions,
+            narrow_idx,
+        )
+        .unwrap();
+        let narrow_val = inputs
+            .uploads()
+            .into_iter()
+            .find(|u| u.buffer == "narrow_only_const")
+            .map(|u| i32::from_le_bytes(u.bytes[..4].try_into().unwrap()));
+        assert_eq!(narrow_val, Some(22));
+        assert!(
+            inputs
+                .uploads()
+                .into_iter()
+                .all(|u| u.buffer != "wide_only_const")
+        );
+        assert!(
+            crate::model::pack_inputs_for_graph(
+                &mut inputs,
+                &config,
+                &scheduler,
+                &step,
+                &admissions,
+                other_idx,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn split_proposal_matching_neutralizes_2d_grammar_and_zero_live_neutralizes_packed_mask() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    use crate::model::contract::{InputIndexing, ValueBinding, ValueSource};
+
+    let mut config = config();
+    config.speculative_widths = (1..=8).collect();
+    config.speculative_token_capacity = 16;
+    let mut manifest = manifest(&config);
+    manifest
+        .graphs
+        .retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    config
+        .contract
+        .graphs
+        .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+
+    let slots = manifest.request_capacity();
+    let vocab_words = config.contract.vocabulary.div_ceil(32);
+    let mut next_addr = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(4096);
+    let mut next_host = manifest.input_frame_bytes.next_multiple_of(8);
+    let mut add_buf = |name: &str, dtype: Dtype, shape: Vec<usize>, host: bool| -> Option<InputBinding> {
+        let mut strides = vec![1usize; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+        let nbytes = shape.iter().product::<usize>() * dtype.size();
+        manifest.buffers.push(BufferDescriptor {
+            name: name.into(),
+            address: next_addr,
+            nbytes,
+            dtype,
+            shape,
+            strides,
+        });
+        next_addr = (next_addr + nbytes).next_multiple_of(4096);
+        if host {
+            let offset = next_host.next_multiple_of(dtype.size());
+            next_host = (offset + nbytes).next_multiple_of(8);
+            manifest.input_frame_bytes = next_host;
+            Some(InputBinding {
+                buffer_name: name.into(),
+                host_offset: offset,
+                nbytes,
+            })
+        } else {
+            None
+        }
+    };
+    let prefix_binding = add_buf("speculative_prefix_limits", Dtype::Int32, vec![slots], true).unwrap();
+    let _ = add_buf("proposal_confidence", Dtype::Float32, vec![2, slots, 7], false);
+    let _ = add_buf("packed_grammar_drafts", Dtype::Int32, vec![slots, 7], false);
+    let mask_binding = add_buf("packed_grammar_mask", Dtype::Int32, vec![slots, 8, vocab_words], true).unwrap();
+
+    let template = manifest
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 1 && g.token_capacity == 1)
+        .unwrap()
+        .clone();
+    let template_sem = config.contract.graph(&template.name).unwrap().clone();
+    let make_bindings = |with_mask: bool| {
+        let mut b: Vec<_> = template
+            .input_bindings
+            .iter()
+            .filter(|b| b.buffer_name != "query_lengths")
+            .cloned()
+            .collect();
+        b.push(prefix_binding.clone());
+        if with_mask {
+            b.push(mask_binding.clone());
+        }
+        b
+    };
+    let make_sem = |name: String| {
+        let mut s = template_sem.clone();
+        s.graph = name;
+        s.inputs.retain(|i| i.source != ValueSource::QueryLength);
+        s.inputs.push(ValueBinding {
+            buffer: "speculative_prefix_limits".into(),
+            source: ValueSource::SpeculativePrefixLimit,
+            indexing: InputIndexing::SubmissionRow,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+        s
+    };
+
+    for batch in [1usize, 2, 4] {
+        let mut prop = template.clone();
+        prop.name = format!("packed-proposal{batch}x8-drafts7");
+        prop.batch_capacity = batch;
+        prop.token_capacity = 8;
+        prop.packed_token_capacity = batch;
+        prop.draft_tokens = 7;
+        prop.confidence_width = 7;
+        prop.input_bindings = make_bindings(false);
+        config.contract.graphs.push(make_sem(prop.name.clone()));
+        manifest.graphs.push(prop);
+
+        let mut verify = template.clone();
+        verify.name = format!("packed-verify{batch}x8-drafts7-tokens{}", batch * 2);
+        verify.batch_capacity = batch;
+        verify.token_capacity = 8;
+        verify.packed_token_capacity = batch * 2;
+        verify.draft_tokens = 7;
+        verify.confidence_width = 0;
+        verify.input_bindings = make_bindings(true);
+        config.contract.graphs.push(make_sem(verify.name.clone()));
+        manifest.graphs.push(verify);
+    }
+    for (idx, g) in manifest.graphs.iter_mut().enumerate() {
+        g.handle = idx + 1;
+    }
+    crate::model::catalog::validate(&config, &manifest).unwrap();
+
+    let prop_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.name == "packed-proposal1x8-drafts7")
+        .unwrap();
+    let verify_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.name == "packed-verify1x8-drafts7-tokens2")
+        .unwrap();
+    let w1_idx = manifest
+        .graphs
+        .iter()
+        .position(|g| g.name == template.name)
+        .unwrap();
+
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    // 1. Zero-live staging on SplitVerify MUST neutralize device zero-initialized packed_grammar_mask
+    //    on first launch, then cache neutral state on repeat.
+    inputs.pack_zero_live(verify_idx, &config).unwrap();
+    let first_zero_mask: Vec<_> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "packed_grammar_mask")
+        .collect();
+    assert_eq!(first_zero_mask.len(), 1, "first zero-live SplitVerify must upload neutral packed_grammar_mask");
+    assert!(first_zero_mask[0].bytes.iter().all(|&b| b == 0xff));
+    inputs.pack_zero_live(verify_idx, &config).unwrap();
+    assert!(
+        inputs
+            .uploads()
+            .into_iter()
+            .all(|u| u.buffer != "packed_grammar_mask"),
+        "cached neutral packed_grammar_mask must not re-upload on repeat zero-live"
+    );
+
+    // 2. SplitProposal with a verifier-budget step (step.packed_token_capacity == 2 > B == 1)
+    //    must match when addressed by explicit graph_index and neutralize 2D sampling_grammar_mask
+    //    while WidthOne restores the slot mask.
+    let caps = crate::model::scheduler_capabilities_with_manifest(&config, &manifest).unwrap();
+    let mut scheduler =
+        crate::scheduler::RequestScheduler::new(config.identity, config.limits, caps).unwrap();
+    let handle = scheduler
+        .admit(RequestSpec {
+            prompt_logprobs: false,
+            message_boundaries: Vec::new(),
+            prompt: vec![10u32; 8],
+            conditioning: Vec::new(),
+            max_new_tokens: 16,
+            grammar_constrained: true,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut slot_mask = vec![0i32; vocab_words];
+    slot_mask[0] = 0b1010;
+    let mut admissions: Vec<Option<Admission>> =
+        (0..config.limits.max_active).map(|_| None).collect();
+    admissions[handle.slot as usize] = Some(Admission {
+        prompt_logprobs: false,
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 16,
+        prompt: vec![10u32; 8],
+        data: PromptData {
+            positions: (0..8).map(|i| [i; 3]).collect(),
+            vision_token_indices: vec![-1; 8],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Masked(slot_mask.clone()),
+        ignore_eos: true,
+    });
+    let verify_step = crate::scheduler::ScheduledStep {
+        draft_tokens: 7,
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        token_capacity: 8,
+        packed_token_capacity: 2,
+        mixed: None,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: handle,
+            start_position: 8,
+            tokens: 8,
+        }],
+        requires_feedback: true,
+    };
+    crate::model::pack_inputs_for_graph(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &verify_step,
+        &admissions,
+        prop_idx,
+    )
+    .expect("explicit SplitProposal pack must accept verifier-budget step");
+    let grammar_upload = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "sampling_grammar_mask")
+        .expect("SplitProposal must neutralize 2D sampling_grammar_mask");
+    assert!(
+        grammar_upload.bytes.iter().all(|&b| b == 0xff),
+        "SplitProposal must upload all-ones neutral 2D mask"
+    );
+
+    // Subsequent WidthOne speculative step must restore the constrained slot mask.
+    let w1_step = crate::scheduler::ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 1,
+        mixed: None,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: handle,
+            start_position: 8,
+            tokens: 1,
+        }],
+        requires_feedback: true,
+    };
+    crate::model::pack_inputs_for_graph(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &w1_step,
+        &admissions,
+        w1_idx,
+    )
+    .unwrap();
+    let restored = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "sampling_grammar_mask")
+        .expect("WidthOne must restore constrained 2D sampling_grammar_mask");
+    let restored_word0 = i32::from_le_bytes(restored.bytes[..4].try_into().unwrap());
+    assert_eq!(restored_word0, 0b1010);
+}
+
+#[test]
+fn packed_grammar_rows_upload_neutralize_unconstrained_and_invalidate_cache_on_error() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    use crate::model::contract::{InputIndexing, ValueBinding, ValueSource};
+
+    let mut config = config();
+    config.speculative_widths = (1..=8).collect();
+    config.speculative_token_capacity = 16;
+    let mut manifest = manifest(&config);
+    manifest
+        .graphs
+        .retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    config
+        .contract
+        .graphs
+        .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+
+    let slots = manifest.request_capacity();
+    let vocab_words = config.contract.vocabulary.div_ceil(32);
+    let mut next_addr = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(4096);
+    let mut next_host = manifest.input_frame_bytes.next_multiple_of(8);
+    let mut add_buf = |name: &str, dtype: Dtype, shape: Vec<usize>, host: bool| -> Option<InputBinding> {
+        let mut strides = vec![1usize; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+        let nbytes = shape.iter().product::<usize>() * dtype.size();
+        manifest.buffers.push(BufferDescriptor {
+            name: name.into(),
+            address: next_addr,
+            nbytes,
+            dtype,
+            shape,
+            strides,
+        });
+        next_addr = (next_addr + nbytes).next_multiple_of(4096);
+        if host {
+            let offset = next_host.next_multiple_of(dtype.size());
+            next_host = (offset + nbytes).next_multiple_of(8);
+            manifest.input_frame_bytes = next_host;
+            Some(InputBinding {
+                buffer_name: name.into(),
+                host_offset: offset,
+                nbytes,
+            })
+        } else {
+            None
+        }
+    };
+    let prefix_binding = add_buf("speculative_prefix_limits", Dtype::Int32, vec![slots], true).unwrap();
+    let _ = add_buf("proposal_confidence", Dtype::Float32, vec![2, slots, 7], false);
+    let _ = add_buf("packed_grammar_drafts", Dtype::Int32, vec![slots, 7], false);
+    let mask_binding = add_buf("packed_grammar_mask", Dtype::Int32, vec![slots, 8, vocab_words], true).unwrap();
+
+    let template = manifest
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 2 && g.token_capacity == 1)
+        .unwrap()
+        .clone();
+    let template_sem = config.contract.graph(&template.name).unwrap().clone();
+    let make_bindings = |with_mask: bool| {
+        let mut b: Vec<_> = template
+            .input_bindings
+            .iter()
+            .filter(|b| b.buffer_name != "query_lengths")
+            .cloned()
+            .collect();
+        b.push(prefix_binding.clone());
+        if with_mask {
+            b.push(mask_binding.clone());
+        }
+        b
+    };
+    let make_sem = |name: String| {
+        let mut s = template_sem.clone();
+        s.graph = name;
+        s.inputs.retain(|i| i.source != ValueSource::QueryLength);
+        s.inputs.push(ValueBinding {
+            buffer: "speculative_prefix_limits".into(),
+            source: ValueSource::SpeculativePrefixLimit,
+            indexing: InputIndexing::SubmissionRow,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+        s
+    };
+    let prop_idx = manifest.graphs.len();
+    let mut prop = template.clone();
+    prop.name = "packed-proposal2x8-drafts7".into();
+    prop.batch_capacity = 2;
+    prop.token_capacity = 8;
+    prop.draft_tokens = 7;
+    prop.packed_token_capacity = 2;
+    prop.confidence_width = 7;
+    prop.input_bindings = make_bindings(false);
+    manifest.graphs.push(prop);
+    config.contract.graphs.push(make_sem("packed-proposal2x8-drafts7".into()));
+
+    let verify_idx = manifest.graphs.len();
+    let mut verify = template.clone();
+    verify.name = "packed-verify2x8-drafts7-tokens8".into();
+    verify.batch_capacity = 2;
+    verify.token_capacity = 8;
+    verify.draft_tokens = 7;
+    verify.packed_token_capacity = 8;
+    verify.confidence_width = 0;
+    verify.input_bindings = make_bindings(true);
+    manifest.graphs.push(verify);
+    config.contract.graphs.push(make_sem("packed-verify2x8-drafts7-tokens8".into()));
+    for (idx, g) in manifest.graphs.iter_mut().enumerate() {
+        g.handle = idx + 1;
+    }
+
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        crate::model::scheduler_capabilities_with_manifest(&config, &manifest).unwrap(),
+    )
+    .unwrap();
+    scheduler.graph_durations(&manifest.graphs).unwrap();
+    scheduler.enable_speculation(&config.speculative_widths).unwrap();
+    scheduler
+        .set_packed_grammar_shapes(&[(2, 7, 8, 8, 8)])
+        .unwrap();
+    let h0 = scheduler
+        .admit(RequestSpec {
+            prompt_logprobs: false,
+            message_boundaries: Vec::new(),
+            prompt: vec![10u32; 8],
+            conditioning: Vec::new(),
+            max_new_tokens: 16,
+            grammar_constrained: true,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let h1 = scheduler
+        .admit(RequestSpec {
+            prompt_logprobs: false,
+            message_boundaries: Vec::new(),
+            prompt: vec![11u32; 8],
+            conditioning: Vec::new(),
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut admissions: Vec<Option<Admission>> = (0..config.limits.max_active).map(|_| None).collect();
+    let mut slot_mask = vec![0i32; vocab_words];
+    slot_mask[0] = 0b0101;
+    admissions[h0.slot as usize] = Some(Admission {
+        handle: h0,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 16,
+        prompt: vec![10u32; 8],
+        data: PromptData {
+            positions: (0..8).map(|i| [i; 3]).collect(),
+            vision_token_indices: vec![-1; 8],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Masked(slot_mask),
+        ignore_eos: true,
+        prompt_logprobs: false,
+    });
+    admissions[h1.slot as usize] = Some(Admission {
+        handle: h1,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 16,
+        prompt: vec![11u32; 8],
+        data: PromptData {
+            positions: (0..8).map(|i| [i; 3]).collect(),
+            vision_token_indices: vec![-1; 8],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: true,
+        prompt_logprobs: false,
+    });
+    let verify_step = crate::scheduler::ScheduledStep {
+        draft_tokens: 7,
+        kind: GraphKind::Speculative,
+        batch_capacity: 2,
+        token_capacity: 8,
+        packed_token_capacity: 8,
+        mixed: None,
+        lanes: vec![
+            crate::scheduler::ScheduledLane {
+                request: h0,
+                start_position: 8,
+                tokens: 8,
+            },
+            crate::scheduler::ScheduledLane {
+                request: h1,
+                start_position: 8,
+                tokens: 8,
+            },
+        ],
+        requires_feedback: true,
+    };
+    let row_words = 8 * vocab_words;
+    let row_bytes = row_words * size_of::<i32>();
+    let custom_mask = vec![0x1234_5678_i32; row_words];
+
+    // 1. Constrained row 0 uploads custom mask; unconstrained row 1 neutralizes to all-ones.
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &verify_step,
+        &admissions,
+        verify_idx,
+        &[crate::model::PackedGrammarRow {
+            row: 0,
+            mask: &custom_mask,
+        }],
+    )
+    .unwrap();
+    let pg_uploads: Vec<_> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "packed_grammar_mask")
+        .collect();
+    assert_eq!(pg_uploads.len(), 2);
+    assert_eq!(pg_uploads[0].offset, 0);
+    assert_eq!(
+        i32::from_le_bytes(pg_uploads[0].bytes[..4].try_into().unwrap()),
+        0x1234_5678
+    );
+    assert_eq!(pg_uploads[1].offset, row_bytes);
+    assert!(pg_uploads[1].bytes.iter().all(|&b| b == 0xff));
+
+    // 2. Next round with no constrained rows re-neutralizes row 0 and skips cached row 1.
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &verify_step,
+        &admissions,
+        verify_idx,
+        &[],
+    )
+    .unwrap();
+    let pg_uploads_2: Vec<_> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "packed_grammar_mask")
+        .collect();
+    assert_eq!(pg_uploads_2.len(), 1);
+    assert_eq!(pg_uploads_2[0].offset, 0);
+    assert!(pg_uploads_2[0].bytes.iter().all(|&b| b == 0xff));
+
+    // 3. Duplicate row, out-of-bounds row, wrong mask length, and non-binding graph fail closed
+    //    AND invalidate the neutral cache so the next pack re-uploads both rows.
+    assert!(
+        crate::model::pack_inputs_for_graph_with_packed_grammar(
+            &mut inputs,
+            &config,
+            &scheduler,
+            &verify_step,
+            &admissions,
+            verify_idx,
+            &[
+                crate::model::PackedGrammarRow { row: 0, mask: &custom_mask },
+                crate::model::PackedGrammarRow { row: 0, mask: &custom_mask },
+            ],
+        )
+        .is_err()
+    );
+    assert!(
+        crate::model::pack_inputs_for_graph_with_packed_grammar(
+            &mut inputs,
+            &config,
+            &scheduler,
+            &verify_step,
+            &admissions,
+            verify_idx,
+            &[crate::model::PackedGrammarRow { row: 2, mask: &custom_mask }],
+        )
+        .is_err()
+    );
+    assert!(
+        crate::model::pack_inputs_for_graph_with_packed_grammar(
+            &mut inputs,
+            &config,
+            &scheduler,
+            &verify_step,
+            &admissions,
+            verify_idx,
+            &[crate::model::PackedGrammarRow { row: 0, mask: &custom_mask[..1] }],
+        )
+        .is_err()
+    );
+    assert!(
+        crate::model::pack_inputs_for_graph_with_packed_grammar(
+            &mut inputs,
+            &config,
+            &scheduler,
+            &verify_step,
+            &admissions,
+            prop_idx,
+            &[crate::model::PackedGrammarRow { row: 0, mask: &custom_mask }],
+        )
+        .is_err()
+    );
+    // Cache was invalidated by errors -> next neutral pack re-uploads BOTH rows.
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &verify_step,
+        &admissions,
+        verify_idx,
+        &[],
+    )
+    .unwrap();
+    let pg_after_err: Vec<_> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "packed_grammar_mask")
+        .collect();
+    assert_eq!(pg_after_err.len(), 2);
+
+    // 4. Explicit `invalidate_mask_caches()` (called when executor submission fails after packing
+    //    succeeded) clears cached neutral rows so the next neutral pack re-uploads both rows.
+    inputs.invalidate_mask_caches();
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &verify_step,
+        &admissions,
+        verify_idx,
+        &[],
+    )
+    .unwrap();
+    let pg_after_invalidate: Vec<_> = inputs
+        .uploads()
+        .into_iter()
+        .filter(|u| u.buffer == "packed_grammar_mask")
+        .collect();
+    assert_eq!(pg_after_invalidate.len(), 2);
+}
+
+#[test]
+fn unbound_split_verify_preserves_2d_grammar_mask_while_bound_split_verify_neutralizes_it() {
+    use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+    use crate::model::contract::{InputIndexing, ValueBinding, ValueSource};
+
+    let mut config = config();
+    config.speculative_widths = (1..=8).collect();
+    config.speculative_token_capacity = 16;
+    let mut manifest = manifest(&config);
+    manifest
+        .graphs
+        .retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+    config
+        .contract
+        .graphs
+        .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+
+    let slots = manifest.request_capacity();
+    let vocab_words = config.contract.vocabulary.div_ceil(32);
+    let mut next_addr = manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(4096);
+    let mut next_host = manifest.input_frame_bytes.next_multiple_of(8);
+    let mut add_buf = |name: &str, dtype: Dtype, shape: Vec<usize>, host: bool| -> Option<InputBinding> {
+        let mut strides = vec![1usize; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+        let nbytes = shape.iter().product::<usize>() * dtype.size();
+        manifest.buffers.push(BufferDescriptor {
+            name: name.into(),
+            address: next_addr,
+            nbytes,
+            dtype,
+            shape,
+            strides,
+        });
+        next_addr = (next_addr + nbytes).next_multiple_of(4096);
+        if host {
+            let offset = next_host.next_multiple_of(dtype.size());
+            next_host = (offset + nbytes).next_multiple_of(8);
+            manifest.input_frame_bytes = next_host;
+            Some(InputBinding {
+                buffer_name: name.into(),
+                host_offset: offset,
+                nbytes,
+            })
+        } else {
+            None
+        }
+    };
+    let prefix_binding = add_buf("speculative_prefix_limits", Dtype::Int32, vec![slots], true).unwrap();
+    let _ = add_buf("proposal_confidence", Dtype::Float32, vec![2, slots, 7], false);
+    let _ = add_buf("packed_grammar_drafts", Dtype::Int32, vec![slots, 7], false);
+    let mask_binding = add_buf("packed_grammar_mask", Dtype::Int32, vec![slots, 8, vocab_words], true).unwrap();
+
+    let template_for = |batch: usize| {
+        let g = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == batch && g.token_capacity == 1)
+            .unwrap()
+            .clone();
+        let sem = config.contract.graph(&g.name).unwrap().clone();
+        (g, sem)
+    };
+    let (tpl1, sem1) = template_for(1);
+    let (tpl2, sem2) = template_for(2);
+    let make_bindings = |tpl: &crate::execution::GraphDescriptor, with_mask: bool| {
+        let mut b: Vec<_> = tpl
+            .input_bindings
+            .iter()
+            .filter(|b| b.buffer_name != "query_lengths")
+            .cloned()
+            .collect();
+        b.push(prefix_binding.clone());
+        if with_mask {
+            b.push(mask_binding.clone());
+        }
+        b
+    };
+    let make_sem = |tpl_sem: &crate::model::contract::GraphContract, name: &str| {
+        let mut s = tpl_sem.clone();
+        s.graph = name.into();
+        s.inputs.retain(|i| i.source != ValueSource::QueryLength);
+        s.inputs.push(ValueBinding {
+            buffer: "speculative_prefix_limits".into(),
+            source: ValueSource::SpeculativePrefixLimit,
+            indexing: InputIndexing::SubmissionRow,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+        s
+    };
+
+    // B=1 ladder binds packed_grammar_mask on verify; B=2 ladder does NOT bind packed_grammar_mask.
+    let prop1_idx = manifest.graphs.len();
+    let mut prop1 = tpl1.clone();
+    prop1.name = "packed-proposal1x8-drafts7".into();
+    prop1.token_capacity = 8;
+    prop1.draft_tokens = 7;
+    prop1.packed_token_capacity = 1;
+    prop1.confidence_width = 7;
+    prop1.input_bindings = make_bindings(&tpl1, false);
+    manifest.graphs.push(prop1);
+    config.contract.graphs.push(make_sem(&sem1, "packed-proposal1x8-drafts7"));
+
+    let verify1_bound_idx = manifest.graphs.len();
+    let mut verify1 = tpl1.clone();
+    verify1.name = "packed-verify1x8-drafts7-tokens8".into();
+    verify1.token_capacity = 8;
+    verify1.draft_tokens = 7;
+    verify1.packed_token_capacity = 8;
+    verify1.confidence_width = 0;
+    verify1.input_bindings = make_bindings(&tpl1, true);
+    manifest.graphs.push(verify1);
+    config.contract.graphs.push(make_sem(&sem1, "packed-verify1x8-drafts7-tokens8"));
+
+    let prop2_unbound_idx = manifest.graphs.len();
+    let mut prop2 = tpl2.clone();
+    prop2.name = "packed-proposal2x8-drafts7".into();
+    prop2.token_capacity = 8;
+    prop2.draft_tokens = 7;
+    prop2.packed_token_capacity = 2;
+    prop2.confidence_width = 7;
+    prop2.input_bindings = make_bindings(&tpl2, false);
+    manifest.graphs.push(prop2);
+    config.contract.graphs.push(make_sem(&sem2, "packed-proposal2x8-drafts7"));
+
+    let verify2_unbound_idx = manifest.graphs.len();
+    let mut verify2 = tpl2.clone();
+    verify2.name = "packed-verify2x8-drafts7-tokens8".into();
+    verify2.token_capacity = 8;
+    verify2.draft_tokens = 7;
+    verify2.packed_token_capacity = 8;
+    verify2.confidence_width = 0;
+    verify2.input_bindings = make_bindings(&tpl2, false);
+    manifest.graphs.push(verify2);
+    config.contract.graphs.push(make_sem(&sem2, "packed-verify2x8-drafts7-tokens8"));
+
+    for (idx, g) in manifest.graphs.iter_mut().enumerate() {
+        g.handle = idx + 1;
+    }
+
+    let mut inputs = Inputs::new(&config, &manifest).unwrap();
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        crate::model::scheduler_capabilities_with_manifest(&config, &manifest).unwrap(),
+    )
+    .unwrap();
+    let handle = scheduler
+        .admit(RequestSpec {
+            prompt_logprobs: false,
+            message_boundaries: Vec::new(),
+            prompt: vec![10u32; 8],
+            conditioning: Vec::new(),
+            max_new_tokens: 16,
+            grammar_constrained: true,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut slot_mask = vec![0i32; vocab_words];
+    slot_mask[0] = 0b1010;
+    let mut admissions: Vec<Option<Admission>> =
+        (0..config.limits.max_active).map(|_| None).collect();
+    admissions[handle.slot as usize] = Some(Admission {
+        prompt_logprobs: false,
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 16,
+        prompt: vec![10u32; 8],
+        data: PromptData {
+            positions: (0..8).map(|i| [i; 3]).collect(),
+            vision_token_indices: vec![-1; 8],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Masked(slot_mask),
+        ignore_eos: true,
+    });
+
+    // 1. Bound B=1 SplitProposal + SplitVerify neutralize 2-D sampling_grammar_mask.
+    let step1 = crate::scheduler::ScheduledStep {
+        draft_tokens: 7,
+        kind: GraphKind::Speculative,
+        batch_capacity: 1,
+        token_capacity: 8,
+        packed_token_capacity: 8,
+        mixed: None,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: handle,
+            start_position: 8,
+            tokens: 8,
+        }],
+        requires_feedback: true,
+    };
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &step1,
+        &admissions,
+        prop1_idx,
+        &[],
+    )
+    .unwrap();
+    let prop1_2d = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "sampling_grammar_mask")
+        .expect("bound ladder SplitProposal must neutralize 2-D sampling_grammar_mask");
+    assert!(prop1_2d.bytes.iter().all(|&b| b == 0xff));
+
+    let row_mask = vec![0x55i32; 8 * vocab_words];
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &step1,
+        &admissions,
+        verify1_bound_idx,
+        &[crate::model::PackedGrammarRow {
+            row: 0,
+            mask: &row_mask,
+        }],
+    )
+    .unwrap();
+    assert!(
+        inputs
+            .uploads()
+            .into_iter()
+            .any(|u| u.buffer == "packed_grammar_mask")
+    );
+
+    // 2. Immediately packing unbound B=2 SplitVerify (while neutral 2-D cache is hot) MUST
+    //    restore the constrained 2-D sampling_grammar_mask instead of leaving it at -1i32.
+    let step2 = crate::scheduler::ScheduledStep {
+        draft_tokens: 7,
+        kind: GraphKind::Speculative,
+        batch_capacity: 2,
+        token_capacity: 8,
+        packed_token_capacity: 8,
+        mixed: None,
+        lanes: vec![crate::scheduler::ScheduledLane {
+            request: handle,
+            start_position: 8,
+            tokens: 1,
+        }],
+        requires_feedback: true,
+    };
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &step2,
+        &admissions,
+        verify2_unbound_idx,
+        &[],
+    )
+    .unwrap();
+    let verify2_2d = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "sampling_grammar_mask")
+        .expect("unbound SplitVerify must restore constrained 2-D sampling_grammar_mask");
+    assert_eq!(
+        i32::from_le_bytes(verify2_2d.bytes[..4].try_into().unwrap()),
+        0b1010,
+        "unbound SplitVerify must upload real constrained 2-D mask, not -1i32"
+    );
+    assert!(
+        inputs
+            .uploads()
+            .into_iter()
+            .all(|u| u.buffer != "packed_grammar_mask")
+    );
+
+    // 3. Unbound B=2 SplitProposal must also preserve constrained 2-D sampling_grammar_mask.
+    crate::model::pack_inputs_for_graph_with_packed_grammar(
+        &mut inputs,
+        &config,
+        &scheduler,
+        &step2,
+        &admissions,
+        prop2_unbound_idx,
+        &[],
+    )
+    .unwrap();
+    let prop2_2d = inputs
+        .uploads()
+        .into_iter()
+        .find(|u| u.buffer == "sampling_grammar_mask")
+        .expect("unbound SplitProposal must upload constrained 2-D sampling_grammar_mask");
+    assert_eq!(
+        i32::from_le_bytes(prop2_2d.bytes[..4].try_into().unwrap()),
+        0b1010
+    );
+}

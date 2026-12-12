@@ -237,6 +237,7 @@ pub(super) struct Metrics {
     replay_readiness_wait_ns: AtomicU64,
     replay_readiness_samples: AtomicU64,
     launches: [AtomicU64; 9],
+    graph_gpu_ns: [AtomicU64; 9],
     sampling_launches: [AtomicU64; 5],
     speculative: Vec<Vec<RoundMetrics>>,
     draft_sources: Vec<[AtomicU64; 2]>,
@@ -326,12 +327,29 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
+    #[cfg(test)]
     pub fn new(total_pages: u32, page_tokens: usize, decode_weight_bytes: u64, token_capacity: usize) -> Self {
+        Self::with_request_capacity(
+            total_pages,
+            page_tokens,
+            decode_weight_bytes,
+            token_capacity,
+            crate::execution::REQUEST_LANES,
+        )
+    }
+
+    pub fn with_request_capacity(
+        total_pages: u32,
+        page_tokens: usize,
+        decode_weight_bytes: u64,
+        token_capacity: usize,
+        request_capacity: usize,
+    ) -> Self {
         Self {
             total_pages: total_pages as u64,
             page_tokens: page_tokens as u64,
             decode_weight_bytes,
-            speculative: (0..=crate::execution::REQUEST_LANES)
+            speculative: (0..=request_capacity)
                 .map(|_| (0..token_capacity).map(|_| RoundMetrics::default()).collect())
                 .collect(),
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
@@ -401,6 +419,32 @@ impl Metrics {
         snapshot
     }
 
+    const GRAPH_KIND_LABELS: [&'static str; 9] = [
+        "init",
+        "restore",
+        "resume",
+        "prefill",
+        "decode",
+        "vision",
+        "snapshot",
+        "speculative",
+        "mixed",
+    ];
+
+    fn graph_kind_index(kind: GraphKind) -> usize {
+        match kind {
+            GraphKind::Init => 0,
+            GraphKind::Restore => 1,
+            GraphKind::Resume => 2,
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => 3,
+            GraphKind::Decode => 4,
+            GraphKind::Vision => 5,
+            GraphKind::Snapshot => 6,
+            GraphKind::Speculative => 7,
+            GraphKind::Mixed => 8,
+        }
+    }
+
     pub fn replay_completed(&self, completed_at_ns: u64, timing: crate::execution::ExecutionTiming, prefill: u64) {
         let raw = timing.gpu_ns.into_iter().flatten().max().unwrap_or(0);
         self.replay_gpu_ns.fetch_add(raw, Ordering::Relaxed);
@@ -413,18 +457,20 @@ impl Metrics {
         }
     }
 
+    pub fn replay_completed_for_kind(
+        &self,
+        kind: GraphKind,
+        completed_at_ns: u64,
+        timing: crate::execution::ExecutionTiming,
+        prefill: u64,
+    ) {
+        let raw = timing.gpu_ns.into_iter().flatten().max().unwrap_or(0);
+        self.graph_gpu_ns[Self::graph_kind_index(kind)].fetch_add(raw, Ordering::Relaxed);
+        self.replay_completed(completed_at_ns, timing, prefill);
+    }
+
     pub fn launched(&self, kind: GraphKind) {
-        let index = match kind {
-            GraphKind::Init => 0,
-            GraphKind::Restore => 1,
-            GraphKind::Resume => 2,
-            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => 3,
-            GraphKind::Decode => 4,
-            GraphKind::Vision => 5,
-            GraphKind::Snapshot => 6,
-            GraphKind::Speculative => 7,
-            GraphKind::Mixed => 8,
-        };
+        let index = Self::graph_kind_index(kind);
         self.launches[index].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {
             GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => 0,
@@ -1283,24 +1329,19 @@ impl Metrics {
             self.cache_misses.load(Ordering::Relaxed),
         );
         text.push_str("# HELP flare_graph_launches_total Successful native CUDA graph submissions.\n# TYPE flare_graph_launches_total counter\n");
-        for (kind, count) in [
-            "init",
-            "restore",
-            "resume",
-            "prefill",
-            "decode",
-            "vision",
-            "snapshot",
-            "speculative",
-            "mixed",
-        ]
-        .into_iter()
-        .zip(&self.launches)
-        {
+        for (kind, count) in Self::GRAPH_KIND_LABELS.into_iter().zip(&self.launches) {
             let _ = writeln!(
                 text,
                 "flare_graph_launches_total{{kind=\"{kind}\"}} {}",
                 count.load(Ordering::Relaxed)
+            );
+        }
+        text.push_str("# HELP flare_graph_gpu_nanoseconds_total Sum of maximum rank-local CUDA durations of completed graphs by kind, including readiness waits.\n# TYPE flare_graph_gpu_nanoseconds_total counter\n");
+        for (kind, nanos) in Self::GRAPH_KIND_LABELS.into_iter().zip(&self.graph_gpu_ns) {
+            let _ = writeln!(
+                text,
+                "flare_graph_gpu_nanoseconds_total{{kind=\"{kind}\"}} {}",
+                nanos.load(Ordering::Relaxed)
             );
         }
         for (name, help, value) in [
@@ -1766,6 +1807,38 @@ mod tests {
         assert!(text.contains("flare_replay_gpu_nanoseconds_total 20000\n"));
         assert!(text.contains("flare_replay_readiness_wait_nanoseconds_total 2000\n"));
         assert!(text.contains("flare_replay_readiness_samples_total 1\n"));
+    }
+
+    #[test]
+    fn graph_gpu_nanoseconds_by_kind_sum_to_replay_gpu_total() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let timing = |ns: u64| {
+            let mut t = crate::execution::ExecutionTiming::default();
+            t.gpu_ns[0] = Some(ns);
+            t
+        };
+        metrics.replay_completed_for_kind(GraphKind::Prefill, 0, timing(1_000), 128);
+        metrics.replay_completed_for_kind(GraphKind::TerminalPrefill, 0, timing(2_500), 64);
+        metrics.replay_completed_for_kind(GraphKind::Snapshot, 0, timing(400), 0);
+        metrics.replay_completed_for_kind(GraphKind::Restore, 0, timing(600), 0);
+        metrics.replay_completed_for_kind(GraphKind::Resume, 0, timing(300), 0);
+        metrics.replay_completed_for_kind(GraphKind::Speculative, 0, timing(5_200), 0);
+
+        let text = metrics.render();
+        assert!(text.contains("flare_replay_gpu_nanoseconds_total 10000\n"));
+        for line in [
+            "flare_graph_gpu_nanoseconds_total{kind=\"init\"} 0",
+            "flare_graph_gpu_nanoseconds_total{kind=\"restore\"} 600",
+            "flare_graph_gpu_nanoseconds_total{kind=\"resume\"} 300",
+            "flare_graph_gpu_nanoseconds_total{kind=\"prefill\"} 3500",
+            "flare_graph_gpu_nanoseconds_total{kind=\"decode\"} 0",
+            "flare_graph_gpu_nanoseconds_total{kind=\"vision\"} 0",
+            "flare_graph_gpu_nanoseconds_total{kind=\"snapshot\"} 400",
+            "flare_graph_gpu_nanoseconds_total{kind=\"speculative\"} 5200",
+            "flare_graph_gpu_nanoseconds_total{kind=\"mixed\"} 0",
+        ] {
+            assert!(text.lines().any(|value| value == line), "missing {line}");
+        }
     }
 
     #[test]

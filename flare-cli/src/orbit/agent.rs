@@ -493,6 +493,7 @@ pub struct VerifiedCoreMeta {
     pub model_id: String,
     pub hardware: String,
     pub tensor_parallel: u32,
+    pub dp_ep: bool,
     pub envelope: [u8; 32],
 }
 
@@ -585,10 +586,12 @@ fn verify_core(
     }
     core.verify_stored_data().map_err(|e| e.to_string())?;
     let identity = core.identity().map_err(|e| e.to_string())?;
+    let dp_ep = core.parallelism().map_err(|e| e.to_string())?.is_dp_ep();
     Ok(Some(VerifiedCoreMeta {
         model_id: identity.model,
         hardware: identity.hardware,
         tensor_parallel: identity.tensor_parallel,
+        dp_ep,
         envelope,
     }))
 }
@@ -699,7 +702,7 @@ fn parse_rank_selector(selector: &str) -> Option<(&str, usize)> {
 }
 
 /// Build a valid `helios::core::cache` entry ID (`1..=128` chars in `[A-Za-z0-9._+-]`).
-fn orbit_entry_id(platform: &str, tensor_parallel: u32, directory: &str) -> String {
+fn orbit_entry_id(platform: &str, tensor_parallel: u32, dp_ep: bool, directory: &str) -> String {
     let sanitized: String = directory
         .chars()
         .map(|c| {
@@ -711,7 +714,9 @@ fn orbit_entry_id(platform: &str, tensor_parallel: u32, directory: &str) -> Stri
         })
         .collect();
     let trimmed = sanitized.trim_start_matches('.');
-    let raw = if !platform.is_empty() && tensor_parallel > 0 {
+    let raw = if !platform.is_empty() && dp_ep && tensor_parallel >= 2 {
+        format!("{platform}-dp{tensor_parallel}ep{tensor_parallel}-{trimmed}")
+    } else if !platform.is_empty() && tensor_parallel > 0 {
         format!("{platform}-tp{tensor_parallel}-{trimmed}")
     } else if !trimmed.is_empty() {
         format!("orbit-{trimmed}")
@@ -954,7 +959,7 @@ impl Agent {
         verified_meta: Option<VerifiedCoreMeta>,
     ) -> Result<CacheEntry, Failure> {
         let root = self.core_root()?;
-        let (model_key, platform, tensor_parallel, envelope, real_core) =
+        let (model_key, platform, tensor_parallel, dp_ep, envelope, real_core) =
             if let Some(verified) = verified_meta {
                 let key = helios_cache::model_key(&verified.model_id)
                     .unwrap_or_else(|_| "orbit".to_owned());
@@ -962,6 +967,7 @@ impl Agent {
                     key,
                     verified.hardware,
                     verified.tensor_parallel,
+                    verified.dp_ep,
                     verified.envelope,
                     true,
                 )
@@ -980,12 +986,13 @@ impl Agent {
                         .core
                         .tensor_parallel
                         .unwrap_or(grant.members.len() as u32),
+                    false,
                     grant.core.envelope_digest,
                     false,
                 )
             };
 
-        let base_id = orbit_entry_id(&platform, tensor_parallel, directory);
+        let base_id = orbit_entry_id(&platform, tensor_parallel, dp_ep, directory);
         let staging = match root.stage_named(&model_key, &base_id) {
             Ok(staging) => staging,
             Err(_) => {
@@ -5883,6 +5890,33 @@ exit 0
         );
         assert!(pinned_args.contains("--tensor-parallel 2"), "{pinned_args}");
         assert!(pinned_args.contains("--max-concurrency 8"), "{pinned_args}");
+    }
+
+    #[test]
+    fn orbit_entry_id_and_verify_core_distinguish_dp_ep_from_tp() {
+        assert_eq!(
+            orbit_entry_id("gb202", 4, true, "202612091200"),
+            "gb202-dp4ep4-202612091200"
+        );
+        assert_eq!(
+            orbit_entry_id("gb202", 4, false, "202612091200"),
+            "gb202-tp4-202612091200"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let (dp_core, _, dp_pub, _) =
+            crate::hub::tests::signed_dp_ep_payload_fixture(temp.path(), 4);
+        let dp_meta = verify_core(&dp_core, None, None, None, None, &dp_pub)
+            .unwrap()
+            .expect("verified metadata");
+        assert!(dp_meta.dp_ep);
+        assert_eq!(dp_meta.hardware, "gb202");
+        assert_eq!(dp_meta.tensor_parallel, 4);
+
+        let (tp_core, _, tp_pub, _) = crate::hub::tests::signed_payload_fixture(temp.path());
+        let tp_meta = verify_core(&tp_core, None, None, None, None, &tp_pub)
+            .unwrap()
+            .expect("verified metadata");
+        assert!(!tp_meta.dp_ep);
     }
 
     #[test]

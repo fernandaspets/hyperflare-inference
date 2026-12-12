@@ -24,8 +24,13 @@ in subsequent turns.
   `owned_by: "local"`, `max_model_len` is effective prompt+output limit,
   `allow_logprobs` reflects prepared logprob outputs; slashes supported on
   `{model}`; unknown names return HTTP 404 `model_not_found`). The `flare`
-  sub-object exposes `vocab_size`, `max_top_logprobs`, `max_concurrency`,
-  `prefill_chunk_size`, `default_max_tokens`, `sampling_defaults`,
+  sub-object exposes `vocab_size`, `max_top_logprobs`, `max_concurrency`
+  (effective per-model concurrency `max_active` on TP / single-GPU cores; on
+  DP-EP cores, total fleet slots `max_active * world_size`), optional
+  `max_concurrency_per_rank` (emitted only on DP-EP cores for the per-rank cap
+  `max_active` under the native in-process DP-EP serving runtime dispatched from
+  `ModelRuntime::start_retaining_drain`; four-rank DP-EP live serving is not yet
+  qualified on hardware, see [same-process-tp.md](same-process-tp.md)), `prefill_chunk_size`, `default_max_tokens`, `sampling_defaults`,
   `sampling_ranges`, `thinking_token_budget`, `core_parameters`, image budgets,
   and modalities (`helios/src/server/models.rs`). Generation requests always
   run on the loaded model and echo its advertised `id`.

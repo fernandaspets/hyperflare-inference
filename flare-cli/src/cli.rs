@@ -1166,6 +1166,15 @@ pub struct ServingOptions {
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     pub max_concurrency: Option<NonZeroUsize>,
 
+    /// Maximum simultaneous requests per DP-EP rank (fleet slots = N * world_size; requires a DP-EP core).
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with = "max_concurrency",
+        help_heading = "Serving options"
+    )]
+    pub max_concurrency_per_rank: Option<NonZeroUsize>,
+
     /// Storage for auxiliary embedding tables (PLE/Engram) [default: disk].
     #[arg(long, value_name = "MODE", help_heading = "Serving options",
         value_parser = PossibleValuesParser::new(["disk", "ram"])
@@ -1409,6 +1418,9 @@ impl ServingOptions {
         if let Some(n) = self.max_concurrency {
             options.extend(["--max-concurrency".into(), n.to_string()]);
         }
+        if let Some(n) = self.max_concurrency_per_rank {
+            options.extend(["--max-concurrency-per-rank".into(), n.to_string()]);
+        }
         if let Some(n) = self.mtp_draft_tokens {
             options.extend(["--mtp-draft-tokens".into(), n.to_string()]);
         }
@@ -1511,7 +1523,10 @@ impl ServingOptions {
             },
             no_embedding_table_prefetch: self.no_embedding_table_prefetch,
             embedding_table_workers: self.embedding_table_workers,
-            max_concurrency: self.max_concurrency.map(NonZeroUsize::get),
+            max_concurrency: self
+                .max_concurrency_per_rank
+                .or(self.max_concurrency)
+                .map(NonZeroUsize::get),
             mtp_draft_tokens: self.mtp_draft_tokens,
             mtp_verification_token_budget: self
                 .mtp_verification_token_budget

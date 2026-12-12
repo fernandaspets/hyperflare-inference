@@ -8,9 +8,9 @@ from fractions import Fraction
 import heapq
 from math import isqrt
 
-MAX_CONCURRENCY = 64
+MAX_CONCURRENCY = 512
 DEFAULT_COMPLETION_TOKEN_CAPACITY = 8
-BATCH_CAPACITIES = (1, 2, 4, 6, 8, 16, 32, 64)
+BATCH_CAPACITIES = (1, 2, 4, 6, 8, 16, 32, 64, 128, 256, 512)
 
 
 def sparse_speculative_widths(draft_tokens: int) -> tuple[int, ...]:

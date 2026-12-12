@@ -33,7 +33,10 @@ use helios_core::{
         reader::{self, Metadata},
         schema::{self, Catalog, RankPayloadUse, wire as pwire},
     },
-    runtime_core::{Publisher, compatible_for_combine, resolve_preparation, wire as runtime},
+    runtime_core::{
+        Publisher, compatible_for_combine, parallelism_compatible_for_combine,
+        parallelism_from_preparation, resolve_preparation, wire as runtime,
+    },
 };
 use ring::{
     digest::{Context as Sha256Context, SHA256},
@@ -1196,9 +1199,18 @@ fn deployment_preparation_compatible(
     a: &pwire::DeploymentBody,
     b: &pwire::DeploymentBody,
 ) -> Result<bool> {
-    let a = resolve_preparation(a.preparation.as_ref(), a.rebuild.as_ref())?;
-    let b = resolve_preparation(b.preparation.as_ref(), b.rebuild.as_ref())?;
-    Ok(compatible_for_combine(a.as_deref(), b.as_deref()))
+    let a_prep = resolve_preparation(a.preparation.as_ref(), a.rebuild.as_ref())?;
+    let b_prep = resolve_preparation(b.preparation.as_ref(), b.rebuild.as_ref())?;
+    let world_a = schema::effective_tensor_parallel(a)
+        .map(|w| w as usize)
+        .unwrap_or(a.ranks.len());
+    let world_b = schema::effective_tensor_parallel(b)
+        .map(|w| w as usize)
+        .unwrap_or(b.ranks.len());
+    let pa = parallelism_from_preparation(a_prep.as_deref(), world_a)?;
+    let pb = parallelism_from_preparation(b_prep.as_deref(), world_b)?;
+    Ok(compatible_for_combine(a_prep.as_deref(), b_prep.as_deref())
+        && parallelism_compatible_for_combine(pa, pb))
 }
 
 fn format_divergence_entries(per_dep_rank: &BTreeMap<(String, u32), String>) -> Vec<(String, String)> {
@@ -1221,18 +1233,23 @@ fn format_divergence_entries(per_dep_rank: &BTreeMap<(String, u32), String>) -> 
     pairs.into_iter().collect()
 }
 
+fn is_layout_weight_path(relative: &str) -> bool {
+    relative.starts_with("weights/tp") || relative.starts_with("weights/dp")
+}
+
 fn non_atom_path_priority(relative: &str) -> (u8, usize, String) {
+    let is_layout_weight = is_layout_weight_path(relative);
     let tier = if relative.starts_with("weights/shared/") {
         0
     } else if relative.starts_with("weights/shard-") {
         1
     } else if relative.starts_with("weights/")
-        && !relative.starts_with("weights/tp")
+        && !is_layout_weight
         && !relative.starts_with("weights/tuned/")
         && !relative.starts_with("weights/atoms/")
     {
         2
-    } else if relative.starts_with("weights/tp") {
+    } else if is_layout_weight {
         3
     } else if relative.starts_with("deployments/") {
         4
@@ -2597,7 +2614,7 @@ fn assemble_lcm_deployments_with_options(
             shared_bytes = shared_bytes.saturating_add(payload.nbytes);
         } else if payload.relative.starts_with("weights/shard-") {
             shard_bytes = shard_bytes.saturating_add(payload.nbytes);
-        } else if payload.relative.starts_with("weights/tp")
+        } else if is_layout_weight_path(&payload.relative)
             || payload.relative.starts_with("weights/tuned/")
         {
             per_tp_bytes = per_tp_bytes.saturating_add(payload.nbytes);
@@ -5312,5 +5329,186 @@ mod tests {
         .to_string();
         assert!(err.contains("no remaining deployments after exclusions"), "{err}");
         assert!(!empty_out.exists());
+    }
+
+    #[test]
+    fn dp_ep_non_atom_weights_share_tier_3_and_reject_mixed_combine() {
+        assert_eq!(
+            super::non_atom_path_priority("weights/tp4/rank-0/w.safetensors").0,
+            3
+        );
+        assert_eq!(
+            super::non_atom_path_priority("weights/dp4ep4/rank-0/w.safetensors").0,
+            3
+        );
+        assert_eq!(
+            super::non_atom_path_priority("weights/canonical/w.safetensors").0,
+            2
+        );
+        let body = |tp: u32, dp_ep: bool| pwire::DeploymentBody {
+            tensor_parallel: tp,
+            preparation: Some(runtime::PreparationManifest {
+                version: helios_core::runtime_core::PREPARATION_MANIFEST_VERSION,
+                recipe: "moe".into(),
+                checkpoint_repository: "owner/model".into(),
+                checkpoint_revision: "rev".into(),
+                parameters: if dp_ep {
+                    vec![runtime::PreparationParameter {
+                        key: "dp_ep".into(),
+                        scope: runtime::PreparationParameterScope::Deployment as i32,
+                        value: Some(runtime::PreparationValue {
+                            value: Some(runtime::preparation_value::Value::BoolValue(true)),
+                        }),
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!super::deployment_preparation_compatible(&body(4, false), &body(4, true)).unwrap());
+        assert!(!super::deployment_preparation_compatible(&body(2, true), &body(4, true)).unwrap());
+        assert!(super::deployment_preparation_compatible(&body(4, true), &body(4, true)).unwrap());
+        assert!(super::deployment_preparation_compatible(&body(2, false), &body(4, false)).unwrap());
+    }
+
+    #[test]
+    fn assemble_lcm_deployments_counts_dp_ep_weights_in_per_tp_bytes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (publisher, pub_info) = test_publisher();
+        let src_dir = scratch.path().join("src-dp2");
+        let out_dir = scratch.path().join("out-dp2");
+        fs::create_dir_all(&src_dir).unwrap();
+        let graph_path = scratch.path().join("dp2-graph.bin");
+        fs::write(&graph_path, b"synthetic-graph-bytes").unwrap();
+        let mut publish_ranks = Vec::new();
+        for rank_idx in 0..2u32 {
+            let weight_bytes = vec![0xA0u8 + rank_idx as u8; 64];
+            let weight_path = scratch.path().join(format!("dp2-rank-{rank_idx}.bin"));
+            fs::write(&weight_path, &weight_bytes).unwrap();
+            let weight_id = PayloadId::of(&weight_bytes);
+            publish_ranks.push(PublishRank {
+                body: pwire::RankBody {
+                    rank: rank_idx,
+                    deployment_id: "sm120-dp2ep2".into(),
+                    context: Some(Default::default()),
+                    allocations: vec![pwire::Allocation {
+                        name: "weights".into(),
+                        nbytes: weight_bytes.len() as u64,
+                        alignment: 256,
+                        ..Default::default()
+                    }],
+                    initializers: vec![pwire::Initializer {
+                        allocation: "weights".into(),
+                        destination_offset: 0,
+                        source: Some(pwire::PayloadUse {
+                            slice: Some(pwire::PayloadSlice {
+                                payload_id: weight_id.as_bytes().to_vec(),
+                                offset: 0,
+                                nbytes: weight_bytes.len() as u64,
+                            }),
+                            role: pwire::PayloadRole::Weights as i32,
+                        }),
+                    }],
+                    graphs: vec![pwire::Graph {
+                        name: "decode".into(),
+                        resource: 0,
+                        node_count: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                payloads: vec![PublishPayload {
+                    role: pwire::PayloadRole::Weights,
+                    relative: format!("weights/dp2ep2/rank-{rank_idx}/layer-000.safetensors"),
+                    source: payload_export::pin_file(&weight_path, weight_bytes.len() as u64)
+                        .unwrap()
+                        .into(),
+                    id: weight_id,
+                    tensor: None,
+                }],
+                resources: vec![PublishResource {
+                    kind: pwire::ExecutableKind::Graph,
+                    path: graph_path.clone(),
+                    nbytes: 21,
+                }],
+            });
+        }
+        let runtime_contract = runtime::ServingContract {
+            model_id: "t/model".into(),
+            identity: "t/model".into(),
+            max_sequence_tokens: 8,
+            prefill_chunk_size: 1,
+            pages: 1,
+            state_rows: 1,
+            page_tokens: 1,
+            model_contract: Some(runtime::ModelContract {
+                vocabulary: 8,
+                graphs: vec![runtime::GraphContract {
+                    graph: "decode".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let pub_req = PublishRequest {
+            core: pwire::CoreBody {
+                model_identity: "t/model".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(runtime::FrontendSettings::default()),
+                sampling_defaults: Some(runtime::DefaultSamplingParameters::default()),
+                publisher: Some(pwire::PublisherMetadata {
+                    namespace: "t".into(),
+                    official_source: "https://huggingface.co/t/model".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                body: pwire::DeploymentBody {
+                    deployment_id: "sm120-dp2ep2".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 2,
+                    contract: Some(runtime_contract),
+                    preparation: Some(runtime::PreparationManifest {
+                        version: helios_core::runtime_core::PREPARATION_MANIFEST_VERSION,
+                        recipe: "moe".into(),
+                        checkpoint_repository: "t/model".into(),
+                        checkpoint_revision: "rev".into(),
+                        parameters: vec![runtime::PreparationParameter {
+                            key: "dp_ep".into(),
+                            scope: runtime::PreparationParameterScope::Deployment as i32,
+                            value: Some(runtime::PreparationValue {
+                                value: Some(runtime::preparation_value::Value::BoolValue(true)),
+                            }),
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ranks: publish_ranks,
+                payloads: vec![],
+            }],
+            core_id: [33; 32],
+            public_key: publisher.public_key().try_into().unwrap(),
+            accepted: "t".into(),
+            no_weights: false,
+        };
+        payload_export::publish(&pub_req, publisher.signing_key(), Destination::Directory(&src_dir))
+            .unwrap();
+        let report = assemble_lcm_deployments(&LcmAssembleRequest {
+            sources: &[src_dir],
+            output: &out_dir,
+            publishers: std::slice::from_ref(&pub_info),
+            accepted: "t",
+            target_accepted: "t",
+            key: publisher.signing_key(),
+            fail_on_divergence: false,
+        })
+        .unwrap();
+        assert_eq!(report.per_tp_bytes, 128);
     }
 }

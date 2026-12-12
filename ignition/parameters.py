@@ -1457,7 +1457,7 @@ class RecipeParameters(ParameterGroup):
     reserve_bytes: int = param(0, cli=False, value_type=int, scope=ParameterScope.DEPLOYMENT, in_dict=False)
 
     # Recipe domain constraint (never a CLI flag or manifest entry).
-    max_concurrency_limit: int = 64
+    max_concurrency_limit: int = 512
 
     # Optional Helios GraphOperation ABI groups (None = capability absent on this recipe).
     speculation: SpeculationParameters | None = None

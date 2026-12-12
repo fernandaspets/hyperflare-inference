@@ -39,6 +39,8 @@ type HostUnregister = unsafe extern "C" fn(Handle) -> c_int;
 #[cfg(feature = "runtime-core")]
 type DeviceUuid = unsafe extern "C" fn(*mut [u8; 16], c_int) -> c_int;
 type DeviceAttribute = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
+#[cfg(target_os = "linux")]
+type DevicePciBusId = unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int;
 type AddressReserve = unsafe extern "C" fn(*mut u64, usize, usize, u64, u64) -> c_int;
 type AddressFree = unsafe extern "C" fn(u64, usize) -> c_int;
 type MemoryCreate =
@@ -147,6 +149,15 @@ const HOST_REGISTER_PORTABLE: c_uint = 0x1;
 /// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: 1 when the GPU shares host memory and SoC power.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const ATTRIBUTE_INTEGRATED: c_int = 18;
+/// `CU_DEVICE_ATTRIBUTE_PCI_BUS_ID`: PCI bus ID of the device.
+#[cfg(target_os = "linux")]
+const ATTRIBUTE_PCI_BUS_ID: c_int = 33;
+/// `CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID`: PCI device ID of the device.
+#[cfg(target_os = "linux")]
+const ATTRIBUTE_PCI_DEVICE_ID: c_int = 34;
+/// `CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID`: PCI domain ID of the device.
+#[cfg(target_os = "linux")]
+const ATTRIBUTE_PCI_DOMAIN_ID: c_int = 50;
 /// `CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID`: the host NUMA node closest to the device, or -1.
 const ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
 /// `CU_MEM_ALLOCATION_TYPE_PINNED`.
@@ -202,6 +213,8 @@ struct Driver {
     host_register: HostRegister,
     host_unregister: HostUnregister,
     device_attribute: DeviceAttribute,
+    #[cfg(target_os = "linux")]
+    device_pci_bus_id: Option<DevicePciBusId>,
     #[cfg(feature = "runtime-core")]
     device_uuid: DeviceUuid,
     event_synchronize: StreamOperation,
@@ -286,6 +299,11 @@ impl Driver {
                 host_register: symbol!("cuMemHostRegister_v2"),
                 host_unregister: symbol!("cuMemHostUnregister"),
                 device_attribute: symbol!("cuDeviceGetAttribute"),
+                #[cfg(target_os = "linux")]
+                device_pci_bus_id: library
+                    .get::<DevicePciBusId>(b"cuDeviceGetPCIBusId\0")
+                    .ok()
+                    .map(|f| *f),
                 #[cfg(feature = "runtime-core")]
                 device_uuid: symbol!("cuDeviceGetUuid"),
                 event_synchronize: symbol!("cuEventSynchronize"),
@@ -398,6 +416,56 @@ pub(crate) fn device_uuid(device: i32) -> Result<[u8; 16]> {
         (driver.device_uuid)(&mut uuid, device)
     })?;
     Ok(uuid)
+}
+
+/// Best-effort host NUMA node closest to `device`, returning `None` when the
+/// driver or kernel does not report NUMA locality.
+#[cfg(target_os = "linux")]
+pub(crate) fn device_host_numa_id(device: i32) -> Option<u32> {
+    let driver = Driver::load().ok()?;
+    let mut node: c_int = -1;
+    // SAFETY: `node` is a valid output integer for `cuDeviceGetAttribute`.
+    if unsafe { (driver.device_attribute)(&mut node, ATTRIBUTE_HOST_NUMA_ID, device) } == 0
+        && node >= 0
+    {
+        return Some(node as u32);
+    }
+    if let Some(get_bus_id) = driver.device_pci_bus_id {
+        let mut buf = [0 as c_char; 64];
+        // SAFETY: `buf` is a writable 64-byte buffer for `cuDeviceGetPCIBusId`.
+        if unsafe { get_bus_id(buf.as_mut_ptr(), buf.len() as c_int, device) } == 0 {
+            let bus_id = unsafe { CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .trim()
+                .to_ascii_lowercase();
+            if !bus_id.is_empty()
+                && let Ok(text) =
+                    std::fs::read_to_string(format!("/sys/bus/pci/devices/{bus_id}/numa_node"))
+                && let Ok(parsed) = text.trim().parse::<i32>()
+                && parsed >= 0
+            {
+                return Some(parsed as u32);
+            }
+        }
+    }
+    let (mut domain, mut bus, mut dev): (c_int, c_int, c_int) = (0, 0, 0);
+    // SAFETY: Each integer is a valid output pointer for `cuDeviceGetAttribute`.
+    let pci_ok = unsafe {
+        (driver.device_attribute)(&mut domain, ATTRIBUTE_PCI_DOMAIN_ID, device) == 0
+            && (driver.device_attribute)(&mut bus, ATTRIBUTE_PCI_BUS_ID, device) == 0
+            && (driver.device_attribute)(&mut dev, ATTRIBUTE_PCI_DEVICE_ID, device) == 0
+    };
+    if !pci_ok || domain < 0 || bus < 0 || dev < 0 {
+        return None;
+    }
+    let path = format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{dev:02x}.0/numa_node");
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|&n| n >= 0)
+        .map(|n| n as u32)
 }
 
 /// Page-locked registration of process memory, released on drop.

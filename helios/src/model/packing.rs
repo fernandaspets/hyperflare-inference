@@ -8,13 +8,59 @@
 
 use crate::{
     Result,
-    execution::{Dtype, ExecutionManifest, GraphKind, REQUEST_LANES, Upload},
-    model::{
-        InputStep, ModelConfig,
-        contract::*,
-        inputs::{UploadBatch, append_pages},
+    execution::{
+        Dtype, ExecutionManifest, GraphKind, OwnedUpload, PackedGrammarLayout, SpeculativeRole,
+        Upload,
     },
+    model::{
+        Admission, InputStep, ModelConfig,
+        contract::*,
+        inputs::{UploadBatch, append_pages, validate_step_samples},
+    },
+    scheduler::{RequestScheduler, ScheduledStep},
 };
+
+/// Conservative per-request query-length ceiling for packed prefill cores exported before
+/// separate per-request `token_capacity` declarations, which declare
+/// `token_capacity == packed_token_capacity` alongside neutral vision metadata bindings while
+/// compiling a device-side per-lane ceiling of at least `min(packed_token_capacity, 1024)`.
+pub(crate) const LEGACY_PACKED_PREFILL_MAX_QUERY_TOKENS: usize = 1024;
+
+pub(crate) fn is_vision_metadata_source(source: ValueSource) -> bool {
+    matches!(
+        source,
+        ValueSource::ImageFeatureSlot
+            | ValueSource::ImageFeatureIndex
+            | ValueSource::ImageLeftContext
+            | ValueSource::ImageRightContext
+    )
+}
+
+pub(crate) fn has_neutral_vision_metadata_bindings(semantics: &GraphContract) -> bool {
+    semantics
+        .inputs
+        .iter()
+        .any(|binding| is_vision_metadata_source(binding.source))
+}
+
+pub(crate) fn effective_packed_prefill_query_limit(
+    kind: GraphKind,
+    batch_capacity: usize,
+    token_capacity: usize,
+    packed_token_capacity: usize,
+    semantics: &GraphContract,
+) -> usize {
+    if matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+        && batch_capacity >= 2
+        && packed_token_capacity != 0
+        && token_capacity == packed_token_capacity
+        && has_neutral_vision_metadata_bindings(semantics)
+    {
+        token_capacity.min(LEGACY_PACKED_PREFILL_MAX_QUERY_TOKENS)
+    } else {
+        token_capacity
+    }
+}
 
 struct BoundInput {
     binding: ValueBinding,
@@ -30,22 +76,92 @@ struct BoundGraph {
     semantics: GraphContract,
     inputs: Vec<BoundInput>,
     kind: GraphKind,
+    role: Option<SpeculativeRole>,
+    binds_packed_grammar_mask: bool,
+    binds_logprob_requested: bool,
+    binds_logprob_counts: bool,
+    binds_logprob_token_ids: bool,
+    neutralizes_slot_grammar: bool,
     batch: usize,
     tokens: usize,
     packed_tokens: usize,
+    packed_prefill_query_limit: usize,
     prefill: usize,
+}
+
+impl BoundGraph {
+    fn matches_step(&self, step: &crate::scheduler::ScheduledStep, explicit: bool) -> bool {
+        if self.role == Some(SpeculativeRole::SplitProposal) {
+            return explicit
+                && self.kind == step.kind
+                && self.drafts == step.draft_tokens
+                && self.batch == step.batch_capacity
+                && self.tokens == step.token_capacity
+                && self.prefill == step.prefill_capacity()
+                && step.packed_token_capacity >= self.batch;
+        }
+        self.kind == step.kind
+            && self.drafts == step.draft_tokens
+            && self.batch == step.batch_capacity
+            && self.tokens == step.token_capacity
+            && self.packed_tokens == step.packed_token_capacity
+            && self.prefill == step.prefill_capacity()
+    }
 }
 
 pub struct BoundContract {
     graphs: Vec<BoundGraph>,
+    packed_grammar: Option<PackedGrammarLayout>,
+}
+
+impl BoundContract {
+    fn resolve_graph(
+        &self,
+        graph_index: Option<usize>,
+        step: &crate::scheduler::ScheduledStep,
+        missing: &str,
+    ) -> Result<&BoundGraph> {
+        if let Some(index) = graph_index {
+            let graph = self.graphs.get(index).ok_or("graph index out of range")?;
+            if !graph.matches_step(step, true) {
+                return Err(format!(
+                    "graph index {index} ({}) does not match submitted step geometry",
+                    graph.semantics.graph
+                )
+                .into());
+            }
+            return Ok(graph);
+        }
+        let mut matches = self.graphs.iter().filter(|g| g.matches_step(step, false));
+        let graph = matches.next().ok_or(missing)?;
+        if matches.next().is_some() {
+            return Err("ambiguous equal-shape graph contract requires explicit graph_index".into());
+        }
+        Ok(graph)
+    }
+}
+
+/// Per-position vocabulary bitmask words for one active submission row of a split
+/// verification graph that binds `packed_grammar_mask`.
+#[derive(Clone, Copy, Debug)]
+pub struct PackedGrammarRow<'a> {
+    pub row: usize,
+    pub mask: &'a [i32],
 }
 
 pub struct Inputs {
     contract: BoundContract,
     staging: UploadBatch,
-    pages: Vec<[(u64, usize); REQUEST_LANES]>,
+    pages: Vec<Vec<(u64, usize)>>,
+    lookahead: Vec<(usize, usize)>,
+    samples: Vec<i32>,
     /// Grammar-mask byte ranges (buffer, offset, length) that already hold an unconstrained mask.
     unconstrained_masks: Vec<(String, usize, usize)>,
+    /// Rows of `packed_grammar_mask` known to hold neutral all-ones (`0xff`) on device.
+    packed_grammar_neutral: Vec<bool>,
+    packed_grammar_written: Vec<bool>,
+    /// Cached static zero-live uploads per graph index, keyed by request capacity.
+    zero_live_templates: Vec<Option<(usize, Vec<OwnedUpload>)>>,
     integers: Vec<i64>,
     core_parameters: Vec<f32>,
     values: Vec<i64>,
@@ -112,7 +228,7 @@ impl Inputs {
                             LiveRows | PrefillRow => binding.indexing == Scalar,
                             ImageFeatureSlot => binding.indexing == Scalar && elements == 1
                                 && (matches!(graph.kind, GraphKind::Vision | GraphKind::Mixed)
-                                    || (graph.kind.is_prefill() && graph.batch_capacity == 1)),
+                                    || graph.kind.is_prefill()),
                             PageTable | LiveStateRows => binding.indexing == RequestRow,
                             PromptToken | PromptTargetToken
                             | PromptLookaheadToken
@@ -122,7 +238,7 @@ impl Inputs {
                             | ImageLeftContext
                             | ImageRightContext => {
                                 binding.indexing == PackedToken
-                                    && !(graph.kind.is_prefill() && graph.batch_capacity >= 2)
+                                    && (graph.kind == GraphKind::Mixed || graph.kind.is_prefill())
                             }
                             PendingToken => matches!(binding.indexing, SubmissionRow | PackedToken),
                             Constant => binding.indexing != PackedToken,
@@ -266,18 +382,63 @@ impl Inputs {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let packed_prefill_query_limit = effective_packed_prefill_query_limit(
+                    graph.kind,
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                    graph.packed_token_capacity,
+                    semantics,
+                );
+                let role = manifest.speculative_role(graph);
+                let binds_packed_grammar_mask = graph.binds_packed_grammar_mask();
+                let mut binds_logprob_requested = false;
+                let mut binds_logprob_counts = false;
+                let mut binds_logprob_token_ids = false;
+                for binding in &graph.input_bindings {
+                    match binding.buffer_name.as_str() {
+                        "logprob_requested" => binds_logprob_requested = true,
+                        "logprob_token_id_counts" => binds_logprob_counts = true,
+                        "logprob_token_ids" => binds_logprob_token_ids = true,
+                        _ => {}
+                    }
+                }
+                let neutralizes_slot_grammar = match role {
+                    Some(SpeculativeRole::SplitVerify) => binds_packed_grammar_mask,
+                    Some(SpeculativeRole::SplitProposal) => manifest.graphs.iter().any(|candidate| {
+                        manifest.speculative_role(candidate) == Some(SpeculativeRole::SplitVerify)
+                            && candidate.is_narrow() == graph.is_narrow()
+                            && candidate.sampling_mode == graph.sampling_mode
+                            && candidate.batch_capacity == graph.batch_capacity
+                            && candidate.token_capacity == graph.token_capacity
+                            && candidate.draft_tokens == graph.draft_tokens
+                            && candidate.binds_packed_grammar_mask()
+                    }),
+                    _ => false,
+                };
                 Ok(BoundGraph {
                     semantics: semantics.clone(),
                     inputs,
                     kind: graph.kind,
+                    role,
+                    binds_packed_grammar_mask,
+                    binds_logprob_requested,
+                    binds_logprob_counts,
+                    binds_logprob_token_ids,
+                    neutralizes_slot_grammar,
                     drafts: graph.draft_tokens,
                     batch: graph.batch_capacity,
                     tokens: graph.token_capacity,
                     packed_tokens: graph.packed_token_capacity,
+                    packed_prefill_query_limit,
                     prefill: graph.prefill_capacity,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let packed_grammar = manifest
+            .packed_grammar_layout()
+            .filter(|_| graphs.iter().any(|graph| graph.binds_packed_grammar_mask));
+        let packed_grammar_neutral =
+            vec![false; packed_grammar.map_or(0, |layout| layout.batch_capacity)];
         let core_parameter_capacity = if graphs.iter().flat_map(|graph| &graph.inputs).any(|input| {
             input.binding.source == ValueSource::CoreParameter
                 && input.binding.indexing == InputIndexing::SubmissionRow
@@ -293,11 +454,25 @@ impl Inputs {
             .map(|b| b.elements)
             .max()
             .unwrap_or(0);
+        let graph_count = graphs.len();
+        let request_capacity = config.limits.request_capacity().max(manifest.request_capacity());
+        let packed_grammar_capacity = packed_grammar.map_or(0, |layout| layout.batch_capacity);
         Ok(Self {
-            contract: BoundContract { graphs },
+            contract: BoundContract {
+                graphs,
+                packed_grammar,
+            },
             staging: UploadBatch::default(),
-            pages: vec![[(0, 0); REQUEST_LANES]; config.contract.cache.page_tables.len()],
+            pages: vec![
+                vec![(0, 0); request_capacity];
+                config.contract.cache.page_tables.len()
+            ],
+            lookahead: vec![(0, 0); request_capacity],
+            samples: Vec::with_capacity(request_capacity),
             unconstrained_masks: Vec::new(),
+            packed_grammar_neutral,
+            packed_grammar_written: vec![false; packed_grammar_capacity],
+            zero_live_templates: (0..graph_count).map(|_| None).collect(),
             integers: Vec::with_capacity(maximum),
             core_parameters: Vec::with_capacity(core_parameter_capacity),
             values: Vec::with_capacity(maximum),
@@ -308,23 +483,60 @@ impl Inputs {
         self.staging.uploads()
     }
 
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn graph_logprob_bindings(&self, graph_index: usize) -> (bool, bool, bool) {
+        self.contract.graphs.get(graph_index).map_or(
+            (false, false, false),
+            |graph| {
+                (
+                    graph.binds_logprob_requested,
+                    graph.binds_logprob_counts,
+                    graph.binds_logprob_token_ids,
+                )
+            },
+        )
+    }
+
+    /// Invalidates host-side cached neutral grammar masks (`sampling_grammar_mask` and
+    /// `packed_grammar_mask`) so the next pack re-uploads every active and neutral row.
+    pub fn invalidate_mask_caches(&mut self) {
+        self.unconstrained_masks.clear();
+        self.packed_grammar_neutral.fill(false);
+    }
+
     pub fn completion_contract(
         &self,
         step: &crate::scheduler::ScheduledStep,
     ) -> Result<&GraphContract> {
         self.contract
+            .resolve_graph(None, step, "completion has no prepared graph contract")
+            .map(|g| &g.semantics)
+    }
+
+    pub fn completion_contract_for_graph(
+        &self,
+        graph_index: usize,
+        step: &crate::scheduler::ScheduledStep,
+    ) -> Result<&GraphContract> {
+        self.contract
+            .resolve_graph(
+                Some(graph_index),
+                step,
+                "completion has no prepared graph contract",
+            )
+            .map(|g| &g.semantics)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unique_graph_index(&self, step: &crate::scheduler::ScheduledStep) -> Option<usize> {
+        let mut matches = self
+            .contract
             .graphs
             .iter()
-            .find(|g| {
-                g.kind == step.kind
-                    && g.drafts == step.draft_tokens
-                    && g.batch == step.batch_capacity
-                    && g.tokens == step.token_capacity
-                    && g.packed_tokens == step.packed_token_capacity
-                    && g.prefill == step.prefill_capacity()
-            })
-            .map(|g| &g.semantics)
-            .ok_or_else(|| "completion has no prepared graph contract".into())
+            .enumerate()
+            .filter(|(_, g)| g.matches_step(step, false));
+        let (idx, _) = matches.next()?;
+        matches.next().is_none().then_some(idx)
     }
 
     #[cfg(feature = "images")]
@@ -384,10 +596,10 @@ impl Inputs {
                     {
                         return Err("image tensor exceeds prepared graph capacity".into());
                     }
-                    self.staging.put(
+                    self.staging.put_bytes(
                         &input.binding.buffer,
                         tensor.offset,
-                        tensor.bytes.iter().copied(),
+                        tensor.bytes,
                     );
                 }
                 _ => return Err("invalid image graph value source".into()),
@@ -397,36 +609,225 @@ impl Inputs {
     }
 
     pub fn pack(&mut self, frame: &InputStep<'_>) -> Result<()> {
-        let result = self.pack_step(frame);
+        let result = self.pack_step_inner(
+            frame.config,
+            frame.scheduler,
+            frame.step,
+            frame.admissions,
+            Some(&frame.samples),
+            frame.graph_index,
+            &[],
+        );
         if result.is_err() {
             // A failed pack has not uploaded any of the staged mask bytes.
             self.unconstrained_masks.clear();
+            self.packed_grammar_neutral.fill(false);
         }
         result
     }
 
-    fn pack_step(&mut self, frame: &InputStep<'_>) -> Result<()> {
+    pub fn pack_for_graph_with_packed_grammar(
+        &mut self,
+        graph_index: usize,
+        frame: &InputStep<'_>,
+        packed_grammar_rows: &[PackedGrammarRow<'_>],
+    ) -> Result<()> {
+        let result = self.pack_step_inner(
+            frame.config,
+            frame.scheduler,
+            frame.step,
+            frame.admissions,
+            Some(&frame.samples),
+            Some(graph_index),
+            packed_grammar_rows,
+        );
+        if result.is_err() {
+            self.unconstrained_masks.clear();
+            self.packed_grammar_neutral.fill(false);
+        }
+        result
+    }
+
+    pub(crate) fn pack_validated_step(
+        &mut self,
+        config: &ModelConfig,
+        scheduler: &RequestScheduler,
+        step: &ScheduledStep,
+        admissions: &[Option<Admission>],
+        graph_index: Option<usize>,
+        packed_grammar_rows: &[PackedGrammarRow<'_>],
+    ) -> Result<()> {
+        validate_step_samples(config, scheduler, step, admissions, &mut self.samples)?;
+        let result = self.pack_step_inner(
+            config,
+            scheduler,
+            step,
+            admissions,
+            None,
+            graph_index,
+            packed_grammar_rows,
+        );
+        if result.is_err() {
+            self.unconstrained_masks.clear();
+            self.packed_grammar_neutral.fill(false);
+        }
+        result
+    }
+
+    /// Stage zero-live inputs (`live_rows = 0`, contract padding on submission-row
+    /// buffers, and neutral all-ones on any uncached `packed_grammar_mask` rows) so an
+    /// idle DP-EP rank can participate safely in a cross-rank collective graph launch
+    /// without mutating any active request state.
+    pub fn pack_zero_live(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
+        let result = self.pack_zero_live_inner(graph_index, config);
+        if result.is_err() {
+            self.unconstrained_masks.clear();
+            self.packed_grammar_neutral.fill(false);
+        }
+        result
+    }
+
+    fn pack_zero_live_inner(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
         let graph = self
             .contract
             .graphs
-            .iter()
-            .find(|g| {
-                g.kind == frame.step.kind
-                    && g.drafts == frame.step.draft_tokens
-                    && g.batch == frame.step.batch_capacity
-                    && g.tokens == frame.step.token_capacity
-                    && g.packed_tokens == frame.step.packed_token_capacity
-                    && g.prefill == frame.step.prefill_capacity()
-            })
-            .ok_or("submission has no resolved packing plan")?;
+            .get(graph_index)
+            .ok_or("zero-live graph index out of range")?;
+        if graph.kind == GraphKind::ScoredPrefill {
+            return Err("zero-live staging does not support scored prefill graphs".into());
+        }
+        self.staging.clear();
+        self.unconstrained_masks.retain(|(name, _, _)| {
+            graph
+                .inputs
+                .iter()
+                .any(|input| input.cache_mask && input.binding.buffer == *name)
+        });
+        let request_capacity = config.limits.request_capacity();
+        if let Some((cached_capacity, template)) = self.zero_live_templates[graph_index].as_ref()
+            && *cached_capacity == request_capacity
+        {
+            self.staging.put_owned_slice(template);
+        } else {
+            for input in &graph.inputs {
+                let binding = &input.binding;
+                if matches!(
+                    binding.source,
+                    ValueSource::PageTable | ValueSource::ImageTensor
+                ) {
+                    continue;
+                }
+                if binding.indexing == InputIndexing::Scalar {
+                    self.integers.clear();
+                    let value = match binding.source {
+                        ValueSource::Constant => 0,
+                        ValueSource::LiveRows => 0,
+                        ValueSource::ImageFeatureSlot | ValueSource::PrefillRow => -1,
+                        _ => {
+                            return Err(
+                                "zero-live input source does not have scalar indexing".into(),
+                            );
+                        }
+                    };
+                    self.integers.resize(input.width, value);
+                    write_integers(&mut self.staging, input, 0, &self.integers)?;
+                    continue;
+                }
+                if binding.indexing == InputIndexing::SubmissionRow {
+                    let elements = request_capacity
+                        .checked_mul(input.width)
+                        .ok_or("zero-live submission-row input extent overflow")?;
+                    if elements > input.elements {
+                        return Err("zero-live packed values exceed prepared input storage".into());
+                    }
+                    if binding.source == ValueSource::CoreParameter {
+                        self.core_parameters.clear();
+                        self.core_parameters.resize(elements, 0.0);
+                        write_floats(&mut self.staging, input, 0, &self.core_parameters)?;
+                    } else if binding.source != ValueSource::SamplingParameters {
+                        self.integers.clear();
+                        self.integers.resize(elements, binding.padding);
+                        write_integers_offset(&mut self.staging, input, 0, &self.integers, 0)?;
+                    }
+                }
+            }
+            self.zero_live_templates[graph_index] =
+                Some((request_capacity, self.staging.snapshot_owned()));
+        }
+        if graph.binds_packed_grammar_mask {
+            let layout = self
+                .contract
+                .packed_grammar
+                .ok_or("packed_grammar_mask binding lacks a validated layout")?;
+            let row_words = layout
+                .width
+                .checked_mul(layout.mask_words)
+                .ok_or("packed grammar mask row extent overflow")?;
+            let row_bytes = row_words
+                .checked_mul(size_of::<i32>())
+                .ok_or("packed grammar mask byte extent overflow")?;
+            for row in 0..graph.batch.min(layout.batch_capacity) {
+                if !self.packed_grammar_neutral[row] {
+                    self.staging.put_fill(
+                        "packed_grammar_mask",
+                        row * row_bytes,
+                        0xff,
+                        row_bytes,
+                    );
+                    self.packed_grammar_neutral[row] = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pack_step_inner(
+        &mut self,
+        config: &ModelConfig,
+        scheduler: &RequestScheduler,
+        step: &ScheduledStep,
+        admissions: &[Option<Admission>],
+        external_samples: Option<&[i32]>,
+        graph_index: Option<usize>,
+        packed_grammar_rows: &[PackedGrammarRow<'_>],
+    ) -> Result<()> {
+        let graph = self.contract.resolve_graph(
+            graph_index,
+            step,
+            "submission has no resolved packing plan",
+        )?;
+        let neutralize_slot_grammar = graph.neutralizes_slot_grammar;
         if graph.kind.is_prefill() && graph.batch >= 2 {
             let mut total_tokens = 0usize;
-            for lane in &frame.step.lanes {
-                if lane.tokens > graph.tokens {
+            for lane in &step.lanes {
+                if lane.tokens > graph.packed_prefill_query_limit {
                     return Err("packed prefill lane exceeds per-request token capacity".into());
                 }
-                let live = frame.scheduler.request(lane.request)?;
+                let live = scheduler.request(lane.request)?;
                 if live.image_slot.is_some() {
+                    return Err("packed prefill graph does not support image-conditioned lanes".into());
+                }
+                let slot = lane.request.slot as usize;
+                let admission = admissions[slot]
+                    .as_ref()
+                    .ok_or("missing packing admission")?;
+                let start = usize::try_from(lane.start_position)
+                    .map_err(|_| "prompt offset overflow")?;
+                let end = start
+                    .checked_add(lane.tokens)
+                    .ok_or("prompt extent overflow")?;
+                if admission
+                    .data
+                    .spans
+                    .iter()
+                    .any(|span| span.start < end && span.end > start)
+                    || admission
+                        .data
+                        .vision_token_indices
+                        .get(start..end)
+                        .is_some_and(|indices| indices.iter().any(|&index| index >= 0))
+                {
                     return Err("packed prefill graph does not support image-conditioned lanes".into());
                 }
                 total_tokens = total_tokens
@@ -443,27 +844,31 @@ impl Inputs {
         // and graphs without that input may replace its contents.
         self.unconstrained_masks.retain(|(name, _, _)|
             graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
-        let mut lookahead = [(0usize, 0usize); REQUEST_LANES];
+        let lanes = step.lanes.len();
+        if self.lookahead.len() < lanes {
+            self.lookahead.resize(lanes, (0, 0));
+        }
+        let lookahead = &mut self.lookahead[..lanes];
+        lookahead.fill((0, 0));
         if let Some(la_input) = graph
             .inputs
             .iter()
             .find(|i| i.binding.source == ValueSource::PromptLookaheadToken)
         {
             let capacity = la_input.elements / la_input.width;
-            let prefill_lanes = frame
-                .step
+            let prefill_lanes = step
                 .lanes
                 .iter()
                 .enumerate()
-                .filter(|(row, _)| frame.step.lane_kind(*row).is_prefill())
+                .filter(|(row, _)| step.lane_kind(*row).is_prefill())
                 .count();
             let mut budget = capacity;
-            for (row, lane) in frame.step.lanes.iter().enumerate() {
-                if !frame.step.lane_kind(row).is_prefill() || budget == 0 {
+            for (row, lane) in step.lanes.iter().enumerate() {
+                if !step.lane_kind(row).is_prefill() || budget == 0 {
                     continue;
                 }
                 let slot = lane.request.slot as usize;
-                let admission = frame.admissions[slot]
+                let admission = admissions[slot]
                     .as_ref()
                     .ok_or("missing packing admission")?;
                 let end = usize::try_from(lane.start_position)
@@ -484,9 +889,9 @@ impl Inputs {
             let binding = &input.binding;
             if binding.source == ValueSource::PageTable {
                 let view = input.page_view.unwrap();
-                let offset = frame.config.contract.cache.page_tables[view].page_offset;
-                for lane in &frame.step.lanes {
-                    let live = frame.scheduler.request(lane.request)?;
+                let offset = config.contract.cache.page_tables[view].page_offset;
+                for lane in &step.lanes {
+                    let live = scheduler.request(lane.request)?;
                     let count = live.pages().count().saturating_sub(offset).min(input.width);
                     append_pages(
                         &mut self.staging,
@@ -508,16 +913,19 @@ impl Inputs {
                     input.width,
                     match binding.source {
                         ValueSource::Constant => 0,
-                        ValueSource::LiveRows => frame.step.lanes.len() as i64,
+                        ValueSource::LiveRows => step.lanes.len() as i64,
                         ValueSource::ImageFeatureSlot => {
-                            match frame.step.lanes.iter().enumerate().find(|(row, _)|
-                                frame.step.lane_kind(*row).is_prefill()) {
-                                Some((_, lane)) => frame.scheduler.request(lane.request)?.image_slot.map_or(-1, |slot| slot as i64),
-                                None => -1,
+                            if graph.kind.is_prefill() && graph.batch >= 2 {
+                                -1
+                            } else {
+                                match step.lanes.iter().enumerate().find(|(row, _)|
+                                    step.lane_kind(*row).is_prefill()) {
+                                    Some((_, lane)) => scheduler.request(lane.request)?.image_slot.map_or(-1, |slot| slot as i64),
+                                    None => -1,
+                                }
                             }
                         }
-                        ValueSource::PrefillRow => frame
-                            .step
+                        ValueSource::PrefillRow => step
                             .mixed
                             .as_ref()
                             .and_then(|m| m.prefill_row)
@@ -529,8 +937,7 @@ impl Inputs {
                 continue;
             }
             if binding.indexing == InputIndexing::SubmissionRow {
-                let elements = frame
-                    .config
+                let elements = config
                     .limits
                     .request_capacity()
                     .checked_mul(input.width)
@@ -548,13 +955,13 @@ impl Inputs {
             }
             let mut packed_offset: usize = 0;
             let is_lookahead_tokens = binding.source == ValueSource::PromptLookaheadToken;
-            for (row, lane) in frame.step.lanes.iter().enumerate() {
+            for (row, lane) in step.lanes.iter().enumerate() {
                 let slot = lane.request.slot as usize;
-                let admission = frame.admissions[slot]
+                let admission = admissions[slot]
                     .as_ref()
                     .ok_or("missing packing admission")?;
-                let live = frame.scheduler.request(lane.request)?;
-                let lane_kind = frame.step.lane_kind(row);
+                let live = scheduler.request(lane.request)?;
+                let lane_kind = step.lane_kind(row);
                 let destination = match binding.indexing {
                     InputIndexing::SubmissionRow | InputIndexing::ActiveRow => {
                         row.checked_mul(input.width)
@@ -624,10 +1031,16 @@ impl Inputs {
                 {
                     // Grammar masks already contain packed i32 bit patterns.
                     // Preserve those bytes without widening and validating every word.
-                    let count = admission
-                        .grammar
-                        .mask()
-                        .map_or(input.width, <[i32]>::len);
+                    // Split packed-grammar rounds neutralize the 2D slot mask so phase-1
+                    // proposals remain unconstrained and phase-2 target scores apply the
+                    // exact per-position `packed_grammar_mask` plane without intersecting
+                    // position 0 onto positions 1..W.
+                    let mask = if neutralize_slot_grammar {
+                        None
+                    } else {
+                        admission.grammar.mask()
+                    };
+                    let count = mask.map_or(input.width, <[i32]>::len);
                     if count == 0 {
                         continue;
                     }
@@ -637,25 +1050,69 @@ impl Inputs {
                     {
                         return Err("packed values exceed prepared input storage".into());
                     }
-                    if let Some(mask) = admission.grammar.mask() {
-                        // A constrained mask may overlap any unconstrained range of this buffer.
-                        self.unconstrained_masks.retain(|(name, _, _)| *name != binding.buffer);
-                        self.staging.i32(
-                            &binding.buffer,
-                            destination * 4,
-                            mask.iter().copied(),
-                        );
-                    } else if !input.cache_mask || !self.unconstrained_masks.iter().any(|(name, offset, bytes)| {
-                        *name == binding.buffer && *offset == destination * 4 && *bytes == count * 4
-                    }) {
+                    let write_offset = destination * size_of::<i32>();
+                    let write_bytes = count * size_of::<i32>();
+                    let write_end = write_offset + write_bytes;
+                    if let Some(mask) = mask {
+                        // Evict only cached unconstrained spans overlapping this written range.
+                        self.unconstrained_masks.retain(|(name, offset, bytes)| {
+                            *name != binding.buffer
+                                || *offset + *bytes <= write_offset
+                                || write_end <= *offset
+                        });
+                        self.staging
+                            .put_i32_slice(&binding.buffer, write_offset, mask);
+                    } else if !input.cache_mask
+                        || !self.unconstrained_masks.iter().any(|(name, offset, bytes)| {
+                            *name == binding.buffer
+                                && *offset == write_offset
+                                && *bytes == write_bytes
+                        })
+                    {
                         // Cache only rows whose graph contract preserves the uploaded mask.
-                        self.staging.put(
-                            &binding.buffer,
-                            destination * 4,
-                            std::iter::repeat_n(0xff, count * 4),
-                        );
+                        self.staging
+                            .put_fill(&binding.buffer, write_offset, 0xff, write_bytes);
                         if input.cache_mask {
-                            self.unconstrained_masks.push((binding.buffer.clone(), destination * 4, count * 4));
+                            self.unconstrained_masks.push((
+                                binding.buffer.clone(),
+                                write_offset,
+                                write_bytes,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                if binding.source == ValueSource::PromptHistogram
+                    && input.dtype == Dtype::Int32
+                    && binding.value_offset == 0
+                    && binding.indexing != InputIndexing::SubmissionRow
+                {
+                    if input.width == 0 {
+                        continue;
+                    }
+                    if destination
+                        .checked_add(input.width)
+                        .is_none_or(|end| end > input.elements)
+                    {
+                        return Err("packed values exceed prepared input storage".into());
+                    }
+                    let byte_offset = destination
+                        .checked_mul(size_of::<i32>())
+                        .ok_or("packed input byte offset overflow")?;
+                    let byte_len = input
+                        .width
+                        .checked_mul(size_of::<i32>())
+                        .ok_or("packed input byte extent overflow")?;
+                    let out = self
+                        .staging
+                        .put_zeroed_mut(&binding.buffer, byte_offset, byte_len);
+                    for &token in &admission.prompt {
+                        let idx = token as usize;
+                        if idx < input.width {
+                            let off = idx * size_of::<i32>();
+                            let cur = i32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+                            let next = cur.checked_add(1).ok_or("input value exceeds int32")?;
+                            out[off..off + 4].copy_from_slice(&next.to_le_bytes());
                         }
                     }
                     continue;
@@ -679,12 +1136,15 @@ impl Inputs {
                             );
                         }
                     }
-                    SampleEnabled => values.push(frame.samples[row] as i64),
+                    SampleEnabled => {
+                        let sample = external_samples.unwrap_or(&self.samples)[row];
+                        values.push(sample as i64);
+                    }
                     PromptTargetToken => {
                         for position in lane.start_position as usize + 1..=lane.start_position as usize + lane.tokens {
                             let token = admission.prompt.get(position).copied();
                             let image = admission.data.is_image_position(position);
-                            values.push(token.filter(|t| !image && (*t as usize) < frame.config.contract.vocabulary)
+                            values.push(token.filter(|t| !image && (*t as usize) < config.contract.vocabulary)
                                 .map_or(-1, |t| t as i64));
                         }
                     }
@@ -732,6 +1192,9 @@ impl Inputs {
                                     .iter()
                                     .flatten(),
                             ),
+                            ImageFeatureIndex if graph.kind.is_prefill() && graph.batch >= 2 => {
+                                values.resize(lane.tokens, -1);
+                            }
                             ImageFeatureIndex => values.extend(
                                 admission
                                     .data
@@ -740,14 +1203,19 @@ impl Inputs {
                                     .ok_or("image indices exceed admission")?
                                     .iter()
                                     .map(|v| {
-                                        let index = frame.scheduler.request(lane.request)?.feature_index(*v)?;
-                                        if index >= frame.config.contract.vision.features_per_request as i64 {
+                                        let index = scheduler.request(lane.request)?.feature_index(*v)?;
+                                        if index >= config.contract.vision.features_per_request as i64 {
                                             return Err("image feature index exceeds prepared execution arena".into());
                                         }
                                         Ok(index)
                                     })
                                     .collect::<Result<Vec<_>>>()?,
                             ),
+                            ImageLeftContext | ImageRightContext
+                                if graph.kind.is_prefill() && graph.batch >= 2 =>
+                            {
+                                values.resize(lane.tokens, 0);
+                            }
                             _ => {
                                 values.resize(lane.tokens, 0);
                                 for span in admission
@@ -772,7 +1240,7 @@ impl Inputs {
                         }
                     }
                     LiveStateRows => values.extend((0..input.width).map(|column| {
-                        if column < frame.scheduler.execution_rows() {
+                        if column < scheduler.execution_rows() {
                             live.state_slot.0 as i64 + column as i64
                         } else {
                             0
@@ -780,8 +1248,7 @@ impl Inputs {
                     })),
                     LiveStateRow => values.push(live.state_slot.0 as i64),
                     PrefixStateRow => values.push(
-                        frame
-                            .scheduler
+                        scheduler
                             .snapshot_slot(
                                 live.prefix_snapshot()
                                     .ok_or("restore has no prefix state")?,
@@ -789,15 +1256,14 @@ impl Inputs {
                             .0 as i64,
                     ),
                     SnapshotStateRow => values
-                        .push(frame.scheduler.snapshot_slot(live.snapshot_destination()).0 as i64),
+                        .push(scheduler.snapshot_slot(live.snapshot_destination()).0 as i64),
                     ConsumedTokens => values.push(live.consumed_tokens as i64),
                     SnapshotConsumedTokens => values.push(live.snapshot_consumed() as i64),
                     SamplingSeed => values.push(admission.sampling.seed as i64),
                     SamplingTopK => values.push(admission.sampling.top_k as i64),
                     MaxNewTokens => values.push(admission.max_new_tokens as i64),
                     EosTokenIds => values.extend(
-                        frame
-                            .config
+                        config
                             .eos_token_ids
                             .iter()
                             .map(|t| *t as i64)
@@ -807,7 +1273,7 @@ impl Inputs {
                     EosCount => values.push(if admission.ignore_eos {
                         0
                     } else {
-                        frame.config.eos_token_ids.len() as i64
+                        config.eos_token_ids.len() as i64
                     }),
                     PromptHistogram => {
                         values.resize(input.width, 0);
@@ -818,7 +1284,9 @@ impl Inputs {
                         }
                     }
                     GrammarMask => {
-                        if let Some(mask) = admission.grammar.mask() {
+                        if !neutralize_slot_grammar
+                            && let Some(mask) = admission.grammar.mask()
+                        {
                             values.extend(mask.iter().map(|v| *v as i64));
                         } else {
                             values.resize(input.width, -1);
@@ -865,15 +1333,57 @@ impl Inputs {
                 if binding.source == ValueSource::CoreParameter {
                     write_floats(&mut self.staging, input, 0, &self.core_parameters)?;
                 } else if binding.source != ValueSource::SamplingParameters {
-                    write_raw(
-                        &mut self.staging,
-                        input,
-                        0,
-                        self.integers.len(),
-                        self.integers.iter().copied(),
-                    )?;
+                    write_integers_offset(&mut self.staging, input, 0, &self.integers, 0)?;
                 }
             }
+        }
+        if graph.binds_packed_grammar_mask {
+            let layout = self
+                .contract
+                .packed_grammar
+                .ok_or("packed_grammar_mask binding lacks a validated layout")?;
+            let row_words = layout
+                .width
+                .checked_mul(layout.mask_words)
+                .ok_or("packed grammar mask row extent overflow")?;
+            let row_bytes = row_words
+                .checked_mul(size_of::<i32>())
+                .ok_or("packed grammar mask byte extent overflow")?;
+            if self.packed_grammar_written.len() < graph.batch {
+                self.packed_grammar_written.resize(graph.batch, false);
+            }
+            let written = &mut self.packed_grammar_written[..graph.batch];
+            written.fill(false);
+            for entry in packed_grammar_rows {
+                if entry.row >= graph.batch || entry.row >= layout.batch_capacity {
+                    return Err("packed grammar row exceeds graph batch capacity".into());
+                }
+                if entry.mask.len() != row_words {
+                    return Err("packed grammar row length differs from manifest layout".into());
+                }
+                if std::mem::replace(&mut written[entry.row], true) {
+                    return Err("duplicate packed grammar row in submission".into());
+                }
+                self.staging.put_i32_slice(
+                    "packed_grammar_mask",
+                    entry.row * row_bytes,
+                    entry.mask,
+                );
+                self.packed_grammar_neutral[entry.row] = false;
+            }
+            for (row, &was_written) in written.iter().enumerate() {
+                if !was_written && !self.packed_grammar_neutral[row] {
+                    self.staging.put_fill(
+                        "packed_grammar_mask",
+                        row * row_bytes,
+                        0xff,
+                        row_bytes,
+                    );
+                    self.packed_grammar_neutral[row] = true;
+                }
+            }
+        } else if !packed_grammar_rows.is_empty() {
+            return Err("packed grammar rows require a graph binding packed_grammar_mask".into());
         }
         Ok(())
     }
@@ -897,11 +1407,7 @@ fn write_floats(
     let byte_offset = offset
         .checked_mul(input.dtype.size())
         .ok_or("packed input byte offset overflow")?;
-    staging.put(
-        &input.binding.buffer,
-        byte_offset,
-        values.iter().flat_map(|value| (*value).to_le_bytes()),
-    );
+    staging.put_f32_slice(&input.binding.buffer, byte_offset, values);
     Ok(())
 }
 
@@ -911,32 +1417,18 @@ fn write_integers(
     offset: usize,
     values: &[i64],
 ) -> Result<()> {
-    for value in values {
-        let value = value
-            .checked_add(input.binding.value_offset)
-            .ok_or("input value overflow")?;
-        if input.dtype == Dtype::Int32 && i32::try_from(value).is_err() {
-            return Err("input value exceeds int32".into());
-        }
-    }
-    write_raw(
-        staging,
-        input,
-        offset,
-        values.len(),
-        values.iter().map(|v| v + input.binding.value_offset),
-    )
+    write_integers_offset(staging, input, offset, values, input.binding.value_offset)
 }
 
-fn write_raw(
+fn write_integers_offset(
     staging: &mut UploadBatch,
     input: &BoundInput,
     offset: usize,
-    count: usize,
-    values: impl Iterator<Item = i64> + Clone,
+    values: &[i64],
+    value_offset: i64,
 ) -> Result<()> {
     if offset
-        .checked_add(count)
+        .checked_add(values.len())
         .is_none_or(|end| end > input.elements)
     {
         return Err("packed values exceed prepared input storage".into());
@@ -945,14 +1437,8 @@ fn write_raw(
         .checked_mul(input.dtype.size())
         .ok_or("packed input byte offset overflow")?;
     match input.dtype {
-        Dtype::Int64 => staging.i64(&input.binding.buffer, byte_offset, values),
-        Dtype::Int32 => {
-            if values.clone().any(|value| i32::try_from(value).is_err()) {
-                return Err("input value exceeds int32".into());
-            }
-            staging.i32(&input.binding.buffer, byte_offset, values.map(|v| v as i32));
-        }
-        _ => return Err("integer source requires an integer input buffer".into()),
+        Dtype::Int64 => staging.try_put_i64_offset(&input.binding.buffer, byte_offset, values, value_offset),
+        Dtype::Int32 => staging.try_put_i32_from_i64(&input.binding.buffer, byte_offset, values, value_offset),
+        _ => Err("integer source requires an integer input buffer".into()),
     }
-    Ok(())
 }

@@ -43,7 +43,7 @@ DELIVERY_FAIRNESS = 4.
 DECODE_AGE_PRICE = .1
 ADAPTATION_MS = 100.
 ESTIMATE_TTL_NS = 30_000_000_000
-REQUEST_LANES = 64
+REQUEST_LANES = 512
 
 _KINDS = {"init": "init", "restore": "restore", "prefill": "prefill", "resume": "resume", "snapshot": "snapshot"}
 

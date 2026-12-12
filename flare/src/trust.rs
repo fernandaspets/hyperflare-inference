@@ -536,6 +536,28 @@ pub fn catalog_model_names(root: &Path, options: &ReviewOptions) -> Result<Vec<S
     VerifiedCore::catalog_model_names(root, &resolved.profiles).map_err(|e| e.to_string().into())
 }
 
+/// Read the authenticated serving parallelism contract across matching deployments in a core's
+/// catalog before capability selection, trust prompts, or payload verification.
+pub fn catalog_parallelism(
+    root: &Path,
+    options: &ReviewOptions,
+) -> Result<Option<flare_helios::model::ParallelismContract>> {
+    let resolved = resolve_identity_with(
+        root,
+        &options.publisher_keys,
+        &options.profiles,
+        &options.hub,
+        options.trust_store.as_deref(),
+    )?;
+    VerifiedCore::catalog_parallelism(
+        root,
+        &resolved.profiles,
+        options.deployment_id.as_deref(),
+        options.tensor_parallel,
+    )
+    .map_err(|e| e.to_string().into())
+}
+
 /// Authenticate the selected core, retaining its resource owners until consent.
 pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
     let resolved = resolve_identity_with(

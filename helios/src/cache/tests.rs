@@ -1631,6 +1631,393 @@ fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
 }
 
 #[test]
+fn matching_prefix_lengths_and_lookup_at_resolve_exact_ready_ancestors() {
+    let mut cache = cache();
+    let hist = history(3, 100);
+    let p64 = created(&mut cache, &hist, &proposal(None, 64, &[0], 0, 0));
+    let p120 = created(&mut cache, &hist, &proposal(Some(p64), 120, &[], 1, 0));
+    let _pending_p140 = created(&mut cache, &hist, &proposal(Some(p120), 140, &[1], 2, 5));
+    // Unrelated prefix in another bucket must not appear in matching lengths or lookup.
+    let other = history(2, 5000);
+    let _other_p64 = created(&mut cache, &other, &proposal(None, 64, &[2], 3, 0));
+
+    assert_eq!(cache.matching_prefix_lengths(&hist).unwrap(), vec![64, 120]);
+    assert_eq!(cache.lookup(&hist).unwrap().checkpoint, Some(p120));
+
+    let at_64 = cache.lookup_at(&hist, 64).unwrap();
+    assert_eq!(at_64.checkpoint, Some(p64));
+    assert_eq!(at_64.consumed_tokens, 64);
+    assert_eq!(at_64.pages, vec![PageId(0)]);
+
+    let at_120 = cache.lookup_at(&hist, 120).unwrap();
+    assert_eq!(at_120.checkpoint, Some(p120));
+    assert_eq!(at_120.consumed_tokens, 120);
+
+    // Pending (unready) checkpoint and absent/zero lengths resolve to default empty Lookup.
+    assert_eq!(cache.lookup_at(&hist, 140).unwrap(), Lookup::default());
+    assert_eq!(cache.lookup_at(&hist, 96).unwrap(), Lookup::default());
+    assert_eq!(cache.lookup_at(&hist, 0).unwrap(), Lookup::default());
+}
+
+fn linear_lookup(cache: &PrefixCheckpointCache, history: &PrefixHistory) -> Result<Lookup> {
+    cache.history_matches(history)?;
+    let max_tokens = history.token_count();
+    let selected = cache
+        .nodes
+        .values()
+        .filter(|node| {
+            node.ready
+                && node.prefix.consumed_tokens <= max_tokens
+                && history.bucket_at(node.prefix.consumed_tokens) == Some(node.bucket)
+                && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
+        })
+        .max_by_key(|node| node.prefix.consumed_tokens)
+        .map(|node| node.id);
+    match selected {
+        None => Ok(Lookup::default()),
+        Some(id) => {
+            let node = &cache.nodes[&id];
+            Ok(Lookup {
+                checkpoint: Some(id),
+                consumed_tokens: node.prefix.consumed_tokens,
+                pages: cache.page_chain(id)?,
+                snapshot: Some(node.snapshot),
+            })
+        }
+    }
+}
+
+fn linear_matching_prefix_lengths(
+    cache: &PrefixCheckpointCache,
+    history: &PrefixHistory,
+) -> Result<Vec<u64>> {
+    cache.history_matches(history)?;
+    let max_tokens = history.token_count();
+    let mut lengths: Vec<u64> = cache
+        .nodes
+        .values()
+        .filter(|node| {
+            node.ready
+                && node.prefix.consumed_tokens > 0
+                && node.prefix.consumed_tokens <= max_tokens
+                && history.bucket_at(node.prefix.consumed_tokens) == Some(node.bucket)
+                && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
+        })
+        .map(|node| node.prefix.consumed_tokens)
+        .collect();
+    lengths.sort_unstable();
+    lengths.dedup();
+    Ok(lengths)
+}
+
+#[test]
+fn indexed_lookup_and_matching_lengths_match_linear_scan_across_lifecycle() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 512, 256, 64).unwrap();
+    let mut next_page = 0u32;
+    let mut next_snap = 0u32;
+    let mut alloc_pages = |n: usize| -> Vec<u32> {
+        let out = (next_page..next_page + n as u32).collect();
+        next_page += n as u32;
+        out
+    };
+    let mut alloc_snap = || -> u32 {
+        let id = next_snap;
+        next_snap += 1;
+        id
+    };
+
+    let mut probes: Vec<PrefixHistory> = vec![PrefixHistory::new([7; 32])];
+
+    // 1. Populate shared root bucket (boundaries[0], tokens 1..=63) with many distinct prefixes
+    //    colliding on identical offsets (1, 17, 63) and distinct offsets.
+    let mut root_ids = Vec::new();
+    for i in 0..12u32 {
+        let mut h = PrefixHistory::new([7; 32]);
+        let tokens: Vec<u32> = (0..63).map(|t| 10_000 + i * 100 + t).collect();
+        h.append(&tokens, &[]).unwrap();
+        let len = match i % 3 {
+            0 => 1,
+            1 => 17,
+            _ => 63,
+        };
+        let id = created(
+            &mut cache,
+            &h,
+            &proposal(None, len, &[], alloc_snap(), if i % 4 == 0 { 5 } else { 0 }),
+        );
+        root_ids.push(id);
+        probes.push(h);
+    }
+
+    // 2. Shared 192-token preamble with branching children inside the same 64-token bucket (192..255)
+    //    plus aligned (256) and deeper unaligned (300) descendants, including conditioning events.
+    let mut base = PrefixHistory::new([7; 32]);
+    base.append(&(0..192).collect::<Vec<_>>(), &[]).unwrap();
+    let p64 = created(&mut cache, &base, &proposal(None, 64, &alloc_pages(1), alloc_snap(), 0));
+    let p128 = created(
+        &mut cache,
+        &base,
+        &proposal(Some(p64), 128, &alloc_pages(1), alloc_snap(), 0),
+    );
+    let p192 = created(
+        &mut cache,
+        &base,
+        &proposal(Some(p128), 192, &alloc_pages(1), alloc_snap(), 0),
+    );
+    cache.touch_hit(p192, 1).unwrap();
+    probes.push(base.clone());
+
+    let mut branch_ids = Vec::new();
+    for b in 0..5u32 {
+        let mut h = base.clone();
+        let tail: Vec<u32> = (0..120).map(|t| 50_000 + b * 200 + t).collect();
+        let events = if b == 4 {
+            vec![ConditioningEvent {
+                position: 195,
+                identity: [b as u8; 32],
+            }]
+        } else {
+            vec![]
+        };
+        h.append(&tail, &events).unwrap();
+        // Same bucket [192..255], overlapping offsets 197 and 204 plus unique offsets.
+        let ep1 = 192 + if b < 2 { 5 } else { 5 + (b as u64 - 1) * 7 };
+        let c1 = created(
+            &mut cache,
+            &h,
+            &proposal(Some(p192), ep1, &[], alloc_snap(), if b == 3 { 7 } else { 0 }),
+        );
+        branch_ids.push(c1);
+        if b != 3 {
+            let c2 = created(
+                &mut cache,
+                &h,
+                &proposal(Some(c1), 256, &alloc_pages(1), alloc_snap(), 0),
+            );
+            let c3 = created(
+                &mut cache,
+                &h,
+                &proposal(Some(c2), 300, &[], alloc_snap(), if b == 2 { 9 } else { 0 }),
+            );
+            branch_ids.push(c2);
+            branch_ids.push(c3);
+        }
+        probes.push(h);
+    }
+
+    // Add a cold miss probe and a truncated probe ending mid-bucket.
+    let mut cold = PrefixHistory::new([7; 32]);
+    cold.append(&(900_000..900_320).collect::<Vec<_>>(), &[])
+        .unwrap();
+    probes.push(cold);
+    let mut short_base = PrefixHistory::new([7; 32]);
+    short_base.append(&(0..195).collect::<Vec<_>>(), &[]).unwrap();
+    probes.push(short_base);
+
+    let assert_all_match = |cache: &PrefixCheckpointCache, probes: &[PrefixHistory]| {
+        let _ = cache.stats();
+        for h in probes {
+            assert_eq!(cache.lookup(h).unwrap(), linear_lookup(cache, h).unwrap());
+            assert_eq!(
+                cache.matching_prefix_lengths(h).unwrap(),
+                linear_matching_prefix_lengths(cache, h).unwrap()
+            );
+        }
+    };
+
+    assert_all_match(&cache, &probes);
+
+    // 3. Cancel one pending publication before fence advance, then advance fences in steps.
+    let cancel_target = root_ids[0];
+    cache.cancel_publication(cancel_target).unwrap();
+    assert_all_match(&cache, &probes);
+
+    let u5 = cache.advance_completed(Fence(5)).unwrap();
+    assert!(u5.published.windows(2).all(|w| w[0] < w[1]));
+    assert_all_match(&cache, &probes);
+
+    let u9 = cache.advance_completed(Fence(9)).unwrap();
+    assert!(u9.published.windows(2).all(|w| w[0] < w[1]));
+    assert_all_match(&cache, &probes);
+
+    // 4. Compact an interior single-child ancestor (p128 between p64 and p192) and verify
+    //    parent child tracking, lookup, and evict_checkpoint guard.
+    assert!(cache.evict_checkpoint(p192).is_err());
+    let compacted = cache.evict_checkpoint(p128).unwrap();
+    assert_eq!(compacted.heir, Some(p192));
+    assert_eq!(cache.single_child(p64), Some(p192));
+    assert_all_match(&cache, &probes);
+
+    // 5. Retire leaves until the entire cache drains, checking every transition.
+    while let Some(victim) = cache.eviction_candidate(None, false) {
+        cache.evict_checkpoint(victim).unwrap();
+        let _ = cache.advance_completed(Fence(10)).unwrap();
+        assert_all_match(&cache, &probes);
+    }
+    assert_eq!(cache.stats().published_checkpoints, 0);
+    assert!(cache.ready_by_bucket.is_empty());
+    assert!(cache.ready_blocks.is_empty());
+    assert!(cache.pending_ready.is_empty());
+    assert!(cache.children.is_empty());
+    assert!(cache.reused_by_node_epoch.is_empty());
+}
+
+#[test]
+#[ignore]
+fn bench_prefix_cache_bucket_index_vs_linear_scan_ab() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const SYSTEM_TOKENS: usize = 17_797;
+    const SESSIONS: usize = 1_500;
+    const TURNS_PER_SESSION: usize = 2; // 3,000+ resident checkpoints per rank (matches 3,062-slot C512 pool)
+
+    let mut cache = PrefixCheckpointCache::new([7; 32], 500_000, 16_384, 32).unwrap();
+    let mut next_page = 0u32;
+    let mut next_snap = 0u32;
+    let mut alloc_pages = |n: u64| -> Vec<PageId> {
+        let out = (next_page..next_page + n as u32).map(PageId).collect();
+        next_page += n as u32;
+        out
+    };
+    let mut alloc_snap = || -> SnapshotId {
+        let id = SnapshotId(next_snap);
+        next_snap += 1;
+        id
+    };
+
+    let sys_tokens: Vec<u32> = (1..=SYSTEM_TOKENS as u32).collect();
+    let mut sys_hist = PrefixHistory::new([7; 32]);
+    sys_hist.append(&sys_tokens, &[]).unwrap();
+    let bos_id = cache
+        .publish(
+            &sys_hist,
+            &Publication {
+                parent: None,
+                consumed_tokens: 1,
+                tail_pages: vec![],
+                snapshot: StateSnapshot {
+                    id: alloc_snap(),
+                    consumed_tokens: 1,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+    let sys_pages = (SYSTEM_TOKENS as u64) / 32;
+    let sys_id = cache
+        .publish(
+            &sys_hist,
+            &Publication {
+                parent: Some(bos_id),
+                consumed_tokens: SYSTEM_TOKENS as u64,
+                tail_pages: alloc_pages(sys_pages),
+                snapshot: StateSnapshot {
+                    id: alloc_snap(),
+                    consumed_tokens: SYSTEM_TOKENS as u64,
+                },
+                ready_after: Fence(0),
+            },
+        )
+        .unwrap()
+        .id();
+
+    let mut sample_exact = None;
+    for s in 0..SESSIONS {
+        let mut h = sys_hist.clone();
+        let mut parent = sys_id;
+        let mut prev_len = SYSTEM_TOKENS as u64;
+        for turn in 0..TURNS_PER_SESSION {
+            let delta = 256 + ((s * 17 + turn * 31) % 384);
+            let seg: Vec<u32> = (0..delta)
+                .map(|j| 1_000_000 + (s as u32) * 10_000 + (turn as u32) * 1_000 + j as u32)
+                .collect();
+            h.append(&seg, &[]).unwrap();
+            let cur_len = h.token_count();
+            let pages_needed = cur_len / 32 - prev_len / 32;
+            parent = cache
+                .publish(
+                    &h,
+                    &Publication {
+                        parent: Some(parent),
+                        consumed_tokens: cur_len,
+                        tail_pages: alloc_pages(pages_needed),
+                        snapshot: StateSnapshot {
+                            id: alloc_snap(),
+                            consumed_tokens: cur_len,
+                        },
+                        ready_after: Fence(0),
+                    },
+                )
+                .unwrap()
+                .id();
+            prev_len = cur_len;
+        }
+        if s == SESSIONS / 2 {
+            sample_exact = Some(h);
+        }
+    }
+
+    let exact_hist = sample_exact.unwrap();
+    let mut shared_sys_hist = sys_hist.clone();
+    shared_sys_hist
+        .append(&(9_000_000..9_002_000).collect::<Vec<_>>(), &[])
+        .unwrap();
+    let mut cold_hist = PrefixHistory::new([7; 32]);
+    cold_hist
+        .append(&(8_000_000..8_020_000).collect::<Vec<_>>(), &[])
+        .unwrap();
+
+    // Verify exact equivalence before timing.
+    for h in [&exact_hist, &shared_sys_hist, &cold_hist] {
+        assert_eq!(cache.lookup(h).unwrap(), linear_lookup(&cache, h).unwrap());
+        assert_eq!(
+            cache.matching_prefix_lengths(h).unwrap(),
+            linear_matching_prefix_lengths(&cache, h).unwrap()
+        );
+    }
+
+    let checkpoints = cache.nodes.len();
+    let iters = 1_000usize;
+    let measure = |label: &str, h: &PrefixHistory| {
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(linear_lookup(black_box(&cache), black_box(h)).unwrap());
+        }
+        let lin_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            black_box(cache.lookup(black_box(h)).unwrap());
+        }
+        let idx_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            black_box(linear_matching_prefix_lengths(black_box(&cache), black_box(h)).unwrap());
+        }
+        let lin_m_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            black_box(cache.matching_prefix_lengths(black_box(h)).unwrap());
+        }
+        let idx_m_us = t3.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        eprintln!(
+            "[{label} @ {checkpoints} checkpoints] lookup: linear={lin_us:.2} us, indexed={idx_us:.2} us ({:.1}x) | matching_prefix_lengths: linear={lin_m_us:.2} us, indexed={idx_m_us:.2} us ({:.1}x)",
+            lin_us / idx_us.max(1e-6),
+            lin_m_us / idx_m_us.max(1e-6)
+        );
+    };
+
+    measure("exact_turn2_hit", &exact_hist);
+    measure("shared_sys_hit", &shared_sys_hist);
+    measure("cold_20k_miss", &cold_hist);
+}
+
+#[test]
 fn evict_all_unpinned_clears_idle_entries_and_preserves_pinned_branches() {
     let mut cache = PrefixCheckpointCache::new([7; 32], 16, 16, 64).unwrap();
     let pinned = cache
@@ -1679,4 +2066,237 @@ fn evict_all_unpinned_clears_idle_entries_and_preserves_pinned_branches() {
     assert_eq!(second.pages_scheduled, 2);
     assert_eq!(cache.stats().published_checkpoints, 0);
     assert_eq!(cache.stats().cached_pages, 0);
+}
+
+#[test]
+fn shared_branch_tier_protects_branched_anchors_over_newer_speculative_leaves() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 64, 64, 64).unwrap();
+    let shared_hist = history(8, 0);
+    let shared = cache
+        .publish_with_retention(
+            &shared_hist,
+            &proposal(None, 512, &[0, 1, 2, 3, 4, 5, 6, 7], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(shared, 2).unwrap();
+
+    // Turn 0 publishes an anchor and its prompt/completion branch under the shared preamble.
+    let mut turn0_anchor_hist = shared_hist.clone();
+    turn0_anchor_hist.append(&[100; 64], &[]).unwrap();
+    let anchor0 = cache
+        .publish_with_retention(
+            &turn0_anchor_hist,
+            &proposal(Some(shared), 576, &[8], 1, 0),
+            RetentionRole::Anchor,
+            3,
+        )
+        .unwrap()
+        .id();
+    let mut turn0_eos_hist = turn0_anchor_hist.clone();
+    turn0_eos_hist.append(&[101; 64], &[]).unwrap();
+    let eos0 = cache
+        .publish_with_retention(
+            &turn0_eos_hist,
+            &proposal(Some(anchor0), 640, &[9], 2, 0),
+            RetentionRole::Endpoint,
+            4,
+        )
+        .unwrap()
+        .id();
+
+    // Turn 1 reuses anchor0 and publishes a second distinct branch (anchor1), promoting
+    // anchor0 to Tier 2 (`published_children == 2`).
+    cache.touch_hit(anchor0, 5).unwrap();
+    let mut turn1_anchor_hist = turn0_anchor_hist.clone();
+    turn1_anchor_hist.append(&[200; 64], &[]).unwrap();
+    let anchor1 = cache
+        .publish_with_retention(
+            &turn1_anchor_hist,
+            &proposal(Some(anchor0), 640, &[10], 3, 0),
+            RetentionRole::Anchor,
+            6,
+        )
+        .unwrap()
+        .id();
+    let mut turn1_eos_hist = turn1_anchor_hist.clone();
+    turn1_eos_hist.append(&[201; 64], &[]).unwrap();
+    let eos1 = cache
+        .publish_with_retention(
+            &turn1_eos_hist,
+            &proposal(Some(anchor1), 704, &[11], 4, 0),
+            RetentionRole::Endpoint,
+            20,
+        )
+        .unwrap()
+        .id();
+
+    // Also add a low-reuse boilerplate scan (parent_len * 2 < tail_tokens) at an even newer epoch.
+    let mut scan_hist = shared_hist.clone();
+    scan_hist.append(&[999; 1088], &[]).unwrap();
+    let scan_pages: Vec<u32> = (12..29).collect();
+    let scan = cache
+        .publish_with_retention(
+            &scan_hist,
+            &proposal(Some(shared), 1600, &scan_pages, 5, 0),
+            RetentionRole::Endpoint,
+            30,
+        )
+        .unwrap()
+        .id();
+
+    assert_eq!(cache.checkpoint(scan).unwrap().protection_tier(), 0);
+    assert_eq!(cache.checkpoint(eos0).unwrap().protection_tier(), 1);
+    assert_eq!(cache.checkpoint(eos1).unwrap().protection_tier(), 1);
+    assert_eq!(cache.checkpoint(anchor0).unwrap().protection_tier(), 2);
+
+    // 1. Probationary scan (Tier 0, epoch 30) evicts first.
+    let first = cache.evict(EvictionTarget { pages: 1, snapshots: 0 });
+    assert_eq!(first.retired[0].checkpoint, scan);
+
+    // 2. Older speculative leaf eos0 (Tier 1, epoch 4) evicts next, leaving anchor0 with
+    //    `child_count == 1` (`only_child == anchor1`) and older epoch 5.
+    let second = cache.evict(EvictionTarget { pages: 1, snapshots: 0 });
+    assert_eq!(second.retired[0].checkpoint, eos0);
+    assert_eq!(cache.checkpoint(anchor0).unwrap().child_count(), 1);
+    assert_eq!(cache.checkpoint(anchor0).unwrap().protection_tier(), 2);
+
+    // 3. Even though anchor0 (epoch 5) is older than both linear anchor1 (epoch 6, Tier 1) and
+    //    speculative leaf eos1 (epoch 20, Tier 1) and is now a single-child compaction candidate,
+    //    both Tier 1 entries must evict before Tier 2 shared branch anchor0.
+    let third = cache.evict(EvictionTarget { pages: 0, snapshots: 1 });
+    assert_eq!(third.retired[0].checkpoint, anchor1);
+    assert_eq!(third.retired[0].heir, Some(eos1));
+    assert!(cache.checkpoint(anchor0).is_ok());
+
+    let fourth = cache.evict(EvictionTarget { pages: 0, snapshots: 1 });
+    assert_eq!(fourth.retired[0].checkpoint, eos1);
+    assert!(cache.checkpoint(anchor0).is_ok());
+    let _ = cache.stats();
+}
+
+#[test]
+fn cancelled_unready_child_does_not_promote_parent_to_shared_branch_tier() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 32, 32, 64).unwrap();
+    let root_hist = history(2, 0);
+    let root = cache
+        .publish_with_retention(
+            &root_hist,
+            &proposal(None, 128, &[0, 1], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(root, 2).unwrap();
+
+    let mut c1_hist = root_hist.clone();
+    c1_hist.append(&[10; 64], &[]).unwrap();
+    let c1 = cache
+        .publish_with_retention(
+            &c1_hist,
+            &proposal(Some(root), 192, &[2], 1, 0),
+            RetentionRole::Endpoint,
+            3,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 1);
+
+    let mut c2_hist = root_hist.clone();
+    c2_hist.append(&[20; 64], &[]).unwrap();
+    let c2 = cache
+        .publish_with_retention(
+            &c2_hist,
+            &proposal(Some(root), 192, &[3], 2, 5),
+            RetentionRole::Endpoint,
+            4,
+        )
+        .unwrap()
+        .id();
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 2);
+
+    // Cancelling the unready second child before GPU readiness reverts the phantom branch.
+    cache.cancel_publication(c2).unwrap();
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 1);
+    assert_eq!(cache.checkpoint(root).unwrap().child_count(), 1);
+    assert!(cache.checkpoint(c1).is_ok());
+    let _ = cache.stats();
+}
+
+#[test]
+fn turnover_demotion_resets_shared_branch_tier_to_probationary() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 32, 32, 64).unwrap();
+    let root_hist = history(2, 0);
+    let root = cache
+        .publish_with_retention(
+            &root_hist,
+            &proposal(None, 128, &[0, 1], 0, 0),
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    cache.touch_hit(root, 2).unwrap();
+
+    let mut c1_hist = root_hist.clone();
+    c1_hist.append(&[10; 64], &[]).unwrap();
+    let c1 = cache
+        .publish_with_retention(
+            &c1_hist,
+            &proposal(Some(root), 192, &[2], 1, 0),
+            RetentionRole::Anchor,
+            3,
+        )
+        .unwrap()
+        .id();
+    let mut c2_hist = root_hist.clone();
+    c2_hist.append(&[20; 64], &[]).unwrap();
+    let c2 = cache
+        .publish_with_retention(
+            &c2_hist,
+            &proposal(Some(root), 192, &[3], 2, 0),
+            RetentionRole::Endpoint,
+            4,
+        )
+        .unwrap()
+        .id();
+    cache.pin(c1).unwrap();
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 2);
+
+    // Evict c2 first so root has child_count == 1 (evictable single-child ancestor),
+    // then drive dual page+node turnover via probationary scans to demote root.
+    assert_eq!(
+        cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint,
+        c2
+    );
+    cache.advance_completed(Fence(0)).unwrap();
+    for step in 0..4u32 {
+        let scan = cache
+            .publish_with_retention(
+                &history(3, 500 + step * 500),
+                &proposal(None, 192, &[4, 5, 6], 3, 0),
+                RetentionRole::Endpoint,
+                10 + u64::from(step),
+            )
+            .unwrap()
+            .id();
+        assert_eq!(
+            cache.evict(EvictionTarget { pages: 1, snapshots: 0 }).retired[0].checkpoint,
+            scan
+        );
+        cache.advance_completed(Fence(0)).unwrap();
+        if !cache.checkpoint(root).unwrap().is_protected() {
+            break;
+        }
+    }
+    assert!(!cache.checkpoint(root).unwrap().is_protected());
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 0);
+    // Re-hitting once while single-child restores Tier 1 (not permanently stuck at Tier 2).
+    cache.touch_hit(root, 50).unwrap();
+    assert_eq!(cache.checkpoint(root).unwrap().protection_tier(), 1);
+    cache.unpin(c1).unwrap();
+    let _ = cache.stats();
 }

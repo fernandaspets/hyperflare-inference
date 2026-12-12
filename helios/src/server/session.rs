@@ -22,11 +22,46 @@ pub struct LoadedSession {
     owner: NativeModel,
 }
 
+fn expected_signed_parallelism(
+    signed_server_config: &serde_json::Value,
+) -> Result<crate::model::ParallelismContract> {
+    let object = signed_server_config.as_object().ok_or_else(|| {
+        crate::Error::from(crate::ExecutionError::Manifest(crate::Failure::new(
+            "loaded core server configuration must be a JSON object",
+        )))
+    })?;
+    super::config::parse_parallelism(object.get("parallelism"))
+}
+
+fn verify_signed_parallelism(
+    expected: crate::model::ParallelismContract,
+    requested: crate::model::ParallelismContract,
+) -> Result<()> {
+    if requested != expected {
+        return Err(crate::Error::from(crate::ExecutionError::Manifest(
+            crate::Failure::new(format!(
+                "session config parallelism {requested:?} does not match signed core contract {expected:?}"
+            )),
+        )));
+    }
+    Ok(())
+}
+
 impl LoadedSession {
     pub fn new(mut owner: NativeModel, config: serde_json::Value) -> Result<Self> {
         if owner.cluster().is_some() {
             return Err("an owned local session requires every model rank in this process".into());
         }
+        let expected_parallelism = expected_signed_parallelism(owner.server_config())?;
+        let requested_object = config.as_object().ok_or_else(|| {
+            crate::Error::from(crate::ExecutionError::Manifest(crate::Failure::new(
+                "session configuration must be a JSON object",
+            )))
+        })?;
+        verify_signed_parallelism(
+            expected_parallelism,
+            super::config::parse_parallelism(requested_object.get("parallelism"))?,
+        )?;
         let mut manifests = owner.manifests()?.into_iter();
         let manifest = manifests.next().ok_or("loaded core has no rank")?;
         let remaining: Vec<_> = manifests.collect();
@@ -34,6 +69,7 @@ impl LoadedSession {
         let preloaded = owner.take_preloaded_frontend();
         let mut bootstrap =
             Bootstrap::load_with_preloaded(&config.to_string(), &manifest, preloaded)?;
+        verify_signed_parallelism(expected_parallelism, bootstrap.model.parallelism)?;
         bootstrap.server.log_to_stderr = false;
         Ok(Self {
             manifest,
@@ -41,6 +77,10 @@ impl LoadedSession {
             bootstrap,
             owner,
         })
+    }
+
+    pub fn model_config(&self) -> &crate::model::ModelConfig {
+        &self.bootstrap.model
     }
 
     pub fn server_config_mut(&mut self) -> &mut ServerConfig {
@@ -175,5 +215,134 @@ mod tests {
             panic!("startup panicked before drain confirmation");
         });
         assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn loaded_session_rejects_parallelism_mismatch_against_signed_contract() {
+        let signed_tp = serde_json::json!({});
+        let signed_dp_ep = serde_json::json!({
+            "parallelism": {
+                "mode": "dp_ep",
+                "world_size": 4,
+                "ep_hetero_recv_tokens": 8192
+            }
+        });
+
+        let mismatches = [
+            (
+                "tp core with forged dp_ep config",
+                signed_tp.clone(),
+                serde_json::json!({
+                    "parallelism": {
+                        "mode": "dp_ep",
+                        "world_size": 4,
+                        "ep_hetero_recv_tokens": 8192,
+                        "ep_max_local_tokens": 4096
+                    }
+                }),
+            ),
+            (
+                "dp_ep core with stripped parallelism field",
+                signed_dp_ep.clone(),
+                serde_json::json!({}),
+            ),
+            (
+                "dp_ep core with null parallelism field",
+                signed_dp_ep.clone(),
+                serde_json::json!({ "parallelism": null }),
+            ),
+            (
+                "dp_ep core with downgraded tp mode",
+                signed_dp_ep.clone(),
+                serde_json::json!({ "parallelism": { "mode": "tp" } }),
+            ),
+            (
+                "dp_ep core with forged nonzero ep_max_local_tokens",
+                signed_dp_ep.clone(),
+                serde_json::json!({
+                    "parallelism": {
+                        "mode": "dp_ep",
+                        "world_size": 4,
+                        "ep_hetero_recv_tokens": 8192,
+                        "ep_max_local_tokens": 4096
+                    }
+                }),
+            ),
+            (
+                "dp_ep core with altered ep_hetero_recv_tokens",
+                signed_dp_ep.clone(),
+                serde_json::json!({
+                    "parallelism": {
+                        "mode": "dp_ep",
+                        "world_size": 4,
+                        "ep_hetero_recv_tokens": 16384
+                    }
+                }),
+            ),
+            (
+                "dp_ep core with altered world_size",
+                signed_dp_ep.clone(),
+                serde_json::json!({
+                    "parallelism": {
+                        "mode": "dp_ep",
+                        "world_size": 8,
+                        "ep_hetero_recv_tokens": 8192
+                    }
+                }),
+            ),
+        ];
+
+        for (label, signed, caller) in mismatches {
+            let owner = NativeModel::for_session_config_test(signed);
+            let err = LoadedSession::new(owner, caller)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected mismatch rejection"));
+            assert!(
+                err.to_string().contains("does not match signed core contract"),
+                "{label}: unexpected error: {err}"
+            );
+        }
+
+        let matching = [
+            ("tp omitted matches tp omitted", signed_tp.clone(), serde_json::json!({})),
+            (
+                "tp explicit matches tp omitted",
+                signed_tp,
+                serde_json::json!({ "parallelism": { "mode": "tp" } }),
+            ),
+            ("dp_ep exact matches", signed_dp_ep.clone(), signed_dp_ep.clone()),
+            (
+                "dp_ep explicit zero ep_max_local_tokens matches omitted zero",
+                signed_dp_ep,
+                serde_json::json!({
+                    "parallelism": {
+                        "mode": "dp_ep",
+                        "world_size": 4,
+                        "ep_hetero_recv_tokens": 8192,
+                        "ep_max_local_tokens": 0
+                    }
+                }),
+            ),
+        ];
+
+        for (label, signed, caller) in matching {
+            let owner = NativeModel::for_session_config_test(signed);
+            let err = LoadedSession::new(owner, caller)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: empty ranks fixture must fail later"));
+            assert!(
+                err.to_string().contains("loaded core has no rank"),
+                "{label}: matching parallelism must pass cross-check, got: {err}"
+            );
+        }
+
+        let non_object_owner = NativeModel::for_session_config_test(serde_json::Value::Null);
+        let err = LoadedSession::new(non_object_owner, serde_json::json!({}))
+            .err()
+            .expect("non-object signed server_config must fail closed");
+        assert!(
+            err.to_string().contains("JSON object"),
+            "unexpected error for non-object signed server_config: {err}"
+        );
     }
 }

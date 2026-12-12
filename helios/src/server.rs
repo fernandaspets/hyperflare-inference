@@ -22,6 +22,7 @@ mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
 mod runtime;
+mod split_speculative;
 mod stops;
 mod websocket;
 #[cfg(feature = "runtime-core")]
@@ -179,6 +180,7 @@ struct HttpState {
     response_model: String,
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
+    prefix_cache: Mutex<http::RenderedPrefixCache>,
     accepting: Mutex<bool>,
     /// True only when `sleep_handler` paused admission, so `wake_up_handler` never overrides
     /// an explicit operator `Server::pause_admission()`.
@@ -283,7 +285,7 @@ impl Server {
         if model.contract.vision.enabled() != images.is_some() {
             return Err("image processor must match prepared vision capabilities".into());
         }
-        if !(1..=64).contains(&config.frontend_workers)
+        if !(1..=crate::execution::REQUEST_LANES).contains(&config.frontend_workers)
             || config.max_body_bytes == 0
             || config.max_body_bytes > 256 * 1024 * 1024
         {
@@ -298,10 +300,16 @@ impl Server {
             &model.eos_token_ids,
             &delimiters,
         )?);
-        let ingress_capacity = config
-            .queue_capacity
-            .checked_add(model.limits.max_active)
-            .ok_or("HTTP request capacity overflows")?;
+        let active_fleet_slots = model
+            .limits
+            .max_active
+            .saturating_mul(model.parallelism.world_size());
+        let world_size = model.parallelism.world_size();
+        let ingress_capacity = http_ingress_capacity(
+            config.queue_capacity,
+            model.limits.max_active,
+            model.parallelism,
+        )?;
         let max_encode_threads = config
             .frontend_workers
             .min(frontend.max_encode_threads());
@@ -343,6 +351,9 @@ impl Server {
             response_model: models::response_name(model.config(), &config.served_names).to_owned(),
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
+            prefix_cache: Mutex::new(http::RenderedPrefixCache::for_fleet_slots(
+                active_fleet_slots,
+            )),
             accepting: Mutex::new(true),
             sleep_paused_admission: AtomicBool::new(false),
             shutdown_tx: shutdown_watch_tx,
@@ -354,11 +365,16 @@ impl Server {
         let runtime_model = model.clone();
         let http_alive = Arc::new(AtomicBool::new(false));
         let worker_alive = http_alive.clone();
+        let http_workers = http_worker_threads(
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+            active_fleet_slots,
+            world_size,
+        );
         let thread = match thread::Builder::new()
             .name("flare-http".into())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(http_workers)
                     .enable_all()
                     .build()
                     .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(format!("cannot create HTTP runtime: {error}"), error))))?;
@@ -386,7 +402,7 @@ impl Server {
                     let max_connections = ingress_capacity
                         .max(64)
                         .saturating_mul(4)
-                        .min(4096);
+                        .min(16384);
                     let listener = listener::HttpListener::with_limits(
                         listener,
                         config.log_to_stderr,
@@ -1170,6 +1186,28 @@ async fn admit_http(
     next.run(request).await
 }
 
+fn http_worker_threads(available: usize, active_fleet_slots: usize, world_size: usize) -> usize {
+    if active_fleet_slots <= 256 {
+        return available.clamp(2, 8);
+    }
+    let ceiling = if active_fleet_slots >= 1024 { 24 } else { 16 };
+    let headroom = available.saturating_sub(world_size).max(2);
+    available.min(headroom).clamp(2, ceiling)
+}
+
+fn http_ingress_capacity(
+    queue_capacity: usize,
+    max_active: usize,
+    parallelism: crate::model::ParallelismContract,
+) -> Result<usize> {
+    let active_slots = max_active
+        .checked_mul(parallelism.world_size())
+        .ok_or("HTTP request capacity overflows")?;
+    queue_capacity
+        .checked_add(active_slots)
+        .ok_or_else(|| "HTTP request capacity overflows".into())
+}
+
 enum IngressRejection { Paused, Full }
 #[derive(Clone, Copy)]
 struct AdmittedAt(Instant);
@@ -1218,6 +1256,296 @@ mod admission_tests {
         assert_eq!(slots.available_permits(), 128);
         *accepting.lock().unwrap() = true;
         assert!(acquire_ingress(&accepting, &slots).is_ok());
+    }
+
+    #[test]
+    fn server_start_accepts_frontend_workers_up_to_request_lanes_and_rejects_out_of_range() {
+        use crate::{model::contract::GraphOperation, scheduler::SchedulerLimits};
+        use sha2::{Digest, Sha256};
+
+        let directory = std::env::temp_dir().join(format!(
+            "flare-frontend-workers-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        std::fs::create_dir(&directory).unwrap();
+        let _cleanup = RemoveOnDrop(directory.clone());
+
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let write_asset = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            json!({"path": path, "sha256": format!("{:x}", Sha256::digest(bytes))})
+        };
+        let tokenizer_asset = write_asset(
+            "tokenizer.json",
+            tokenizer.to_string(false).unwrap().as_bytes(),
+        );
+        let template_asset = write_asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}");
+
+        assert_eq!(crate::execution::REQUEST_LANES, 512);
+        let cases: [(usize, usize, usize, bool); 7] = [
+            (64, 64, 0, false),
+            (64, 64, 64, true),
+            (65, 65, 65, true),
+            (128, 128, 128, true),
+            (128, 64, 128, true),
+            (512, 512, 512, true),
+            (512, 512, 513, false),
+        ];
+        for (manifest_max_active, max_active, frontend_workers, expect_accepted) in cases {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.contract.vocabulary = 128;
+            model.contract.input_vocabulary = 128;
+            model.prepared_sequence_tokens = 2048;
+            model.limits = SchedulerLimits {
+                request_slots: manifest_max_active.next_power_of_two(),
+                max_active: manifest_max_active,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: (manifest_max_active as u32) * 32,
+                snapshots: 40,
+            };
+            model.eos_token_ids = vec![0];
+            model.contract.graphs.retain(|graph| {
+                graph.kind != GraphOperation::Speculative
+                    && graph.graph.split('-').nth(1) == Some("1")
+            });
+            let mut manifest = crate::model::testing::manifest(&model);
+            manifest.max_active = manifest_max_active;
+            for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+                graph.handle = index + 1;
+            }
+            let config = json!({
+                "identity": "11".repeat(32),
+                "model_id": "frontend-workers-bound",
+                "max_active": max_active,
+                "max_sequence_tokens": model.prepared_sequence_tokens,
+                "prefill_chunk_size": model.limits.prefill_chunk_size,
+                "pages": model.limits.pages,
+                "snapshots": model.limits.snapshots,
+                "queue_capacity": 0,
+                "frontend_workers": frontend_workers,
+                "model_contract": model.contract,
+                "sampling_defaults": model.sampling_defaults,
+                "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
+                "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset},
+            });
+            let bootstrap = Bootstrap::load(&config.to_string(), &manifest).unwrap_or_else(|err| {
+                panic!("bootstrap failed for max_active={max_active}, frontend_workers={frontend_workers}: {err}")
+            });
+            assert_eq!(bootstrap.server.frontend_workers, frontend_workers);
+            assert_eq!(bootstrap.model.limits.max_active, max_active);
+            // SAFETY: The minimal BPE tokenizer lacks a byte decoder (and `queue_capacity = 0`
+            // backs it up), so `Server::start` rejects synchronously right after HTTP admission
+            // limit validation, before calling `ModelRuntime::start_retaining_drain`, spawning
+            // worker threads, or dereferencing manifest handles or addresses.
+            let failure = match unsafe {
+                Server::start(
+                    manifest,
+                    bootstrap.model,
+                    bootstrap.frontend,
+                    bootstrap.images,
+                    bootstrap.server,
+                    None,
+                )
+            } {
+                Ok(_) => panic!(
+                    "expected synchronous post-admission rejection for max_active={max_active}, frontend_workers={frontend_workers}"
+                ),
+                Err(failure) => failure,
+            };
+            assert!(failure.drained);
+            let expected = if expect_accepted {
+                "grammar requires a ByteLevel or ByteFallback checkpoint decoder"
+            } else {
+                "invalid HTTP admission limits"
+            };
+            assert_eq!(
+                failure.message.to_string(),
+                expected,
+                "unexpected result for max_active={max_active}, frontend_workers={frontend_workers}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_start_accepts_queue_capacity_up_to_four_times_request_lanes_and_rejects_out_of_range() {
+        use crate::{
+            model::{ParallelismContract, contract::GraphOperation},
+            scheduler::SchedulerLimits,
+        };
+        use sha2::{Digest, Sha256};
+
+        let directory = std::env::temp_dir().join(format!(
+            "flare-queue-capacity-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        std::fs::create_dir(&directory).unwrap();
+        let _cleanup = RemoveOnDrop(directory.clone());
+
+        let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .map(|ch| ch.to_string())
+            .collect();
+        alphabet.sort_unstable();
+        let eos_id = alphabet.len() as u32;
+        let vocab: tokenizers::models::bpe::Vocab = alphabet
+            .into_iter()
+            .enumerate()
+            .map(|(id, text)| (text, id as u32))
+            .collect();
+        let mut tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        tokenizer.with_pre_tokenizer(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+        ));
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        tokenizer
+            .add_special_tokens([tokenizers::AddedToken::from("<eos>", true)])
+            .unwrap();
+        let vocab_size = tokenizer.get_vocab_size(true);
+        let write_asset = |name: &str, bytes: &[u8]| {
+            let path = directory.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            json!({"path": path, "sha256": format!("{:x}", Sha256::digest(bytes))})
+        };
+        let tokenizer_asset = write_asset(
+            "tokenizer.json",
+            tokenizer.to_string(false).unwrap().as_bytes(),
+        );
+        let template_asset =
+            write_asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}");
+
+        let max_queue = 4 * crate::execution::REQUEST_LANES;
+        assert_eq!(max_queue, 2048);
+        let cases: [(usize, usize, usize, usize, bool); 8] = [
+            (256, 256, 256, 0, false),
+            (256, 256, 256, 1024, true),
+            (257, 257, 257, 1025, true),
+            (257, 257, 257, 4 * 257, true),
+            (384, 384, 384, 4 * 384, true),
+            (512, 512, 512, max_queue, true),
+            (512, 64, 512, max_queue, true),
+            (512, 512, 512, max_queue + 1, false),
+        ];
+        for (manifest_max_active, max_active, frontend_workers, queue_capacity, expect_accepted) in
+            cases
+        {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.contract.vocabulary = vocab_size;
+            model.contract.input_vocabulary = vocab_size;
+            model.prepared_sequence_tokens = 2048;
+            model.limits = SchedulerLimits {
+                request_slots: manifest_max_active.next_power_of_two(),
+                max_active: manifest_max_active,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: (manifest_max_active as u32) * 32,
+                snapshots: 40,
+            };
+            model.eos_token_ids = vec![eos_id];
+            model.parallelism = ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            };
+            model.contract.graphs.retain(|graph| {
+                graph.kind != GraphOperation::Speculative
+                    && graph.graph.split('-').nth(1) == Some("1")
+            });
+            let mut manifest = crate::model::testing::manifest(&model);
+            manifest.max_active = manifest_max_active;
+            for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+                graph.handle = index + 1;
+            }
+            let config = json!({
+                "identity": "22".repeat(32),
+                "model_id": "queue-capacity-bound",
+                "max_active": max_active,
+                "max_sequence_tokens": model.prepared_sequence_tokens,
+                "prefill_chunk_size": model.limits.prefill_chunk_size,
+                "pages": model.limits.pages,
+                "snapshots": model.limits.snapshots,
+                "queue_capacity": queue_capacity,
+                "frontend_workers": frontend_workers,
+                "parallelism": model.parallelism,
+                "model_contract": model.contract,
+                "sampling_defaults": model.sampling_defaults,
+                "frontend": {"tokenizer": {}, "eos_token_ids": [eos_id]},
+                "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset},
+            });
+            let bootstrap = Bootstrap::load(&config.to_string(), &manifest).unwrap_or_else(|err| {
+                panic!(
+                    "bootstrap failed for max_active={max_active}, queue_capacity={queue_capacity}: {err}"
+                )
+            });
+            assert_eq!(bootstrap.server.queue_capacity, queue_capacity);
+            // SAFETY: The ByteLevel tokenizer clears `GrammarCompiler::new`, and passing
+            // `peers = None` for a 4-rank DP-EP contract forces `ModelRuntime::start_retaining_drain`
+            // to return synchronously inside `start_dp_ep_runtime` immediately after request/event
+            // queue validation, without spawning worker threads or dereferencing manifest handles.
+            let failure = match unsafe {
+                Server::start(
+                    manifest,
+                    bootstrap.model,
+                    bootstrap.frontend,
+                    bootstrap.images,
+                    bootstrap.server,
+                    None,
+                )
+            } {
+                Ok(_) => panic!(
+                    "expected synchronous rejection for max_active={max_active}, queue_capacity={queue_capacity}"
+                ),
+                Err(failure) => failure,
+            };
+            assert!(failure.drained);
+            let expected = if expect_accepted {
+                "DP-EP core declares 4 ranks but received mismatched rank manifests"
+            } else {
+                "invalid native request/event queue capacity"
+            };
+            assert_eq!(
+                failure.message.to_string(),
+                expected,
+                "unexpected result for max_active={max_active}, queue_capacity={queue_capacity}"
+            );
+        }
     }
 }
 
@@ -1402,6 +1730,86 @@ mod observation_tests {
         assert_eq!(raw["worker_sm_count"], 8);
         assert_eq!(raw["state"], "running");
         assert_eq!(raw["counters"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn http_ingress_capacity_scales_with_dp_ep_world_size() {
+        use crate::model::ParallelismContract;
+        assert_eq!(http_ingress_capacity(16, 64, ParallelismContract::Tp).unwrap(), 80);
+        assert_eq!(
+            http_ingress_capacity(
+                16,
+                128,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 0,
+                    ep_max_local_tokens: 0,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
+                },
+            )
+            .unwrap(),
+            528
+        );
+        assert_eq!(
+            http_ingress_capacity(
+                16,
+                512,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 0,
+                    ep_max_local_tokens: 0,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
+                },
+            )
+            .unwrap(),
+            2064
+        );
+        assert_eq!(
+            http_ingress_capacity(2048, 512, ParallelismContract::Tp).unwrap(),
+            2560
+        );
+        assert_eq!(
+            http_ingress_capacity(
+                2048,
+                512,
+                ParallelismContract::DpEp {
+                    world_size: 4,
+                    ep_hetero_recv_tokens: 0,
+                    ep_max_local_tokens: 0,
+                    dp_ep_narrow_max_fleet_concurrency: 0,
+                },
+            )
+            .unwrap(),
+            4096
+        );
+        assert!(http_ingress_capacity(usize::MAX, 1, ParallelismContract::Tp).is_err());
+        assert!(http_ingress_capacity(
+            16,
+            usize::MAX,
+            ParallelismContract::DpEp {
+                world_size: 2,
+                ep_hetero_recv_tokens: 0,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn http_worker_threads_scales_for_large_dp_ep_fleets_and_preserves_small_defaults() {
+        // <= 256 fleet slots preserves the existing clamp(2, 8) behavior.
+        assert_eq!(http_worker_threads(1, 32, 1), 2);
+        assert_eq!(http_worker_threads(4, 32, 1), 4);
+        assert_eq!(http_worker_threads(64, 256, 4), 8);
+        // C512 scales up to 16 while preserving core headroom for GPU rank threads.
+        assert_eq!(http_worker_threads(64, 512, 4), 16);
+        assert_eq!(http_worker_threads(12, 512, 4), 8);
+        // C1024+ scales up to 24 on multi-core hosts without starving GPU rank threads on small hosts.
+        assert_eq!(http_worker_threads(64, 1024, 4), 24);
+        assert_eq!(http_worker_threads(24, 1024, 4), 20);
+        assert_eq!(http_worker_threads(8, 1024, 4), 4);
+        assert_eq!(http_worker_threads(4, 1024, 4), 2);
     }
 
     #[test]

@@ -2961,12 +2961,22 @@ fn deployment_preparation_compatible(
     a: &wire::DeploymentBody,
     b: &wire::DeploymentBody,
 ) -> Result<bool> {
-    let a = crate::runtime_core::resolve_preparation(a.preparation.as_ref(), a.rebuild.as_ref())?;
-    let b = crate::runtime_core::resolve_preparation(b.preparation.as_ref(), b.rebuild.as_ref())?;
-    Ok(crate::runtime_core::compatible_for_combine(
-        a.as_deref(),
-        b.as_deref(),
-    ))
+    let a_prep =
+        crate::runtime_core::resolve_preparation(a.preparation.as_ref(), a.rebuild.as_ref())?;
+    let b_prep =
+        crate::runtime_core::resolve_preparation(b.preparation.as_ref(), b.rebuild.as_ref())?;
+    let world_a = crate::core::schema::effective_tensor_parallel(a)
+        .map(|w| w as usize)
+        .unwrap_or(a.ranks.len());
+    let world_b = crate::core::schema::effective_tensor_parallel(b)
+        .map(|w| w as usize)
+        .unwrap_or(b.ranks.len());
+    let pa = crate::runtime_core::parallelism_from_preparation(a_prep.as_deref(), world_a)?;
+    let pb = crate::runtime_core::parallelism_from_preparation(b_prep.as_deref(), world_b)?;
+    Ok(
+        crate::runtime_core::compatible_for_combine(a_prep.as_deref(), b_prep.as_deref())
+            && crate::runtime_core::parallelism_compatible_for_combine(pa, pb),
+    )
 }
 
 #[cfg(test)]
@@ -3794,12 +3804,13 @@ fn is_reserved_primary_tensor(name: &str) -> bool {
 }
 
 fn companion_path_priority(relative: &str) -> u8 {
+    let is_layout_weight = relative.starts_with("weights/tp") || relative.starts_with("weights/dp");
     if relative.starts_with("weights/shared/")
         || relative.starts_with("weights/shard-")
         || relative.starts_with("weights/canonical/")
     {
         0
-    } else if relative.starts_with("weights/") && !relative.starts_with("weights/tp") {
+    } else if relative.starts_with("weights/") && !is_layout_weight {
         1
     } else if relative.starts_with("weights/") {
         2
@@ -11189,6 +11200,100 @@ mod tests {
     }
 
     #[test]
+    fn combine_rejects_mixed_tp_and_dp_ep_or_mismatched_dp_ep_sizes() {
+        let scratch = Scratch::new("dp-ep-combine-isolation");
+        let rng = SystemRandom::new();
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let full: Vec<u8> = (0..8).collect();
+        let matrix: Vec<u8> = (10..18).collect();
+        let half0 = &full[0..4];
+        let half1 = &full[4..8];
+        let col0 = [10u8, 12, 14, 16];
+        let col1 = [11u8, 13, 15, 17];
+
+        let manifest = |dp_ep: bool| runtime::PreparationManifest {
+            version: crate::runtime_core::PREPARATION_MANIFEST_VERSION,
+            recipe: "moe".into(),
+            source_identity: "src".into(),
+            checkpoint_repository: "owner/model".into(),
+            checkpoint_revision: "rev".into(),
+            local_checkpoint: false,
+            reproduction_args: vec![],
+            parameters: if dp_ep {
+                vec![runtime::PreparationParameter {
+                    key: "dp_ep".into(),
+                    scope: runtime::PreparationParameterScope::Deployment as i32,
+                    value: Some(runtime::PreparationValue {
+                        value: Some(runtime::preparation_value::Value::BoolValue(true)),
+                    }),
+                }]
+            } else {
+                vec![]
+            },
+        };
+        let tp1 = publish_source_full(
+            &scratch,
+            "tp1",
+            1,
+            &[full.as_slice()],
+            &[matrix.as_slice()],
+            &key,
+            &publisher,
+            "model",
+            EngramFixture::None,
+            Some(manifest(false)),
+            None,
+            false,
+        );
+        let dp2 = publish_source_full(
+            &scratch,
+            "dp2",
+            2,
+            &[half0, half1],
+            &[col0.as_slice(), col1.as_slice()],
+            &key,
+            &publisher,
+            "model",
+            EngramFixture::None,
+            Some(manifest(true)),
+            None,
+            false,
+        );
+        let mixed = combine(&CombineRequest {
+            sources: &[tp1, dp2],
+            output: &scratch.join("mixed-tp1-dp2"),
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap_err();
+        assert_eq!(
+            mixed.to_string(),
+            "source deployments disagree on checkpoint or preparation semantics"
+        );
+
+        let body = |tp: u32, dp_ep: bool| wire::DeploymentBody {
+            tensor_parallel: tp,
+            preparation: Some(manifest(dp_ep)),
+            ..Default::default()
+        };
+        assert!(!deployment_preparation_compatible(&body(4, false), &body(4, true)).unwrap());
+        assert!(!deployment_preparation_compatible(&body(2, true), &body(4, true)).unwrap());
+        assert!(deployment_preparation_compatible(&body(4, true), &body(4, true)).unwrap());
+        assert!(deployment_preparation_compatible(&body(2, false), &body(4, false)).unwrap());
+    }
+
+    #[test]
     fn inject_dependency_descriptors_and_promote_handle_externalized_bodies() {
         let scratch = Scratch::new("external-body-combine");
         let rng = SystemRandom::new();
@@ -13512,5 +13617,24 @@ mod tests {
             "conflicting PayloadDescriptor.nbytes for one PayloadId must be rejected"
         );
         assert!(!conflict_out.exists());
+    }
+
+    #[test]
+    fn companion_path_priority_ranks_dp_ep_weights_below_canonical_paths() {
+        assert_eq!(companion_path_priority("weights/shared/w.safetensors"), 0);
+        assert_eq!(companion_path_priority("weights/layer-000.safetensors"), 1);
+        assert_eq!(
+            companion_path_priority("weights/tp4/rank-0/layer-000.safetensors"),
+            2
+        );
+        assert_eq!(
+            companion_path_priority("weights/dp4ep4/rank-0/layer-000.safetensors"),
+            2
+        );
+        assert!(
+            companion_path_priority("weights/layer-000.safetensors")
+                < companion_path_priority("weights/dp4ep4/rank-0/layer-000.safetensors")
+        );
+        assert_eq!(companion_path_priority("deployments/gb202-dp4ep4/graph.bin"), 3);
     }
 }
