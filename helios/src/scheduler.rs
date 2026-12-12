@@ -2078,6 +2078,64 @@ impl RequestScheduler {
     pub fn free_snapshot_count(&self) -> usize {
         self.free_snapshots.len()
     }
+    /// Whether `handle` is still expected to publish a checkpoint at `target_tokens`
+    /// (including while checkpoint cost measurements are not yet known).
+    ///
+    /// Returns `false` when the request is absent, has already consumed or scheduled
+    /// prefill past `target_tokens`, has suppressed `target_tokens` through
+    /// `trailing_anchor_gate`, or when the current checkpoint selection with known timings
+    /// already omits `target_tokens` (such as budget-skipped or headroom-strided cuts).
+    #[cfg(feature = "server")]
+    pub(crate) fn may_publish_checkpoint_at(
+        &self,
+        handle: RequestHandle,
+        target_tokens: usize,
+    ) -> bool {
+        let Ok(request) = self.request(handle) else {
+            return false;
+        };
+        let target = target_tokens as u64;
+        if request.consumed_tokens > target {
+            return false;
+        }
+        match request.phase {
+            RequestPhase::Initialize | RequestPhase::Restore => {}
+            RequestPhase::Prefill => {
+                if request.consumed_tokens >= target || request.scheduled_consumed > target {
+                    return false;
+                }
+            }
+            RequestPhase::Snapshot => return request.consumed_tokens == target,
+            _ => return false,
+        }
+        if request.suppressed_trailing_anchor == Some(target_tokens) {
+            return false;
+        }
+        let Some(anchor) = self.request_anchor_endpoint(request) else {
+            return false;
+        };
+        let raw_anchor = request.checkpoint_anchor();
+        if target_tokens == raw_anchor && anchor != raw_anchor {
+            return false;
+        }
+        if target_tokens != anchor && self.policy.checkpoint_extra_work_fraction == 0.0 {
+            return false;
+        }
+        if let Some(next_cut) = self.estimated_checkpoint_cut(request) {
+            if next_cut == target_tokens {
+                return true;
+            }
+            if next_cut > target_tokens
+                && self
+                    .costs
+                    .measured_duration(GraphKind::Snapshot, 1)
+                    .is_some()
+            {
+                return false;
+            }
+        }
+        true
+    }
     /// Slots a new request can take: empty, not retiring, with a generation left.
     pub fn free_slot_count(&self) -> usize {
         self.slots

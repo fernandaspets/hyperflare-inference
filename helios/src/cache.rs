@@ -763,9 +763,15 @@ impl PrefixCheckpointCache {
             }
             return Ok(PublishResult::Existing { id, ready });
         }
+        // Inherit reuse protection only along a non-shared lineage (`published_children < 2`).
+        // Once a checkpoint has fanned out into a shared branch anchor (such as a multi-session
+        // system prompt), brand-new cold arrivals attaching beneath it start in the probationary
+        // tier rather than immediately displacing active multi-turn sessions.
         let inherited_reuse = proposal.parent.is_some_and(|parent_id| {
             let parent = &self.nodes[&parent_id];
-            self.is_protected(parent) && parent_len.saturating_mul(2) >= tail_tokens
+            self.is_protected(parent)
+                && parent.published_children < 2
+                && parent_len.saturating_mul(2) >= tail_tokens
         });
         let next_id = self
             .next_id

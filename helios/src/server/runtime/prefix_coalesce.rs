@@ -39,8 +39,9 @@ fn scheduler_can_publish_checkpoint(scheduler: &RequestScheduler) -> bool {
 
 /// Returns `true` while `leader` is still actively prefilling toward `target_tokens` or running
 /// its `Snapshot` capture at `target_tokens`. Returns `false` the instant the checkpoint is
-/// published (leaving `Snapshot` at `consumed_tokens >= target_tokens`), skipped, or the leader
-/// exits prefill / cancels / completes.
+/// published (leaving `Snapshot` at `consumed_tokens >= target_tokens`), a prefill chunk is
+/// scheduled past `target_tokens` without cutting there, or the leader exits prefill / cancels /
+/// completes.
 pub(super) fn leader_pending(
     scheduler: &RequestScheduler,
     leader: RequestHandle,
@@ -51,8 +52,9 @@ pub(super) fn leader_pending(
     };
     let target = target_tokens as u64;
     match live.phase {
-        RequestPhase::Initialize | RequestPhase::Restore | RequestPhase::Prefill => {
-            live.consumed_tokens < target
+        RequestPhase::Initialize | RequestPhase::Restore => live.consumed_tokens < target,
+        RequestPhase::Prefill => {
+            live.consumed_tokens < target && live.scheduled_consumed() <= target
         }
         RequestPhase::Snapshot => live.consumed_tokens <= target,
         _ => false,
@@ -93,6 +95,7 @@ pub(super) fn find_leader<'a>(
         resident_tokens,
         exclude_slot,
         true,
+        true,
     )
 }
 
@@ -124,6 +127,7 @@ pub(super) fn find_narrow_leader<'a>(
         resident_tokens,
         None,
         false,
+        false,
     )
 }
 
@@ -135,6 +139,7 @@ fn find_leader_inner<'a>(
     resident_tokens: usize,
     exclude_slot: Option<usize>,
     skip_shadow_replicas: bool,
+    check_local_plan: bool,
 ) -> Option<(RequestHandle, usize)> {
     if !prompt_is_coalesceable(candidate) {
         return None;
@@ -189,6 +194,8 @@ fn find_leader_inner<'a>(
                 || target > a_tokens.len()
                 || target > c_tokens.len()
                 || !leader_pending(scheduler, leader.request, target)
+                || (check_local_plan
+                    && !scheduler.may_publish_checkpoint_at(leader.request, target))
                 || !prefix_matches(a_tokens, c_tokens, target)
             {
                 return;
@@ -646,11 +653,12 @@ mod tests {
         let (mut worker, _tx) = harness.worker();
         let mut leader_tokens = shared.clone();
         leader_tokens.extend((0..128).map(|i| i % 5));
-        let (mut l0, _lg0) = harness.incoming(leader_tokens, 2);
+        let (mut l0, _lg0) = harness.incoming(leader_tokens.clone(), 2);
         l0.prompt.message_boundaries = vec![896];
+        l0.prompt.preserve_message_anchor = true;
         worker.enqueue(vec![l0]);
         let _ = worker.admit().unwrap();
-        let (cand, _cg) = harness.incoming(shared, 2);
+        let (cand, _cg) = harness.incoming(shared.clone(), 2);
         assert!(
             find_leader(&worker.active, &worker.scheduler, 64, &cand.prompt, 512, None).is_none(),
             "must not coalesce behind a leader at consumed=0 when candidate already has resident=512"
@@ -659,6 +667,20 @@ mod tests {
             find_leader(&worker.active, &worker.scheduler, 64, &cand.prompt, 0, None)
                 .map(|(_, target)| target),
             Some(896)
+        );
+
+        // When known timings show the leader's interior boundary 896 is budget-skipped
+        // (`preserve_message_anchor = false`), find_leader must not stall followers behind it.
+        let (mut worker, _tx) = harness.worker();
+        let (mut skipped_leader, _slg) = harness.incoming(leader_tokens, 2);
+        skipped_leader.prompt.message_boundaries = vec![896];
+        skipped_leader.prompt.preserve_message_anchor = false;
+        worker.enqueue(vec![skipped_leader]);
+        let _ = worker.admit().unwrap();
+        let (cand2, _cg2) = harness.incoming(shared, 2);
+        assert!(
+            find_leader(&worker.active, &worker.scheduler, 64, &cand2.prompt, 0, None).is_none(),
+            "must not coalesce behind an interior boundary already excluded by known checkpoint budget"
         );
     }
 
@@ -729,9 +751,10 @@ mod tests {
         let harness = TestHarness::new(16, 1024, 32, 512);
         let (mut worker, _tx) = harness.worker();
 
-        // With preserve_message_anchor = false and flat 500us prefill costs, splitting 1024 at 896
-        // exceeds the extra-work budget so the scheduler skips the interior snapshot. Followers
-        // must still unblock immediately as soon as the leader's consumed_tokens crosses 896.
+        // With preserve_message_anchor = false and known flat 500us prefill costs, splitting 1024
+        // at 896 exceeds the extra-work budget so the scheduler will not publish 896.
+        // Wide find_leader checks `may_publish_checkpoint_at` and admits all 4 immediately
+        // instead of stalling 3 followers for a full wave behind a skipped checkpoint.
         let shared_sys: Vec<u32> = (0..896).map(|i| 10 + (i % 50)).collect();
         let mut burst = Vec::new();
         let mut streams = Vec::new();
@@ -746,8 +769,8 @@ mod tests {
         }
         worker.enqueue(burst);
         let _ = worker.admit().unwrap();
-        assert_eq!(worker.active_count(), 1);
-        assert_eq!(worker.pending.len(), 3);
+        assert_eq!(worker.active_count(), 4);
+        assert_eq!(worker.pending.len(), 0);
 
         drive_worker_to_completion(&mut worker, 16);
         for (idx, mut stream) in streams.into_iter().enumerate() {
@@ -758,8 +781,134 @@ mod tests {
                     break;
                 }
             }
-            assert!(finished, "stream {idx} must complete cleanly even when interior boundary is budget-skipped");
+            assert!(
+                finished,
+                "stream {idx} must complete cleanly when interior boundary is budget-skipped"
+            );
         }
+    }
+
+    #[test]
+    fn leader_pending_unblocks_early_when_prefill_chunk_schedules_past_skipped_target() {
+        let harness = TestHarness::new(16, 1024, 32, 512);
+        let (mut worker, _tx) = harness.worker();
+
+        // Leader has prompt_len = 1024 with budget-skipped boundary 896 (chunk size 512 ->
+        // chunk 1 schedules 0..512, chunk 2 schedules 512..1024 past 896 without cutting at 896).
+        let prompt: Vec<u32> = (0..1024).map(|i| i % 5).collect();
+        let (mut inc, _stream) = harness.incoming(prompt, 4);
+        inc.prompt.message_boundaries = vec![896];
+        inc.prompt.preserve_message_anchor = false;
+        worker.enqueue(vec![inc]);
+        let _ = worker.admit().unwrap();
+        let h = worker.active[0].as_ref().unwrap().request;
+
+        let mut sequence = 0u64;
+        let step_and_complete = |worker: &mut Worker<'_>, expected: GraphKind, sequence: &mut u64| {
+            let (step, _) = worker.plan().unwrap();
+            let step = step.expect("step");
+            assert_eq!(step.kind, expected);
+            *sequence += 1;
+            let fence = Fence(*sequence);
+            worker.reserve_and_pack(&step, fence).unwrap();
+            let mut records = vec![CompletionRecord::default(); 16];
+            for lane in &step.lanes {
+                let live = worker.scheduler.request(lane.request).unwrap();
+                let new_consumed = match step.kind {
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                        lane.start_position + lane.tokens as u64
+                    }
+                    _ => live.consumed_tokens,
+                };
+                records[lane.request.slot as usize] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: *sequence as i64,
+                    consumed_tokens: new_consumed as i64,
+                    generated_tokens: live.generated_tokens as i64,
+                    token_id: -1,
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            let frame = FrameCompletion {
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                packed_grammar_drafts: None,
+                fence,
+                graph_index: worker
+                    .inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.unique_graph_index(&step))
+                    .unwrap_or(0),
+                timing: Default::default(),
+                records: records.into(),
+            };
+            worker.complete(step.kind, frame).unwrap();
+        };
+
+        // Complete Init + first 0..512 prefill chunk.
+        step_and_complete(&mut worker, GraphKind::Init, &mut sequence);
+        step_and_complete(&mut worker, GraphKind::Prefill, &mut sequence);
+        assert_eq!(worker.scheduler.request(h).unwrap().consumed_tokens, 512);
+        assert_eq!(worker.scheduler.request(h).unwrap().scheduled_consumed(), 512);
+        assert!(leader_pending(&worker.scheduler, h, 896));
+
+        // Plan & reserve chunk 2 (512..1024) WITHOUT completing it yet: scheduled_consumed
+        // immediately advances to 1024 > 896 while consumed_tokens is still 512 < 896.
+        // leader_pending must unblock waiting followers right away instead of stalling until completion.
+        let (step, _) = worker.plan().unwrap();
+        let step = step.expect("second prefill chunk");
+        assert!(matches!(
+            step.kind,
+            GraphKind::Prefill | GraphKind::TerminalPrefill
+        ));
+        sequence += 1;
+        worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        let live = worker.scheduler.request(h).unwrap();
+        assert_eq!(live.consumed_tokens, 512);
+        assert_eq!(live.scheduled_consumed(), 1024);
+        assert!(
+            !leader_pending(&worker.scheduler, h, 896),
+            "scheduling a prefill chunk past a skipped target must immediately unblock followers"
+        );
+        assert!(
+            leader_pending(&worker.scheduler, h, 1024),
+            "target matching the scheduled chunk end (1024) must still stay pending"
+        );
+    }
+
+    #[test]
+    fn find_leader_falls_back_to_planned_boundary_when_deeper_boundary_is_skipped() {
+        let harness = TestHarness::new(16, 1024, 32, 512);
+        let (mut worker, _tx) = harness.worker();
+
+        // Leader has prompt_len = 1024 with two message boundaries:
+        // - 512 (zero split overhead at chunk boundary -> planned!)
+        // - 896 (sub-chunk trailing boundary with preserve_message_anchor = false -> budget-skipped!)
+        // Even though candidate shares 896 tokens, find_leader must skip 896 and fall back to
+        // the planned 512-token boundary (or 1024 for identical prompts).
+        let shared_512: Vec<u32> = (0..512).map(|i| 10 + (i % 50)).collect();
+        let mut shared_896 = shared_512.clone();
+        shared_896.extend((0..384).map(|i| 100 + (i % 50)));
+        let mut leader_tokens = shared_896.clone();
+        leader_tokens.extend((0..128).map(|k| 1000 + k));
+        let (mut l0, _lg0) = harness.incoming(leader_tokens, 2);
+        l0.prompt.message_boundaries = vec![512, 896];
+        l0.prompt.preserve_message_anchor = false;
+        worker.enqueue(vec![l0]);
+        let _ = worker.admit().unwrap();
+
+        let mut follower_tokens = shared_896;
+        follower_tokens.extend((0..128).map(|k| 2000 + k));
+        let (cand, _cg) = harness.incoming(follower_tokens, 2);
+        let picked = find_leader(&worker.active, &worker.scheduler, 64, &cand.prompt, 0, None);
+        assert_eq!(
+            picked.map(|(_, target)| target),
+            Some(512),
+            "find_leader must fall back from budget-skipped 896 to planned boundary 512"
+        );
     }
 
     #[test]
