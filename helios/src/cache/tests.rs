@@ -3024,7 +3024,7 @@ fn evictable_and_page_leaf_indexes_match_linear_scan_under_random_churn() {
     let mut tok_salt = 10_000u32;
 
     for step in 0..800usize {
-        let op = next_u64() % 10;
+        let op = next_u64() % 11;
         match op {
             0..=3 => {
                 // Publish a new root or child checkpoint (mix of 0-page and multi-page,
@@ -3136,6 +3136,18 @@ fn evictable_and_page_leaf_indexes_match_linear_scan_under_random_churn() {
                     cache.cancel_publication(id).unwrap();
                 }
             }
+            9 => {
+                // Mark a random ready checkpoint used through a future fence (exercises
+                // `bump_last_use`, `pending_immediate`, and `immediate_*` index transitions).
+                if !live.is_empty() {
+                    let idx = (next_u64() as usize) % live.len();
+                    let id = live[idx].0;
+                    if cache.checkpoint(id).is_ok_and(|c| c.ready()) {
+                        let through = Fence(fence + 1 + (next_u64() % 3));
+                        cache.mark_used(id, through).unwrap();
+                    }
+                }
+            }
             _ => {
                 // Evict one victim via dedicated page-pressure or regular candidate.
                 let victim = if next_u64() % 2 == 0 {
@@ -3181,28 +3193,39 @@ fn evictable_and_page_leaf_indexes_match_linear_scan_under_random_churn() {
                     "eviction_candidate_within_budget diverged at step {step}"
                 );
 
-                let fast_pressure = cache.eviction_candidate_dedicated_page_pressure(
-                    below, immediate, budget, false,
-                );
-                let slow_pressure = cache.eviction_candidate_with_priority(
-                    below,
-                    immediate,
-                    budget,
-                    |node, role_preserving| {
-                        let can_free_page =
-                            node.child_count() == 0 && !node.tail_pages().is_empty();
-                        (
-                            !can_free_page,
-                            node.protection_tier(),
-                            node.retention_rank().use_epoch,
-                            !role_preserving,
+                for skip_pinned_ancestors in [false, true] {
+                    let fast_pressure = cache.eviction_candidate_dedicated_page_pressure(
+                        below,
+                        immediate,
+                        budget,
+                        skip_pinned_ancestors,
+                    );
+                    let slow_pressure = cache
+                        .eviction_candidate_with_priority(
+                            below,
+                            immediate,
+                            budget,
+                            |node, role_preserving| {
+                                let can_free_page =
+                                    node.child_count() == 0 && !node.tail_pages().is_empty();
+                                (
+                                    skip_pinned_ancestors && node.pin_count() > 0,
+                                    !can_free_page,
+                                    node.protection_tier(),
+                                    node.retention_rank().use_epoch,
+                                    !role_preserving,
+                                )
+                            },
                         )
-                    },
-                );
-                assert_eq!(
-                    fast_pressure, slow_pressure,
-                    "eviction_candidate_dedicated_page_pressure diverged at step {step}"
-                );
+                        .filter(|&(id, _)| {
+                            !skip_pinned_ancestors
+                                || cache.checkpoint(id).unwrap().pin_count() == 0
+                        });
+                    assert_eq!(
+                        fast_pressure, slow_pressure,
+                        "eviction_candidate_dedicated_page_pressure(skip_pinned_ancestors={skip_pinned_ancestors}) diverged at step {step}"
+                    );
+                }
             }
         }
     }
@@ -3211,6 +3234,68 @@ fn evictable_and_page_leaf_indexes_match_linear_scan_under_random_churn() {
         cache.unpin(id).unwrap();
     }
     let _ = cache.stats();
+}
+
+#[test]
+fn immediate_eviction_indexes_track_pending_fences_and_advance_completed() {
+    const PAGE_TOKENS: usize = 64;
+    let mut cache = PrefixCheckpointCache::new([7; 32], 64, 16, PAGE_TOKENS).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..6u32 {
+        let mut hist = PrefixHistory::new([7; 32]);
+        hist.append(&vec![50_000 + i; PAGE_TOKENS], &[]).unwrap();
+        let id = match cache
+            .publish_with_retention(
+                &hist,
+                &proposal(None, PAGE_TOKENS as u64, &[i], i, 0),
+                RetentionRole::Endpoint,
+                (i as u64) + 1,
+            )
+            .unwrap()
+        {
+            PublishResult::Created { id, .. } => id,
+            other => panic!("unexpected {other:?}"),
+        };
+        ids.push(id);
+    }
+    let _ = cache.stats();
+
+    // Mark the oldest 5 checkpoints as actively read through future fences 2..=6 while
+    // `completed` stays at Fence(0); only `ids[5]` remains immediately evictable.
+    for (idx, &id) in ids[..5].iter().enumerate() {
+        cache.mark_used(id, Fence((idx as u64) + 2)).unwrap();
+    }
+    let _ = cache.stats();
+
+    assert_eq!(cache.eviction_candidate(None, false), Some(ids[0]));
+    assert_eq!(cache.eviction_candidate(None, true), Some(ids[5]));
+    assert_eq!(
+        cache.eviction_candidate_dedicated_page_pressure(None, true, None, true),
+        Some((ids[5], 0))
+    );
+
+    // Mark `ids[5]` pending too -> immediate selection returns None without scanning pending nodes.
+    cache.mark_used(ids[5], Fence(10)).unwrap();
+    let _ = cache.stats();
+    assert_eq!(cache.eviction_candidate(None, true), None);
+    assert_eq!(
+        cache.eviction_candidate_dedicated_page_pressure(None, true, None, false),
+        None
+    );
+
+    // Advance fence to 3 -> `ids[0]` (fence 2) and `ids[1]` (fence 3) promote to immediate indexes.
+    cache.advance_completed(Fence(3)).unwrap();
+    let _ = cache.stats();
+    assert_eq!(cache.eviction_candidate(None, true), Some(ids[0]));
+    assert_eq!(
+        cache.eviction_candidate_dedicated_page_pressure(None, true, None, true),
+        Some((ids[0], 0))
+    );
+
+    // Bumping `ids[0]` again back to a future fence removes it from immediate indexes cleanly.
+    cache.mark_used(ids[0], Fence(8)).unwrap();
+    let _ = cache.stats();
+    assert_eq!(cache.eviction_candidate(None, true), Some(ids[1]));
 }
 
 #[test]
@@ -3330,6 +3415,132 @@ fn bench_eviction_index_vs_linear_scan() {
             "| {n} | {plain_linear_ns:.1} | {plain_indexed_ns:.1} | {:.1}x | {pressure_linear_ns:.1} | {pressure_indexed_ns:.1} | {:.1}x |",
             plain_linear_ns / plain_indexed_ns.max(0.1),
             pressure_linear_ns / pressure_indexed_ns.max(0.1),
+        );
+    }
+
+    // Pending-fence backlog benchmark (`immediate = true` when 99% of evictable checkpoints
+    // have `last_use > completed`, comparing a scan over `evictable` skipping pending entries
+    // against the `immediate_evictable` / `immediate_page_leaves` indexed lookup).
+    println!();
+    println!(
+        "| checkpoints (99% pending) | plain_skip_scan_ns | plain_immediate_idx_ns | plain_speedup | pressure_skip_scan_ns | pressure_immediate_idx_ns | pressure_speedup |"
+    );
+    println!("|---:|---:|---:|---:|---:|---:|---:|");
+    for n in [512usize, 1_024, 4_096, 8_192] {
+        let mut cache = PrefixCheckpointCache::new(
+            [7; 32],
+            (n as u32) * 2 + 16,
+            (n as u32) + 16,
+            PAGE_TOKENS,
+        )
+        .unwrap();
+        let mut next_page = 0u32;
+        let mut next_snap = 0u32;
+        let mut all_ids = Vec::with_capacity(n);
+        for chain in 0..(n / 2) {
+            let mut hist = PrefixHistory::new([7; 32]);
+            let tok = 200_000 + chain as u32;
+            hist.append(&vec![tok; PAGE_TOKENS], &[]).unwrap();
+            let p0 = next_page;
+            next_page += 1;
+            let s0 = next_snap;
+            next_snap += 1;
+            let anc = match cache
+                .publish_with_retention(
+                    &hist,
+                    &proposal(None, PAGE_TOKENS as u64, &[p0], s0, 0),
+                    RetentionRole::Anchor,
+                    (chain as u64) * 2 + 1,
+                )
+                .unwrap()
+            {
+                PublishResult::Created { id, .. } => id,
+                other => panic!("unexpected {other:?}"),
+            };
+            hist.append(&vec![tok + 1_000_000; PAGE_TOKENS], &[])
+                .unwrap();
+            let p1 = next_page;
+            next_page += 1;
+            let s1 = next_snap;
+            next_snap += 1;
+            let leaf = match cache
+                .publish_with_retention(
+                    &hist,
+                    &proposal(Some(anc), (PAGE_TOKENS * 2) as u64, &[p1], s1, 0),
+                    RetentionRole::Endpoint,
+                    (chain as u64) * 2 + 2,
+                )
+                .unwrap()
+            {
+                PublishResult::Created { id, .. } => id,
+                other => panic!("unexpected {other:?}"),
+            };
+            all_ids.push((anc, leaf));
+        }
+        // Mark the oldest 99% of chains pending at Fence(5) while `completed == Fence(0)`.
+        let pending_chains = (all_ids.len() * 99) / 100;
+        for &(_, leaf) in &all_ids[..pending_chains] {
+            cache.mark_used(leaf, Fence(5)).unwrap();
+        }
+        let rank = RetentionRank {
+            use_epoch: (n as u64) * 4,
+            role: RetentionRole::Anchor,
+            consumed_tokens: 256,
+        };
+        let iters = if n >= 4_096 { 2_000 } else { 8_000 };
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            // Simulates the pre-index walk over `evictable` skipping `last_use > completed`.
+            let found = cache
+                .evictable
+                .iter()
+                .find_map(|&(_, _, id)| {
+                    let node = &cache.nodes[&id];
+                    (node.last_use.max(node.ready_after) <= cache.completed
+                        && (node.retention_rank(), id.value()) < (rank, cache.next_id))
+                    .then_some((id, 0u64))
+                });
+            black_box(found);
+        }
+        let plain_skip_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            black_box(cache.eviction_candidate_within_budget(Some(rank), true, None));
+        }
+        let plain_imm_ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            let found = cache
+                .evictable_page_leaves
+                .iter()
+                .find_map(|&(_, _, id)| {
+                    let node = &cache.nodes[&id];
+                    (node.last_use.max(node.ready_after) <= cache.completed
+                        && (node.retention_rank(), id.value()) < (rank, cache.next_id))
+                    .then_some((id, 0u64))
+                });
+            black_box(found);
+        }
+        let pressure_skip_ns = t2.elapsed().as_nanos() as f64 / iters as f64;
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            black_box(cache.eviction_candidate_dedicated_page_pressure(
+                Some(rank),
+                true,
+                None,
+                false,
+            ));
+        }
+        let pressure_imm_ns = t3.elapsed().as_nanos() as f64 / iters as f64;
+
+        println!(
+            "| {n} | {plain_skip_ns:.1} | {plain_imm_ns:.1} | {:.1}x | {pressure_skip_ns:.1} | {pressure_imm_ns:.1} | {:.1}x |",
+            plain_skip_ns / plain_imm_ns.max(0.1),
+            pressure_skip_ns / pressure_imm_ns.max(0.1),
         );
     }
 }
