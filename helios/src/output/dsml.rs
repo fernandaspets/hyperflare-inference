@@ -26,6 +26,50 @@ pub(crate) const CONTROL_MARKERS: [&str; 2] = [
     deepseek_recipe_core::special_tokens::SpecialToken::Dsml.default_str(),
 ];
 
+/// Appends `text` with RFC 8259 / `serde_json` string-body escaping (without outer quotes).
+#[inline]
+fn push_json_escaped(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&text[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let seq = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                out.push_str(std::str::from_utf8(&seq).expect("ASCII hex escape is valid UTF-8"));
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&text[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
 #[derive(Default)]
 struct Call {
     name: String,
@@ -177,9 +221,7 @@ impl<const SPACED: bool> DsmlOutput<SPACED> {
                 } => {
                     let call = self.call.as_mut().ok_or("DeepSeek tool arguments have no call")?;
                     if string {
-                        let escaped = serde_json::to_string(source)
-                            .expect("serializing a string cannot fail");
-                        call.arguments.push_str(&escaped[1..escaped.len() - 1]);
+                        push_json_escaped(&mut call.arguments, source);
                     } else {
                         if call.strict && call.literal.is_some() {
                             for b in source.bytes() {
@@ -348,8 +390,7 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
         let special = self.last_token.take().and_then(|token| {
             self.special_tokens
                 .iter()
-                .find(|(id, _)| *id == token)
-                .map(|(_, text)| text.clone())
+                .position(|(id, _)| *id == token)
         });
         let plain_kind = if self.special_tokens.is_empty() {
             ChunkKind::Text
@@ -357,13 +398,15 @@ impl<const SPACED: bool> ModelOutput for DsmlOutput<SPACED> {
             ChunkKind::PlainTokens
         };
         let mut events = Vec::new();
-        if let Some(marker) = special {
-            if !text.ends_with(&marker) {
+        if let Some(idx) = special {
+            let marker = self.special_tokens[idx].1.as_str();
+            if !text.ends_with(marker) {
                 return Err("DeepSeek control token does not match decoded text".into());
             }
             let end = text.len() - marker.len();
+            let is_dsml_marker = marker == "｜DSML｜";
             self.present(&text[..end], plain_kind, &mut events)?;
-            let kind = if marker == "｜DSML｜" && self.call.as_ref().is_some_and(|call| call.literal_quoted) {
+            let kind = if is_dsml_marker && self.call.as_ref().is_some_and(|call| call.literal_quoted) {
                 ChunkKind::PlainTokens
             } else { ChunkKind::SpecialToken };
             self.present(&text[end..], kind, &mut events)?;
@@ -428,9 +471,10 @@ fn validate_arguments(arguments: &str) -> Result<()> {
 #[cfg(feature = "server")]
 mod guard {
     use std::{
+        borrow::Cow,
         collections::{HashMap, HashSet},
         fmt,
-        sync::Arc,
+        sync::{Arc, OnceLock},
     };
 
     use llguidance::toktrie::{TokEnv, TokTrie};
@@ -479,6 +523,20 @@ mod guard {
     }
 
     impl DsmlDelimiters {
+        fn get(spaced: bool, use_sentinel: bool) -> &'static Self {
+            static SPACED_SENTINEL: OnceLock<DsmlDelimiters> = OnceLock::new();
+            static COMPACT_SENTINEL: OnceLock<DsmlDelimiters> = OnceLock::new();
+            static SPACED_PLAIN: OnceLock<DsmlDelimiters> = OnceLock::new();
+            static COMPACT_PLAIN: OnceLock<DsmlDelimiters> = OnceLock::new();
+            let slot = match (spaced, use_sentinel) {
+                (true, true) => &SPACED_SENTINEL,
+                (false, true) => &COMPACT_SENTINEL,
+                (true, false) => &SPACED_PLAIN,
+                (false, false) => &COMPACT_PLAIN,
+            };
+            slot.get_or_init(|| Self::new(spaced, use_sentinel))
+        }
+
         fn new(spaced: bool, use_sentinel: bool) -> Self {
             let m = if use_sentinel {
                 DSML_SENTINEL
@@ -519,12 +577,13 @@ mod guard {
     #[derive(Clone)]
     pub(crate) struct DsmlParameterGuard {
         tok_env: TokEnv,
+        trie_vocab: usize,
         vocab_size: usize,
         declared_params: Arc<HashMap<String, Vec<String>>>,
         closed_schema_tools: Arc<HashSet<String>>,
         think_end_tokens: Vec<u32>,
         dsml_tokens: Vec<u32>,
-        delims: DsmlDelimiters,
+        delims: &'static DsmlDelimiters,
         in_reasoning: bool,
         state: GuardState,
         tail: Vec<u8>,
@@ -660,6 +719,125 @@ mod guard {
         mask
     }
 
+    /// Stack-backed copy of one token's byte slice to avoid per-token heap allocation while
+    /// releasing the immutable borrow on `self.tok_env`.
+    enum TokenBytes {
+        Inline { buf: [u8; 64], len: u8 },
+        Heap(Vec<u8>),
+    }
+
+    impl TokenBytes {
+        #[inline]
+        fn copy_from_slice(bytes: &[u8]) -> Self {
+            if bytes.len() <= 64 {
+                let mut buf = [0u8; 64];
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Self::Inline {
+                    buf,
+                    len: bytes.len() as u8,
+                }
+            } else {
+                Self::Heap(bytes.to_vec())
+            }
+        }
+
+        #[inline]
+        fn as_slice(&self) -> &[u8] {
+            match self {
+                Self::Inline { buf, len } => &buf[..usize::from(*len)],
+                Self::Heap(vec) => vec.as_slice(),
+            }
+        }
+    }
+
+    #[inline]
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() {
+            return Some(0);
+        }
+        if needle.len() > haystack.len() {
+            return None;
+        }
+        let first = needle[0];
+        let last_start = haystack.len() - needle.len();
+        let mut i = 0;
+        while i <= last_start {
+            if let Some(rel) = haystack[i..=last_start].iter().position(|&b| b == first) {
+                let pos = i + rel;
+                if &haystack[pos..pos + needle.len()] == needle {
+                    return Some(pos);
+                }
+                i = pos + 1;
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn earliest_tag_bytes<'a>(haystack: &[u8], tags: &[&'a str]) -> Option<(usize, usize, &'a str)> {
+        let mut best: Option<(usize, usize, &'a str)> = None;
+        for (idx, &needle) in tags.iter().enumerate() {
+            if let Some(pos) = find_bytes(haystack, needle.as_bytes()) {
+                match best {
+                    Some((bpos, _, _)) if bpos <= pos => {}
+                    _ => best = Some((pos, idx, needle)),
+                }
+            }
+        }
+        best
+    }
+
+    #[inline]
+    fn decode_utf8_stream_cow<'a>(utf8_buf: &mut Vec<u8>, incoming: &'a [u8]) -> Cow<'a, str> {
+        if utf8_buf.is_empty()
+            && let Ok(valid) = std::str::from_utf8(incoming)
+        {
+            return Cow::Borrowed(valid);
+        }
+        Cow::Owned(decode_utf8_stream(utf8_buf, incoming))
+    }
+
+    /// Zero-allocation fast path when `use_sentinel` is active, the current token is not a
+    /// registered DSML control token, and `tail` contains no `DSML_SENTINEL_BYTE`.
+    ///
+    /// Because every sentinel delimiter requires `DSML_SENTINEL_BYTE` preceded only by `<`
+    /// (or `</` when `allow_slash`), no delimiter can match on this token and only the minimal
+    /// trailing `<` or `</` prefix needs to remain in `tail`. Returns `false` only for tokens
+    /// ending in an incomplete/invalid non-ASCII byte sequence that must flow through
+    /// `decode_utf8_stream`.
+    #[inline]
+    fn fast_advance_sentinel_prefix(
+        tail: &mut Vec<u8>,
+        utf8_buf: &mut Vec<u8>,
+        raw: &[u8],
+        allow_slash: bool,
+    ) -> bool {
+        let Some(&last) = raw.last() else {
+            return true;
+        };
+        if last < 0x80 {
+            let prev_ended_lt = tail.last() == Some(&b'<');
+            let had_empty_utf8 = utf8_buf.is_empty();
+            utf8_buf.clear();
+            tail.clear();
+            if allow_slash
+                && (raw.ends_with(b"</") || (raw == b"/" && prev_ended_lt && had_empty_utf8))
+            {
+                tail.extend_from_slice(b"</");
+            } else if last == b'<' {
+                tail.push(b'<');
+            }
+            return true;
+        }
+        if utf8_buf.is_empty() && std::str::from_utf8(raw).is_ok() {
+            tail.clear();
+            return true;
+        }
+        false
+    }
+
     fn earliest_tag<'a>(haystack: &str, tags: &[&'a str]) -> Option<(usize, usize, &'a str)> {
         let mut best: Option<(usize, usize, &'a str)> = None;
         for (idx, &needle) in tags.iter().enumerate() {
@@ -693,7 +871,8 @@ mod guard {
                 .filter(|(_, text)| text == super::CONTROL_MARKERS[1])
                 .map(|&(id, _)| id)
                 .collect();
-            let delims = DsmlDelimiters::new(spaced, !dsml_tokens.is_empty());
+            let delims = DsmlDelimiters::get(spaced, !dsml_tokens.is_empty());
+            let trie_vocab = tok_env.tok_trie().vocab_size();
             let in_reasoning = start == OutputStart::Reasoning;
             let state = if start == OutputStart::ToolBody {
                 GuardState::InCalls
@@ -702,6 +881,7 @@ mod guard {
             };
             Self {
                 tok_env,
+                trie_vocab,
                 vocab_size,
                 declared_params: Arc::new(declared_params),
                 closed_schema_tools: Arc::new(closed_schema_tools),
@@ -952,39 +1132,78 @@ mod guard {
         /// back (retaining only the incremented `interventions` count) so the guard remains
         /// synchronized with the rolled-back generation stream.
         pub(crate) fn check(&mut self, token: u32) -> TmlGuardDecision {
-            let is_dsml_control = self.dsml_tokens.contains(&token);
-            let is_think_end = self.think_end_tokens.contains(&token);
-            let owned_bytes = {
-                let trie = self.tok_env.tok_trie();
-                if token as usize >= trie.vocab_size() {
-                    return TmlGuardDecision::Allow;
-                }
-                token_text_bytes(trie, token).to_vec()
-            };
+            if token as usize >= self.trie_vocab {
+                return TmlGuardDecision::Allow;
+            }
 
-            // While reasoning is open, remain completely inactive until `</think>` closes it.
-            if self.in_reasoning {
-                if !self.think_end_tokens.is_empty() {
-                    if is_think_end {
-                        self.in_reasoning = false;
-                        self.tail.clear();
-                        self.utf8_buf.clear();
-                    }
-                    return TmlGuardDecision::Allow;
+            // While reasoning is open with registered `</think>` control tokens, remain
+            // completely inactive with zero trie lookup and zero heap allocation.
+            if self.in_reasoning && !self.think_end_tokens.is_empty() {
+                if self.think_end_tokens.contains(&token) {
+                    self.in_reasoning = false;
+                    self.tail.clear();
+                    self.utf8_buf.clear();
                 }
-                let decoded = decode_utf8_stream(&mut self.utf8_buf, &owned_bytes);
+                return TmlGuardDecision::Allow;
+            }
+
+            let use_sentinel = !self.dsml_tokens.is_empty();
+            let is_dsml_control = use_sentinel && self.dsml_tokens.contains(&token);
+
+            // Sentinel fast paths across the three high-volume generation states
+            // (`OutsideCalls`, `InCalls`, and `InInvoke::InParamBody`): avoid heap state
+            // snapshots, UTF-8 decoding, and delimiter scans when `tail` holds no sentinel
+            // byte and this token is not a registered DSML control token.
+            if !self.in_reasoning
+                && use_sentinel
+                && !is_dsml_control
+                && !self.tail.contains(&DSML_SENTINEL_BYTE)
+            {
+                let allow_slash = match self.state {
+                    GuardState::OutsideCalls => Some(false),
+                    GuardState::InCalls
+                    | GuardState::InInvoke {
+                        sub: ParamSubState::InParamBody { .. },
+                        ..
+                    } => Some(true),
+                    _ => None,
+                };
+                if let Some(allow_slash) = allow_slash {
+                    let raw = token_text_bytes(self.tok_env.tok_trie(), token);
+                    if fast_advance_sentinel_prefix(
+                        &mut self.tail,
+                        &mut self.utf8_buf,
+                        raw,
+                        allow_slash,
+                    ) {
+                        return TmlGuardDecision::Allow;
+                    }
+                }
+            }
+
+            let token_bytes = TokenBytes::copy_from_slice(token_text_bytes(
+                self.tok_env.tok_trie(),
+                token,
+            ));
+
+            // Reasoning without a registered `</think>` control token: scan rolling UTF-8 tail.
+            if self.in_reasoning {
+                let decoded = decode_utf8_stream_cow(&mut self.utf8_buf, token_bytes.as_slice());
                 if !decoded.is_empty() {
                     push_tail(&mut self.tail, decoded.as_bytes());
-                    let tail_str = String::from_utf8_lossy(&self.tail);
-                    if let Some(pos) = tail_str.find(super::CONTROL_MARKERS[0]) {
-                        let after = tail_str[pos + super::CONTROL_MARKERS[0].len()..].to_owned();
+                    if let Some(pos) = find_bytes(&self.tail, super::CONTROL_MARKERS[0].as_bytes())
+                    {
+                        let after_start = pos + super::CONTROL_MARKERS[0].len();
+                        let after_len = self.tail.len() - after_start;
+                        let mut after_buf = [0u8; TAIL_LIMIT];
+                        after_buf[..after_len].copy_from_slice(&self.tail[after_start..]);
                         self.in_reasoning = false;
                         self.tail.clear();
-                        if !after.is_empty() {
+                        if after_len > 0 {
                             push_tail_sanitized(
                                 &mut self.tail,
-                                after.as_bytes(),
-                                !self.dsml_tokens.is_empty(),
+                                &after_buf[..after_len],
+                                use_sentinel,
                             );
                         }
                     }
@@ -992,32 +1211,59 @@ mod guard {
                 return TmlGuardDecision::Allow;
             }
 
-            // Fast path outside any calls envelope: scan rolling tail for `calls_open` without
-            // snapshotting heap state unless the calls envelope actually opens on this token.
+            // Fast path outside any calls envelope: scan rolling tail for `calls_open` using
+            // stack snapshots so non-matching tokens perform zero heap allocations even when
+            // `use_sentinel` is false.
             if matches!(self.state, GuardState::OutsideCalls) {
-                let use_sentinel = !self.dsml_tokens.is_empty();
-                let pre_tail = self.tail.clone();
-                let pre_utf8 = self.utf8_buf.clone();
+                let pre_tail_len = self.tail.len();
+                let mut pre_tail_buf = [0u8; TAIL_LIMIT];
+                let pre_tail_heap = if pre_tail_len <= TAIL_LIMIT {
+                    pre_tail_buf[..pre_tail_len].copy_from_slice(&self.tail);
+                    None
+                } else {
+                    Some(self.tail.clone())
+                };
+                let pre_utf8_len = self.utf8_buf.len();
+                let mut pre_utf8_buf = [0u8; 8];
+                let pre_utf8_heap = if pre_utf8_len <= pre_utf8_buf.len() {
+                    pre_utf8_buf[..pre_utf8_len].copy_from_slice(&self.utf8_buf);
+                    None
+                } else {
+                    Some(self.utf8_buf.clone())
+                };
                 if is_dsml_control {
                     self.utf8_buf.clear();
                     push_tail(&mut self.tail, DSML_SENTINEL.as_bytes());
                 } else {
-                    let decoded = decode_utf8_stream(&mut self.utf8_buf, &owned_bytes);
+                    let decoded =
+                        decode_utf8_stream_cow(&mut self.utf8_buf, token_bytes.as_slice());
                     if !decoded.is_empty() {
                         push_tail_sanitized(&mut self.tail, decoded.as_bytes(), use_sentinel);
                     }
                 }
-                let tail_owned = String::from_utf8_lossy(&self.tail).into_owned();
-                if let Some(pos) = tail_owned.find(&self.delims.calls_open) {
-                    let rest = tail_owned[pos + self.delims.calls_open.len()..].to_owned();
+                if let Some(pos) = find_bytes(&self.tail, self.delims.calls_open.as_bytes()) {
+                    let rest = String::from_utf8_lossy(
+                        &self.tail[pos + self.delims.calls_open.len()..],
+                    )
+                    .into_owned();
                     self.tail.clear();
                     self.state = GuardState::InCalls;
                     if !rest.is_empty() {
-                        let decision = self.process_in_calls(&rest, token, true, &pre_utf8);
+                        let pre_utf8_slice = pre_utf8_heap
+                            .as_deref()
+                            .unwrap_or(&pre_utf8_buf[..pre_utf8_len]);
+                        let decision =
+                            self.process_in_calls(&rest, token, true, pre_utf8_slice);
                         if matches!(decision, TmlGuardDecision::MaskSingleStep(_)) {
                             self.state = GuardState::OutsideCalls;
-                            self.tail = pre_tail;
-                            self.utf8_buf = pre_utf8;
+                            self.tail.clear();
+                            self.tail.extend_from_slice(
+                                pre_tail_heap
+                                    .as_deref()
+                                    .unwrap_or(&pre_tail_buf[..pre_tail_len]),
+                            );
+                            self.utf8_buf.clear();
+                            self.utf8_buf.extend_from_slice(pre_utf8_slice);
                         }
                         return decision;
                     }
@@ -1029,18 +1275,17 @@ mod guard {
             let pre_state = self.state.clone();
             let pre_tail = self.tail.clone();
             let pre_utf8 = self.utf8_buf.clone();
-            let use_sentinel = !self.dsml_tokens.is_empty();
 
-            let piece = if is_dsml_control {
+            let piece: Cow<'_, str> = if is_dsml_control {
                 self.utf8_buf.clear();
-                DSML_SENTINEL.to_owned()
+                Cow::Borrowed(DSML_SENTINEL)
             } else {
-                let decoded = decode_utf8_stream(&mut self.utf8_buf, &owned_bytes);
+                let decoded = decode_utf8_stream_cow(&mut self.utf8_buf, token_bytes.as_slice());
                 if decoded.is_empty() {
                     return TmlGuardDecision::Allow;
                 }
-                if use_sentinel && decoded.contains(DSML_SENTINEL) {
-                    decoded.replace(DSML_SENTINEL, " ")
+                if use_sentinel && decoded.as_bytes().contains(&DSML_SENTINEL_BYTE) {
+                    Cow::Owned(decoded.replace(DSML_SENTINEL, " "))
                 } else {
                     decoded
                 }
@@ -1073,24 +1318,22 @@ mod guard {
             pre_utf8: &[u8],
         ) -> TmlGuardDecision {
             push_tail(&mut self.tail, piece.as_bytes());
-            let tail_owned = String::from_utf8_lossy(&self.tail).into_owned();
             let tags = [
                 self.delims.calls_close.as_str(),
                 self.delims.invoke_open.as_str(),
             ];
-            let Some((pos, which, needle)) = earliest_tag(&tail_owned, &tags) else {
+            let Some((pos, which, needle)) = earliest_tag_bytes(&self.tail, &tags) else {
                 return TmlGuardDecision::Allow;
             };
-            let rest = tail_owned[pos + needle.len()..].to_owned();
-            self.tail.clear();
+            let rest_start = pos + needle.len();
             if which == 0 {
                 // `calls_close`
                 self.state = GuardState::OutsideCalls;
-                if !rest.is_empty() {
-                    push_tail(&mut self.tail, rest.as_bytes());
-                }
+                self.tail.drain(..rest_start);
                 return TmlGuardDecision::Allow;
             }
+            let rest = String::from_utf8_lossy(&self.tail[rest_start..]).into_owned();
+            self.tail.clear();
             // `invoke_open`
             self.state = GuardState::InInvokeHeader { buf: String::new() };
             if !rest.is_empty() {
@@ -1453,7 +1696,6 @@ mod guard {
                     }
                     ParamSubState::InParamBody { depth } => {
                         push_tail(&mut self.tail, rest.as_bytes());
-                        let mut view = String::from_utf8_lossy(&self.tail).into_owned();
                         let mut consumed = 0usize;
                         let tags = [
                             self.delims.calls_close.as_str(),
@@ -1462,25 +1704,23 @@ mod guard {
                             self.delims.param_close.as_str(),
                         ];
                         loop {
-                            let slice = &view[consumed..];
-                            let Some((pos, which, needle)) = earliest_tag(slice, &tags) else {
+                            let slice = &self.tail[consumed..];
+                            let Some((pos, which, needle)) = earliest_tag_bytes(slice, &tags)
+                            else {
                                 break;
                             };
                             consumed += pos + needle.len();
                             match which {
                                 0 => {
                                     // `calls_close` overrides any unclosed nested parameter tags.
-                                    let leftover = view[consumed..].to_owned();
-                                    self.tail.clear();
+                                    self.tail.drain(..consumed);
                                     self.state = GuardState::OutsideCalls;
-                                    if !leftover.is_empty() {
-                                        push_tail(&mut self.tail, leftover.as_bytes());
-                                    }
                                     return TmlGuardDecision::Allow;
                                 }
                                 1 => {
                                     // `invoke_close` resets parameter depth cleanly.
-                                    let leftover = view[consumed..].to_owned();
+                                    let leftover = String::from_utf8_lossy(&self.tail[consumed..])
+                                        .into_owned();
                                     self.tail.clear();
                                     self.state = GuardState::InCalls;
                                     if !leftover.is_empty() {
@@ -1498,7 +1738,9 @@ mod guard {
                                     // `param_close`
                                     *depth = depth.saturating_sub(1);
                                     if *depth == 0 {
-                                        let leftover = view[consumed..].to_owned();
+                                        let leftover =
+                                            String::from_utf8_lossy(&self.tail[consumed..])
+                                                .into_owned();
                                         self.tail.clear();
                                         *sub = ParamSubState::WaitTag;
                                         crossed_boundary = true;
@@ -1518,8 +1760,7 @@ mod guard {
                             continue;
                         }
                         if consumed > 0 {
-                            view.drain(..consumed);
-                            self.tail = view.into_bytes();
+                            self.tail.drain(..consumed);
                         }
                         return TmlGuardDecision::Allow;
                     }
@@ -2658,6 +2899,343 @@ mod rejection_tests {
                 " parameter name=\"pattern\" string=\"true\">*.rs</", "｜DSML｜",
                 " parameter></", "｜DSML｜", " invoke></", "｜DSML｜", " calls>",
             ],
+        );
+    }
+
+    #[test]
+    fn push_json_escaped_matches_serde_json_for_all_ascii_and_utf8() {
+        for byte in 0u8..=127u8 {
+            let s = String::from(byte as char);
+            let expected = serde_json::to_string(&s).unwrap();
+            let mut actual = String::new();
+            push_json_escaped(&mut actual, &s);
+            assert_eq!(
+                actual,
+                &expected[1..expected.len() - 1],
+                "mismatch for ASCII byte 0x{byte:02x}"
+            );
+        }
+        for sample in [
+            "",
+            "plain ascii text 12345",
+            "line1\nline2\r\t\"quoted\"\\backslash\x08\x0c\x00\x1f\x7f",
+            "fn main() { println!(\"hello 中文 🚀 \\n\"); }",
+            "<｜DSML｜ parameter name=\"a\">\"x\"</｜DSML｜ parameter>",
+        ] {
+            let expected = serde_json::to_string(sample).unwrap();
+            let mut actual = String::new();
+            push_json_escaped(&mut actual, sample);
+            assert_eq!(
+                actual,
+                &expected[1..expected.len() - 1],
+                "mismatch for sample {sample:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn dsml_guard_sentinel_fast_paths_preserve_split_utf8_two_token_close_and_oob_tokens() {
+        use crate::output::tml::TmlGuardDecision;
+        use std::collections::{HashMap, HashSet};
+
+        // Include multi-byte compound tokens (`"foo</"`, `"中文"`, `"hello\x1e<"`, `"/"`, `"<"`).
+        let extras = ["foo</", "中文", "hello\x1e<", "abc\x1e</", "plain text "];
+        let tok = crate::grammar::tests::byte_tokenizer_with(&extras);
+        let vocab_size = 320usize;
+        let compiler =
+            crate::grammar::GrammarCompiler::new(&tok, vocab_size, &[256, 257], &[]).unwrap();
+        let control_tokens = vec![(256u32, "</think>".to_owned()), (257u32, "｜DSML｜".to_owned())];
+        let mut declared = HashMap::new();
+        declared.insert("edit".to_owned(), vec!["path".to_owned(), "content".to_owned()]);
+        let closed: HashSet<String> = ["edit".to_owned()].into_iter().collect();
+        let encode = |text: &str| -> Vec<u32> {
+            text.as_bytes().iter().map(|&b| u32::from(b)).collect()
+        };
+
+        let id_foo_close = 258u32;
+        let id_cjk = 259u32;
+        let id_sentinel_lt = 260u32;
+        let id_sentinel_close = 261u32;
+        let id_plain = 262u32;
+
+        // 1. Out-of-vocab token during reasoning must return Allow without clearing `in_reasoning`,
+        //    and `<` followed by incomplete UTF-8 lead byte `[0xE2]` then control token `257`
+        //    must still open `InCalls` (`is_dsml_control` clears incomplete `utf8_buf`).
+        let mut g = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared.clone(),
+            closed.clone(),
+            OutputStart::Reasoning,
+            &control_tokens,
+            true,
+        );
+        assert_eq!(g.check(999), TmlGuardDecision::Allow); // out-of-vocab
+        assert_eq!(g.check(id_plain), TmlGuardDecision::Allow);
+        assert_eq!(g.check(256), TmlGuardDecision::Allow); // closes reasoning
+        assert_eq!(g.check(id_plain), TmlGuardDecision::Allow);
+        assert_eq!(g.check(id_cjk), TmlGuardDecision::Allow);
+        // Literal 0x1e inside plain token must never spoof calls_open, while trailing `<` survives.
+        assert_eq!(g.check(id_sentinel_lt), TmlGuardDecision::Allow);
+        // Incomplete UTF-8 lead byte `[0xE2]` leaves trailing `<` intact in `tail`, then `257`
+        // clears `utf8_buf` and forms `<\x1e`.
+        assert_eq!(g.check(0xE2), TmlGuardDecision::Allow);
+        assert_eq!(g.check(257), TmlGuardDecision::Allow);
+        for id in encode(" calls>") {
+            assert_eq!(g.check(id), TmlGuardDecision::Allow);
+        }
+
+        // Open invoke + `path` param, exercise CJK + plain + incomplete UTF-8 between `<` and `/`
+        // (must NOT falsely close `InParamBody`!), then close via 1-token `foo</` + `257`.
+        assert_eq!(g.check(u32::from(b'<')), TmlGuardDecision::Allow);
+        assert_eq!(g.check(257), TmlGuardDecision::Allow);
+        for id in encode(" invoke name=\"edit\"><") {
+            assert_eq!(g.check(id), TmlGuardDecision::Allow);
+        }
+        assert_eq!(g.check(257), TmlGuardDecision::Allow);
+        for id in encode(" parameter name=\"path\" string=\"true\">") {
+            assert_eq!(g.check(id), TmlGuardDecision::Allow);
+        }
+        assert_eq!(g.check(id_plain), TmlGuardDecision::Allow);
+        assert_eq!(g.check(id_cjk), TmlGuardDecision::Allow);
+        // `<` + incomplete `[0xE2]` + `/` produces `<\u{FFFD}/`, NOT `</`, so `257` + ` parameter>`
+        // must NOT close `InParamBody`!
+        assert_eq!(g.check(u32::from(b'<')), TmlGuardDecision::Allow);
+        assert_eq!(g.check(0xE2), TmlGuardDecision::Allow);
+        assert_eq!(g.check(u32::from(b'/')), TmlGuardDecision::Allow);
+        assert_eq!(g.check(257), TmlGuardDecision::Allow);
+        for id in encode(" parameter>") {
+            assert_eq!(g.check(id), TmlGuardDecision::Allow);
+        }
+        // Still inside `InParamBody` (`path`), so a literal `<｜DSML｜ parameter name="path"`
+        // followed by 1-token `foo</` + `257` + ` parameter>` must still close cleanly (nested
+        // param depth 1 -> 2 -> 1 -> 0).
+        assert_eq!(g.check(id_foo_close), TmlGuardDecision::Allow);
+        assert_eq!(g.check(257), TmlGuardDecision::Allow);
+        for id in encode(" parameter>") {
+            assert_eq!(g.check(id), TmlGuardDecision::Allow);
+        }
+
+        // Now in `WaitTag` after `path`: attempting duplicate `path` must be blocked!
+        assert_eq!(g.check(u32::from(b'<')), TmlGuardDecision::Allow);
+        assert_eq!(g.check(257), TmlGuardDecision::Allow);
+        for id in encode(" parameter name=\"") {
+            assert_eq!(g.check(id), TmlGuardDecision::Allow);
+        }
+        assert!(
+            matches!(g.check(u32::from(b'p')), TmlGuardDecision::MaskSingleStep(_)),
+            "expected duplicate `path` rejection after 1-token `foo</` close"
+        );
+
+        // Open `content`, exercise 2-token `<` + `/` + `257` + ` parameter>` close and
+        // `abc\x1e</` + `257` + ` invoke>` close!
+        for id in encode("content\" string=\"true\">") {
+            assert_eq!(g.check(id), TmlGuardDecision::Allow);
+        }
+        assert_eq!(g.check(id_plain), TmlGuardDecision::Allow);
+        assert_eq!(g.check(id_cjk), TmlGuardDecision::Allow);
+        assert_eq!(g.check(u32::from(b'<')), TmlGuardDecision::Allow);
+        assert_eq!(g.check(u32::from(b'/')), TmlGuardDecision::Allow);
+        assert_eq!(g.check(257), TmlGuardDecision::Allow);
+        for id in encode(" parameter>") {
+            assert_eq!(g.check(id), TmlGuardDecision::Allow);
+        }
+        // Both declared params (`path`, `content`) are now seen -> exhausted `WaitTag` must block
+        // opening another `<｜DSML｜` parameter while allowing `</｜DSML｜ invoke>`.
+        assert_eq!(g.check(u32::from(b'<')), TmlGuardDecision::Allow);
+        assert!(
+            matches!(g.check(257), TmlGuardDecision::MaskSingleStep(_)),
+            "expected exhausted WaitTag rejection after 2-token `<` + `/` close"
+        );
+        // Close invoke via `id_sentinel_close` (`abc\x1e</`) + `257` + ` invoke>` and close calls.
+        assert_eq!(g.check(id_sentinel_close), TmlGuardDecision::Allow);
+        assert_eq!(g.check(257), TmlGuardDecision::Allow);
+        for id in encode(" invoke>") {
+            assert_eq!(g.check(id), TmlGuardDecision::Allow);
+        }
+        assert_eq!(g.check(id_cjk), TmlGuardDecision::Allow);
+        assert_eq!(g.check(u32::from(b'<')), TmlGuardDecision::Allow);
+        assert_eq!(g.check(u32::from(b'/')), TmlGuardDecision::Allow);
+        assert_eq!(g.check(257), TmlGuardDecision::Allow);
+        for id in encode(" calls>") {
+            assert_eq!(g.check(id), TmlGuardDecision::Allow);
+        }
+        // Back in OutsideCalls: plain text + CJK remains Allow.
+        assert_eq!(g.check(id_plain), TmlGuardDecision::Allow);
+        assert_eq!(g.check(id_cjk), TmlGuardDecision::Allow);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_dsml_guard_and_output_100k_tokens() {
+        use crate::output::tml::TmlGuardDecision;
+        use std::collections::{HashMap, HashSet};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let pieces = [
+            "fn ", "compute", "(x: ", "usize", ") -> ", "Result", "<usize>", " {\n",
+            "    let ", "val = ", "x * 2", ";\n", "    Ok(", "val", ")\n}\n",
+            "The ", "result ", "looks ", "clean ", "and ", "ready ", "for ", "use. ",
+            "\"quoted\"", "\\path\\", "line\n", "中文",
+        ];
+        let tok = crate::grammar::tests::byte_tokenizer_with(&pieces);
+        let vocab_size = 320usize;
+        let compiler =
+            crate::grammar::GrammarCompiler::new(&tok, vocab_size, &[256, 257], &[]).unwrap();
+        let control_tokens = vec![(256u32, "</think>".to_owned()), (257u32, "｜DSML｜".to_owned())];
+        let mut declared = HashMap::new();
+        declared.insert("edit".to_owned(), vec!["path".to_owned(), "content".to_owned()]);
+        let closed: HashSet<String> = ["edit".to_owned()].into_iter().collect();
+        let token_ids: Vec<u32> = (0..pieces.len()).map(|i| 258 + i as u32).collect();
+        let encode = |text: &str| -> Vec<u32> {
+            text.as_bytes().iter().map(|&b| u32::from(b)).collect()
+        };
+
+        const N: usize = 100_000;
+
+        // 1. Reasoning phase (registered `</think>` control token).
+        let mut g_reason = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared.clone(),
+            closed.clone(),
+            OutputStart::Reasoning,
+            &control_tokens,
+            true,
+        );
+        let t0 = Instant::now();
+        for i in 0..N {
+            black_box(g_reason.check(token_ids[i % token_ids.len()]));
+        }
+        let reason_ns = t0.elapsed().as_nanos() as f64 / N as f64;
+
+        // 2. OutsideCalls (normal assistant prose with registered DSML control token).
+        let mut g_outside = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared.clone(),
+            closed.clone(),
+            OutputStart::Content,
+            &control_tokens,
+            true,
+        );
+        let t1 = Instant::now();
+        for i in 0..N {
+            black_box(g_outside.check(token_ids[i % token_ids.len()]));
+        }
+        let outside_ns = t1.elapsed().as_nanos() as f64 / N as f64;
+
+        // 3. OutsideCalls (non-sentinel fallback).
+        let mut g_outside_plain = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared.clone(),
+            closed.clone(),
+            OutputStart::Content,
+            &[],
+            true,
+        );
+        let t2 = Instant::now();
+        for i in 0..N {
+            black_box(g_outside_plain.check(token_ids[i % token_ids.len()]));
+        }
+        let outside_plain_ns = t2.elapsed().as_nanos() as f64 / N as f64;
+
+        // 4. InParamBody (writing code/text inside a tool parameter with 1 seen key).
+        let mut g_body = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared.clone(),
+            closed.clone(),
+            OutputStart::Content,
+            &control_tokens,
+            true,
+        );
+        for part in [
+            "<", "｜DSML｜", " calls><", "｜DSML｜", " invoke name=\"edit\"><", "｜DSML｜",
+            " parameter name=\"path\" string=\"true\">src/lib.rs</", "｜DSML｜", " parameter><",
+            "｜DSML｜", " parameter name=\"content\" string=\"true\">",
+        ] {
+            if part == "｜DSML｜" {
+                assert_eq!(g_body.check(257), TmlGuardDecision::Allow);
+            } else {
+                for id in encode(part) {
+                    assert_eq!(g_body.check(id), TmlGuardDecision::Allow);
+                }
+            }
+        }
+        let t3 = Instant::now();
+        for i in 0..N {
+            black_box(g_body.check(token_ids[i % token_ids.len()]));
+        }
+        let body_ns = t3.elapsed().as_nanos() as f64 / N as f64;
+
+        // 5. DsmlParameterGuard::new admission throughput (10,000 admissions).
+        const ADMITS: usize = 10_000;
+        let t4 = Instant::now();
+        for _ in 0..ADMITS {
+            let g = DsmlParameterGuard::new(
+                compiler.tok_env(),
+                vocab_size,
+                declared.clone(),
+                closed.clone(),
+                OutputStart::Reasoning,
+                &control_tokens,
+                true,
+            );
+            black_box(g);
+        }
+        let admit_ns = t4.elapsed().as_nanos() as f64 / ADMITS as f64;
+
+        // 6. DsmlOutput<true>::push streaming string tool-argument escaping (50,000 chunks).
+        const OUT_N: usize = 50_000;
+        let mut out_bytes = 0usize;
+        let t5 = Instant::now();
+        for _ in 0..50 {
+            let mut parser = DsmlOutput::<true>::new(OutputConfig {
+                tools: vec![serde_json::json!({"type": "function", "function": {"name": "edit"}})],
+                start: OutputStart::Content,
+                structured: false,
+            })
+            .with_special_tokens(control_tokens.clone());
+            parser.push(Input::Text("<")).unwrap();
+            parser.push(Input::Token(257)).unwrap();
+            parser.push(Input::Text("｜DSML｜")).unwrap();
+            parser.push(Input::Text(" calls><")).unwrap();
+            parser.push(Input::Token(257)).unwrap();
+            parser.push(Input::Text("｜DSML｜")).unwrap();
+            parser.push(Input::Text(" invoke name=\"edit\"><")).unwrap();
+            parser.push(Input::Token(257)).unwrap();
+            parser.push(Input::Text("｜DSML｜")).unwrap();
+            parser.push(Input::Text(" parameter name=\"content\" string=\"true\">")).unwrap();
+            for i in 0..(OUT_N / 50) {
+                let evs = parser.push(Input::Text(pieces[i % pieces.len()])).unwrap();
+                for ev in evs {
+                    if let Event::ToolArguments { text, .. } = ev {
+                        out_bytes += text.len();
+                    }
+                }
+            }
+            parser.push(Input::Text("</")).unwrap();
+            parser.push(Input::Token(257)).unwrap();
+            parser.push(Input::Text("｜DSML｜")).unwrap();
+            parser.push(Input::Text(" parameter></")).unwrap();
+            parser.push(Input::Token(257)).unwrap();
+            parser.push(Input::Text("｜DSML｜")).unwrap();
+            parser.push(Input::Text(" invoke></")).unwrap();
+            parser.push(Input::Token(257)).unwrap();
+            parser.push(Input::Text("｜DSML｜")).unwrap();
+            parser.push(Input::Text(" calls>")).unwrap();
+            parser.finish(Termination::Eos).unwrap();
+        }
+        let output_ns = t5.elapsed().as_nanos() as f64 / OUT_N as f64;
+        black_box(out_bytes);
+
+        eprintln!(
+            "BENCH dsml: reasoning={reason_ns:.2} ns/tok | outside_sentinel={outside_ns:.2} ns/tok | outside_plain={outside_plain_ns:.2} ns/tok | in_param_body={body_ns:.2} ns/tok | guard_new={admit_ns:.1} ns/req | output_tool_arg={output_ns:.2} ns/tok (bytes={out_bytes})"
         );
     }
 }
