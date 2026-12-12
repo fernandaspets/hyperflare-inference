@@ -1312,7 +1312,7 @@ impl Metrics {
             ),
             (
                 "split_masked_midpoint_deferrals_total",
-                "Grammar-masked DP-EP SplitSpeculative and HeteroSplit waves that bypassed midpoint confidence bidding via settled verifier prediction and audited retrospectively.",
+                "Grammar-masked DP-EP SplitSpeculative and HeteroSplit waves that bypassed midpoint confidence bidding via a settled or single-candidate verifier prediction (retrospectively audited on multi-rung ladders).",
                 &self.split_masked_midpoint_deferrals,
             ),
             (
