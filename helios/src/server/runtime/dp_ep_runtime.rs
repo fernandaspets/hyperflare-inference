@@ -4412,6 +4412,17 @@ fn select_wide_packed_prefill_pass(
     (primary, plan_calls)
 }
 
+/// Counts wide prefill waves rescued by a suppressed packed-prefill liveness fallback
+/// after single-lane prefill planning returned `None` (exceeding `joiner_cap` up to
+/// `prefill_chunk_size` only to guarantee forward progress).
+static WIDE_PACKED_LIVENESS_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn wide_packed_liveness_fallback_count() -> u64 {
+    WIDE_PACKED_LIVENESS_FALLBACKS.load(Ordering::Relaxed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn select_wide_packed_prefill_pass_with_fallback(
     scheduler: &RequestScheduler,
@@ -4438,7 +4449,7 @@ fn select_wide_packed_prefill_pass_with_fallback(
             g.index,
         )
     });
-    let mut planned_entries: Vec<(&DpEpGraphInfo, crate::scheduler::PrefillProposalPlan)> =
+    let mut planned_entries: Vec<Option<(&DpEpGraphInfo, crate::scheduler::PrefillProposalPlan)>> =
         Vec::with_capacity(candidates.len());
     let mut planned_meta: Vec<PlannedPackedMeta> = Vec::with_capacity(candidates.len());
     let mut plan_calls = 0usize;
@@ -4507,7 +4518,7 @@ fn select_wide_packed_prefill_pass_with_fallback(
                         non_terminal,
                         packed_non_terminal,
                     };
-                    planned_entries.push((info, plan));
+                    planned_entries.push(Some((info, plan)));
                     planned_meta.push(meta);
                 }
             }
@@ -4527,13 +4538,18 @@ fn select_wide_packed_prefill_pass_with_fallback(
     };
     let take_best = |indices: &[usize],
                      target_packed: usize,
-                     planned_entries: &mut Vec<(
+                     planned_entries: &mut [Option<(
         &DpEpGraphInfo,
         crate::scheduler::PrefillProposalPlan,
-    )>|
+    )>]|
      -> Option<WidePackedCandidate> {
+        let live_indices: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| planned_entries[i].is_some())
+            .collect();
         let scores: Vec<PackedPrefillCandidateScore> =
-            indices.iter().map(|&i| planned_meta[i].score).collect();
+            live_indices.iter().map(|&i| planned_meta[i].score).collect();
         let best_pos = select_packed_prefill_candidate_index(
             &scores,
             ready_lanes,
@@ -4541,8 +4557,8 @@ fn select_wide_packed_prefill_pass_with_fallback(
             ready_tokens,
             &single_tail_ns,
         )
-        .map(|pos| indices[pos])?;
-        let (info, plan) = planned_entries.swap_remove(best_pos);
+        .map(|pos| live_indices[pos])?;
+        let (info, plan) = planned_entries[best_pos].take()?;
         let meta = planned_meta[best_pos];
         Some((
             PrefillProposal {
@@ -4561,8 +4577,8 @@ fn select_wide_packed_prefill_pass_with_fallback(
     //    graphs from bypassing `joiner_cap=2048` when a capped single-lane graph exists).
     //    If every packed candidate exceeds `joiner_cap` while a capped single-lane graph is
     //    declared, suppress the primary packed candidate so single-lane takes priority, but
-    //    keep the best uncapped packed plan as a liveness fallback in case single-lane planning
-    //    returns `None`.
+    //    keep the best chunk-bounded packed plan (`work_tokens <= prefill_chunk_size` when
+    //    available) as a liveness fallback in case single-lane planning returns `None`.
     let has_capped_single = joiner_cap.is_some_and(|cap| {
         single_indices
             .iter()
@@ -4578,9 +4594,19 @@ fn select_wide_packed_prefill_pass_with_fallback(
         if !capped_indices.is_empty() {
             (capped_indices, ready_tokens.min(cap))
         } else if has_capped_single {
-            let all_indices: Vec<usize> = (0..planned_meta.len()).collect();
+            let chunk_bounded: Vec<usize> = planned_meta
+                .iter()
+                .enumerate()
+                .filter(|(_, meta)| meta.score.work_tokens <= prefill_chunk_size)
+                .map(|(i, _)| i)
+                .collect();
+            let fallback_indices: Vec<usize> = if chunk_bounded.is_empty() {
+                (0..planned_meta.len()).collect()
+            } else {
+                chunk_bounded
+            };
             let fallback = take_best(
-                &all_indices,
+                &fallback_indices,
                 ready_tokens.min(prefill_chunk_size),
                 &mut planned_entries,
             );
@@ -4920,7 +4946,12 @@ fn select_wide_prefill_for_class_with_scheduler(
             packed_completed,
             single_candidate,
         )
-        .or(packed_fallback)
+        .or_else(|| {
+            if packed_fallback.is_some() {
+                WIDE_PACKED_LIVENESS_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            }
+            packed_fallback
+        })
     })
 }
 
@@ -4941,7 +4972,7 @@ fn select_wide_prefill_proposals(
     )
 }
 
-#[cfg(any(test, feature = "test-tools"))]
+#[cfg(feature = "test-tools")]
 pub(in crate::server) fn select_wide_prefill_proposals_for_scheduler(
     scheduler: &RequestScheduler,
     prefill_chunk_size: usize,
@@ -14499,6 +14530,7 @@ mod tests {
             cold_fallback.is_some(),
             "suppressed packed pass must retain a liveness fallback in case single-lane fails to plan"
         );
+        let fallbacks_before_2a = wide_packed_liveness_fallback_count();
         let (cold_sel, _) = select_wide_prefill_for_class(
             &worker,
             &catalog,
@@ -14508,11 +14540,17 @@ mod tests {
         .expect("single-lane terminal fallback");
         assert!(!cold_sel.packed);
         assert_eq!(cold_sel.graph_index, idx_term_2048);
+        assert_eq!(
+            wide_packed_liveness_fallback_count(),
+            fallbacks_before_2a,
+            "liveness fallback counter must not advance when single-lane prefill succeeds"
+        );
 
         // 2b. Liveness fallback: if a catalog declares a single-lane cap that the
         //     scheduler cannot plan (simulating single-lane planning returning `None`),
         //     `select_wide_prefill_for_class` must still return the suppressed packed fallback
-        //     rather than returning `None`.
+        //     rather than returning `None`, record the fallback counter, and bound fallback
+        //     `work_tokens <= prefill_chunk_size`.
         let mut unplannable_manifest = term_only_manifest.clone();
         unplannable_manifest
             .graphs
@@ -14526,6 +14564,7 @@ mod tests {
         }
         let unplannable_catalog =
             DpEpCatalog::from_manifest(&unplannable_manifest, config.parallelism).unwrap();
+        let fallbacks_before_2b = wide_packed_liveness_fallback_count();
         let (liveness_prop, _) = select_wide_prefill_for_class(
             &worker,
             &unplannable_catalog,
@@ -14534,6 +14573,16 @@ mod tests {
         )
         .expect("suppressed packed fallback must preserve liveness when single-lane planning returns None");
         assert!(liveness_prop.packed);
+        assert!(
+            liveness_prop.work_tokens <= worker.config.limits.prefill_chunk_size,
+            "liveness fallback work_tokens ({}) must stay bounded by prefill_chunk_size ({})",
+            liveness_prop.work_tokens,
+            worker.config.limits.prefill_chunk_size
+        );
+        assert!(
+            wide_packed_liveness_fallback_count() > fallbacks_before_2b,
+            "activating suppressed packed fallback must increment WIDE_PACKED_LIVENESS_FALLBACKS"
+        );
 
         // 2c. Middle `completed_lanes == 1` acceptance tier:
         //     Admit 1 warm 300-token prompt alongside the 3 cold 8,192-token prompts
@@ -14561,21 +14610,158 @@ mod tests {
             one_comp_packed.expect("completed_lanes == 1 tier must be accepted inside joiner_cap");
         assert_eq!(one_prop.graph_index, idx_b4_w512);
         assert_ne!(one_prop.graph_index, idx_b4_w1024_4k);
+        assert_eq!(one_prop.work_tokens, 1_836);
         assert!(one_prop.work_tokens <= WIDE_JOINER_PREFILL_CHUNK_CAP);
         assert_eq!(worker.scheduler.prefill_plan_completed_lanes(&one_plan), 1);
-        // And when `b4-w512-p2048` (1836 tok / 85 ms) beats `terminal_prefill2048` (2048 tok / 102.4 ms)
-        // in work_tokens (wait: 1836 < 2048, so single-lane wins on work_tokens; verify
-        // `should_prefer_packed_prefill_over_single` accepts `completed == 1` when rate & work win).
+        // Verify end-to-end single-vs-packed comparison against the real planned summary:
+        // single-lane `TerminalPrefill` prioritizes the completing 300-token warm prompt
+        // (`terminal_prefill512`, 300 tok / 25.6 ms, 1 completion), so `b4-w512-p2048`
+        // (1,836 tok / 85 ms, 1 completion) wins on both work and throughput, whereas
+        // against a 2,048-token single-lane chunk (`102.4 ms`) it yields on `work_tokens`.
+        let (one_comp_winner, _) = select_wide_prefill_for_class(
+            &worker,
+            &catalog,
+            one_comp_summary,
+            crate::execution::CollectiveClass::FullMainOnly,
+        )
+        .expect("one-completion mixed prefill selection");
+        assert!(one_comp_winner.packed);
+        assert_eq!(one_comp_winner.graph_index, idx_b4_w512);
+        assert_eq!(one_comp_winner.work_tokens, one_prop.work_tokens);
         assert!(should_prefer_packed_prefill_over_single(
             GraphKind::TerminalPrefill,
-            2_048,
+            one_prop.work_tokens,
             1,
             85 * MS,
-            1_536,
+            300,
             1,
-            80 * MS,
+            25_600_000,
         ));
-        let _ = one_comp_summary;
+        assert!(!should_prefer_packed_prefill_over_single(
+            GraphKind::TerminalPrefill,
+            one_prop.work_tokens,
+            1,
+            85 * MS,
+            2_048,
+            0,
+            102_400_000,
+        ));
+
+        // 2d. `EncoderOnly` packed `GraphKind::Prefill` stratification & `joiner_cap` coverage:
+        //     Add non-terminal `EncoderOnly` packed `GraphKind::Prefill` shapes alongside
+        //     `EncoderOnly` single-lane graphs (`prefill{256..4096}`). Because `EncoderOnly`
+        //     packed graphs are `GraphKind::Prefill` (`has_packed_terminal == false`), 0-completion
+        //     cold chunks must NOT be suppressed by `TerminalPrefill` completion-tier gating,
+        //     while `joiner_cap` still restricts them to `work_tokens <= cap` when active.
+        let mut enc_config = config.clone();
+        let mut enc_manifest = manifest.clone();
+        for (name, batch, width, packed, dur_ms) in [
+            ("packed-prefill-b4-w512-p2048", 4usize, 512usize, 2_048usize, 80u64),
+            ("packed-prefill-b4-w1024-p4096", 4, 1_024, 4_096, 165),
+        ] {
+            let mut g = base_packed.clone();
+            g.name = name.to_string();
+            g.kind = GraphKind::Prefill;
+            g.batch_capacity = batch;
+            g.token_capacity = width;
+            g.packed_token_capacity = packed;
+            g.estimated_duration_ns = dur_ms * MS;
+            enc_manifest.graphs.push(g);
+            let mut cg = base_packed_sem.clone();
+            cg.graph = name.to_string();
+            enc_config.contract.graphs.push(cg);
+        }
+        for (i, g) in enc_manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let enc_catalog =
+            DpEpCatalog::from_manifest(&enc_manifest, enc_config.parallelism).unwrap();
+        let enc_packed_indices =
+            enc_catalog.packed_prefill_indices_for_class(crate::execution::CollectiveClass::EncoderOnly);
+        assert_eq!(
+            enc_packed_indices.len(),
+            2,
+            "EncoderOnly catalog must register both non-terminal packed Prefill shapes"
+        );
+        let idx_enc_p2048 = enc_manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "packed-prefill-b4-w512-p2048")
+            .unwrap();
+        let idx_enc_p4096 = enc_manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "packed-prefill-b4-w1024-p4096")
+            .unwrap();
+        // Register the new `GraphKind::Prefill` packed shapes in a dedicated scheduler for `2d`.
+        let enc_scheduler =
+            configure_scheduler(&enc_config, &enc_manifest, PolicyConfig::default()).unwrap();
+        let (enc_tx, enc_rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+        let mut enc_worker = new_dp_ep_worker(
+            &enc_config,
+            &frontend,
+            &stop,
+            &metrics,
+            enc_scheduler,
+            enc_rx,
+            64,
+        );
+        for _ in 0..3 {
+            admit_and_init(
+                &mut enc_worker,
+                &enc_tx,
+                &router,
+                &metrics,
+                &mut gens,
+                &mut fence,
+                &mut seed,
+                8_192,
+            );
+        }
+        let (enc_capped, enc_capped_fb, _) = select_wide_packed_prefill_pass_with_fallback(
+            &enc_worker.scheduler,
+            &enc_catalog,
+            crate::execution::CollectiveClass::EncoderOnly,
+            enc_packed_indices,
+            config.limits.prefill_chunk_size,
+            Some(WIDE_JOINER_PREFILL_CHUNK_CAP),
+            3,
+            3 * 4_096,
+            3,
+            3 * 4_096,
+            false,
+        );
+        let (enc_capped_prop, enc_capped_plan) = enc_capped.expect(
+            "EncoderOnly packed Prefill (0 completions) must NOT be suppressed by TerminalPrefill tiers",
+        );
+        assert!(enc_capped_fb.is_none());
+        assert_eq!(enc_capped_prop.graph_index, idx_enc_p2048);
+        assert!(enc_capped_prop.work_tokens <= WIDE_JOINER_PREFILL_CHUNK_CAP);
+        assert_eq!(
+            enc_worker
+                .scheduler
+                .prefill_plan_completed_lanes(&enc_capped_plan),
+            0
+        );
+        // Without `joiner_cap`, `EncoderOnly` packed selection advances up to the 4096 shape.
+        let (enc_uncapped, _, _) = select_wide_packed_prefill_pass_with_fallback(
+            &enc_worker.scheduler,
+            &enc_catalog,
+            crate::execution::CollectiveClass::EncoderOnly,
+            enc_packed_indices,
+            config.limits.prefill_chunk_size,
+            None,
+            3,
+            3 * 4_096,
+            3,
+            3 * 4_096,
+            false,
+        );
+        let (enc_uncapped_prop, _) =
+            enc_uncapped.expect("uncapped EncoderOnly packed Prefill must select 4096 shape");
+        assert_eq!(enc_uncapped_prop.graph_index, idx_enc_p4096);
+        assert!(enc_uncapped_prop.work_tokens > WIDE_JOINER_PREFILL_CHUNK_CAP);
+        assert!(enc_uncapped_prop.work_tokens <= config.limits.prefill_chunk_size);
     }
 
     #[test]
