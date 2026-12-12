@@ -54,6 +54,8 @@ impl Drop for PlanningScope<'_> {
 pub(super) struct TrailingAnchorGate {
     unstripped_continuations: u32,
     deferred_since_probe: u32,
+    probed_anchors: std::collections::HashSet<CheckpointId>,
+    probed_order: VecDeque<CheckpointId>,
     suppressed_endpoints: std::collections::HashSet<CheckpointId>,
     suppressed_order: VecDeque<CheckpointId>,
     skipped_anchors: HashMap<PrefixKey, u64>,
@@ -104,6 +106,21 @@ impl TrailingAnchorGate {
     pub(super) fn note_stripped(&mut self) {
         self.unstripped_continuations = 0;
         self.deferred_since_probe = 0;
+    }
+
+    pub(super) fn is_probed_anchor(&self, id: CheckpointId) -> bool {
+        self.probed_anchors.contains(&id)
+    }
+
+    pub(super) fn record_probed_anchor(&mut self, anchor_id: CheckpointId) {
+        if self.probed_anchors.insert(anchor_id) {
+            self.probed_order.push_back(anchor_id);
+            while self.probed_order.len() > Self::MAX_TRACKED {
+                if let Some(oldest) = self.probed_order.pop_front() {
+                    self.probed_anchors.remove(&oldest);
+                }
+            }
+        }
     }
 
     pub(super) fn is_suppressed_endpoint(&self, id: CheckpointId) -> bool {
@@ -866,6 +883,7 @@ impl RequestScheduler {
             let role = cp.retention_rank().role;
             let page_u64 = page_tokens as u64;
             if role == RetentionRole::Anchor
+                && self.trailing_anchor_gate.is_probed_anchor(id)
                 && self
                     .cache
                     .has_ready_subpage_endpoint_child(id, page_u64, query_len)
@@ -7155,5 +7173,72 @@ mod tests {
         assert_eq!(scheduler.trailing_anchor_gate.probe_stride(), 1);
         assert_eq!(scheduler.request(hb).unwrap().suppressed_trailing_anchor, None);
         scheduler.cancel(hb).unwrap();
+    }
+
+    #[test]
+    fn shared_system_anchor_with_short_turn0_child_does_not_reset_trailing_anchor_gate() {
+        let mut scheduler = super::super::tests::scheduler(2, 512, 64);
+        scheduler.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+        scheduler.policy.checkpoint_extra_work_fraction = 0.5;
+        let mut fence = 1u64;
+        let run_to_decode = |scheduler: &mut RequestScheduler,
+                             prompt: &[u32],
+                             boundaries: &[usize],
+                             fence: &mut u64|
+         -> (u64, Option<usize>) {
+            let mut spec = super::super::tests::spec(prompt.len(), 3);
+            spec.prompt = prompt.to_vec();
+            spec.message_boundaries = boundaries.to_vec();
+            spec.preserve_message_anchor = true;
+            let h = scheduler.admit(spec).unwrap();
+            let req = scheduler.request(h).unwrap();
+            let reused = req.admission_reused_tokens;
+            let suppressed = req.suppressed_trailing_anchor;
+            while scheduler.request(h).unwrap().phase != RequestPhase::Decode {
+                let step = scheduler.plan().unwrap();
+                let dur = if step.kind == GraphKind::Snapshot { 10 } else { 1_000 };
+                scheduler.commit(&step, Fence(*fence)).unwrap();
+                complete_test_step(scheduler, &step, Fence(*fence), dur);
+                *fence += 1;
+            }
+            scheduler.cancel(h).unwrap();
+            (reused, suppressed)
+        };
+
+        // 1. Prime predictors and publish a shared system-prompt Anchor at token 256.
+        let system_prompt: Vec<u32> = (0..256).map(|i| 1_000 + i).collect();
+        let mut first = system_prompt.clone();
+        first.extend((0..128).map(|i| 2_000 + i));
+        run_to_decode(&mut scheduler, &first, &[256], &mut fence);
+
+        // 2. Arm TrailingAnchorGate into backoff (stride > 1) as in an unstripped workload.
+        for _ in 0..=TrailingAnchorGate::BACKOFF_START {
+            scheduler.trailing_anchor_gate.note_unstripped();
+        }
+        let stride_before = scheduler.trailing_anchor_gate.probe_stride();
+        assert!(stride_before > 1);
+
+        // 3. Admit Trace A Turn 0 with a short user message (< page_tokens = 64) after the
+        //    shared system anchor (256 + 40 user + 2 open-reasoning = 298; raw_anchor = 296).
+        //    Its Endpoint (298) is a sub-page child of system Anchor (256), NOT of probed
+        //    raw_anchor (296), so 256 must NOT be recorded as a probed trailing reasoning anchor.
+        let mut trace_a = system_prompt.clone();
+        trace_a.extend((0..40).map(|i| 3_000 + i));
+        trace_a.extend([9_901, 9_902]);
+        let (reused_a, _) = run_to_decode(&mut scheduler, &trace_a, &[256, 296], &mut fence);
+        assert_eq!(reused_a, 256);
+
+        // 4. Admit an unrelated sibling Trace B Turn 0 sharing the same system prompt (256)
+        //    with a different user message (256 + 90 + 2 = 348). Matching Anchor 256 must NOT
+        //    falsely trigger `note_stripped()` and reset `probe_stride()` back to 1.
+        let mut trace_b = system_prompt;
+        trace_b.extend((0..90).map(|i| 4_000 + i));
+        trace_b.extend([9_901, 9_902]);
+        let (reused_b, _) = run_to_decode(&mut scheduler, &trace_b, &[256, 346], &mut fence);
+        assert_eq!(reused_b, 256);
+        assert!(
+            scheduler.trailing_anchor_gate.probe_stride() >= stride_before,
+            "sibling Turn 0 branching off shared system Anchor must not reset TrailingAnchorGate"
+        );
     }
 }

@@ -3485,13 +3485,18 @@ impl<'a> Worker<'a> {
             if uncached_tokens == 0 {
                 continue;
             }
-            let end = prompt.len().min(consumed.saturating_add(chunk_tokens));
+            // Hash the leading chunk from the stable admission-time cached prefix
+            // (`live.reused_prompt_tokens()`), not advancing `live.consumed_tokens`, so a
+            // shared-prefix cold stampede keeps one deduplicated `prefix_hash`
+            // while its leading request prefills chunks toward a shared checkpoint.
+            let prefix_start = (live.reused_prompt_tokens() as usize).min(prompt.len());
+            let end = prompt.len().min(prefix_start.saturating_add(chunk_tokens));
             let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-            for byte in (consumed as u64).to_le_bytes() {
+            for byte in (prefix_start as u64).to_le_bytes() {
                 hash ^= u64::from(byte);
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
-            for &token in &prompt[consumed..end] {
+            for &token in &prompt[prefix_start..end] {
                 for byte in token.to_le_bytes() {
                     hash ^= u64::from(byte);
                     hash = hash.wrapping_mul(0x0000_0100_0000_01b3);

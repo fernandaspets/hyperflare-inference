@@ -3289,158 +3289,249 @@ fn select_wide_packed_prefill_pass(
     (selected, plan_calls)
 }
 
+/// Decides whether a multi-lane packed prefill proposal (`lanes >= 2`) should beat the best
+/// single-lane prefill proposal for the same collective class / catalog family.
+///
+/// Compact short-window packed terminal graphs (for example `packed-terminal-prefill-*-w128-*`)
+/// accelerate multi-request short-prompt bursts where several prompts finish in one wave.
+/// Comparing packed against single-lane prevents two or more multi-kilotoken prompts from being
+/// sliced into 128-token terminal chunks across dozens of waves when a single-lane graph advances
+/// thousands of tokens in one launch.
+fn should_prefer_packed_prefill_over_single(
+    packed_kind: GraphKind,
+    packed_work_tokens: usize,
+    packed_completed_lanes: usize,
+    packed_duration_ns: u64,
+    single_work_tokens: usize,
+    single_completed_lanes: usize,
+    single_duration_ns: u64,
+) -> bool {
+    if packed_completed_lanes >= 2 && packed_completed_lanes > single_completed_lanes {
+        return true;
+    }
+    if packed_kind == GraphKind::TerminalPrefill
+        && packed_completed_lanes == 0
+        && single_completed_lanes > 0
+    {
+        return false;
+    }
+    if packed_work_tokens <= single_work_tokens {
+        return false;
+    }
+    if packed_duration_ns > 0 && single_duration_ns > 0 {
+        return u128::from(packed_work_tokens as u64) * u128::from(single_duration_ns)
+            >= u128::from(single_work_tokens as u64) * u128::from(packed_duration_ns);
+    }
+    true
+}
+
+fn select_packed_or_single_prefill(
+    worker: &Worker<'_>,
+    catalog: &DpEpCatalog,
+    packed: Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)>,
+    packed_completed: usize,
+    single: Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)>,
+) -> Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> {
+    match (packed, single) {
+        (Some(p), None) => Some(p),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+        (Some((p_prop, p_plan)), Some((s_prop, s_plan))) => {
+            let s_completed = worker.scheduler.prefill_plan_completed_lanes(&s_plan);
+            let p_kind = catalog.graph(p_prop.graph_index).kind;
+            if should_prefer_packed_prefill_over_single(
+                p_kind,
+                p_prop.work_tokens,
+                packed_completed,
+                p_plan.estimated_duration_ns(),
+                s_prop.work_tokens,
+                s_completed,
+                s_plan.estimated_duration_ns(),
+            ) {
+                Some((p_prop, p_plan))
+            } else {
+                Some((s_prop, s_plan))
+            }
+        }
+    }
+}
+
 fn select_wide_prefill_for_class(
     worker: &Worker<'_>,
     catalog: &DpEpCatalog,
     summary: crate::scheduler::DpEpReadySummary,
     class: crate::execution::CollectiveClass,
 ) -> Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> {
-    let joiner_active = summary.ready_decode_lanes > 0;
-    let joiner_cap = if joiner_active {
-        worker
-            .config
-            .limits
-            .prefill_chunk_size
-            .min(WIDE_JOINER_PREFILL_CHUNK_CAP)
-    } else {
-        worker.config.limits.prefill_chunk_size
-    };
-
-    // 1. Prefer multi-lane packed prefill of this collective class when >= 2 compatible
-    //    lanes fit a declared packed prefill graph.
-    let packed_indices = catalog.packed_prefill_indices_for_class(class);
-    if !packed_indices.is_empty() && summary.ready_prefill_lanes >= 2 {
-        let max_all_prefill_lanes =
-            summary.ready_terminal_prefill_lanes + summary.ready_encoder_prefill_lanes;
-        let max_all_prefill_tokens =
-            summary.ready_terminal_prefill_tokens + summary.ready_encoder_prefill_tokens;
-        let (ready_lanes, ready_tokens) = match class {
-            crate::execution::CollectiveClass::FullMainOnly => {
-                (max_all_prefill_lanes, max_all_prefill_tokens)
-            }
-            crate::execution::CollectiveClass::EncoderOnly => (
-                summary.ready_encoder_prefill_lanes,
-                summary.ready_encoder_prefill_tokens,
-            ),
-            _ => (0, 0),
-        };
-        if ready_lanes >= 2 {
-            let has_any_prefill_spans = worker.scheduler.has_any_prefill_spans();
-            let (selected, _) = select_wide_packed_prefill_pass(
-                worker,
-                catalog,
-                class,
-                packed_indices,
-                worker.config.limits.prefill_chunk_size,
-                joiner_active.then_some(joiner_cap),
-                ready_lanes,
-                ready_tokens,
-                max_all_prefill_lanes,
-                max_all_prefill_tokens,
-                has_any_prefill_spans,
-            );
-            if let Some(result) = selected {
-                return Some(result);
-            }
-        }
-    }
-
-    // 2. Single-lane prefill within this collective class. When active decode lanes exist
-    //    and a graph <= joiner_cap is declared, restrict single-lane selection to capped
-    //    graphs first and fall back to uncapped indices only if no capped graph can plan.
-    let indices = catalog.single_prefill_indices_for_class(class);
-    if indices.is_empty() {
-        return None;
-    }
-    let class_target_tokens = match class {
-        crate::execution::CollectiveClass::FullMainOnly => {
-            summary.max_terminal_single_prefill_tokens
-        }
-        crate::execution::CollectiveClass::EncoderOnly => summary.max_encoder_single_prefill_tokens,
-        _ => 0,
-    };
-    let raw_target_tokens = if class_target_tokens > 0 {
-        class_target_tokens
-    } else {
-        summary.max_single_prefill_tokens
-    };
-    let capped_end = if joiner_active {
-        indices.partition_point(|&idx| catalog.graphs[idx].token_capacity <= joiner_cap)
-    } else {
-        0
-    };
-    let single_passes: &[(&[usize], usize)] = if capped_end > 0 && capped_end < indices.len() {
-        &[
-            (&indices[..capped_end], raw_target_tokens.min(joiner_cap)),
-            (indices, raw_target_tokens),
-        ]
-    } else if capped_end == indices.len() && joiner_active {
-        &[(indices, raw_target_tokens.min(joiner_cap))]
-    } else {
-        &[(indices, raw_target_tokens)]
-    };
-    for &(pass_indices, target_tokens) in single_passes {
-        let raw_pos =
-            pass_indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < target_tokens);
-        let probe_pos = if raw_pos < pass_indices.len() {
-            raw_pos
+    worker.scheduler.with_checkpoint_planning_scope(|| {
+        let joiner_active = summary.ready_decode_lanes > 0;
+        let joiner_cap = if joiner_active {
+            worker
+                .config
+                .limits
+                .prefill_chunk_size
+                .min(WIDE_JOINER_PREFILL_CHUNK_CAP)
         } else {
-            let max_cap = catalog.graphs[*pass_indices.last().unwrap()].token_capacity;
-            pass_indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < max_cap)
+            worker.config.limits.prefill_chunk_size
         };
-        let probe_info = &catalog.graphs[pass_indices[probe_pos]];
-        let mut best: Option<(usize, usize, usize, crate::scheduler::PrefillProposalPlan)> = None;
-        if let Some(plan) = worker
-            .scheduler
-            .plan_single_prefill_for_proposal(probe_info.kind, probe_info.token_capacity)
-        {
-            let work = plan.lanes()[0].tokens;
-            if work >= target_tokens.min(probe_info.token_capacity) {
-                return Some((
-                    PrefillProposal {
-                        graph_index: probe_info.index,
-                        lanes: 1,
-                        work_tokens: work,
-                        packed: false,
-                    },
-                    plan,
-                ));
-            }
-            best = Some((probe_pos, probe_info.index, work, plan));
-        }
-        for (pos, &idx) in pass_indices.iter().enumerate() {
-            if pos == probe_pos {
-                continue;
-            }
-            let info = &catalog.graphs[idx];
-            if let Some(plan) = worker
-                .scheduler
-                .plan_single_prefill_for_proposal(info.kind, info.token_capacity)
-            {
-                let work = plan.lanes()[0].tokens;
-                if best.as_ref().is_none_or(|&(best_pos, _, best_work, _)| {
-                    work > best_work || (work == best_work && pos < best_pos)
-                }) {
-                    best = Some((pos, info.index, work, plan));
+
+        // 1. Evaluate multi-lane packed prefill of this collective class when >= 2 compatible
+        //    lanes fit a declared packed prefill graph. Short-circuit immediately when packed
+        //    completes >= 2 lanes in one wave; otherwise compare against single-lane prefill so
+        //    compact short-window packed graphs never slice long prompts into tiny chunks.
+        let mut packed_candidate: Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> =
+            None;
+        let mut packed_completed = 0usize;
+        let packed_indices = catalog.packed_prefill_indices_for_class(class);
+        if !packed_indices.is_empty() && summary.ready_prefill_lanes >= 2 {
+            let max_all_prefill_lanes =
+                summary.ready_terminal_prefill_lanes + summary.ready_encoder_prefill_lanes;
+            let max_all_prefill_tokens =
+                summary.ready_terminal_prefill_tokens + summary.ready_encoder_prefill_tokens;
+            let (ready_lanes, ready_tokens) = match class {
+                crate::execution::CollectiveClass::FullMainOnly => {
+                    (max_all_prefill_lanes, max_all_prefill_tokens)
                 }
-                if work >= target_tokens {
+                crate::execution::CollectiveClass::EncoderOnly => (
+                    summary.ready_encoder_prefill_lanes,
+                    summary.ready_encoder_prefill_tokens,
+                ),
+                _ => (0, 0),
+            };
+            if ready_lanes >= 2 {
+                let has_any_prefill_spans = worker.scheduler.has_any_prefill_spans();
+                let (selected, _) = select_wide_packed_prefill_pass(
+                    worker,
+                    catalog,
+                    class,
+                    packed_indices,
+                    worker.config.limits.prefill_chunk_size,
+                    joiner_active.then_some(joiner_cap),
+                    ready_lanes,
+                    ready_tokens,
+                    max_all_prefill_lanes,
+                    max_all_prefill_tokens,
+                    has_any_prefill_spans,
+                );
+                if let Some((prop, plan)) = selected {
+                    packed_completed = worker.scheduler.prefill_plan_completed_lanes(&plan);
+                    if packed_completed >= 2 {
+                        return Some((prop, plan));
+                    }
+                    packed_candidate = Some((prop, plan));
+                }
+            }
+        }
+
+        // 2. Single-lane prefill within this collective class. When active decode lanes exist
+        //    and a graph <= joiner_cap is declared, restrict single-lane selection to capped
+        //    graphs first and fall back to uncapped indices only if no capped graph can plan.
+        let mut single_candidate: Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> =
+            None;
+        let indices = catalog.single_prefill_indices_for_class(class);
+        if !indices.is_empty() {
+            let class_target_tokens = match class {
+                crate::execution::CollectiveClass::FullMainOnly => {
+                    summary.max_terminal_single_prefill_tokens
+                }
+                crate::execution::CollectiveClass::EncoderOnly => {
+                    summary.max_encoder_single_prefill_tokens
+                }
+                _ => 0,
+            };
+            let raw_target_tokens = if class_target_tokens > 0 {
+                class_target_tokens
+            } else {
+                summary.max_single_prefill_tokens
+            };
+            let capped_end = if joiner_active {
+                indices.partition_point(|&idx| catalog.graphs[idx].token_capacity <= joiner_cap)
+            } else {
+                0
+            };
+            let single_passes: &[(&[usize], usize)] = if capped_end > 0 && capped_end < indices.len()
+            {
+                &[
+                    (&indices[..capped_end], raw_target_tokens.min(joiner_cap)),
+                    (indices, raw_target_tokens),
+                ]
+            } else if capped_end == indices.len() && joiner_active {
+                &[(indices, raw_target_tokens.min(joiner_cap))]
+            } else {
+                &[(indices, raw_target_tokens)]
+            };
+            for &(pass_indices, target_tokens) in single_passes {
+                let raw_pos = pass_indices
+                    .partition_point(|&idx| catalog.graphs[idx].token_capacity < target_tokens);
+                let probe_pos = if raw_pos < pass_indices.len() {
+                    raw_pos
+                } else {
+                    let max_cap = catalog.graphs[*pass_indices.last().unwrap()].token_capacity;
+                    pass_indices.partition_point(|&idx| catalog.graphs[idx].token_capacity < max_cap)
+                };
+                let probe_info = &catalog.graphs[pass_indices[probe_pos]];
+                let mut best: Option<(usize, usize, usize, crate::scheduler::PrefillProposalPlan)> =
+                    None;
+                if let Some(plan) = worker
+                    .scheduler
+                    .plan_single_prefill_for_proposal(probe_info.kind, probe_info.token_capacity)
+                {
+                    let work = plan.lanes()[0].tokens;
+                    if work >= target_tokens.min(probe_info.token_capacity) {
+                        single_candidate = Some((
+                            PrefillProposal {
+                                graph_index: probe_info.index,
+                                lanes: 1,
+                                work_tokens: work,
+                                packed: false,
+                            },
+                            plan,
+                        ));
+                        break;
+                    }
+                    best = Some((probe_pos, probe_info.index, work, plan));
+                }
+                for (pos, &idx) in pass_indices.iter().enumerate() {
+                    if pos == probe_pos {
+                        continue;
+                    }
+                    let info = &catalog.graphs[idx];
+                    if let Some(plan) = worker
+                        .scheduler
+                        .plan_single_prefill_for_proposal(info.kind, info.token_capacity)
+                    {
+                        let work = plan.lanes()[0].tokens;
+                        if best.as_ref().is_none_or(|&(best_pos, _, best_work, _)| {
+                            work > best_work || (work == best_work && pos < best_pos)
+                        }) {
+                            best = Some((pos, info.index, work, plan));
+                        }
+                        if work >= target_tokens {
+                            break;
+                        }
+                    }
+                }
+                if let Some((_, graph_index, work_tokens, plan)) = best {
+                    single_candidate = Some((
+                        PrefillProposal {
+                            graph_index,
+                            lanes: 1,
+                            work_tokens,
+                            packed: false,
+                        },
+                        plan,
+                    ));
                     break;
                 }
             }
         }
-        if let Some((_, graph_index, work_tokens, plan)) = best {
-            return Some((
-                PrefillProposal {
-                    graph_index,
-                    lanes: 1,
-                    work_tokens,
-                    packed: false,
-                },
-                plan,
-            ));
-        }
-    }
-    None
+        select_packed_or_single_prefill(
+            worker,
+            catalog,
+            packed_candidate,
+            packed_completed,
+            single_candidate,
+        )
+    })
 }
 
 fn select_wide_prefill_proposals(
@@ -3514,10 +3605,13 @@ fn select_best_prefill_proposal_family(
     summary: crate::scheduler::DpEpReadySummary,
     narrow: bool,
 ) -> Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> {
-    // 1. Prefer multi-lane packed prefill when >= 2 non-scored prefill lanes fit a
-    //    declared packed prefill graph.
+    // 1. Evaluate multi-lane packed prefill when >= 2 non-scored prefill lanes fit a
+    //    declared packed prefill graph. Short-circuit when packed completes >= 2 lanes;
+    //    otherwise compare against single-lane prefill so compact short-window packed graphs
+    //    (e.g. `narrow-packed-terminal-prefill-*-w128-*`) do not slice multi-kilotoken prompts.
+    let mut best_packed: Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> = None;
+    let mut best_packed_completed = 0usize;
     if summary.ready_prefill_lanes >= 2 {
-        let mut best_packed: Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> = None;
         for kind in [GraphKind::TerminalPrefill, GraphKind::Prefill] {
             let narrow_packed: Vec<usize> = if narrow {
                 catalog
@@ -3599,21 +3693,23 @@ fn select_best_prefill_proposal_family(
                 && plan.lanes().len() >= 2
             {
                 let work_tokens: usize = plan.lanes().iter().map(|l| l.tokens).sum();
+                let completed = worker.scheduler.prefill_plan_completed_lanes(&plan);
                 let cand = PrefillProposal {
                     graph_index: info.index,
                     lanes: plan.lanes().len(),
                     work_tokens,
                     packed: true,
                 };
-                if best_packed
-                    .as_ref()
-                    .is_none_or(|(b, _)| (cand.work_tokens, cand.lanes) > (b.work_tokens, b.lanes))
-                {
+                if best_packed.as_ref().is_none_or(|(b, _)| {
+                    (completed, cand.work_tokens, cand.lanes)
+                        > (best_packed_completed, b.work_tokens, b.lanes)
+                }) {
+                    best_packed_completed = completed;
                     best_packed = Some((cand, plan));
                 }
             }
         }
-        if best_packed.is_some() {
+        if best_packed_completed >= 2 {
             return best_packed;
         }
     }
@@ -3647,6 +3743,8 @@ fn select_best_prefill_proposal_family(
             ]
         };
 
+    let mut single_candidate: Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> =
+        None;
     for &(class, class_target_tokens) in classes {
         let target_tokens = if class_target_tokens > 0 {
             class_target_tokens
@@ -3700,7 +3798,7 @@ fn select_best_prefill_proposal_family(
         {
             let work = plan.lanes()[0].tokens;
             if work >= target_tokens.min(probe_info.token_capacity) {
-                return Some((
+                single_candidate = Some((
                     PrefillProposal {
                         graph_index: probe_info.index,
                         lanes: 1,
@@ -3709,6 +3807,7 @@ fn select_best_prefill_proposal_family(
                     },
                     plan,
                 ));
+                break;
             }
             best = Some((probe_pos, probe_info.index, work, plan));
         }
@@ -3733,7 +3832,7 @@ fn select_best_prefill_proposal_family(
             }
         }
         if let Some((_, graph_index, work_tokens, plan)) = best {
-            return Some((
+            single_candidate = Some((
                 PrefillProposal {
                     graph_index,
                     lanes: 1,
@@ -3742,9 +3841,16 @@ fn select_best_prefill_proposal_family(
                 },
                 plan,
             ));
+            break;
         }
     }
-    None
+    select_packed_or_single_prefill(
+        worker,
+        catalog,
+        best_packed,
+        best_packed_completed,
+        single_candidate,
+    )
 }
 
 fn hetero_action_compute_tokens(catalog: &DpEpCatalog, action: DpEpRankAction) -> usize {
@@ -13419,9 +13525,10 @@ mod tests {
     #[test]
     fn dp4_ep4_dual_mode_narrow_escalates_heavy_distinct_cold_prefill_but_keeps_shared_and_warm_narrow() {
         let (mut config, manifest, frontend) = dual_catalog_fixture(4);
-        // Ensure 4 concurrent 800-token prompts fit comfortably in both Narrow and Wide KV pools
-        // (page_tokens = 64 -> 4 * 14 = 56 pages; keep headroom for snapshots and warm prefixes).
-        config.limits.pages = 256;
+        // Ensure 4 concurrent 1,800-token prompts fit comfortably in both Narrow and Wide KV pools
+        // (page_tokens = 64 -> 4 * 29 = 116 pages; keep headroom for snapshots and warm prefixes).
+        config.limits.max_sequence_tokens = 2048;
+        config.limits.pages = 512;
         config.limits.snapshots = 32;
         let config = Arc::new(config);
         let frontend = Arc::new(frontend);
@@ -13463,9 +13570,11 @@ mod tests {
             assert_eq!(coord.mode(), ExecutionMode::Narrow);
         };
 
-        // 1. Identical-prefix cold stampede (4 x 800 tokens sharing the same first 256 tokens,
-        //    <= narrow_lanes = 4): deduplicates to 1 unique leading prefix -> stays Narrow.
-        let shared_head: Vec<u32> = (0..300).map(|i| 1_000 + (i % 199)).collect();
+        // 1. Identical-prefix cold stampede (4 x 1,800 tokens sharing the same first 1,300 tokens,
+        //    <= narrow_lanes = 4): even as the leading request prefills multiple 256-token chunks,
+        //    hashing from stable `live.prefix_tokens` (0) keeps all 4 deduplicated to 1 owner so
+        //    the shared prefix warms once in Narrow lockstep without falsely escalating to Wide.
+        let shared_head: Vec<u32> = (0..1_300).map(|i| 1_000 + (i % 199)).collect();
         let mut stampede_streams = Vec::new();
         for i in 0..4u32 {
             let mut prompt = shared_head.clone();
@@ -13530,8 +13639,8 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        // 3. Heavy distinct cold burst (4 brand-new distinct 800-token prompts, <= narrow_lanes = 4,
-        //    spread across 4 owners -> parallelizable = 3 * 800 = 2400 >= 2 * 4 * 256 = 2048):
+        // 3. Heavy distinct cold burst (4 brand-new distinct 1,800-token prompts, <= narrow_lanes = 4,
+        //    spread across 4 owners -> parallelizable = 3 * 1,800 = 5,400 >= 5 * 4 * 256 = 5,120):
         //    must escalate zero-copy to Wide BEFORE launching any Narrow prefill graph, complete
         //    using Wide prefill, and re-enter Narrow once drained.
         //    Give the idle loop a moment to sleep at the Narrow barrier so all 4 enqueue together.
@@ -13539,7 +13648,7 @@ mod tests {
         let burst_start = fabric.launches().len();
         let mut burst_streams = Vec::new();
         for i in 0..4u32 {
-            let prompt: Vec<u32> = (0..800).map(|j| 80_000 + i * 2_000 + j).collect();
+            let prompt: Vec<u32> = (0..1_800).map(|j| 80_000 + i * 2_000 + j).collect();
             let (inc, stream) = make_dual_incoming(plain_prompt(prompt, 4, None), metrics.clone());
             dual_ingress.try_enqueue(vec![inc]).unwrap();
             burst_streams.push(stream);
@@ -18130,5 +18239,236 @@ mod tests {
             stream_ctx.events.blocking_recv(),
             Some(GenerationEvent::AdmissionRejected(_))
         ));
+    }
+
+    #[test]
+    fn should_prefer_packed_prefill_over_single_guards_compact_w128_against_long_prompts() {
+        const MS: u64 = 1_000_000;
+        // 1. Short-prompt burst completing >= 2 prompts in one wave: packed always wins.
+        assert!(should_prefer_packed_prefill_over_single(
+            GraphKind::TerminalPrefill,
+            160,
+            2,
+            40 * MS,
+            80,
+            1,
+            35 * MS,
+        ));
+        // Mixed 2 short prompts (80 + 80) + 1 long prompt (128 chunk) completes 2 lanes -> packed wins.
+        assert!(should_prefer_packed_prefill_over_single(
+            GraphKind::TerminalPrefill,
+            288,
+            2,
+            45 * MS,
+            2_809,
+            1,
+            110 * MS,
+        ));
+        // 2. Two long prompts (2,809 & 2,535 tokens) sliced by w128 (256 tok, 0 completions) vs
+        //    single-lane terminal_prefill3072 (2,809 tok, 1 completion): single-lane MUST win.
+        assert!(!should_prefer_packed_prefill_over_single(
+            GraphKind::TerminalPrefill,
+            256,
+            0,
+            87 * MS,
+            2_809,
+            1,
+            110 * MS,
+        ));
+        // 3. 16 long prompts (2,000 tok each) sliced by b16-w128-p2048 (2,048 tok, 0 completions)
+        //    vs single-lane terminal_prefill2048 (2,000 tok, 1 completion): single-lane MUST win.
+        assert!(!should_prefer_packed_prefill_over_single(
+            GraphKind::TerminalPrefill,
+            2_048,
+            0,
+            150 * MS,
+            2_000,
+            1,
+            110 * MS,
+        ));
+        // 4. Equal work (2,048 vs 2,048) with 0 completions: single-lane wins (avoids splitting TTFT).
+        assert!(!should_prefer_packed_prefill_over_single(
+            GraphKind::TerminalPrefill,
+            2_048,
+            0,
+            120 * MS,
+            2_048,
+            0,
+            120 * MS,
+        ));
+        // 5. Larger encoder-only packed graph (4 x 1,024 = 4,096) vs single 2,048 with better rate:
+        //    packed wins.
+        assert!(should_prefer_packed_prefill_over_single(
+            GraphKind::Prefill,
+            4_096,
+            0,
+            180 * MS,
+            2_048,
+            0,
+            110 * MS,
+        ));
+        // 6. Larger packed graph with worse per-token throughput than single-lane: single-lane wins.
+        assert!(!should_prefer_packed_prefill_over_single(
+            GraphKind::Prefill,
+            4_096,
+            0,
+            300 * MS,
+            2_048,
+            0,
+            110 * MS,
+        ));
+    }
+
+    #[test]
+    fn compact_w128_packed_terminal_prefill_defers_to_single_lane_on_long_prompts_in_narrow_and_wide()
+    {
+        let (mut config, mut manifest, frontend) = dual_catalog_fixture(4);
+        config.limits.prefill_chunk_size = 256;
+        // Replace legacy `packed_prefill4x256`/`terminal_packed_prefill4x256` with compact
+        // `w64` terminal-only packed graphs (`B=4, T=64, P=256`) alongside `256`-token single-lane
+        // graphs, mirroring Export 1f's `w128` vs `4096` geometry.
+        manifest
+            .graphs
+            .retain(|g| !g.name.contains("packed_prefill"));
+        config
+            .contract
+            .graphs
+            .retain(|g| !g.graph.contains("packed_prefill"));
+        let base_term = manifest
+            .graphs
+            .iter()
+            .find(|g| g.name == "terminal_prefill256")
+            .unwrap()
+            .clone();
+        let base_term_sem = config.contract.graph("terminal_prefill256").unwrap().clone();
+        for name in [
+            "packed-terminal-prefill-b4-w64-p256",
+            "narrow-packed-terminal-prefill-b4-w64-p256",
+        ] {
+            let mut g = base_term.clone();
+            g.name = name.into();
+            g.kind = GraphKind::TerminalPrefill;
+            g.batch_capacity = 4;
+            g.token_capacity = 64;
+            g.packed_token_capacity = 256;
+            g.input_bindings.retain(|b| {
+                b.buffer_name != "vision_token_indices" && b.buffer_name != "vision_feature_slot"
+            });
+            let mut sem = base_term_sem.clone();
+            sem.graph = name.into();
+            sem.inputs.retain(|inp| {
+                inp.buffer != "vision_token_indices" && inp.buffer != "vision_feature_slot"
+            });
+            manifest.graphs.push(g);
+            config.contract.graphs.push(sem);
+        }
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let stop = AtomicBool::new(false);
+
+        let run_selector_check = |narrow: bool, lens: &[usize]| -> (bool, usize) {
+            let (sched, dual_cat) =
+                configure_dual_rank_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+            let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(8);
+            let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, sched, rx, 8);
+            worker.dual_catalog = dual_cat;
+            sync_scheduler_mode(
+                &mut worker,
+                if narrow {
+                    ExecutionMode::Narrow
+                } else {
+                    ExecutionMode::Wide
+                },
+            )
+            .unwrap();
+            let mut fence = 1u64;
+            for (idx, &len) in lens.iter().enumerate() {
+                let mut sp = plain_prompt(
+                    (0..len as u32).map(|t| 10_000 * (idx as u32 + 1) + t).collect(),
+                    4,
+                    None,
+                );
+                sp.preserve_message_anchor = false;
+                let (inc, _stream) = make_dual_incoming(sp, metrics.clone());
+                let _ = worker.scheduler.admit(inc.spec(true)).unwrap();
+            }
+            while let Some(init) = worker.scheduler.plan_rank_local() {
+                worker.scheduler.commit(&init, Fence(fence)).unwrap();
+                let mut recs = vec![CompletionRecord::default(); config.limits.request_slots];
+                for lane in &init.lanes {
+                    let req = worker.scheduler.request(lane.request).unwrap();
+                    recs[lane.request.slot as usize] = CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: fence as i64,
+                        consumed_tokens: req.consumed_tokens as i64,
+                        generated_tokens: req.generated_tokens as i64,
+                        token_id: -1,
+                        status: 1,
+                        error_code: 0,
+                        reserved: 0,
+                        vector: None,
+                    };
+                }
+                worker
+                    .scheduler
+                    .complete(Fence(fence), &recs, Default::default())
+                    .unwrap();
+                fence += 1;
+            }
+            let summary = worker.scheduler.dp_ep_ready_summary();
+            let (prop, _plan) = if narrow {
+                worker
+                    .scheduler
+                    .with_checkpoint_planning_scope(|| {
+                        select_best_prefill_proposal_family(&worker, &catalog, summary, true)
+                    })
+                    .expect("narrow prefill proposal")
+            } else {
+                select_wide_prefill_for_class(
+                    &worker,
+                    &catalog,
+                    summary,
+                    crate::execution::CollectiveClass::FullMainOnly,
+                )
+                .expect("wide FullMainOnly prefill proposal")
+            };
+            (prop.packed, prop.work_tokens)
+        };
+
+        // Two 200-token prompts (> w64) in BOTH Narrow and Wide must pick single-lane 256
+        // (`work_tokens = 200`, `packed = false`) rather than w64 packed (`work_tokens = 128`).
+        assert_eq!(
+            run_selector_check(true, &[200, 190]),
+            (false, 200),
+            "Narrow must choose single-lane 256 over w64 packed on concurrent long prompts"
+        );
+        assert_eq!(
+            run_selector_check(false, &[200, 190]),
+            (false, 200),
+            "Wide must choose single-lane 256 over w64 packed on concurrent long prompts"
+        );
+
+        // Two 48-token prompts (<= w64) in BOTH Narrow and Wide must still pick packed w64
+        // (`work_tokens = 96`, `packed = true`) and finish both in one wave.
+        assert_eq!(
+            run_selector_check(true, &[48, 48]),
+            (true, 96),
+            "Narrow must keep packed w64 on concurrent short prompts"
+        );
+        assert_eq!(
+            run_selector_check(false, &[48, 48]),
+            (true, 96),
+            "Wide must keep packed w64 on concurrent short prompts"
+        );
     }
 }

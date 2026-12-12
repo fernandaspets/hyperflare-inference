@@ -2537,9 +2537,12 @@ pub(crate) fn should_escalate_narrow_prefix(
 /// Minimum multiple of `world_size * prefill_chunk_size` in serialized prefill tokens saved by
 /// parallel Wide DP-EP execution before escalating a multi-owner Narrow prefill burst zero-copy.
 ///
-/// For `world_size = 4` and `prefill_chunk_size = 4096`, this threshold is `32,768` serialized
-/// tokens (`8` full Narrow prefill chunks saved across `>= 2` distinct owning ranks).
-pub(crate) const NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK: usize = 2;
+/// For `world_size = 4` and `prefill_chunk_size = 4096`, this threshold is `81,920` serialized
+/// tokens (`20` full Narrow prefill chunks saved across `>= 2` distinct owning ranks): high enough
+/// to keep cached multi-turn C16/C32 traffic (typically `<= 40k` simultaneous distinct delta
+/// tokens) in lower-latency Narrow decode while still escalating heavy distinct cold bursts
+/// (such as C8/C16 16k–64k prompts) zero-copy to Wide.
+pub(crate) const NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK: usize = 5;
 
 /// Returns true when surviving owned uncached Narrow prefill work spans at least two distinct
 /// owning ranks and carries enough distinct-prefix volume that parallel Wide DP-EP prefill saves
@@ -6916,35 +6919,46 @@ mod tests {
             4096,
         ));
 
-        // Exact threshold boundary for W=4, chunk=4096: threshold = 2 * 4 * 4096 = 32,768.
-        // Sum = 43,690 (max = 10,923, parallelizable = 32,767) -> stays Narrow.
+        // Exact threshold boundary for W=4, chunk=4096: threshold = 5 * 4 * 4096 = 81,920.
+        // Sum = 109,226 (max = 27,307, parallelizable = 81,919) -> stays Narrow.
         assert!(!should_escalate_narrow_prefill_burst(
             &[
-                &[w(1, 10_923)],
-                &[w(2, 10_923)],
-                &[w(3, 10_922)],
-                &[w(4, 10_922)],
+                &[w(1, 27_307)],
+                &[w(2, 27_307)],
+                &[w(3, 27_306)],
+                &[w(4, 27_306)],
             ],
             4096,
         ));
-        // Sum = 43,691 (max = 10,923, parallelizable = 32,768) -> escalates.
+        // Sum = 109,227 (max = 27,307, parallelizable = 81,920) -> escalates.
         assert!(should_escalate_narrow_prefill_burst(
             &[
-                &[w(1, 10_923)],
-                &[w(2, 10_923)],
-                &[w(3, 10_923)],
-                &[w(4, 10_922)],
+                &[w(1, 27_307)],
+                &[w(2, 27_307)],
+                &[w(3, 27_307)],
+                &[w(4, 27_306)],
             ],
             4096,
         ));
 
-        // 8 distinct 7k cold prompts across 4 ranks (parallelizable = 42,000 >= 32,768) -> escalates.
+        // Cached multi-turn C32 delta burst (32 * 1,500 = 48,000; parallelizable = 36,000 < 81,920)
+        // stays Narrow rather than trapping long-running multi-turn decode in Wide.
+        let c32_r0: Vec<_> = (0..8).map(|i| w(1000 + i, 1_500)).collect();
+        let c32_r1: Vec<_> = (0..8).map(|i| w(2000 + i, 1_500)).collect();
+        let c32_r2: Vec<_> = (0..8).map(|i| w(3000 + i, 1_500)).collect();
+        let c32_r3: Vec<_> = (0..8).map(|i| w(4000 + i, 1_500)).collect();
+        assert!(!should_escalate_narrow_prefill_burst(
+            &[&c32_r0, &c32_r1, &c32_r2, &c32_r3],
+            4096,
+        ));
+
+        // 8 distinct 16k cold prompts across 4 ranks (parallelizable = 96,000 >= 81,920) -> escalates.
         assert!(should_escalate_narrow_prefill_burst(
             &[
-                &[w(1, 7000), w(2, 7000)],
-                &[w(3, 7000), w(4, 7000)],
-                &[w(5, 7000), w(6, 7000)],
-                &[w(7, 7000), w(8, 7000)],
+                &[w(1, 16_000), w(2, 16_000)],
+                &[w(3, 16_000), w(4, 16_000)],
+                &[w(5, 16_000), w(6, 16_000)],
+                &[w(7, 16_000), w(8, 16_000)],
             ],
             4096,
         ));
@@ -6961,16 +6975,16 @@ mod tests {
             4096,
         ));
 
-        // Mixed shared + distinct prefixes: shared hash 42 assigns max (20,000) to rank 1,
-        // while rank 0 holds distinct hash 99 (17,000) -> parallelizable = 17,000 >= 16,384 (W=2).
+        // Mixed shared + distinct prefixes: shared hash 42 assigns max (45,000) to rank 1,
+        // while rank 0 holds distinct hash 99 (41,000) -> parallelizable = 41,000 >= 40,960 (W=2).
         assert!(should_escalate_narrow_prefill_burst(
-            &[&[w(42, 10_000), w(99, 17_000)], &[w(42, 20_000)]],
+            &[&[w(42, 10_000), w(99, 41_000)], &[w(42, 45_000)]],
             4096,
         ));
-        // If rank 0 had held the max of hash 42 (20,000) alongside hash 99 (17,000), all
+        // If rank 0 had held the max of hash 42 (45,000) alongside hash 99 (41,000), all
         // unique prefixes collapse onto rank 0 alone -> active_owners == 1 -> stays Narrow.
         assert!(!should_escalate_narrow_prefill_burst(
-            &[&[w(42, 20_000), w(99, 17_000)], &[w(42, 10_000)]],
+            &[&[w(42, 45_000), w(99, 41_000)], &[w(42, 10_000)]],
             4096,
         ));
     }
@@ -6997,8 +7011,8 @@ mod tests {
         let coord = Arc::new(DpEpCoordinator::new(catalog));
         let stop = Arc::new(AtomicBool::new(false));
 
-        // 1. Distinct heavy cold prefills across both ranks (W=2, chunk=256 => threshold 1024):
-        //    each rank owns 1200 distinct uncached tokens -> parallelizable = 1200 >= 1024.
+        // 1. Distinct heavy cold prefills across both ranks (W=2, chunk=256 => threshold 2560):
+        //    each rank owns 3000 distinct uncached tokens -> parallelizable = 3000 >= 2560.
         let mut handles = Vec::new();
         for rank in 0..2 {
             let c = coord.clone();
@@ -7009,7 +7023,7 @@ mod tests {
                     prefill_chunk_size: 256,
                     owned_prefill_work: vec![NarrowOwnedPrefillWork {
                         prefix_hash: 100 + rank as u64,
-                        uncached_tokens: 1200,
+                        uncached_tokens: 3000,
                     }],
                     ..Default::default()
                 };
