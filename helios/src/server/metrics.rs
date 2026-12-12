@@ -246,6 +246,10 @@ pub(super) struct Metrics {
     speculative: Vec<Vec<RoundMetrics>>,
     draft_sources: Vec<[AtomicU64; 2]>,
     mixed_grammar_decode_steps: AtomicU64,
+    hetero_split_prestage_hits: AtomicU64,
+    hetero_split_prestage_audits: AtomicU64,
+    hetero_split_prestage_fallbacks: AtomicU64,
+    split_masked_midpoint_deferrals: AtomicU64,
     constrained_max_inflight: AtomicU64,
     cache_lookups: AtomicU64,
     cache_hits: AtomicU64,
@@ -541,6 +545,39 @@ impl Metrics {
             self.mixed_grammar_decode_steps
                 .fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn record_hetero_split_prestage_hit(&self) {
+        self.hetero_split_prestage_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_hetero_split_prestage_audit(&self, agreed: bool) {
+        self.hetero_split_prestage_audits
+            .fetch_add(1, Ordering::Relaxed);
+        if !agreed {
+            self.hetero_split_prestage_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_split_masked_midpoint_deferral(&self) {
+        self.split_masked_midpoint_deferrals
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hetero_split_prestage_stats(&self) -> (u64, u64, u64) {
+        (
+            self.hetero_split_prestage_hits.load(Ordering::Relaxed),
+            self.hetero_split_prestage_audits.load(Ordering::Relaxed),
+            self.hetero_split_prestage_fallbacks.load(Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn split_masked_midpoint_deferrals(&self) -> u64 {
+        self.split_masked_midpoint_deferrals.load(Ordering::Relaxed)
     }
 
     const ITL_BUCKET_BOUNDS_NS: [u64; 11] = [
@@ -1257,6 +1294,26 @@ impl Metrics {
                 "mixed_grammar_decode_steps_total",
                 "Successful decode and speculative submissions containing both grammar-constrained and unconstrained request lanes.",
                 &self.mixed_grammar_decode_steps,
+            ),
+            (
+                "hetero_split_prestage_hits_total",
+                "HeteroSplit SplitVerify waves whose Phase-2 verifier rung was predicted ahead of Phase-1 completion.",
+                &self.hetero_split_prestage_hits,
+            ),
+            (
+                "hetero_split_prestage_audits_total",
+                "Retrospective causal audits executed on predicted multi-rung HeteroSplit waves.",
+                &self.hetero_split_prestage_audits,
+            ),
+            (
+                "hetero_split_prestage_fallbacks_total",
+                "Retrospective causal audits on HeteroSplit waves that disagreed with the predicted rung and triggered next-wave midpoint re-election.",
+                &self.hetero_split_prestage_fallbacks,
+            ),
+            (
+                "split_masked_midpoint_deferrals_total",
+                "Grammar-masked DP-EP SplitSpeculative and HeteroSplit waves that bypassed midpoint confidence bidding via settled verifier prediction and audited retrospectively.",
+                &self.split_masked_midpoint_deferrals,
             ),
             (
                 "cache_lookups_total",

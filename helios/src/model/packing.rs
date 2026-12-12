@@ -1609,10 +1609,14 @@ fn stage_packed_grammar_row(
     debug_assert_eq!(row_bytes, row_words * size_of::<i32>());
     let active_len = active.len().min(row_words);
     let active = &active[..active_len];
-    if let PackedGrammarResident::Words { bits, .. } = resident
-        && bits.len() != row_words
-    {
-        *resident = PackedGrammarResident::Unknown;
+    if matches!(
+        resident,
+        PackedGrammarResident::Words { bits, .. } if bits.len() != row_words
+    ) {
+        if let PackedGrammarResident::Words { mut bits, .. } = std::mem::take(resident) {
+            bits.fill(-1);
+            free_vecs.push(bits);
+        }
     }
     match resident {
         PackedGrammarResident::Unknown => {
@@ -2197,5 +2201,67 @@ mod unconstrained_mask_cache_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stage_packed_grammar_row_returns_inconsistent_resident_vec_to_free_pool() {
+        use super::{PackedGrammarResident, stage_packed_grammar_row};
+        use crate::model::inputs::UploadBatch;
+
+        let mut staging = UploadBatch::default();
+        let mut free_vecs: Vec<Vec<i32>> = Vec::new();
+        // Resident has a mismatched word length (`6 != 8`) with non-neutral entries.
+        let mut resident = PackedGrammarResident::Words {
+            bits: vec![0x1234_5678i32; 6],
+            tail_ones_from: 6,
+        };
+        let active = [0x00ff_00ff_i32, -1, -1, -1];
+        let row_words = 8usize;
+        let row_bytes = row_words * size_of::<i32>();
+
+        stage_packed_grammar_row(
+            &mut staging,
+            &mut resident,
+            &mut free_vecs,
+            0,
+            row_words,
+            row_bytes,
+            &active,
+        );
+
+        // The mismatched vec was normalized to `-1` and returned to `free_vecs`, then immediately
+        // popped, resized to `row_words`, and reused for the new `Words` resident with 0 drops.
+        assert!(free_vecs.is_empty());
+        match resident {
+            PackedGrammarResident::Words {
+                ref bits,
+                tail_ones_from,
+            } => {
+                assert_eq!(bits.len(), row_words);
+                assert_eq!(bits[0], 0x00ff_00ff_i32);
+                assert!(bits[1..].iter().all(|&w| w == -1));
+                assert_eq!(tail_ones_from, 1);
+            }
+            other => panic!("expected Words resident, got {other:?}"),
+        }
+
+        // Also verify when `active` is all-ones so `free_vecs` retains the recycled vec.
+        let mut resident2 = PackedGrammarResident::Words {
+            bits: vec![0x5555_5555i32; 6],
+            tail_ones_from: 6,
+        };
+        let all_ones = [-1i32; 4];
+        stage_packed_grammar_row(
+            &mut staging,
+            &mut resident2,
+            &mut free_vecs,
+            0,
+            row_words,
+            row_bytes,
+            &all_ones,
+        );
+        assert!(matches!(resident2, PackedGrammarResident::AllOnes));
+        assert_eq!(free_vecs.len(), 1);
+        assert!(free_vecs[0].iter().all(|&w| w == -1));
     }
 }
