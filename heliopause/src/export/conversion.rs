@@ -713,6 +713,7 @@ fn converted_core_candidate(
     let mut platform: Option<&str> = None;
     let mut dp_ep_count = 0usize;
     let mut tp_count = 0usize;
+    let mut dp_ep_fleet: Option<Option<u64>> = None;
     for core in verified {
         let deployment = core
             .deployment()
@@ -725,6 +726,19 @@ fn converted_core_candidate(
         )?;
         if parallelism.is_dp_ep() {
             dp_ep_count += 1;
+            let fleet = helios_core::runtime_core::dp_ep_fleet_concurrency_from_preparation(
+                deployment.preparation.as_ref(),
+                tp,
+            )?;
+            if let Some(previous) = dp_ep_fleet {
+                if previous != fleet {
+                    return Err(invalid(
+                        "converted DP-EP deployments declare different fleet concurrency widths",
+                    ));
+                }
+            } else {
+                dp_ep_fleet = Some(fleet);
+            }
         } else {
             tp_count += 1;
         }
@@ -749,7 +763,7 @@ fn converted_core_candidate(
                 "converted cores cannot combine DP-EP with other deployment layouts or sizes",
             ));
         }
-        return naming::dp_ep_candidate(platform, sizes[0], at)
+        return naming::dp_ep_fleet_candidate(platform, sizes[0], dp_ep_fleet.flatten(), at)
             .ok_or_else(|| invalid("DP-EP core naming requires at least two ranks"));
     }
     naming::deployment_candidate(platform, &sizes, at)
@@ -1924,6 +1938,34 @@ mod tests {
         let verified_dp = make_verified(dp_ep_prep, 4);
         let candidate = converted_core_candidate(&[verified_dp], SystemTime::UNIX_EPOCH).unwrap();
         assert!(candidate.starts_with("gb202-dp4ep4-"), "{candidate}");
+
+        let dp_ep_c1024_prep = Some(rwire::PreparationManifest {
+            version: 1,
+            parameters: vec![
+                rwire::PreparationParameter {
+                    key: "dp_ep".into(),
+                    scope: rwire::PreparationParameterScope::Deployment as i32,
+                    value: Some(rwire::PreparationValue {
+                        value: Some(rwire::preparation_value::Value::BoolValue(true)),
+                    }),
+                },
+                rwire::PreparationParameter {
+                    key: "max_concurrency".into(),
+                    scope: rwire::PreparationParameterScope::Deployment as i32,
+                    value: Some(rwire::PreparationValue {
+                        value: Some(rwire::preparation_value::Value::IntValue(256)),
+                    }),
+                },
+            ],
+            ..Default::default()
+        });
+        let verified_c1024 = make_verified(dp_ep_c1024_prep, 4);
+        let candidate_c1024 =
+            converted_core_candidate(&[verified_c1024], SystemTime::UNIX_EPOCH).unwrap();
+        assert!(
+            candidate_c1024.starts_with("gb202-dp4ep4-c1024-"),
+            "{candidate_c1024}"
+        );
 
         let malformed_prep = Some(rwire::PreparationManifest {
             version: 1,

@@ -1013,7 +1013,11 @@ fn publish_payload_with_fd_limits(
             use helios_core::core::naming;
             let at = SystemTime::now();
             let candidate = if dp_ep {
-                naming::dp_ep_candidate(platform.as_deref(), rank_count, at)
+                let fleet = helios_core::runtime_core::dp_ep_fleet_concurrency_from_preparation(
+                    root_rank.preparation.as_ref(),
+                    rank_count,
+                )?;
+                naming::dp_ep_fleet_candidate(platform.as_deref(), rank_count, fleet, at)
             } else {
                 naming::deployment_candidate(platform.as_deref(), &[rank_count], at)
             }
@@ -4130,6 +4134,79 @@ mod payload_export_tests {
             .is_err(),
             "malformed dp_ep parameter must fail cache export instead of naming -tp4-"
         );
+
+        // DP-EP exports carrying max_concurrency append -c<fleet> to the cache entry name
+        // while preserving signed deployment_id and weight archive paths.
+        for (per_rank, expected_build) in [(128i64, "gb202-dp4ep4-c512"), (256i64, "gb202-dp4ep4-c1024")] {
+            let mut rank = staged_rank(sources.path());
+            rank.weight_payload = Some(crate::export::WeightPayloadSources {
+                cached: Vec::new(),
+                engram: None,
+                groups: vec![crate::export::WeightPayloadGroup {
+                    name: "layer-0".into(),
+                    storage: "stable".into(),
+                    nbytes: 64,
+                    spans: vec![crate::export::WeightPayloadSourceSpan {
+                        allocation: "device-0".into(),
+                        destination_offset: 0,
+                        source_offset: 0,
+                        nbytes: 64,
+                    }],
+                    payload_id: vec![],
+                }],
+                initial_state: crate::export::WeightPayloadGroup {
+                    name: "initial-state".into(),
+                    storage: "stable".into(),
+                    nbytes: 0,
+                    spans: vec![],
+                    payload_id: vec![],
+                },
+                views: vec![],
+                ..Default::default()
+            });
+            rank.index.preparation = Some(wire::PreparationManifest {
+                version: 1,
+                parameters: vec![
+                    wire::PreparationParameter {
+                        key: "dp_ep".into(),
+                        scope: wire::PreparationParameterScope::Deployment as i32,
+                        value: Some(wire::PreparationValue {
+                            value: Some(wire::preparation_value::Value::BoolValue(true)),
+                        }),
+                    },
+                    wire::PreparationParameter {
+                        key: "max_concurrency".into(),
+                        scope: wire::PreparationParameterScope::Deployment as i32,
+                        value: Some(wire::PreparationValue {
+                            value: Some(wire::preparation_value::Value::IntValue(per_rank)),
+                        }),
+                    },
+                ],
+                ..Default::default()
+            });
+            let result = publish_payload(
+                Path::new(""),
+                &vec![rank; 4],
+                vec![],
+                None,
+                &publisher(),
+                Some(cache.path().into()),
+                false,
+                "directory",
+            )?;
+            let entry = result["entry"].as_str().unwrap();
+            assert_eq!(
+                helios_core::core::naming::parse_version(entry).unwrap().build,
+                expected_build
+            );
+            let path = Path::new(result["entry_path"].as_str().unwrap());
+            let metadata = Metadata::open(path)?;
+            let envelope = helios_core::core::protection::envelope(&metadata.envelope)?;
+            let deployment = helios_core::core::schema::wire::DeploymentBody::decode(
+                envelope.deployments[0].body.as_slice(),
+            )?;
+            assert_eq!(deployment.deployment_id, "gb202-dp4ep4");
+        }
         Ok(())
     }
 
