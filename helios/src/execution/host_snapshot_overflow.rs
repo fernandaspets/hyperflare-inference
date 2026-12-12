@@ -22,7 +22,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     Error, ExecutionError, Result,
-    cuda::{PinnedHost, Stream},
+    cuda::{Event, PinnedHost, Stream},
     execution::{Dtype, ExecutionManifest, GraphKind, Upload},
     model::{
         ModelConfig,
@@ -30,10 +30,16 @@ use crate::{
     },
 };
 
-/// Default target number of pinned host-DRAM snapshot rows per DP-EP rank.
+/// Default floor target number of pinned host-DRAM snapshot rows per DP-EP rank.
 pub(crate) const DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK: u32 = 4_096;
-/// Hard per-rank byte cap for pinned host-DRAM snapshot storage (16 GiB).
-const MAX_HOST_SNAPSHOT_BYTES_PER_RANK: u64 = 16 * (1 << 30);
+/// Target pinned host-DRAM snapshot rows per active request lane so higher-concurrency
+/// rungs (e.g. C2048 at 512 lanes/rank -> 8,192 rows/rank) scale above the 4,096 floor
+/// when host RAM permits without inflating smaller C256/C512/C1024 rungs.
+const HOST_SNAPSHOT_ROWS_PER_ACTIVE_LANE: u32 = 16;
+/// Upper bound on automatically targeted pinned host-DRAM snapshot rows per DP-EP rank.
+const MAX_HOST_SNAPSHOT_ROWS_PER_RANK: u32 = 16_384;
+/// Hard per-rank byte cap for pinned host-DRAM snapshot storage (32 GiB).
+const MAX_HOST_SNAPSHOT_BYTES_PER_RANK: u64 = 32 * (1 << 30);
 /// Minimum viable host-DRAM snapshot row count per rank before activating overflow.
 const MIN_HOST_SNAPSHOT_ROWS_PER_RANK: u32 = 64;
 /// Maximum fraction of available host RAM (`MemAvailable / world_size`) dedicated per rank (1/4).
@@ -89,9 +95,11 @@ pub(crate) struct HostSnapshotPlan {
 /// Direction of a prepared host-snapshot DMA transfer batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostTransferDirection {
-    /// Host DRAM -> carved GPU transfer row (issued on `resources.model` before `Restore`).
+    /// Host DRAM -> carved GPU transfer row (issued on `resources.copy` ahead of
+    /// `Restore` and ordered via `restore_ready` on `resources.model`).
     HostToDevice,
-    /// Carved GPU transfer row -> Host DRAM (issued on `resources.model` after `Snapshot`).
+    /// Carved GPU transfer row -> Host DRAM (issued on `resources.copy` behind
+    /// `frame.produced` after `Snapshot`).
     DeviceToHost,
 }
 
@@ -102,12 +110,23 @@ pub(crate) struct RowTransfer {
     pub(crate) gpu_state_row: u32,
 }
 
+/// One coalesced contiguous run of `row_count` rows lying inside a single pinned
+/// host chunk and consecutive physical GPU `state_pool` rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowTransferRun {
+    pub(crate) host_slot: u32,
+    pub(crate) gpu_state_row: u32,
+    pub(crate) row_count: usize,
+}
+
 /// Prepared DMA batch for a single `Restore` or `Snapshot` submission.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PreparedHostTransfer<'a> {
     pub(crate) direction: HostTransferDirection,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) copies: &'a [RowTransfer],
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) runs: &'a [RowTransferRun],
 }
 
 /// Sample Linux `/proc/meminfo` `MemAvailable` in bytes when available.
@@ -205,13 +224,17 @@ impl HostSnapshotPlan {
             return None;
         }
 
-        // Size per-rank pinned host rows from available host RAM.
+        // Size per-rank pinned host rows from per-rank concurrency and available host RAM.
         let avail = available_host_bytes?;
         let per_rank_budget = (avail / world_size) / HOST_RAM_BUDGET_DIVISOR;
         let budget = per_rank_budget.min(MAX_HOST_SNAPSHOT_BYTES_PER_RANK);
         let affordable_rows = (budget / u64::try_from(row_bytes).ok()?).min(u64::from(u32::MAX)) as u32;
         let max_id_rows = (i32::MAX as u32).saturating_sub(execution_rows);
-        let target_host_rows = DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK
+        let scaled_target = u32::try_from(config.limits.max_active)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(HOST_SNAPSHOT_ROWS_PER_ACTIVE_LANE)
+            .clamp(DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK, MAX_HOST_SNAPSHOT_ROWS_PER_RANK);
+        let target_host_rows = scaled_target
             .min(affordable_rows)
             .min(max_id_rows);
         if target_host_rows < MIN_HOST_SNAPSHOT_ROWS_PER_RANK {
@@ -447,27 +470,40 @@ pub(crate) struct HostSnapshotRewriter {
     execution_rows: u32,
     physical_rows: u32,
     host_rows: u32,
+    chunk_rows: usize,
+    /// Carved physical `state_pool` row indices sorted ascending so pairing with
+    /// ascending `host_slot`s maximizes contiguous `(host_slot, gpu_state_row)` DMA runs.
     transfer_state_rows: Vec<u32>,
     usable_kv_pages: u32,
     bindings: HashMap<usize, ResolvedGraphBinding>,
+    scratch_lane_slots: Vec<u32>,
+    scratch_unique_slots: Vec<u32>,
     scratch_copies: Vec<RowTransfer>,
-    scratch_seen: Vec<(u32, u32)>,
+    scratch_runs: Vec<RowTransferRun>,
 }
 
 impl HostSnapshotRewriter {
     pub(crate) fn from_plan(plan: &HostSnapshotPlan, actual_host_rows: u32) -> Self {
         let cap = plan.transfer_state_rows.len();
+        let mut transfer_state_rows = plan.transfer_state_rows.clone();
+        transfer_state_rows.sort_unstable();
+        let chunk_rows = HOST_ALLOC_CHUNK_ROWS
+            .min(actual_host_rows as usize)
+            .max(1);
         Self {
             state_pool_address: plan.state_pool_address,
             row_bytes: plan.row_bytes,
             execution_rows: plan.execution_rows,
             physical_rows: plan.physical_rows,
             host_rows: actual_host_rows,
-            transfer_state_rows: plan.transfer_state_rows.clone(),
+            chunk_rows,
+            transfer_state_rows,
             usable_kv_pages: plan.usable_kv_pages,
             bindings: plan.bindings.clone(),
+            scratch_lane_slots: Vec::with_capacity(cap),
+            scratch_unique_slots: Vec::with_capacity(cap),
             scratch_copies: Vec::with_capacity(cap),
-            scratch_seen: Vec::with_capacity(cap),
+            scratch_runs: Vec::with_capacity(cap),
         }
     }
 
@@ -565,8 +601,10 @@ impl HostSnapshotRewriter {
             }
         }
 
+        self.scratch_lane_slots.clear();
+        self.scratch_unique_slots.clear();
         self.scratch_copies.clear();
-        self.scratch_seen.clear();
+        self.scratch_runs.clear();
 
         let direction = match kind {
             GraphKind::Restore => HostTransferDirection::HostToDevice,
@@ -579,6 +617,9 @@ impl HostSnapshotRewriter {
             }
         };
 
+        // Pass 1: validate every lane's host slot, reject duplicate Snapshot
+        // destinations, deduplicate Restore sources, and enforce transfer-row
+        // capacity BEFORE mutating any staged `frame_input` byte.
         for lane in 0..live_rows {
             let offset = binding.state_row_host_offset + lane * state_elem_size;
             let raw_row = read_int_le(frame_input, offset, binding.state_row_dtype)?;
@@ -597,56 +638,80 @@ impl HostSnapshotRewriter {
                     "snapshot/restore host slot exceeds allocated host overflow pool",
                 ));
             }
-
-            let gpu_state_row = match direction {
+            self.scratch_lane_slots.push(host_slot);
+            match direction {
                 HostTransferDirection::HostToDevice => {
-                    // Deduplicate identical prefix restores within one batch so sibling lanes
-                    // sharing the same checkpoint reuse one carved transfer row and one HtoD DMA.
-                    if let Some(&(_, existing_gpu_row)) = self
-                        .scratch_seen
-                        .iter()
-                        .find(|&&(slot, _)| slot == host_slot)
-                    {
-                        existing_gpu_row
-                    } else {
-                        let next_idx = self.scratch_copies.len();
-                        let gpu_row = *self.transfer_state_rows.get(next_idx).ok_or_else(|| {
-                            Error::execution(
-                                ExecutionError::Capacity,
-                                "restore batch exceeds carved GPU transfer rows",
-                            )
-                        })?;
-                        self.scratch_seen.push((host_slot, gpu_row));
-                        self.scratch_copies.push(RowTransfer {
-                            host_slot,
-                            gpu_state_row: gpu_row,
-                        });
-                        gpu_row
+                    if !self.scratch_unique_slots.contains(&host_slot) {
+                        self.scratch_unique_slots.push(host_slot);
                     }
                 }
                 HostTransferDirection::DeviceToHost => {
-                    if self.scratch_seen.iter().any(|&(slot, _)| slot == host_slot) {
+                    if self.scratch_unique_slots.contains(&host_slot) {
                         return Err(Error::execution(
                             ExecutionError::Upload,
                             "duplicate destination host snapshot slot in single Snapshot batch",
                         ));
                     }
-                    let next_idx = self.scratch_copies.len();
-                    let gpu_row = *self.transfer_state_rows.get(next_idx).ok_or_else(|| {
-                        Error::execution(
-                            ExecutionError::Capacity,
-                            "snapshot batch exceeds carved GPU transfer rows",
-                        )
-                    })?;
-                    self.scratch_seen.push((host_slot, gpu_row));
-                    self.scratch_copies.push(RowTransfer {
-                        host_slot,
-                        gpu_state_row: gpu_row,
-                    });
-                    gpu_row
+                    self.scratch_unique_slots.push(host_slot);
                 }
-            };
+            }
+        }
+        if self.scratch_unique_slots.len() > self.transfer_state_rows.len() {
+            return Err(Error::execution(
+                ExecutionError::Capacity,
+                match direction {
+                    HostTransferDirection::HostToDevice => {
+                        "restore batch exceeds carved GPU transfer rows"
+                    }
+                    HostTransferDirection::DeviceToHost => {
+                        "snapshot batch exceeds carved GPU transfer rows"
+                    }
+                },
+            ));
+        }
 
+        // Pair sorted ascending unique `host_slot`s with sorted ascending carved
+        // `gpu_state_row`s so sequential host slots coalesce into contiguous
+        // multi-row `cuMemcpy{HtoD,DtoH}Async_v2` DMAs even under scrambled lane order.
+        self.scratch_unique_slots.sort_unstable();
+        for (&host_slot, &gpu_state_row) in self
+            .scratch_unique_slots
+            .iter()
+            .zip(self.transfer_state_rows.iter())
+        {
+            self.scratch_copies.push(RowTransfer {
+                host_slot,
+                gpu_state_row,
+            });
+            let slot_chunk = (host_slot as usize) / self.chunk_rows;
+            match self.scratch_runs.last_mut() {
+                Some(last)
+                    if ((last.host_slot as usize) / self.chunk_rows) == slot_chunk
+                        && last.host_slot.checked_add(last.row_count as u32) == Some(host_slot)
+                        && last.gpu_state_row.checked_add(last.row_count as u32)
+                            == Some(gpu_state_row) =>
+                {
+                    last.row_count += 1;
+                }
+                _ => {
+                    self.scratch_runs.push(RowTransferRun {
+                        host_slot,
+                        gpu_state_row,
+                        row_count: 1,
+                    });
+                }
+            }
+        }
+
+        // Pass 2: rewrite each lane's staged state-row slot to its assigned
+        // physical carved GPU transfer row.
+        for (lane, &host_slot) in self.scratch_lane_slots.iter().enumerate() {
+            let idx = self
+                .scratch_unique_slots
+                .binary_search(&host_slot)
+                .expect("validated host_slot must exist in scratch_unique_slots");
+            let gpu_state_row = self.transfer_state_rows[idx];
+            let offset = binding.state_row_host_offset + lane * state_elem_size;
             write_int_le(
                 frame_input,
                 offset,
@@ -658,6 +723,7 @@ impl HostSnapshotRewriter {
         Ok(PreparedHostTransfer {
             direction,
             copies: &self.scratch_copies,
+            runs: &self.scratch_runs,
         })
     }
 }
@@ -820,6 +886,7 @@ impl crate::offload::RowAddressResolver for HostSnapshotChunks {
 pub(crate) struct HostSnapshotOverflow {
     rewriter: HostSnapshotRewriter,
     chunks: Arc<HostSnapshotChunks>,
+    restore_ready: Event,
 }
 
 impl HostSnapshotOverflow {
@@ -858,6 +925,7 @@ impl HostSnapshotOverflow {
             return Ok(None);
         };
         let device_addresses = chunks.iter().map(|c| c.device_address).collect();
+        let restore_ready = stream.event()?;
 
         Ok(Some(Self {
             rewriter: HostSnapshotRewriter::from_plan(plan, actual_host_rows),
@@ -870,6 +938,7 @@ impl HostSnapshotOverflow {
                 chunks,
                 device_addresses,
             }),
+            restore_ready,
         }))
     }
 
@@ -895,22 +964,30 @@ impl HostSnapshotOverflow {
         self.rewriter.max_scheduled_batch()
     }
 
-    pub(crate) fn row_bytes(&self) -> usize {
-        self.rewriter.row_bytes()
-    }
-
     pub(crate) fn device_row_address(&self, gpu_state_row: u32) -> usize {
         self.rewriter.device_row_address(gpu_state_row)
     }
 
-    pub(crate) fn host_location(&self, host_slot: u32) -> (&PinnedHost, usize) {
-        let (chunk_idx, offset) =
-            chunk_location(host_slot, self.chunks.chunk_rows, self.rewriter.row_bytes());
-        (&self.chunks.chunks[chunk_idx].host, offset)
+    pub(crate) fn restore_ready(&self) -> &Event {
+        &self.restore_ready
     }
 
-    pub(crate) fn prepared_copies(&self) -> &[RowTransfer] {
-        &self.rewriter.scratch_copies
+    pub(crate) fn host_run_location(&self, run: RowTransferRun) -> (&PinnedHost, usize, usize) {
+        debug_assert!(run.row_count > 0);
+        let row_bytes = self.rewriter.row_bytes();
+        let (chunk_idx, offset) = chunk_location(run.host_slot, self.chunks.chunk_rows, row_bytes);
+        let nbytes = run.row_count * row_bytes;
+        let host = &self.chunks.chunks[chunk_idx].host;
+        debug_assert!(
+            ((run.host_slot as usize) + run.row_count - 1) / self.chunks.chunk_rows == chunk_idx,
+            "coalesced host snapshot run must not cross a PinnedHost chunk boundary"
+        );
+        debug_assert!(offset + nbytes <= host.bytes().len());
+        (host, offset, nbytes)
+    }
+
+    pub(crate) fn prepared_runs(&self) -> &[RowTransferRun] {
+        &self.rewriter.scratch_runs
     }
 
     pub(crate) fn prepare_step(
@@ -1548,6 +1625,249 @@ mod tests {
                 &[None, Some(0x20_0000_0000)],
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn plan_scales_host_snapshot_rows_for_c2048_and_caps_at_32gib_per_rank() {
+        let row_bytes = 3_043_840;
+        // C512 (128/rank): stays at 4,096 floor without bloating host RAM.
+        let (cfg_512, man_512) = dp_ep_fixture(128, 92_387, 2_797, 33, row_bytes, true);
+        let plan_512 = HostSnapshotPlan::plan(&cfg_512, &man_512, Some(512u64 << 30)).unwrap();
+        assert_eq!(plan_512.target_host_rows, DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK);
+
+        // C2048 (512/rank): scales above 4,096 to 5,644 on 256 GiB and 8,192 on 512 GiB.
+        let (cfg_2048, man_2048) = dp_ep_fixture(512, 92_387, 2_797, 33, row_bytes, true);
+        let plan_2048_256g =
+            HostSnapshotPlan::plan(&cfg_2048, &man_2048, Some(256u64 << 30)).unwrap();
+        let expected_16g_rows = ((16u64 << 30) / row_bytes as u64) as u32;
+        assert_eq!(plan_2048_256g.target_host_rows, expected_16g_rows);
+        assert!(plan_2048_256g.target_host_rows > DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK);
+
+        let plan_2048_512g =
+            HostSnapshotPlan::plan(&cfg_2048, &man_2048, Some(512u64 << 30)).unwrap();
+        assert_eq!(plan_2048_512g.target_host_rows, 512 * HOST_SNAPSHOT_ROWS_PER_ACTIVE_LANE);
+
+        // C4096 (1024/rank) on 512 GiB: bounded cleanly by 32 GiB/rank per-rank byte cap.
+        let (cfg_4096, man_4096) = dp_ep_fixture(1024, 92_387, 2_797, 33, row_bytes, true);
+        let plan_4096_512g =
+            HostSnapshotPlan::plan(&cfg_4096, &man_4096, Some(512u64 << 30)).unwrap();
+        let expected_32g_rows = (MAX_HOST_SNAPSHOT_BYTES_PER_RANK / row_bytes as u64) as u32;
+        assert_eq!(plan_4096_512g.target_host_rows, expected_32g_rows);
+        assert!(plan_4096_512g.target_host_rows <= MAX_HOST_SNAPSHOT_ROWS_PER_RANK);
+    }
+
+    #[test]
+    fn rewriter_coalesces_scrambled_slots_splits_chunk_and_gpu_gaps_and_preserves_frame_on_error() {
+        let row_bytes = 64;
+        // Build fixture with b64 Snapshot/Restore graphs (carving 32 contiguous transfer rows).
+        let (config, manifest) = dp_ep_fixture(64, 4096, 64, 16, row_bytes, true);
+        let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
+        assert_eq!(plan.transfer_state_rows.len(), MAX_TRANSFER_ROWS);
+        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 256);
+
+        let snap_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Snapshot && g.batch_capacity == 64)
+            .unwrap();
+        let rest_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Restore && g.batch_capacity == 64)
+            .unwrap();
+        let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
+        let rest_live_buf = plan.bindings[&rest_idx].live_rows_buffer.as_str();
+        let snap_graph = &manifest.graphs[snap_idx];
+        let rest_graph = &manifest.graphs[rest_idx];
+        let s_live_bind = snap_graph
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == snap_live_buf)
+            .unwrap();
+        let s_dest_bind = snap_graph
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == "state_destination_slots")
+            .unwrap();
+        let r_live_bind = rest_graph
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == rest_live_buf)
+            .unwrap();
+        let r_src_bind = rest_graph
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == "state_source_slots")
+            .unwrap();
+
+        // 1. Scrambled sequential slots [105, 100, 102, 101, 103, 104] inside chunk 1 (64..128)
+        //    must sort and coalesce into 1 single 6-row contiguous `RowTransferRun`.
+        let scrambled = [105u32, 100, 102, 101, 103, 104];
+        let mut frame = vec![0u8; manifest.input_frame_bytes];
+        let live_bytes = (scrambled.len() as i32).to_le_bytes();
+        let dest_bytes: Vec<u8> = scrambled
+            .iter()
+            .flat_map(|&s| i64::from(plan.execution_rows + s).to_le_bytes())
+            .collect();
+        frame[s_live_bind.host_offset..s_live_bind.host_offset + 4].copy_from_slice(&live_bytes);
+        frame[s_dest_bind.host_offset..s_dest_bind.host_offset + dest_bytes.len()]
+            .copy_from_slice(&dest_bytes);
+        let uploads = [
+            Upload { buffer: snap_live_buf, offset: 0, bytes: &live_bytes },
+            Upload { buffer: "state_destination_slots", offset: 0, bytes: &dest_bytes },
+        ];
+        let xfer = rewriter
+            .prepare_step(snap_idx, GraphKind::Snapshot, &uploads, &mut frame)
+            .unwrap();
+        assert_eq!(xfer.copies.len(), 6);
+        assert_eq!(
+            xfer.runs,
+            &[RowTransferRun {
+                host_slot: 100,
+                gpu_state_row: plan.execution_rows,
+                row_count: 6,
+            }]
+        );
+        // Lane 0 requested slot 105 (index 5 in sorted order -> execution_rows + 5).
+        let lane0_gpu = i64::from_le_bytes(
+            frame[s_dest_bind.host_offset..s_dest_bind.host_offset + 8]
+                .try_into()
+                .unwrap(),
+        ) as u32;
+        let lane1_gpu = i64::from_le_bytes(
+            frame[s_dest_bind.host_offset + 8..s_dest_bind.host_offset + 16]
+                .try_into()
+                .unwrap(),
+        ) as u32;
+        assert_eq!(lane0_gpu, plan.execution_rows + 5);
+        assert_eq!(lane1_gpu, plan.execution_rows);
+
+        // 2. Slots crossing HOST_ALLOC_CHUNK_ROWS (64) boundary ([65, 62, 64, 63, 62]) on Restore
+        //    deduplicate slot 62 and split strictly at chunk 0/1 boundary into 2 runs of 2 rows.
+        let boundary = [65u32, 62, 64, 63, 62];
+        let mut rframe = vec![0u8; manifest.input_frame_bytes];
+        let rlive_bytes = (boundary.len() as i32).to_le_bytes();
+        let src_bytes: Vec<u8> = boundary
+            .iter()
+            .flat_map(|&s| i64::from(plan.execution_rows + s).to_le_bytes())
+            .collect();
+        rframe[r_live_bind.host_offset..r_live_bind.host_offset + 4].copy_from_slice(&rlive_bytes);
+        rframe[r_src_bind.host_offset..r_src_bind.host_offset + src_bytes.len()]
+            .copy_from_slice(&src_bytes);
+        let ruploads = [
+            Upload { buffer: rest_live_buf, offset: 0, bytes: &rlive_bytes },
+            Upload { buffer: "state_source_slots", offset: 0, bytes: &src_bytes },
+        ];
+        let rxfer = rewriter
+            .prepare_step(rest_idx, GraphKind::Restore, &ruploads, &mut rframe)
+            .unwrap();
+        assert_eq!(rxfer.copies.len(), 4);
+        assert_eq!(
+            rxfer.runs,
+            &[
+                RowTransferRun {
+                    host_slot: 62,
+                    gpu_state_row: plan.execution_rows,
+                    row_count: 2,
+                },
+                RowTransferRun {
+                    host_slot: 64,
+                    gpu_state_row: plan.execution_rows + 2,
+                    row_count: 2,
+                },
+            ]
+        );
+        // Lanes 1 and 4 both restored slot 62 -> identical carved GPU row.
+        let r_lane1 = i64::from_le_bytes(
+            rframe[r_src_bind.host_offset + 8..r_src_bind.host_offset + 16]
+                .try_into()
+                .unwrap(),
+        ) as u32;
+        let r_lane4 = i64::from_le_bytes(
+            rframe[r_src_bind.host_offset + 32..r_src_bind.host_offset + 40]
+                .try_into()
+                .unwrap(),
+        ) as u32;
+        assert_eq!(r_lane1, plan.execution_rows);
+        assert_eq!(r_lane4, plan.execution_rows);
+
+        // 3. Non-contiguous carved GPU transfer rows (2 padding + 2 top-of-pool) split runs at the
+        //    GPU state_pool gap even when host slots are sequential.
+        let (cfg_gap, mut man_gap) = dp_ep_fixture(8, 256, 16, 16, row_bytes, false);
+        let aliases = &mut man_gap.cache.as_mut().unwrap().snapshot_pages;
+        aliases[14] = 0..0;
+        aliases[15] = 0..0;
+        let gap_plan = HostSnapshotPlan::plan(&cfg_gap, &man_gap, Some(64u64 << 30)).unwrap();
+        let mut gap_rewriter = HostSnapshotRewriter::from_plan(&gap_plan, 128);
+        let g_snap_idx = man_gap
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Snapshot && g.batch_capacity == 4)
+            .unwrap();
+        let g_live_buf = gap_plan.bindings[&g_snap_idx].live_rows_buffer.as_str();
+        let g_snap = &man_gap.graphs[g_snap_idx];
+        let gl_bind = g_snap.input_bindings.iter().find(|b| b.buffer_name == g_live_buf).unwrap();
+        let gd_bind = g_snap
+            .input_bindings
+            .iter()
+            .find(|b| b.buffer_name == "state_destination_slots")
+            .unwrap();
+        let mut gframe = vec![0u8; man_gap.input_frame_bytes];
+        let g_live = 4i32.to_le_bytes();
+        let g_dest: Vec<u8> = [10u32, 11, 12, 13]
+            .iter()
+            .flat_map(|&s| i64::from(gap_plan.execution_rows + s).to_le_bytes())
+            .collect();
+        gframe[gl_bind.host_offset..gl_bind.host_offset + 4].copy_from_slice(&g_live);
+        gframe[gd_bind.host_offset..gd_bind.host_offset + g_dest.len()].copy_from_slice(&g_dest);
+        let guploads = [
+            Upload { buffer: g_live_buf, offset: 0, bytes: &g_live },
+            Upload { buffer: "state_destination_slots", offset: 0, bytes: &g_dest },
+        ];
+        let gxfer = gap_rewriter
+            .prepare_step(g_snap_idx, GraphKind::Snapshot, &guploads, &mut gframe)
+            .unwrap();
+        assert_eq!(
+            gxfer.runs,
+            &[
+                RowTransferRun {
+                    host_slot: 10,
+                    gpu_state_row: gap_plan.execution_rows,
+                    row_count: 2,
+                },
+                RowTransferRun {
+                    host_slot: 12,
+                    gpu_state_row: gap_plan.execution_rows + 14,
+                    row_count: 2,
+                },
+            ]
+        );
+
+        // 4. Error in lane 1 leaves lane 0 in `frame_input` completely unmodified (fail-closed).
+        let mut err_frame = vec![0u8; man_gap.input_frame_bytes];
+        let e_live = 2i32.to_le_bytes();
+        let v_ok = i64::from(gap_plan.execution_rows + 5);
+        let v_oob = i64::from(gap_plan.execution_rows + 128);
+        let e_dest: Vec<u8> = [v_ok, v_oob]
+            .iter()
+            .flat_map(|&v| v.to_le_bytes())
+            .collect();
+        err_frame[gl_bind.host_offset..gl_bind.host_offset + 4].copy_from_slice(&e_live);
+        err_frame[gd_bind.host_offset..gd_bind.host_offset + e_dest.len()].copy_from_slice(&e_dest);
+        let before = err_frame.clone();
+        let euploads = [
+            Upload { buffer: g_live_buf, offset: 0, bytes: &e_live },
+            Upload { buffer: "state_destination_slots", offset: 0, bytes: &e_dest },
+        ];
+        assert!(
+            gap_rewriter
+                .prepare_step(g_snap_idx, GraphKind::Snapshot, &euploads, &mut err_frame)
+                .is_err()
+        );
+        assert_eq!(
+            err_frame, before,
+            "failed prepare_step must not partially rewrite earlier lanes in frame_input"
         );
     }
 }
