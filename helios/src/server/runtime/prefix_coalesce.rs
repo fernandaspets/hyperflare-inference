@@ -82,7 +82,61 @@ pub(super) fn find_leader<'a>(
     resident_tokens: usize,
     exclude_slot: Option<usize>,
 ) -> Option<(RequestHandle, usize)> {
-    if !prompt_is_coalesceable(candidate) || !scheduler_can_publish_checkpoint(scheduler) {
+    if !scheduler_can_publish_checkpoint(scheduler) {
+        return None;
+    }
+    find_leader_inner(
+        active,
+        scheduler,
+        page_tokens,
+        candidate,
+        resident_tokens,
+        exclude_slot,
+        true,
+    )
+}
+
+/// Lockstep Narrow-mode leader lookup for in-flight shared-prefix coalescing.
+///
+/// Unlike [`find_leader`], this inspects ONLY cross-rank identical state after
+/// `agree_narrow_prefix` and `drain_narrow_local_snapshots_and_publish` have completed:
+/// static `snapshots_limit > 0`, unanimous `resident_tokens`, every lockstep active slot
+/// (including shadow replicas, which run the identical TP prefill and snapshot steps), and
+/// slot-ordered tie-breaking. Because every rank holds identical prompts, slot occupancy,
+/// phases, and `consumed_tokens` at this point, all ranks return the exact same leader slot
+/// and `target_tokens` without an extra barrier.
+pub(super) fn find_narrow_leader<'a>(
+    active: &[Option<Active<'a>>],
+    scheduler: &RequestScheduler,
+    page_tokens: usize,
+    snapshots_limit: u32,
+    candidate: &Prompt,
+    resident_tokens: usize,
+) -> Option<(RequestHandle, usize)> {
+    if snapshots_limit == 0 {
+        return None;
+    }
+    find_leader_inner(
+        active,
+        scheduler,
+        page_tokens,
+        candidate,
+        resident_tokens,
+        None,
+        false,
+    )
+}
+
+fn find_leader_inner<'a>(
+    active: &[Option<Active<'a>>],
+    scheduler: &RequestScheduler,
+    page_tokens: usize,
+    candidate: &Prompt,
+    resident_tokens: usize,
+    exclude_slot: Option<usize>,
+    skip_shadow_replicas: bool,
+) -> Option<(RequestHandle, usize)> {
+    if !prompt_is_coalesceable(candidate) {
         return None;
     }
     let min_gain = min_coalesce_gain(page_tokens);
@@ -101,7 +155,7 @@ pub(super) fn find_leader<'a>(
         let Some(leader) = entry.as_ref() else {
             continue;
         };
-        if leader.incoming.shadow_replica
+        if (skip_shadow_replicas && leader.incoming.shadow_replica)
             || !prompt_is_coalesceable(&leader.incoming.prompt)
             || leader.incoming.prompt.core_parameters != candidate.core_parameters
         {
