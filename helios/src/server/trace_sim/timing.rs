@@ -19,6 +19,9 @@ pub const KNOWN_HARDWARE_PROFILES: &[&str] = &[
     "dsv41-export1f-240w",
     "dsv41-export1f-450w",
     "dsv41-c1024-240w",
+    "dsv41-c1024-450w",
+    "dsv41-c2048-240w",
+    "dsv41-c2048-450w",
 ];
 
 /// Calibrated hardware timing, VRAM/KV geometry, and catalog parameters.
@@ -32,9 +35,13 @@ pub struct HardwareProfile {
     pub page_tokens: usize,
     pub kv_pages_per_rank: Vec<u32>,
     pub snapshots_per_rank: u32,
+    /// KV pages aliased per shared snapshot slot (`33` on Export 1f VMM pool; `0` = un-aliased).
+    pub snapshot_alias_pages: u32,
     pub ep_hetero_recv_tokens: usize,
     pub ep_max_local_tokens: usize,
     pub narrow_max_fleet_concurrency: usize,
+    /// Default speculative draft depth (`7` for C512/C1024, `3` for C2048 no-narrow).
+    pub draft_tokens: usize,
     /// Relative compute/clock scaling vs 240 W baseline (e.g. 1.0 at 240 W, ~0.58 at 450 W).
     pub compute_time_scale: f64,
     /// Per-rank prefill throughput (tokens/s) at 240 W baseline.
@@ -64,6 +71,9 @@ impl HardwareProfile {
             "dsv41-export1f-240w" => Ok(Self::dsv41_export1f_240w()),
             "dsv41-export1f-450w" => Ok(Self::dsv41_export1f_450w()),
             "dsv41-c1024-240w" => Ok(Self::dsv41_c1024_240w()),
+            "dsv41-c1024-450w" => Ok(Self::dsv41_c1024_450w()),
+            "dsv41-c2048-240w" => Ok(Self::dsv41_c2048_240w()),
+            "dsv41-c2048-450w" => Ok(Self::dsv41_c2048_450w()),
             other => Err(format!(
                 "unknown --hardware-profile {other:?} (known profiles: {})",
                 KNOWN_HARDWARE_PROFILES.join(", ")
@@ -88,9 +98,11 @@ impl HardwareProfile {
             page_tokens: 128,
             kv_pages_per_rank: vec![113_436; 4],
             snapshots_per_rank: 3_435,
+            snapshot_alias_pages: 33,
             ep_hetero_recv_tokens: 8_192,
             ep_max_local_tokens: 4_096,
             narrow_max_fleet_concurrency: 32,
+            draft_tokens: 7,
             compute_time_scale: 1.0,
             prefill_tok_per_s_per_rank: 16_500.0,
             prefill_launch_base_us: 12_000.0,
@@ -143,13 +155,65 @@ impl HardwareProfile {
         }
     }
 
-    /// Estimates GPU nanoseconds for a wide split-speculative proposal graph at `batch_capacity`.
-    pub fn split_proposal_gpu_ns(&self, batch_capacity: usize, narrow: bool) -> u64 {
-        // Proposal runs only the draft layers (~12-18% of full speculative wave).
+    /// 4x RTX PRO 6000 (SM120, 450 W) DP4-EP4 dual-catalog C1024 (256/rank) profile.
+    ///
+    /// Scales compute/graph durations from 240 W using the Export 1f 450 W factor (`0.577`).
+    pub fn dsv41_c1024_450w() -> Self {
+        Self {
+            name: "dsv41-c1024-450w",
+            max_active_per_rank: 256,
+            kv_pages_per_rank: vec![98_000; 4],
+            snapshots_per_rank: 3_435,
+            ep_hetero_recv_tokens: 12_288,
+            ..Self::dsv41_export1f_450w()
+        }
+    }
+
+    /// 4x RTX PRO 6000 (SM120, 240 W) DP4-EP4 wide-only C2048 (512/rank, `narrow=0`, `d=3`) profile.
+    ///
+    /// Models the no-narrow-catalog C2048 shape (`512/rank`, `narrow = 0`, `draft_tokens = 3`,
+    /// `cap = 2048`, `ep_hetero_recv_tokens = 12,288`, `~111,250` gross KV pages/rank = `~445k`
+    /// fleet pages; override `--draft-tokens 7 --kv-pages-per-rank 101750` for `n0, d=7`).
+    pub fn dsv41_c2048_240w() -> Self {
+        Self {
+            name: "dsv41-c2048-240w",
+            max_active_per_rank: 512,
+            kv_pages_per_rank: vec![111_250; 4],
+            snapshots_per_rank: 3_435,
+            ep_hetero_recv_tokens: 12_288,
+            narrow_max_fleet_concurrency: 0,
+            draft_tokens: 3,
+            ..Self::dsv41_export1f_240w()
+        }
+    }
+
+    /// 4x RTX PRO 6000 (SM120, 450 W) DP4-EP4 wide-only C2048 (512/rank, `narrow=0`, `d=3`) profile.
+    pub fn dsv41_c2048_450w() -> Self {
+        Self {
+            name: "dsv41-c2048-450w",
+            max_active_per_rank: 512,
+            kv_pages_per_rank: vec![111_250; 4],
+            snapshots_per_rank: 3_435,
+            ep_hetero_recv_tokens: 12_288,
+            narrow_max_fleet_concurrency: 0,
+            draft_tokens: 3,
+            ..Self::dsv41_export1f_450w()
+        }
+    }
+
+    /// Estimates GPU nanoseconds for a split-speculative proposal graph at `(batch_capacity, draft_tokens)`.
+    pub fn split_proposal_gpu_ns(
+        &self,
+        batch_capacity: usize,
+        draft_tokens: usize,
+        narrow: bool,
+    ) -> u64 {
+        // Proposal runs `draft_tokens` sequential draft steps (~12-18% of full speculative wave at d=7).
+        let depth_scale = (draft_tokens.max(1) as f64) / 7.0;
         let base_us = if narrow {
-            1_400.0 + (batch_capacity as f64) * 140.0
+            (1_400.0 + (batch_capacity as f64) * 140.0) * depth_scale
         } else {
-            3_200.0 + (batch_capacity as f64) * 210.0
+            (3_200.0 + (batch_capacity as f64) * 210.0) * depth_scale
         };
         ((base_us * self.compute_time_scale).max(500.0) * 1_000.0) as u64
     }
@@ -371,29 +435,34 @@ impl HardwareProfile {
             );
         }
 
-        // Wide split-speculative W8/D7 ladders (or fused fallback when split disabled).
+        // Wide split-speculative ladders (or fused fallback when split disabled).
+        let drafts = self.draft_tokens.clamp(1, 7);
+        let spec_width = drafts + 1;
         if enable_split_spec {
             for &b in &wide_batches {
-                let prop_est = self.split_proposal_gpu_ns(b, false);
+                let prop_est = self.split_proposal_gpu_ns(b, drafts, false);
                 push(
-                    format!("packed-proposal-b{b}-w8-d7"),
+                    format!("packed-proposal-b{b}-w{spec_width}-d{drafts}"),
                     GraphKind::Speculative,
                     b,
-                    8,
+                    spec_width,
                     b,
-                    7,
-                    7,
+                    drafts,
+                    drafts,
                     prop_est,
                 );
                 for &p in wide_verify_rungs(b) {
+                    if p > b * spec_width {
+                        continue;
+                    }
                     let ver_est = self.split_verify_gpu_ns(b, p, 16_384, false);
                     push(
-                        format!("packed-verify-b{b}-w8-d7-p{p}"),
+                        format!("packed-verify-b{b}-w{spec_width}-d{drafts}-p{p}"),
                         GraphKind::Speculative,
                         b,
-                        8,
+                        spec_width,
                         p,
-                        7,
+                        drafts,
                         0,
                         ver_est,
                     );
@@ -401,17 +470,17 @@ impl HardwareProfile {
             }
         } else {
             for &b in &wide_batches {
-                let p = (b * 4).min(1024).max(b * 2);
-                let est = self.split_proposal_gpu_ns(b, false)
+                let p = (b * (spec_width.min(4))).min(2048).max(b * 2);
+                let est = self.split_proposal_gpu_ns(b, drafts, false)
                     + self.split_verify_gpu_ns(b, p, 16_384, false);
                 push(
-                    format!("speculative{b}x8"),
+                    format!("speculative{b}x{spec_width}"),
                     GraphKind::Speculative,
                     b,
-                    8,
+                    spec_width,
                     p,
-                    7,
-                    7,
+                    drafts,
+                    drafts,
                     est,
                 );
             }
@@ -451,26 +520,29 @@ impl HardwareProfile {
                     w1_est,
                 );
                 if enable_split_spec {
-                    let prop_est = self.split_proposal_gpu_ns(b, true);
+                    let prop_est = self.split_proposal_gpu_ns(b, drafts, true);
                     push(
-                        format!("narrow-packed-proposal-b{b}-w8-d7"),
+                        format!("narrow-packed-proposal-b{b}-w{spec_width}-d{drafts}"),
                         GraphKind::Speculative,
                         b,
-                        8,
+                        spec_width,
                         b,
-                        7,
-                        7,
+                        drafts,
+                        drafts,
                         prop_est,
                     );
                     for &p in narrow_verify_rungs(b) {
+                        if p > b * spec_width {
+                            continue;
+                        }
                         let ver_est = self.split_verify_gpu_ns(b, p, 16_384, true);
                         push(
-                            format!("narrow-packed-verify-b{b}-w8-d7-p{p}"),
+                            format!("narrow-packed-verify-b{b}-w{spec_width}-d{drafts}-p{p}"),
                             GraphKind::Speculative,
                             b,
-                            8,
+                            spec_width,
                             p,
-                            7,
+                            drafts,
                             0,
                             ver_est,
                         );
@@ -518,7 +590,7 @@ impl HardwareProfile {
             input_frame_bytes: 0,
             async_transfer_channels: 0,
             queued_upload_module: None,
-            completion_token_capacity: 8,
+            completion_token_capacity: self.draft_tokens.clamp(1, 7) + 1,
             cache: None,
             collectives: None,
             async_transfers: None,
@@ -550,7 +622,8 @@ fn wide_verify_rungs(batch: usize) -> &'static [usize] {
         64 => &[96, 128, 192, 256, 384, 512],
         128 => &[192, 256, 384, 512, 768, 1024],
         256 => &[384, 512, 768, 1024, 1536, 2048],
-        _ => &[512, 1024, 2048],
+        512 => &[768, 1024, 1536, 2048],
+        _ => &[768, 1024, 1536, 2048],
     }
 }
 
