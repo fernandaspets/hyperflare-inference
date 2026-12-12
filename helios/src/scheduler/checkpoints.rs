@@ -828,18 +828,22 @@ impl RequestScheduler {
     }
 
     /// Returns the minimum incremental token gain required before publishing a new
-    /// non-root checkpoint when VMM-aliased snapshot backing enters headroom pressure on
-    /// a shared KV/snapshot pool.
+    /// non-root checkpoint when VMM-aliased snapshot backing enters persistent occupancy
+    /// pressure on a shared KV/snapshot pool.
     ///
+    /// Gated on persistent cache occupancy (`snapshot_backing_pages` + `cached_pages`)
+    /// rather than transient `free_pages` so active-request KV reservations during a
+    /// high-concurrency cold ramp cannot falsely trigger striding while snapshot backing
+    /// is still small:
     /// - Un-aliased pools (`snapshot_pages.is_empty()`), small-alias synthetic pools
-    ///   (`alias_pages < 8`), or pools with comfortable headroom (`free_pages >= 18.75%`
-    ///   and `approx_backing_pages < 55%`): returns `None` (complete no-op).
-    /// - Mild pressure (`12.5% <= free_pages < 18.75%` or `approx_backing_pages >= 55%`):
-    ///   requires `alias_tokens / 4` (e.g., 1,024 tokens at 33 pages/slot).
-    /// - Moderate pressure (`6.25% <= free_pages < 12.5%`):
-    ///   requires `alias_tokens / 2` (e.g., 2,048 tokens at 33 pages/slot).
-    /// - Severe pressure (`free_pages < 6.25%`):
-    ///   requires full `alias_tokens` break-even ROI (e.g., 4,224 tokens at 33 pages/slot).
+    ///   (`alias_pages < 8`), pools with `< 25%` snapshot backing, or pools with
+    ///   `>= 24%` persistent headroom and `< 50%` backing: returns `None` (no-op).
+    /// - Tier 1 (`< 24%` persistent headroom or `>= 50%` backing): `alias_pages / 4`
+    ///   (e.g. 1,024 tokens at 33 pages/slot).
+    /// - Tier 2 (`< 18%` persistent headroom or `>= 56%` backing): `alias_pages / 2`
+    ///   (e.g. 2,048 tokens at 33 pages/slot).
+    /// - Tier 3 (`< 12%` persistent headroom or `>= 62%` backing): full `alias_pages`
+    ///   break-even ROI (e.g. 4,224 tokens at 33 pages/slot).
     fn vmm_snapshot_stride_tokens(&self) -> Option<u64> {
         let alias_pages = self.snapshot_alias_index.max_alias_pages;
         if alias_pages < 8 {
@@ -849,20 +853,26 @@ impl RequestScheduler {
         if total_pages == 0 {
             return None;
         }
-        let free_pages = self.free_pages.len();
-        let used_snapshots = (self.limits.snapshots as usize)
-            .saturating_sub(self.free_snapshots.len());
-        let approx_backing_pages = used_snapshots.saturating_mul(alias_pages);
-        let stride_pages = if free_pages.saturating_mul(16) < total_pages {
-            // < 6.25% free: full alias break-even ROI.
-            alias_pages
-        } else if free_pages.saturating_mul(8) < total_pages {
-            // < 12.5% free: half alias footprint.
-            (alias_pages / 2).max(1)
-        } else if free_pages.saturating_mul(16) < total_pages.saturating_mul(3)
-            || approx_backing_pages.saturating_mul(20) >= total_pages.saturating_mul(11)
+        let backing_pages = self.stats.snapshot_backing_pages;
+        if backing_pages.saturating_mul(4) < total_pages {
+            return None;
+        }
+        let cached_pages = self.cache.stats().cached_pages;
+        let persistent_free = total_pages.saturating_sub(backing_pages.saturating_add(cached_pages));
+        let stride_pages = if persistent_free.saturating_mul(100) < total_pages.saturating_mul(12)
+            || backing_pages.saturating_mul(100) >= total_pages.saturating_mul(62)
         {
-            // < 18.75% free or >= 55% snapshot backing: quarter alias footprint.
+            // Severe persistent pressure (< 12% persistent headroom or >= 62% backing): full alias ROI.
+            alias_pages
+        } else if persistent_free.saturating_mul(100) < total_pages.saturating_mul(18)
+            || backing_pages.saturating_mul(100) >= total_pages.saturating_mul(56)
+        {
+            // Moderate persistent pressure (< 18% persistent headroom or >= 56% backing): half alias.
+            (alias_pages / 2).max(1)
+        } else if persistent_free.saturating_mul(100) < total_pages.saturating_mul(24)
+            || backing_pages.saturating_mul(100) >= total_pages.saturating_mul(50)
+        {
+            // Mild persistent pressure (< 24% persistent headroom or >= 50% backing): quarter alias.
             (alias_pages / 4).max(1)
         } else {
             return None;
@@ -1165,7 +1175,7 @@ impl RequestScheduler {
             request.prefix_tokens > 0
                 && (anchor as u64).saturating_sub(request.prefix_tokens) < stride
         });
-        if anchor > start && !skip_vmm_low_gain_anchor {
+        let accepted_anchor = if anchor > start && !skip_vmm_low_gain_anchor {
             accounting.reserved_ns = accounting.reserved_ns.saturating_add(anchor_split_ns);
             accounting.cuts.push(Cut {
                 endpoint: anchor,
@@ -1173,8 +1183,11 @@ impl RequestScheduler {
                 split_ns: anchor_split_ns,
                 copy_ns: 0,
             });
-        }
-        if fraction == 0.0 || (vmm_stride.is_some() && request.prefix_tokens > 0) {
+            Some(anchor as u64)
+        } else {
+            None
+        };
+        if fraction == 0.0 {
             return (accounting, false, false);
         }
         let Some(prefill) = accounting.initial_prefill_ns else {
@@ -1201,19 +1214,34 @@ impl RequestScheduler {
         let mut between: Option<((usize, usize), Option<u64>)> = None;
         for (endpoint, role) in candidates {
             if let Some(stride) = vmm_stride {
-                // Under VMM snapshot pressure on cold prompts (`prefix_tokens == 0`), retain
-                // only the earliest shared-prefix boundary (`>= stride`) and skip secondary
-                // interior/endpoint cuts that each alias a full snapshot's KV pages.
-                let earliest_msg = request
-                    .message_boundaries
-                    .first()
-                    .copied()
-                    .filter(|&b| b < raw_anchor);
-                if role != RetentionRole::Message
-                    || earliest_msg != Some(endpoint)
-                    || (endpoint as u64) < stride
-                {
-                    continue;
+                if request.prefix_tokens > 0 {
+                    // Under VMM pressure on follow-up turns, skip secondary interior `Message`
+                    // cuts, but still permit the prompt `Endpoint` when it advances by at least
+                    // `stride` beyond the retained anchor (or restored prefix).
+                    let baseline = accepted_anchor.unwrap_or(request.prefix_tokens);
+                    if role != RetentionRole::Endpoint
+                        || (endpoint as u64).saturating_sub(baseline) < stride
+                    {
+                        continue;
+                    }
+                } else {
+                    // Under VMM pressure on cold prompts (`prefix_tokens == 0`), retain the
+                    // earliest shared-prefix `Message` (`>= stride`) and a trailing `Endpoint`
+                    // when it advances by at least `stride` beyond the retained anchor.
+                    let earliest_msg = request
+                        .message_boundaries
+                        .first()
+                        .copied()
+                        .filter(|&b| b < raw_anchor);
+                    let keep_msg = role == RetentionRole::Message
+                        && earliest_msg == Some(endpoint)
+                        && (endpoint as u64) >= stride;
+                    let keep_endpoint = role == RetentionRole::Endpoint
+                        && (endpoint as u64).saturating_sub(accepted_anchor.unwrap_or(0))
+                            >= stride;
+                    if !keep_msg && !keep_endpoint {
+                        continue;
+                    }
                 }
             }
             let left = accounting
@@ -7500,46 +7528,49 @@ mod tests {
         small_alias.free_pages.extend(held);
 
         // 3. Real-scale VMM alias (32 pages/slot, 640 total pages, page_tokens=64):
-        //    with >= 18.75% free and < 55% snapshot backing, returns None (no-op).
+        //    transient `free_pages` drain (simulating active-request reservations during a
+        //    high-concurrency warm-up) must NOT trigger striding while snapshot backing is < 25%.
         let mut aliased = super::super::tests::scheduler(2, 640, 16);
         let ranges: Vec<std::ops::Range<u32>> =
             (0..16u32).map(|i| (i * 32)..((i + 1) * 32)).collect();
         aliased.share_snapshot_pages(&ranges).unwrap();
         assert_eq!(aliased.vmm_snapshot_stride_tokens(), None);
-
-        // Tier 1 (< 18.75% free = < 120 pages, >= 12.5% = >= 80 pages): alias/4 = 8 pages = 512 tok.
-        let mut drained = Vec::new();
-        while aliased.free_pages.len() > 100 {
-            drained.push(aliased.free_pages.pop_last().unwrap());
-        }
-        assert_eq!(aliased.vmm_snapshot_stride_tokens(), Some(8 * 64));
-
-        // Tier 2 (< 12.5% free = < 80 pages, >= 6.25% = >= 40 pages): alias/2 = 16 pages = 1024 tok.
-        while aliased.free_pages.len() > 60 {
-            drained.push(aliased.free_pages.pop_last().unwrap());
-        }
-        assert_eq!(aliased.vmm_snapshot_stride_tokens(), Some(16 * 64));
-
-        // Tier 3 (< 6.25% free = < 40 pages): full alias = 32 pages = 2048 tok.
-        while aliased.free_pages.len() > 20 {
-            drained.push(aliased.free_pages.pop_last().unwrap());
-        }
-        assert_eq!(aliased.vmm_snapshot_stride_tokens(), Some(32 * 64));
-        aliased.free_pages.extend(drained);
-        assert_eq!(aliased.vmm_snapshot_stride_tokens(), None);
-
-        // Backing-ratio trigger (>= 55% snapshot backing = 11/16 * 32 = 352 pages >= 352):
-        // triggers Tier 1 even when free_pages >= 18.75%.
-        for i in 0..11u32 {
+        // Reserve 4 snapshots = 128 backing pages (20% < 25% floor) and drain all free pages:
+        for i in 0..4u32 {
             aliased.reserve_snapshot_id(SnapshotId(i));
         }
-        assert!(aliased.free_pages.len() * 16 >= 640 * 3);
+        let held = std::mem::take(&mut aliased.free_pages);
+        assert_eq!(
+            aliased.vmm_snapshot_stride_tokens(),
+            None,
+            "transient free_pages drain with < 25% snapshot backing must remain a no-op"
+        );
+        aliased.free_pages.extend(held);
+
+        // 4. Persistent backing tiers on 640 total pages (32 pages/slot = 5% per slot):
+        //    - 9 slots = 288 pages (45% backing, 55% persistent headroom): still None.
+        for i in 4..9u32 {
+            aliased.reserve_snapshot_id(SnapshotId(i));
+        }
+        assert_eq!(aliased.vmm_snapshot_stride_tokens(), None);
+
+        //    - 10 slots = 320 pages (50% backing >= 50%): Tier 1 = alias/4 = 8 pages = 512 tok.
+        aliased.reserve_snapshot_id(SnapshotId(9));
         assert_eq!(aliased.vmm_snapshot_stride_tokens(), Some(8 * 64));
+
+        //    - 12 slots = 384 pages (60% backing >= 56%): Tier 2 = alias/2 = 16 pages = 1024 tok.
+        aliased.reserve_snapshot_id(SnapshotId(10));
+        aliased.reserve_snapshot_id(SnapshotId(11));
+        assert_eq!(aliased.vmm_snapshot_stride_tokens(), Some(16 * 64));
+
+        //    - 13 slots = 416 pages (65% backing >= 62%): Tier 3 = full alias = 32 pages = 2048 tok.
+        aliased.reserve_snapshot_id(SnapshotId(12));
+        assert_eq!(aliased.vmm_snapshot_stride_tokens(), Some(32 * 64));
     }
 
     #[test]
     fn vmm_snapshot_stride_skips_low_gain_incremental_anchor_and_retains_large_gain_and_cold_root() {
-        // 16 pages/snapshot * 64 tok/page = 1024 tok/snapshot; Tier 2 (< 12.5% free) => stride = 512 tok.
+        // 16 pages/snapshot * 64 tok/page = 1024 tok/snapshot; 12/20 = 60% backing => Tier 2 stride = 512 tok.
         let mut s = super::super::tests::scheduler(2, 320, 16);
         let ranges: Vec<std::ops::Range<u32>> =
             (0..16u32).map(|i| (i * 16)..((i + 1) * 16)).collect();
@@ -7580,11 +7611,12 @@ mod tests {
             other => panic!("expected Created, got {other:?}"),
         };
 
-        // Drain free pages to 35 (< 12.5% of 320 = 40, stays >= 6.25% = 20 after admitting
-        // +640 tokens = 11 pages -> Tier 2 stride = 512 tokens).
-        let mut held = Vec::new();
-        while s.free_pages.len() > 35 {
-            held.push(s.free_pages.pop_last().unwrap());
+        // Reserve 11 more aliased snapshots (12 total = 192 backing pages = 60% of 320,
+        // + 8 cached = 200 persistent used, 120 free pages remaining -> Tier 2 stride = 512 tokens).
+        let mut reserved_snaps = Vec::new();
+        for _ in 0..11 {
+            let id = s.reserve_snapshot(0).unwrap();
+            reserved_snaps.push(id);
         }
         assert_eq!(s.vmm_snapshot_stride_tokens(), Some(512));
 
@@ -7606,8 +7638,8 @@ mod tests {
         s.cancel(low_h).unwrap();
 
         // 2. High-gain incremental turn (+640 tokens, last message boundary at 1024 => +512 >= 512
-        //    stride): must retain only its Anchor cut at 1024 while skipping interior Message (768)
-        //    and trailing Endpoint (1152).
+        //    stride): must retain its Anchor cut at 1024 while skipping interior Message (768)
+        //    and trailing low-gain Endpoint (1152, only +128 beyond Anchor 1024).
         let mut high_prompt = parent_tokens.clone();
         high_prompt.extend(3000..3640u32);
         let mut high_spec = super::super::tests::spec(high_prompt.len(), 2);
@@ -7624,15 +7656,28 @@ mod tests {
         );
         s.cancel(high_h).unwrap();
 
-        // 3. Brand-new cold prompt (prefix_tokens == 0) with multiple message boundaries:
-        //    keep free pages in Tier 2 (stride = 512) after cold admission reserves 25 pages;
+        // 3. Multi-turn continuation where `raw_anchor == prefix_tokens` (512) and the new turn
+        //    advances prompt_tokens by >= stride (+640 -> 1152): must preserve its Endpoint cut
+        //    at 1152 so subsequent turns do not re-prefill the entire turn from 512.
+        let mut cont_prompt = parent_tokens.clone();
+        cont_prompt.extend(4000..4640u32);
+        let mut cont_spec = super::super::tests::spec(cont_prompt.len(), 2);
+        cont_spec.prompt = cont_prompt;
+        cont_spec.message_boundaries = vec![512];
+        let cont_h = s.admit(cont_spec).unwrap();
+        assert_eq!(s.request(cont_h).unwrap().prefix_tokens, 512);
+        let (cont_sel, _, _) = s.checkpoint_selection(s.request(cont_h).unwrap());
+        let cont_cuts: Vec<_> = cont_sel.cuts.iter().map(|c| (c.endpoint, c.role)).collect();
+        assert_eq!(
+            cont_cuts,
+            vec![(1152, RetentionRole::Endpoint)],
+            "follow-up turn advancing >= stride with raw_anchor == prefix_tokens must preserve its Endpoint cut"
+        );
+        s.cancel(cont_h).unwrap();
+
+        // 4. Brand-new cold prompt (prefix_tokens == 0) with multiple message boundaries:
         //    must retain earliest shared-prefix Message (512 >= 512) and Anchor (1536),
         //    while skipping later secondary interior Message (1024).
-        for _ in 0..25 {
-            if let Some(p) = held.pop() {
-                s.free_pages.insert(p);
-            }
-        }
         let cold_prompt: Vec<u32> = (50_000..51_536u32).collect();
         let mut cold_spec = super::super::tests::spec(cold_prompt.len(), 2);
         cold_spec.prompt = cold_prompt;
@@ -7647,7 +7692,9 @@ mod tests {
             "cold root prompt must retain earliest shared-prefix Message (512) and Anchor (1536), skipping secondary Message (1024)"
         );
         s.cancel(cold_h).unwrap();
-        s.free_pages.extend(held);
+        for id in reserved_snaps {
+            s.release_snapshot(id);
+        }
     }
 
     #[test]
@@ -7681,9 +7728,9 @@ mod tests {
             )
             .unwrap();
 
-        let mut held = Vec::new();
-        while s.free_pages.len() > 30 {
-            held.push(s.free_pages.pop_last().unwrap());
+        let mut reserved_snaps = Vec::new();
+        for _ in 0..11 {
+            reserved_snaps.push(s.reserve_snapshot(0).unwrap());
         }
         assert_eq!(s.vmm_snapshot_stride_tokens(), Some(512));
         let mut spec = super::super::tests::spec(parent_tokens.len(), 128);
@@ -7701,6 +7748,8 @@ mod tests {
         );
         assert_eq!(s.stats().snapshot_evictions, 0);
         s.cancel(h).unwrap();
-        s.free_pages.extend(held);
+        for id in reserved_snaps {
+            s.release_snapshot(id);
+        }
     }
 }
