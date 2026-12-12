@@ -483,8 +483,21 @@ pub(super) fn render_with_prefix(
             return Err(invalid("rendered assistant message is missing"));
         }
     }
+    // `deepseek-recipe-encoding` places the post-BOS byte offset at index 0 so
+    // `windows(2)` yields per-message spans. Only offsets strictly beyond that
+    // BOS end terminate non-empty messages; keeping index 0 (or zero-byte
+    // leading messages at the same offset) would emit a 1-token BOS boundary on
+    // every DeepSeek prompt.
+    let bos_end = rendered.message_boundaries.first().copied().unwrap_or(0);
+    let message_end_bytes = match rendered.message_boundaries.get(1..) {
+        Some(rest) => {
+            let skip = rest.iter().take_while(|&&b| b <= bos_end).count();
+            &rest[skip..]
+        }
+        None => &[],
+    };
     if checkpoint_hints.is_empty()
-        && !rendered.message_boundaries.windows(2).any(|w| w[0] > w[1])
+        && !message_end_bytes.windows(2).any(|w| w[0] > w[1])
         && let Some(super::RenderedPrefix {
             kind:
                 super::prefix::PrefixKind::Deepseek {
@@ -522,8 +535,7 @@ pub(super) fn render_with_prefix(
         }
         if matched > 0
             && cut_tok > 0
-            && !rendered
-                .message_boundaries
+            && !message_end_bytes
                 .iter()
                 .filter(|&&b| b < cut_byte)
                 .any(|&b| prev_marks.binary_search_by_key(&b, |(m, _)| *m).is_err())
@@ -584,7 +596,7 @@ pub(super) fn render_with_prefix(
             let total_tokens = cut_tok + suffix_ids.len();
             if let Some((mut message_boundaries, suffix_byte_marks)) =
                 super::prefix::resolve_prefix_marks(
-                    &rendered.message_boundaries,
+                    message_end_bytes,
                     cut_byte,
                     cut_tok,
                     total_tokens,
@@ -618,7 +630,7 @@ pub(super) fn render_with_prefix(
                         .copied()
                         .filter(|&(b, _)| b < cut_byte)
                         .collect();
-                    if rendered.message_boundaries.contains(&cut_byte) {
+                    if message_end_bytes.contains(&cut_byte) {
                         mark_ends.push((cut_byte, Some(cut_tok)));
                     }
                     for (b, tok) in suffix_marks {
@@ -685,14 +697,14 @@ pub(super) fn render_with_prefix(
         ));
     }
     let message_boundaries = super::boundaries::token_ends(
-        &rendered.message_boundaries,
+        message_end_bytes,
         &checkpoint_hints,
         &offsets,
         rendered.prompt.len(),
     )?;
     let next_prefix = build_prefix.then(|| {
         let mark_ends = super::prefix::record_mark_ends(
-            &rendered.message_boundaries,
+            message_end_bytes,
             &offsets,
             rendered.prompt.len(),
         );

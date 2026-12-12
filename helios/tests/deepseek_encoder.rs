@@ -708,3 +708,389 @@ fn assistant_block_checkpoint_follows_rendered_content_after_reasoning() {
         assert!(marked.message_boundaries.contains(&cut));
     }
 }
+
+#[test]
+fn deepseek_message_boundaries_omit_bos_offset_on_cold_and_incremental_renders() {
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let frontend = frontend(encoder, json!({}));
+        for thinking in [false, true] {
+            let options = json!({"enable_thinking": thinking})
+                .as_object()
+                .unwrap()
+                .clone();
+            let cases = [
+                vec![json!({"role": "user", "content": "Hello"})],
+                vec![
+                    json!({"role": "system", "content": "Policy"}),
+                    json!({"role": "user", "content": "Hello"}),
+                ],
+                vec![
+                    json!({"role": "system", "content": ""}),
+                    json!({"role": "user", "content": "Hello"}),
+                ],
+            ];
+            for messages in &cases {
+                let rendered = frontend.render_chat(messages, &options).unwrap();
+                assert!(
+                    !rendered.message_boundaries.contains(&1),
+                    "{encoder:?} thinking={thinking} emitted 1-token BOS boundary: {:?}",
+                    rendered.message_boundaries
+                );
+                assert!(
+                    rendered.message_boundaries.iter().all(|&b| b > 1 && b < rendered.token_ids.len()),
+                    "{encoder:?} thinking={thinking} invalid boundaries: {:?}",
+                    rendered.message_boundaries
+                );
+                assert!(
+                    !rendered.message_boundaries.is_empty(),
+                    "{encoder:?} thinking={thinking} must retain real message end boundaries"
+                );
+            }
+
+            // Incremental prefix reuse must match cold rendering on both multi-turn
+            // continuations and prompts that diverge immediately after BOS.
+            let turn1 = vec![
+                json!({"role": "system", "content": "Shared system policy for multi-turn test."}),
+                json!({"role": "user", "content": "First question."}),
+            ];
+            let (cold1, pref1, reused1) = frontend
+                .render_chat_with_prefix(&turn1, &options, None)
+                .unwrap();
+            assert_eq!(reused1, 0);
+            assert!(!cold1.message_boundaries.contains(&1));
+            assert_eq!(cold1.message_boundaries.len(), 2);
+
+            let mut turn2 = turn1.clone();
+            turn2.push(json!({"role": "assistant", "content": "First answer."}));
+            turn2.push(json!({"role": "user", "content": "Second question."}));
+            let cold2 = frontend.render_chat(&turn2, &options).unwrap();
+            let (inc2, _, reused2) = frontend
+                .render_chat_with_prefix(&turn2, &options, pref1.as_ref())
+                .unwrap();
+            assert!(reused2 > 0);
+            assert_eq!(inc2.token_ids, cold2.token_ids);
+            assert_eq!(inc2.message_boundaries, cold2.message_boundaries);
+            assert!(!inc2.message_boundaries.contains(&1));
+
+            let divergent = vec![
+                json!({"role": "system", "content": "[session cold-0] Unique system policy."}),
+                json!({"role": "user", "content": "Unrelated prompt."}),
+            ];
+            let cold_div = frontend.render_chat(&divergent, &options).unwrap();
+            let (inc_div, _, _) = frontend
+                .render_chat_with_prefix(&divergent, &options, pref1.as_ref())
+                .unwrap();
+            assert_eq!(inc_div.token_ids, cold_div.token_ids);
+            assert_eq!(inc_div.message_boundaries, cold_div.message_boundaries);
+            assert!(!inc_div.message_boundaries.contains(&1));
+        }
+    }
+}
+
+#[test]
+fn deepseek_v41_frontend_to_scheduler_never_publishes_bos_checkpoint() {
+    use flare_helios::{
+        cache::Fence,
+        execution::{CompletionRecord, ExecutionTiming, GraphDescriptor, GraphKind, SamplingMode},
+        model::VisionCapabilities,
+        scheduler::{
+            PolicyConfig, RequestPhase, RequestScheduler, RequestSpec, SchedulerCapabilities,
+            SchedulerLimits,
+        },
+    };
+
+    let model = tokenizers::models::wordlevel::WordLevel::builder()
+        .vocab(
+            [
+                ("[UNK]", 0),
+                ("seed", 1),
+                ("shared", 2),
+                ("cold", 3),
+                ("policy", 4),
+                ("first", 5),
+                ("second", 6),
+                ("question", 7),
+            ]
+            .into_iter()
+            .map(|(word, id)| (word.into(), id))
+            .collect(),
+        )
+        .unk_token("[UNK]".into())
+        .build()
+        .unwrap();
+    let mut tokenizer = Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+    tokenizer
+        .add_special_tokens(
+            [
+                "<｜begin▁of▁sentence｜>",
+                "<｜System｜>",
+                "<｜User｜>",
+                "<｜Assistant｜>",
+                "<think>",
+                "</think>",
+                "<｜end▁of▁sentence｜>",
+                "<｜deepseek_image｜>",
+                "｜DSML｜",
+            ]
+            .map(|s| AddedToken::from(s, true)),
+        )
+        .unwrap();
+    let tokenizer_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+    let tokenizer_path = std::env::temp_dir().join(format!(
+        "flare-dsv41-bos-{}-{:?}.json",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&tokenizer_path, &tokenizer_bytes).unwrap();
+    let settings: FrontendSettings = serde_json::from_value(json!({
+        "tokenizer": {},
+        "eos_token_ids": [],
+        "prompt_encoder": i32::from(PromptEncoder::DeepseekV41),
+        "image_placeholder_token_id": 8,
+        "template_encoding": 0,
+    }))
+    .unwrap();
+    let frontend = Frontend::load_with_settings(
+        FrontendAssets {
+            tokenizer: Asset {
+                path: tokenizer_path.clone(),
+                sha256: format!("{:x}", Sha256::digest(&tokenizer_bytes)),
+                range: None,
+            },
+            tokens: TokenizerSettings::default(),
+            chat_template: None,
+        },
+        Map::new(),
+        &settings,
+    )
+    .unwrap();
+    std::fs::remove_file(tokenizer_path).unwrap();
+    let options = json!({"enable_thinking": false})
+        .as_object()
+        .unwrap()
+        .clone();
+
+    let mut scheduler = RequestScheduler::new(
+        [7; 32],
+        SchedulerLimits {
+            request_slots: 4,
+            max_active: 4,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 256,
+            pages: 128,
+            snapshots: 32,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 248320,
+            page_tokens: 64,
+            vision: VisionCapabilities {
+                feature_slots: 0,
+                features_per_request: 0,
+                max_images: 0,
+                patches_per_feature: 0,
+                patch_capacities: vec![],
+            },
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    scheduler.prefill_graphs(&[64, 128, 256]).unwrap();
+    let mut graphs = Vec::new();
+    for batch in [1, 2, 4] {
+        for kind in [
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Snapshot,
+            GraphKind::Resume,
+            GraphKind::Decode,
+        ] {
+            graphs.push(GraphDescriptor {
+                name: format!("{kind:?}-{batch}-1"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: 1,
+                draft_tokens: 0,
+                confidence_width: 0,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                estimated_duration_ns: 1_000,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+    }
+    for tokens in [64, 128, 256] {
+        graphs.push(GraphDescriptor {
+            name: format!("Prefill-{tokens}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            draft_tokens: 0,
+            confidence_width: 0,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            estimated_duration_ns: tokens as u64 * 1_000,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+    }
+    scheduler.graph_durations(&graphs).unwrap();
+    scheduler
+        .configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut next_fence = 1u64;
+    let mut drive_to_finish = |scheduler: &mut RequestScheduler, handle| {
+        for _ in 0..100 {
+            if scheduler.request(handle).unwrap().phase == RequestPhase::Finishing {
+                scheduler.finish(handle).unwrap();
+                return;
+            }
+            let step = scheduler.plan().expect("scheduler should emit a step");
+            let fence = Fence(next_fence);
+            next_fence += 1;
+            scheduler.commit(&step, fence).unwrap();
+            let mut records = vec![CompletionRecord::default(); 4];
+            for lane in &step.lanes {
+                let req = scheduler.request(lane.request).unwrap();
+                let end = lane.start_position + lane.tokens as u64;
+                let emitted = match step.kind {
+                    GraphKind::Prefill => usize::from(end == req.prompt_tokens as u64),
+                    GraphKind::Decode | GraphKind::Resume => 1,
+                    _ => 0,
+                };
+                let generated = req.generated_tokens + emitted as u32;
+                records[lane.request.slot as usize] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: fence.0 as i64,
+                    consumed_tokens: end as i64,
+                    generated_tokens: generated as i64,
+                    token_id: if emitted > 0 { 900 } else { -1 },
+                    status: if emitted > 0 && generated == 1 {
+                        2
+                    } else {
+                        1
+                    },
+                    ..Default::default()
+                };
+            }
+            let duration_ns = match step.kind {
+                GraphKind::Prefill => (step.token_capacity as u64) * 1_000,
+                _ => 1_000,
+            };
+            let mut gpu_ns = [None; 16];
+            gpu_ns[0] = Some(duration_ns);
+            scheduler
+                .complete(
+                    fence,
+                    &records,
+                    ExecutionTiming {
+                        gpu_ns,
+                        wall_ns: duration_ns,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        panic!("request did not finish within step budget");
+    };
+
+    let render_spec = |messages: &[Value]| {
+        let rendered = frontend.render_chat(messages, &options).unwrap();
+        RequestSpec {
+            prompt: rendered.token_ids,
+            message_boundaries: rendered.message_boundaries,
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        }
+    };
+
+    // An initial request populates measured `Prefill` and `Snapshot` durations so
+    // subsequent requests enable supplementary interior `Message` checkpoints.
+    let seed_msgs = vec![
+        json!({"role": "system", "content": "seed policy"}),
+        json!({"role": "user", "content": "seed question"}),
+    ];
+    let h_seed = scheduler.admit(render_spec(&seed_msgs)).unwrap();
+    drive_to_finish(&mut scheduler, h_seed);
+
+    let shared_system = "shared policy";
+    let turn1_msgs = vec![
+        json!({"role": "system", "content": shared_system}),
+        json!({"role": "user", "content": "first question"}),
+    ];
+    let turn1_spec = render_spec(&turn1_msgs);
+    let turn1_prompt = turn1_spec.prompt.clone();
+    let system_boundary = turn1_spec.message_boundaries[0];
+    assert!(system_boundary > 1);
+    let h_turn1 = scheduler.admit(turn1_spec).unwrap();
+    drive_to_finish(&mut scheduler, h_turn1);
+    assert!(
+        scheduler.stats().message_checkpoints >= 1,
+        "measured Snapshot costs must publish interior message checkpoints"
+    );
+
+    // A cold prompt with a different system message shares only `<｜begin▁of▁sentence｜>`
+    // (and `<｜System｜>`), and a user-only cold prompt shares only token 0; both must
+    // enter `RequestPhase::Initialize` with zero reused tokens rather than restoring a
+    // 1-token BOS checkpoint.
+    let cold_divergent_msgs = vec![
+        json!({"role": "system", "content": "cold policy"}),
+        json!({"role": "user", "content": "second question"}),
+    ];
+    let cold_spec = render_spec(&cold_divergent_msgs);
+    assert_eq!(turn1_prompt[0], cold_spec.prompt[0]);
+    assert_ne!(
+        &turn1_prompt[..system_boundary],
+        &cold_spec.prompt[..system_boundary.min(cold_spec.prompt.len())]
+    );
+    let h_cold = scheduler.admit(cold_spec).unwrap();
+    {
+        let req = scheduler.request(h_cold).unwrap();
+        assert_eq!(req.reused_prompt_tokens(), 0);
+        assert_eq!(req.phase, RequestPhase::Initialize);
+    }
+    scheduler.cancel(h_cold).unwrap();
+
+    let user_only_spec = render_spec(&[json!({"role": "user", "content": "cold question"})]);
+    assert_eq!(turn1_prompt[0], user_only_spec.prompt[0]);
+    assert_ne!(turn1_prompt[1], user_only_spec.prompt[1]);
+    let h_user_only = scheduler.admit(user_only_spec).unwrap();
+    {
+        let req = scheduler.request(h_user_only).unwrap();
+        assert_eq!(req.reused_prompt_tokens(), 0);
+        assert_eq!(req.phase, RequestPhase::Initialize);
+    }
+    scheduler.cancel(h_user_only).unwrap();
+
+    // A sibling prompt sharing the cached system message restores that boundary cleanly.
+    let shared_sys_sibling = vec![
+        json!({"role": "system", "content": shared_system}),
+        json!({"role": "user", "content": "second question"}),
+    ];
+    let h_sibling = scheduler.admit(render_spec(&shared_sys_sibling)).unwrap();
+    {
+        let req = scheduler.request(h_sibling).unwrap();
+        assert_eq!(req.reused_prompt_tokens(), system_boundary as u64);
+        assert_eq!(req.phase, RequestPhase::Restore);
+    }
+    scheduler.cancel(h_sibling).unwrap();
+}
