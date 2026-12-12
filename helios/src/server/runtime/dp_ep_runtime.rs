@@ -603,7 +603,37 @@ fn sum_store_stats(ranks: &[Option<flare_selene::StoreStats>]) -> Option<flare_s
 pub(super) struct DpEpFleetMetrics {
     metrics: Arc<super::super::metrics::Metrics>,
     shared_host_store: bool,
+    router: Option<Arc<DpRouter>>,
     state: Mutex<FleetMetricsState>,
+}
+
+/// Computes live per-rank KV token volume across active (prompt plus committed decode
+/// tokens), preempted/parked, and queued pending requests for `DpRouter` steering.
+fn worker_active_kv_tokens(worker: &Worker<'_>) -> u64 {
+    let active_tokens: u64 = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| {
+            worker
+                .scheduler
+                .request(active.request)
+                .map_or(active.incoming.prompt.tokens.len(), |live| live.tokens().len()) as u64
+        })
+        .sum();
+    let parked_tokens: u64 = worker
+        .parked
+        .iter()
+        .map(|(incoming, _)| incoming.prompt.tokens.len() as u64)
+        .sum();
+    let pending_tokens: u64 = worker
+        .pending
+        .iter()
+        .map(|incoming| incoming.prompt.tokens.len() as u64)
+        .sum();
+    active_tokens
+        .saturating_add(parked_tokens)
+        .saturating_add(pending_tokens)
 }
 
 impl DpEpFleetMetrics {
@@ -620,6 +650,7 @@ impl DpEpFleetMetrics {
         Self {
             metrics,
             shared_host_store,
+            router: None,
             state: Mutex::new(FleetMetricsState {
                 ranks: (0..world_size).map(|_| RankMetricsSlot::default()).collect(),
                 owned_cache: (0, 0, 0),
@@ -630,6 +661,13 @@ impl DpEpFleetMetrics {
                 gate_urgent_published: false,
             }),
         }
+    }
+
+    /// Attaches the fleet [`DpRouter`] so every rank update publishes lock-free live KV
+    /// headroom (`free_pages` / usable `config.limits.pages`) and active KV token volume.
+    pub(super) fn with_router(mut self, router: Arc<DpRouter>) -> Self {
+        self.router = Some(router);
+        self
     }
 
     pub fn update_store_stats(&self, rank: usize, stats: flare_selene::StoreStats) {
@@ -675,6 +713,7 @@ impl DpEpFleetMetrics {
         }
     }
 
+    #[cfg(test)]
     pub fn update(&self, rank: usize, stats: SchedulerStats, pending: usize) {
         self.update_with_ownership(
             rank,
@@ -687,8 +726,33 @@ impl DpEpFleetMetrics {
         );
     }
 
+    pub(super) fn publish_shutdown(&self, rank: usize, stats: SchedulerStats, total_pages: usize) {
+        if let Some(router) = self.router.as_deref() {
+            router.update_rank_kv_state(rank, stats.free_pages, total_pages, 0);
+        }
+        self.update_with_ownership(
+            rank,
+            stats,
+            stats.active_requests,
+            stats.active_decode_lanes,
+            stats.active_prefill_lanes,
+            0,
+            false,
+        );
+    }
+
     pub(super) fn update_worker(&self, rank: usize, worker: &Worker<'_>, in_narrow: bool) {
         let stats = worker.scheduler.stats();
+        if let Some(router) = self.router.as_deref() {
+            // `worker.config.limits.pages` already excludes any carved host-snapshot
+            // transfer rows, matching the scheduler's usable KV page pool.
+            router.update_rank_kv_state(
+                rank,
+                stats.free_pages,
+                worker.config.limits.pages as usize,
+                worker_active_kv_tokens(worker),
+            );
+        }
         let (active, active_decode, active_prefill) = if in_narrow {
             let (decode, prefill) = worker.owned_active_phase_counts();
             (worker.owned_active_count(), decode, prefill)
@@ -1852,11 +1916,14 @@ pub(super) unsafe fn start_dp_ep_runtime(
     metrics.async_transfer_health = async_transfer_health;
     let metrics = Arc::new(metrics);
     metrics.scheduler_trace.configure(&manifests[0].graphs);
-    let fleet_metrics = Arc::new(DpEpFleetMetrics::new_with_shared_store(
-        metrics.clone(),
-        world_size,
-        shared_host_store,
-    ));
+    let fleet_metrics = Arc::new(
+        DpEpFleetMetrics::new_with_shared_store(
+            metrics.clone(),
+            world_size,
+            shared_host_store,
+        )
+        .with_router(router.clone()),
+    );
     let shared_offload = shared_host_store.then(|| Arc::new(DpEpSharedOffloadInit::new(world_size)));
 
     let config = Arc::new(config);
@@ -2522,7 +2589,11 @@ fn finalize_dp_ep_rank_shutdown<S: StartupBackend>(
     worker.close_store(&mut shutdown);
     if shutdown.drained {
         let _ = worker.scheduler.release_after_shutdown(&shutdown);
-        fleet_metrics.update(rank, worker.scheduler.stats(), 0);
+        fleet_metrics.publish_shutdown(
+            rank,
+            worker.scheduler.stats(),
+            worker.config.limits.pages as usize,
+        );
     }
     if shutdown.error.is_none() {
         shutdown.error = error;
@@ -3119,7 +3190,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             progress |= service_dp_ep_store(rank, worker, backend, coordinator, fleet_metrics)?;
         }
         if progress || local_steps > 0 {
-            fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
+            fleet_metrics.update_worker(rank, worker, false);
         }
 
         let (summary, proposal, mut cached_prefill_plans) =
@@ -3196,7 +3267,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                 }
                 // Flush Wide-mode gauges and cache counters before re-entering Narrow mode so
                 // idle ranks do not leave stale Wide slot counts in Prometheus metrics.
-                fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
+                fleet_metrics.update_worker(rank, worker, false);
                 sync_scheduler_mode(worker, ExecutionMode::Narrow)?;
                 prefill_wait_waves = 0;
                 prefill_bypass_waves = 0;
@@ -3376,7 +3447,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
         let store_progressed =
             service_dp_ep_store(rank, worker, backend, coordinator, fleet_metrics)?;
         if did_prefill || did_decode || published || store_progressed {
-            fleet_metrics.update(rank, worker.scheduler.stats(), worker.pending.len());
+            fleet_metrics.update_worker(rank, worker, false);
         }
     }
 }
@@ -11723,6 +11794,94 @@ mod tests {
         let snap_idle = metrics.snapshot(true);
         assert_eq!(snap_idle.active, 0);
         assert_eq!(snap_idle.pending, 0);
+    }
+
+    #[test]
+    fn dp4_ep4_fleet_metrics_publishes_live_worker_kv_state_to_dp_router() {
+        let (mut config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        // Use a compact usable page pool (mirroring host-snapshot carved `effective_config`)
+        // so admitting one multi-page request visibly changes free-page ratio and active KV.
+        config.limits.pages = 20;
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let router = Arc::new(DpRouter::with_batch_capacities(
+            4,
+            config.limits.max_active,
+            vec![1, 4],
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4).with_router(router.clone()));
+        let stop = AtomicBool::new(false);
+        let (tx0, rx0) = mpsc::sync_channel(8);
+        let (tx1, rx1) = mpsc::sync_channel(8);
+        let sched0 = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let sched1 = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker0 = new_dp_ep_worker(&config, &frontend, &stop, &metrics, sched0, rx0, 8);
+        let worker1 = new_dp_ep_worker(&config, &frontend, &stop, &metrics, sched1, rx1, 8);
+
+        // Enqueue one admitted active request plus one queued pending request on rank 0.
+        let p_active = plain_prompt(vec![65; 256], 8, None);
+        let p_pending = plain_prompt(vec![66; 128], 8, None);
+        let (_, g_act) = router.reserve_among(&[0], &p_active.tokens);
+        let (_, g_pend) = router.reserve_among(&[0], &p_pending.tokens);
+        let (inc_act, _gen0) = make_incoming(p_active, metrics.clone(), g_act);
+        let (inc_pend, _gen1) = make_incoming(p_pending, metrics.clone(), g_pend);
+        tx0.send(vec![inc_act]).unwrap();
+        assert!(matches!(
+            worker0.admit().unwrap(),
+            std::ops::ControlFlow::Continue(true)
+        ));
+        worker0.pending.push_back(inc_pend);
+        drop(tx1);
+
+        fleet_metrics.update_worker(0, &worker0, false);
+        fleet_metrics.update_worker(1, &worker1, false);
+        let (free0, total0, tokens0) = router.rank_kv_snapshot(0);
+        let (free1, total1, tokens1) = router.rank_kv_snapshot(1);
+        assert_eq!(total0, 20, "denominator must publish usable worker.config.limits.pages");
+        assert_eq!(total1, 20);
+        assert_eq!(free0, worker0.scheduler.stats().free_pages);
+        assert!(free0 < free1, "admitted active request on rank 0 must consume KV pages");
+        assert_eq!(
+            tokens0,
+            256 + 128,
+            "active_kv_tokens must include both active live tokens and queued pending tokens"
+        );
+        assert_eq!(tokens1, 0);
+
+        // Publishing directly into the live `DpRouter` activates KV-pressure steering:
+        // even when rank 0 sits at critical KV headroom and rank 2 is healthy with slightly
+        // higher active load within slack, fresh cold arrivals steer away from rank 0.
+        let seed: Vec<u32> = vec![1, 2, 3, 4];
+        router.record_replicated_prefix(&seed);
+        let mut held = Vec::new();
+        for r in 0..4usize {
+            let extra = if r == 0 { 0 } else { 2 };
+            for _ in 0..extra {
+                let (_, g) = router.reserve_among(&[r], &seed);
+                held.push(g);
+            }
+        }
+        router.update_rank_kv_state(0, 1, 20, 64_000);
+        router.update_rank_kv_state(1, 2, 20, 48_000);
+        router.update_rank_kv_state(2, 18, 20, 0);
+        router.update_rank_kv_state(3, 2, 20, 48_000);
+        let fresh: Vec<u32> = (0u32..512).map(|j| 900_000 + j).collect();
+        let (chosen, guard_fresh) = router.route(&fresh);
+        assert_eq!(chosen, 2, "live router KV state must steer fresh cold arrivals to healthy rank 2");
+        drop(guard_fresh);
+        drop(held);
+
+        // Shutdown publication keeps Prometheus `pending == 0` even when `worker0.pending`
+        // still holds failed entries and resets router `active_kv_tokens` to 0.
+        fleet_metrics.publish_shutdown(0, SchedulerStats::default(), config.limits.pages as usize);
+        let (_, total0_after, tokens0_after) = router.rank_kv_snapshot(0);
+        assert_eq!(total0_after, 20);
+        assert_eq!(tokens0_after, 0);
+        assert_eq!(metrics.snapshot(false).pending, 0);
     }
 
     #[test]
