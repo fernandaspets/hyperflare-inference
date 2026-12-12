@@ -523,6 +523,11 @@ mod guard {
     }
 
     impl DsmlDelimiters {
+        /// Returns the cached immutable delimiter table for `(spaced, use_sentinel)`.
+        ///
+        /// The 4-slot `OnceLock` cache is valid because `Self::new` depends exclusively
+        /// on `(spaced, use_sentinel)` and the fixed static `DSML_SENTINEL` /
+        /// `CONTROL_MARKERS[1]` constants — never on per-request configuration.
         fn get(spaced: bool, use_sentinel: bool) -> &'static Self {
             static SPACED_SENTINEL: OnceLock<DsmlDelimiters> = OnceLock::new();
             static COMPACT_SENTINEL: OnceLock<DsmlDelimiters> = OnceLock::new();
@@ -852,6 +857,11 @@ mod guard {
     }
 
     impl DsmlParameterGuard {
+        #[cfg(test)]
+        pub(super) fn tail_bytes(&self) -> &[u8] {
+            &self.tail
+        }
+
         pub(crate) fn new(
             tok_env: TokEnv,
             vocab_size: usize,
@@ -1194,15 +1204,20 @@ mod guard {
                     if let Some(pos) = find_bytes(&self.tail, super::CONTROL_MARKERS[0].as_bytes())
                     {
                         let after_start = pos + super::CONTROL_MARKERS[0].len();
-                        let after_len = self.tail.len() - after_start;
+                        let after_tail = &self.tail[after_start..];
+                        // `push_tail` caps `self.tail.len()` at `TAIL_LIMIT`; clamp the slice
+                        // to its suffix defensively so a future writer cannot trigger an index panic.
+                        let copy_len = after_tail.len().min(TAIL_LIMIT);
+                        debug_assert_eq!(copy_len, after_tail.len());
                         let mut after_buf = [0u8; TAIL_LIMIT];
-                        after_buf[..after_len].copy_from_slice(&self.tail[after_start..]);
+                        after_buf[..copy_len]
+                            .copy_from_slice(&after_tail[after_tail.len() - copy_len..]);
                         self.in_reasoning = false;
                         self.tail.clear();
-                        if after_len > 0 {
+                        if copy_len > 0 {
                             push_tail_sanitized(
                                 &mut self.tail,
-                                &after_buf[..after_len],
+                                &after_buf[..copy_len],
                                 use_sentinel,
                             );
                         }
@@ -1215,22 +1230,16 @@ mod guard {
             // stack snapshots so non-matching tokens perform zero heap allocations even when
             // `use_sentinel` is false.
             if matches!(self.state, GuardState::OutsideCalls) {
-                let pre_tail_len = self.tail.len();
+                debug_assert!(self.tail.len() <= TAIL_LIMIT);
+                let pre_tail_len = self.tail.len().min(TAIL_LIMIT);
                 let mut pre_tail_buf = [0u8; TAIL_LIMIT];
-                let pre_tail_heap = if pre_tail_len <= TAIL_LIMIT {
-                    pre_tail_buf[..pre_tail_len].copy_from_slice(&self.tail);
-                    None
-                } else {
-                    Some(self.tail.clone())
-                };
-                let pre_utf8_len = self.utf8_buf.len();
+                pre_tail_buf[..pre_tail_len]
+                    .copy_from_slice(&self.tail[self.tail.len() - pre_tail_len..]);
+                debug_assert!(self.utf8_buf.len() <= 8);
+                let pre_utf8_len = self.utf8_buf.len().min(8);
                 let mut pre_utf8_buf = [0u8; 8];
-                let pre_utf8_heap = if pre_utf8_len <= pre_utf8_buf.len() {
-                    pre_utf8_buf[..pre_utf8_len].copy_from_slice(&self.utf8_buf);
-                    None
-                } else {
-                    Some(self.utf8_buf.clone())
-                };
+                pre_utf8_buf[..pre_utf8_len]
+                    .copy_from_slice(&self.utf8_buf[self.utf8_buf.len() - pre_utf8_len..]);
                 if is_dsml_control {
                     self.utf8_buf.clear();
                     push_tail(&mut self.tail, DSML_SENTINEL.as_bytes());
@@ -1249,19 +1258,13 @@ mod guard {
                     self.tail.clear();
                     self.state = GuardState::InCalls;
                     if !rest.is_empty() {
-                        let pre_utf8_slice = pre_utf8_heap
-                            .as_deref()
-                            .unwrap_or(&pre_utf8_buf[..pre_utf8_len]);
+                        let pre_utf8_slice = &pre_utf8_buf[..pre_utf8_len];
                         let decision =
                             self.process_in_calls(&rest, token, true, pre_utf8_slice);
                         if matches!(decision, TmlGuardDecision::MaskSingleStep(_)) {
                             self.state = GuardState::OutsideCalls;
                             self.tail.clear();
-                            self.tail.extend_from_slice(
-                                pre_tail_heap
-                                    .as_deref()
-                                    .unwrap_or(&pre_tail_buf[..pre_tail_len]),
-                            );
+                            self.tail.extend_from_slice(&pre_tail_buf[..pre_tail_len]);
                             self.utf8_buf.clear();
                             self.utf8_buf.extend_from_slice(pre_utf8_slice);
                         }
@@ -2975,9 +2978,11 @@ mod rejection_tests {
         assert_eq!(g.check(id_plain), TmlGuardDecision::Allow);
         assert_eq!(g.check(256), TmlGuardDecision::Allow); // closes reasoning
         assert_eq!(g.check(id_plain), TmlGuardDecision::Allow);
+        assert_eq!(g.tail_bytes(), b"");
         assert_eq!(g.check(id_cjk), TmlGuardDecision::Allow);
         // Literal 0x1e inside plain token must never spoof calls_open, while trailing `<` survives.
         assert_eq!(g.check(id_sentinel_lt), TmlGuardDecision::Allow);
+        assert_eq!(g.tail_bytes(), b"<");
         // Incomplete UTF-8 lead byte `[0xE2]` leaves trailing `<` intact in `tail`, then `257`
         // clears `utf8_buf` and forms `<\x1e`.
         assert_eq!(g.check(0xE2), TmlGuardDecision::Allow);
@@ -2998,20 +3003,22 @@ mod rejection_tests {
             assert_eq!(g.check(id), TmlGuardDecision::Allow);
         }
         assert_eq!(g.check(id_plain), TmlGuardDecision::Allow);
+        assert_eq!(g.tail_bytes(), b"");
         assert_eq!(g.check(id_cjk), TmlGuardDecision::Allow);
         // `<` + incomplete `[0xE2]` + `/` produces `<\u{FFFD}/`, NOT `</`, so `257` + ` parameter>`
         // must NOT close `InParamBody`!
         assert_eq!(g.check(u32::from(b'<')), TmlGuardDecision::Allow);
+        assert_eq!(g.tail_bytes(), b"<");
         assert_eq!(g.check(0xE2), TmlGuardDecision::Allow);
         assert_eq!(g.check(u32::from(b'/')), TmlGuardDecision::Allow);
         assert_eq!(g.check(257), TmlGuardDecision::Allow);
         for id in encode(" parameter>") {
             assert_eq!(g.check(id), TmlGuardDecision::Allow);
         }
-        // Still inside `InParamBody` (`path`), so a literal `<｜DSML｜ parameter name="path"`
-        // followed by 1-token `foo</` + `257` + ` parameter>` must still close cleanly (nested
-        // param depth 1 -> 2 -> 1 -> 0).
+        // Still inside `InParamBody` (`path`), with `0x1e` in `tail` so the sentinel fast path
+        // yields to the full rolling tail; 1-token `foo</` + `257` + ` parameter>` closes cleanly.
         assert_eq!(g.check(id_foo_close), TmlGuardDecision::Allow);
+        assert!(g.tail_bytes().ends_with(b"foo</"));
         assert_eq!(g.check(257), TmlGuardDecision::Allow);
         for id in encode(" parameter>") {
             assert_eq!(g.check(id), TmlGuardDecision::Allow);
@@ -3034,9 +3041,12 @@ mod rejection_tests {
             assert_eq!(g.check(id), TmlGuardDecision::Allow);
         }
         assert_eq!(g.check(id_plain), TmlGuardDecision::Allow);
+        assert_eq!(g.tail_bytes(), b"");
         assert_eq!(g.check(id_cjk), TmlGuardDecision::Allow);
         assert_eq!(g.check(u32::from(b'<')), TmlGuardDecision::Allow);
+        assert_eq!(g.tail_bytes(), b"<");
         assert_eq!(g.check(u32::from(b'/')), TmlGuardDecision::Allow);
+        assert_eq!(g.tail_bytes(), b"</");
         assert_eq!(g.check(257), TmlGuardDecision::Allow);
         for id in encode(" parameter>") {
             assert_eq!(g.check(id), TmlGuardDecision::Allow);
