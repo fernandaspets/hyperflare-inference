@@ -1850,3 +1850,84 @@ fn single_prefill_waits_for_single_starvation_threshold_before_fifo_promotion() 
         "at >= 8 s wait, single-lane prefill must promote the oldest starved prompt"
     );
 }
+
+#[test]
+fn single_prefill_storm_interleaves_srpt_with_periodic_oldest_aged_rescue() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    let mut sched = scheduler(4, 256, 8);
+    sched.prefill_graphs(&[256, 512]).unwrap();
+    sched.terminal_prefill_graphs(&[256, 512]).unwrap();
+    let mut graphs = tests::duration_graphs(4);
+    graphs.push(make_graph(GraphKind::TerminalPrefill, 1, 256, 0));
+    sched.measured_graph_durations(&graphs).unwrap();
+
+    // Admit an older large prompt (240 tokens) followed by a newer short prompt (96 tokens).
+    let mut older_big_spec = spec(240, 4);
+    older_big_spec.prompt = (0..240u32).map(|t| 30_000 + t).collect();
+    let older_big = sched.admit(older_big_spec).unwrap();
+
+    sched.advance_to(500_000_000).unwrap();
+    let mut newer_short_spec = spec(96, 4);
+    newer_short_spec.prompt = (0..96u32).map(|t| 40_000 + t).collect();
+    let newer_short = sched.admit(newer_short_spec).unwrap();
+
+    // Init consumes Fence(1), leaving `submitted = Fence(1)` (1 % 3 != 0 => SRPT wave).
+    let init = sched.plan_rank_local().unwrap();
+    sched.commit(&init, Fence(1)).unwrap();
+    let recs = state_records(&sched, &init, 1);
+    sched.complete(Fence(1), &recs, Default::default()).unwrap();
+
+    // Advance past 8 s so BOTH prompts are aged (`aged_count == 2`).
+    sched.advance_to(10_000_000_000).unwrap();
+    let srpt_pick = sched
+        .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+        .unwrap();
+    assert_eq!(
+        srpt_pick.lanes[0].request, newer_short,
+        "on non-rescue storm waves (submitted % 3 != 0) with >= 2 aged lanes, SRPT must pick shortest completing prompt"
+    );
+
+    // Admit a third request and init it twice? Simpler: check rescue cadence by advancing
+    // `submitted` to a multiple of 3 (Fence(3)) with a third prompt's init/restore.
+    let mut third_spec = spec(180, 4);
+    third_spec.prompt = (0..180u32).map(|t| 50_000 + t).collect();
+    let _third = sched.admit(third_spec).unwrap();
+    let init2 = sched.plan_rank_local().unwrap();
+    sched.commit(&init2, Fence(2)).unwrap();
+    let recs2 = state_records(&sched, &init2, 2);
+    sched.complete(Fence(2), &recs2, Default::default()).unwrap();
+
+    // Now admit a fourth request so init3 moves `submitted` to Fence(3) (3 % 3 == 0 => rescue wave).
+    let mut fourth_spec = spec(160, 4);
+    fourth_spec.prompt = (0..160u32).map(|t| 60_000 + t).collect();
+    let _fourth = sched.admit(fourth_spec).unwrap();
+    let init3 = sched.plan_rank_local().unwrap();
+    sched.commit(&init3, Fence(3)).unwrap();
+    let recs3 = state_records(&sched, &init3, 3);
+    sched.complete(Fence(3), &recs3, Default::default()).unwrap();
+
+    let rescue_pick = sched
+        .plan_single_prefill(GraphKind::TerminalPrefill, 256)
+        .unwrap();
+    assert_eq!(
+        rescue_pick.lanes[0].request, older_big,
+        "on rescue waves (submitted % 3 == 0), oldest aged prompt must be promoted in FIFO order"
+    );
+}

@@ -466,6 +466,7 @@ fn build_wide_proposal(
     let mut proposal = DpEpRankProposal {
         prefill_wait_waves: rank.prefill_wait_waves,
         decode_wait_waves: rank.decode_wait_waves,
+        ready_prefill_lanes: summary.ready_prefill_lanes,
         ..Default::default()
     };
 
@@ -539,8 +540,10 @@ fn build_wide_proposal(
             }
         }
 
-        // Single-lane prefill candidates (cap joiner chunk to 2048 when decoding lanes exist).
-        let joiner_cap = if summary.ready_decode_lanes > 0 {
+        // Single-lane prefill candidates (mirror `dp_ep_runtime::select_wide_prefill_for_class`).
+        let joiner_cap = if summary.ready_decode_lanes > 0
+            && summary.ready_decode_lanes >= summary.ready_prefill_lanes
+        {
             2_048usize
         } else {
             usize::MAX
