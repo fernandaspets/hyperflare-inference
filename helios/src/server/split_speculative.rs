@@ -38,7 +38,7 @@ const INLINE_CAUSAL_LANES_XL: usize = 512;
 /// Inline draft depth stack capacity covering common draft horizons without heap spill.
 const INLINE_CAUSAL_DEPTHS: usize = 7;
 /// Maximum draft depth tracked for online per-depth confidence calibration.
-const MAX_CALIBRATION_DRAFTS: usize = 16;
+pub(crate) const MAX_CALIBRATION_DRAFTS: usize = 16;
 const POP_CAL_DECAY: f64 = 255.0 / 256.0;
 const SLOT_CAL_DECAY: f64 = 31.0 / 32.0;
 const LOCAL_RATE_DECAY: f64 = 63.0 / 64.0;
@@ -346,6 +346,27 @@ fn heap_build(heap: &mut [FrontierEntry], len: usize) {
     }
 }
 
+/// Consecutive identical causal `HeteroSplit` midpoint elections required before Phase-2
+/// staging (`retarget + commit + pack`) moves into Phase-1 GPU shadow.
+const HETERO_PRESTAGE_WARMUP_STREAK: u8 = 3;
+/// Maximum consecutive shadow-prestaged multi-rung `HeteroSplit` waves before forcing one
+/// midpoint election refresh tick.
+const HETERO_PRESTAGE_AUDIT_INTERVAL: u8 = 15;
+/// Coarse bucket width (10 ms) for sibling prefill duration floors so small timing jitter does
+/// not thrash settled `HeteroSplit` pre-staging keys while genuinely different prefill regimes
+/// (e.g., short 50 ms suffix vs 700 ms cold chunk) stay cleanly separated.
+const HETERO_PREFILL_FLOOR_BUCKET_NS: u64 = 10_000_000;
+
+type HeteroPrestageKey = (usize, usize, usize, usize, u64);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HeteroPrestageEntry {
+    packed: usize,
+    streak: u8,
+    prestaged_since_audit: u8,
+    pending_disagreement: bool,
+}
+
 /// Online per-rank causal confidence calibration and filtration-measurable Dinkelbach
 /// verifier selector for two-phase split speculative execution.
 #[derive(Clone, Debug)]
@@ -377,6 +398,9 @@ pub(crate) struct SplitDepthController {
     rung_rates: BTreeMap<(bool, usize, usize, usize, usize), LocalRateEstimate>,
     /// Per-rung exponential refresh backoff shift (`0..=3`).
     rung_backoff: BTreeMap<(bool, usize, usize, usize, usize), u8>,
+    /// Per-`(batch, width, drafts, verify_budget, prefill_floor_bucket)` settled multi-rung
+    /// `HeteroSplit` Phase-2 pre-staging state, audited retrospectively after every Phase 1.
+    hetero_prestage: BTreeMap<HeteroPrestageKey, HeteroPrestageEntry>,
 }
 
 impl Default for SplitDepthController {
@@ -397,6 +421,7 @@ impl Default for SplitDepthController {
             rung_last_step: BTreeMap::new(),
             rung_rates: BTreeMap::new(),
             rung_backoff: BTreeMap::new(),
+            hetero_prestage: BTreeMap::new(),
         }
     }
 }
@@ -1384,6 +1409,135 @@ impl SplitDepthController {
         candidates[u]
     }
 
+    fn hetero_prestage_key(
+        ladder: &SplitLadder,
+        verify_budget: usize,
+        prefill_floor_ns: Option<u64>,
+    ) -> HeteroPrestageKey {
+        let floor_bucket = prefill_floor_ns.map_or(0, |ns| {
+            (ns / HETERO_PREFILL_FLOOR_BUCKET_NS).saturating_add(1)
+        });
+        (
+            ladder.batch_capacity,
+            ladder.token_capacity,
+            ladder.draft_tokens,
+            verify_budget,
+            floor_bucket,
+        )
+    }
+
+    /// Predicts a coverage-safe `HeteroSplit` Phase-2 verifier before Phase 1 finishes so
+    /// unmasked ranks can overlap `retarget_split_verify + commit + pack` inside Phase-1 GPU
+    /// shadow. Returns `Some((entry, needs_retrospective_audit))`:
+    /// - Single eligible rung or host ceiling-capped waves return `(candidates[0], false)` —
+    ///   provably identical to [`Self::choose_hetero_verify_entry_causal`].
+    /// - Multi-rung waves return `(entry, true)` once the causal midpoint selector has settled on
+    ///   `entry` for [`HETERO_PRESTAGE_WARMUP_STREAK`] consecutive waves under the same
+    ///   `(batch, width, drafts, verify_budget, prefill_floor_bucket)`, bounded by periodic
+    ///   midpoint refresh every [`HETERO_PRESTAGE_AUDIT_INTERVAL`] waves and immediate 1-wave
+    ///   fallback upon any retrospective causal disagreement.
+    pub(crate) fn predict_hetero_prestage<'a>(
+        &mut self,
+        ladder: &'a SplitLadder,
+        live_lanes: usize,
+        total_ceiling: usize,
+        verify_budget: usize,
+        prefill_floor_ns: Option<u64>,
+    ) -> Option<(&'a SplitVerifyEntry, bool)> {
+        if live_lanes == 0 || ladder.verifiers.is_empty() {
+            return None;
+        }
+        let mut eligible = ladder.verifiers.iter().filter(|entry| {
+            entry.packed_token_capacity >= live_lanes
+                && entry.packed_token_capacity <= verify_budget
+        });
+        let first = eligible.next()?;
+        let second = eligible.next();
+        if second.is_none() || total_ceiling <= first.packed_token_capacity {
+            return Some((first, false));
+        }
+        let key = Self::hetero_prestage_key(ladder, verify_budget, prefill_floor_ns);
+        let state = self.hetero_prestage.get_mut(&key)?;
+        if state.pending_disagreement || state.streak < HETERO_PRESTAGE_WARMUP_STREAK {
+            return None;
+        }
+        if state.prestaged_since_audit >= HETERO_PRESTAGE_AUDIT_INTERVAL {
+            state.prestaged_since_audit = 0;
+            return None;
+        }
+        let target_packed = state.packed;
+        let chosen = ladder
+            .verifiers
+            .iter()
+            .filter(|entry| {
+                entry.packed_token_capacity >= live_lanes
+                    && entry.packed_token_capacity <= verify_budget
+            })
+            .take(MAX_DP_EP_SPLIT_RUNGS)
+            .find(|entry| entry.packed_token_capacity == target_packed)?;
+        state.prestaged_since_audit = state.prestaged_since_audit.saturating_add(1);
+        Some((chosen, true))
+    }
+
+    /// Records a causal midpoint `HeteroSplit` verifier election to warm up or maintain settled
+    /// multi-rung shadow pre-staging.
+    pub(crate) fn observe_hetero_midpoint(
+        &mut self,
+        ladder: &SplitLadder,
+        verify_budget: usize,
+        prefill_floor_ns: Option<u64>,
+        chosen_packed: usize,
+    ) {
+        let key = Self::hetero_prestage_key(ladder, verify_budget, prefill_floor_ns);
+        let state = self.hetero_prestage.entry(key).or_default();
+        state.pending_disagreement = false;
+        state.prestaged_since_audit = 0;
+        if state.packed == chosen_packed {
+            state.streak = state
+                .streak
+                .saturating_add(1)
+                .min(HETERO_PRESTAGE_WARMUP_STREAK);
+        } else {
+            state.packed = chosen_packed;
+            state.streak = 1;
+        }
+    }
+
+    /// Retrospectively audits a shadow-prestaged multi-rung `HeteroSplit` wave against Phase 1's
+    /// actual `proposal_confidence` on the exact same causal makespan basis as
+    /// [`Self::choose_hetero_verify_entry_causal`]. Any disagreement immediately resets stability
+    /// so the next wave re-elects at the midpoint (1-wave drift recovery). Returns `true` when
+    /// the retrospective causal choice agreed with `chosen_packed`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_hetero_prestage_retrospective(
+        &mut self,
+        ladder: &SplitLadder,
+        lanes: &[SplitLaneInput<'_>],
+        verify_budget: usize,
+        prefill_floor_ns: Option<u64>,
+        prefill_wave_ns: Option<u64>,
+        chosen_packed: usize,
+        verify_wave_duration_for: impl Fn(&SplitVerifyEntry) -> Option<u64>,
+    ) -> bool {
+        let retro = self.choose_hetero_verify_entry_causal(
+            ladder,
+            lanes,
+            verify_budget,
+            prefill_wave_ns,
+            verify_wave_duration_for,
+        );
+        if retro.packed_token_capacity != chosen_packed {
+            let key = Self::hetero_prestage_key(ladder, verify_budget, prefill_floor_ns);
+            if let Some(state) = self.hetero_prestage.get_mut(&key) {
+                state.pending_disagreement = true;
+                state.streak = 0;
+                state.prestaged_since_audit = 0;
+            }
+            return false;
+        }
+        true
+    }
+
     /// Folds one completed split round's wall timing, emitted tokens, and verified per-lane
     /// acceptance outcomes into online confidence calibration and local timing estimates.
     #[allow(clippy::too_many_arguments)]
@@ -2179,6 +2333,7 @@ impl PackedGrammarScratch {
         if self.slot_to_job.len() < admissions.len() {
             self.slot_to_job.resize(admissions.len(), None);
         }
+        self.slot_to_job.fill(None);
         let mut job_meta: Vec<(usize, usize, usize, usize, &[i32], Option<&[i32]>)> = Vec::new();
         let mut total_words = 0usize;
         for (row, lane) in step.lanes.iter().enumerate() {
@@ -5289,6 +5444,378 @@ mod tests {
                 let entry = active_rows.iter().find(|r| r.row == single_row).unwrap();
                 assert_eq!(entry.mask.len(), layout.mask_words);
             }
+        }
+    }
+
+    #[test]
+    fn packed_grammar_scratch_build_active_clears_stale_slot_map_after_error() {
+        let layout = PackedGrammarLayout {
+            batch_capacity: 4,
+            width: 8,
+            draft_depth: 7,
+            mask_words: 2,
+        };
+        let make_adm = |slot: u32, generation: u64, mask: Vec<i32>| {
+            Some(Admission {
+                handle: RequestHandle { slot, generation },
+                sampling: SamplingParameters::default(),
+                core_parameters: Default::default(),
+                max_new_tokens: 32,
+                prompt: vec![1],
+                data: PromptData {
+                    positions: vec![[0; 3]],
+                    vision_token_indices: vec![-1],
+                    ..Default::default()
+                },
+                grammar: AdmissionGrammar::Masked(mask),
+                ignore_eos: false,
+                prompt_logprobs: false,
+            })
+        };
+        let admissions = vec![
+            make_adm(0, 1, vec![0x5555_5555, 0x3333_3333]),
+            make_adm(1, 2, vec![0x0f0f_0f0f, 0x00ff_00ff]),
+            None,
+            None,
+        ];
+        let step_two = ScheduledStep {
+            kind: crate::execution::GraphKind::Speculative,
+            batch_capacity: 4,
+            token_capacity: 8,
+            draft_tokens: 7,
+            packed_token_capacity: 16,
+            mixed: None,
+            lanes: vec![
+                ScheduledLane {
+                    request: RequestHandle {
+                        slot: 0,
+                        generation: 1,
+                    },
+                    start_position: 0,
+                    tokens: 4,
+                },
+                ScheduledLane {
+                    request: RequestHandle {
+                        slot: 1,
+                        generation: 2,
+                    },
+                    start_position: 0,
+                    tokens: 4,
+                },
+            ],
+            requires_feedback: true,
+        };
+        let mut scratch = PackedGrammarScratch::default();
+        // Only 1 draft row for 2 lanes forces an early Err after slot 0 has been written into
+        // `slot_to_job`.
+        let err = scratch.build_active(
+            layout,
+            &step_two,
+            &[vec![1; 7]],
+            &admissions,
+            std::iter::empty(),
+        );
+        assert!(err.is_err());
+
+        // Subsequent valid call with ONLY slot 1 must not observe stale slot 0 in `slot_to_job`.
+        let step_one = ScheduledStep {
+            lanes: vec![ScheduledLane {
+                request: RequestHandle {
+                    slot: 1,
+                    generation: 2,
+                },
+                start_position: 0,
+                tokens: 1,
+            }],
+            ..step_two
+        };
+        scratch
+            .build_active(
+                layout,
+                &step_one,
+                &[vec![1; 7]],
+                &admissions,
+                [(0usize, None), (1usize, None)],
+            )
+            .unwrap();
+        let rows = scratch.borrow_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].row, 0);
+        assert_eq!(rows[0].mask, &[0x0f0f_0f0f, 0x00ff_00ff]);
+    }
+
+    #[test]
+    fn predict_hetero_prestage_single_and_ceiling_cap_matches_causal_selector() {
+        let ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                SplitVerifyEntry {
+                    graph_index: 1,
+                    packed_token_capacity: 128,
+                    binds_packed_grammar_mask: false,
+                },
+                SplitVerifyEntry {
+                    graph_index: 2,
+                    packed_token_capacity: 256,
+                    binds_packed_grammar_mask: false,
+                },
+                SplitVerifyEntry {
+                    graph_index: 3,
+                    packed_token_capacity: 512,
+                    binds_packed_grammar_mask: false,
+                },
+            ],
+        };
+        let mut ctrl = SplitDepthController::default();
+        let conf = [0.95f32; 7];
+        let duration_for = |e: &SplitVerifyEntry| Some(match e.packed_token_capacity {
+            128 => 50_000_000,
+            256 => 90_000_000,
+            _ => 180_000_000,
+        });
+
+        // 1. Single eligible rung (`verify_budget = 128`, `live = 64`).
+        let lanes_single: Vec<SplitLaneInput<'_>> = (0..64)
+            .map(|s| SplitLaneInput {
+                slot: s,
+                generation: 1,
+                ceiling: 8,
+                confidence: &conf,
+            })
+            .collect();
+        let (pre, needs_audit) = ctrl
+            .predict_hetero_prestage(&ladder, 64, 64 * 8, 128, Some(200_000_000))
+            .expect("single eligible rung must prestage immediately");
+        assert!(!needs_audit);
+        let causal = ctrl.choose_hetero_verify_entry_causal(
+            &ladder,
+            &lanes_single,
+            128,
+            Some(200_000_000),
+            duration_for,
+        );
+        assert_eq!(pre.graph_index, causal.graph_index);
+        assert_eq!(pre.packed_token_capacity, causal.packed_token_capacity);
+
+        // 2. Host ceiling-capped wave (`total_ceiling = 128 <= first rung 128`, multi-rung budget 512).
+        let lanes_capped: Vec<SplitLaneInput<'_>> = (0..64)
+            .map(|s| SplitLaneInput {
+                slot: s,
+                generation: 1,
+                ceiling: 2,
+                confidence: &conf,
+            })
+            .collect();
+        let (pre_cap, needs_audit_cap) = ctrl
+            .predict_hetero_prestage(&ladder, 64, 128, 512, Some(200_000_000))
+            .expect("ceiling-capped wave must prestage immediately");
+        assert!(!needs_audit_cap);
+        let causal_cap = ctrl.choose_hetero_verify_entry_causal(
+            &ladder,
+            &lanes_capped,
+            512,
+            Some(200_000_000),
+            duration_for,
+        );
+        assert_eq!(pre_cap.graph_index, causal_cap.graph_index);
+        assert_eq!(pre_cap.packed_token_capacity, causal_cap.packed_token_capacity);
+    }
+
+    #[test]
+    fn remaining_one_ceiling_lane_contributes_zero_delta_e_and_steals_no_verify_budget() {
+        let ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 16,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                SplitVerifyEntry {
+                    graph_index: 1,
+                    packed_token_capacity: 16,
+                    binds_packed_grammar_mask: false,
+                },
+                SplitVerifyEntry {
+                    graph_index: 2,
+                    packed_token_capacity: 32,
+                    binds_packed_grammar_mask: false,
+                },
+                SplitVerifyEntry {
+                    graph_index: 3,
+                    packed_token_capacity: 64,
+                    binds_packed_grammar_mask: false,
+                },
+            ],
+        };
+        let ctrl = SplitDepthController::default();
+        let high_conf = [0.99f32; 7];
+        // All 16 lanes have remaining == 1 (ceiling == 1): even with high raw confidence or empty
+        // confidence, delta_e across wider rungs must be strictly 0 and selector must pick P=16.
+        let lanes_with_conf: Vec<SplitLaneInput<'_>> = (0..16)
+            .map(|s| SplitLaneInput {
+                slot: s,
+                generation: 1,
+                ceiling: 1,
+                confidence: &high_conf,
+            })
+            .collect();
+        let lanes_empty_conf: Vec<SplitLaneInput<'_>> = (0..16)
+            .map(|s| SplitLaneInput {
+                slot: s,
+                generation: 1,
+                ceiling: 1,
+                confidence: &[],
+            })
+            .collect();
+        let (exp_a, de_a) = ctrl.causal_rung_matrix(&lanes_with_conf, &[16, 32, 64]);
+        let (exp_b, de_b) = ctrl.causal_rung_matrix(&lanes_empty_conf, &[16, 32, 64]);
+        assert_eq!(exp_a[..3], [16.0, 16.0, 16.0]);
+        assert_eq!(exp_b[..3], [16.0, 16.0, 16.0]);
+        assert!(de_a.iter().all(|&d| d.abs() < 1e-12));
+        assert!(de_b.iter().all(|&d| d.abs() < 1e-12));
+        let chosen = ctrl.choose_hetero_verify_entry_causal(
+            &ladder,
+            &lanes_empty_conf,
+            64,
+            Some(500_000_000),
+            |e| Some(e.packed_token_capacity as u64 * 1_000_000),
+        );
+        assert_eq!(chosen.packed_token_capacity, 16);
+    }
+
+    #[test]
+    fn hetero_split_prestage_offcard_ab_c256_to_c2048_with_regime_shifts() {
+        // 120-wave off-card A/B across C256..C2048 multi-rung HeteroSplit ladders with a mid-run
+        // confidence regime collapse at wave 60 (high -> low confidence behind a short sibling
+        // prefill): measures shadow pre-stage hit rate vs legacy 0% multi-rung pre-staging and
+        // verifies 1-wave regime drift recovery.
+        for &(label, batch, packeds) in &[
+            ("C256-b64", 64usize, [128usize, 256, 384, 512]),
+            ("C512-b128", 128, [256, 512, 768, 1024]),
+            ("C1024-b256", 256, [512, 768, 1024, 1536]),
+            ("C2048-b512", 512, [768, 1024, 1536, 2048]),
+        ] {
+            let ladder = SplitLadder {
+                is_narrow: false,
+                batch_capacity: batch,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: 0,
+                verifiers: packeds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &p)| SplitVerifyEntry {
+                        graph_index: i + 1,
+                        packed_token_capacity: p,
+                        binds_packed_grammar_mask: false,
+                    })
+                    .collect(),
+            };
+            let verify_budget = packeds[3];
+            let prefill_floor_ns = Some(140_000_000u64);
+            let prop_ns = 35_000_000u64;
+            let prefill_wave_ns = Some(prop_ns + 140_000_000u64);
+            let duration_for = |e: &SplitVerifyEntry| {
+                let frac = e.packed_token_capacity as f64 / batch as f64;
+                Some((prop_ns as f64 + 60_000_000.0 * frac) as u64)
+            };
+            let high_conf = [0.92f32, 0.88, 0.84, 0.78, 0.72, 0.65, 0.58];
+            let low_conf = [0.18f32, 0.12, 0.08, 0.05, 0.04, 0.03, 0.02];
+
+            let mut ctrl = SplitDepthController::default();
+            let mut shadow_prestaged = 0usize;
+            let mut midpoint_elected = 0usize;
+            let mut regime_fallbacks = 0usize;
+            let mut recovered_wave = None;
+            let mut expected_low_packed = None;
+
+            for wave in 0..120usize {
+                let conf = if wave < 60 { &high_conf } else { &low_conf };
+                let lanes: Vec<SplitLaneInput<'_>> = (0..batch)
+                    .map(|s| SplitLaneInput {
+                        slot: s,
+                        generation: 1,
+                        ceiling: 8,
+                        confidence: conf,
+                    })
+                    .collect();
+                if wave == 60 {
+                    expected_low_packed = Some(
+                        ctrl.choose_hetero_verify_entry_causal(
+                            &ladder,
+                            &lanes,
+                            verify_budget,
+                            prefill_wave_ns,
+                            duration_for,
+                        )
+                        .packed_token_capacity,
+                    );
+                }
+                if let Some((entry, needs_audit)) = ctrl.predict_hetero_prestage(
+                    &ladder,
+                    batch,
+                    batch * 8,
+                    verify_budget,
+                    prefill_floor_ns,
+                ) {
+                    assert!(needs_audit, "[{label}] multi-rung prestage must audit");
+                    let packed = entry.packed_token_capacity;
+                    shadow_prestaged += 1;
+                    if !ctrl.observe_hetero_prestage_retrospective(
+                        &ladder,
+                        &lanes,
+                        verify_budget,
+                        prefill_floor_ns,
+                        prefill_wave_ns,
+                        packed,
+                        duration_for,
+                    ) {
+                        regime_fallbacks += 1;
+                    }
+                } else {
+                    midpoint_elected += 1;
+                    let chosen = ctrl.choose_hetero_verify_entry_causal(
+                        &ladder,
+                        &lanes,
+                        verify_budget,
+                        prefill_wave_ns,
+                        duration_for,
+                    );
+                    let chosen_packed = chosen.packed_token_capacity;
+                    if wave >= 60
+                        && recovered_wave.is_none()
+                        && Some(chosen_packed) == expected_low_packed
+                    {
+                        recovered_wave = Some(wave);
+                    }
+                    ctrl.observe_hetero_midpoint(
+                        &ladder,
+                        verify_budget,
+                        prefill_floor_ns,
+                        chosen_packed,
+                    );
+                }
+            }
+            let pct = shadow_prestaged as f64 * 100.0 / 120.0;
+            eprintln!(
+                "Flare HeteroSplit Prestage A/B [{label}]: legacy_shadow=0/120 (0.0%) -> settled_shadow={shadow_prestaged}/120 ({pct:.1}%), midpoint={midpoint_elected}, regime_fallbacks={regime_fallbacks}, recovered_wave={recovered_wave:?}"
+            );
+            assert!(
+                shadow_prestaged >= 100,
+                "[{label}] expected >=100/120 shadow-prestaged multi-rung HeteroSplit waves, got {shadow_prestaged}"
+            );
+            assert!(
+                regime_fallbacks <= 1,
+                "[{label}] expected at most 1 regime fallback across wave-60 shift, got {regime_fallbacks}"
+            );
+            assert!(
+                recovered_wave.is_some_and(|w| w <= 61),
+                "[{label}] expected 1-wave recovery at wave 60 or 61, got {recovered_wave:?}"
+            );
         }
     }
 }

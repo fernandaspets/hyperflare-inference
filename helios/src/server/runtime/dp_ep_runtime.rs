@@ -4523,9 +4523,11 @@ fn execute_hetero_split_wave<B: RankBackend>(
                 )?;
 
                 // When this rank has no active grammar mask and Phase 2's verifier is already
-                // uniquely determined under `verify_budget` (single eligible rung or host
-                // ceiling cap), pre-stage Phase 2 (`retarget` + `commit` + `pack`) in the shadow
-                // of Phase-1 GPU execution — exact mirror of `prestage_hetero_phase2`.
+                // uniquely determined (single eligible rung / host ceiling cap) or settled across
+                // consecutive causal midpoint elections (`predict_hetero_prestage`), pre-stage
+                // Phase 2 (`retarget` + `commit` + `pack`) in the shadow of Phase-1 GPU execution
+                // — exact mirror of `prestage_hetero_phase2` — and audit multi-rung predictions
+                // retrospectively right after Phase 1 completes.
                 let has_constrained_lane = plan.lanes.iter().any(|lane| {
                     worker
                         .admissions
@@ -4533,26 +4535,62 @@ fn execute_hetero_split_wave<B: RankBackend>(
                         .and_then(Option::as_ref)
                         .is_some_and(|admission| admission.grammar.mask().is_some())
                 });
-                let total_ceiling: usize = plan.lanes.iter().map(|lane| lane.tokens).sum();
+                let prefill_floor_ns = coordinator.hetero_split_prefill_floor_ns();
+                let split_ladder_opt = worker.split_catalog.ladder(
+                    false,
+                    batch_capacity,
+                    token_capacity,
+                    draft_tokens,
+                );
+                let max_lane_ceiling = draft_tokens
+                    .min(super::super::split_speculative::MAX_CALIBRATION_DRAFTS)
+                    .saturating_add(1);
+                let total_ceiling: usize = plan
+                    .lanes
+                    .iter()
+                    .map(|lane| lane.tokens.clamp(1, max_lane_ceiling))
+                    .sum();
                 let pre_chosen = if !has_constrained_lane {
-                    let mut eligible = ladder.verifiers.iter().copied().filter(|entry| {
-                        entry.packed_token_capacity >= plan.lanes.len()
-                            && entry.packed_token_capacity <= verify_budget
-                    });
-                    match (eligible.next(), eligible.next()) {
-                        (Some(first), None) => Some(first),
-                        (Some(first), Some(_))
-                            if total_ceiling <= first.packed_token_capacity =>
-                        {
-                            Some(first)
+                    if let Some(split_ladder) = split_ladder_opt {
+                        worker
+                            .split_depth
+                            .predict_hetero_prestage(
+                                split_ladder,
+                                plan.lanes.len(),
+                                total_ceiling,
+                                verify_budget,
+                                prefill_floor_ns,
+                            )
+                            .map(|(entry, needs_audit)| {
+                                (
+                                    DpEpVerifyEntry {
+                                        graph_index: entry.graph_index,
+                                        packed_token_capacity: entry.packed_token_capacity,
+                                        binds_packed_grammar_mask: entry.binds_packed_grammar_mask,
+                                    },
+                                    needs_audit,
+                                )
+                            })
+                    } else {
+                        let mut eligible = ladder.verifiers.iter().copied().filter(|entry| {
+                            entry.packed_token_capacity >= plan.lanes.len()
+                                && entry.packed_token_capacity <= verify_budget
+                        });
+                        match (eligible.next(), eligible.next()) {
+                            (Some(first), None) => Some((first, false)),
+                            (Some(first), Some(_))
+                                if total_ceiling <= first.packed_token_capacity =>
+                            {
+                                Some((first, false))
+                            }
+                            _ => None,
                         }
-                        _ => None,
                     }
                 } else {
                     None
                 };
 
-                if let Some(agreed) = pre_chosen {
+                if let Some((agreed, needs_retro_audit)) = pre_chosen {
                     let shadow_staged = (|| -> Result<(ScheduledPlan, Fence, bool, bool)> {
                         let verify_plan = worker.scheduler.retarget_split_verify(
                             &plan,
@@ -4607,6 +4645,41 @@ fn execute_hetero_split_wave<B: RankBackend>(
                         .proposal_confidence
                         .clone()
                         .ok_or("DP-EP hetero-split proposal completion lacks proposal_confidence")?;
+                    if needs_retro_audit && let Some(split_ladder) = split_ladder_opt {
+                        let prop_ns = prop_completion
+                            .timing
+                            .gpu_ns
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .max()
+                            .filter(|&ns| ns > 0)
+                            .unwrap_or(prop_completion.timing.wall_ns);
+                        let prefill_wave_ns =
+                            prefill_floor_ns.map(|ns| prop_ns.saturating_add(ns));
+                        let lane_inputs = build_split_lane_inputs(&plan, &confidence);
+                        let scheduler = &worker.scheduler;
+                        worker.split_depth.observe_hetero_prestage_retrospective(
+                            split_ladder,
+                            &lane_inputs,
+                            verify_budget,
+                            prefill_floor_ns,
+                            prefill_wave_ns,
+                            agreed.packed_token_capacity,
+                            |candidate| {
+                                coordinator
+                                    .graph_duration_ns(candidate.graph_index)
+                                    .or_else(|| {
+                                        scheduler.speculative_duration_ns(
+                                            batch_capacity,
+                                            token_capacity,
+                                            draft_tokens,
+                                            candidate.packed_token_capacity,
+                                        )
+                                    })
+                            },
+                        );
+                    }
                     return Ok(Some(PreStagedHeteroSplitVerify {
                         verify_plan,
                         verify_fence,
@@ -4635,12 +4708,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     .clone()
                     .ok_or("DP-EP hetero-split proposal completion lacks proposal_confidence")?;
                 let lane_inputs = build_split_lane_inputs(&plan, &confidence);
-                let chosen = if let Some(split_ladder) = worker.split_catalog.ladder(
-                    false,
-                    batch_capacity,
-                    token_capacity,
-                    draft_tokens,
-                ) {
+                let chosen = if let Some(split_ladder) = split_ladder_opt {
                     // Maximize calibrated causal expected emitted tokens per total `HeteroSplit`
                     // wave makespan `max(T_prop + T_verify(v), T_prop + T_sibling_prefill)`:
                     // rungs hidden behind long sibling prefills upgrade freely, while rungs
@@ -4655,8 +4723,7 @@ fn execute_hetero_split_wave<B: RankBackend>(
                         .max()
                         .filter(|&ns| ns > 0)
                         .unwrap_or(prop_completion.timing.wall_ns);
-                    let prefill_wave_ns = coordinator
-                        .hetero_split_prefill_floor_ns()
+                    let prefill_wave_ns = prefill_floor_ns
                         .map(|prefill_ns| prop_ns.saturating_add(prefill_ns));
                     let entry = worker.split_depth.choose_hetero_verify_entry_causal(
                         split_ladder,
@@ -4679,6 +4746,14 @@ fn execute_hetero_split_wave<B: RankBackend>(
                     if entry.packed_token_capacity >= plan.lanes.len()
                         && entry.packed_token_capacity <= verify_budget
                     {
+                        if !has_constrained_lane {
+                            worker.split_depth.observe_hetero_midpoint(
+                                split_ladder,
+                                verify_budget,
+                                prefill_floor_ns,
+                                entry.packed_token_capacity,
+                            );
+                        }
                         DpEpVerifyEntry {
                             graph_index: entry.graph_index,
                             packed_token_capacity: entry.packed_token_capacity,
@@ -5004,8 +5079,14 @@ fn build_split_lane_inputs<'a>(
         .iter()
         .enumerate()
         .map(|(row, lane)| {
-            let raw_conf = confidence.get(row).map(Vec::as_slice).unwrap_or(&[]);
-            let conf = &raw_conf[..raw_conf.len().min(plan.draft_tokens)];
+            // Stop/remaining-1 lanes (`lane.tokens <= 1`) can emit at most 1 token and have zero
+            // usable drafts; omit confidence so they never scan or steal verify budget.
+            let conf = if lane.tokens <= 1 {
+                &[]
+            } else {
+                let raw_conf = confidence.get(row).map(Vec::as_slice).unwrap_or(&[]);
+                &raw_conf[..raw_conf.len().min(plan.draft_tokens)]
+            };
             SplitLaneInput {
                 slot: lane.request.slot as usize,
                 generation: lane.request.generation as i64,
@@ -5501,6 +5582,22 @@ fn execute_chained_split_speculative_wave<B: RankBackend>(
                     return Ok(false);
                 };
                 validate_sampling_admissions(&plan, &worker.admissions)?;
+                // Lock the `pre_wave_split_chain_state` invariant at runtime: every lane planned
+                // into a chained split wave must be in `Decode` phase with no active grammar mask.
+                for lane in &plan.lanes {
+                    let phase = worker.scheduler.request(lane.request)?.phase;
+                    let has_mask = worker
+                        .admissions
+                        .get(lane.request.slot as usize)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|admission| admission.grammar.mask().is_some());
+                    if phase != crate::scheduler::RequestPhase::Decode || has_mask {
+                        return Err(
+                            "chained split speculative wave encountered non-decode or masked lane"
+                                .into(),
+                        );
+                    }
+                }
                 worker.scheduler.prepare_step_pages(&mut plan)?;
                 let verify_plan = worker.scheduler.retarget_split_verify(
                     &plan,
@@ -14686,6 +14783,7 @@ mod tests {
                 streams.push(stream);
             }
             coordinator.wake_all();
+            let readiness_deadline = Instant::now() + std::time::Duration::from_secs(10);
             let prefill_start = loop {
                 let waves = fabric.observed_waves.lock().unwrap();
                 let has_decode = waves.iter().any(|wave| {
@@ -14697,6 +14795,17 @@ mod tests {
                     break waves.len();
                 }
                 drop(waves);
+                if stop.load(Ordering::Acquire) || Instant::now() >= readiness_deadline {
+                    stop.store(true, Ordering::Release);
+                    drop(senders);
+                    coordinator.wake_all();
+                    for handle in threads {
+                        let _ = handle.join();
+                    }
+                    panic!(
+                        "timed out waiting for live packed-verify1x8-* decode wave before injecting rank-0 prefills"
+                    );
+                }
                 thread::yield_now();
             };
             let rank0_batch: Vec<Incoming> = (0..6u32)
@@ -19625,5 +19734,90 @@ mod tests {
             .unwrap()
             .set_grammar(crate::model::AdmissionGrammar::Masked(vec![0x55; mask_words]));
         assert_eq!(pre_wave_split_chain_state(&worker), (true, 1));
+
+        // Reset slot 0 to Disabled while slot 1 remains Masked in Prefill, and verify
+        // `plan_speculative_shape` plans strictly Decode-phase unmasked lanes matching
+        // `pre_wave_split_chain_state == (false, 1)`.
+        worker.admissions[slot0.slot as usize]
+            .as_mut()
+            .unwrap()
+            .set_grammar(crate::model::AdmissionGrammar::Disabled);
+        assert_eq!(pre_wave_split_chain_state(&worker), (false, 1));
+        let spec_plan = worker
+            .scheduler
+            .plan_speculative_shape(1, 8, 7, 8)
+            .expect("unmasked Decode slot0 must plan into speculative shape");
+        assert_eq!(spec_plan.lanes.len(), 1);
+        assert_eq!(spec_plan.lanes[0].request, slot0);
+        assert_eq!(
+            worker.scheduler.request(spec_plan.lanes[0].request).unwrap().phase,
+            crate::scheduler::RequestPhase::Decode
+        );
+        assert!(
+            worker.admissions[spec_plan.lanes[0].request.slot as usize]
+                .as_ref()
+                .unwrap()
+                .grammar
+                .mask()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dp4_ep4_split_chain_single_candidate_chains_from_wave_one_end_to_end() {
+        let (mut config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+        // Keep only `P=32` on the Wide `b4` split ladder so `resolve_single_candidate_plan`
+        // immediately resolves the unique covering rung on wave 1 without 3-wave warmup.
+        manifest.graphs.retain(|g| {
+            g.name != "packed-verify4x8-drafts7-tokens8"
+                && g.name != "packed-verify4x8-drafts7-tokens16"
+        });
+        config
+            .contract
+            .graphs
+            .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let fabric = Arc::new(MockEpFabric::new(4, 1024));
+        fabric.set_confidence_override(Some(0.95));
+        let (coordinator, split_chain, _router, dual_ingress, metrics, stop, senders, threads) =
+            spawn_dual_mode_cluster_with_chain(config, manifest, frontend, fabric.clone(), Vec::new());
+
+        // Enqueue 12 unmasked requests (3 lanes/rank -> Wide b4 single-verifier `[P=32]`).
+        let mut streams = Vec::new();
+        for i in 0..12u32 {
+            let prompt: Vec<u32> = (0..12).map(|k| 65 + i * 7 + (k % 8)).collect();
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt, 49, None), metrics.clone());
+            dual_ingress.try_enqueue(vec![inc]).unwrap();
+            streams.push(s);
+        }
+        coordinator.wake_all();
+
+        for s in streams {
+            let (toks, _, reason, _) = drain_generation(s);
+            assert_eq!(reason, "length");
+            assert_eq!(toks.len(), 49);
+        }
+
+        let (midpoint_waves, chained_waves, fallbacks) = split_chain.stats();
+        assert_eq!(
+            midpoint_waves, 0,
+            "single covering verifier rung must chain from wave 1 without warmup midpoints"
+        );
+        assert!(
+            chained_waves >= 3,
+            "expected wave-1+ single-candidate chaining across b4 decode waves, got {chained_waves}"
+        );
+        assert_eq!(fallbacks, 0);
+
+        stop.store(true, Ordering::Release);
+        drop(senders);
+        coordinator.wake_all();
+        for handle in threads {
+            handle.join().unwrap().unwrap();
+        }
     }
 }
