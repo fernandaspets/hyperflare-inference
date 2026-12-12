@@ -190,11 +190,32 @@ pub fn candidate(platform: &str, tensor_parallel: u32, at: SystemTime) -> Option
 }
 
 /// Entry name when attention and experts each span the full rank group (`ranks >= 2`).
-pub fn dp_ep_candidate(platform: Option<&str>, ranks: u32, at: SystemTime) -> Option<String> {
+///
+/// When `fleet_concurrency` is provided, appends `-c<fleet>` (for example
+/// `gb202-dp4ep4-c512-202612090830` or `gb202-dp4ep4-c1024-202612090830`) so distinct
+/// prepared fleet widths remain distinguishable in cache listings and pruning.
+pub fn dp_ep_fleet_candidate(
+    platform: Option<&str>,
+    ranks: u32,
+    fleet_concurrency: Option<u64>,
+    at: SystemTime,
+) -> Option<String> {
+    if ranks < 2 || fleet_concurrency == Some(0) {
+        return None;
+    }
     let platform = platform
         .filter(|p| PLATFORMS.contains(p))
         .unwrap_or("unknown-device");
-    (ranks >= 2).then(|| format!("{platform}-dp{ranks}ep{ranks}-{}", utc_timestamp(at)))
+    let ts = utc_timestamp(at);
+    match fleet_concurrency {
+        Some(fleet) => Some(format!("{platform}-dp{ranks}ep{ranks}-c{fleet}-{ts}")),
+        None => Some(format!("{platform}-dp{ranks}ep{ranks}-{ts}")),
+    }
+}
+
+/// Entry name when attention and experts each span the full rank group (`ranks >= 2`).
+pub fn dp_ep_candidate(platform: Option<&str>, ranks: u32, at: SystemTime) -> Option<String> {
+    dp_ep_fleet_candidate(platform, ranks, None, at)
 }
 
 /// Compatibility label for cores that lack an authenticated device identity.
@@ -251,11 +272,13 @@ pub fn collision(base: &str, ordinal: u32) -> Option<String> {
 
 /// Parsed components of a timestamped cache entry name.
 ///
-/// Matches tensor-parallel sizes (including unions) and single DP/EP layouts,
-/// followed by a UTC timestamp and optional numeric collision ordinal.
+/// Matches tensor-parallel sizes (including unions) and single DP/EP layouts
+/// (with an optional `-c<fleet>` concurrency width), followed by a UTC
+/// timestamp and optional numeric collision ordinal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedVersion<'a> {
-    /// Platform and layout, for example `gb202-tp1+tp2` or `gb202-dp4ep4`.
+    /// Platform and layout, for example `gb202-tp1+tp2`, `gb202-dp4ep4`, or
+    /// `gb202-dp4ep4-c512`.
     pub build: &'a str,
     /// UTC minute-resolution timestamp (`YYYYMMDDHHMM`).
     pub timestamp: &'a str,
@@ -303,23 +326,33 @@ pub fn parse_version(version: &str) -> Option<ParsedVersion<'_>> {
 }
 
 fn is_valid_build(build: &str) -> bool {
-    let Some((platform, deployments)) = build.rsplit_once('-') else {
+    let valid_u64 = |digits: &str, min: u64| {
+        !digits.is_empty()
+            && !digits.starts_with('0')
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && digits.parse::<u64>().is_ok_and(|value| value >= min)
+    };
+    let (base_build, has_fleet) = match build.rsplit_once("-c") {
+        Some((prefix, fleet)) if valid_u64(fleet, 1) => (prefix, true),
+        _ => (build, false),
+    };
+    let Some((platform, deployments)) = base_build.rsplit_once('-') else {
         return false;
     };
     if platform.is_empty() || deployments.is_empty() {
         return false;
     }
-    let valid_size = |size: &str, min: u32| {
-        !size.starts_with('0')
-            && size.bytes().all(|byte| byte.is_ascii_digit())
-            && size.parse::<u32>().is_ok_and(|value| value >= min)
-    };
     if let Some((dp, ep)) = deployments.strip_prefix("dp").and_then(|s| s.split_once("ep")) {
-        return dp == ep && valid_size(dp, 2);
+        return dp == ep
+            && valid_u64(dp, 2)
+            && dp.parse::<u32>().is_ok_and(|value| value >= 2);
+    }
+    if has_fleet {
+        return false;
     }
     deployments
         .split('+')
-        .all(|segment| segment.strip_prefix("tp").is_some_and(|s| valid_size(s, 1)))
+        .all(|segment| segment.strip_prefix("tp").is_some_and(|s| valid_u64(s, 1) && s.parse::<u32>().is_ok()))
 }
 
 /// Howard Hinnant's civil-from-days algorithm, for UTC fields only.
@@ -469,6 +502,20 @@ mod tests {
         assert!(dp_ep_candidate(Some("gb202"), 0, at).is_none());
         assert!(dp_ep_candidate(Some("gb202"), 1, at).is_none());
         assert!(dp_ep_candidate(None, 1, at).is_none());
+        assert_eq!(
+            dp_ep_fleet_candidate(Some("gb202"), 4, Some(512), at).as_deref(),
+            Some("gb202-dp4ep4-c512-202610170923")
+        );
+        assert_eq!(
+            dp_ep_fleet_candidate(None, 4, Some(1024), at).as_deref(),
+            Some("unknown-device-dp4ep4-c1024-202610170923")
+        );
+        assert_eq!(
+            dp_ep_fleet_candidate(Some("gb202"), 4, None, at).as_deref(),
+            Some("gb202-dp4ep4-202610170923")
+        );
+        assert!(dp_ep_fleet_candidate(Some("gb202"), 1, Some(64), at).is_none());
+        assert!(dp_ep_fleet_candidate(Some("gb202"), 4, Some(0), at).is_none());
     }
 
     #[test]
@@ -514,6 +561,12 @@ mod tests {
         let dp_ep = parse_version("unknown-device-dp4ep4-202610170923-2").unwrap();
         assert_eq!(dp_ep.build, "unknown-device-dp4ep4");
         assert_eq!(dp_ep.order(), ("202610170923", 2));
+        let dp_ep_fleet = parse_version("gb202-dp4ep4-c512-202612090830").unwrap();
+        assert_eq!(dp_ep_fleet.build, "gb202-dp4ep4-c512");
+        assert_eq!(dp_ep_fleet.order(), ("202612090830", 1));
+        let dp_ep_fleet_coll = parse_version("unknown-device-dp4ep4-c1024-202612090830-2").unwrap();
+        assert_eq!(dp_ep_fleet_coll.build, "unknown-device-dp4ep4-c1024");
+        assert_eq!(dp_ep_fleet_coll.order(), ("202612090830", 2));
 
         for invalid in [
             "custom-core",
@@ -526,9 +579,14 @@ mod tests {
             "gb202-dp4ep-202611282212",
             "gb202-dp0ep0-202611282212",
             "gb202-dp1ep1-202611282212",
+            "gb202-dp1ep1-c64-202611282212",
             "unknown-device-dp1ep1-202611282212",
             "gb202-dp04ep04-202611282212",
             "gb202-dp4ep2-202611282212",
+            "gb202-dp4ep4-c0-202611282212",
+            "gb202-dp4ep4-c0512-202611282212",
+            "gb202-tp4-c256-202611282212",
+            "-dp4ep4-c512-202611282212",
             "-tp1-202611282212",
             "my-tp-experiment-202611282212",
             "gb10-tp1-202611282212-1",

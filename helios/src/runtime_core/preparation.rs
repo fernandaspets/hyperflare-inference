@@ -440,6 +440,40 @@ pub fn parallelism_from_preparation(
     Ok(contract)
 }
 
+/// Fleet concurrency (`per_rank * world_size`) declared by a DP-EP preparation manifest.
+///
+/// Returns `Ok(None)` when `preparation` or its `max_concurrency` parameter is absent so older
+/// manifests without a recorded concurrency continue to use bare `<platform>-dp<N>ep<N>` cache
+/// labels. Fails closed on malformed, non-positive, wrong-scope, duplicated, or overflowing values.
+pub fn dp_ep_fleet_concurrency_from_preparation(
+    preparation: Option<&wire::PreparationManifest>,
+    world_size: u32,
+) -> Result<Option<u64>> {
+    use wire::preparation_value::Value as Kind;
+    if world_size < 2 {
+        return Err(invalid("dp_ep fleet concurrency requires at least two ranks"));
+    }
+    let Some(manifest) = preparation else {
+        return Ok(None);
+    };
+    let Some(param) = find_deployment_parameter(manifest, "max_concurrency")? else {
+        return Ok(None);
+    };
+    let per_rank = match param.value.as_ref().and_then(|v| v.value.as_ref()) {
+        Some(Kind::IntValue(v)) if *v > 0 => *v as u64,
+        Some(Kind::UintValue(v)) if *v > 0 => *v,
+        _ => {
+            return Err(invalid(
+                "preparation parameter max_concurrency must be a positive integer",
+            ));
+        }
+    };
+    per_rank
+        .checked_mul(u64::from(world_size))
+        .map(Some)
+        .ok_or_else(|| invalid("dp_ep fleet concurrency overflows u64"))
+}
+
 fn same_provenance(a: &wire::PreparationManifest, b: &wire::PreparationManifest) -> bool {
     a.recipe == b.recipe
         && a.checkpoint_repository == b.checkpoint_repository
@@ -1683,5 +1717,100 @@ mod tests {
             "dp_ep_narrow_unknown": 32,
         }));
         assert!(unknown_json.is_err());
+    }
+
+    #[test]
+    fn dp_ep_fleet_concurrency_from_preparation_scales_and_fails_closed() {
+        let param = |key: &str, scope: i32, value: wire::preparation_value::Value| {
+            wire::PreparationParameter {
+                key: key.into(),
+                scope,
+                value: Some(wire::PreparationValue { value: Some(value) }),
+            }
+        };
+        let dep = wire::PreparationParameterScope::Deployment as i32;
+        let prep = |params: Vec<wire::PreparationParameter>| wire::PreparationManifest {
+            version: PREPARATION_MANIFEST_VERSION,
+            parameters: params,
+            ..Default::default()
+        };
+
+        assert_eq!(dp_ep_fleet_concurrency_from_preparation(None, 4).unwrap(), None);
+        assert_eq!(
+            dp_ep_fleet_concurrency_from_preparation(Some(&prep(vec![])), 4).unwrap(),
+            None
+        );
+
+        let c512 = prep(vec![param(
+            "max_concurrency",
+            dep,
+            wire::preparation_value::Value::IntValue(128),
+        )]);
+        assert_eq!(
+            dp_ep_fleet_concurrency_from_preparation(Some(&c512), 4).unwrap(),
+            Some(512)
+        );
+
+        let c1024 = prep(vec![param(
+            "max_concurrency",
+            dep,
+            wire::preparation_value::Value::UintValue(256),
+        )]);
+        assert_eq!(
+            dp_ep_fleet_concurrency_from_preparation(Some(&c1024), 4).unwrap(),
+            Some(1024)
+        );
+
+        // Single-rank, zero/negative, wrong type, wrong scope, duplicate, and overflow all fail closed.
+        assert!(dp_ep_fleet_concurrency_from_preparation(Some(&c512), 1).is_err());
+        for bad in [
+            prep(vec![param(
+                "max_concurrency",
+                dep,
+                wire::preparation_value::Value::IntValue(0),
+            )]),
+            prep(vec![param(
+                "max_concurrency",
+                dep,
+                wire::preparation_value::Value::IntValue(-4),
+            )]),
+            prep(vec![param(
+                "max_concurrency",
+                dep,
+                wire::preparation_value::Value::UintValue(0),
+            )]),
+            prep(vec![param(
+                "max_concurrency",
+                dep,
+                wire::preparation_value::Value::StringValue("128".into()),
+            )]),
+            prep(vec![param(
+                "max_concurrency",
+                wire::PreparationParameterScope::Unspecified as i32,
+                wire::preparation_value::Value::IntValue(128),
+            )]),
+            prep(vec![
+                param(
+                    "max_concurrency",
+                    dep,
+                    wire::preparation_value::Value::IntValue(128),
+                ),
+                param(
+                    "max_concurrency",
+                    dep,
+                    wire::preparation_value::Value::IntValue(128),
+                ),
+            ]),
+            prep(vec![param(
+                "max_concurrency",
+                dep,
+                wire::preparation_value::Value::UintValue(u64::MAX),
+            )]),
+        ] {
+            assert!(
+                dp_ep_fleet_concurrency_from_preparation(Some(&bad), 4).is_err(),
+                "expected error for malformed max_concurrency manifest"
+            );
+        }
     }
 }
