@@ -32,6 +32,9 @@ const INLINE_CAUSAL_LANES: usize = 128;
 /// Wider inline lane stack capacity covering C1024 fleets (`129..=256` lanes/rank) without
 /// heap allocation or falling out of precomputed calibration factors.
 const INLINE_CAUSAL_LANES_WIDE: usize = 256;
+/// Ultra-wide inline lane stack capacity covering C2048 fleets (`257..=512` lanes/rank,
+/// matching `REQUEST_LANES`) without per-round midpoint heap allocations (~90 KiB stack frame).
+const INLINE_CAUSAL_LANES_XL: usize = 512;
 /// Inline draft depth stack capacity covering common draft horizons without heap spill.
 const INLINE_CAUSAL_DEPTHS: usize = 7;
 /// Maximum draft depth tracked for online per-depth confidence calibration.
@@ -648,6 +651,12 @@ impl SplitDepthController {
                 packeds,
                 min_lookahead_packed,
             )
+        } else if lanes.len() <= INLINE_CAUSAL_LANES_XL {
+            self.causal_rung_matrix_inline::<INLINE_CAUSAL_LANES_XL>(
+                lanes,
+                packeds,
+                min_lookahead_packed,
+            )
         } else {
             self.causal_rung_matrix_inline::<0>(lanes, packeds, min_lookahead_packed)
         }
@@ -707,8 +716,8 @@ impl SplitDepthController {
         };
         // Precompute per-lane blended calibration factors once for depths `0..INLINE_CAUSAL_DEPTHS`
         // so both the real frontier and every rung's lookahead heap avoid repeated slot lookups
-        // and `f64` divisions inside the inner pop loops (stack-allocated up to 256 lanes/rank,
-        // heap-backed above 256).
+        // and `f64` divisions inside the inner pop loops (stack-allocated up to 512 lanes/rank,
+        // heap-backed above 512).
         let mut cal_stack = [[1.0f64; INLINE_CAUSAL_DEPTHS]; INLINE];
         let mut cal_heap: Vec<[f64; INLINE_CAUSAL_DEPTHS]> = Vec::new();
         let cal_table: &mut [[f64; INLINE_CAUSAL_DEPTHS]] = if lane_count <= INLINE {
@@ -4032,6 +4041,61 @@ mod tests {
 
         let packeds = [384usize, 512, 768, 1024, 1536, 2048];
         for lane_count in [129usize, 256, 300] {
+            let lanes: Vec<SplitLaneInput<'_>> = (0..lane_count)
+                .map(|i| SplitLaneInput {
+                    slot: i,
+                    generation: 1,
+                    ceiling: 8,
+                    confidence: &seed_confs[i],
+                })
+                .collect();
+            let via_dispatch = ctrl.causal_rung_matrix_with_floor(&lanes, &packeds, lane_count * 2);
+            let via_heap = ctrl.causal_rung_matrix_inline::<0>(&lanes, &packeds, lane_count * 2);
+            assert_eq!(
+                via_dispatch.0.map(f64::to_bits),
+                via_heap.0.map(f64::to_bits),
+                "expected_at mismatch at lane_count={lane_count}"
+            );
+            assert_eq!(
+                via_dispatch.1.map(f64::to_bits),
+                via_heap.1.map(f64::to_bits),
+                "delta_e mismatch at lane_count={lane_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn causal_rung_matrix_c2048_512_inline_and_overflow_match_zero_inline_bit_for_bit() {
+        let mut ctrl = SplitDepthController::default();
+        let mut seed_confs = Vec::with_capacity(520);
+        for slot in 0..520usize {
+            let conf = [
+                0.93 - ((slot % 17) as f32) * 0.03,
+                0.86 - ((slot % 13) as f32) * 0.04,
+                0.79 - ((slot % 11) as f32) * 0.04,
+                0.71 - ((slot % 9) as f32) * 0.05,
+                0.63 - ((slot % 7) as f32) * 0.05,
+                0.56 - ((slot % 5) as f32) * 0.06,
+                0.49 - ((slot % 5) as f32) * 0.05,
+            ];
+            seed_confs.push(conf);
+        }
+        let seed_outcomes: Vec<SplitLaneOutcome<'_>> = (0..512usize)
+            .map(|slot| SplitLaneOutcome {
+                slot,
+                generation: 1,
+                offered: 7,
+                accepted: slot % 8,
+                confidence: &seed_confs[slot],
+                survival: None,
+            })
+            .collect();
+        for _ in 0..4 {
+            ctrl.observe_round(false, 512, 8, 7, 2048, 400_000, true, 1600, &seed_outcomes);
+        }
+
+        let packeds = [768usize, 1024, 1536, 2048, 3072, 4096];
+        for lane_count in [257usize, 512, 520] {
             let lanes: Vec<SplitLaneInput<'_>> = (0..lane_count)
                 .map(|i| SplitLaneInput {
                     slot: i,
