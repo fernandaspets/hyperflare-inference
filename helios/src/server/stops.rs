@@ -8,7 +8,8 @@ use crate::{AdmissionError, Error, Result};
 
 pub(super) struct TokenStops {
     sequences: Vec<Vec<u32>>,
-    /// Single-token stop IDs (`seq.len() == 1`) checked in O(1) without touching `held`.
+    /// Single-token stop IDs (`seq.len() == 1`) checked via a bounded linear scan
+    /// (<= 16 sequences) without touching `held`.
     single_tokens: Vec<u32>,
     /// First token ID of every multi-token stop sequence (`seq.len() >= 2`) so unbuffered
     /// non-prefix tokens bypass `held` push/drain and suffix scans.
@@ -130,8 +131,8 @@ struct StringStops {
     /// 256-bit bitmap of every byte that terminates a proper non-empty char-boundary prefix
     /// of any stop string.
     prefix_last_bytes: [u64; 4],
-    /// Maximum byte length of any proper non-empty prefix across `strings`.
-    max_prefix_len: usize,
+    /// Whether any stop string has a proper non-empty char-boundary prefix.
+    has_prefixes: bool,
     held: String,
     matched: Option<String>,
 }
@@ -140,7 +141,7 @@ impl StringStops {
         validate_strings(&strings, false)?;
         let mut first_bytes = [0u64; 4];
         let mut prefix_last_bytes = [0u64; 4];
-        let mut max_prefix_len = 0usize;
+        let mut has_prefixes = false;
         for stop in &strings {
             if let Some(&first) = stop.as_bytes().first() {
                 set_byte_bit(&mut first_bytes, first);
@@ -148,14 +149,14 @@ impl StringStops {
             let bytes = stop.as_bytes();
             for (len, _) in stop.char_indices().skip(1) {
                 set_byte_bit(&mut prefix_last_bytes, bytes[len - 1]);
-                max_prefix_len = max_prefix_len.max(len);
+                has_prefixes = true;
             }
         }
         Ok(Self {
             strings,
             first_bytes,
             prefix_last_bytes,
-            max_prefix_len,
+            has_prefixes,
             held: String::new(),
             matched: None,
         })
@@ -199,7 +200,7 @@ impl StringStops {
             self.matched = Some(self.strings[matched].clone());
             return (at, true);
         }
-        let retain = if self.max_prefix_len == 0
+        let retain = if !self.has_prefixes
             || !self
                 .held
                 .as_bytes()
@@ -805,6 +806,137 @@ pub(super) mod string_tests {
             assert_eq!(fast_out, ref_out, "visible mismatch for set={set:?}");
             assert_eq!(fast_hit, ref_hit, "hit mismatch for set={set:?}");
             assert_eq!(fast.matched, ref_matched, "matched mismatch for set={set:?}");
+        }
+    }
+
+    #[test]
+    fn text_stops_accept_text_fast_path_matches_span_path_with_pending_entries() {
+        use crate::execution::TokenLogprobs;
+        use crate::output::Piece;
+        use crate::server::token_spans::ReturnedLogprob;
+
+        fn accept_text_span_path(
+            ts: &mut TextStops<'_>,
+            text: String,
+            finish: bool,
+        ) -> (Vec<Piece>, bool) {
+            let (visible_len, matched) = ts.stops.push_len(&text);
+            ts.visible_bytes += visible_len;
+            if !text.is_empty() {
+                ts.spans.push_back(Span {
+                    tokens: std::mem::take(&mut ts.pending_tokens),
+                    entries: std::mem::take(&mut ts.pending_entries),
+                    text,
+                });
+            }
+            if finish && !matched {
+                ts.visible_bytes += ts.stops.finish_len();
+            }
+            let mut pieces = Vec::new();
+            while ts
+                .spans
+                .front()
+                .is_some_and(|span| span.text.len() <= ts.visible_bytes)
+            {
+                let span = ts.spans.pop_front().unwrap();
+                ts.visible_bytes -= span.text.len();
+                pieces.extend(span.entries.into_iter().map(|(_, entry)| Piece::Logprob(entry)));
+                pieces.extend(span.tokens.into_iter().map(Piece::Token));
+                pieces.push(Piece::Text(span.text));
+            }
+            if matched {
+                if let Some(span) = ts.spans.front() {
+                    let mut discarded = false;
+                    for (start, entry) in &span.entries {
+                        if *start < ts.visible_bytes || (entry.silent && !discarded) {
+                            pieces.push(Piece::Logprob(entry.clone()));
+                        } else {
+                            discarded = true;
+                        }
+                    }
+                    if ts.visible_bytes != 0 {
+                        pieces.push(Piece::Text(span.text[..ts.visible_bytes].to_owned()));
+                    }
+                }
+                ts.visible_bytes = 0;
+                ts.pending_tokens.clear();
+                ts.pending_entries.clear();
+                ts.spans.clear();
+            }
+            (pieces, matched)
+        }
+
+        let frontend = frontend();
+        let mk_entry = |tok: u32, start: usize, silent: bool| ReturnedLogprob {
+            value: TokenLogprobs {
+                token: tok,
+                logprob: -0.5,
+                top: vec![(tok, -0.5)],
+            },
+            start,
+            text_offset: start,
+            silent,
+        };
+
+        let scripts: &[(&[&str], &[(&[u32], &[(usize, u32, bool)], &str, bool)])] = &[
+            // Exercises fast path with queued pending_entries + pending_tokens, empty chunks,
+            // partial prefix hold, flush, and finish.
+            (
+                &["END", "café", "\nUser:"],
+                &[
+                    (&[10], &[(0, 10, false)], "hello ", false),
+                    (&[11], &[(0, 11, true)], "", false),
+                    (&[12], &[(0, 12, false)], "world", false),
+                    (&[13], &[(0, 13, false)], "E", false),
+                    (&[14], &[(0, 14, false)], "x", false),
+                    (&[15], &[(0, 15, false)], "caf", false),
+                    (&[], &[], "", true),
+                ],
+            ),
+            // Exercises fast path -> partial hold -> match with logprob clipping.
+            (
+                &["END", "STOP"],
+                &[
+                    (&[1, 2], &[(0, 1, true), (0, 2, false)], "alpha ", false),
+                    (&[3], &[(0, 3, false)], "EN", false),
+                    (&[4], &[(0, 4, false)], "D!", false),
+                    (&[5], &[(0, 5, false)], "after", false),
+                ],
+            ),
+            // Exercises clean fast path terminating directly on finish=true.
+            (
+                &["ZZZ"],
+                &[
+                    (&[7], &[(0, 7, false)], "clean", false),
+                    (&[8], &[(0, 8, false)], " tail", true),
+                ],
+            ),
+        ];
+
+        for (case_idx, &(stops, steps)) in scripts.iter().enumerate() {
+            let stop_vec: Vec<String> = stops.iter().map(|s| (*s).to_owned()).collect();
+            let mut fast = TextStops::new(&frontend, stop_vec.clone()).unwrap();
+            let mut slow = TextStops::new(&frontend, stop_vec).unwrap();
+            for (step_idx, &(toks, entries, text, finish)) in steps.iter().enumerate() {
+                fast.pending_tokens.extend_from_slice(toks);
+                slow.pending_tokens.extend_from_slice(toks);
+                for &(start, tok, silent) in entries {
+                    fast.pending_entries.push((start, mk_entry(tok, start, silent)));
+                    slow.pending_entries.push((start, mk_entry(tok, start, silent)));
+                }
+                let fast_out = fast.accept_text(text.to_owned(), finish);
+                let slow_out = accept_text_span_path(&mut slow, text.to_owned(), finish);
+                assert_eq!(
+                    fast_out, slow_out,
+                    "accept_text output mismatch case={case_idx} step={step_idx}"
+                );
+                assert_eq!(fast.visible_bytes, slow.visible_bytes);
+                assert_eq!(fast.stops.held, slow.stops.held);
+                assert_eq!(fast.stops.matched, slow.stops.matched);
+                assert_eq!(fast.spans.len(), slow.spans.len());
+                assert_eq!(fast.pending_tokens, slow.pending_tokens);
+                assert_eq!(fast.pending_entries, slow.pending_entries);
+            }
         }
     }
 
