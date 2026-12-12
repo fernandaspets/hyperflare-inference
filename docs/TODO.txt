@@ -100,6 +100,13 @@
     latency measurements; measure GPU replay, queueing, and host planning separately.
     See scheduling-runtime-design.md#funded-timing-refresh.
 
+[ ] Wire `helios/src/scheduler/cost/cache.rs` (`save_cost_profile_atomic` and
+    `load_cost_profile_fail_open`) into Helios server startup/shutdown and
+    `flare-cli` (`--cost-cache-path`), persisting both Wide and Narrow DP-EP
+    catalogs keyed by package digest, world size, device architecture, power-cap
+    bucket, and catalog tag. Close when startup restore, clean-shutdown save,
+    and Wave-1 restart parity are verified end-to-end.
+
 [ ] Extend the two-frame submission window to nonterminal prefill with
     device-owned continuation positions and fenced cache reservations.
 

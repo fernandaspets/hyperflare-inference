@@ -4,16 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! DeepInfer-style persisted hardware step-curve cache for [`ActionCosts`] and
+//! Persisted hardware step-curve cache storage for [`ActionCosts`] and
 //! [`PrefillCostModel`].
 //!
-//! Eliminates Wave-1 cold-start unmeasured `Snapshot` / `Prefill` checkpoint
-//! skips and early-wave `HeteroSplit` / `Prefill` duration blind spots across
-//! restarts by atomically persisting learned graph step curves keyed by
+//! Provides atomic text persistence (`HELIOS_COST_CACHE_V1`) keyed by
 //! `(package_digest, world_size, device_arch, power_cap_bucket_w, catalog_tag)`
-//! with a `blake2b-256` payload checksum, wall-clock TTL, and strict fail-open
-//! loading (zero behavior change when disabled, absent, mismatched, expired, or
-//! corrupted).
+//! with a `blake2b-256` payload checksum, wall-clock TTL, and fail-open loading
+//! (zero state mutation when absent, mismatched, expired, or corrupted).
+//!
+//! Current scope: this module implements the serialization, validation, and
+//! [`ActionCosts`] / [`super::super::RequestScheduler`] / `SchedulerCatalog`
+//! save/load primitives. Server startup loading, shutdown persistence, and CLI
+//! cache-path wiring are not yet connected and are tracked in `docs/TODO.txt`.
 
 #![allow(dead_code)]
 
@@ -31,12 +33,12 @@ use super::{
 use crate::{Result, execution::GraphKind};
 
 /// Wire-format header identifying schema v1.
-pub(super) const COST_CACHE_MAGIC_V1: &str = "HELIOS_COST_CACHE_V1";
+pub(crate) const COST_CACHE_MAGIC_V1: &str = "HELIOS_COST_CACHE_V1";
 /// Default wall-clock TTL for persisted hardware step curves (7 days).
-pub(super) const DEFAULT_COST_CACHE_TTL_S: u64 = 7 * 24 * 60 * 60;
+pub(crate) const DEFAULT_COST_CACHE_TTL_S: u64 = 7 * 24 * 60 * 60;
 /// Maximum tolerated forward clock skew between file `saved_at_unix_s` and load wall clock.
-pub(super) const MAX_FUTURE_CLOCK_SKEW_S: u64 = 300;
-/// Hard ceiling on cache file size to bound fail-open reads on corrupt files.
+pub(crate) const MAX_FUTURE_CLOCK_SKEW_S: u64 = 300;
+/// Hard ceiling on cache file size enforced on both save and fail-open read.
 const MAX_CACHE_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Power-cap quantization granularity (watts): smooths minor NVML +/-2 W jitter
 /// while strictly separating distinct operating envelopes (e.g. 240 W vs 450 W).
@@ -45,7 +47,7 @@ const POWER_CAP_BUCKET_STEP_W: u32 = 10;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Round a positive GPU power cap in watts to the nearest `10 W` bucket (`0` stays `0`).
-pub(super) fn quantize_power_cap_w(watts: u32) -> u32 {
+pub(crate) fn quantize_power_cap_w(watts: u32) -> u32 {
     if watts == 0 {
         return 0;
     }
@@ -55,7 +57,7 @@ pub(super) fn quantize_power_cap_w(watts: u32) -> u32 {
 /// Hardware & package identity that must match exactly before persisted step
 /// curves are applied on startup.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct CostCurveFingerprint {
+pub(crate) struct CostCurveFingerprint {
     /// Compiled engine package / graph-catalog digest.
     pub package_digest: String,
     /// Tensor / DP-EP world size (`1`, `4`, `8`, ...).
@@ -69,7 +71,7 @@ pub(super) struct CostCurveFingerprint {
 }
 
 impl CostCurveFingerprint {
-    pub(super) fn new(
+    pub(crate) fn new(
         package_digest: impl Into<String>,
         world_size: u32,
         device_arch: impl Into<String>,
@@ -86,7 +88,7 @@ impl CostCurveFingerprint {
     }
 
     /// Deterministic filesystem-safe filename derived from the fingerprint.
-    pub(super) fn cache_file_name(&self) -> String {
+    pub(crate) fn cache_file_name(&self) -> String {
         let mut hasher = Blake2b::<U32>::new();
         hasher.update(COST_CACHE_MAGIC_V1.as_bytes());
         hasher.update(b"\0");
@@ -108,29 +110,29 @@ impl CostCurveFingerprint {
         format!("cost-curves-{hex}.helios-cache")
     }
 
-    pub(super) fn default_cache_path(&self, cache_dir: &Path) -> PathBuf {
+    pub(crate) fn default_cache_path(&self, cache_dir: &Path) -> PathBuf {
         cache_dir.join(self.cache_file_name())
     }
 }
 
-/// How restored entries' `observed_at_ns` timestamps are initialized relative to
-/// the scheduler's current monotonic clock.
+/// How restored entries' freshness state is initialized relative to the
+/// scheduler's current monotonic clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CostCurveRestoreFreshness {
+pub(crate) enum CostCurveRestoreFreshness {
     /// Mark restored entries fresh at `now_ns`, enabling borrowed deep-context
     /// slopes immediately on Wave 1 and blending new live GPU samples smoothly
     /// into the restored 9-sample median window.
     Fresh,
-    /// Mark restored entries aged past `ttl_ns` so Wave-1 `Snapshot` / `Prefill`
-    /// / `Decode` durations are immediately available while `stale_keys()` still
-    /// queues background verification probes whose first live sample replaces
-    /// the seeded window.
+    /// Mark restored entries stale (including at `now_ns == 0`) so Wave-1
+    /// `Snapshot` / `Prefill` / `Decode` durations are immediately available
+    /// while `stale_keys()` queues background verification probes whose first
+    /// live sample replaces the seeded window and restores freshness.
     StaleRefresh,
 }
 
 /// Fail-open restore policy controlling TTL, freshness, and overwrite behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CostCurveCachePolicy {
+pub(crate) struct CostCurveCachePolicy {
     pub ttl_s: u64,
     pub max_future_skew_s: u64,
     pub freshness: CostCurveRestoreFreshness,
@@ -154,7 +156,7 @@ impl Default for CostCurveCachePolicy {
 /// representation of `u` and `h` so `PrefillCostModel::fit` reproduces the exact
 /// `PrefillPredictor` after restart).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct CachedPrefillSample {
+pub(crate) struct CachedPrefillSample {
     pub nanos: u64,
     pub u: f64,
     pub h: f64,
@@ -162,14 +164,14 @@ pub(super) struct CachedPrefillSample {
 
 /// Serialized [`PrefillCostModel`] buckets for one solo-prefill or mixed graph.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct CachedPrefillModel {
+pub(crate) struct CachedPrefillModel {
     pub zero_fill: Vec<CachedPrefillSample>,
     pub strata: [Vec<CachedPrefillSample>; PREFILL_STRATA],
 }
 
 /// One measured graph curve captured from [`ActionCosts`].
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct CachedCostEntry {
+pub(crate) struct CachedCostEntry {
     pub key: Key,
     pub nanos: u64,
     pub replay_samples: Vec<u64>,
@@ -178,7 +180,7 @@ pub(super) struct CachedCostEntry {
 
 /// Complete serializable snapshot of measured step curves for one catalog.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct CostCurveSnapshot {
+pub(crate) struct CostCurveSnapshot {
     pub fingerprint: CostCurveFingerprint,
     pub saved_at_unix_s: u64,
     pub entries: Vec<CachedCostEntry>,
@@ -186,14 +188,14 @@ pub(super) struct CostCurveSnapshot {
 
 /// Outcome of an atomic disk save.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CostCurveSaveSummary {
+pub(crate) struct CostCurveSaveSummary {
     pub entries_written: usize,
     pub bytes_written: usize,
 }
 
 /// Reason a fail-open disk load ignored a cache file without modifying `ActionCosts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CostCurveSkipReason {
+pub(crate) enum CostCurveSkipReason {
     Missing,
     IoError,
     TooLarge,
@@ -208,7 +210,7 @@ pub(super) enum CostCurveSkipReason {
 
 /// Result of applying a [`CostCurveSnapshot`] or loading from disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CostCurveLoadOutcome {
+pub(crate) enum CostCurveLoadOutcome {
     Applied {
         applied_entries: usize,
         skipped_existing_entries: usize,
@@ -218,7 +220,7 @@ pub(super) enum CostCurveLoadOutcome {
 }
 
 impl CostCurveLoadOutcome {
-    pub(super) fn applied_entries(self) -> usize {
+    pub(crate) fn applied_entries(self) -> usize {
         match self {
             Self::Applied {
                 applied_entries, ..
@@ -264,12 +266,11 @@ fn str_to_kind(s: &str) -> Option<GraphKind> {
 fn escape_field(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
-        match b {
-            b'%' | b'\n' | b'\r' | b'=' => {
-                use std::fmt::Write as _;
-                let _ = write!(&mut out, "%{b:02X}");
-            }
-            _ => out.push(b as char),
+        if b < 0x20 || b >= 0x7f || matches!(b, b'%' | b'\n' | b'\r' | b'=') {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        } else {
+            out.push(b as char);
         }
     }
     out
@@ -629,10 +630,18 @@ impl CostCurveSnapshot {
         })
     }
 
-    /// Atomically persist the encoded snapshot (`tmp` + `sync_all` + `rename`).
-    pub(super) fn write_atomic(&self, path: &Path) -> Result<CostCurveSaveSummary> {
+    /// Atomically persist the encoded snapshot (`tmp` + `sync_all` + replace).
+    pub(crate) fn write_atomic(&self, path: &Path) -> Result<CostCurveSaveSummary> {
         let encoded = self.encode_text();
         let bytes = encoded.as_bytes();
+        if bytes.len() > MAX_CACHE_FILE_BYTES {
+            return Err(format!(
+                "encoded cost-cache size {} exceeds limit {}",
+                bytes.len(),
+                MAX_CACHE_FILE_BYTES
+            )
+            .into());
+        }
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -652,7 +661,7 @@ impl CostCurveSnapshot {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("writing cost-cache temp {}: {err}", tmp_path.display()).into());
         }
-        if let Err(err) = fs::rename(&tmp_path, path) {
+        if let Err(err) = replace_file_atomic(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("renaming cost-cache into {}: {err}", path.display()).into());
         }
@@ -663,7 +672,7 @@ impl CostCurveSnapshot {
     }
 
     /// Fail-open read and verification of a persisted snapshot on disk.
-    pub(super) fn read_fail_open(path: &Path) -> std::result::Result<Self, CostCurveSkipReason> {
+    pub(crate) fn read_fail_open(path: &Path) -> std::result::Result<Self, CostCurveSkipReason> {
         let meta = match fs::metadata(path) {
             Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -679,6 +688,24 @@ impl CostCurveSnapshot {
         }
         let raw = fs::read_to_string(path).map_err(|_| CostCurveSkipReason::Corrupt)?;
         Self::decode_text(&raw)
+    }
+}
+
+fn replace_file_atomic(tmp_path: &Path, dst_path: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, dst_path)
+    }
+    #[cfg(windows)]
+    {
+        match fs::rename(tmp_path, dst_path) {
+            Ok(()) => Ok(()),
+            Err(_) if dst_path.exists() => {
+                fs::remove_file(dst_path)?;
+                fs::rename(tmp_path, dst_path)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -743,7 +770,7 @@ fn restore_prefill_model(
 
 impl ActionCosts {
     /// Export every measured (`nanos > 0`) graph curve in deterministic order.
-    pub(super) fn export_cost_profile(
+    pub(crate) fn export_cost_profile(
         &self,
         fingerprint: CostCurveFingerprint,
         saved_at_unix_s: u64,
@@ -781,7 +808,7 @@ impl ActionCosts {
     /// `self`, rebuilding all derived tables (`measured_*_count`,
     /// `packed_round_durations`, `prefill_context_slopes`, `mixed_context_slopes`,
     /// `min_decode_floor_ns`, and generation counters).
-    pub(super) fn import_cost_profile(
+    pub(crate) fn import_cost_profile(
         &mut self,
         snapshot: &CostCurveSnapshot,
         expected: &CostCurveFingerprint,
@@ -798,9 +825,11 @@ impl ActionCosts {
             return CostCurveLoadOutcome::Skipped(CostCurveSkipReason::Expired);
         }
 
-        let observed_at_ns = match policy.freshness {
-            CostCurveRestoreFreshness::Fresh => self.now_ns,
-            CostCurveRestoreFreshness::StaleRefresh => self.now_ns.saturating_sub(self.ttl_ns),
+        let (observed_at_ns, needs_refresh) = match policy.freshness {
+            CostCurveRestoreFreshness::Fresh => (self.now_ns, false),
+            CostCurveRestoreFreshness::StaleRefresh => {
+                (self.now_ns.saturating_sub(self.ttl_ns), true)
+            }
         };
 
         let mut applied_entries = 0usize;
@@ -857,6 +886,7 @@ impl ActionCosts {
                 est.nanos = restored_ns;
                 est.observed_at_ns = observed_at_ns;
                 est.last_attempt_ns = 0;
+                est.needs_refresh = needs_refresh;
                 let new_pred = est.prefill.as_ref().and_then(|m| m.predictor);
                 let pred_changed = match (old_pred, new_pred) {
                     (Some(a), Some(b)) => !a.bit_eq(b),
@@ -900,7 +930,7 @@ impl ActionCosts {
         }
     }
 
-    pub(super) fn save_cost_profile_atomic(
+    pub(crate) fn save_cost_profile_atomic(
         &self,
         path: &Path,
         fingerprint: CostCurveFingerprint,
@@ -910,7 +940,7 @@ impl ActionCosts {
         snapshot.write_atomic(path)
     }
 
-    pub(super) fn load_cost_profile_fail_open(
+    pub(crate) fn load_cost_profile_fail_open(
         &mut self,
         path: &Path,
         expected: &CostCurveFingerprint,
@@ -927,7 +957,7 @@ impl ActionCosts {
 
 impl super::super::RequestScheduler {
     /// Export learned hardware step curves from the scheduler's active catalog.
-    pub(super) fn export_cost_profile(
+    pub(crate) fn export_cost_profile(
         &self,
         fingerprint: CostCurveFingerprint,
         now_unix_s: u64,
@@ -936,7 +966,7 @@ impl super::super::RequestScheduler {
     }
 
     /// Restore persisted hardware step curves into the scheduler's active catalog.
-    pub(super) fn import_cost_profile(
+    pub(crate) fn import_cost_profile(
         &mut self,
         snapshot: &CostCurveSnapshot,
         expected: &CostCurveFingerprint,
@@ -953,7 +983,7 @@ impl super::super::RequestScheduler {
     }
 
     /// Atomically persist the scheduler's learned step curves to `path`.
-    pub(super) fn save_cost_profile_atomic(
+    pub(crate) fn save_cost_profile_atomic(
         &self,
         path: &Path,
         fingerprint: CostCurveFingerprint,
@@ -964,7 +994,7 @@ impl super::super::RequestScheduler {
     }
 
     /// Fail-open load of persisted step curves from `path` into the active catalog.
-    pub(super) fn load_cost_profile_fail_open(
+    pub(crate) fn load_cost_profile_fail_open(
         &mut self,
         path: &Path,
         expected: &CostCurveFingerprint,
@@ -985,7 +1015,7 @@ impl super::super::RequestScheduler {
 impl super::super::SchedulerCatalog {
     /// Export learned hardware step curves from a standby dual-catalog family
     /// (Wide or Narrow DP-EP).
-    pub(super) fn export_cost_profile(
+    pub(crate) fn export_cost_profile(
         &self,
         fingerprint: CostCurveFingerprint,
         now_unix_s: u64,
@@ -994,7 +1024,7 @@ impl super::super::SchedulerCatalog {
     }
 
     /// Atomically persist a standby dual-catalog family's learned step curves.
-    pub(super) fn save_cost_profile_atomic(
+    pub(crate) fn save_cost_profile_atomic(
         &self,
         path: &Path,
         fingerprint: CostCurveFingerprint,
@@ -1005,7 +1035,7 @@ impl super::super::SchedulerCatalog {
     }
 
     /// Fail-open load into a standby dual-catalog family (`"wide"` / `"narrow"`).
-    pub(super) fn load_cost_profile_fail_open(
+    pub(crate) fn load_cost_profile_fail_open(
         &mut self,
         path: &Path,
         expected: &CostCurveFingerprint,
@@ -1125,6 +1155,7 @@ mod tests {
                 2048,
                 0,
             ),
+            make_graph("mixed_b4p512", GraphKind::Mixed, 4, 1, 0, 0, 512),
         ]
     }
 
@@ -1203,12 +1234,34 @@ mod tests {
             &make_step(GraphKind::TerminalPrefill, 1, 2048, 0, 0, 2048, 0),
             timing(122_000_000),
         );
+        // Mixed graph (decode batch=4 + prefill=512) with zero-fill and deep-context samples.
+        let mut mixed_zero = make_step(GraphKind::Mixed, 4, 1, 0, 0, 0, 0);
+        mixed_zero.mixed = Some(crate::scheduler::MixedStep {
+            prefill_capacity: 512,
+            prefill_row: None,
+            speculative: false,
+        });
+        src.observe(&mixed_zero, timing(18_000_000));
+        let mut mixed_shallow = make_step(GraphKind::Mixed, 4, 1, 0, 0, 512, 0);
+        mixed_shallow.mixed = Some(crate::scheduler::MixedStep {
+            prefill_capacity: 512,
+            prefill_row: Some(0),
+            speculative: false,
+        });
+        src.observe(&mixed_shallow, timing(56_000_000));
+        let mut mixed_deep = make_step(GraphKind::Mixed, 4, 1, 0, 0, 512, 32_768);
+        mixed_deep.mixed = Some(crate::scheduler::MixedStep {
+            prefill_capacity: 512,
+            prefill_row: Some(0),
+            speculative: false,
+        });
+        src.observe(&mixed_deep, timing(74_000_000));
 
         let cache_path = fp.default_cache_path(&dir);
         let save = src
             .save_cost_profile_atomic(&cache_path, fp.clone(), 1_797_000_000)
             .expect("atomic save succeeds");
-        assert_eq!(save.entries_written, 9);
+        assert_eq!(save.entries_written, 10);
         assert!(save.bytes_written > 0);
         // Verify atomic save left no `.tmp` sibling files behind.
         let entries_in_dir: Vec<_> = fs::read_dir(&dir)
@@ -1233,7 +1286,7 @@ mod tests {
         assert_eq!(
             outcome,
             CostCurveLoadOutcome::Applied {
-                applied_entries: 9,
+                applied_entries: 10,
                 skipped_existing_entries: 0,
                 skipped_unmatched_entries: 0,
             }
@@ -1262,6 +1315,10 @@ mod tests {
         let src_p4k = src.prefill_predictor(GraphKind::Prefill, 4096).unwrap();
         let dst_p4k = dst.prefill_predictor(GraphKind::Prefill, 4096).unwrap();
         assert!(src_p4k.bit_eq(dst_p4k));
+        assert_eq!(
+            dst.mixed_duration(4, 1, 512, 0, 0),
+            src.mixed_duration(4, 1, 512, 0, 0)
+        );
         for ctx in [0u64, 16_384, 32_768, 65_536] {
             assert_eq!(
                 dst.prefill_duration(GraphKind::Prefill, 4096, 4096, ctx),
@@ -1270,6 +1327,10 @@ mod tests {
             assert_eq!(
                 dst.prefill_duration(GraphKind::Prefill, 512, 512, ctx),
                 src.prefill_duration(GraphKind::Prefill, 512, 512, ctx)
+            );
+            assert_eq!(
+                dst.mixed_duration(4, 1, 512, 512, ctx),
+                src.mixed_duration(4, 1, 512, 512, ctx)
             );
         }
         // Restored 5-sample Snapshot ReplayTimes window must reject a single post-restart outlier!
@@ -1763,6 +1824,155 @@ mod tests {
             active.costs.duration(GraphKind::Decode, 4, 1),
             Some(11_000_000)
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf8_fingerprint_overwrite_oversize_unmatched_and_stale_refresh_at_zero_clock() {
+        let dir = temp_cache_dir("hardening");
+        // 1. Non-ASCII UTF-8 fingerprint fields plus delimiter characters round-trip losslessly.
+        let utf8_fp = CostCurveFingerprint::new(
+            "digest=αβγ%100",
+            4,
+            "NVIDIA RTX™ 6000 — résumé 日本語",
+            240,
+            "wide/λ=1",
+        );
+        let graphs = full_catalog_graphs();
+        let mut src = ActionCosts::prepared(&graphs, 16).unwrap();
+        src.observe(
+            &make_step(GraphKind::Snapshot, 1, 1, 0, 0, 0, 0),
+            timing(610_000),
+        );
+        src.observe(
+            &make_step(GraphKind::Decode, 64, 1, 0, 0, 0, 0),
+            timing(78_000_000),
+        );
+        let cache_path = utf8_fp.default_cache_path(&dir);
+        let first_save = src
+            .save_cost_profile_atomic(&cache_path, utf8_fp.clone(), 1_797_000_000)
+            .expect("initial UTF-8 save succeeds");
+        assert_eq!(first_save.entries_written, 2);
+
+        // 2. Repeated save onto an existing destination replaces cleanly.
+        src.observe(
+            &make_step(GraphKind::Decode, 1, 1, 0, 0, 0, 0),
+            timing(14_000_000),
+        );
+        let second_save = src
+            .save_cost_profile_atomic(&cache_path, utf8_fp.clone(), 1_797_000_010)
+            .expect("overwrite save onto existing destination succeeds");
+        assert_eq!(second_save.entries_written, 3);
+
+        // 3. StaleRefresh loaded at now_ns == 0 (before first advance_to) marks entries stale
+        //    and queues them in stale_keys(), while still providing immediate durations and
+        //    clearing staleness on the first live observation.
+        let mut zero_clock = ActionCosts::prepared(&graphs, 16).unwrap();
+        let stale_policy = CostCurveCachePolicy {
+            freshness: CostCurveRestoreFreshness::StaleRefresh,
+            ..Default::default()
+        };
+        let loaded = zero_clock.load_cost_profile_fail_open(
+            &cache_path,
+            &utf8_fp,
+            &stale_policy,
+            1_797_000_020,
+        );
+        assert_eq!(
+            loaded,
+            CostCurveLoadOutcome::Applied {
+                applied_entries: 3,
+                skipped_existing_entries: 0,
+                skipped_unmatched_entries: 0,
+            }
+        );
+        let snap_key = Key {
+            drafts: 0,
+            kind: GraphKind::Snapshot,
+            batch: 1,
+            tokens: 1,
+            prefill: 0,
+            packed: 0,
+        };
+        assert_eq!(
+            zero_clock.measured_duration(GraphKind::Snapshot, 1),
+            Some(610_000)
+        );
+        assert!(
+            !zero_clock.is_fresh(snap_key),
+            "StaleRefresh at now_ns == 0 must report is_fresh == false"
+        );
+        assert!(
+            zero_clock.stale_keys().any(|k| k == snap_key),
+            "StaleRefresh at now_ns == 0 must enqueue restored key in stale_keys()"
+        );
+        zero_clock.observe(
+            &make_step(GraphKind::Snapshot, 1, 1, 0, 0, 0, 0),
+            timing(690_000),
+        );
+        assert!(
+            zero_clock.is_fresh(snap_key),
+            "first live observation must clear StaleRefresh flag"
+        );
+        assert_eq!(
+            zero_clock.measured_duration(GraphKind::Snapshot, 1),
+            Some(690_000)
+        );
+
+        // 4. Partial catalog with unmatched cached keys records skipped_unmatched_entries > 0,
+        //    and a fully disjoint catalog returns Skipped(NoMatchingEntries).
+        let partial_graphs = vec![make_graph("snap_b1", GraphKind::Snapshot, 1, 1, 0, 0, 0)];
+        let mut partial = ActionCosts::prepared(&partial_graphs, 16).unwrap();
+        assert_eq!(
+            partial.load_cost_profile_fail_open(
+                &cache_path,
+                &utf8_fp,
+                &CostCurveCachePolicy::default(),
+                1_797_000_020,
+            ),
+            CostCurveLoadOutcome::Applied {
+                applied_entries: 1,
+                skipped_existing_entries: 0,
+                skipped_unmatched_entries: 2,
+            }
+        );
+        let disjoint_graphs = vec![make_graph(
+            "decode_b128",
+            GraphKind::Decode,
+            128,
+            1,
+            0,
+            0,
+            0,
+        )];
+        let mut disjoint = ActionCosts::prepared(&disjoint_graphs, 16).unwrap();
+        assert_eq!(
+            disjoint.load_cost_profile_fail_open(
+                &cache_path,
+                &utf8_fp,
+                &CostCurveCachePolicy::default(),
+                1_797_000_020,
+            ),
+            CostCurveLoadOutcome::Skipped(CostCurveSkipReason::NoMatchingEntries)
+        );
+
+        // 5. Save-time MAX_CACHE_FILE_BYTES guard refuses oversized snapshots without writing.
+        let huge_fp = CostCurveFingerprint::new(
+            "x".repeat(MAX_CACHE_FILE_BYTES + 16),
+            4,
+            "sm_120",
+            240,
+            "wide",
+        );
+        let oversize_path = dir.join("oversize.helios-cache");
+        let oversize_snap = CostCurveSnapshot {
+            fingerprint: huge_fp,
+            saved_at_unix_s: 1_797_000_000,
+            entries: Vec::new(),
+        };
+        assert!(oversize_snap.write_atomic(&oversize_path).is_err());
+        assert!(!oversize_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
