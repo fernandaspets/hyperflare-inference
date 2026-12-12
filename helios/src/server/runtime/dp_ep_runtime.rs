@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -25,11 +25,11 @@ use crate::{
         ExecutionManifest, FrameCompletion, GraphExecutor, GraphKind, RankPeers, SpeculativeRole,
         Upload,
         dp_ep::{
-            DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpGraphInfo, DpEpRankAction,
-            DpEpRankProposal, DpEpSplitLadder, DpEpSplitMidpointBid, DpEpSplitRankOutcome,
-            DpEpSplitVerifyAction, DpEpVerifyEntry, DpEpWaveDecision, DpRouter, ExecutionMode,
-            NarrowCancelMasks, NarrowCycleDecision, NarrowPressureAction, NarrowRankStatus,
-            NarrowReservationPressure, NarrowSplitVerifyAgreement, NarrowStep,
+            CachePadded, DecodeProposal, DpEpCatalog, DpEpCoordinator, DpEpGraphInfo,
+            DpEpRankAction, DpEpRankProposal, DpEpSplitLadder, DpEpSplitMidpointBid,
+            DpEpSplitRankOutcome, DpEpSplitVerifyAction, DpEpVerifyEntry, DpEpWaveDecision,
+            DpRouter, ExecutionMode, NarrowCancelMasks, NarrowCycleDecision, NarrowPressureAction,
+            NarrowRankStatus, NarrowReservationPressure, NarrowSplitVerifyAgreement, NarrowStep,
             NarrowSurvivingCounts, PrefillProposal, SplitDecodeProposal,
         },
         split_chain::{DpEpSplitChain, SplitChainRankAssignment},
@@ -469,6 +469,11 @@ pub(super) struct DualModeIngress {
     router: Arc<DpRouter>,
     world_size: usize,
     max_queue: usize,
+    /// Mirror of `inner.queue.len()` updated under `self.inner` so steady-Wide ranks skip
+    /// acquiring `self.inner` when no new requests are queued.
+    pending_queue_len: CachePadded<AtomicUsize>,
+    /// Per-rank mirror of `inner.wide_queues[rank].len()` updated under `self.inner`.
+    wide_queue_lens: Vec<CachePadded<AtomicUsize>>,
     inner: Mutex<DualIngressInner>,
 }
 
@@ -478,6 +483,10 @@ impl DualModeIngress {
             router,
             world_size,
             max_queue: max_queue.max(1),
+            pending_queue_len: CachePadded::new(AtomicUsize::new(0)),
+            wide_queue_lens: (0..world_size)
+                .map(|_| CachePadded::new(AtomicUsize::new(0)))
+                .collect(),
             inner: Mutex::new(DualIngressInner {
                 closed: false,
                 queued_items: 0,
@@ -486,6 +495,25 @@ impl DualModeIngress {
                 narrow_batches: (0..world_size).map(|_| VecDeque::new()).collect(),
                 wide_queues: (0..world_size).map(|_| VecDeque::new()).collect(),
             }),
+        }
+    }
+
+    #[inline]
+    fn publish_queue_len(&self, inner: &DualIngressInner) {
+        self.pending_queue_len
+            .store(inner.queue.len(), Ordering::Release);
+    }
+
+    #[inline]
+    fn publish_wide_len(&self, inner: &DualIngressInner, rank: usize) {
+        self.wide_queue_lens[rank].store(inner.wide_queues[rank].len(), Ordering::Release);
+    }
+
+    #[inline]
+    fn publish_all_wide_lens(&self, inner: &DualIngressInner) {
+        self.publish_queue_len(inner);
+        for rank in 0..self.world_size {
+            self.publish_wide_len(inner, rank);
         }
     }
 
@@ -502,6 +530,7 @@ impl DualModeIngress {
         }
         Self::purge_cancelled(&mut inner);
         if inner.queued_items.saturating_add(items.len()) > self.max_queue {
+            self.publish_queue_len(&inner);
             return Err(Error::admission(
                 crate::AdmissionError::Capacity,
                 "native request queue is full",
@@ -509,6 +538,7 @@ impl DualModeIngress {
         }
         inner.queued_items += items.len();
         inner.queue.push_back(items);
+        self.publish_queue_len(&inner);
         Ok(())
     }
 
@@ -583,6 +613,7 @@ impl DualModeIngress {
             .reserve_among(candidate_ranks, &incoming.prompt.tokens);
         incoming._rank_load = Some(guard);
         inner.wide_queues[target].push_back(incoming);
+        self.publish_wide_len(&inner, target);
     }
 
     fn requeue_wide_from_narrow(&self, mut items: Vec<Incoming>) {
@@ -608,6 +639,7 @@ impl DualModeIngress {
             let (owner, guard) = self.router.route(&incoming.prompt.tokens);
             incoming._rank_load = Some(guard);
             inner.wide_queues[owner].push_back(incoming);
+            self.publish_wide_len(&inner, owner);
         }
     }
 
@@ -639,8 +671,10 @@ impl DualModeIngress {
         while let Some(mut group) = inner.queue.pop_front() {
             let owner = self.assign_wide_group_owner(&mut group);
             inner.wide_queues[owner].extend(group);
+            self.publish_wide_len(inner, owner);
         }
         inner.queued_items = 0;
+        self.publish_queue_len(inner);
     }
 
     fn decide_narrow_leader(
@@ -654,6 +688,7 @@ impl DualModeIngress {
     ) -> NarrowCycleDecision {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::purge_cancelled(&mut inner);
+        self.publish_queue_len(&inner);
         let queued = inner.queued_items;
         let has_wide_only = Self::has_image_conditioned(&inner);
         if has_wide_only
@@ -708,6 +743,7 @@ impl DualModeIngress {
                 budget -= count;
                 taken += count;
             }
+            self.publish_queue_len(&inner);
             return NarrowCycleDecision::Admit {
                 cancels: NarrowCancelMasks::default(),
                 count: taken,
@@ -727,16 +763,25 @@ impl DualModeIngress {
     }
 
     fn drain_wide_for_rank(&self, rank: usize, coordinator: &DpEpCoordinator) -> Vec<Incoming> {
+        if self.wide_queue_lens[rank].load(Ordering::Acquire) == 0
+            && (self.pending_queue_len.load(Ordering::Acquire) == 0
+                || coordinator.mode() != ExecutionMode::Wide)
+        {
+            return Vec::new();
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if coordinator.mode() == ExecutionMode::Wide {
             self.route_queue_to_wide(&mut inner);
         }
-        inner.wide_queues[rank].drain(..).collect()
+        let drained = inner.wide_queues[rank].drain(..).collect();
+        self.publish_wide_len(&inner, rank);
+        drained
     }
 
     fn can_reenter_narrow(&self, narrow_lanes: usize) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::purge_cancelled(&mut inner);
+        self.publish_queue_len(&inner);
         inner.wide_queues.iter().all(VecDeque::is_empty)
             && !Self::has_image_conditioned(&inner)
             && inner.queued_items <= narrow_lanes
@@ -761,6 +806,7 @@ impl DualModeIngress {
                 incoming.fail(error.clone());
             }
         }
+        self.publish_all_wide_lens(&inner);
     }
 }
 
@@ -2050,18 +2096,8 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             && worker.scheduler.plan_rank_local().is_none();
         let narrow_lanes = coordinator.catalog().dp_ep_narrow_max_fleet_concurrency;
         if let Some(chain) = split_chain {
-            let active_decode = worker
-                .active
-                .iter()
-                .flatten()
-                .filter(|active| {
-                    worker
-                        .scheduler
-                        .request(active.request)
-                        .is_ok_and(|req| req.phase == crate::scheduler::RequestPhase::Decode)
-                })
-                .count();
-            chain.record_pre_wave(rank, has_active_grammar_mask(worker), active_decode);
+            let (active_grammar, active_decode) = pre_wave_split_chain_state(worker);
+            chain.record_pre_wave(rank, active_grammar, active_decode);
         }
 
         let (wake_epoch, decision) = coordinator.agree_wave_with_reentry(
@@ -4765,17 +4801,31 @@ fn observe_split_round(
     emitted_total
 }
 
-fn has_active_grammar_mask(worker: &Worker<'_>) -> bool {
-    worker
-        .admissions
-        .iter()
-        .flatten()
-        .any(|admission| admission.grammar.mask().is_some())
-        || worker
-            .active
+/// Collects `(has_active_grammar_mask, active_decode_lanes)` for [`DpEpSplitChain::record_pre_wave`]
+/// in a single scan over active request slots.
+fn pre_wave_split_chain_state(worker: &Worker<'_>) -> (bool, usize) {
+    let mut active_decode = 0usize;
+    let mut active_grammar = false;
+    for active in worker.active.iter().flatten() {
+        if !active_grammar && active.incoming.prompt.grammar.is_some() {
+            active_grammar = true;
+        }
+        if worker
+            .scheduler
+            .request(active.request)
+            .is_ok_and(|req| req.phase == crate::scheduler::RequestPhase::Decode)
+        {
+            active_decode += 1;
+        }
+    }
+    if !active_grammar {
+        active_grammar = worker
+            .admissions
             .iter()
             .flatten()
-            .any(|entry| entry.incoming.prompt.grammar.is_some())
+            .any(|admission| admission.grammar.mask().is_some());
+    }
+    (active_grammar, active_decode)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -18699,5 +18749,88 @@ mod tests {
         for t in threads {
             t.join().unwrap().unwrap();
         }
+    }
+
+    #[test]
+    fn dual_mode_ingress_wide_atomic_counters_track_queue_and_fast_path() {
+        let (config, mut manifest, _frontend) = dp_ep_test_config_and_manifest();
+        // Append narrow-* mirror graphs so DpEpCatalog accepts a dual-catalog contract.
+        for g in manifest.graphs.clone() {
+            if matches!(
+                g.kind,
+                GraphKind::Prefill
+                    | GraphKind::TerminalPrefill
+                    | GraphKind::Resume
+                    | GraphKind::Speculative
+            ) {
+                let mut narrow = g;
+                narrow.name = format!("narrow-{}", narrow.name);
+                manifest.graphs.push(narrow);
+            }
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 2,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 2,
+            },
+        )
+        .unwrap();
+        let coord = DpEpCoordinator::new(catalog);
+        let router = Arc::new(DpRouter::new(2, 4));
+        let dual = DualModeIngress::new(router.clone(), 2, 16);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 2,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let make_req = |tokens: Vec<u32>| {
+            let prompt = plain_prompt(tokens, 4, None);
+            let (_, guard) = router.route(&prompt.tokens);
+            let (mut inc, handle) = make_incoming(prompt, metrics.clone(), guard);
+            inc._rank_load = None;
+            (inc, handle)
+        };
+
+        // Empty queues stay at zero and drain_wide_for_rank returns empty via the lock-free path.
+        assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 0);
+        assert_eq!(dual.wide_queue_lens[0].load(Ordering::Acquire), 0);
+        assert_eq!(dual.wide_queue_lens[1].load(Ordering::Acquire), 0);
+        assert!(dual.drain_wide_for_rank(0, &coord).is_empty());
+        assert!(dual.drain_wide_for_rank(1, &coord).is_empty());
+
+        // Enqueue in Narrow mode updates pending_queue_len without routing to Wide yet.
+        let (inc_a, _gen_a) = make_req(vec![10, 20, 30]);
+        dual.try_enqueue(vec![inc_a]).unwrap();
+        assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 1);
+        assert!(dual.drain_wide_for_rank(0, &coord).is_empty());
+
+        // Transition coordinator to Wide via agree_narrow_to_wide and drain from both ranks.
+        std::thread::scope(|s| {
+            let t0 = s.spawn(|| coord.agree_narrow_to_wide(0, Ok(())).unwrap());
+            let t1 = s.spawn(|| coord.agree_narrow_to_wide(1, Ok(())).unwrap());
+            t0.join().unwrap();
+            t1.join().unwrap();
+        });
+        assert_eq!(coord.mode(), ExecutionMode::Wide);
+
+        let mut drained = dual.drain_wide_for_rank(0, &coord);
+        drained.extend(dual.drain_wide_for_rank(1, &coord));
+        assert_eq!(drained.len(), 1);
+        assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 0);
+        assert_eq!(dual.wide_queue_lens[0].load(Ordering::Acquire), 0);
+        assert_eq!(dual.wide_queue_lens[1].load(Ordering::Acquire), 0);
+
+        // Enqueue again in Wide mode and close_and_fail_all resets all atomic mirrors to zero.
+        let (inc_b, _gen_b) = make_req(vec![40, 50, 60]);
+        dual.try_enqueue(vec![inc_b]).unwrap();
+        assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 1);
+        dual.close_and_fail_all(&Error::execution(ExecutionError::Closed, "shutdown"));
+        assert_eq!(dual.pending_queue_len.load(Ordering::Acquire), 0);
+        assert_eq!(dual.wide_queue_lens[0].load(Ordering::Acquire), 0);
+        assert_eq!(dual.wide_queue_lens[1].load(Ordering::Acquire), 0);
     }
 }

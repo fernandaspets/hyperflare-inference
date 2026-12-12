@@ -3461,8 +3461,30 @@ fn compute_hetero_split_prefill_floor_ns(
     if saw_prefill { max_prefill_ns } else { 0 }
 }
 
+/// Cache-line-padded wrapper preventing cross-core false sharing between hot DP-EP
+/// coordinator atomics and mutexes across lockstep rank threads.
+#[repr(align(64))]
+pub(crate) struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    #[inline]
+    pub(crate) const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 struct CoordState {
     aborted: Option<Error>,
+    condvar_sleepers: usize,
     graph_durations: Vec<GraphDurationSample>,
     last_wave_homogeneous: bool,
     hetero_split_prefill_floor_ns: u64,
@@ -3473,6 +3495,7 @@ struct CoordState {
     wave_generation: u64,
     wave_arrived: usize,
     wave_proposals: Vec<Option<DpEpRankProposal>>,
+    wave_proposals_scratch: Vec<DpEpRankProposal>,
     wave_rank_idle: Vec<bool>,
     wave_decision: Option<(u64, DpEpWaveDecision)>,
     narrow_generation: u64,
@@ -3496,6 +3519,7 @@ struct CoordState {
     #[allow(dead_code)]
     midpoint_verify_choices: Vec<Option<DpEpVerifyEntry>>,
     midpoint_causal_bids: Vec<Option<DpEpSplitMidpointBid>>,
+    midpoint_bids_scratch: Vec<DpEpSplitMidpointBid>,
     midpoint_wide_actions: Option<(u64, usize, Vec<DpEpSplitVerifyAction>)>,
     midpoint_narrow_choice: Option<NarrowSplitVerifyAgreement>,
     midpoint_narrow_agreed: Option<NarrowSplitVerifyAgreement>,
@@ -3503,20 +3527,22 @@ struct CoordState {
 
 /// Bounded spin duration before falling back to futex `Condvar::wait` on hot DP-EP barriers.
 const BARRIER_SPIN_LIMIT: Duration = Duration::from_micros(150);
+/// Number of `spin_loop()` iterations between `Instant::elapsed()` checks inside barrier spins.
+const BARRIER_SPIN_CHECK_INTERVAL: u32 = 64;
 
 /// Lockstep cross-rank barrier and cooperative wake coordinator for in-process DP-EP ranks.
 pub(crate) struct DpEpCoordinator {
     catalog: DpEpCatalog,
-    mode: AtomicU8,
-    state: Mutex<CoordState>,
-    split_controller: Mutex<DpEpSplitWorldController>,
+    mode: CachePadded<AtomicU8>,
+    state: CachePadded<Mutex<CoordState>>,
+    split_controller: CachePadded<Mutex<DpEpSplitWorldController>>,
     condvar: Condvar,
-    aborted: AtomicBool,
-    wave_waiters: AtomicUsize,
-    wave_gen_atomic: AtomicU64,
-    narrow_gen_atomic: AtomicU64,
-    prepare_gen_atomic: AtomicU64,
-    midpoint_gen_atomic: AtomicU64,
+    aborted: CachePadded<AtomicBool>,
+    wave_waiters: CachePadded<AtomicUsize>,
+    wave_gen_atomic: CachePadded<AtomicU64>,
+    narrow_gen_atomic: CachePadded<AtomicU64>,
+    prepare_gen_atomic: CachePadded<AtomicU64>,
+    midpoint_gen_atomic: CachePadded<AtomicU64>,
 }
 
 impl DpEpCoordinator {
@@ -3530,9 +3556,10 @@ impl DpEpCoordinator {
         };
         Self {
             catalog,
-            mode: AtomicU8::new(initial_mode as u8),
-            state: Mutex::new(CoordState {
+            mode: CachePadded::new(AtomicU8::new(initial_mode as u8)),
+            state: CachePadded::new(Mutex::new(CoordState {
                 aborted: None,
+                condvar_sleepers: 0,
                 graph_durations: vec![GraphDurationSample::default(); graph_count],
                 last_wave_homogeneous: false,
                 hetero_split_prefill_floor_ns: 0,
@@ -3543,6 +3570,7 @@ impl DpEpCoordinator {
                 wave_generation: 0,
                 wave_arrived: 0,
                 wave_proposals: vec![None; w],
+                wave_proposals_scratch: Vec::with_capacity(w),
                 wave_rank_idle: vec![false; w],
                 wave_decision: None,
                 narrow_generation: 0,
@@ -3565,18 +3593,75 @@ impl DpEpCoordinator {
                 midpoint_arrived_ranks: vec![false; w],
                 midpoint_verify_choices: vec![None; w],
                 midpoint_causal_bids: vec![None; w],
+                midpoint_bids_scratch: Vec::with_capacity(w),
                 midpoint_wide_actions: None,
                 midpoint_narrow_choice: None,
                 midpoint_narrow_agreed: None,
-            }),
-            split_controller: Mutex::new(DpEpSplitWorldController::new(w)),
+            })),
+            split_controller: CachePadded::new(Mutex::new(DpEpSplitWorldController::new(w))),
             condvar: Condvar::new(),
-            aborted: AtomicBool::new(false),
-            wave_waiters: AtomicUsize::new(0),
-            wave_gen_atomic: AtomicU64::new(0),
-            narrow_gen_atomic: AtomicU64::new(0),
-            prepare_gen_atomic: AtomicU64::new(0),
-            midpoint_gen_atomic: AtomicU64::new(0),
+            aborted: CachePadded::new(AtomicBool::new(false)),
+            wave_waiters: CachePadded::new(AtomicUsize::new(0)),
+            wave_gen_atomic: CachePadded::new(AtomicU64::new(0)),
+            narrow_gen_atomic: CachePadded::new(AtomicU64::new(0)),
+            prepare_gen_atomic: CachePadded::new(AtomicU64::new(0)),
+            midpoint_gen_atomic: CachePadded::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Wakes threads parked on `self.condvar` only when at least one sleeper is registered
+    /// under `state`, avoiding kernel `futex_wake` overhead on spin-hit barrier releases.
+    #[inline]
+    fn notify_sleepers(&self, state: &CoordState) {
+        if state.condvar_sleepers > 0 {
+            self.condvar.notify_all();
+        }
+    }
+
+    /// Parks on `self.condvar` while tracking sleeper occupancy under `state`.
+    #[inline]
+    fn condvar_wait<'a>(&'a self, mut state: MutexGuard<'a, CoordState>) -> MutexGuard<'a, CoordState> {
+        state.condvar_sleepers += 1;
+        let mut state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        state.condvar_sleepers -= 1;
+        state
+    }
+
+    /// Parks on `self.condvar` with a timeout while tracking sleeper occupancy under `state`.
+    #[inline]
+    fn condvar_wait_timeout<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, CoordState>,
+        timeout: Duration,
+    ) -> MutexGuard<'a, CoordState> {
+        state.condvar_sleepers += 1;
+        let (mut state, _) = self
+            .condvar
+            .wait_timeout(state, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        state.condvar_sleepers -= 1;
+        state
+    }
+
+    /// Spins briefly on `gen_atomic` without holding `self.state`, polling `Instant::elapsed()`
+    /// only once per [`BARRIER_SPIN_CHECK_INTERVAL`] iterations. Returns `true` when the
+    /// generation advanced without an abort.
+    #[inline]
+    fn spin_for_generation(&self, gen_atomic: &AtomicU64, generation: u64) -> bool {
+        let spin_start = Instant::now();
+        loop {
+            for _ in 0..BARRIER_SPIN_CHECK_INTERVAL {
+                if gen_atomic.load(Ordering::Acquire) != generation {
+                    return !self.aborted.load(Ordering::Acquire);
+                }
+                if self.aborted.load(Ordering::Acquire) {
+                    return false;
+                }
+                std::hint::spin_loop();
+            }
+            if spin_start.elapsed() >= BARRIER_SPIN_LIMIT {
+                return false;
+            }
         }
     }
 
@@ -3593,18 +3678,43 @@ impl DpEpCoordinator {
             return state;
         }
         drop(state);
-        let spin_start = Instant::now();
-        while gen_atomic.load(Ordering::Acquire) == generation
-            && !self.aborted.load(Ordering::Acquire)
-            && spin_start.elapsed() < BARRIER_SPIN_LIMIT
-        {
-            std::hint::spin_loop();
+        let _ = self.spin_for_generation(gen_atomic, generation);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while read_gen(&state) == generation && state.aborted.is_none() {
+            state = self.condvar_wait(state);
+        }
+        state
+    }
+
+    /// Adaptive barrier wait for unit-returning barriers (`agree_narrow_prepare`,
+    /// `agree_narrow_to_wide`, `agree_hetero_split_phase2`). When the generation advances
+    /// cleanly during the spin window without an abort, exits immediately without re-acquiring
+    /// `self.state`.
+    fn wait_for_generation_unit(
+        &self,
+        state: MutexGuard<'_, CoordState>,
+        gen_atomic: &AtomicU64,
+        generation: u64,
+        read_gen: impl Fn(&CoordState) -> u64,
+    ) -> Result<()> {
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        if read_gen(&state) != generation {
+            return Ok(());
+        }
+        drop(state);
+        if self.spin_for_generation(gen_atomic, generation) {
+            return Ok(());
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while read_gen(&state) == generation && state.aborted.is_none() {
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self.condvar_wait(state);
         }
-        state
+        if let Some(err) = &state.aborted {
+            return Err(err.clone());
+        }
+        Ok(())
     }
 
     pub fn catalog(&self) -> &DpEpCatalog {
@@ -3622,7 +3732,7 @@ impl DpEpCoordinator {
     pub fn wake_all(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.wake_epoch = state.wake_epoch.wrapping_add(1);
-        self.condvar.notify_all();
+        self.notify_sleepers(&state);
     }
 
     pub fn abort(&self, error: Error) {
@@ -3632,7 +3742,7 @@ impl DpEpCoordinator {
         }
         self.aborted.store(true, Ordering::Release);
         state.wake_epoch = state.wake_epoch.wrapping_add(1);
-        self.condvar.notify_all();
+        self.notify_sleepers(&state);
     }
 
     pub fn is_aborted(&self) -> Option<Error> {
@@ -3742,14 +3852,14 @@ impl DpEpCoordinator {
             state.startup_arrived_ranks.fill(false);
             state.startup_arrived = 0;
             state.startup_generation = generation.wrapping_add(1);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Ok(());
         }
         while state.startup_generation == generation {
             if let Some(err) = &state.aborted {
                 return Err(err.clone());
             }
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self.condvar_wait(state);
         }
         if let Some(err) = &state.aborted {
             return Err(err.clone());
@@ -3796,15 +3906,17 @@ impl DpEpCoordinator {
         state.wave_rank_idle[rank] = rank_idle;
         state.wave_arrived += 1;
         if state.wave_arrived == self.catalog.world_size {
-            let proposals: Vec<DpEpRankProposal> = state
-                .wave_proposals
-                .iter_mut()
-                .map(|slot| slot.take().unwrap())
-                .collect();
+            let mut proposals = std::mem::take(&mut state.wave_proposals_scratch);
+            proposals.clear();
+            for slot in &mut state.wave_proposals {
+                proposals.push(slot.take().unwrap());
+            }
             let all_idle = state.wave_rank_idle.iter().all(|&idle| idle);
             state.wave_rank_idle.fill(false);
             let stopped = stop.load(Ordering::Acquire);
             let mut decision = decide_dp_ep_wave(&self.catalog, &proposals, stopped);
+            proposals.clear();
+            state.wave_proposals_scratch = proposals;
             state.last_wave_homogeneous = matches!(
                 decision,
                 DpEpWaveDecision::Homogeneous { .. } | DpEpWaveDecision::SplitSpeculative { .. }
@@ -3841,7 +3953,7 @@ impl DpEpCoordinator {
                         state.wave_generation = generation.wrapping_add(1);
                         self.wave_gen_atomic
                             .store(state.wave_generation, Ordering::Release);
-                        self.condvar.notify_all();
+                        self.notify_sleepers(&state);
                         drop(state);
                         std::panic::resume_unwind(payload);
                     }
@@ -3853,7 +3965,7 @@ impl DpEpCoordinator {
             state.wave_generation = generation.wrapping_add(1);
             self.wave_gen_atomic
                 .store(state.wave_generation, Ordering::Release);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Ok((epoch, decision));
         }
         self.wave_waiters.fetch_add(1, Ordering::Relaxed);
@@ -3879,7 +3991,7 @@ impl DpEpCoordinator {
         state.narrow_generation = generation.wrapping_add(1);
         self.narrow_gen_atomic
             .store(state.narrow_generation, Ordering::Release);
-        self.condvar.notify_all();
+        self.notify_sleepers(state);
         err
     }
 
@@ -4042,7 +4154,7 @@ impl DpEpCoordinator {
                         state.narrow_generation = generation.wrapping_add(1);
                         self.narrow_gen_atomic
                             .store(state.narrow_generation, Ordering::Release);
-                        self.condvar.notify_all();
+                        self.notify_sleepers(&state);
                         drop(state);
                         std::panic::resume_unwind(payload);
                     }
@@ -4058,7 +4170,7 @@ impl DpEpCoordinator {
             state.narrow_generation = generation.wrapping_add(1);
             self.narrow_gen_atomic
                 .store(state.narrow_generation, Ordering::Release);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Ok((epoch, decision));
         }
         self.wave_waiters.fetch_add(1, Ordering::Relaxed);
@@ -4161,7 +4273,7 @@ impl DpEpCoordinator {
             state.prefix_consensus = Some(consensus.clone());
             state.prefix_arrived = 0;
             state.prefix_generation = generation.wrapping_add(1);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Ok(consensus);
         }
         loop {
@@ -4171,7 +4283,7 @@ impl DpEpCoordinator {
             if state.prefix_generation != generation {
                 return Ok(state.prefix_consensus.clone().unwrap());
             }
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self.condvar_wait(state);
         }
     }
 
@@ -4251,7 +4363,7 @@ impl DpEpCoordinator {
             state.commit_consensus = Some(consensus.clone());
             state.commit_arrived = 0;
             state.commit_generation = generation.wrapping_add(1);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Ok(consensus);
         }
         loop {
@@ -4261,7 +4373,7 @@ impl DpEpCoordinator {
             if state.commit_generation != generation {
                 return Ok(state.commit_consensus.clone().unwrap());
             }
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self.condvar_wait(state);
         }
     }
 
@@ -4314,7 +4426,7 @@ impl DpEpCoordinator {
             state.prepare_generation = generation.wrapping_add(1);
             self.prepare_gen_atomic
                 .store(state.prepare_generation, Ordering::Release);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Err(err);
         }
         state.prepare_arrived_ranks[rank] = true;
@@ -4329,16 +4441,12 @@ impl DpEpCoordinator {
             state.prepare_generation = generation.wrapping_add(1);
             self.prepare_gen_atomic
                 .store(state.prepare_generation, Ordering::Release);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Ok(());
         }
-        let state = self.wait_for_generation(state, &self.prepare_gen_atomic, generation, |s| {
+        self.wait_for_generation_unit(state, &self.prepare_gen_atomic, generation, |s| {
             s.prepare_generation
-        });
-        if let Some(err) = &state.aborted {
-            return Err(err.clone());
-        }
-        Ok(())
+        })
     }
 
     /// Cooperatively waits after an `Idle` wave until either `wake_epoch` advances
@@ -4351,10 +4459,7 @@ impl DpEpCoordinator {
         if state.wake_epoch != seen_epoch || stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        let (state, _) = self
-            .condvar
-            .wait_timeout(state, timeout)
-            .unwrap_or_else(|e| e.into_inner());
+        let state = self.condvar_wait_timeout(state, timeout);
         if let Some(err) = &state.aborted {
             return Err(err.clone());
         }
@@ -4411,7 +4516,7 @@ impl DpEpCoordinator {
             state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
             self.midpoint_gen_atomic
                 .store(state.midpoint_generation, Ordering::Release);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Err(err);
         }
         let generation = state.midpoint_generation;
@@ -4478,7 +4583,7 @@ impl DpEpCoordinator {
             state.midpoint_generation = generation.wrapping_add(1);
             self.midpoint_gen_atomic
                 .store(state.midpoint_generation, Ordering::Release);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Ok(mine);
         }
         let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
@@ -4529,11 +4634,11 @@ impl DpEpCoordinator {
         state.midpoint_causal_bids[rank] = Some(bid);
         state.midpoint_arrived += 1;
         if state.midpoint_arrived == self.catalog.world_size {
-            let bids: Vec<DpEpSplitMidpointBid> = state
-                .midpoint_causal_bids
-                .iter_mut()
-                .map(|slot| slot.take().unwrap())
-                .collect();
+            let mut bids = std::mem::take(&mut state.midpoint_bids_scratch);
+            bids.clear();
+            for slot in &mut state.midpoint_causal_bids {
+                bids.push(slot.take().unwrap());
+            }
             let elected_packed = {
                 let mut ctrl = self
                     .split_controller
@@ -4568,6 +4673,8 @@ impl DpEpCoordinator {
                     }
                 })
                 .collect();
+            bids.clear();
+            state.midpoint_bids_scratch = bids;
             let mine = actions[rank];
             let agreed_packed = agreed.packed_token_capacity;
             state.midpoint_arrived_ranks.fill(false);
@@ -4576,7 +4683,7 @@ impl DpEpCoordinator {
             state.midpoint_generation = generation.wrapping_add(1);
             self.midpoint_gen_atomic
                 .store(state.midpoint_generation, Ordering::Release);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Ok((generation, agreed_packed, mine));
         }
         let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
@@ -4626,16 +4733,12 @@ impl DpEpCoordinator {
             state.midpoint_generation = generation.wrapping_add(1);
             self.midpoint_gen_atomic
                 .store(state.midpoint_generation, Ordering::Release);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Ok(());
         }
-        let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
+        self.wait_for_generation_unit(state, &self.midpoint_gen_atomic, generation, |s| {
             s.midpoint_generation
-        });
-        if let Some(err) = &state.aborted {
-            return Err(err.clone());
-        }
-        Ok(())
+        })
     }
 
     /// Broadcasts rank 0's authoritative Narrow-mode phase-2 verifier choice, per-lane token
@@ -4685,7 +4788,7 @@ impl DpEpCoordinator {
             state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
             self.midpoint_gen_atomic
                 .store(state.midpoint_generation, Ordering::Release);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Err(err);
         }
         if let Some(agreement) = rank0_agreement {
@@ -4716,7 +4819,7 @@ impl DpEpCoordinator {
                 state.midpoint_generation = state.midpoint_generation.wrapping_add(1);
                 self.midpoint_gen_atomic
                     .store(state.midpoint_generation, Ordering::Release);
-                self.condvar.notify_all();
+                self.notify_sleepers(&state);
                 return Err(err);
             }
             state.midpoint_narrow_choice = Some(agreement);
@@ -4740,7 +4843,7 @@ impl DpEpCoordinator {
                     state.midpoint_generation = generation.wrapping_add(1);
                     self.midpoint_gen_atomic
                         .store(state.midpoint_generation, Ordering::Release);
-                    self.condvar.notify_all();
+                    self.notify_sleepers(&state);
                     return Err(err);
                 }
             };
@@ -4750,7 +4853,7 @@ impl DpEpCoordinator {
             state.midpoint_generation = generation.wrapping_add(1);
             self.midpoint_gen_atomic
                 .store(state.midpoint_generation, Ordering::Release);
-            self.condvar.notify_all();
+            self.notify_sleepers(&state);
             return Ok(agreed);
         }
         let state = self.wait_for_generation(state, &self.midpoint_gen_atomic, generation, |s| {
@@ -11183,5 +11286,109 @@ mod tests {
         assert_eq!(SPLIT_MAX_REFRESH_BACKOFF_SHIFT, 2);
         // Expected refresh schedule: 64 -> +128 (192) -> +256 (448) -> +256 (704), never +512.
         assert_eq!(refresh_steps, vec![64, 192, 448, 704]);
+    }
+
+    #[test]
+    fn coordinator_cache_line_padding_and_unit_barrier_fast_exit_and_sleepers() {
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicU64>>(), 64);
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicBool>>(), 64);
+
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest.graphs.push(graph(
+            "narrow-terminal_prefill256",
+            GraphKind::TerminalPrefill,
+            1,
+            256,
+            0,
+            0,
+        ));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest.graphs.push(graph(
+            "narrow-speculative1x1",
+            GraphKind::Speculative,
+            1,
+            1,
+            1,
+            0,
+        ));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 4,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+
+        // Verify hot atomics sit on distinct 64-byte cache lines.
+        let addrs = [
+            std::ptr::addr_of!(coord.mode) as usize,
+            std::ptr::addr_of!(coord.state) as usize,
+            std::ptr::addr_of!(coord.aborted) as usize,
+            std::ptr::addr_of!(coord.wave_waiters) as usize,
+            std::ptr::addr_of!(coord.wave_gen_atomic) as usize,
+            std::ptr::addr_of!(coord.narrow_gen_atomic) as usize,
+            std::ptr::addr_of!(coord.prepare_gen_atomic) as usize,
+            std::ptr::addr_of!(coord.midpoint_gen_atomic) as usize,
+        ];
+        let lines: std::collections::HashSet<usize> = addrs.iter().map(|a| a / 64).collect();
+        assert_eq!(lines.len(), addrs.len(), "coordinator hot fields must occupy distinct cache lines");
+
+        // Exercise 32 rounds of unit-returning barriers (`agree_narrow_prepare`,
+        // `agree_hetero_split_phase2`) and `agree_narrow_to_wide` across 4 threads.
+        std::thread::scope(|s| {
+            for r in 0..4 {
+                let c = coord.clone();
+                s.spawn(move || {
+                    for _ in 0..32 {
+                        c.agree_narrow_prepare(r, Ok(())).unwrap();
+                        c.agree_hetero_split_phase2(r).unwrap();
+                    }
+                    c.agree_narrow_to_wide(r, Ok(())).unwrap();
+                    assert_eq!(c.mode(), ExecutionMode::Wide);
+                });
+            }
+        });
+        assert_eq!(coord.state.lock().unwrap().condvar_sleepers, 0);
+
+        // Exercise condvar sleeper wakeup via `wait_idle` + `wake_all` and abort propagation.
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_epoch = coord.state.lock().unwrap().wake_epoch;
+        let sleeper = {
+            let c = coord.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || c.wait_idle(seen_epoch, &stop, Duration::from_secs(2)))
+        };
+        // Wait briefly for sleeper to register on condvar, then wake it.
+        let wait_start = Instant::now();
+        while coord.state.lock().unwrap().condvar_sleepers == 0
+            && wait_start.elapsed() < Duration::from_millis(200)
+        {
+            std::thread::yield_now();
+        }
+        coord.wake_all();
+        sleeper.join().unwrap().unwrap();
+        assert_eq!(coord.state.lock().unwrap().condvar_sleepers, 0);
+
+        // Verify unit barrier error aborts peers cleanly even if they sleep past spin limit.
+        let err_res = std::thread::scope(|s| {
+            let h0 = s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1));
+                coord.agree_narrow_prepare(0, Err("boom".into()))
+            });
+            let h1 = s.spawn(|| coord.agree_narrow_prepare(1, Ok(())));
+            (h0.join().unwrap(), h1.join().unwrap())
+        });
+        assert!(err_res.0.is_err());
+        assert!(err_res.1.is_err());
+        assert_eq!(coord.state.lock().unwrap().condvar_sleepers, 0);
     }
 }
