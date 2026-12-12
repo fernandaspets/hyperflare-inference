@@ -62,6 +62,19 @@ impl EvictableEntry {
     }
 }
 
+/// Page-release priority policy for [`EvictionOverlay::select_victim`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageReleaseMode {
+    /// Snapshot-only pressure: rank strictly by `(protection_tier, retention_rank, id)`.
+    None,
+    /// Dedicated (non-aliased) KV page pressure: only leaves with `tail_pages` free KV pages.
+    LeafOnly,
+    /// Aliased KV page pressure where every snapshot row has an exclusive backing page.
+    AllSnapshots,
+    /// Aliased KV page pressure with shared backing ranges evaluated by `snap_can_free`.
+    AliasedPredicate,
+}
+
 /// Immutable (or incrementally maintained during commit batches) pre-sorted index of
 /// immediately-evictable checkpoints built at most once per planning scope or commit batch so
 /// repeated single- and multi-victim quotes select the next victim in O(1) amortized time
@@ -73,6 +86,9 @@ pub(crate) struct EvictableCatalog {
     by_eviction_key: Vec<u32>,
     /// Indices into `entries` sorted ascending by page-pressure priority when `can_free_page == true`.
     by_page_pressure_key: Vec<u32>,
+    /// Subset of `entries` with `has_leaf_pages == true`, sorted ascending by `page_pressure_key`
+    /// (identical to `eviction_key` order because leaves have `role_preserving == false`).
+    page_leaf_indices: Vec<u32>,
     /// Base entries invalidated by committed evictions in a multi-lane commit batch.
     invalidated: HashSet<CheckpointId>,
     /// Live nodes whose eligibility/priority changed after committed evictions in a commit batch.
@@ -81,11 +97,10 @@ pub(crate) struct EvictableCatalog {
 
 impl EvictableCatalog {
     pub(crate) fn build(cache: &PrefixCheckpointCache) -> Self {
-        let mut entries = Vec::with_capacity(cache.ready_checkpoints);
-        for node in cache.nodes.values() {
-            if !PrefixCheckpointCache::is_eviction_candidate(node) {
-                continue;
-            }
+        let mut entries = Vec::with_capacity(cache.evictable.len());
+        let mut page_leaf_indices = Vec::with_capacity(cache.evictable_page_leaves.len());
+        // `cache.evictable` is already sorted ascending by `(protection_tier, retention_rank, id)`.
+        for node in cache.eviction_candidates() {
             if node.last_use.max(node.ready_after) > cache.completed {
                 continue;
             }
@@ -95,27 +110,32 @@ impl EvictableCatalog {
                 .and_then(|parent| cache.nodes.get(&parent))
                 .map_or(0, |parent| parent.prefix.consumed_tokens);
             let leaf_tokens = node.prefix.consumed_tokens.saturating_sub(parent_tokens);
+            let has_leaf_pages = node.child_count == 0 && !node.tail_pages.is_empty();
+            let idx = entries.len() as u32;
+            if has_leaf_pages {
+                page_leaf_indices.push(idx);
+            }
             entries.push(EvictableEntry {
                 id: node.id,
                 snapshot: node.snapshot,
                 rank: node.retention_rank(),
                 protection_tier: node.protection_tier(),
                 role_preserving,
-                has_leaf_pages: node.child_count == 0 && !node.tail_pages.is_empty(),
+                has_leaf_pages,
                 is_leaf_endpoint_with_parent: node.child_count == 0
                     && node.role == RetentionRole::Endpoint
                     && node.parent.is_some(),
                 leaf_tokens,
             });
         }
-        let mut by_eviction_key: Vec<u32> = (0..entries.len() as u32).collect();
-        by_eviction_key.sort_unstable_by_key(|&idx| entries[idx as usize].eviction_key());
+        let by_eviction_key: Vec<u32> = (0..entries.len() as u32).collect();
         let mut by_page_pressure_key: Vec<u32> = (0..entries.len() as u32).collect();
         by_page_pressure_key.sort_unstable_by_key(|&idx| entries[idx as usize].page_pressure_key());
         Self {
             entries,
             by_eviction_key,
             by_page_pressure_key,
+            page_leaf_indices,
             invalidated: HashSet::new(),
             extra_candidates: Vec::new(),
         }
@@ -328,11 +348,20 @@ impl<'a> EvictionOverlay<'a> {
         mut f: impl FnMut(SnapshotId),
     ) -> usize {
         let mut count = 0usize;
-        for node in self.base.nodes.values() {
-            if self.evicted.contains(&node.id) {
+        for &(_, _, id) in &self.base.evictable {
+            if self.is_evicted_or_patched(id) {
                 continue;
             }
+            let node = &self.base.nodes[&id];
             if self.evaluate_node(node, below, protected_token_budget).is_some() {
+                count += 1;
+                f(node.snapshot);
+            }
+        }
+        for &id in &self.dirty_candidates {
+            if let Some(node) = self.base.nodes.get(&id)
+                && self.evaluate_node(node, below, protected_token_budget).is_some()
+            {
                 count += 1;
                 f(node.snapshot);
             }
@@ -341,24 +370,18 @@ impl<'a> EvictionOverlay<'a> {
     }
 
     /// Selects the next immediate eviction victim matching `eviction_candidate_within_budget`
-    /// (`page_pressure == false`) or `eviction_candidate_with_priority` with
-    /// `page_pressure_victim_priority` (`page_pressure == true`), using `catalog` when supplied.
-    ///
-    /// `snap_can_free(snapshot)` returns whether evicting `snapshot` can free at least one
-    /// backing page (not completely covered by non-evictable owned snapshots). When
-    /// `all_snaps_can_free == true`, `snap_can_free` is skipped and the pre-sorted
-    /// `by_page_pressure_key` order terminates at the first eligible unmodified entry.
+    /// (`PageReleaseMode::None`) or `page_pressure_victim_priority` (page-pressure modes),
+    /// using `catalog` when supplied.
     pub(crate) fn select_victim(
         &self,
         catalog: Option<&EvictableCatalog>,
         below: Option<RetentionRank>,
         protected_token_budget: Option<u64>,
-        page_pressure: bool,
-        all_snaps_can_free: bool,
+        mode: PageReleaseMode,
         mut snap_can_free: impl FnMut(SnapshotId) -> bool,
     ) -> Option<(CheckpointId, u64)> {
         let next_id = self.base.next_id;
-        if !page_pressure {
+        if mode == PageReleaseMode::None {
             let mut best: Option<((u8, RetentionRank, CheckpointId), CheckpointId, u64)> = None;
             if let Some(cat) = catalog {
                 for &idx in &cat.by_eviction_key {
@@ -387,9 +410,22 @@ impl<'a> EvictionOverlay<'a> {
                     }
                 }
             } else {
-                for node in self.base.nodes.values() {
+                for &(_, _, id) in &self.base.evictable {
+                    if self.is_evicted_or_patched(id) {
+                        continue;
+                    }
+                    let node = &self.base.nodes[&id];
                     if let Some((e, cost)) =
                         self.evaluate_node(node, below, protected_token_budget)
+                    {
+                        best = Some((e.eviction_key(), e.id, cost));
+                        break;
+                    }
+                }
+                for &id in &self.dirty_candidates {
+                    if let Some(node) = self.base.nodes.get(&id)
+                        && let Some((e, cost)) =
+                            self.evaluate_node(node, below, protected_token_budget)
                     {
                         let key = e.eviction_key();
                         if best.is_none_or(|(bk, _, _)| key < bk) {
@@ -408,28 +444,69 @@ impl<'a> EvictionOverlay<'a> {
             let pk = e.page_pressure_key();
             (!can_free, pk.0, pk.1, pk.2, pk.3, pk.4, pk.5)
         };
+        let eval_can_free = |e: EvictableEntry, snap_fn: &mut dyn FnMut(SnapshotId) -> bool| -> bool {
+            match mode {
+                PageReleaseMode::None => false,
+                PageReleaseMode::LeafOnly => e.has_leaf_pages,
+                PageReleaseMode::AllSnapshots => true,
+                PageReleaseMode::AliasedPredicate => e.has_leaf_pages || snap_fn(e.snapshot),
+            }
+        };
         let mut best: Option<(PressureKey, CheckpointId, u64)> = None;
         if let Some(cat) = catalog {
-            for &idx in &cat.by_page_pressure_key {
-                let e = cat.entries[idx as usize];
-                if self.is_evicted_or_patched(e.id) || cat.invalidated.contains(&e.id) {
-                    continue;
-                }
-                if below.is_some_and(|limit| (e.rank, e.id.value()) >= (limit, next_id)) {
-                    continue;
-                }
-                let Some(cost) = e.budget_cost(below, protected_token_budget) else {
-                    continue;
-                };
-                let can_free = e.has_leaf_pages || all_snaps_can_free || snap_can_free(e.snapshot);
-                let key = full_key(e, can_free);
-                if best.is_none_or(|(bk, _, _)| key < bk) {
-                    best = Some((key, e.id, cost));
-                }
-                if can_free {
-                    // Entries are sorted ascending by `page_pressure_key`, so the first
-                    // `can_free == true` entry strictly beats every remaining catalog entry.
+            if mode == PageReleaseMode::LeafOnly {
+                for &idx in &cat.page_leaf_indices {
+                    let e = cat.entries[idx as usize];
+                    if self.is_evicted_or_patched(e.id) || cat.invalidated.contains(&e.id) {
+                        continue;
+                    }
+                    if below.is_some_and(|limit| (e.rank, e.id.value()) >= (limit, next_id)) {
+                        continue;
+                    }
+                    let Some(cost) = e.budget_cost(below, protected_token_budget) else {
+                        continue;
+                    };
+                    best = Some((full_key(e, true), e.id, cost));
                     break;
+                }
+                if best.is_none() {
+                    for &idx in &cat.by_page_pressure_key {
+                        let e = cat.entries[idx as usize];
+                        if self.is_evicted_or_patched(e.id) || cat.invalidated.contains(&e.id) {
+                            continue;
+                        }
+                        if below.is_some_and(|limit| (e.rank, e.id.value()) >= (limit, next_id)) {
+                            continue;
+                        }
+                        let Some(cost) = e.budget_cost(below, protected_token_budget) else {
+                            continue;
+                        };
+                        best = Some((full_key(e, e.has_leaf_pages), e.id, cost));
+                        break;
+                    }
+                }
+            } else {
+                for &idx in &cat.by_page_pressure_key {
+                    let e = cat.entries[idx as usize];
+                    if self.is_evicted_or_patched(e.id) || cat.invalidated.contains(&e.id) {
+                        continue;
+                    }
+                    if below.is_some_and(|limit| (e.rank, e.id.value()) >= (limit, next_id)) {
+                        continue;
+                    }
+                    let Some(cost) = e.budget_cost(below, protected_token_budget) else {
+                        continue;
+                    };
+                    let can_free = eval_can_free(e, &mut snap_can_free);
+                    let key = full_key(e, can_free);
+                    if best.is_none_or(|(bk, _, _)| key < bk) {
+                        best = Some((key, e.id, cost));
+                    }
+                    if can_free {
+                        // Entries are sorted ascending by `page_pressure_key`, so the first
+                        // `can_free == true` entry strictly beats every remaining catalog entry.
+                        break;
+                    }
                 }
             }
             for &id in cat.extra_candidates.iter().chain(&self.dirty_candidates) {
@@ -437,8 +514,7 @@ impl<'a> EvictionOverlay<'a> {
                     && let Some((e, cost)) =
                         self.evaluate_node(node, below, protected_token_budget)
                 {
-                    let can_free =
-                        e.has_leaf_pages || all_snaps_can_free || snap_can_free(e.snapshot);
+                    let can_free = eval_can_free(e, &mut snap_can_free);
                     let key = full_key(e, can_free);
                     if best.is_none_or(|(bk, _, _)| key < bk) {
                         best = Some((key, e.id, cost));
@@ -446,10 +522,58 @@ impl<'a> EvictionOverlay<'a> {
                 }
             }
         } else {
-            for node in self.base.nodes.values() {
-                if let Some((e, cost)) = self.evaluate_node(node, below, protected_token_budget) {
-                    let can_free =
-                        e.has_leaf_pages || all_snaps_can_free || snap_can_free(e.snapshot);
+            if mode == PageReleaseMode::LeafOnly {
+                for &(_, _, id) in &self.base.evictable_page_leaves {
+                    if self.is_evicted_or_patched(id) {
+                        continue;
+                    }
+                    let node = &self.base.nodes[&id];
+                    if let Some((e, cost)) =
+                        self.evaluate_node(node, below, protected_token_budget)
+                    {
+                        best = Some((full_key(e, true), e.id, cost));
+                        break;
+                    }
+                }
+                if best.is_none() {
+                    for &(_, _, id) in &self.base.evictable {
+                        if self.is_evicted_or_patched(id) {
+                            continue;
+                        }
+                        let node = &self.base.nodes[&id];
+                        if let Some((e, cost)) =
+                            self.evaluate_node(node, below, protected_token_budget)
+                        {
+                            let key = full_key(e, e.has_leaf_pages);
+                            if best.is_none_or(|(bk, _, _)| key < bk) {
+                                best = Some((key, e.id, cost));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &(_, _, id) in &self.base.evictable {
+                    if self.is_evicted_or_patched(id) {
+                        continue;
+                    }
+                    let node = &self.base.nodes[&id];
+                    if let Some((e, cost)) =
+                        self.evaluate_node(node, below, protected_token_budget)
+                    {
+                        let can_free = eval_can_free(e, &mut snap_can_free);
+                        let key = full_key(e, can_free);
+                        if best.is_none_or(|(bk, _, _)| key < bk) {
+                            best = Some((key, e.id, cost));
+                        }
+                    }
+                }
+            }
+            for &id in &self.dirty_candidates {
+                if let Some(node) = self.base.nodes.get(&id)
+                    && let Some((e, cost)) =
+                        self.evaluate_node(node, below, protected_token_budget)
+                {
+                    let can_free = eval_can_free(e, &mut snap_can_free);
                     let key = full_key(e, can_free);
                     if best.is_none_or(|(bk, _, _)| key < bk) {
                         best = Some((key, e.id, cost));

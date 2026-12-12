@@ -10,6 +10,7 @@ mod cost;
 mod checkpoints;
 pub use checkpoints::{CheckpointAccounting, PlanningScope};
 mod learning;
+mod page_pool;
 mod policy;
 mod refresh;
 mod service;
@@ -799,7 +800,7 @@ pub struct RequestScheduler {
     identity: [u8; 32],
     cache: PrefixCheckpointCache,
     slots: Vec<Slot>,
-    free_pages: BTreeSet<PageId>,
+    free_pages: page_pool::PagePool,
     free_image_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
@@ -940,7 +941,7 @@ impl RequestScheduler {
                     retiring: false,
                 })
                 .collect(),
-            free_pages: (0..limits.pages).map(PageId).collect(),
+            free_pages: page_pool::PagePool::new(limits.pages),
             free_snapshots: (0..limits.snapshots).map(SnapshotId).collect(),
             snapshot_pages: Vec::new(),
             snapshot_alias_index: cache_memory::SnapshotAliasIndex::default(),
@@ -2251,6 +2252,22 @@ impl RequestScheduler {
         Ok(request)
     }
 
+    /// Allocates `count` free pages in ascending execution order.
+    ///
+    /// On unaliased pools (`snapshot_pages.is_empty()`), uses best-fit buddy contiguous
+    /// placement (preferring pages immediately after `after`) to minimize KV page-ID
+    /// fragmentation. On VMM-aliased pools, draws lowest-ID pages first so upper
+    /// snapshot-backing ranges stay undisturbed.
+    fn allocate_pages(&mut self, count: usize, after: Option<PageId>) -> Vec<PageId> {
+        if self.snapshot_pages.is_empty() {
+            self.free_pages.allocate_contiguous_near(count, after)
+        } else {
+            (0..count)
+                .map(|_| self.free_pages.pop_first().unwrap())
+                .collect()
+        }
+    }
+
     fn ensure_resources(&mut self, pages: usize, snapshots: usize) -> Result<()> {
         let mut prefix_state: Option<bool> = None;
         loop {
@@ -2391,11 +2408,18 @@ impl RequestScheduler {
                 }
             }
             let take = want.min(self.free_pages.len());
+            let after = {
+                let request = self.slots[slot].request.as_ref().unwrap();
+                request
+                    .reserved_pages
+                    .first()
+                    .copied()
+                    .or_else(|| request.private_pages.last().copied())
+                    .or_else(|| request.shared_pages.last().copied())
+            };
             // Reserved pages are taken from the back, so new pages go behind the remaining ones.
-            let mut pages: Vec<_> = (0..take)
-                .map(|_| self.free_pages.pop_first().unwrap())
-                .rev()
-                .collect();
+            let mut pages = self.allocate_pages(take, after);
+            pages.reverse();
             let request = self.slots[slot].request.as_mut().unwrap();
             pages.append(&mut request.reserved_pages);
             request.reserved_pages = pages;
@@ -2743,9 +2767,7 @@ impl RequestScheduler {
                 let snapshot = self
                     .reserve_snapshot(reserved_count + ticket_pages)
                     .unwrap();
-                let pages: Vec<_> = (0..inbound.pages)
-                    .map(|_| self.free_pages.pop_first().unwrap())
-                    .collect();
+                let pages = self.allocate_pages(inbound.pages, lookup.pages.last().copied());
                 self.tickets.insert(
                     inbound.key,
                     Ticket {
@@ -2771,9 +2793,7 @@ impl RequestScheduler {
                     .push((handle, fresh_admission));
             }
         }
-        let mut reserved_pages: Vec<_> = (0..reserved_count)
-            .map(|_| self.free_pages.pop_first().unwrap())
-            .collect();
+        let mut reserved_pages = self.allocate_pages(reserved_count, lookup.pages.last().copied());
         reserved_pages.reverse();
         let (phase, prefix, prefix_snapshot, shared_pages) = if inbound.is_some() {
             (RequestPhase::Inbound, None, None, Vec::new())
@@ -3500,9 +3520,7 @@ impl RequestScheduler {
             } else {
                 None
             };
-            let mut reserved: Vec<_> = (0..count)
-                .map(|_| self.free_pages.pop_first().unwrap())
-                .collect();
+            let mut reserved = self.allocate_pages(count, None);
             reserved.reverse();
             self.request_mut(handle)?.reserved_pages = reserved;
             if let Err(error) = resources {

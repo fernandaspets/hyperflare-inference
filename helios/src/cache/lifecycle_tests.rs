@@ -91,6 +91,8 @@ impl Fixture {
                 pending_ready: cache.pending_ready.clone(),
                 children: cache.children.clone(),
                 reused_by_node_epoch: cache.reused_by_node_epoch.clone(),
+                evictable: cache.evictable.clone(),
+                evictable_page_leaves: cache.evictable_page_leaves.clone(),
                 owned_pages: cache.owned_pages.clone(),
                 owned_snapshots: cache.owned_snapshots.clone(),
                 retirement: cache.retirement.clone(),
