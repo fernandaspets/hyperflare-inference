@@ -450,7 +450,8 @@ fn reads_speculative_survival(manifest: &ExecutionManifest, graph: &super::Graph
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExecutionTiming {
-    /// Local CUDA event intervals for up to sixteen ranks; absent ranks have no interval.
+    /// Local CUDA event intervals for up to sixteen ranks; absent ranks or
+    /// unusable event samples have no interval.
     pub gpu_ns: [Option<u64>; 16],
     /// Per-table minima of the readiness-through-barrier and barrier-only intervals.
     pub readiness: Option<ReadinessIntervals>,
@@ -824,6 +825,17 @@ impl GraphExecutor {
     /// Construct rank-local streams without launching any collective graphs.
     pub(crate) unsafe fn new_unstarted(manifest: ExecutionManifest) -> Result<Self> {
         manifest.validate()?;
+        let model = Stream::open(manifest.context, manifest.device)?;
+        let copy = Stream::open(manifest.context, manifest.device)?;
+        unsafe { Self::new_unstarted_with_streams(manifest, model, copy) }
+    }
+
+    unsafe fn new_unstarted_with_streams(
+        manifest: ExecutionManifest,
+        model: Stream,
+        copy: Stream,
+    ) -> Result<Self> {
+        manifest.validate()?;
         let upload_capacity = manifest
             .graphs
             .iter()
@@ -831,8 +843,6 @@ impl GraphExecutor {
             .max()
             .unwrap_or(0)
             .saturating_mul(manifest.request_capacity());
-        let model = Stream::open(manifest.context, manifest.device)?;
-        let copy = Stream::open(manifest.context, manifest.device)?;
         #[cfg(not(windows))]
         let queued_copy = None;
         #[cfg(windows)]
@@ -1804,7 +1814,9 @@ impl GraphExecutor {
         #[cfg(target_os = "linux")]
         if let Some(slot) = self.graph_duration_ns.get_mut(pending.graph_index) {
             self.last_completion_at = Some(Instant::now());
-            *slot = update_duration_estimate(*slot, elapsed_ns);
+            if let Some(elapsed_ns) = elapsed_ns {
+                *slot = update_duration_estimate(*slot, elapsed_ns);
+            }
         }
         let readiness = if consumes_engram {
             frame.readiness.as_ref().map(|readback| {
@@ -1813,7 +1825,12 @@ impl GraphExecutor {
             }).transpose()
         } else { Ok(None) };
         let readiness = match readiness {
-            Ok(value) if value.is_none_or(|sample| sample.wait_ns() <= elapsed_ns) => value,
+            Ok(value)
+                if value
+                    .is_none_or(|sample| elapsed_ns.is_none_or(|ns| sample.wait_ns() <= ns)) =>
+            {
+                value
+            }
             value => {
                 let error = value.err().unwrap_or_else(|| Error::execution(ExecutionError::Completion,
                     "readiness delay exceeds its enclosing CUDA interval"));
@@ -1876,7 +1893,7 @@ impl GraphExecutor {
             timing: ExecutionTiming {
                 readiness,
                 gpu_ns: [
-                    Some(elapsed_ns),
+                    elapsed_ns,
                     None,
                     None,
                     None,
@@ -2907,5 +2924,393 @@ mod confidence_tests {
             bytes: &bytes[0..4],
         }];
         assert!(validate_uploads_indexed(&manifest, &indices, 0, &reserved, &mut s_idx).is_err());
+    }
+}
+
+#[cfg(test)]
+mod event_duration_tests {
+    use super::*;
+    use crate::{
+        cuda::test_driver,
+        execution::{
+            ABI_VERSION, BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode,
+        },
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const TOKEN_CAP: usize = DEFAULT_COMPLETION_TOKEN_CAPACITY;
+    const RECORD_FIELDS: usize = COMPLETION_METADATA_FIELDS + TOKEN_CAP;
+    const FRAME_RECORD_BYTES: usize = RECORD_FIELDS * size_of::<i64>();
+
+    struct BackingBuffers {
+        frame_index: Box<[u8]>,
+        submission_sequence: Box<[u8]>,
+        completion_records: Box<[u8]>,
+        tokens: Box<[u8]>,
+        readiness_timestamps: Option<Box<[u8]>>,
+    }
+
+    struct Harness {
+        scope: test_driver::Scope,
+        executor: Option<GraphExecutor>,
+        readiness_triplet: Rc<Cell<[u64; 3]>>,
+        _backing: BackingBuffers,
+    }
+
+    impl Harness {
+        fn new(integrated: bool, with_readiness: bool) -> Self {
+            let scope = test_driver::Scope::new(integrated);
+            let mut backing = BackingBuffers {
+                frame_index: vec![0u8; 4].into_boxed_slice(),
+                submission_sequence: vec![0u8; 8].into_boxed_slice(),
+                completion_records: vec![0u8; 2 * FRAME_RECORD_BYTES].into_boxed_slice(),
+                tokens: vec![0u8; 8].into_boxed_slice(),
+                readiness_timestamps: with_readiness.then(|| vec![0u8; 2 * 24].into_boxed_slice()),
+            };
+            let frame_index_addr = backing.frame_index.as_mut_ptr() as usize;
+            let seq_addr = backing.submission_sequence.as_mut_ptr() as usize;
+            let records_addr = backing.completion_records.as_mut_ptr() as usize;
+            let tokens_addr = backing.tokens.as_mut_ptr() as usize;
+            let readiness_addr = backing
+                .readiness_timestamps
+                .as_mut()
+                .map(|buf| buf.as_mut_ptr() as usize);
+
+            let mut buffers = vec![
+                BufferDescriptor {
+                    name: "frame_index".into(),
+                    address: frame_index_addr,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "submission_sequence".into(),
+                    address: seq_addr,
+                    nbytes: 8,
+                    dtype: Dtype::Int64,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "completion_records".into(),
+                    address: records_addr,
+                    nbytes: 2 * FRAME_RECORD_BYTES,
+                    dtype: Dtype::Int64,
+                    shape: vec![2, 1, RECORD_FIELDS],
+                    strides: vec![RECORD_FIELDS, RECORD_FIELDS, 1],
+                },
+                BufferDescriptor {
+                    name: "tokens".into(),
+                    address: tokens_addr,
+                    nbytes: 8,
+                    dtype: Dtype::Int64,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+            ];
+            if let Some(addr) = readiness_addr {
+                buffers.push(BufferDescriptor {
+                    name: "readiness_timestamps".into(),
+                    address: addr,
+                    nbytes: 2 * 24,
+                    dtype: Dtype::Int64,
+                    shape: vec![2, 3],
+                    strides: vec![3, 1],
+                });
+            }
+
+            let manifest = ExecutionManifest {
+                abi_version: ABI_VERSION,
+                context: 0x1000,
+                device: 0,
+                max_active: 1,
+                graphs: vec![GraphDescriptor {
+                    name: "speculative1x4".into(),
+                    kind: GraphKind::Speculative,
+                    sampling_mode: SamplingMode::General,
+                    handle: 0x5000,
+                    batch_capacity: 1,
+                    token_capacity: 4,
+                    prefill_capacity: 0,
+                    packed_token_capacity: 4,
+                    draft_tokens: 3,
+                    confidence_width: 0,
+                    estimated_duration_ns: 1_000_000,
+                    input_bindings: vec![
+                        InputBinding {
+                            buffer_name: "frame_index".into(),
+                            host_offset: 0,
+                            nbytes: 4,
+                        },
+                        InputBinding {
+                            buffer_name: "submission_sequence".into(),
+                            host_offset: 8,
+                            nbytes: 8,
+                        },
+                        InputBinding {
+                            buffer_name: "tokens".into(),
+                            host_offset: 16,
+                            nbytes: 8,
+                        },
+                    ],
+                    tuned_bindings: Vec::new(),
+                }],
+                peer_copy_graphs: Vec::new(),
+                tuning_graphs: Vec::new(),
+                buffers,
+                input_frame_bytes: 24,
+                async_transfer_channels: 0,
+                queued_upload_module: None,
+                completion_token_capacity: TOKEN_CAP,
+                cache: None,
+                collectives: None,
+                async_transfers: None,
+                engram: None,
+                offload: None,
+                persistent_workers: Vec::new(),
+            };
+
+            let readiness_triplet = Rc::new(Cell::new([1_000u64, 1_500, 2_000]));
+            let readiness_for_hook = readiness_triplet.clone();
+            scope.set_launch_hook(move |_graph| {
+                // SAFETY: `backing` stays pinned in `Harness` until after `executor.close()`.
+                let index =
+                    unsafe { i32::from_ne_bytes(*(frame_index_addr as *const [u8; 4])) as usize };
+                let seq = unsafe { i64::from_ne_bytes(*(seq_addr as *const [u8; 8])) };
+                let mut tokens = vec![-1i64; TOKEN_CAP];
+                tokens[0] = 42;
+                let record = CompletionRecord {
+                    generation: 1,
+                    submission_sequence: seq,
+                    consumed_tokens: seq,
+                    generated_tokens: seq,
+                    token_id: 42,
+                    status: 1,
+                    error_code: 0,
+                    reserved: 0,
+                    vector: Some(TokenVector {
+                        emitted_count: 1,
+                        offered_drafts: 0,
+                        accepted_drafts: 0,
+                        copy_offered_mask: 0,
+                        model_reserved: -1,
+                        draft_cache_consumed: 0,
+                        verification_width: 4,
+                        tokens,
+                    }),
+                };
+                let dst = (records_addr + index * FRAME_RECORD_BYTES) as *mut u8;
+                for (i, field) in record.fields().into_iter().enumerate() {
+                    let bytes = field.to_ne_bytes();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(i * 8), 8);
+                    }
+                }
+                if let Some(addr) = readiness_addr {
+                    let triplet = readiness_for_hook.get();
+                    let dst = (addr + index * 24) as *mut u8;
+                    for (i, ts) in triplet.into_iter().enumerate() {
+                        let bytes = ts.to_ne_bytes();
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(i * 8), 8);
+                        }
+                    }
+                }
+            });
+
+            let model = scope.stream(manifest.context);
+            let copy = scope.stream(manifest.context);
+            let mut executor =
+                unsafe { GraphExecutor::new_unstarted_with_streams(manifest, model, copy) }
+                    .unwrap();
+            executor.finish_startup().unwrap();
+            Self {
+                scope,
+                executor: Some(executor),
+                readiness_triplet,
+                _backing: backing,
+            }
+        }
+
+        fn executor_mut(&mut self) -> &mut GraphExecutor {
+            self.executor.as_mut().unwrap()
+        }
+
+        fn submit_one(&mut self) -> Result<Option<Fence>> {
+            let token_bytes = 7i64.to_ne_bytes();
+            let uploads = [Upload {
+                buffer: "tokens",
+                offset: 0,
+                bytes: &token_bytes,
+            }];
+            self.executor_mut().submit(0, &uploads, false)
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            if let Some(mut executor) = self.executor.take() {
+                let _ = executor.close();
+            }
+        }
+    }
+
+    #[test]
+    fn non_positive_and_non_finite_cuda_event_durations_do_not_poison_executor() {
+        let mut harness = Harness::new(false, false);
+
+        for bad_ms in [
+            0.0,
+            -0.0,
+            -0.25,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1e-7,
+            f32::MAX,
+        ] {
+            harness.scope.set_elapsed_ms(bad_ms);
+            let fence = harness.submit_one().unwrap().unwrap();
+            let completion = harness
+                .executor_mut()
+                .poll()
+                .unwrap_or_else(|err| panic!("bad sample {bad_ms:?} poisoned executor: {err}"))
+                .unwrap();
+            assert_eq!(completion.fence, fence);
+            assert_eq!(completion.timing.gpu_ns[0], None, "millis={bad_ms:?}");
+            assert_eq!(completion.records[0].token_id, 42);
+            assert!(!harness.executor_mut().is_poisoned(), "millis={bad_ms:?}");
+        }
+
+        harness.scope.set_elapsed_ms(1.25);
+        let fence = harness.submit_one().unwrap().unwrap();
+        let completion = harness.executor_mut().poll().unwrap().unwrap();
+        assert_eq!(completion.fence, fence);
+        assert_eq!(completion.timing.gpu_ns[0], Some(1_250_000));
+        assert!(!harness.executor_mut().is_poisoned());
+
+        let shutdown = harness.executor.take().unwrap().close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none(), "{:?}", shutdown.error);
+    }
+
+    #[test]
+    fn predictive_park_preserves_duration_estimate_when_event_duration_is_unusable() {
+        let mut harness = Harness::new(true, false);
+
+        harness.scope.set_elapsed_ms(1.25);
+        let _ = harness.submit_one().unwrap().unwrap();
+        let first = harness.executor_mut().poll().unwrap().unwrap();
+        assert_eq!(first.timing.gpu_ns[0], Some(1_250_000));
+        let recorded_after_valid = harness.executor_mut().graph_duration_ns.first().copied();
+
+        harness.scope.set_elapsed_ms(0.0);
+        let _ = harness.submit_one().unwrap().unwrap();
+        let second = harness.executor_mut().poll().unwrap().unwrap();
+        assert_eq!(second.timing.gpu_ns[0], None);
+        assert!(!harness.executor_mut().is_poisoned());
+        assert_eq!(
+            harness.executor_mut().graph_duration_ns.first().copied(),
+            recorded_after_valid,
+            "unusable timing sample must preserve the predictive park duration estimate"
+        );
+        if let Some(expected) = recorded_after_valid {
+            assert_eq!(expected, 1_250_000);
+        }
+    }
+
+    #[test]
+    fn cuda_driver_error_from_event_elapsed_still_poisons_executor() {
+        for code in [600, 719] {
+            let mut harness = Harness::new(false, false);
+            harness.scope.set_elapsed_error(code);
+            let _ = harness.submit_one().unwrap().unwrap();
+            let err = harness.executor_mut().poll().unwrap_err();
+            assert!(
+                matches!(err, Error::Execution(ExecutionError::Driver(ref cuda)) if cuda.code == code),
+                "expected CUDA driver error {code}, got {err:?}"
+            );
+            assert!(harness.executor_mut().is_poisoned());
+            assert!(matches!(
+                harness.executor_mut().poll().unwrap_err(),
+                Error::Execution(ExecutionError::Poisoned(_))
+            ));
+            assert!(matches!(
+                harness.submit_one().unwrap_err(),
+                Error::Execution(ExecutionError::Poisoned(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn readiness_validation_handles_absent_event_duration_and_still_enforces_bounds() {
+        // 1. Valid readiness timestamps with an absent CUDA event interval succeed and preserve
+        //    multi-rank readiness binding symmetry.
+        let mut harness = Harness::new(false, true);
+        harness.readiness_triplet.set([1_000, 1_500, 2_000]);
+        harness.scope.set_elapsed_ms(0.0);
+        let _ = harness.submit_one().unwrap().unwrap();
+        let mut completion = harness.executor_mut().poll().unwrap().unwrap();
+        assert_eq!(completion.timing.gpu_ns[0], None);
+        assert_eq!(completion.timing.readiness.unwrap().wait_ns(), 500);
+        assert_eq!(
+            crate::scheduler::observed_duration_ns(completion.timing),
+            None
+        );
+        assert!(!harness.executor_mut().is_poisoned());
+
+        let mut peer_timing = ExecutionTiming::default();
+        peer_timing.gpu_ns[0] = Some(1_250_000);
+        peer_timing.readiness = Some(
+            ReadinessIntervals::decode(
+                &[1_000u64, 1_300, 2_000]
+                    .into_iter()
+                    .flat_map(u64::to_ne_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        completion.timing.merge_rank(1, peer_timing).unwrap();
+        assert_eq!(completion.timing.gpu_ns[0], None);
+        assert_eq!(completion.timing.gpu_ns[1], Some(1_250_000));
+        assert_eq!(completion.timing.readiness.unwrap().wait_ns(), 500);
+        assert!(
+            crate::scheduler::observed_duration_ns(completion.timing)
+                .is_some_and(|ns| ns >= 1_250_000)
+        );
+
+        // 2. Valid readiness within a positive enclosing CUDA interval succeeds.
+        harness.scope.set_elapsed_ms(0.001); // 1_000 ns
+        let _ = harness.submit_one().unwrap().unwrap();
+        let within = harness.executor_mut().poll().unwrap().unwrap();
+        assert_eq!(within.timing.gpu_ns[0], Some(1_000));
+        assert_eq!(within.timing.readiness.unwrap().wait_ns(), 500);
+
+        // 3. Readiness exceeding a positive enclosing CUDA interval still poisons.
+        harness.readiness_triplet.set([1_000, 6_000, 7_000]); // wait_ns = 5_000 > 1_000
+        let _ = harness.submit_one().unwrap().unwrap();
+        let err = harness.executor_mut().poll().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("readiness delay exceeds its enclosing CUDA interval"),
+            "{err}"
+        );
+        assert!(harness.executor_mut().is_poisoned());
+
+        // 4. Malformed readiness timestamps still poison even when the event interval is absent.
+        let mut malformed = Harness::new(false, true);
+        malformed.readiness_triplet.set([0, 10, 20]);
+        malformed.scope.set_elapsed_ms(0.0);
+        let _ = malformed.submit_one().unwrap().unwrap();
+        let err = malformed.executor_mut().poll().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("readiness timestamps must be positive and ordered"),
+            "{err}"
+        );
+        assert!(malformed.executor_mut().is_poisoned());
     }
 }
