@@ -13,13 +13,14 @@ use deepseek_recipe_core::{
     messages::{InputMessage, ToolCall},
     multimodal::{ImageDetail, ImageSource},
     prompt::Prompt,
-    special_tokens::SpecialToken,
+    special_tokens::{DefaultSpecialTokens, SpecialToken, SpecialTokens},
     tools::{ToolChoice, ToolDefinition},
 };
 use deepseek_recipe_encoding::{
     PromptEncoding, dsv4::DeepseekV4Encoding, dsv41::DeepseekV41Encoding,
 };
 
+const DEFAULT_SPECIAL_TOKENS: DefaultSpecialTokens = DefaultSpecialTokens;
 const IMAGE_SPECIAL_TOKEN: &str = SpecialToken::Image.default_str();
 
 pub(super) fn invalid(message: impl Into<String>) -> Error {
@@ -399,8 +400,13 @@ fn official(
     encoder: PromptEncoder,
     conversation: &Conversation,
     reasoning_effort_score: Option<u8>,
-) -> Result<deepseek_recipe_encoding::RenderedPrompt> {
-    Ok(match encoder {
+) -> Result<(deepseek_recipe_encoding::RenderedPrompt, &'static str)> {
+    // Both `DeepseekV4Encoding::new()` and `DeepseekV41Encoding::new()` use
+    // `DefaultSpecialTokens`. Returning the matching BOS spelling here keeps
+    // `strip_leading_bos_boundary` tied to the configured token table if custom
+    // special tokens are ever wired into `official()`.
+    let bos = DEFAULT_SPECIAL_TOKENS.token(SpecialToken::Bos);
+    let rendered = match encoder {
         PromptEncoder::DeepseekV4 => DeepseekV4Encoding::new().render_conversation(conversation),
         PromptEncoder::DeepseekV41 => {
             let mut encoder = DeepseekV41Encoding::new();
@@ -412,7 +418,8 @@ fn official(
             encoder.render_conversation(conversation)
         }
         PromptEncoder::Jinja | PromptEncoder::TmlV0 => unreachable!(),
-    })
+    };
+    Ok((rendered, bos))
 }
 
 pub(super) fn render(
@@ -432,7 +439,7 @@ pub(super) fn render_with_prefix(
 ) -> Result<(RenderedPrompt, Option<super::RenderedPrefix>, usize)> {
     let (conversation, assistant_hints, reasoning_effort_score) =
         conversation(frontend, messages, options)?;
-    let rendered = official(
+    let (rendered, bos) = official(
         frontend.prompt_encoder,
         &conversation,
         reasoning_effort_score,
@@ -483,7 +490,8 @@ pub(super) fn render_with_prefix(
             return Err(invalid("rendered assistant message is missing"));
         }
     }
-    let message_end_bytes = strip_leading_bos_boundary(&rendered.prompt, &rendered.message_boundaries)?;
+    let message_end_bytes =
+        strip_leading_bos_boundary(&rendered.prompt, &rendered.message_boundaries, bos)?;
     if checkpoint_hints.is_empty()
         && !message_end_bytes.windows(2).any(|w| w[0] > w[1])
         && let Some(super::RenderedPrefix {
@@ -731,9 +739,12 @@ pub(super) fn render_with_prefix(
 fn strip_leading_bos_boundary<'a>(
     prompt: &str,
     message_boundaries: &'a [usize],
+    bos: &str,
 ) -> Result<&'a [usize]> {
-    let bos = SpecialToken::Bos.default_str();
-    if !prompt.starts_with(bos) || message_boundaries.first().copied() != Some(bos.len()) {
+    if bos.is_empty()
+        || !prompt.starts_with(bos)
+        || message_boundaries.first().copied() != Some(bos.len())
+    {
         return Err(invalid(
             "rendered DeepSeek prompt did not place the post-BOS offset at message_boundaries[0]",
         ));
@@ -764,27 +775,54 @@ mod tests {
     #[test]
     fn strip_leading_bos_boundary_drops_bos_and_zero_byte_duplicates() {
         let bos = SpecialToken::Bos.default_str();
-        let prompt = format!("{bos}<｜System｜>hi<｜User｜>yo");
+        let system_prefix = SpecialToken::System.default_str();
+        let user_prefix = SpecialToken::User.default_str();
+        let system_msg = format!("{system_prefix}hi");
+        let prompt = format!("{bos}{system_msg}{user_prefix}yo");
         let bos_len = bos.len();
+        let system_end = bos_len + system_msg.len();
         assert_eq!(
-            strip_leading_bos_boundary(&prompt, &[bos_len, bos_len, bos_len + 14, prompt.len()])
-                .unwrap(),
-            &[bos_len + 14, prompt.len()]
+            strip_leading_bos_boundary(
+                &prompt,
+                &[bos_len, bos_len, system_end, prompt.len()],
+                bos,
+            )
+            .unwrap(),
+            &[system_end, prompt.len()]
         );
         assert!(
-            strip_leading_bos_boundary(&prompt, &[bos_len])
+            strip_leading_bos_boundary(&prompt, &[bos_len], bos)
                 .unwrap()
                 .is_empty()
+        );
+
+        let custom_bos = "<custom_bos>";
+        let custom_msg = "<custom_sys>hi";
+        let custom_prompt = format!("{custom_bos}{custom_msg}<custom_user>yo");
+        let custom_bos_len = custom_bos.len();
+        let custom_end = custom_bos_len + custom_msg.len();
+        assert_eq!(
+            strip_leading_bos_boundary(
+                &custom_prompt,
+                &[custom_bos_len, custom_end, custom_prompt.len()],
+                custom_bos,
+            )
+            .unwrap(),
+            &[custom_end, custom_prompt.len()]
         );
     }
 
     #[test]
     fn strip_leading_bos_boundary_rejects_missing_or_mismatched_bos_offset() {
         let bos = SpecialToken::Bos.default_str();
-        let prompt = format!("{bos}<｜User｜>hello");
+        let user_prefix = SpecialToken::User.default_str();
+        let prompt = format!("{bos}{user_prefix}hello");
         let bos_len = bos.len();
-        assert!(strip_leading_bos_boundary(&prompt, &[]).is_err());
-        assert!(strip_leading_bos_boundary(&prompt, &[bos_len + 4, prompt.len()]).is_err());
-        assert!(strip_leading_bos_boundary("<｜User｜>hello", &[bos_len]).is_err());
+        assert!(strip_leading_bos_boundary(&prompt, &[], bos).is_err());
+        assert!(strip_leading_bos_boundary(&prompt, &[bos_len + 4, prompt.len()], bos).is_err());
+        assert!(
+            strip_leading_bos_boundary(&format!("{user_prefix}hello"), &[bos_len], bos).is_err()
+        );
+        assert!(strip_leading_bos_boundary(&prompt, &[0], "").is_err());
     }
 }
