@@ -67,9 +67,11 @@ const ROUTER_COLD_PREFILL_CHUNK_TOKENS: u64 = 2_048;
 /// Maximum within-bucket active-slot slack permitted when steering a heavy fresh cold
 /// arrival away from a rank already carrying deep in-flight uncached prefill work.
 const ROUTER_COLD_PREFILL_MAX_LOAD_SLACK: usize = 4;
-/// Quantization step (in active KV tokens) for dual-dimension decode load balancing
-/// (`active_seqs` + `active_kv_tokens`) so fresh cold arrivals spread long-context KV
-/// volume evenly across ranks without oscillating on small turn-length jitter.
+/// Quantization step (in physical occupied KV tokens) for dual-dimension load
+/// balancing (`active_seqs` + physical `occupied_kv_tokens`) when at least one rank
+/// reaches moderate KV pressure (`<35%` free). Quantizing at 16,384 tokens balances
+/// single long-context arrivals (~20k-48k tokens) across ranks while suppressing
+/// tie-break oscillation from smaller turn-length jitter within a bucket.
 const ROUTER_KV_LEN_QUANTUM_TOKENS: u64 = 16_384;
 /// Maximum within-bucket active-slot slack permitted when steering fresh cold arrivals
 /// away from a rank under high/critical KV-pool pressure (`<20%` free) toward a healthier rank.
@@ -1823,8 +1825,12 @@ impl PrefixDirectory {
         }
         while self.index.len() > max_entries {
             if !self.evict_one() {
-                // In release builds, reset the soft-hint directory if tier lists ever
-                // diverge from `index` so memory never grows past `max_entries`.
+                // In release builds, reset the advisory prefix directory if tier lists ever
+                // diverge from `index` so memory never grows past `max_entries`. Recovery
+                // cost: discarding all cached hints causes temporary cold-style misses on
+                // subsequent admissions until active sessions re-register their prefixes;
+                // because the directory is strictly advisory, routing remains bounded and
+                // self-healing.
                 self.clear();
                 return;
             }
@@ -1862,6 +1868,9 @@ impl PrefixDirectory {
 
         while self.index.len() >= max_entries {
             if !self.evict_one() {
+                // Same bounded recovery fallback as `trim_to_cap`: clearing discards all
+                // advisory hints (causing temporary misses until re-populated) rather than
+                // allowing unbounded growth if tier lists diverge from `index`.
                 self.clear();
                 break;
             }
@@ -1961,8 +1970,8 @@ pub(crate) struct DpRouter {
     /// Sorted unique manifest-derived wide decode batch capacities (empty if unspecified).
     decode_batch_capacities: Vec<usize>,
     /// Lock-free per-rank live KV telemetry (`free_kv_pages`, `total_kv_pages`,
-    /// `active_kv_tokens`). When `total_kv_pages == 0`, KV-pressure steering stays
-    /// neutral so callers without live telemetry preserve exact baseline routing.
+    /// physical `occupied_kv_tokens`). When `total_kv_pages == 0`, KV-pressure steering
+    /// stays neutral so callers without live telemetry preserve exact baseline routing.
     rank_free_kv_pages: Vec<AtomicU64>,
     rank_total_kv_pages: Vec<AtomicU64>,
     rank_active_kv_tokens: Vec<AtomicU64>,
@@ -2028,7 +2037,7 @@ impl DpRouter {
     }
 
     /// Publishes lock-free per-rank live KV-pool telemetry so fresh cold arrivals steer away
-    /// from KV-tight ranks and balance active KV token volume across ranks.
+    /// from KV-tight ranks and balance physical occupied KV token volume across ranks.
     ///
     /// Passing `total_kv_pages == 0` disables KV-pressure adjustment for `rank`.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
@@ -2037,14 +2046,14 @@ impl DpRouter {
         rank: usize,
         free_kv_pages: usize,
         total_kv_pages: usize,
-        active_kv_tokens: u64,
+        occupied_kv_tokens: u64,
     ) {
         if rank >= self.world_size {
             return;
         }
         self.rank_free_kv_pages[rank].store(free_kv_pages as u64, Ordering::Relaxed);
         self.rank_total_kv_pages[rank].store(total_kv_pages as u64, Ordering::Relaxed);
-        self.rank_active_kv_tokens[rank].store(active_kv_tokens, Ordering::Relaxed);
+        self.rank_active_kv_tokens[rank].store(occupied_kv_tokens, Ordering::Relaxed);
     }
 
     /// Coarse KV pressure tier for `rank`: `0` (healthy / unreported, `>=35%` free),
@@ -6866,6 +6875,67 @@ mod tests {
             "deep-prefix skew relaxation must not overload a rank under critical KV pressure (<10% free)"
         );
         drop(guard_d);
+        drop(held);
+    }
+
+    #[test]
+    fn router_kv_len_quantum_suppresses_sub_quantum_jitter_and_balances_long_context() {
+        let router = Arc::new(DpRouter::with_batch_capacities(
+            4,
+            128,
+            vec![16, 32, 64, 128],
+        ));
+        let seed: Vec<u32> = vec![1, 2, 3, 4];
+        router.record_replicated_prefix(&seed);
+        let mut held = Vec::new();
+        for r in 0..4usize {
+            for _ in 0..32 {
+                let (_, g) = router.reserve_among(&[r], &seed);
+                held.push(g);
+            }
+        }
+        assert_eq!(router.loads(), vec![32, 32, 32, 32]);
+
+        // 1. Sub-quantum jitter suppression (< ROUTER_KV_LEN_QUANTUM_TOKENS = 16_384):
+        //    all four ranks sit in moderate pressure (25% free, pressure == 1) and inside
+        //    the same KV-length bucket (`16_384..32_768`, bucket == 1) despite a 12,000-token
+        //    spread across ranks. Four fresh arrivals must fan out evenly across all 4 ranks
+        //    (1 each via `assigned_fresh`) instead of piling onto the single slightly smaller
+        //    rank on small turn-length jitter.
+        router.update_rank_kv_state(0, 25_000, 100_000, 29_000);
+        router.update_rank_kv_state(1, 25_000, 100_000, 25_000);
+        router.update_rank_kv_state(2, 25_000, 100_000, 21_000);
+        router.update_rank_kv_state(3, 25_000, 100_000, 17_000);
+        let mut sub_quantum_counts = [0usize; 4];
+        for i in 0..4usize {
+            let prompt: Vec<u32> = (0u32..512)
+                .map(|j| 650_000_000 + (i as u32) * 10_000 + j)
+                .collect();
+            let (r, g) = router.route(&prompt);
+            sub_quantum_counts[r] += 1;
+            drop(g);
+        }
+        assert_eq!(
+            sub_quantum_counts, [1, 1, 1, 1],
+            "sub-quantum KV spread within one 16,384-token bucket must preserve even fresh distribution"
+        );
+
+        // 2. Cross-quantum long-context balancing (>= 16,384 tokens, < 65,536 tokens):
+        //    ranks 0..2 each carry one 24k-32k long-context session (buckets 1-2) while rank 3
+        //    sits in bucket 0 (`8_000` tokens). Even though the spread (24k tokens) would still
+        //    collapse into bucket 0 under a 65,536-token quantum, the 16,384-token quantum
+        //    immediately steers the next fresh arrival onto rank 3.
+        router.update_rank_kv_state(0, 25_000, 100_000, 32_768);
+        router.update_rank_kv_state(1, 25_000, 100_000, 24_576);
+        router.update_rank_kv_state(2, 25_000, 100_000, 20_480);
+        router.update_rank_kv_state(3, 25_000, 100_000, 8_000);
+        let long_probe: Vec<u32> = (0u32..512).map(|j| 660_000_000 + j).collect();
+        let (chosen, guard) = router.route(&long_probe);
+        assert_eq!(
+            chosen, 3,
+            "16,384-token quantum must steer fresh arrivals to rank 3 on a 24k-token spread"
+        );
+        drop(guard);
         drop(held);
     }
 

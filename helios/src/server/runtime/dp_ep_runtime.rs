@@ -607,33 +607,21 @@ pub(super) struct DpEpFleetMetrics {
     state: Mutex<FleetMetricsState>,
 }
 
-/// Computes live per-rank KV token volume across active (prompt plus committed decode
-/// tokens), preempted/parked, and queued pending requests for `DpRouter` steering.
-fn worker_active_kv_tokens(worker: &Worker<'_>) -> u64 {
-    let active_tokens: u64 = worker
-        .active
-        .iter()
-        .flatten()
-        .map(|active| {
-            worker
-                .scheduler
-                .request(active.request)
-                .map_or(active.incoming.prompt.tokens.len(), |live| live.tokens().len()) as u64
-        })
-        .sum();
-    let parked_tokens: u64 = worker
-        .parked
-        .iter()
-        .map(|(incoming, _)| incoming.prompt.tokens.len() as u64)
-        .sum();
-    let pending_tokens: u64 = worker
-        .pending
-        .iter()
-        .map(|incoming| incoming.prompt.tokens.len() as u64)
-        .sum();
-    active_tokens
-        .saturating_add(parked_tokens)
-        .saturating_add(pending_tokens)
+/// Computes O(1) physical KV token occupancy on a rank from live scheduler
+/// page-pool counters: `(usable_pages - free_pages - snapshot_backing_pages) * page_tokens`.
+///
+/// Measuring physical KV pages rather than summing per-request prompt lengths avoids
+/// overcounting shared prefix-cached tokens, excludes parked requests whose KV pages
+/// were already released and queued pending requests that have not allocated KV pages
+/// yet (already accounted for by `DpRouter::inflight_uncached_tokens`), and eliminates
+/// per-step `O(active + parked + pending)` queue scanning in `update_worker`.
+#[inline]
+fn worker_physical_kv_tokens(worker: &Worker<'_>, stats: &SchedulerStats) -> u64 {
+    let total_pages = worker.config.limits.pages as usize;
+    let occupied_kv_pages = total_pages
+        .saturating_sub(stats.free_pages)
+        .saturating_sub(stats.snapshot_backing_pages);
+    (occupied_kv_pages as u64).saturating_mul(worker.config.contract.cache.page_tokens as u64)
 }
 
 impl DpEpFleetMetrics {
@@ -664,7 +652,7 @@ impl DpEpFleetMetrics {
     }
 
     /// Attaches the fleet [`DpRouter`] so every rank update publishes lock-free live KV
-    /// headroom (`free_pages` / usable `config.limits.pages`) and active KV token volume.
+    /// headroom (`free_pages` / usable `config.limits.pages`) and O(1) physical KV token volume.
     pub(super) fn with_router(mut self, router: Arc<DpRouter>) -> Self {
         self.router = Some(router);
         self
@@ -750,7 +738,7 @@ impl DpEpFleetMetrics {
                 rank,
                 stats.free_pages,
                 worker.config.limits.pages as usize,
-                worker_active_kv_tokens(worker),
+                worker_physical_kv_tokens(worker, &stats),
             );
         }
         let (active, active_decode, active_prefill) = if in_narrow {
@@ -11830,8 +11818,10 @@ mod tests {
     fn dp4_ep4_fleet_metrics_publishes_live_worker_kv_state_to_dp_router() {
         let (mut config, manifest, frontend) = dp_ep_test_config_and_manifest();
         // Use a compact usable page pool (mirroring host-snapshot carved `effective_config`)
-        // so admitting one multi-page request visibly changes free-page ratio and active KV.
-        config.limits.pages = 20;
+        // so admitting one real prompt visibly crosses KV-pressure tiers on ranks 0/1/3
+        // while rank 2 remains healthy.
+        config.limits.pages = 17;
+        let page_tokens = config.contract.cache.page_tokens as u64;
         let metrics = Arc::new(super::super::super::metrics::Metrics::new(
             config.limits.pages * 4,
             config.contract.cache.page_tokens,
@@ -11843,75 +11833,140 @@ mod tests {
             config.limits.max_active,
             vec![1, 4],
         ));
-        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4).with_router(router.clone()));
+        let fleet_metrics =
+            Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4).with_router(router.clone()));
         let stop = AtomicBool::new(false);
-        let (tx0, rx0) = mpsc::sync_channel(8);
-        let (tx1, rx1) = mpsc::sync_channel(8);
-        let sched0 = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-        let sched1 = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
-        let mut worker0 = new_dp_ep_worker(&config, &frontend, &stop, &metrics, sched0, rx0, 8);
-        let worker1 = new_dp_ep_worker(&config, &frontend, &stop, &metrics, sched1, rx1, 8);
 
-        // Enqueue one admitted active request plus one queued pending request on rank 0.
-        let p_active = plain_prompt(vec![65; 256], 8, None);
-        let p_pending = plain_prompt(vec![66; 128], 8, None);
-        let (_, g_act) = router.reserve_among(&[0], &p_active.tokens);
+        let mut workers = Vec::with_capacity(4);
+        let mut txs = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let (tx, rx) = mpsc::sync_channel(8);
+            let sched = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+            workers.push(new_dp_ep_worker(
+                &config, &frontend, &stop, &metrics, sched, rx, 8,
+            ));
+            txs.push(tx);
+        }
+
+        // Admit real multi-page prompts on ranks 0, 1, 3 (leaving rank 2 empty/healthy)
+        // plus a queued pending request on rank 0 that has not allocated KV pages yet.
+        // Rank 0: 960 tokens (+ 8 max_new_tokens = 968 <= 1024 -> 16 pages reserved),
+        //         1/17 free (5%, critical pressure bucket 3).
+        // Ranks 1 & 3: 896 tokens (+ 8 max_new_tokens = 904 -> 15 pages reserved),
+        //              2/17 free (11%, high pressure bucket 2).
+        // Rank 2: 0 tokens -> 0 pages used, 17/17 free (100%, healthy pressure bucket 0).
+        let mut gens = Vec::new();
+        for (rank, tok_len, tok_id) in [(0usize, 960usize, 65u32), (1, 896, 66), (3, 896, 67)] {
+            let prompt = plain_prompt(vec![tok_id; tok_len], 8, None);
+            let (_, guard) = router.reserve_among(&[rank], &prompt.tokens);
+            let (inc, stream) = make_incoming(prompt, metrics.clone(), guard);
+            gens.push(stream);
+            txs[rank].send(vec![inc]).unwrap();
+            assert!(matches!(
+                workers[rank].admit().unwrap(),
+                std::ops::ControlFlow::Continue(true)
+            ));
+            assert_eq!(
+                workers[rank].scheduler.stats().active_requests,
+                1,
+                "rank {rank} prompt ({tok_len} tokens) must be admitted into scheduler"
+            );
+        }
+        // Queue an unadmitted pending request on rank 0 without holding a router load guard
+        // on rank 0 (keeping rank 0 lighter in active load than ranks 1..3 below).
+        let p_pending = plain_prompt(vec![68; 256], 8, None);
         let (_, g_pend) = router.reserve_among(&[0], &p_pending.tokens);
-        let (inc_act, _gen0) = make_incoming(p_active, metrics.clone(), g_act);
-        let (inc_pend, _gen1) = make_incoming(p_pending, metrics.clone(), g_pend);
-        tx0.send(vec![inc_act]).unwrap();
-        assert!(matches!(
-            worker0.admit().unwrap(),
-            std::ops::ControlFlow::Continue(true)
-        ));
-        worker0.pending.push_back(inc_pend);
-        drop(tx1);
+        let (inc_pend, gen_pend) = make_incoming(p_pending, metrics.clone(), g_pend);
+        gens.push(gen_pend);
+        workers[0].pending.push_back(inc_pend);
+        drop(txs);
 
-        fleet_metrics.update_worker(0, &worker0, false);
-        fleet_metrics.update_worker(1, &worker1, false);
+        // Publish live worker state strictly through `DpEpFleetMetrics::update_worker`
+        // (zero manual `router.update_rank_kv_state` calls).
+        for (rank, worker) in workers.iter().enumerate() {
+            fleet_metrics.update_worker(rank, worker, false);
+        }
+
+        let stats0 = workers[0].scheduler.stats();
+        let stats1 = workers[1].scheduler.stats();
+        let stats2 = workers[2].scheduler.stats();
+        let stats3 = workers[3].scheduler.stats();
         let (free0, total0, tokens0) = router.rank_kv_snapshot(0);
         let (free1, total1, tokens1) = router.rank_kv_snapshot(1);
-        assert_eq!(total0, 20, "denominator must publish usable worker.config.limits.pages");
-        assert_eq!(total1, 20);
-        assert_eq!(free0, worker0.scheduler.stats().free_pages);
-        assert!(free0 < free1, "admitted active request on rank 0 must consume KV pages");
-        assert_eq!(
-            tokens0,
-            256 + 128,
-            "active_kv_tokens must include both active live tokens and queued pending tokens"
-        );
-        assert_eq!(tokens1, 0);
+        let (free2, total2, tokens2) = router.rank_kv_snapshot(2);
+        let (free3, total3, tokens3) = router.rank_kv_snapshot(3);
 
-        // Publishing directly into the live `DpRouter` activates KV-pressure steering:
-        // even when rank 0 sits at critical KV headroom and rank 2 is healthy with slightly
-        // higher active load within slack, fresh cold arrivals steer away from rank 0.
+        assert_eq!((total0, total1, total2, total3), (17, 17, 17, 17));
+        assert_eq!(free0, stats0.free_pages);
+        assert_eq!(free1, stats1.free_pages);
+        assert_eq!(free2, stats2.free_pages);
+        assert_eq!(free3, stats3.free_pages);
+        assert!(
+            free0 * 100 / total0 < 10,
+            "rank 0 must be in critical KV pressure (<10% free), got {free0}/{total0}"
+        );
+        assert!(
+            free1 * 100 / total1 < 20 && free3 * 100 / total3 < 20,
+            "ranks 1 and 3 must be in high/critical KV pressure (<20% free), got {free1}/{total1}, {free3}/{total3}"
+        );
+        assert_eq!(free2, 17, "idle rank 2 must keep full free page headroom");
+
+        // Physical KV token volume counts occupied non-snapshot KV pages only:
+        // queued `workers[0].pending` entries do NOT inflate physical KV tokens.
+        let expected_tokens0 = (17usize
+            .saturating_sub(stats0.free_pages)
+            .saturating_sub(stats0.snapshot_backing_pages) as u64)
+            * page_tokens;
+        let expected_tokens1 = (17usize
+            .saturating_sub(stats1.free_pages)
+            .saturating_sub(stats1.snapshot_backing_pages) as u64)
+            * page_tokens;
+        assert_eq!(
+            tokens0, expected_tokens0,
+            "published physical KV tokens must reflect occupied physical pages, not pending prompt lengths"
+        );
+        assert_eq!(tokens1, expected_tokens1);
+        assert_eq!(tokens2, 0);
+        assert_eq!(tokens3, expected_tokens1);
+        assert!(tokens0 > 0);
+
+        // Give ranks 1, 2, 3 slightly higher active load than rank 0 (within `kv_load_slack = 2`
+        // and inside the `B=4` decode bucket: loads `[2, 3, 3, 3]`, where rank 0 already holds
+        // 2 guards from its admitted + pending requests). Because `update_worker` published real
+        // KV pressure onto the live router, a fresh cold arrival must still steer to healthy rank 2.
         let seed: Vec<u32> = vec![1, 2, 3, 4];
         router.record_replicated_prefix(&seed);
         let mut held = Vec::new();
-        for r in 0..4usize {
-            let extra = if r == 0 { 0 } else { 2 };
+        for (r, extra) in [(1usize, 2usize), (2, 3), (3, 2)] {
             for _ in 0..extra {
                 let (_, g) = router.reserve_among(&[r], &seed);
                 held.push(g);
             }
         }
-        router.update_rank_kv_state(0, 1, 20, 64_000);
-        router.update_rank_kv_state(1, 2, 20, 48_000);
-        router.update_rank_kv_state(2, 18, 20, 0);
-        router.update_rank_kv_state(3, 2, 20, 48_000);
+        assert_eq!(router.loads(), vec![2, 3, 3, 3]);
         let fresh: Vec<u32> = (0u32..512).map(|j| 900_000 + j).collect();
         let (chosen, guard_fresh) = router.route(&fresh);
-        assert_eq!(chosen, 2, "live router KV state must steer fresh cold arrivals to healthy rank 2");
+        assert_eq!(
+            chosen, 2,
+            "live `update_worker` KV publications must steer fresh cold arrivals end-to-end to healthy rank 2"
+        );
         drop(guard_fresh);
         drop(held);
 
-        // Shutdown publication keeps Prometheus `pending == 0` even when `worker0.pending`
-        // still holds failed entries and resets router `active_kv_tokens` to 0.
-        fleet_metrics.publish_shutdown(0, SchedulerStats::default(), config.limits.pages as usize);
-        let (_, total0_after, tokens0_after) = router.rank_kv_snapshot(0);
-        assert_eq!(total0_after, 20);
+        // Shutdown publication keeps Prometheus `pending == 0` even when `workers[0].pending`
+        // still holds entries, publishes the shutdown `free_pages` and `total_pages`, and resets
+        // router physical KV token volume to 0.
+        let shutdown_stats = SchedulerStats {
+            free_pages: 13,
+            ..SchedulerStats::default()
+        };
+        fleet_metrics.publish_shutdown(0, shutdown_stats, config.limits.pages as usize);
+        let (free0_after, total0_after, tokens0_after) = router.rank_kv_snapshot(0);
+        assert_eq!(free0_after, 13, "publish_shutdown must publish shutdown free_pages");
+        assert_eq!(total0_after, 17);
         assert_eq!(tokens0_after, 0);
         assert_eq!(metrics.snapshot(false).pending, 0);
+        drop(gens);
     }
 
     #[test]
