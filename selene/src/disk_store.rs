@@ -2166,6 +2166,7 @@ struct Outbound {
 
 struct Inbound {
     key: PrefixKey,
+    target_rank: Option<usize>,
     nodes: Vec<PrefixKey>,
     /// Nodes whose record files contribute at least one page or row.
     read_nodes: Vec<PrefixKey>,
@@ -2235,6 +2236,7 @@ pub struct DiskStore {
     reserved_records: usize,
     reserved_bytes: u64,
     transport: Box<dyn DiskTransport>,
+    target_rank: Option<usize>,
     stats: StoreStats,
     next_job: u64,
     geometry: Vec<CacheGeometry>,
@@ -2425,6 +2427,7 @@ impl DiskStore {
             reserved_records: 0,
             reserved_bytes: 0,
             transport,
+            target_rank: None,
             stats: StoreStats::default(),
             next_job: 1,
             geometry,
@@ -3928,6 +3931,18 @@ impl DiskStore {
 
     /// Apply one transport completion to the index, counters, and rates.
     pub fn apply(&mut self, event: TransportEvent, events: &mut Vec<StoreEvent>) {
+        let mut ranked = Vec::new();
+        self.apply_with_ranks(event, &mut ranked);
+        events.extend(ranked.into_iter().map(|(_, event)| event));
+    }
+
+    /// Like [`Self::apply`], pairing each [`StoreEvent::Fetched`] with the
+    /// optional DP-EP target rank that submitted the transfer.
+    pub fn apply_with_ranks(
+        &mut self,
+        event: TransportEvent,
+        events: &mut Vec<(Option<usize>, StoreEvent)>,
+    ) {
         self.stats.progress += 1;
         match event {
             TransportEvent::Stored { id, result, header } => {
@@ -3938,10 +3953,14 @@ impl DiskStore {
                 {
                     self.stats.abandoned_stores += 1;
                 }
-                self.finish_outbound(id, result, header.map(|h| *h), true, events);
+                let mut plain = Vec::new();
+                self.finish_outbound(id, result, header.map(|h| *h), true, &mut plain);
+                events.extend(plain.into_iter().map(|ev| (None, ev)));
             }
             TransportEvent::StoreInvalidated { id, error } => {
-                self.finish_outbound(id, Err(error), None, false, events);
+                let mut plain = Vec::new();
+                self.finish_outbound(id, Err(error), None, false, &mut plain);
+                events.extend(plain.into_iter().map(|ev| (None, ev)));
             }
             TransportEvent::Fetched {
                 id,
@@ -3995,10 +4014,13 @@ impl DiskStore {
                         }
                     }
                 }
-                events.push(StoreEvent::Fetched {
-                    key: job.key,
-                    result,
-                });
+                events.push((
+                    job.target_rank,
+                    StoreEvent::Fetched {
+                        key: job.key,
+                        result,
+                    },
+                ));
             }
             TransportEvent::Truncated { id, result } | TransportEvent::Unlinked { id, result } => {
                 let Some(reclaim) = self.maintenance.remove(&id) else {
@@ -4148,6 +4170,7 @@ fn observe_inbound_rate(
 
 impl HostStore for DiskStore {
     fn set_target_rank(&mut self, rank: Option<usize>) {
+        self.target_rank = rank;
         self.transport.set_target_rank(rank);
     }
 
@@ -4170,6 +4193,10 @@ impl HostStore for DiskStore {
 
     fn can_fetch(&self, _hit: &HostHit) -> bool {
         self.inbound.len() < RECORDS_IN_FLIGHT
+    }
+
+    fn can_fetch_ranks(&self, _hit: &HostHit, ranks: usize) -> bool {
+        ranks > 0 && self.inbound.len().saturating_add(ranks) <= RECORDS_IN_FLIGHT
     }
 
     fn inbound_in_flight(&self) -> usize {
@@ -4233,6 +4260,7 @@ impl HostStore for DiskStore {
             id,
             Inbound {
                 key: hit.key,
+                target_rank: self.target_rank,
                 nodes: chain.nodes,
                 read_nodes,
                 logical_bytes: self.layout.record_bytes(chain.pages as u64),
@@ -4246,6 +4274,13 @@ impl HostStore for DiskStore {
     }
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
+        let mut ranked = Vec::new();
+        self.poll_with_ranks(&mut ranked)?;
+        events.extend(ranked.into_iter().map(|(_, event)| event));
+        Ok(())
+    }
+
+    fn poll_with_ranks(&mut self, events: &mut Vec<(Option<usize>, StoreEvent)>) -> Result<()> {
         for key in self.index.expired(|node| !node.pinned()) {
             self.expire(key)?;
         }
@@ -4253,7 +4288,7 @@ impl HostStore for DiskStore {
         let mut completed = Vec::new();
         let polled = self.transport.poll(&mut completed);
         for event in completed {
-            self.apply(event, events);
+            self.apply_with_ranks(event, events);
         }
         self.flush_announcements();
         self.thin_rows();
