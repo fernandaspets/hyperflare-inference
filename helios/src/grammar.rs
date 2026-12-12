@@ -9,9 +9,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use llguidance::api::{GrammarWithLexer, ParserLimits, TopLevelGrammar};
 use llguidance::toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
@@ -30,19 +29,285 @@ const MAX_SCHEMA_NODES: usize = 8_192;
 const MAX_SCHEMA_DEPTH: usize = 64;
 const REQUEST_GRAMMAR_CACHE_CAP: usize = 256;
 const TEXT_GRAMMAR_CACHE_CAP: usize = 512;
+const VALIDATION_REGEX_CACHE_CAP: usize = 512;
 const MAX_CACHED_GRAMMAR_KEY_BYTES: usize = MAX_GRAMMAR_BYTES * 4;
-const MAX_REQUEST_CACHE_KEY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TEXT_CACHE_KEY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REQUEST_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TEXT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_VALIDATION_REGEX_CACHE_BYTES: usize = 4 * 1024 * 1024;
+/// Minimum estimated heap footprint for a compiled `llguidance` `Matcher` (Earley tables +
+/// compiled regex derivatives + lexer state) when `ParserStats` reports few initial rows.
+const MATCHER_BASE_ESTIMATE_BYTES: usize = 16 * 1024;
+/// Conservative per-lexer-state estimate matching `llguidance`'s documented ~1–2 KiB/state bound.
+const MATCHER_BYTES_PER_LEXER_OP: usize = 1024;
+const MATCHER_BYTES_PER_LEXEME: usize = 1024;
+const MATCHER_BYTES_PER_ROW: usize = 256;
+const MATCHER_BYTES_PER_ITEM: usize = 64;
+const MATCHER_MAX_LEXER_OPS_CAP: usize = 32_768;
 
-#[derive(Clone)]
+/// JSON Schema keywords whose relative ordering affects `llguidance::json::schema`
+/// `compile_contents_map` applicator intersection order (and therefore derived object
+/// property emission order). Objects containing any of these keep their original key order.
+const ORDER_SENSITIVE_SCHEMA_APPLICATORS: &[&str] =
+    &["const", "enum", "allOf", "anyOf", "oneOf", "$ref"];
+
+/// Zero-clone `serde::Serialize` wrapper that canonicalizes order-independent JSON Schema
+/// keyword sets while strictly preserving declaration order for `"properties"`,
+/// `"patternProperties"`, literal `"const"`/`"enum"` objects, and objects containing
+/// order-sensitive applicators (`const`, `enum`, `allOf`, `anyOf`, `oneOf`, `$ref`).
+struct CanonicalSchema<'a> {
+    value: &'a Value,
+    depth: usize,
+}
+
+impl serde::Serialize for CanonicalSchema<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        if self.depth > MAX_SCHEMA_DEPTH * 2 {
+            return self.value.serialize(serializer);
+        }
+        let Value::Object(obj) = self.value else {
+            return self.value.serialize(serializer);
+        };
+        let has_applicator = ORDER_SENSITIVE_SCHEMA_APPLICATORS
+            .iter()
+            .any(|k| obj.contains_key(*k));
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        if !has_applicator {
+            keys.sort_unstable();
+        }
+        let mut map = serializer.serialize_map(Some(obj.len()))?;
+        for key in keys {
+            let val = &obj[key];
+            match key {
+                "additionalProperties"
+                | "additionalItems"
+                | "contains"
+                | "propertyNames"
+                | "not"
+                | "if"
+                | "then"
+                | "else"
+                | "unevaluatedProperties"
+                | "unevaluatedItems"
+                | "contentSchema" => {
+                    map.serialize_entry(
+                        key,
+                        &CanonicalSchema {
+                            value: val,
+                            depth: self.depth + 1,
+                        },
+                    )?;
+                }
+                "items" => match val {
+                    Value::Object(_) => {
+                        map.serialize_entry(
+                            key,
+                            &CanonicalSchema {
+                                value: val,
+                                depth: self.depth + 1,
+                            },
+                        )?;
+                    }
+                    Value::Array(arr) => {
+                        map.serialize_entry(
+                            key,
+                            &CanonicalSchemaSeq {
+                                items: arr,
+                                depth: self.depth + 1,
+                            },
+                        )?;
+                    }
+                    _ => map.serialize_entry(key, val)?,
+                },
+                "prefixItems" | "allOf" | "anyOf" | "oneOf" => match val {
+                    Value::Array(arr) => {
+                        map.serialize_entry(
+                            key,
+                            &CanonicalSchemaSeq {
+                                items: arr,
+                                depth: self.depth + 1,
+                            },
+                        )?;
+                    }
+                    _ => map.serialize_entry(key, val)?,
+                },
+                // `llguidance` compiles `properties` and `patternProperties` through an `IndexMap`
+                // and enforces property emission order; preserve their exact key order while
+                // canonicalizing each property's child schema.
+                "properties"
+                | "patternProperties"
+                | "dependentSchemas"
+                | "$defs"
+                | "definitions" => match val {
+                    Value::Object(child_map) => {
+                        map.serialize_entry(
+                            key,
+                            &CanonicalSchemaMap {
+                                entries: child_map,
+                                depth: self.depth + 1,
+                            },
+                        )?;
+                    }
+                    _ => map.serialize_entry(key, val)?,
+                },
+                _ => map.serialize_entry(key, val)?,
+            }
+        }
+        map.end()
+    }
+}
+
+struct CanonicalSchemaSeq<'a> {
+    items: &'a [Value],
+    depth: usize,
+}
+
+impl serde::Serialize for CanonicalSchemaSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
+        for item in self.items {
+            seq.serialize_element(&CanonicalSchema {
+                value: item,
+                depth: self.depth,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct CanonicalSchemaMap<'a> {
+    entries: &'a serde_json::Map<String, Value>,
+    depth: usize,
+}
+
+impl serde::Serialize for CanonicalSchemaMap<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
+        for (k, v) in self.entries {
+            map.serialize_entry(
+                k,
+                &CanonicalSchema {
+                    value: v,
+                    depth: self.depth,
+                },
+            )?;
+        }
+        map.end()
+    }
+}
+
+struct CanonicalGrammarWithLexer<'a>(&'a GrammarWithLexer);
+
+impl serde::Serialize for CanonicalGrammarWithLexer<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // Exhaustive destructuring ensures any new `GrammarWithLexer` field in `llguidance`
+        // causes a compile error instead of silently falling out of the cache key.
+        let GrammarWithLexer {
+            name,
+            json_schema,
+            lark_grammar,
+        } = self.0;
+        let mut st = serializer.serialize_struct("GrammarWithLexer", 3)?;
+        st.serialize_field("name", name)?;
+        match json_schema {
+            Some(schema) => st.serialize_field(
+                "json_schema",
+                &CanonicalSchema {
+                    value: schema,
+                    depth: 0,
+                },
+            )?,
+            None => st.serialize_field("json_schema", &None::<()>) ?,
+        }
+        st.serialize_field("lark_grammar", lark_grammar)?;
+        st.end()
+    }
+}
+
+struct CanonicalTopLevelGrammar<'a>(&'a TopLevelGrammar);
+
+impl serde::Serialize for CanonicalTopLevelGrammar<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeSeq, SerializeStruct};
+        struct BorrowedSlice<'a>(&'a [GrammarWithLexer]);
+        impl serde::Serialize for BorrowedSlice<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                for g in self.0 {
+                    seq.serialize_element(&CanonicalGrammarWithLexer(g))?;
+                }
+                seq.end()
+            }
+        }
+        let TopLevelGrammar {
+            grammars,
+            max_tokens,
+        } = self.0;
+        let mut st = serializer.serialize_struct("TopLevelGrammar", 2)?;
+        st.serialize_field("grammars", &BorrowedSlice(grammars))?;
+        st.serialize_field("max_tokens", max_tokens)?;
+        st.end()
+    }
+}
+
+/// Zero-clone borrowed equivalent of `TopLevelGrammar::from_json_schema(schema.clone())`
+/// matching `CanonicalTopLevelGrammar` byte-for-byte without cloning `schema` on cache hits.
+struct CanonicalSingleJsonSchema<'a>(&'a Value);
+
+impl serde::Serialize for CanonicalSingleJsonSchema<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeSeq, SerializeStruct};
+        struct OneEntry<'a>(&'a Value);
+        impl serde::Serialize for OneEntry<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut st = serializer.serialize_struct("GrammarWithLexer", 3)?;
+                st.serialize_field("name", &Some("json_schema"))?;
+                st.serialize_field(
+                    "json_schema",
+                    &CanonicalSchema {
+                        value: self.0,
+                        depth: 0,
+                    },
+                )?;
+                st.serialize_field("lark_grammar", &None::<&str>)?;
+                st.end()
+            }
+        }
+        struct OneSeq<'a>(&'a Value);
+        impl serde::Serialize for OneSeq<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                seq.serialize_element(&OneEntry(self.0))?;
+                seq.end()
+            }
+        }
+        let mut st = serializer.serialize_struct("TopLevelGrammar", 2)?;
+        st.serialize_field("grammars", &OneSeq(self.0))?;
+        st.serialize_field("max_tokens", &None::<usize>)?;
+        st.end()
+    }
+}
+
+#[derive(Clone, Debug)]
 struct GrammarCacheKey {
     hash: u64,
     bytes: Arc<[u8]>,
 }
 
 impl GrammarCacheKey {
-    fn from_grammar(grammar: &TopLevelGrammar) -> Option<Self> {
-        let bytes = serde_json::to_vec(grammar).ok()?;
+    fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
         if bytes.len() > MAX_CACHED_GRAMMAR_KEY_BYTES {
             return None;
         }
@@ -51,6 +316,16 @@ impl GrammarCacheKey {
             hash,
             bytes: Arc::from(bytes),
         })
+    }
+
+    fn from_grammar(grammar: &TopLevelGrammar) -> Option<Self> {
+        let bytes = serde_json::to_vec(&CanonicalTopLevelGrammar(grammar)).ok()?;
+        Self::from_bytes(bytes)
+    }
+
+    fn from_json_schema(schema: &Value) -> Option<Self> {
+        let bytes = serde_json::to_vec(&CanonicalSingleJsonSchema(schema)).ok()?;
+        Self::from_bytes(bytes)
     }
 }
 
@@ -68,25 +343,61 @@ impl Hash for GrammarCacheKey {
     }
 }
 
+/// Conservative resident heap-byte estimate for a compiled `llguidance` `Matcher`.
+fn estimate_matcher_bytes(matcher: &Matcher, key_len: usize) -> usize {
+    let base = std::mem::size_of::<Matcher>()
+        .saturating_add(key_len.saturating_mul(4).max(MATCHER_BASE_ESTIMATE_BYTES));
+    let Ok(stats) = matcher.last_step_stats() else {
+        return base;
+    };
+    let lexer_est = stats
+        .lexer_ops
+        .min(MATCHER_MAX_LEXER_OPS_CAP)
+        .saturating_mul(MATCHER_BYTES_PER_LEXER_OP);
+    let lexeme_est = stats.num_lexemes.saturating_mul(MATCHER_BYTES_PER_LEXEME);
+    let row_est = stats
+        .rows
+        .max(stats.cached_rows)
+        .saturating_mul(MATCHER_BYTES_PER_ROW);
+    let item_est = stats.all_items.saturating_mul(MATCHER_BYTES_PER_ITEM);
+    base.saturating_add(lexer_est)
+        .saturating_add(lexeme_est)
+        .saturating_add(row_est)
+        .saturating_add(item_est)
+}
+
+/// Conservative resident heap-byte estimate for a cached `RequestGrammar` template
+/// (initial vocabulary mask buffer plus compiled `Matcher` tables).
+fn estimate_request_grammar_bytes(request: &RequestGrammar, key_len: usize) -> usize {
+    let mask_bytes = request
+        .mask
+        .capacity()
+        .saturating_mul(std::mem::size_of::<i32>());
+    std::mem::size_of::<RequestGrammar>()
+        .saturating_add(mask_bytes)
+        .saturating_add(estimate_matcher_bytes(&request.matcher, key_len))
+}
+
 struct LruEntry<V> {
     value: V,
+    resident_bytes: usize,
     last_used: u64,
 }
 
 struct BoundedGrammarLru<V> {
     cap: usize,
-    max_key_bytes: usize,
-    key_bytes: usize,
+    max_bytes: usize,
+    resident_bytes: usize,
     clock: u64,
     entries: HashMap<GrammarCacheKey, LruEntry<V>>,
 }
 
 impl<V: Clone> BoundedGrammarLru<V> {
-    fn new(cap: usize, max_key_bytes: usize) -> Self {
+    fn new(cap: usize, max_bytes: usize) -> Self {
         Self {
             cap: cap.max(1),
-            max_key_bytes,
-            key_bytes: 0,
+            max_bytes,
+            resident_bytes: 0,
             clock: 0,
             entries: HashMap::new(),
         }
@@ -104,19 +415,22 @@ impl<V: Clone> BoundedGrammarLru<V> {
         Some(entry.value.clone())
     }
 
-    fn insert(&mut self, key: GrammarCacheKey, value: V) {
-        let key_len = key.bytes.len();
-        if key_len > self.max_key_bytes {
-            return;
+    /// Insert `value` with estimated `value_bytes`, charging `key.bytes.len() + value_bytes`
+    /// against `max_bytes`. Returns the number of LRU victims evicted.
+    fn insert(&mut self, key: GrammarCacheKey, value: V, value_bytes: usize) -> u64 {
+        let entry_bytes = key.bytes.len().saturating_add(value_bytes);
+        if entry_bytes > self.max_bytes {
+            return 0;
         }
         let now = self.tick();
         if let Some(existing) = self.entries.get_mut(&key) {
             existing.last_used = now;
-            return;
+            return 0;
         }
+        let mut evicted = 0u64;
         while !self.entries.is_empty()
             && (self.entries.len() >= self.cap
-                || self.key_bytes.saturating_add(key_len) > self.max_key_bytes)
+                || self.resident_bytes.saturating_add(entry_bytes) > self.max_bytes)
         {
             let Some(victim) = self
                 .entries
@@ -126,28 +440,247 @@ impl<V: Clone> BoundedGrammarLru<V> {
             else {
                 break;
             };
-            if self.entries.remove(&victim).is_some() {
-                self.key_bytes = self.key_bytes.saturating_sub(victim.bytes.len());
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.resident_bytes = self.resident_bytes.saturating_sub(removed.resident_bytes);
+                evicted += 1;
             }
         }
-        self.key_bytes = self.key_bytes.saturating_add(key_len);
+        self.resident_bytes = self.resident_bytes.saturating_add(entry_bytes);
         self.entries.insert(
             key,
             LruEntry {
                 value,
+                resident_bytes: entry_bytes,
                 last_used: now,
             },
         );
+        evicted
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
-#[cfg(test)]
+enum FlightOutcome<V> {
+    Pending,
+    Ready(Option<V>),
+}
+
+struct InFlightCompile<V> {
+    outcome: Mutex<FlightOutcome<V>>,
+    ready: Condvar,
+}
+
+impl<V: Clone> InFlightCompile<V> {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(FlightOutcome::Pending),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Option<V> {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            match &*guard {
+                FlightOutcome::Pending => {
+                    guard = self
+                        .ready
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                FlightOutcome::Ready(val) => return val.clone(),
+            }
+        }
+    }
+
+    fn complete(&self, value: Option<V>) {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = FlightOutcome::Ready(value);
+        self.ready.notify_all();
+    }
+}
+
+struct SingleFlightState<V> {
+    lru: BoundedGrammarLru<V>,
+    in_flight: HashMap<GrammarCacheKey, Arc<InFlightCompile<V>>>,
+}
+
 #[derive(Default)]
-struct GrammarCacheStats {
-    request_hits: AtomicU64,
-    request_misses: AtomicU64,
-    text_hits: AtomicU64,
-    text_misses: AtomicU64,
+struct CachePoolCounters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    coalesced: AtomicU64,
+    evictions: AtomicU64,
+    entries: AtomicUsize,
+    resident_bytes: AtomicUsize,
+}
+
+impl CachePoolCounters {
+    fn snapshot(&self) -> GrammarCachePoolStats {
+        GrammarCachePoolStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            coalesced: self.coalesced.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            entries: self.entries.load(Ordering::Relaxed),
+            resident_bytes: self.resident_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct SingleFlightCache<V> {
+    state: Mutex<SingleFlightState<V>>,
+    counters: CachePoolCounters,
+}
+
+struct FlightCleanupGuard<'a, V: Clone> {
+    cache: &'a SingleFlightCache<V>,
+    key: GrammarCacheKey,
+    flight: Arc<InFlightCompile<V>>,
+    finished: bool,
+}
+
+impl<V: Clone> Drop for FlightCleanupGuard<'_, V> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        {
+            let mut state = self
+                .cache
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+            {
+                state.in_flight.remove(&self.key);
+            }
+        }
+        self.flight.complete(None);
+    }
+}
+
+impl<V: Clone> SingleFlightCache<V> {
+    fn new(cap: usize, max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(SingleFlightState {
+                lru: BoundedGrammarLru::new(cap, max_bytes),
+                in_flight: HashMap::new(),
+            }),
+            counters: CachePoolCounters::default(),
+        }
+    }
+
+    fn snapshot(&self) -> GrammarCachePoolStats {
+        self.counters.snapshot()
+    }
+
+    /// Look up `key` or coalesce concurrent misses for the same key into one `compile` call
+    /// executed outside the cache mutex. Errors never enter the cache and wake followers to
+    /// run `compile` independently so each caller observes its exact error.
+    fn get_or_compile<F>(&self, key: Option<GrammarCacheKey>, compile: F) -> Result<V>
+    where
+        F: FnOnce() -> Result<(V, usize)>,
+    {
+        let Some(key) = key else {
+            self.counters.misses.fetch_add(1, Ordering::Relaxed);
+            return compile().map(|(v, _)| v);
+        };
+
+        let existing_flight = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(hit) = state.lru.get(&key) {
+                self.counters.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(hit);
+            }
+            if let Some(flight) = state.in_flight.get(&key).cloned() {
+                Some(flight)
+            } else {
+                let flight = Arc::new(InFlightCompile::new());
+                state.in_flight.insert(key.clone(), Arc::clone(&flight));
+                drop(state);
+                let mut guard = FlightCleanupGuard {
+                    cache: self,
+                    key: key.clone(),
+                    flight: Arc::clone(&flight),
+                    finished: false,
+                };
+                self.counters.misses.fetch_add(1, Ordering::Relaxed);
+                let (value, value_bytes) = compile()?;
+                {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if state
+                        .in_flight
+                        .get(&key)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
+                    {
+                        state.in_flight.remove(&key);
+                    }
+                    let evicted = state.lru.insert(key, value.clone(), value_bytes);
+                    if evicted > 0 {
+                        self.counters.evictions.fetch_add(evicted, Ordering::Relaxed);
+                    }
+                    self.counters
+                        .entries
+                        .store(state.lru.len(), Ordering::Relaxed);
+                    self.counters
+                        .resident_bytes
+                        .store(state.lru.resident_bytes, Ordering::Relaxed);
+                }
+                guard.finished = true;
+                flight.complete(Some(value.clone()));
+                return Ok(value);
+            }
+        };
+
+        // Follower path: wait outside `self.state` mutex until leader finishes.
+        if let Some(flight) = existing_flight
+            && let Some(template) = flight.wait()
+        {
+            self.counters.coalesced.fetch_add(1, Ordering::Relaxed);
+            return Ok(template);
+        }
+
+        // Leader errored or panicked; compile independently without caching errors.
+        self.counters.misses.fetch_add(1, Ordering::Relaxed);
+        compile().map(|(v, _)| v)
+    }
+}
+
+/// Snapshot of a single `GrammarCompiler` cache pool's production counters and resident size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GrammarCachePoolStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub coalesced: u64,
+    pub evictions: u64,
+    pub entries: usize,
+    pub resident_bytes: usize,
+}
+
+/// Lock-free production observability snapshot of all `GrammarCompiler` cache pools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GrammarCacheStats {
+    pub request: GrammarCachePoolStats,
+    pub text: GrammarCachePoolStats,
+    pub validation_regex: GrammarCachePoolStats,
 }
 
 /// Assistant recipient framing and the registered tool recipient names.
@@ -205,10 +738,9 @@ pub struct GrammarCompiler {
     eos_ids: Arc<[u32]>,
     delimiters: Arc<[(u32, String)]>,
     special_tokens: Vec<(u32, String)>,
-    request_cache: Mutex<BoundedGrammarLru<Arc<RequestGrammar>>>,
-    text_cache: Mutex<BoundedGrammarLru<Arc<Matcher>>>,
-    #[cfg(test)]
-    cache_stats: GrammarCacheStats,
+    request_cache: SingleFlightCache<Arc<RequestGrammar>>,
+    text_cache: SingleFlightCache<Arc<Matcher>>,
+    validation_regex_cache: SingleFlightCache<()>,
 }
 
 impl GrammarCompiler {
@@ -317,16 +849,15 @@ impl GrammarCompiler {
             special_tokens,
             eos_ids: eos_ids.into(),
             delimiters: delimiters.into(),
-            request_cache: Mutex::new(BoundedGrammarLru::new(
+            request_cache: SingleFlightCache::new(
                 REQUEST_GRAMMAR_CACHE_CAP,
-                MAX_REQUEST_CACHE_KEY_BYTES,
-            )),
-            text_cache: Mutex::new(BoundedGrammarLru::new(
-                TEXT_GRAMMAR_CACHE_CAP,
-                MAX_TEXT_CACHE_KEY_BYTES,
-            )),
-            #[cfg(test)]
-            cache_stats: GrammarCacheStats::default(),
+                MAX_REQUEST_CACHE_BYTES,
+            ),
+            text_cache: SingleFlightCache::new(TEXT_GRAMMAR_CACHE_CAP, MAX_TEXT_CACHE_BYTES),
+            validation_regex_cache: SingleFlightCache::new(
+                VALIDATION_REGEX_CACHE_CAP,
+                MAX_VALIDATION_REGEX_CACHE_BYTES,
+            ),
         })
     }
 
@@ -351,13 +882,39 @@ impl GrammarCompiler {
         schema: &Value,
         envelope: Option<&OutputEnvelope>,
     ) -> Result<RequestGrammar> {
-        if schema.to_string().len() > MAX_GRAMMAR_BYTES {
+        struct ByteCounter(usize);
+        impl std::io::Write for ByteCounter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(buf.len());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counter = ByteCounter(0);
+        let _ = serde_json::to_writer(&mut counter, schema);
+        if counter.0 > MAX_GRAMMAR_BYTES {
             return Err(Error::admission(
                 AdmissionError::Grammar,
                 format!("JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"),
             ));
         }
         validate_schema_nodes(schema, "$", 0, &mut 0)?;
+        let no_envelope = match envelope {
+            None => true,
+            Some(env) => {
+                env.recipient.is_none()
+                    && env.reasoning_end.is_none()
+                    && env.tool.is_none()
+                    && env.response.is_none()
+                    && env.message_close.is_none()
+                    && !env.tool_body_start
+            }
+        };
+        if no_envelope {
+            return self.compile_json_schema_direct(schema);
+        }
         self.compile_envelope(TopLevelGrammar::from_json_schema(schema.clone()), envelope)
     }
 
@@ -678,10 +1235,21 @@ impl GrammarCompiler {
 
     /// Compile a complete JSON byte language without sampling masks.
     pub(crate) fn compile_json_schema_text(&self, schema: &Value) -> Result<TextGrammar> {
-        self.compile_text_grammar(
-            TopLevelGrammar::from_json_schema(schema.clone()),
-            "strict tool JSON schema",
-        )
+        let key = GrammarCacheKey::from_json_schema(schema);
+        let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
+        let template = self.text_cache.get_or_compile(key, || {
+            let compiled = self.compile_text_grammar_uncached(
+                TopLevelGrammar::from_json_schema(schema.clone()),
+                "strict tool JSON schema",
+            )?;
+            let value_bytes = estimate_matcher_bytes(&compiled.matcher, key_len);
+            Ok((Arc::new(compiled.matcher), value_bytes))
+        })?;
+        let matcher = Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone());
+        Ok(TextGrammar {
+            matcher,
+            description: "strict tool JSON schema",
+        })
     }
 
     /// Compile a complete custom-tool input contract without sampling masks.
@@ -732,42 +1300,42 @@ impl GrammarCompiler {
         })
     }
 
+    /// Validate that `source` compiles as a bounded regex grammar without retaining a
+    /// `Matcher` in the shared strict-tool `text_cache`, preventing one-off JSON Schema
+    /// `pattern` checks from evicting hot strict-tool schemas or performing an unused clone.
+    #[cfg(feature = "server")]
+    pub(crate) fn validate_regex_pattern(&self, source: &str) -> Result<()> {
+        if source.is_empty() || source.len() > MAX_GRAMMAR_BYTES {
+            return Err(Error::admission(
+                AdmissionError::Grammar,
+                "custom tool format requires a bounded Lark or regex grammar",
+            ));
+        }
+        let grammar = TopLevelGrammar::from_regex(source);
+        let key = GrammarCacheKey::from_grammar(&grammar);
+        self.validation_regex_cache.get_or_compile(key, || {
+            let _ = self.compile_text_grammar_uncached(grammar, "custom tool grammar")?;
+            Ok(((), 0))
+        })
+    }
+
     fn compile_text_grammar(
         &self,
         grammar: TopLevelGrammar,
         description: &'static str,
     ) -> Result<TextGrammar> {
         let key = GrammarCacheKey::from_grammar(&grammar);
-        if let Some(ref key) = key {
-            let hit = self
-                .text_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(key);
-            if let Some(template) = hit {
-                #[cfg(test)]
-                self.cache_stats.text_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(TextGrammar {
-                    matcher: template.deep_clone(),
-                    description,
-                });
-            }
-        }
-        #[cfg(test)]
-        self.cache_stats.text_misses.fetch_add(1, Ordering::Relaxed);
-        let compiled = self.compile_text_grammar_uncached(grammar, description)?;
-        if let Some(key) = key {
-            let template = Arc::new(compiled.matcher);
-            self.text_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key, Arc::clone(&template));
-            return Ok(TextGrammar {
-                matcher: template.deep_clone(),
-                description,
-            });
-        }
-        Ok(compiled)
+        let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
+        let template = self.text_cache.get_or_compile(key, || {
+            let compiled = self.compile_text_grammar_uncached(grammar, description)?;
+            let value_bytes = estimate_matcher_bytes(&compiled.matcher, key_len);
+            Ok((Arc::new(compiled.matcher), value_bytes))
+        })?;
+        let matcher = Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone());
+        Ok(TextGrammar {
+            matcher,
+            description,
+        })
     }
 
     fn compile_uncached(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
@@ -802,46 +1370,36 @@ impl GrammarCompiler {
         Ok(request)
     }
 
-    fn compile(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
-        let key = GrammarCacheKey::from_grammar(&grammar);
-        if let Some(ref key) = key {
-            let hit = self
-                .request_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(key);
-            if let Some(template) = hit {
-                #[cfg(test)]
-                self.cache_stats
-                    .request_hits
-                    .fetch_add(1, Ordering::Relaxed);
-                return Ok(template.deep_clone());
-            }
-        }
-        #[cfg(test)]
-        self.cache_stats
-            .request_misses
-            .fetch_add(1, Ordering::Relaxed);
-        let request = self.compile_uncached(grammar)?;
-        if let Some(key) = key {
-            let template = Arc::new(request);
-            self.request_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key, Arc::clone(&template));
-            return Ok(template.deep_clone());
-        }
-        Ok(request)
+    fn compile_json_schema_direct(&self, schema: &Value) -> Result<RequestGrammar> {
+        let key = GrammarCacheKey::from_json_schema(schema);
+        let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
+        let template = self.request_cache.get_or_compile(key, || {
+            let request =
+                self.compile_uncached(TopLevelGrammar::from_json_schema(schema.clone()))?;
+            let value_bytes = estimate_request_grammar_bytes(&request, key_len);
+            Ok((Arc::new(request), value_bytes))
+        })?;
+        Ok(Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone()))
     }
 
-    #[cfg(test)]
-    fn cache_stats(&self) -> (u64, u64, u64, u64) {
-        (
-            self.cache_stats.request_hits.load(Ordering::Relaxed),
-            self.cache_stats.request_misses.load(Ordering::Relaxed),
-            self.cache_stats.text_hits.load(Ordering::Relaxed),
-            self.cache_stats.text_misses.load(Ordering::Relaxed),
-        )
+    fn compile(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
+        let key = GrammarCacheKey::from_grammar(&grammar);
+        let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
+        let template = self.request_cache.get_or_compile(key, || {
+            let request = self.compile_uncached(grammar)?;
+            let value_bytes = estimate_request_grammar_bytes(&request, key_len);
+            Ok((Arc::new(request), value_bytes))
+        })?;
+        Ok(Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone()))
+    }
+
+    /// Lock-free production counters and resident byte footprint across all grammar cache pools.
+    pub fn cache_stats(&self) -> GrammarCacheStats {
+        GrammarCacheStats {
+            request: self.request_cache.snapshot(),
+            text: self.text_cache.snapshot(),
+            validation_regex: self.validation_regex_cache.snapshot(),
+        }
     }
 }
 
@@ -2433,7 +2991,14 @@ pub(crate) mod tests {
             .unwrap();
         let mut first = compiler.compile_json_schema(&schema).unwrap();
         let mut second = compiler.compile_json_schema(&schema).unwrap();
-        assert_eq!(compiler.cache_stats(), (1, 1, 0, 0));
+        let stats = compiler.cache_stats();
+        assert_eq!((stats.request.hits, stats.request.misses), (1, 1));
+        assert_eq!((stats.text.hits, stats.text.misses), (0, 0));
+        assert_eq!(stats.request.entries, 1);
+        assert!(
+            stats.request.resident_bytes >= 320usize.div_ceil(32) * std::mem::size_of::<i32>(),
+            "resident_bytes must include mask + matcher value estimate"
+        );
         assert_eq!(first.mask(), uncached.mask());
         assert_eq!(second.mask(), uncached.mask());
 
@@ -2456,7 +3021,16 @@ pub(crate) mod tests {
         // 2. TextGrammar cache hits and preserves exact validation across repeated calls.
         let t1 = compiler.compile_json_schema_text(&schema).unwrap();
         let t2 = compiler.compile_json_schema_text(&schema).unwrap();
-        assert_eq!(compiler.cache_stats(), (1, 1, 1, 1));
+        let stats = compiler.cache_stats();
+        assert_eq!(
+            (
+                stats.request.hits,
+                stats.request.misses,
+                stats.text.hits,
+                stats.text.misses
+            ),
+            (1, 1, 1, 1)
+        );
         assert!(t1.validate(std::str::from_utf8(valid_payload).unwrap()).is_ok());
         assert!(t2.validate(std::str::from_utf8(valid_payload).unwrap()).is_ok());
         assert!(t2.validate(r#"{"action":"delete","limit":1,"path":"x"}"#).is_err());
@@ -2465,7 +3039,16 @@ pub(crate) mod tests {
         let bad_lark = "start: missing_symbol";
         assert!(compiler.compile_lark(bad_lark).is_err());
         assert!(compiler.compile_lark(bad_lark).is_err());
-        assert_eq!(compiler.cache_stats(), (1, 3, 1, 1));
+        let stats = compiler.cache_stats();
+        assert_eq!(
+            (
+                stats.request.hits,
+                stats.request.misses,
+                stats.text.hits,
+                stats.text.misses
+            ),
+            (1, 3, 1, 1)
+        );
 
         // 4. Multi-threaded isolation: one thread intentionally poisons its RequestGrammar
         //    with a forbidden token while siblings advance cleanly through distinct paths.
@@ -2504,17 +3087,32 @@ pub(crate) mod tests {
         }
         // Subsequent compile after thread 0 poisoned its clone must still succeed cleanly.
         let mut after = compiler.compile_json_schema(&schema).unwrap();
-        assert_eq!(after.mask(), compiler.compile_uncached(TopLevelGrammar::from_json_schema(schema)).unwrap().mask());
+        assert_eq!(
+            after.mask(),
+            compiler
+                .compile_uncached(TopLevelGrammar::from_json_schema(schema))
+                .unwrap()
+                .mask()
+        );
         for &b in valid_payload {
             after.advance(u32::from(b)).unwrap();
         }
         after.advance(256).unwrap();
         assert!(after.is_stopped());
-        assert_eq!(compiler.cache_stats(), (10, 3, 8, 1));
+        let stats = compiler.cache_stats();
+        assert_eq!(
+            (
+                stats.request.hits,
+                stats.request.misses,
+                stats.text.hits,
+                stats.text.misses
+            ),
+            (10, 3, 8, 1)
+        );
     }
 
     #[test]
-    fn bounded_grammar_lru_evicts_least_recently_used_and_enforces_byte_budget() {
+    fn bounded_grammar_lru_evicts_least_recently_used_and_enforces_resident_byte_budget() {
         let mk_key = |tag: &str, pad: usize| GrammarCacheKey {
             hash: XxHash3_64::oneshot(tag.as_bytes()),
             bytes: Arc::from(format!("{tag}:{}", "x".repeat(pad)).into_bytes()),
@@ -2525,37 +3123,37 @@ pub(crate) mod tests {
         let k1 = mk_key("k1", 4);
         let k2 = mk_key("k2", 4);
         let k3 = mk_key("k3", 4);
-        lru.insert(k1.clone(), 1usize);
-        lru.insert(k2.clone(), 2usize);
+        assert_eq!(lru.insert(k1.clone(), 1usize, 0), 0);
+        assert_eq!(lru.insert(k2.clone(), 2usize, 0), 0);
         assert_eq!(lru.get(&k1), Some(1));
-        lru.insert(k3.clone(), 3usize);
+        assert_eq!(lru.insert(k3.clone(), 3usize, 0), 1);
         assert_eq!(lru.get(&k1), Some(1), "MRU k1 must survive eviction");
         assert_eq!(lru.get(&k2), None, "LRU k2 must be evicted");
         assert_eq!(lru.get(&k3), Some(3));
 
-        // Duplicate insert must not double-count key_bytes.
-        let before_bytes = lru.key_bytes;
-        lru.insert(k3.clone(), 3usize);
-        assert_eq!(lru.key_bytes, before_bytes);
+        // Duplicate insert must not double-count resident_bytes.
+        let before_bytes = lru.resident_bytes;
+        assert_eq!(lru.insert(k3.clone(), 3usize, 0), 0);
+        assert_eq!(lru.resident_bytes, before_bytes);
 
-        // Byte-budget eviction + oversized-key bypass.
-        let mut tight = BoundedGrammarLru::new(16, 40);
-        let a = mk_key("a", 16); // 18 B
-        let b = mk_key("b", 16); // 18 B (total 36 <= 40)
-        let c = mk_key("c", 16); // 18 B (must evict a)
-        let huge = mk_key("huge", 64); // 69 B > 40 -> skipped cleanly
-        tight.insert(a.clone(), 10usize);
-        tight.insert(b.clone(), 20usize);
-        assert_eq!(tight.key_bytes, a.bytes.len() + b.bytes.len());
-        tight.insert(c.clone(), 30usize);
-        assert!(tight.key_bytes <= 40);
+        // Resident byte-budget eviction (key + value bytes) + oversized entry skip.
+        let mut tight = BoundedGrammarLru::new(16, 100);
+        let a = mk_key("a", 2); // 4 B key + 40 B value = 44 B
+        let b = mk_key("b", 2); // 4 B key + 40 B value = 44 B (total 88 <= 100)
+        let c = mk_key("c", 2); // 4 B key + 40 B value = 44 B (must evict a -> 88 <= 100)
+        let huge_val = mk_key("hv", 2); // 5 B key + 120 B value = 125 > 100 -> skipped cleanly
+        assert_eq!(tight.insert(a.clone(), 10usize, 40), 0);
+        assert_eq!(tight.insert(b.clone(), 20usize, 40), 0);
+        assert_eq!(tight.resident_bytes, 88);
+        assert_eq!(tight.insert(c.clone(), 30usize, 40), 1);
+        assert!(tight.resident_bytes <= 100);
         assert_eq!(tight.get(&a), None);
         assert_eq!(tight.get(&b), Some(20));
         assert_eq!(tight.get(&c), Some(30));
-        let bytes_before_huge = tight.key_bytes;
-        tight.insert(huge.clone(), 99usize);
-        assert_eq!(tight.get(&huge), None);
-        assert_eq!(tight.key_bytes, bytes_before_huge);
+        let bytes_before_huge = tight.resident_bytes;
+        assert_eq!(tight.insert(huge_val.clone(), 99usize, 120), 0);
+        assert_eq!(tight.get(&huge_val), None);
+        assert_eq!(tight.resident_bytes, bytes_before_huge);
 
         // Oversized TopLevelGrammar key (> MAX_CACHED_GRAMMAR_KEY_BYTES) bypasses cache key.
         let huge_grammar =
@@ -2564,7 +3162,306 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "CPU release microbenchmark for 129,280-vocab multi-tool GrammarCompiler LRU cache"]
+    fn single_flight_coalesces_concurrent_misses_and_recovers_on_error_or_panic() {
+        // 1. Deterministic SingleFlightCache proof: 1 leader + 7 followers synchronized on
+        //    channels/barriers -> exactly 1 compile, 7 coalesced waits, 0 cache errors.
+        let cache = Arc::new(SingleFlightCache::<Arc<u64>>::new(16, 4096));
+        let key = GrammarCacheKey {
+            hash: XxHash3_64::oneshot(b"sf-key"),
+            bytes: Arc::from(b"sf-key".as_slice()),
+        };
+        let compiles = Arc::new(AtomicU64::new(0));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let key = key.clone();
+            let compiles = Arc::clone(&compiles);
+            std::thread::spawn(move || {
+                cache
+                    .get_or_compile(Some(key), || {
+                        compiles.fetch_add(1, Ordering::SeqCst);
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok((Arc::new(42u64), 64))
+                    })
+                    .unwrap()
+            })
+        };
+        // Wait until leader has registered `in_flight` and entered `compile`.
+        entered_rx.recv().unwrap();
+
+        let follower_started = Arc::new(std::sync::Barrier::new(8));
+        let mut followers = Vec::new();
+        for _ in 0..7 {
+            let cache = Arc::clone(&cache);
+            let key = key.clone();
+            let compiles = Arc::clone(&compiles);
+            let bar = Arc::clone(&follower_started);
+            followers.push(std::thread::spawn(move || {
+                bar.wait();
+                cache
+                    .get_or_compile(Some(key), || {
+                        compiles.fetch_add(1, Ordering::SeqCst);
+                        Ok((Arc::new(99u64), 64))
+                    })
+                    .unwrap()
+            }));
+        }
+        follower_started.wait();
+        // Give followers a brief moment to park on the flight condvar before releasing leader.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        release_tx.send(()).unwrap();
+
+        assert_eq!(*leader.join().unwrap(), 42);
+        for f in followers {
+            assert_eq!(*f.join().unwrap(), 42);
+        }
+        assert_eq!(compiles.load(Ordering::SeqCst), 1);
+        let snap = cache.snapshot();
+        assert_eq!(snap.misses, 1);
+        assert_eq!(snap.coalesced + snap.hits, 7);
+        assert!(snap.coalesced >= 1, "expected concurrent followers to coalesce");
+        assert_eq!(snap.entries, 1);
+        assert_eq!(snap.resident_bytes, key.bytes.len() + 64);
+
+        // 2. Leader error wakes followers cleanly and never caches the error.
+        let err_key = GrammarCacheKey {
+            hash: XxHash3_64::oneshot(b"sf-err"),
+            bytes: Arc::from(b"sf-err".as_slice()),
+        };
+        let (e_tx, e_rx) = std::sync::mpsc::channel();
+        let (er_tx, er_rx) = std::sync::mpsc::channel();
+        let err_leader = {
+            let cache = Arc::clone(&cache);
+            let key = err_key.clone();
+            std::thread::spawn(move || {
+                cache.get_or_compile(Some(key), || {
+                    e_tx.send(()).unwrap();
+                    er_rx.recv().unwrap();
+                    Err(Error::admission(AdmissionError::Grammar, "leader fail"))
+                })
+            })
+        };
+        e_rx.recv().unwrap();
+        let err_follower = {
+            let cache = Arc::clone(&cache);
+            let key = err_key.clone();
+            std::thread::spawn(move || {
+                cache.get_or_compile(Some(key), || Ok((Arc::new(777u64), 32)))
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        er_tx.send(()).unwrap();
+        assert!(err_leader.join().unwrap().is_err());
+        assert_eq!(*err_follower.join().unwrap().unwrap(), 777);
+
+        // 3. Leader panic releases in_flight via FlightCleanupGuard so followers never hang.
+        let panic_key = GrammarCacheKey {
+            hash: XxHash3_64::oneshot(b"sf-panic"),
+            bytes: Arc::from(b"sf-panic".as_slice()),
+        };
+        let (p_tx, p_rx) = std::sync::mpsc::channel();
+        let (pr_tx, pr_rx) = std::sync::mpsc::channel();
+        let panic_leader = {
+            let cache = Arc::clone(&cache);
+            let key = panic_key.clone();
+            std::thread::spawn(move || {
+                cache.get_or_compile(Some(key), || {
+                    p_tx.send(()).unwrap();
+                    pr_rx.recv().unwrap();
+                    panic!("synthetic compile panic");
+                })
+            })
+        };
+        p_rx.recv().unwrap();
+        let panic_follower = {
+            let cache = Arc::clone(&cache);
+            let key = panic_key.clone();
+            std::thread::spawn(move || {
+                cache.get_or_compile(Some(key), || Ok((Arc::new(888u64), 32)))
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        pr_tx.send(()).unwrap();
+        assert!(panic_leader.join().is_err());
+        assert_eq!(*panic_follower.join().unwrap().unwrap(), 888);
+
+        // 4. End-to-end GrammarCompiler cold burst: 16 threads hit one cold schema simultaneously.
+        let compiler =
+            Arc::new(GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap());
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "cmd": {"enum": ["status", "diff", "log"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+            },
+            "required": ["cmd", "limit"],
+            "additionalProperties": false
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut threads = Vec::new();
+        for _ in 0..16 {
+            let comp = Arc::clone(&compiler);
+            let sch = schema.clone();
+            let bar = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut g = comp.compile_json_schema(&sch).unwrap();
+                for &b in br#"{"cmd":"diff","limit":5}"# {
+                    g.advance(u32::from(b)).unwrap();
+                }
+                g.advance(256).unwrap();
+                assert!(g.is_stopped());
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        let stats = compiler.cache_stats();
+        assert_eq!(stats.request.misses, 1, "cold burst must compile exactly once");
+        assert_eq!(stats.request.hits + stats.request.coalesced, 15);
+    }
+
+    #[test]
+    fn canonical_schema_key_coalesces_reordered_keywords_and_preserves_property_order() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+
+        // Reordered order-independent schema keywords (same `"properties"` declaration order).
+        let schema_a: Value = serde_json::from_str(
+            r#"{
+                "type": "object",
+                "required": ["a", "b"],
+                "properties": {
+                    "a": {"maximum": 10, "minimum": 1, "type": "integer"},
+                    "b": {"minLength": 1, "type": "string", "maxLength": 16}
+                },
+                "additionalProperties": false
+            }"#,
+        )
+        .unwrap();
+        let schema_b: Value = serde_json::from_str(
+            r#"{
+                "additionalProperties": false,
+                "properties": {
+                    "a": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "b": {"type": "string", "maxLength": 16, "minLength": 1}
+                },
+                "required": ["a", "b"],
+                "type": "object"
+            }"#,
+        )
+        .unwrap();
+        let key_a =
+            GrammarCacheKey::from_grammar(&TopLevelGrammar::from_json_schema(schema_a.clone()))
+                .unwrap();
+        let key_b =
+            GrammarCacheKey::from_grammar(&TopLevelGrammar::from_json_schema(schema_b.clone()))
+                .unwrap();
+        assert_eq!(key_a, key_b, "reordered schema keywords must share canonical key");
+        assert_eq!(
+            GrammarCacheKey::from_json_schema(&schema_a).unwrap(),
+            key_a,
+            "zero-clone borrowed JSON-schema key must match TopLevelGrammar key byte-for-byte"
+        );
+
+        let mut g_a = compiler.compile_json_schema(&schema_a).unwrap();
+        let mut g_b = compiler.compile_json_schema(&schema_b).unwrap();
+        assert_eq!(compiler.cache_stats().request.misses, 1);
+        assert_eq!(compiler.cache_stats().request.hits, 1);
+        assert_eq!(g_a.mask(), g_b.mask());
+
+        // Reordered `"properties"` keys MUST NOT share a cache key because llguidance
+        // enforces `"properties"` emission order via IndexMap.
+        let schema_ba: Value = serde_json::from_str(
+            r#"{
+                "type": "object",
+                "required": ["a", "b"],
+                "properties": {
+                    "b": {"type": "string", "minLength": 1, "maxLength": 16},
+                    "a": {"type": "integer", "minimum": 1, "maximum": 10}
+                },
+                "additionalProperties": false
+            }"#,
+        )
+        .unwrap();
+        let key_ba =
+            GrammarCacheKey::from_grammar(&TopLevelGrammar::from_json_schema(schema_ba.clone()))
+                .unwrap();
+        assert_ne!(
+            key_a, key_ba,
+            "reordered properties must produce distinct keys to preserve llguidance emission order"
+        );
+        let mut g_ba = compiler.compile_json_schema(&schema_ba).unwrap();
+        assert_eq!(compiler.cache_stats().request.misses, 2);
+
+        // Verify g_a / g_b accept `{"a":1,"b":"ok"}` and reject `{"b":"ok","a":1}`,
+        // while g_ba accepts `{"b":"ok","a":1}` and rejects `{"a":1,"b":"ok"}`.
+        let ab = br#"{"a":1,"b":"ok"}"#;
+        let ba = br#"{"b":"ok","a":1}"#;
+        assert!(ab.iter().all(|&c| g_a.advance(u32::from(c)).is_ok()) && g_a.advance(256).is_ok());
+        assert!(ab.iter().all(|&c| g_b.advance(u32::from(c)).is_ok()) && g_b.advance(256).is_ok());
+        assert!(ba.iter().all(|&c| g_ba.advance(u32::from(c)).is_ok()) && g_ba.advance(256).is_ok());
+
+        let mut g_ab_reject = compiler.compile_json_schema(&schema_a).unwrap();
+        assert!(!ba.iter().all(|&c| g_ab_reject.advance(u32::from(c)).is_ok()));
+        let mut g_ba_reject = compiler.compile_json_schema(&schema_ba).unwrap();
+        assert!(!ab.iter().all(|&c| g_ba_reject.advance(u32::from(c)).is_ok()));
+
+        // Literal `const` object key order must also stay distinct.
+        let const_ab: Value = serde_json::from_str(r#"{"const":{"a":1,"b":2}}"#).unwrap();
+        let const_ba: Value = serde_json::from_str(r#"{"const":{"b":2,"a":1}}"#).unwrap();
+        assert_ne!(
+            GrammarCacheKey::from_grammar(&TopLevelGrammar::from_json_schema(const_ab)).unwrap(),
+            GrammarCacheKey::from_grammar(&TopLevelGrammar::from_json_schema(const_ba)).unwrap()
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn validation_regex_cache_isolates_strict_pattern_checks_from_text_cache() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let hot_schema = json!({
+            "type": "object",
+            "properties": {"name": {"type": "string", "minLength": 1}},
+            "required": ["name"],
+            "additionalProperties": false
+        });
+        let _ = compiler.compile_json_schema_text(&hot_schema).unwrap();
+        assert_eq!(compiler.cache_stats().text.entries, 1);
+
+        // Validate > TEXT_GRAMMAR_CACHE_CAP (512) distinct pattern regexes via the dedicated
+        // validation_regex path (matching `strict.rs` schema pattern checking).
+        let distinct = TEXT_GRAMMAR_CACHE_CAP + 40;
+        for i in 0..distinct {
+            let pat = format!("^tok_{i}_[a-z]+$");
+            compiler.validate_regex_pattern(&pat).unwrap();
+        }
+        // Re-validate a recent pattern -> cache hit without recompiling.
+        compiler
+            .validate_regex_pattern(&format!("^tok_{}_[a-z]+$", distinct - 1))
+            .unwrap();
+        // Invalid regex must fail and never enter cache.
+        assert!(compiler.validate_regex_pattern("[unclosed").is_err());
+
+        // Hot strict-tool schema in `text_cache` must remain resident with zero evictions.
+        let _ = compiler.compile_json_schema_text(&hot_schema).unwrap();
+        let stats = compiler.cache_stats();
+        assert_eq!(stats.text.evictions, 0);
+        assert_eq!(stats.text.entries, 1);
+        assert_eq!(stats.text.hits, 1);
+        assert_eq!(stats.text.misses, 1);
+        assert_eq!(stats.validation_regex.entries, VALIDATION_REGEX_CACHE_CAP);
+        assert_eq!(
+            stats.validation_regex.evictions,
+            (distinct - VALIDATION_REGEX_CACHE_CAP) as u64
+        );
+        assert_eq!(stats.validation_regex.hits, 1);
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for 129,280-vocab multi-tool GrammarCompiler LRU + single-flight cache"]
     fn bench_grammar_compiler_lru_129k_vocab_agent_tools() {
         // Build a synthetic 129,280-vocab ByteLevel tokenizer matching DeepSeek-V4.1-Flash's
         // vocabulary geometry (256 byte tokens + 129,022 subword tokens + 2 special EOS tokens).
@@ -2597,7 +3494,7 @@ pub(crate) mod tests {
         });
         let tokenizer = Tokenizer::from_bytes(tok_json.to_string()).unwrap();
         let compiler =
-            GrammarCompiler::new(&tokenizer, 129_280, &[129_278, 129_279], &[]).unwrap();
+            Arc::new(GrammarCompiler::new(&tokenizer, 129_280, &[129_278, 129_279], &[]).unwrap());
 
         // 11 realistic coding-agent tool schemas (matching real-01..82 Head #0 toolset count).
         let tool_schemas: Vec<Value> = (0..11)
@@ -2639,75 +3536,160 @@ pub(crate) mod tests {
             "additionalProperties": false
         });
 
-        let iters = 100usize;
-        // Warm cache once before measuring warm steady-state admission.
-        let _ = compiler.compile_json_schema(&composite_schema).unwrap();
-        for s in &tool_schemas {
-            let _ = compiler.compile_json_schema_text(s).unwrap();
-        }
-
-        // Baseline: uncached fresh compile (11 TextGrammar validators + 1 RequestGrammar + 129k mask).
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            for s in &tool_schemas {
-                let g = compiler
-                    .compile_text_grammar_uncached(
-                        TopLevelGrammar::from_json_schema(s.clone()),
-                        "strict tool JSON schema",
-                    )
+        // Part A: Cold-start 16-thread thundering-herd burst (simulating C512/C1024/C2048 ramp).
+        let burst_threads = 16usize;
+        let cold_bar_uncached = Arc::new(std::sync::Barrier::new(burst_threads));
+        let t_cold_u = std::time::Instant::now();
+        let mut hu = Vec::new();
+        for _ in 0..burst_threads {
+            let comp = Arc::clone(&compiler);
+            let tools = tool_schemas.clone();
+            let composite = composite_schema.clone();
+            let bar = Arc::clone(&cold_bar_uncached);
+            hu.push(std::thread::spawn(move || {
+                bar.wait();
+                for s in &tools {
+                    let g = comp
+                        .compile_text_grammar_uncached(
+                            TopLevelGrammar::from_json_schema(s.clone()),
+                            "strict tool JSON schema",
+                        )
+                        .unwrap();
+                    std::hint::black_box(g);
+                }
+                let r = comp
+                    .compile_uncached(TopLevelGrammar::from_json_schema(composite))
                     .unwrap();
-                std::hint::black_box(g);
+                std::hint::black_box(r);
+            }));
+        }
+        for h in hu {
+            h.join().unwrap();
+        }
+        let cold_uncached_ms = t_cold_u.elapsed().as_secs_f64() * 1e3;
+
+        let cold_bar_sf = Arc::new(std::sync::Barrier::new(burst_threads));
+        let t_cold_sf = std::time::Instant::now();
+        let mut hs = Vec::new();
+        for _ in 0..burst_threads {
+            let comp = Arc::clone(&compiler);
+            let tools = tool_schemas.clone();
+            let composite = composite_schema.clone();
+            let bar = Arc::clone(&cold_bar_sf);
+            hs.push(std::thread::spawn(move || {
+                bar.wait();
+                for s in &tools {
+                    let g = comp.compile_json_schema_text(s).unwrap();
+                    std::hint::black_box(g);
+                }
+                let r = comp.compile_json_schema(&composite).unwrap();
+                std::hint::black_box(r);
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let cold_sf_ms = t_cold_sf.elapsed().as_secs_f64() * 1e3;
+        let cold_stats = compiler.cache_stats();
+
+        // Part B: 5-trial median warm steady-state admission (100 reqs/trial).
+        let iters = 100usize;
+        let trials = 5usize;
+        let mut uncached_trials = Vec::with_capacity(trials);
+        let mut cached_trials = Vec::with_capacity(trials);
+        let mut req_uncached_trials = Vec::with_capacity(trials);
+        let mut req_cached_trials = Vec::with_capacity(trials);
+
+        for _ in 0..trials {
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                for s in &tool_schemas {
+                    let g = compiler
+                        .compile_text_grammar_uncached(
+                            TopLevelGrammar::from_json_schema(s.clone()),
+                            "strict tool JSON schema",
+                        )
+                        .unwrap();
+                    std::hint::black_box(g);
+                }
+                let r = compiler
+                    .compile_uncached(TopLevelGrammar::from_json_schema(composite_schema.clone()))
+                    .unwrap();
+                std::hint::black_box(r);
             }
-            let r = compiler
-                .compile_uncached(TopLevelGrammar::from_json_schema(composite_schema.clone()))
-                .unwrap();
-            std::hint::black_box(r);
-        }
-        let uncached_ms = t0.elapsed().as_secs_f64() * 1e3;
+            uncached_trials.push(t0.elapsed().as_secs_f64() * 1e3);
 
-        // Cached: GrammarCompiler LRU cache (deep_clone template + cached 129k initial mask).
-        let t1 = std::time::Instant::now();
-        for _ in 0..iters {
-            for s in &tool_schemas {
-                let g = compiler.compile_json_schema_text(s).unwrap();
-                std::hint::black_box(g);
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                for s in &tool_schemas {
+                    let g = compiler.compile_json_schema_text(s).unwrap();
+                    std::hint::black_box(g);
+                }
+                let r = compiler.compile_json_schema(&composite_schema).unwrap();
+                std::hint::black_box(r);
             }
-            let r = compiler.compile_json_schema(&composite_schema).unwrap();
-            std::hint::black_box(r);
-        }
-        let cached_ms = t1.elapsed().as_secs_f64() * 1e3;
+            cached_trials.push(t1.elapsed().as_secs_f64() * 1e3);
 
-        // Also benchmark RequestGrammar-only (structured output admission) separately.
-        let t2 = std::time::Instant::now();
-        for _ in 0..iters {
-            let r = compiler
-                .compile_uncached(TopLevelGrammar::from_json_schema(composite_schema.clone()))
-                .unwrap();
-            std::hint::black_box(r);
-        }
-        let req_uncached_ms = t2.elapsed().as_secs_f64() * 1e3;
+            let t2 = std::time::Instant::now();
+            for _ in 0..iters {
+                let r = compiler
+                    .compile_uncached(TopLevelGrammar::from_json_schema(composite_schema.clone()))
+                    .unwrap();
+                std::hint::black_box(r);
+            }
+            req_uncached_trials.push(t2.elapsed().as_secs_f64() * 1e3);
 
-        let t3 = std::time::Instant::now();
-        for _ in 0..iters {
-            let r = compiler.compile_json_schema(&composite_schema).unwrap();
-            std::hint::black_box(r);
+            let t3 = std::time::Instant::now();
+            for _ in 0..iters {
+                let r = compiler.compile_json_schema(&composite_schema).unwrap();
+                std::hint::black_box(r);
+            }
+            req_cached_trials.push(t3.elapsed().as_secs_f64() * 1e3);
         }
-        let req_cached_ms = t3.elapsed().as_secs_f64() * 1e3;
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let uncached_ms = median(uncached_trials);
+        let cached_ms = median(cached_trials);
+        let req_uncached_ms = median(req_uncached_trials);
+        let req_cached_ms = median(req_cached_trials);
+        let stats = compiler.cache_stats();
 
-        let (rh, rm, th, tm) = compiler.cache_stats();
         eprintln!(
-            "BENCH_129K_11TOOL: iters={iters} uncached={:.3}ms ({:.3}ms/req) cached={:.3}ms ({:.3}ms/req) speedup={:.2}x | req_only: uncached={:.3}ms ({:.3}ms/req) cached={:.3}ms ({:.3}ms/req) speedup={:.2}x | stats=(rh={rh},rm={rm},th={th},tm={tm})",
-            uncached_ms,
+            "BENCH_129K_COLD_BURST_{burst_threads}T: uncached={cold_uncached_ms:.3}ms single_flight={cold_sf_ms:.3}ms speedup={:.2}x | cold_stats=(req: h={},m={},c={},e={},b={}; txt: h={},m={},c={},e={},b={})",
+            cold_uncached_ms / cold_sf_ms.max(1e-6),
+            cold_stats.request.hits,
+            cold_stats.request.misses,
+            cold_stats.request.coalesced,
+            cold_stats.request.entries,
+            cold_stats.request.resident_bytes,
+            cold_stats.text.hits,
+            cold_stats.text.misses,
+            cold_stats.text.coalesced,
+            cold_stats.text.entries,
+            cold_stats.text.resident_bytes,
+        );
+        eprintln!(
+            "BENCH_129K_11TOOL_MEDIAN({trials}x{iters}): uncached={uncached_ms:.3}ms ({:.3}ms/req) cached={cached_ms:.3}ms ({:.3}ms/req) speedup={:.2}x | req_only: uncached={req_uncached_ms:.3}ms ({:.3}ms/req) cached={req_cached_ms:.3}ms ({:.3}ms/req) speedup={:.2}x | stats=(req: h={},m={},c={},b={}; txt: h={},m={},c={},b={})",
             uncached_ms / iters as f64,
-            cached_ms,
             cached_ms / iters as f64,
             uncached_ms / cached_ms.max(1e-6),
-            req_uncached_ms,
             req_uncached_ms / iters as f64,
-            req_cached_ms,
             req_cached_ms / iters as f64,
             req_uncached_ms / req_cached_ms.max(1e-6),
+            stats.request.hits,
+            stats.request.misses,
+            stats.request.coalesced,
+            stats.request.resident_bytes,
+            stats.text.hits,
+            stats.text.misses,
+            stats.text.coalesced,
+            stats.text.resident_bytes,
         );
+        assert_eq!(cold_stats.request.misses, 1);
+        assert_eq!(cold_stats.text.misses, 11);
+        assert!(cold_sf_ms < cold_uncached_ms);
         assert!(cached_ms < uncached_ms);
     }
 }

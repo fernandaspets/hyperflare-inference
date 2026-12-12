@@ -719,7 +719,7 @@ fn validate_strict_node(
                 ))
             })?;
             if !seen_patterns.contains(pat) {
-                compiler.compile_text("regex", &unanchored_regex(pat))?;
+                compiler.validate_regex_pattern(&unanchored_regex(pat))?;
                 seen_patterns.insert(pat.to_owned());
             }
         }
