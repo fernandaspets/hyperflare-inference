@@ -4426,3 +4426,50 @@ fn sampling_prefill_tail_chunk_chains_behind_non_feedback_prefill_and_blocks_fol
     let c0_g = s_gram.plan().unwrap();
     assert!(s_gram.plan_requires_empty_queue(&c0_g));
 }
+
+#[test]
+fn scheduler_stats_tracks_active_prefill_and_decode_lanes() {
+    let mut s = scheduler(4, 64, 8);
+    let empty = s.stats();
+    assert_eq!((empty.active_requests, empty.active_decode_lanes, empty.active_prefill_lanes), (0, 0, 0));
+
+    let h0 = s.admit(spec(64, 4)).unwrap();
+    let st = s.stats();
+    assert_eq!((st.active_requests, st.active_decode_lanes, st.active_prefill_lanes), (1, 0, 1));
+
+    // Init and prefill h0 into Decode.
+    init(&mut s, 1);
+    let st_prefill = s.stats();
+    assert_eq!((st_prefill.active_requests, st_prefill.active_decode_lanes, st_prefill.active_prefill_lanes), (1, 0, 1));
+
+    let mut fence = 2u64;
+    while s.request(h0).unwrap().phase != RequestPhase::Decode {
+        let next = s.plan().unwrap();
+        let lane_req = next.lanes[0].request;
+        s.commit(&next, Fence(fence)).unwrap();
+        let rec = match next.kind {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot => {
+                state_records(&s, &next, fence)
+            }
+            _ => records(lane_req, fence, 64, 1, 42, 1),
+        };
+        s.complete(Fence(fence), &rec, Default::default()).unwrap();
+        fence += 1;
+        assert!(fence < 10, "request failed to reach Decode phase");
+    }
+    assert_eq!(s.request(h0).unwrap().phase, RequestPhase::Decode);
+    let st_decode = s.stats();
+    assert_eq!((st_decode.active_requests, st_decode.active_decode_lanes, st_decode.active_prefill_lanes), (1, 1, 0));
+
+    // Admit h1 while h0 is decoding -> 1 decode lane + 1 prefill lane.
+    let h1 = s.admit(spec(64, 4)).unwrap();
+    assert!(s.request(h1).unwrap().is_prefill_phase());
+    let st_mixed = s.stats();
+    assert_eq!((st_mixed.active_requests, st_mixed.active_decode_lanes, st_mixed.active_prefill_lanes), (2, 1, 1));
+
+    // Cancel both and verify gauges return to zero.
+    s.cancel(h0).unwrap();
+    s.cancel(h1).unwrap();
+    let st_done = s.stats();
+    assert_eq!((st_done.active_requests, st_done.active_decode_lanes, st_done.active_prefill_lanes), (0, 0, 0));
+}

@@ -86,6 +86,10 @@ pub struct Snapshot {
     pub draft_rounds: u64,
     /// Physical model slots with a live request.
     pub active: u64,
+    /// Admitted request slots currently in the decode phase.
+    pub active_decode_lanes: u64,
+    /// Requests waiting for or executing prefill before entering decode (admitted prefill slots plus pending queue).
+    pub queued_prefill_lanes: u64,
     /// Requests waiting inside the model scheduler, excluding its ingress channel.
     pub pending: u64,
     /// Served HTTP and Decisions requests whose generation and output validation completed successfully, plus direct `ModelRuntime::generate*` requests whose model generation completed successfully.
@@ -258,6 +262,10 @@ pub(super) struct Metrics {
     checkpoint_anchor_guards: AtomicU64,
     pub(super) copyout_headroom_deferrals: AtomicU64,
     active_requests: AtomicU64,
+    active_decode_lanes: AtomicU64,
+    active_prefill_lanes: AtomicU64,
+    inter_token_buckets: [AtomicU64; 12],
+    inter_token_sum_ns: AtomicU64,
     free_slots: AtomicU64,
     retiring_slots: AtomicU64,
     free_pages: AtomicU64,
@@ -389,6 +397,11 @@ impl Metrics {
             verification_drafts: self.verification_drafts.load(Ordering::Relaxed),
             verification_rounds: self.verification_rounds.load(Ordering::Relaxed),
             active: self.active_requests.load(Ordering::Relaxed),
+            active_decode_lanes: self.active_decode_lanes.load(Ordering::Relaxed),
+            queued_prefill_lanes: self
+                .active_prefill_lanes
+                .load(Ordering::Relaxed)
+                .saturating_add(self.pending.load(Ordering::Relaxed)),
             pending: self.pending.load(Ordering::Relaxed),
             completed: self.completed.load(Ordering::Relaxed),
             reasoning_budget_cuts: self.reasoning_budget_cuts.load(Ordering::Relaxed),
@@ -526,6 +539,32 @@ impl Metrics {
         }
     }
 
+    const ITL_BUCKET_BOUNDS_NS: [u64; 11] = [
+        2_000_000,
+        5_000_000,
+        10_000_000,
+        20_000_000,
+        40_000_000,
+        80_000_000,
+        160_000_000,
+        320_000_000,
+        640_000_000,
+        1_280_000_000,
+        2_560_000_000,
+    ];
+    const ITL_BUCKET_LABELS: [&'static str; 11] = [
+        "0.002", "0.005", "0.01", "0.02", "0.04", "0.08", "0.16", "0.32", "0.64", "1.28", "2.56",
+    ];
+
+    pub fn record_inter_token_ns(&self, delta_ns: u64) {
+        let bucket = Self::ITL_BUCKET_BOUNDS_NS
+            .iter()
+            .position(|&bound| delta_ns <= bound)
+            .unwrap_or(Self::ITL_BUCKET_BOUNDS_NS.len());
+        self.inter_token_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        self.inter_token_sum_ns.fetch_add(delta_ns, Ordering::Relaxed);
+    }
+
     pub fn scheduler(&self, stats: SchedulerStats) {
         if stats.host_lookups != 0 || stats.host_hits != 0 {
             for (target, value) in [
@@ -556,6 +595,8 @@ impl Metrics {
             (&self.checkpoint_extra_work_ns, stats.checkpoint_extra_work_ns),
             (&self.checkpoint_anchor_guards, stats.checkpoint_anchor_guards as u64),
             (&self.active_requests, stats.active_requests as u64),
+            (&self.active_decode_lanes, stats.active_decode_lanes as u64),
+            (&self.active_prefill_lanes, stats.active_prefill_lanes as u64),
             (&self.free_slots, stats.free_slots as u64),
             (&self.retiring_slots, stats.retiring_slots as u64),
             (&self.free_pages, stats.free_pages as u64),
@@ -1356,6 +1397,11 @@ impl Metrics {
                 &self.active_requests,
             ),
             (
+                "active_decode_lanes",
+                "Admitted request slots currently in the decode phase.",
+                &self.active_decode_lanes,
+            ),
+            (
                 "free_request_slots",
                 "Request slots available for admission.",
                 &self.free_slots,
@@ -1484,6 +1530,43 @@ impl Metrics {
                 value.load(Ordering::Relaxed),
             );
         }
+        metric(
+            &mut text,
+            "queued_prefill_lanes",
+            "gauge",
+            "Requests waiting for or executing prefill before entering decode (admitted prefill slots plus pending queue).",
+            self.active_prefill_lanes
+                .load(Ordering::Relaxed)
+                .saturating_add(self.pending.load(Ordering::Relaxed)),
+        );
+        text.push_str(
+            "# HELP flare_inter_token_seconds Server-side seconds between consecutive token-emitting decode steps of a request.\n\
+             # TYPE flare_inter_token_seconds histogram\n",
+        );
+        let mut itl_cumulative = 0u64;
+        for (label, bucket) in Self::ITL_BUCKET_LABELS
+            .iter()
+            .zip(&self.inter_token_buckets[..Self::ITL_BUCKET_LABELS.len()])
+        {
+            itl_cumulative = itl_cumulative.saturating_add(bucket.load(Ordering::Relaxed));
+            let _ = writeln!(
+                text,
+                "flare_inter_token_seconds_bucket{{le=\"{label}\"}} {itl_cumulative}"
+            );
+        }
+        let itl_total = itl_cumulative.saturating_add(
+            self.inter_token_buckets[Self::ITL_BUCKET_LABELS.len()].load(Ordering::Relaxed),
+        );
+        let _ = writeln!(
+            text,
+            "flare_inter_token_seconds_bucket{{le=\"+Inf\"}} {itl_total}"
+        );
+        let _ = writeln!(
+            text,
+            "flare_inter_token_seconds_sum {}",
+            self.inter_token_sum_ns.load(Ordering::Relaxed) as f64 / 1e9
+        );
+        let _ = writeln!(text, "flare_inter_token_seconds_count {itl_total}");
         if self.host_pool_rates_present.load(Ordering::Acquire) {
             let _ = writeln!(
                 text,
@@ -2253,6 +2336,66 @@ mod tests {
             "flare_host_cache_store_reasons_total{reason=\"unprofitable\"} 1\n",
         ] {
             assert!(text.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn lane_phase_gauges_and_inter_token_histogram_render() {
+        let metrics = Metrics::new(100, 128, 0, 16);
+        // Boot state: zero lanes and zero ITL samples, all histogram buckets rendered.
+        let empty = metrics.render();
+        for expected in [
+            "# TYPE flare_active_decode_lanes gauge\nflare_active_decode_lanes 0\n",
+            "# TYPE flare_queued_prefill_lanes gauge\nflare_queued_prefill_lanes 0\n",
+            "# TYPE flare_inter_token_seconds histogram\n",
+            "flare_inter_token_seconds_bucket{le=\"0.002\"} 0\n",
+            "flare_inter_token_seconds_bucket{le=\"2.56\"} 0\n",
+            "flare_inter_token_seconds_bucket{le=\"+Inf\"} 0\n",
+            "flare_inter_token_seconds_sum 0\n",
+            "flare_inter_token_seconds_count 0\n",
+        ] {
+            assert!(empty.contains(expected), "missing boot line {expected}");
+        }
+
+        metrics.scheduler(SchedulerStats {
+            active_requests: 10,
+            active_decode_lanes: 6,
+            active_prefill_lanes: 4,
+            ..SchedulerStats::default()
+        });
+        metrics.pending.store(9, Ordering::Relaxed);
+        // Exact boundary (2ms), mid-bucket (55ms -> le=0.08), exact upper finite (2.56s), overflow (3.5s).
+        metrics.record_inter_token_ns(2_000_000);
+        metrics.record_inter_token_ns(55_000_000);
+        metrics.record_inter_token_ns(2_560_000_000);
+        metrics.record_inter_token_ns(3_500_000_000);
+
+        let snap = metrics.snapshot(false);
+        assert_eq!(snap.active, 10);
+        assert_eq!(snap.active_decode_lanes, 6);
+        assert_eq!(snap.queued_prefill_lanes, 13);
+        assert_eq!(snap.pending, 9);
+        let json = snap.json(false);
+        assert_eq!(json["active_decode_lanes"], 6);
+        assert_eq!(json["queued_prefill_lanes"], 13);
+        assert_eq!(serde_json::from_value::<Snapshot>(json).unwrap(), snap);
+
+        let text = metrics.render();
+        for expected in [
+            "flare_active_requests 10\n",
+            "flare_active_decode_lanes 6\n",
+            "flare_queued_prefill_lanes 13\n",
+            "flare_inter_token_seconds_bucket{le=\"0.002\"} 1\n",
+            "flare_inter_token_seconds_bucket{le=\"0.005\"} 1\n",
+            "flare_inter_token_seconds_bucket{le=\"0.04\"} 1\n",
+            "flare_inter_token_seconds_bucket{le=\"0.08\"} 2\n",
+            "flare_inter_token_seconds_bucket{le=\"1.28\"} 2\n",
+            "flare_inter_token_seconds_bucket{le=\"2.56\"} 3\n",
+            "flare_inter_token_seconds_bucket{le=\"+Inf\"} 4\n",
+            "flare_inter_token_seconds_sum 6.117\n",
+            "flare_inter_token_seconds_count 4\n",
+        ] {
+            assert!(text.contains(expected), "missing rendered line {expected}\n{text}");
         }
     }
 }

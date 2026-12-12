@@ -194,6 +194,8 @@ fn apply_scheduler_stats_delta(
         message_checkpoints,
         prompt_checkpoints,
         active_requests,
+        active_decode_lanes,
+        active_prefill_lanes,
         free_slots,
         retiring_slots,
         free_pages,
@@ -222,6 +224,8 @@ fn apply_scheduler_stats_delta(
 struct RankMetricsSlot {
     stats: SchedulerStats,
     active: usize,
+    active_decode: usize,
+    active_prefill: usize,
     pending: usize,
     last_raw_cache: (u64, u64, u64),
 }
@@ -259,22 +263,43 @@ impl DpEpFleetMetrics {
     }
 
     pub fn update(&self, rank: usize, stats: SchedulerStats, pending: usize) {
-        self.update_with_ownership(rank, stats, stats.active_requests, pending, false);
+        self.update_with_ownership(
+            rank,
+            stats,
+            stats.active_requests,
+            stats.active_decode_lanes,
+            stats.active_prefill_lanes,
+            pending,
+            false,
+        );
     }
 
     pub(super) fn update_worker(&self, rank: usize, worker: &Worker<'_>, in_narrow: bool) {
         let stats = worker.scheduler.stats();
-        let active = if in_narrow {
-            worker.owned_active_count()
+        let (active, active_decode, active_prefill) = if in_narrow {
+            let (decode, prefill) = worker.owned_active_phase_counts();
+            (worker.owned_active_count(), decode, prefill)
         } else {
-            stats.active_requests
+            (
+                stats.active_requests,
+                stats.active_decode_lanes,
+                stats.active_prefill_lanes,
+            )
         };
         let pending = if in_narrow {
             worker.owned_pending_count()
         } else {
             worker.pending.len()
         };
-        self.update_with_ownership(rank, stats, active, pending, in_narrow);
+        self.update_with_ownership(
+            rank,
+            stats,
+            active,
+            active_decode,
+            active_prefill,
+            pending,
+            in_narrow,
+        );
     }
 
     pub(super) fn record_owned_cache(&self, delta: (u64, u64, u64)) {
@@ -302,6 +327,8 @@ impl DpEpFleetMetrics {
         rank: usize,
         stats: SchedulerStats,
         active: usize,
+        active_decode: usize,
+        active_prefill: usize,
         pending: usize,
         in_narrow: bool,
     ) {
@@ -312,6 +339,8 @@ impl DpEpFleetMetrics {
         let raw_cache = (stats.cache_lookups, stats.cache_hits, stats.reused_tokens);
         if slot.stats == stats
             && slot.active == active
+            && slot.active_decode == active_decode
+            && slot.active_prefill == active_prefill
             && slot.pending == pending
             && slot.last_raw_cache == raw_cache
         {
@@ -319,6 +348,8 @@ impl DpEpFleetMetrics {
         }
         let old_stats = slot.stats;
         let old_active = slot.active;
+        let old_active_decode = slot.active_decode;
+        let old_active_prefill = slot.active_prefill;
         let old_pending = slot.pending;
         let delta = (
             raw_cache.0.saturating_sub(slot.last_raw_cache.0),
@@ -328,6 +359,8 @@ impl DpEpFleetMetrics {
         slot.last_raw_cache = raw_cache;
         slot.stats = stats;
         slot.active = active;
+        slot.active_decode = active_decode;
+        slot.active_prefill = active_prefill;
         slot.pending = pending;
         if !in_narrow {
             state.owned_cache.0 = state.owned_cache.0.saturating_add(delta.0);
@@ -335,10 +368,18 @@ impl DpEpFleetMetrics {
             state.owned_cache.2 = state.owned_cache.2.saturating_add(delta.2);
         }
         let prev_active_total = state.total.active_requests;
+        let prev_decode_total = state.total.active_decode_lanes;
+        let prev_prefill_total = state.total.active_prefill_lanes;
         apply_scheduler_stats_delta(&mut state.total, old_stats, stats);
         state.total.active_requests = prev_active_total
             .wrapping_sub(old_active)
             .wrapping_add(active);
+        state.total.active_decode_lanes = prev_decode_total
+            .wrapping_sub(old_active_decode)
+            .wrapping_add(active_decode);
+        state.total.active_prefill_lanes = prev_prefill_total
+            .wrapping_sub(old_active_prefill)
+            .wrapping_add(active_prefill);
         state.total.cache_lookups = state.owned_cache.0;
         state.total.cache_hits = state.owned_cache.1;
         state.total.reused_tokens = state.owned_cache.2;
@@ -11622,6 +11663,64 @@ mod tests {
         assert_eq!(snap3.active, 0);
         assert_eq!(snap3.pending, 0);
         assert_eq!(snap3.free_pages, 0);
+    }
+
+    #[test]
+    fn dp4_ep4_fleet_metrics_tracks_wide_and_narrow_lane_phase_gauges() {
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(256, 64, 0, 8));
+        let fleet = DpEpFleetMetrics::new(metrics.clone(), 4);
+        // Wide mode: each rank owns disjoint requests; fleet sums decode and prefill+pending.
+        let r0 = SchedulerStats {
+            active_requests: 5,
+            active_decode_lanes: 3,
+            active_prefill_lanes: 2,
+            ..Default::default()
+        };
+        let r1 = SchedulerStats {
+            active_requests: 4,
+            active_decode_lanes: 1,
+            active_prefill_lanes: 3,
+            ..Default::default()
+        };
+        fleet.update(0, r0, 7);
+        fleet.update(1, r1, 2);
+        let snap = metrics.snapshot(false);
+        assert_eq!(snap.active, 9);
+        assert_eq!(snap.active_decode_lanes, 4);
+        assert_eq!(snap.queued_prefill_lanes, 5 + 9);
+        let text = metrics.render();
+        assert!(text.contains("flare_active_decode_lanes 4\n"));
+        assert!(text.contains("flare_queued_prefill_lanes 14\n"));
+
+        // Clearing pending on rank 0 lowers queued_prefill_lanes by exactly 7.
+        fleet.clear_pending(0);
+        assert_eq!(metrics.snapshot(false).queued_prefill_lanes, 5 + 2);
+
+        // Narrow mode: 4-way replicated request where only rank 0 owns it (no 4x inflation).
+        let replicated = SchedulerStats {
+            active_requests: 2,
+            active_decode_lanes: 1,
+            active_prefill_lanes: 1,
+            ..Default::default()
+        };
+        for rank in 0..4 {
+            let (owned_active, owned_decode, owned_prefill, owned_pending) =
+                if rank == 0 { (2, 1, 1, 3) } else { (0, 0, 0, 0) };
+            fleet.update_with_ownership(
+                rank,
+                replicated,
+                owned_active,
+                owned_decode,
+                owned_prefill,
+                owned_pending,
+                true,
+            );
+        }
+        let narrow = metrics.snapshot(false);
+        assert_eq!(narrow.active, 2);
+        assert_eq!(narrow.active_decode_lanes, 1);
+        assert_eq!(narrow.queued_prefill_lanes, 4);
+        assert_eq!(narrow.pending, 3);
     }
 
     #[test]

@@ -6467,6 +6467,7 @@ fn failed_host_restore_replans_all_images_from_the_shallower_prefix() {
         generated_tokens: 7,
         seed: Some(99),
         last_output_ns: None,
+        last_token_ns: None,
     };
     worker.active[0].as_mut().unwrap().last_token = Some(2);
     let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
