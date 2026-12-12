@@ -1015,6 +1015,7 @@ pub struct Frontend {
     bos_token_id: Option<u32>,
     effort_levels: std::sync::OnceLock<Vec<String>>,
     vocabulary_bytes: std::sync::OnceLock<Result<vocabulary::VocabularyBytes>>,
+    byte_level_decoder: std::sync::OnceLock<Option<vocabulary::ByteLevelDecoderTable>>,
     inline_system_messages: std::sync::OnceLock<bool>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
@@ -1340,6 +1341,7 @@ impl Frontend {
             image_placeholder_token_id,
             bos_token_id,
             vocabulary_bytes: Default::default(),
+            byte_level_decoder: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             tokenizer,
@@ -1357,6 +1359,9 @@ impl Frontend {
             PromptEncoder::TmlV0 => tml::validate_defaults(&frontend)?,
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => deepseek::validate_defaults(&frontend)?,
         }
+        // Pre-warm the compact ByteLevel decode table at startup so the first
+        // streaming request pays zero table-construction latency.
+        let _ = frontend.byte_level_decoder();
         Ok(frontend)
     }
 
@@ -1370,6 +1375,9 @@ impl Frontend {
     }
 
     pub fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
+        if let Some(table) = self.byte_level_decoder() {
+            return Ok(table.decode_batch(token_ids, skip_special_tokens));
+        }
         self.tokenizer
             .decode(token_ids, skip_special_tokens)
             .map_err(|error| {
@@ -1378,6 +1386,12 @@ impl Frontend {
                     error,
                 )))
             })
+    }
+
+    fn byte_level_decoder(&self) -> Option<&vocabulary::ByteLevelDecoderTable> {
+        self.byte_level_decoder
+            .get_or_init(|| vocabulary::ByteLevelDecoderTable::from_tokenizer(&self.tokenizer))
+            .as_ref()
     }
 
     pub fn render_chat(
@@ -2373,23 +2387,42 @@ impl Frontend {
     }
 
     pub fn incremental_decoder(&self, skip_special_tokens: bool) -> IncrementalDecoder<'_> {
+        let backend = match self.byte_level_decoder() {
+            Some(table) => IncrementalDecoderBackend::ByteLevel {
+                table,
+                pending: Vec::new(),
+            },
+            None => IncrementalDecoderBackend::Tokenizer {
+                tokenizer: &self.tokenizer,
+                ids: Vec::new(),
+                prefix: String::new(),
+                prefix_index: 0,
+            },
+        };
         IncrementalDecoder {
-            tokenizer: &self.tokenizer,
+            backend,
             skip_special_tokens,
-            ids: Vec::new(),
-            prefix: String::new(),
-            prefix_index: 0,
             finished: false,
         }
     }
 }
 
+enum IncrementalDecoderBackend<'a> {
+    ByteLevel {
+        table: &'a vocabulary::ByteLevelDecoderTable,
+        pending: Vec<u8>,
+    },
+    Tokenizer {
+        tokenizer: &'a Tokenizer,
+        ids: Vec<u32>,
+        prefix: String,
+        prefix_index: usize,
+    },
+}
+
 pub struct IncrementalDecoder<'a> {
-    tokenizer: &'a Tokenizer,
+    backend: IncrementalDecoderBackend<'a>,
     skip_special_tokens: bool,
-    ids: Vec<u32>,
-    prefix: String,
-    prefix_index: usize,
     finished: bool,
 }
 
@@ -2403,49 +2436,128 @@ impl IncrementalDecoder<'_> {
         if token_ids.is_empty() {
             return Ok(None);
         }
-        tokenizers::tokenizer::step_decode_stream(
-            self.tokenizer,
-            token_ids.to_vec(),
-            self.skip_special_tokens,
-            &mut self.ids,
-            &mut self.prefix,
-            &mut self.prefix_index,
-        )
-        .map_err(|error| {
-            Error::frontend(FrontendError::Tokenizer(Failure::boxed(
-                error.to_string(),
-                error,
-            )))
-        })
+        match &mut self.backend {
+            IncrementalDecoderBackend::ByteLevel { table, pending } => {
+                if token_ids.len() == 1 && pending.is_empty() {
+                    let slice = table.token_bytes(token_ids[0], self.skip_special_tokens);
+                    if slice.is_empty() {
+                        return Ok(None);
+                    }
+                    if let Ok(text) = std::str::from_utf8(slice)
+                        && !text.ends_with('\u{FFFD}')
+                    {
+                        return Ok(Some(text.to_owned()));
+                    }
+                    pending.extend_from_slice(slice);
+                } else {
+                    for &id in token_ids {
+                        pending.extend_from_slice(table.token_bytes(id, self.skip_special_tokens));
+                    }
+                }
+                if pending.is_empty() {
+                    return Ok(None);
+                }
+                match std::str::from_utf8(pending) {
+                    Ok(text) => {
+                        if text.ends_with('\u{FFFD}') {
+                            Ok(None)
+                        } else {
+                            let bytes = std::mem::take(pending);
+                            Ok(Some(
+                                String::from_utf8(bytes)
+                                    .expect("bytes were just validated as UTF-8"),
+                            ))
+                        }
+                    }
+                    Err(_) => {
+                        let decoded = String::from_utf8_lossy(pending);
+                        if decoded.is_empty() || decoded.ends_with('\u{FFFD}') {
+                            Ok(None)
+                        } else {
+                            let emitted = decoded.into_owned();
+                            pending.clear();
+                            Ok(Some(emitted))
+                        }
+                    }
+                }
+            }
+            IncrementalDecoderBackend::Tokenizer {
+                tokenizer,
+                ids,
+                prefix,
+                prefix_index,
+            } => tokenizers::tokenizer::step_decode_stream(
+                tokenizer,
+                token_ids.to_vec(),
+                self.skip_special_tokens,
+                ids,
+                prefix,
+                prefix_index,
+            )
+            .map_err(|error| {
+                Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                    error.to_string(),
+                    error,
+                )))
+            }),
+        }
     }
 
     #[cfg(feature = "server")]
     pub(crate) fn pending_text(&self) -> Result<String> {
-        let text = self.tokenizer.decode(&self.ids, self.skip_special_tokens).map_err(|e| e.to_string())?;
-        Ok(text.strip_prefix(&self.prefix).ok_or("decoder changed its emitted prefix")?.to_owned())
+        match &self.backend {
+            IncrementalDecoderBackend::ByteLevel { pending, .. } => {
+                Ok(String::from_utf8_lossy(pending).into_owned())
+            }
+            IncrementalDecoderBackend::Tokenizer {
+                tokenizer,
+                ids,
+                prefix,
+                ..
+            } => {
+                let text = tokenizer
+                    .decode(ids, self.skip_special_tokens)
+                    .map_err(|e| e.to_string())?;
+                Ok(text
+                    .strip_prefix(prefix)
+                    .ok_or("decoder changed its emitted prefix")?
+                    .to_owned())
+            }
+        }
     }
 
     pub fn finish(&mut self) -> Result<String> {
         if self.finished {
             return Ok(String::new());
         }
-        let remainder = self
-            .tokenizer
-            .decode(&self.ids, self.skip_special_tokens)
-            .map_err(|error| {
-                Error::frontend(FrontendError::Tokenizer(Failure::boxed(
-                    error.to_string(),
-                    error,
-                )))
-            })?;
-        let suffix = remainder
-            .strip_prefix(&self.prefix)
-            .ok_or_else(|| {
-                Error::frontend(FrontendError::Tokenizer(Failure::new(
-                    "incremental decoder final text changed its emitted prefix",
-                )))
-            })?
-            .to_owned();
+        let suffix = match &mut self.backend {
+            IncrementalDecoderBackend::ByteLevel { pending, .. } => {
+                String::from_utf8_lossy(pending).into_owned()
+            }
+            IncrementalDecoderBackend::Tokenizer {
+                tokenizer,
+                ids,
+                prefix,
+                ..
+            } => {
+                let remainder = tokenizer
+                    .decode(ids, self.skip_special_tokens)
+                    .map_err(|error| {
+                        Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                            error.to_string(),
+                            error,
+                        )))
+                    })?;
+                remainder
+                    .strip_prefix(prefix.as_str())
+                    .ok_or_else(|| {
+                        Error::frontend(FrontendError::Tokenizer(Failure::new(
+                            "incremental decoder final text changed its emitted prefix",
+                        )))
+                    })?
+                    .to_owned()
+            }
+        };
         self.finished = true;
         Ok(suffix)
     }
@@ -2478,6 +2590,7 @@ mod tests {
             template_source: source,
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
+            byte_level_decoder: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             defaults: Map::new(),
@@ -2581,6 +2694,7 @@ mod tests {
                 template_source: source,
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
+                byte_level_decoder: Default::default(),
                 effort_levels: Default::default(),
                 inline_system_messages: Default::default(),
                 defaults: Map::new(),
@@ -2635,6 +2749,7 @@ mod tests {
             image_placeholder_token_id: None,
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
+            byte_level_decoder: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
@@ -3605,5 +3720,287 @@ mod tests {
         assert_eq!(inc_tml2.token_ids, cold_tml2.token_ids);
         assert_eq!(inc_tml2.text, cold_tml2.text);
         assert_eq!(inc_tml2.message_boundaries, cold_tml2.message_boundaries);
+    }
+
+    #[test]
+    fn fast_byte_level_incremental_and_batch_decoder_matches_tokenizers_bit_for_bit() {
+        use tokenizers::AddedToken;
+        use tokenizers::decoders::{
+            DecoderWrapper, byte_level::ByteLevel as ByteLevelDecoder, fuse::Fuse,
+            metaspace::Metaspace, sequence::Sequence as SeqDecoder,
+        };
+        use tokenizers::models::bpe::{BPE, Vocab};
+
+        // Helper matching GPT-2 byte-to-char mapping so we can construct tokens with
+        // arbitrary single/multi-byte UTF-8 fragments, invalid bytes, and literal U+FFFD.
+        let mut byte_to_char = ['\0'; 256];
+        let mut ext = 256u32;
+        for b in 0..=255u32 {
+            let visible = matches!(b, 33..=126 | 161..=172 | 174..=255);
+            let cp = if visible {
+                b
+            } else {
+                let c = ext;
+                ext += 1;
+                c
+            };
+            byte_to_char[b as usize] = char::from_u32(cp).unwrap();
+        }
+        let enc_bytes = |bs: &[u8]| -> String { bs.iter().map(|&b| byte_to_char[b as usize]).collect() };
+
+        let pieces: Vec<String> = vec![
+            enc_bytes(b"hello"),                     // 0: plain ASCII
+            enc_bytes(b" world"),                    // 1: leading space
+            enc_bytes(b""),                          // 2: empty piece
+            enc_bytes(&[0xC3]),                      // 3: 2-byte UTF-8 lead ('é' = C3 A9)
+            enc_bytes(&[0xA9]),                      // 4: 2-byte UTF-8 cont
+            enc_bytes(&[0xE4]),                      // 5: 3-byte UTF-8 lead ('中' = E4 B8 AD)
+            enc_bytes(&[0xB8]),                      // 6: 3-byte UTF-8 mid
+            enc_bytes(&[0xAD]),                      // 7: 3-byte UTF-8 tail
+            enc_bytes(&[0xF0, 0x9F]),                // 8: 4-byte emoji lead ('🚀' = F0 9F 9A 80)
+            enc_bytes(&[0x9A]),                      // 9: 4-byte emoji mid
+            enc_bytes(&[0x80]),                      // 10: 4-byte emoji tail
+            enc_bytes(&[0xFF]),                      // 11: invalid UTF-8 byte
+            enc_bytes(b"hi\xE4"),                    // 12: valid prefix + dangling lead byte
+            enc_bytes(&[0xB8, 0xAD, b'!']),          // 13: completion + trailing ASCII
+            enc_bytes("\u{FFFD}".as_bytes()),        // 14: literal U+FFFD
+            enc_bytes("ok\u{FFFD}".as_bytes()),      // 15: text ending with literal U+FFFD
+            enc_bytes(b"\n\t\"json\": 1"),           // 16: whitespace + JSON
+        ];
+        let vocab: Vocab = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i as u32))
+            .collect();
+
+        let make_frontend = |decoder: Option<DecoderWrapper>| {
+            let mut tokenizer =
+                Tokenizer::new(BPE::builder().vocab_and_merges(vocab.clone(), vec![]).build().unwrap());
+            tokenizer.with_decoder(decoder);
+            // Add both special and non-special added tokens containing non-alphabet Unicode chars
+            // (like DeepSeek's fullwidth vertical bars `<｜begin▁of▁sentence｜>`).
+            tokenizer
+                .add_special_tokens([
+                    AddedToken::from("<｜begin▁of▁sentence｜>", true), // 17: special non-alphabet
+                    AddedToken::from("<|eot|>", true),                 // 18: special ASCII alphabet
+                ])
+                .unwrap();
+            tokenizer
+                .add_tokens([
+                    AddedToken::from("<｜DSML｜call>", false), // 19: non-special non-alphabet
+                ])
+                .unwrap();
+            Frontend {
+                prompt_encoder: PromptEncoder::Jinja,
+                image_placeholder_token_id: None,
+                ordinary_tokenizer: tokenizer.clone(),
+                controls: Default::default(),
+                spelled_image_placeholder: None,
+                template_encoding: TemplateEncoding::Text,
+                tokenizer,
+                template: None,
+                template_source: String::new(),
+                bos_token_id: None,
+                vocabulary_bytes: Default::default(),
+                byte_level_decoder: Default::default(),
+                effort_levels: Default::default(),
+                inline_system_messages: Default::default(),
+                defaults: Map::new(),
+                encode_threads: EncodeThreadBudget::new(1),
+            }
+        };
+
+        let streams: &[&[&[u32]]] = &[
+            &[&[0], &[1], &[16]],
+            &[&[3], &[4], &[5], &[6], &[7], &[8], &[9], &[10]],
+            &[&[11], &[0], &[11], &[11], &[1]],
+            &[&[12], &[13], &[14], &[0], &[15], &[1]],
+            &[&[17], &[0], &[18], &[19], &[2], &[999], &[1]],
+            &[&[5], &[11], &[6], &[7]], // invalid mid-sequence, truncated at finish
+            &[&[5], &[6]],              // dangling incomplete UTF-8 at finish
+            &[&[14]],                   // dangling literal U+FFFD at finish
+            &[&[0, 3], &[4, 5, 6], &[7, 17, 19, 1]], // multi-token push batches
+            &[&[17], &[18]],            // special-only stream
+            &[&[2], &[999]],            // empty + OOV only
+        ];
+
+        for decoder in [
+            Some(DecoderWrapper::ByteLevel(ByteLevelDecoder::default())),
+            Some(DecoderWrapper::Sequence(SeqDecoder::new(vec![
+                DecoderWrapper::ByteLevel(ByteLevelDecoder::default()),
+            ]))),
+            Some(DecoderWrapper::Sequence(SeqDecoder::new(vec![
+                DecoderWrapper::ByteLevel(ByteLevelDecoder::default()),
+                DecoderWrapper::Fuse(Fuse::default()),
+            ]))),
+        ] {
+            let frontend = make_frontend(decoder);
+            assert!(
+                frontend.byte_level_decoder().is_some(),
+                "pure ByteLevel decoder must engage fast table"
+            );
+
+            for skip_special in [false, true] {
+                for &chunks in streams {
+                    let flat: Vec<u32> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+                    let ref_batch = frontend.tokenizer.decode(&flat, skip_special).unwrap();
+                    let fast_batch = frontend.decode(&flat, skip_special).unwrap();
+                    assert_eq!(fast_batch, ref_batch, "batch mismatch for {flat:?} skip={skip_special}");
+
+                    let mut fast = frontend.incremental_decoder(skip_special);
+                    let mut ref_dec = IncrementalDecoder {
+                        backend: IncrementalDecoderBackend::Tokenizer {
+                            tokenizer: &frontend.tokenizer,
+                            ids: Vec::new(),
+                            prefix: String::new(),
+                            prefix_index: 0,
+                        },
+                        skip_special_tokens: skip_special,
+                        finished: false,
+                    };
+                    for &chunk in chunks {
+                        let got = fast.push(chunk).unwrap();
+                        let exp = ref_dec.push(chunk).unwrap();
+                        assert_eq!(
+                            got, exp,
+                            "step mismatch on chunk {chunk:?} in stream {chunks:?} skip={skip_special}"
+                        );
+                        #[cfg(feature = "server")]
+                        assert_eq!(
+                            fast.pending_text().unwrap(),
+                            ref_dec.pending_text().unwrap(),
+                            "pending_text mismatch on chunk {chunk:?} in stream {chunks:?} skip={skip_special}"
+                        );
+                    }
+                    assert_eq!(
+                        fast.finish().unwrap(),
+                        ref_dec.finish().unwrap(),
+                        "finish mismatch on stream {chunks:?} skip={skip_special}"
+                    );
+                    assert_eq!(fast.finish().unwrap(), "");
+                    assert!(fast.push(&[0]).is_err());
+                }
+            }
+        }
+
+        // Non-ByteLevel decoders (Metaspace, None) must transparently stay on the generic backend.
+        let meta_fe = make_frontend(Some(DecoderWrapper::Metaspace(Metaspace::default())));
+        assert!(meta_fe.byte_level_decoder().is_none());
+        let none_fe = make_frontend(None);
+        assert!(none_fe.byte_level_decoder().is_none());
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+    fn bench_byte_level_129k_incremental_and_batch_decode() {
+        use std::time::Instant;
+        use tokenizers::AddedToken;
+        use tokenizers::decoders::{DecoderWrapper, byte_level::ByteLevel as ByteLevelDecoder};
+        use tokenizers::models::bpe::{BPE, Vocab};
+
+        let vocab_size = 129_280usize;
+        let mut vocab: Vocab = Vocab::with_capacity(vocab_size);
+        for i in 0..vocab_size {
+            let tok = if i % 4 == 0 {
+                format!("Ġtok{i}")
+            } else {
+                format!("w{i}")
+            };
+            vocab.insert(tok, i as u32);
+        }
+        let mut tokenizer =
+            Tokenizer::new(BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap());
+        tokenizer.with_decoder(Some(DecoderWrapper::ByteLevel(ByteLevelDecoder::default())));
+        tokenizer
+            .add_special_tokens([
+                AddedToken::from("<｜begin▁of▁sentence｜>", true),
+                AddedToken::from("<｜end▁of▁sentence｜>", true),
+            ])
+            .unwrap();
+        let frontend = Frontend {
+            prompt_encoder: PromptEncoder::Jinja,
+            image_placeholder_token_id: None,
+            ordinary_tokenizer: tokenizer.clone(),
+            controls: Default::default(),
+            spelled_image_placeholder: None,
+            template_encoding: TemplateEncoding::Text,
+            tokenizer,
+            template: None,
+            template_source: String::new(),
+            bos_token_id: None,
+            vocabulary_bytes: Default::default(),
+            byte_level_decoder: Default::default(),
+            effort_levels: Default::default(),
+            inline_system_messages: Default::default(),
+            defaults: Map::new(),
+            encode_threads: EncodeThreadBudget::new(1),
+        };
+
+        let t_build = Instant::now();
+        assert!(frontend.byte_level_decoder().is_some());
+        let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+        let n_tokens = 100_000usize;
+        let stream: Vec<u32> = (0..n_tokens).map(|i| ((i * 7919) % vocab_size) as u32).collect();
+
+        // Incremental 1-token-at-a-time streaming decode: baseline vs fast.
+        let t_ref = Instant::now();
+        let mut ref_dec = IncrementalDecoder {
+            backend: IncrementalDecoderBackend::Tokenizer {
+                tokenizer: &frontend.tokenizer,
+                ids: Vec::new(),
+                prefix: String::new(),
+                prefix_index: 0,
+            },
+            skip_special_tokens: false,
+            finished: false,
+        };
+        let mut ref_bytes = 0usize;
+        for &id in &stream {
+            if let Some(s) = ref_dec.push(&[id]).unwrap() {
+                ref_bytes += s.len();
+            }
+        }
+        ref_bytes += ref_dec.finish().unwrap().len();
+        let ref_s = t_ref.elapsed().as_secs_f64();
+
+        let t_fast = Instant::now();
+        let mut fast_dec = frontend.incremental_decoder(false);
+        let mut fast_bytes = 0usize;
+        for &id in &stream {
+            if let Some(s) = fast_dec.push(&[id]).unwrap() {
+                fast_bytes += s.len();
+            }
+        }
+        fast_bytes += fast_dec.finish().unwrap().len();
+        let fast_s = t_fast.elapsed().as_secs_f64();
+        assert_eq!(fast_bytes, ref_bytes);
+
+        // Batch decode (20 x 4096 tokens): baseline vs fast.
+        let batch = &stream[..4096];
+        let t_bref = Instant::now();
+        let mut bref_bytes = 0usize;
+        for _ in 0..20 {
+            bref_bytes += frontend.tokenizer.decode(batch, false).unwrap().len();
+        }
+        let bref_s = t_bref.elapsed().as_secs_f64();
+
+        let t_bfast = Instant::now();
+        let mut bfast_bytes = 0usize;
+        for _ in 0..20 {
+            bfast_bytes += frontend.decode(batch, false).unwrap().len();
+        }
+        let bfast_s = t_bfast.elapsed().as_secs_f64();
+        assert_eq!(bfast_bytes, bref_bytes);
+
+        println!(
+            "BYTE_LEVEL_129K_BENCH build_ms={build_ms:.2} inc_ref_ns={:.1} inc_fast_ns={:.1} inc_speedup={:.2}x batch_ref_us={:.1} batch_fast_us={:.1} batch_speedup={:.2}x",
+            ref_s * 1e9 / n_tokens as f64,
+            fast_s * 1e9 / n_tokens as f64,
+            ref_s / fast_s,
+            bref_s * 1e6 / 20.0,
+            bfast_s * 1e6 / 20.0,
+            bref_s / bfast_s,
+        );
     }
 }

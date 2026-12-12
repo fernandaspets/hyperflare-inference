@@ -10,6 +10,157 @@ use tokenizers::{Decoder, Tokenizer, decoders::DecoderWrapper};
 
 pub(super) struct VocabularyBytes(Vec<Vec<u8>>);
 
+/// Maximum dense token ID space eligible for [`ByteLevelDecoderTable`].
+const MAX_BYTE_LEVEL_TABLE_TOKENS: usize = 4_000_000;
+
+/// Compact flat lookup table for pure `ByteLevel` tokenizers (`DeepSeek`, `Qwen`,
+/// `Llama-3`, `GPT-2`) that decodes token IDs directly to raw bytes without calling
+/// `tokenizers::Tokenizer::decode` twice per streaming step.
+///
+/// Built lazily once per [`super::Frontend`] and shared immutably across all active
+/// decoding streams. Exact byte-for-byte parity with `tokenizers::decoders::byte_level::ByteLevel`
+/// is preserved for every token ID, including non-alphabet added tokens (falling back
+/// to raw UTF-8 bytes when any character is outside GPT-2's 256-char alphabet),
+/// special-token filtering, and out-of-vocabulary IDs.
+pub(super) struct ByteLevelDecoderTable {
+    bytes: Vec<u8>,
+    /// Length `table_len + 1`: token `id` spans `bytes[offsets[id]..offsets[id + 1]]`.
+    offsets: Vec<u32>,
+    /// Bitset marking token IDs whose string is flagged special in `AddedVocabulary`.
+    special: Vec<u64>,
+}
+
+impl ByteLevelDecoderTable {
+    pub(super) fn from_tokenizer(tokenizer: &Tokenizer) -> Option<Self> {
+        if !is_pure_byte_level_decoder(tokenizer.get_decoder()) {
+            return None;
+        }
+        let added = tokenizer.get_added_vocabulary();
+        let added_decoder = added.get_added_tokens_decoder();
+        let vocab = tokenizer.get_vocab(false);
+        let max_id_plus_one = vocab
+            .values()
+            .copied()
+            .chain(added_decoder.keys().copied())
+            .max()
+            .and_then(|id| (id as usize).checked_add(1))
+            .unwrap_or(0);
+        let table_len = tokenizer.get_vocab_size(true).max(max_id_plus_one);
+        if table_len > MAX_BYTE_LEVEL_TABLE_TOKENS {
+            return None;
+        }
+        // Populate dense ID slots in a single pass with exact `id_to_token` precedence:
+        // model vocabulary first, then `added_vocabulary` overrides.
+        let mut by_id: Vec<Option<String>> = vec![None; table_len];
+        for (token, id) in vocab {
+            by_id[id as usize] = Some(token);
+        }
+        for (&id, added_tok) in added_decoder {
+            by_id[id as usize] = Some(added_tok.content.clone());
+        }
+        let char_to_byte = build_byte_level_reverse_lut();
+        let mut bytes = Vec::with_capacity(table_len.saturating_mul(6));
+        let mut offsets = Vec::with_capacity(table_len + 1);
+        let mut special = vec![0u64; table_len.div_ceil(64)];
+        offsets.push(0);
+        for (idx, token) in by_id.into_iter().enumerate() {
+            if let Some(token) = token {
+                if added.is_special_token(&token) {
+                    special[idx / 64] |= 1u64 << (idx % 64);
+                }
+                append_byte_level_token(&token, &char_to_byte, &mut bytes);
+            }
+            let end = u32::try_from(bytes.len()).ok()?;
+            offsets.push(end);
+        }
+        bytes.shrink_to_fit();
+        Some(Self {
+            bytes,
+            offsets,
+            special,
+        })
+    }
+
+    #[inline]
+    pub(super) fn token_bytes(&self, id: u32, skip_special_tokens: bool) -> &[u8] {
+        let idx = id as usize;
+        if idx + 1 >= self.offsets.len() {
+            return &[];
+        }
+        if skip_special_tokens && ((self.special[idx / 64] >> (idx % 64)) & 1) != 0 {
+            return &[];
+        }
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        &self.bytes[start..end]
+    }
+
+    pub(super) fn decode_batch(&self, token_ids: &[u32], skip_special_tokens: bool) -> String {
+        if token_ids.is_empty() {
+            return String::new();
+        }
+        let mut raw = Vec::with_capacity(token_ids.len().saturating_mul(4));
+        for &id in token_ids {
+            raw.extend_from_slice(self.token_bytes(id, skip_special_tokens));
+        }
+        match String::from_utf8(raw) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        }
+    }
+}
+
+fn is_pure_byte_level_decoder(decoder: Option<&DecoderWrapper>) -> bool {
+    match decoder {
+        Some(DecoderWrapper::ByteLevel(_)) => true,
+        Some(DecoderWrapper::Sequence(sequence)) => matches!(
+            sequence.get_decoders(),
+            [DecoderWrapper::ByteLevel(_)]
+                | [DecoderWrapper::ByteLevel(_), DecoderWrapper::Fuse(_)]
+        ),
+        _ => false,
+    }
+}
+
+/// Sentinel stored in the compact GPT-2 byte-level reverse table for unmapped code points.
+const UNMAPPED_BYTE: u16 = 0x100;
+
+/// GPT-2 byte-level alphabet spans Unicode scalar values `0..324` (`0x21..=0x7E`,
+/// `0xA1..=0xAC`, `0xAE..=0xFF`, and `0x100..=0x143`).
+fn build_byte_level_reverse_lut() -> [u16; 324] {
+    let mut lut = [UNMAPPED_BYTE; 324];
+    let mut extension = 256usize;
+    for byte in 0..=u8::MAX {
+        let visible = matches!(byte, 33..=126 | 161..=172 | 174..=255);
+        let code = if visible {
+            usize::from(byte)
+        } else {
+            let slot = extension;
+            extension += 1;
+            slot
+        };
+        lut[code] = u16::from(byte);
+    }
+    lut
+}
+
+/// Mirrors `tokenizers::decoders::byte_level::ByteLevel::decode_chain`:
+/// decodes every character via the GPT-2 byte map if all characters belong to the
+/// map, or falls back to the token's raw UTF-8 bytes if any character is outside it.
+fn append_byte_level_token(token: &str, lut: &[u16; 324], out: &mut Vec<u8>) {
+    let start = out.len();
+    for ch in token.chars() {
+        let code = ch as usize;
+        if code < lut.len() && lut[code] != UNMAPPED_BYTE {
+            out.push(lut[code] as u8);
+        } else {
+            out.truncate(start);
+            out.extend_from_slice(token.as_bytes());
+            return;
+        }
+    }
+}
+
 impl VocabularyBytes {
     pub fn new(tokenizer: &Tokenizer) -> Result<Self> {
         let mut mapping = std::collections::HashMap::new();
