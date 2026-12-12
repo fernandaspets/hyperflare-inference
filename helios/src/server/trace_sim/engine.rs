@@ -17,7 +17,7 @@ use crate::cache::{Fence, PrefixKey};
 use crate::execution::dp_ep::{
     decide_dp_ep_wave, DecodeProposal, DpEpCatalog, DpEpRankAction, DpEpRankProposal,
     DpEpSplitMidpointBid, DpEpSplitRankOutcome, DpEpSplitWorldController, DpEpWaveDecision,
-    DpRouter, PrefillProposal, RankLoadGuard, SplitDecodeProposal, MAX_DP_EP_SPLIT_RUNGS,
+    DpRouter, RankLoadGuard, SplitDecodeProposal, MAX_DP_EP_SPLIT_RUNGS,
 };
 use crate::execution::{CompletionRecord, ExecutionTiming, GraphKind, TokenVector};
 use crate::scheduler::{
@@ -887,127 +887,26 @@ fn build_wide_proposal(
     }
 
     if summary.ready_prefill_lanes > 0 {
-        // Mirror live `dp_ep_runtime::select_wide_prefill_for_class` +
-        // `should_prefer_packed_prefill_over_single` so compact w128 packed graphs do not
-        // slice multi-kilotoken prompts ahead of full-width single-lane prefill.
-        let mut packed_full: Option<(PrefillProposal, usize, u64)> = None;
-        let mut single_full: Option<(PrefillProposal, usize, u64)> = None;
-        let mut best_enc: Option<PrefillProposal> = None;
-
-        // Check packed prefill graphs first when >= 2 prefill lanes are ready.
-        if summary.ready_prefill_lanes >= 2 {
-            for &idx in catalog.packed_full_main_prefill_indices.iter() {
-                let g = catalog.graph(idx);
-                if let Some(plan) = rank.scheduler.plan_packed_prefill_for_proposal(
-                    g.kind,
-                    g.batch_capacity,
-                    g.token_capacity,
-                    g.packed_token_capacity,
-                ) {
-                    let completed = rank.scheduler.prefill_plan_completed_lanes(&plan);
-                    let work: usize = plan.lanes().iter().map(|l| l.tokens).sum();
-                    let dur_ns = plan.estimated_duration_ns();
-                    let cand = PrefillProposal {
-                        graph_index: idx,
-                        lanes: plan.lanes().len(),
-                        work_tokens: work,
-                        packed: true,
-                    };
-                    if packed_full.is_none_or(|(b, b_comp, _)| {
-                        (completed, cand.work_tokens) > (b_comp, b.work_tokens)
-                    }) {
-                        packed_full = Some((cand, completed, dur_ns));
-                    }
-                }
-            }
-        }
-
-        // Single-lane prefill candidates (mirror `dp_ep_runtime::select_wide_prefill_for_class`).
-        let joiner_cap = if summary.ready_decode_lanes > 0
-            && summary.ready_decode_lanes >= summary.ready_prefill_lanes
-        {
-            2_048usize
-        } else {
-            usize::MAX
-        };
-        let short_circuit_packed = packed_full.is_some_and(|(_, comp, _)| comp >= 2);
-        if !short_circuit_packed {
-            for &idx in catalog.single_full_main_prefill_indices.iter() {
-                let g = catalog.graph(idx);
-                if g.token_capacity > joiner_cap && single_full.is_some() {
-                    continue;
-                }
-                if let Some(plan) = rank
-                    .scheduler
-                    .plan_single_prefill_for_proposal(g.kind, g.token_capacity)
-                {
-                    let completed = rank.scheduler.prefill_plan_completed_lanes(&plan);
-                    let work: usize = plan.lanes().iter().map(|l| l.tokens).sum();
-                    let dur_ns = plan.estimated_duration_ns();
-                    let cand = PrefillProposal {
-                        graph_index: idx,
-                        lanes: plan.lanes().len(),
-                        work_tokens: work,
-                        packed: false,
-                    };
-                    if single_full.is_none_or(|(b, _, _)| cand.work_tokens > b.work_tokens) {
-                        single_full = Some((cand, completed, dur_ns));
-                    }
-                }
-            }
-        }
-
-        let best_full = match (packed_full, single_full) {
-            (Some((p, _, _)), None) => Some(p),
-            (None, Some((s, _, _))) => Some(s),
-            (None, None) => None,
-            (Some((p, p_comp, p_ns)), Some((s, s_comp, s_ns))) => {
-                let p_kind = catalog.graph(p.graph_index).kind;
-                let prefer_packed = if p_comp >= 2 && p_comp > s_comp {
-                    true
-                } else if p_kind == GraphKind::TerminalPrefill && p_comp == 0 && s_comp > 0 {
-                    false
-                } else if p.work_tokens <= s.work_tokens {
-                    false
-                } else if p_ns > 0 && s_ns > 0 {
-                    u128::from(p.work_tokens as u64) * u128::from(s_ns)
-                        >= u128::from(s.work_tokens as u64) * u128::from(p_ns)
-                } else {
-                    true
-                };
-                Some(if prefer_packed { p } else { s })
-            }
-        };
-        for &idx in catalog.single_encoder_prefill_indices.iter() {
-            let g = catalog.graph(idx);
-            if g.token_capacity > joiner_cap && best_enc.is_some() {
-                continue;
-            }
-            if let Some(plan) = rank
-                .scheduler
-                .plan_single_prefill_for_proposal(g.kind, g.token_capacity)
-            {
-                let cand = PrefillProposal {
-                    graph_index: idx,
-                    lanes: plan.lanes().len(),
-                    work_tokens: plan.lanes().iter().map(|l| l.tokens).sum(),
-                    packed: false,
-                };
-                if best_enc.is_none_or(|b| cand.work_tokens > b.work_tokens) {
-                    best_enc = Some(cand);
-                }
-            }
-        }
-
-        match (best_full, best_enc) {
-            (Some(f), Some(e)) => {
-                proposal.prefill = Some(f);
-                proposal.alt_prefill = Some(e);
-            }
-            (Some(f), None) => proposal.prefill = Some(f),
-            (None, Some(e)) => proposal.prefill = Some(e),
-            (None, None) => {}
-        }
+        // Call the live production wide prefill selector directly so `dp_ep_trace_sim`
+        // shares `EncoderOnly` backlog uncapping, collective-class proposal ordering,
+        // strict `joiner_cap`, `TerminalPrefill` completion tiers, and zero-completion
+        // rejection without maintaining a separate mirror.
+        let prefill_chunk_size = catalog
+            .graphs
+            .iter()
+            .filter(|g| !g.is_narrow && g.kind.is_prefill() && g.batch_capacity == 1)
+            .map(|g| g.token_capacity)
+            .max()
+            .unwrap_or(4_096);
+        let (primary, alt) =
+            crate::server::runtime::dp_ep_runtime::select_wide_prefill_proposals_for_scheduler(
+                &rank.scheduler,
+                prefill_chunk_size,
+                catalog,
+                summary,
+            );
+        proposal.prefill = primary;
+        proposal.alt_prefill = alt;
     }
 
     proposal
@@ -2706,4 +2605,132 @@ fn execute_spec_verify_on_rank(
         rank.scheduler.complete(fence, &recs, timing)?;
     }
     Ok(dur_ns)
+}
+
+#[cfg(test)]
+mod wide_selector_parity_tests {
+    use super::*;
+
+    fn admit_and_init_prompt(rank: &mut RankState, tokens: Vec<u32>) -> RequestHandle {
+        let h = rank
+            .scheduler
+            .admit(RequestSpec {
+                prompt: tokens,
+                message_boundaries: Vec::new(),
+                conditioning: Vec::new(),
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: true,
+                preserve_message_anchor: false,
+            })
+            .expect("admit prompt");
+        while let Some(mut plan) = rank.scheduler.plan_rank_local() {
+            rank.scheduler.prepare_step_pages(&mut plan).unwrap();
+            let fence = rank.next_fence();
+            rank.scheduler.commit(&plan, fence).unwrap();
+            let recs = state_completion_records(&rank.scheduler, rank.max_active_per_rank, &plan, fence);
+            rank.scheduler
+                .complete(fence, &recs, make_timing(rank.rank, 100_000, 100_000))
+                .unwrap();
+        }
+        h
+    }
+
+    #[test]
+    fn build_wide_proposal_matches_live_dp_ep_runtime_selector_under_wide_packed_churn() {
+        let profile = HardwareProfile::dsv41_export1f_240w();
+        let (manifest, catalog) = profile
+            .build_manifest_and_catalog_with_options(true, false, true)
+            .expect("wide packed catalog");
+        let mut rank = RankState::new(0, &profile, &manifest, 32, 8_192, 64, None, None)
+            .expect("rank state");
+
+        // Advance 6 short prompts into active decode so joiner_cap=2048 is active.
+        for s in 0..6u32 {
+            let prompt: Vec<u32> = (0..128).map(|k| 10 + ((s * 31 + k) % 240)).collect();
+            admit_and_init_prompt(&mut rank, prompt);
+            let plan = rank
+                .scheduler
+                .plan_single_prefill_for_proposal(GraphKind::TerminalPrefill, 512)
+                .unwrap()
+                .into_scheduled_plan(&rank.scheduler);
+            let mut plan = plan;
+            rank.scheduler.prepare_step_pages(&mut plan).unwrap();
+            let fence = rank.next_fence();
+            rank.scheduler.commit(&plan, fence).unwrap();
+            let mut recs = vec![CompletionRecord::default(); rank.max_active_per_rank];
+            for lane in &plan.lanes {
+                recs[lane.request.slot as usize] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: fence.0 as i64,
+                    consumed_tokens: (lane.start_position as usize + lane.tokens) as i64,
+                    generated_tokens: 1,
+                    token_id: 7,
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            rank.scheduler
+                .complete(fence, &recs, make_timing(0, 10_000_000, 10_000_000))
+                .unwrap();
+        }
+
+        // 1. Admit 4 pure cold 8,192-token prompts:
+        //    - `EncoderOnly` uncaps to 4,096 when >= 2 encoder lanes queue,
+        //    - `FullMainOnly` stays capped to <= 2,048 single-lane (rejecting 0-completion packed).
+        for s in 10..14u32 {
+            let prompt: Vec<u32> = (0..8_192).map(|k| 10 + ((s * 37 + k) % 240)).collect();
+            admit_and_init_prompt(&mut rank, prompt);
+        }
+        let cold_summary = rank.scheduler.dp_ep_ready_summary();
+        let (live_primary, live_alt) =
+            crate::server::runtime::dp_ep_runtime::select_wide_prefill_proposals_for_scheduler(
+                &rank.scheduler,
+                profile.prefill_chunk_size,
+                &catalog,
+                cold_summary,
+            );
+        let sim_cold = build_wide_proposal(&rank, &catalog, 8, true);
+        assert_eq!(sim_cold.prefill, live_primary);
+        assert_eq!(sim_cold.alt_prefill, live_alt);
+        let primary = sim_cold.prefill.expect("cold primary proposal");
+        assert!(!primary.packed, "pure cold backlog must not pick 0-completion packed TerminalPrefill");
+        assert_eq!(
+            catalog.graph(primary.graph_index).collective_class,
+            crate::execution::CollectiveClass::EncoderOnly,
+            "pure cold encoder-only queue must propose EncoderOnly primary"
+        );
+        assert_eq!(primary.work_tokens, 4_096, "encoder backlog >= 2 must uncap to 4096");
+
+        // 2. Admit 2 warm 300-token prompts alongside the 4 cold prompts (6 decoders >= 6 prefills):
+        //    `build_wide_proposal` must match live `select_wide_prefill_proposals_for_scheduler`
+        //    bit-for-bit, choosing `packed-terminal-prefill-b4-w512-p2048` (2 completions, <=2048)
+        //    as `FullMainOnly` primary and 4,096 `EncoderOnly` as `alt_prefill`.
+        for s in 20..22u32 {
+            let prompt: Vec<u32> = (0..300).map(|k| 10 + ((s * 43 + k) % 240)).collect();
+            admit_and_init_prompt(&mut rank, prompt);
+        }
+        let mixed_summary = rank.scheduler.dp_ep_ready_summary();
+        let (live_mixed_p, live_mixed_a) =
+            crate::server::runtime::dp_ep_runtime::select_wide_prefill_proposals_for_scheduler(
+                &rank.scheduler,
+                profile.prefill_chunk_size,
+                &catalog,
+                mixed_summary,
+            );
+        let sim_mixed = build_wide_proposal(&rank, &catalog, 8, true);
+        assert_eq!(sim_mixed.prefill, live_mixed_p);
+        assert_eq!(sim_mixed.alt_prefill, live_mixed_a);
+        let fm = sim_mixed.prefill.expect("mixed FullMainOnly primary");
+        assert!(fm.packed);
+        assert_eq!(
+            manifest.graphs[fm.graph_index].name,
+            "packed-terminal-prefill-b4-w512-p2048",
+            "trace_sim must match live completion-tier and joiner_cap selection"
+        );
+        assert!(fm.work_tokens <= 2_048);
+        let enc = sim_mixed.alt_prefill.expect("mixed EncoderOnly alt");
+        assert_eq!(enc.work_tokens, 4_096);
+    }
 }
