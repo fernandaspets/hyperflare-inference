@@ -1407,7 +1407,7 @@ fn admission_plan_epoch_reuses_fresh_plans_and_invalidates_on_cache_change() {
     tx.send(vec![c0, c1, w0, w1]).unwrap();
     let _ = worker.admit().unwrap();
 
-    // First contested admission populates cached plans and establishes an epoch.
+    // First contested admission populates cached plans stamped with `ready_generation`.
     worker.active[0]
         .as_ref()
         .unwrap()
@@ -1415,18 +1415,19 @@ fn admission_plan_epoch_reuses_fresh_plans_and_invalidates_on_cache_change() {
         .cancelled
         .store(true, Ordering::Release);
     let _ = worker.admit().unwrap();
-    let epoch_after_first = worker.admission_plan_epoch;
+    let gen_after_first = worker.scheduler.cache().ready_generation();
     assert_eq!(worker.pending.len(), 3);
     assert_eq!(worker.pending_admission_plans.len(), 3);
     assert!(
         worker
             .pending_admission_plans
             .values()
-            .all(|entry| entry.refreshed_epoch == epoch_after_first)
+            .all(|entry| entry.refreshed_generation == gen_after_first)
     );
 
-    // Second contested admission with only a cancellation (no publication or
-    // eviction) must keep the same epoch and reuse cached plans without refresh.
+    // Second contested admission with an eviction-free cancellation (no
+    // publication or checkpoint eviction) must preserve `ready_generation`
+    // and reuse cached plans without redundant refreshes.
     worker.active[1]
         .as_ref()
         .unwrap()
@@ -1435,14 +1436,15 @@ fn admission_plan_epoch_reuses_fresh_plans_and_invalidates_on_cache_change() {
         .store(true, Ordering::Release);
     let _ = worker.admit().unwrap();
     assert_eq!(
-        worker.admission_plan_epoch, epoch_after_first,
-        "non-mutating cancel+admit must preserve admission_plan_epoch"
+        worker.scheduler.cache().ready_generation(),
+        gen_after_first,
+        "eviction-free cancel+admit must preserve cache ready_generation"
     );
     assert_eq!(worker.pending.len(), 2);
 
     // Keep `[c0, c1]` and their stale cached plans (resident_tokens == 0,
-    // refreshed_epoch == epoch_after_first) in `worker.pending` while seeding
-    // a new checkpoint matching `cold_becomes_warm_prefix` on slot 0.
+    // refreshed_generation == gen_after_first) in `worker.pending` while
+    // seeding a new checkpoint matching `cold_becomes_warm_prefix` on slot 0.
     for inc in &mut worker.pending {
         inc.blocked = Some(AdmissionBlock::StoreInbound);
     }
@@ -1484,7 +1486,7 @@ fn admission_plan_epoch_reuses_fresh_plans_and_invalidates_on_cache_change() {
     for inc in &mut worker.pending {
         inc.blocked = None;
     }
-    // Cached stale plan for `c1` (from `epoch_after_first`, 0 resident) must
+    // Cached stale plan for `c1` (from `gen_after_first`, 0 resident) must
     // refresh after the new checkpoint publication and win over `c0`.
     worker.active[0]
         .as_ref()
@@ -1493,7 +1495,7 @@ fn admission_plan_epoch_reuses_fresh_plans_and_invalidates_on_cache_change() {
         .cancelled
         .store(true, Ordering::Release);
     let _ = worker.admit().unwrap();
-    assert_ne!(worker.admission_plan_epoch, epoch_after_first);
+    assert_ne!(worker.scheduler.cache().ready_generation(), gen_after_first);
     let admitted = worker.active[0].as_ref().expect("slot 0 admitted");
     assert_eq!(admitted.incoming.prompt.tokens.len(), cbw_len);
     assert_eq!(
@@ -1506,6 +1508,211 @@ fn admission_plan_epoch_reuses_fresh_plans_and_invalidates_on_cache_change() {
     );
     drop(holders);
     drop(refill_holders);
+}
+
+#[test]
+fn evicting_cancel_bumps_ready_generation_and_refreshes_cached_pending_plan() {
+    use crate::scheduler::RequestPhase;
+    use crate::server::GenerationEvent;
+
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    // Pool has 11 pages: 2 pages for `warm_prefix`, 2 pages each for two
+    // growable decoders (`dec0`, `dec1`), 4 pages for a large filler, and 1
+    // page for a small exact-hit holder (`warm_exact`) so cancelling the 1-page
+    // holder gives 1 page to `dec0` and forces `refill_reservations` to evict
+    // `warm_prefix` for `dec1` inside `Scheduler::cancel`.
+    let harness = TestHarness::new(4, 11, 32, 256);
+    let (mut worker, tx) = harness.worker(16);
+    let mut seq = 0u64;
+
+    // 1. Seed a 2-page ready checkpoint `warm_prefix`.
+    let warm_prefix = make_tokens(1, page_tokens * 2);
+    seed_checkpoint(&harness, &mut worker, &tx, 4, &mut seq, &warm_prefix);
+    let initial_published = worker.scheduler.cache().stats().published_checkpoints;
+    assert!(initial_published >= 1);
+
+    // 2. Admit two growable decoders (`dec0`, `dec1`, 1-page prompts -> 2 pages
+    //    reserved each) and step until both enter `Decode`.
+    let (dec0, _gdec0) = harness.incoming_with_boundaries(make_tokens(2, page_tokens), vec![], 128);
+    let (dec1, _gdec1) = harness.incoming_with_boundaries(make_tokens(3, page_tokens), vec![], 128);
+    tx.send(vec![dec0, dec1]).unwrap();
+    let _ = worker.admit().unwrap();
+    let mut prep_steps = 0usize;
+    loop {
+        prep_steps += 1;
+        assert!(prep_steps < 64, "dec0 and dec1 must reach Decode");
+        let h0 = worker.active[0].as_ref().unwrap().request;
+        let h1 = worker.active[1].as_ref().unwrap().request;
+        if worker.scheduler.request(h0).unwrap().phase == RequestPhase::Decode
+            && worker.scheduler.request(h1).unwrap().phase == RequestPhase::Decode
+        {
+            break;
+        }
+        assert!(step_worker_once(&mut worker, 4, &mut seq).is_some());
+    }
+    // Fill slots 2 and 3 to leave `free_pages == 0` while `warm_prefix` stays
+    // resident.
+    let free_after_decode = worker.scheduler.free_page_count();
+    assert!(
+        free_after_decode >= 3,
+        "expected >= 3 free pages after dec0/dec1 reach Decode, got {free_after_decode}"
+    );
+    let filler_prompt_pages = free_after_decode - 2; // +1 growable leaves 1 page for slot 3
+    let (filler2, _gf2) = harness.incoming_with_boundaries(
+        make_tokens(0, page_tokens * filler_prompt_pages),
+        vec![],
+        16,
+    );
+    // Slot 3 holder: exact hit on `warm_prefix` -> reserves only 1 output page
+    // (`free_pages` drops to 0).
+    let (holder3, _gh3) =
+        harness.incoming_with_boundaries(warm_prefix.clone(), vec![warm_prefix.len()], 128);
+    tx.send(vec![filler2, holder3]).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.active_count(), 4);
+    assert_eq!(worker.scheduler.free_page_count(), 0);
+
+    // 3. Queue `[cold, warm_target, warm_exact]` and cancel slot 3 (`holder3`)
+    //    so a REAL contested scan runs: `warm_target` (2 uncached pages on
+    //    `warm_prefix`) is planned and cached in `worker.pending_admission_plans`
+    //    pointing at `warm_prefix`'s `CheckpointId`, while `warm_exact` (0
+    //    uncached pages, 1 output page) wins slot 3 and keeps `free_pages == 0`.
+    let mut cold_toks = vec![0u32; page_tokens * 2];
+    cold_toks[0] = 3;
+    cold_toks[1] = 2;
+    let (cold, _gc) = harness.incoming_with_boundaries(cold_toks, vec![], 1);
+    let mut warm_toks = warm_prefix.clone();
+    warm_toks.extend(vec![2u32; page_tokens + 4]);
+    let (warm_target, mut warm_gen) =
+        harness.incoming_with_boundaries(warm_toks, vec![warm_prefix.len()], 1);
+    let warm_key = Worker::pending_plan_key(&warm_target);
+    let (warm_exact, _gwe) =
+        harness.incoming_with_boundaries(warm_prefix.clone(), vec![warm_prefix.len()], 128);
+    tx.send(vec![cold, warm_target, warm_exact]).unwrap();
+
+    worker.active[3]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    let pre_cancel_gen = worker.scheduler.cache().ready_generation();
+    let cached_warm = worker
+        .pending_admission_plans
+        .get(&warm_key)
+        .expect("contested scan must cache warm_target's AdmissionPlan");
+    assert!(
+        cached_warm.plan.has_prefix_hit(),
+        "warm_target's cached plan must point at ready warm_prefix checkpoint"
+    );
+    let cached_ckpt_id = worker
+        .scheduler
+        .cache()
+        .lookup(cached_warm.plan.history())
+        .unwrap()
+        .checkpoint
+        .expect("warm_prefix checkpoint id");
+    assert_eq!(cached_warm.refreshed_generation, pre_cancel_gen);
+    assert_eq!(worker.scheduler.free_page_count(), 0);
+
+    // 4. Advance `dec0` and `dec1` by one page of decode tokens so BOTH have
+    //    `want >= 1` while `warm_prefix` is still pinned by `warm_exact` on slot 3
+    //    (cannot be evicted yet).
+    let mut advance_steps = 0usize;
+    loop {
+        advance_steps += 1;
+        assert!(advance_steps < 64, "dec0 and dec1 must starve for a page");
+        let h0 = worker.active[0].as_ref().unwrap().request;
+        let h1 = worker.active[1].as_ref().unwrap().request;
+        let r0 = worker.scheduler.request(h0).unwrap();
+        let r1 = worker.scheduler.request(h1).unwrap();
+        let ahead = 1 + page_tokens as u64;
+        let w0 = (r0.scheduled_consumed() + ahead)
+            .div_ceil(page_tokens as u64)
+            .saturating_sub(r0.pages().count() as u64);
+        let w1 = (r1.scheduled_consumed() + ahead)
+            .div_ceil(page_tokens as u64)
+            .saturating_sub(r1.pages().count() as u64);
+        if w0 >= 1 && w1 >= 1 {
+            break;
+        }
+        if step_worker_once(&mut worker, 4, &mut seq).is_none() {
+            break;
+        }
+    }
+    assert!(
+        worker.scheduler.cache().checkpoint(cached_ckpt_id).is_ok(),
+        "cached checkpoint must still be resident while pinned by warm_exact"
+    );
+
+    // 5. Cancel `warm_exact` on slot 3 (releases pin on `warm_prefix` + frees 1
+    //    page): `Scheduler::cancel -> refill_reservations` gives that 1 page to
+    //    `dec0`, then calls `evict_for_pressure_cached` for `dec1`, evicting
+    //    `cached_ckpt_id` INSIDE `cancel` and bumping `cache().ready_generation()`.
+    let gen_before_evicting_cancel = worker.scheduler.cache().ready_generation();
+    worker.active[3]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert!(
+        worker.scheduler.cache().checkpoint(cached_ckpt_id).is_err(),
+        "Scheduler::cancel -> refill_reservations must have evicted warm_target's cached checkpoint"
+    );
+    assert_ne!(
+        worker.scheduler.cache().ready_generation(),
+        gen_before_evicting_cancel,
+        "evicting cancel must bump PrefixCheckpointCache::ready_generation"
+    );
+
+    // 6. Free slots 0 and 2 so `warm_target` (which needs 5 pages cold) has
+    //    enough pages to admit: its cached plan MUST refresh to `Lookup::default()`
+    //    instead of calling `cache.pin` on the retired checkpoint and rejecting.
+    for slot in [0usize, 2] {
+        if let Some(active) = worker.active[slot].as_ref() {
+            active.incoming.cancelled.store(true, Ordering::Release);
+        }
+    }
+    let mut admitted_cleanly = false;
+    for _ in 0..32 {
+        let _ = worker.admit().unwrap();
+        if let Ok(event) = warm_gen.events.try_recv() {
+            assert!(
+                !matches!(event, GenerationEvent::Error(_)),
+                "warm_target must refresh stale plan after evicting cancel instead of rejecting: {event:?}"
+            );
+            admitted_cleanly = true;
+            break;
+        }
+        if let Some(active) = worker
+            .active
+            .iter()
+            .flatten()
+            .find(|a| Worker::pending_plan_key(&a.incoming) == warm_key)
+        {
+            assert_eq!(
+                worker
+                    .scheduler
+                    .request(active.request)
+                    .unwrap()
+                    .reused_prompt_tokens(),
+                0,
+                "warm_target must admit cold after its cached checkpoint was evicted"
+            );
+            admitted_cleanly = true;
+            break;
+        }
+        if step_worker_once(&mut worker, 4, &mut seq).is_none() {
+            break;
+        }
+    }
+    assert!(
+        admitted_cleanly,
+        "warm_target must admit cleanly after evicting cancel"
+    );
 }
 
 #[test]

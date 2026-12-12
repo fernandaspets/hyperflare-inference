@@ -2145,22 +2145,9 @@ struct PendingAdmissionPlan {
     /// reuse the key address while a cached plan remains in the map.
     owner: std::sync::Weak<Mutex<Option<Error>>>,
     plan: crate::scheduler::AdmissionPlan,
-    /// Value of `Worker::admission_plan_epoch` when `plan.lookup` was last
-    /// built or refreshed against `Worker::scheduler.cache()`.
-    refreshed_epoch: u64,
-}
-
-/// O(1) snapshot of scheduler state used to prove that no ready prefix-cache
-/// checkpoint was published or evicted since cached pending admission plans
-/// were last refreshed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AdmissionPlanCacheGuard {
-    completed: crate::cache::Fence,
-    free_pages: usize,
-    free_snapshots: usize,
-    free_slots: usize,
-    pending_retirements: usize,
-    cache_empty: bool,
+    /// Value of `PrefixCheckpointCache::ready_generation()` when `plan.lookup`
+    /// was last built or refreshed (`0` forces a refresh on next use).
+    refreshed_generation: u64,
 }
 
 struct Worker<'a> {
@@ -2190,15 +2177,6 @@ struct Worker<'a> {
     /// `Weak` handle against pointer reuse) so contested admission scans reuse
     /// or refresh GPU prefix residency in place without rebuilding `PrefixHistory`.
     pending_admission_plans: HashMap<usize, PendingAdmissionPlan>,
-    /// Monotonic epoch incremented whenever the GPU prefix cache's ready
-    /// checkpoint set may have changed; plans stamped with this epoch can skip
-    /// redundant `refresh_admission_plan_in_place` lookups.
-    admission_plan_epoch: u64,
-    /// Last verified scheduler state guard corresponding to `admission_plan_epoch`.
-    admission_plan_guard: Option<AdmissionPlanCacheGuard>,
-    /// Upper bound on per-request draft KV pages derived from the model contract's
-    /// page tables at worker construction.
-    max_draft_pages_per_request: usize,
     /// Preempted requests, readmitted before new ones.
     parked: VecDeque<(Incoming, Parked<'a>)>,
     active: Vec<Option<Active<'a>>>,
@@ -2316,16 +2294,6 @@ impl<'a> Worker<'a> {
             pending: VecDeque::with_capacity(queue_capacity),
             pending_admission_bypass_streak: 0,
             pending_admission_plans: HashMap::new(),
-            admission_plan_epoch: 1,
-            admission_plan_guard: None,
-            max_draft_pages_per_request: config
-                .contract
-                .cache
-                .page_tables
-                .iter()
-                .map(|view| view.page_offset)
-                .max()
-                .unwrap_or(0),
             parked: VecDeque::new(),
             active: (0..config.limits.max_active).map(|_| None).collect(),
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
@@ -2555,7 +2523,6 @@ impl<'a> Worker<'a> {
                     return Ok(());
                 }
                 let result = self.scheduler.reset_prefix_cache();
-                self.invalidate_pending_admission_plans();
                 self.flush_store_evictions();
                 self.metrics.scheduler(self.scheduler.stats());
                 let _ = reply.send(result);
@@ -2780,7 +2747,6 @@ impl<'a> Worker<'a> {
             self.deferred_copyouts.clear();
         }
         let reset = self.scheduler.reset_prefix_cache()?;
-        self.invalidate_pending_admission_plans();
         self.flush_store_evictions();
         self.metrics.scheduler(self.scheduler.stats());
         if reset.remaining_checkpoints != 0 || !self.scheduler.prefix_cache_empty() {
@@ -3039,47 +3005,6 @@ impl<'a> Worker<'a> {
         Arc::as_ptr(&incoming.failure) as usize
     }
 
-    fn admission_plan_cache_guard(&self) -> AdmissionPlanCacheGuard {
-        AdmissionPlanCacheGuard {
-            completed: self.scheduler.completed(),
-            free_pages: self.scheduler.free_page_count(),
-            free_snapshots: self.scheduler.free_snapshot_count(),
-            free_slots: self.scheduler.free_slot_count(),
-            pending_retirements: self.scheduler.cache().pending_retirement().len(),
-            cache_empty: self.scheduler.cache().is_empty(),
-        }
-    }
-
-    fn invalidate_plan_epoch(
-        epoch: &mut u64,
-        guard: &mut Option<AdmissionPlanCacheGuard>,
-    ) {
-        let next = epoch.wrapping_add(1);
-        *epoch = if next == 0 { 1 } else { next };
-        *guard = None;
-    }
-
-    fn invalidate_pending_admission_plans(&mut self) {
-        Self::invalidate_plan_epoch(
-            &mut self.admission_plan_epoch,
-            &mut self.admission_plan_guard,
-        );
-    }
-
-    fn record_pending_admission_plan_guard(&mut self) {
-        self.admission_plan_guard = Some(self.admission_plan_cache_guard());
-    }
-
-    fn sync_pending_admission_plan_epoch(&mut self) {
-        let current = self.admission_plan_cache_guard();
-        // When `free_snapshots == 0`, an external checkpoint commit between
-        // admission passes could evict and immediately re-reserve a snapshot
-        // while keeping `free_snapshots == 0`, so conservatively invalidate.
-        if current.free_snapshots == 0 || self.admission_plan_guard != Some(current) {
-            self.invalidate_pending_admission_plans();
-        }
-    }
-
     fn remove_pending_admission_plan(&mut self, incoming: &Incoming) {
         let _ = self
             .pending_admission_plans
@@ -3104,34 +3029,18 @@ impl<'a> Worker<'a> {
             .retain(|key, entry| entry.owner.strong_count() > 0 && live_keys.contains(key));
     }
 
-    fn max_admission_pages_without_inbound(&self, spec: &RequestSpec, speculative: bool) -> usize {
-        let page_tokens = self.config.contract.cache.page_tokens.max(1);
-        let draft_pages = if speculative {
-            self.max_draft_pages_per_request
-        } else {
-            0
-        };
-        let max_limit = if spec.growable_output {
-            spec.prompt.len().saturating_add(page_tokens)
-        } else {
-            spec.prompt.len().saturating_add(spec.max_new_tokens as usize)
-        };
-        max_limit
-            .div_ceil(page_tokens)
-            .saturating_add(draft_pages)
-    }
-
     fn insert_pending_admission_plan(
         &mut self,
         incoming: &Incoming,
         plan: crate::scheduler::AdmissionPlan,
+        refreshed_generation: u64,
     ) {
         self.pending_admission_plans.insert(
             Self::pending_plan_key(incoming),
             PendingAdmissionPlan {
                 owner: Arc::downgrade(&incoming.failure),
                 plan,
-                refreshed_epoch: self.admission_plan_epoch,
+                refreshed_generation,
             },
         );
     }
@@ -3139,7 +3048,7 @@ impl<'a> Worker<'a> {
     fn take_fresh_pending_admission_plan(
         &mut self,
         incoming_idx: usize,
-    ) -> Option<crate::scheduler::AdmissionPlan> {
+    ) -> Option<(crate::scheduler::AdmissionPlan, u64)> {
         let incoming = &self.pending[incoming_idx];
         let key = Self::pending_plan_key(incoming);
         let expected_ptr = Arc::as_ptr(&incoming.failure);
@@ -3149,12 +3058,14 @@ impl<'a> Worker<'a> {
         {
             return None;
         }
-        if entry.refreshed_epoch != self.admission_plan_epoch {
+        let ready_gen = self.scheduler.cache().ready_generation();
+        if entry.refreshed_generation != ready_gen {
             self.scheduler
                 .refresh_admission_plan_in_place(&mut entry.plan)
                 .ok()?;
+            entry.refreshed_generation = ready_gen;
         } else {
-            #[cfg(debug_assertions)]
+            #[cfg(all(test, debug_assertions))]
             {
                 let live = self
                     .scheduler
@@ -3164,11 +3075,11 @@ impl<'a> Worker<'a> {
                 debug_assert_eq!(
                     (entry.plan.resident_tokens(), entry.plan.has_prefix_hit()),
                     (live.consumed_tokens, live.checkpoint.is_some()),
-                    "pending_admission_plans epoch skipped refresh on stale cache state"
+                    "pending_admission_plans ready_generation skipped refresh on stale cache state"
                 );
             }
         }
-        Some(entry.plan)
+        Some((entry.plan, entry.refreshed_generation))
     }
 
     /// Selects the next eligible request from `self.pending`, taking an O(1)
@@ -3189,7 +3100,7 @@ impl<'a> Worker<'a> {
         &mut self,
         resources: (crate::cache::Fence, usize, usize, usize),
         now: std::time::Instant,
-    ) -> Option<(usize, bool, Option<crate::scheduler::AdmissionPlan>)> {
+    ) -> Option<(usize, bool, Option<(crate::scheduler::AdmissionPlan, u64)>)> {
         let mut first_eligible: Option<usize> = None;
         let mut first_cancelled: Option<usize> = None;
         let mut eligible_count = 0usize;
@@ -3262,6 +3173,7 @@ impl<'a> Worker<'a> {
 
         let speculative = !self.config.speculative_widths.is_empty();
         let page_tokens = self.config.contract.cache.page_tokens.max(1) as u64;
+        let ready_gen = self.scheduler.cache().ready_generation();
         let mut best: Option<(usize, (u8, u64, usize))> = None;
         let mut scanned = 0usize;
 
@@ -3302,8 +3214,8 @@ impl<'a> Worker<'a> {
                     entry.owner.strong_count() > 0
                         && std::sync::Weak::as_ptr(&entry.owner) == expected_ptr
                 }) {
-                    if entry.refreshed_epoch == self.admission_plan_epoch {
-                        #[cfg(debug_assertions)]
+                    if entry.refreshed_generation == ready_gen {
+                        #[cfg(all(test, debug_assertions))]
                         {
                             let live = self
                                 .scheduler
@@ -3313,7 +3225,7 @@ impl<'a> Worker<'a> {
                             debug_assert_eq!(
                                 (entry.plan.resident_tokens(), entry.plan.has_prefix_hit()),
                                 (live.consumed_tokens, live.checkpoint.is_some()),
-                                "pending_admission_plans epoch skipped refresh on stale cache state"
+                                "pending_admission_plans ready_generation skipped refresh on stale cache state"
                             );
                         }
                         (entry.plan.resident_tokens(), entry.plan.has_prefix_hit())
@@ -3322,7 +3234,7 @@ impl<'a> Worker<'a> {
                         .refresh_admission_plan_in_place(&mut entry.plan)
                         .is_ok()
                     {
-                        entry.refreshed_epoch = self.admission_plan_epoch;
+                        entry.refreshed_generation = ready_gen;
                         (entry.plan.resident_tokens(), entry.plan.has_prefix_hit())
                     } else {
                         let _ = self.pending_admission_plans.remove(&key);
@@ -3349,7 +3261,7 @@ impl<'a> Worker<'a> {
                                 PendingAdmissionPlan {
                                     owner,
                                     plan,
-                                    refreshed_epoch: self.admission_plan_epoch,
+                                    refreshed_generation: ready_gen,
                                 },
                             );
                             info
@@ -3418,7 +3330,6 @@ impl<'a> Worker<'a> {
     }
 
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
-        self.sync_pending_admission_plan_epoch();
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let mut progress = self.complete_image_preparation()?;
@@ -3469,13 +3380,10 @@ impl<'a> Worker<'a> {
                     reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(live.reused_prompt_tokens())),
                     ..active.carried
                 });
-                // `cancel` retires active resources without publishing or evicting
-                // ready checkpoints, so `admission_plan_epoch` stays valid across it.
                 self.scheduler.cancel(active.request)?;
                 progress = true;
             }
         }
-        self.record_pending_admission_plan_guard();
         while self.scheduler.has_available_slot() {
             let now = std::time::Instant::now();
             for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
@@ -3543,9 +3451,9 @@ impl<'a> Worker<'a> {
             };
             if incoming.awaits_pool(std::time::Instant::now()) {
                 if parked.is_none()
-                    && let Some(plan) = cached_plan
+                    && let Some((plan, plan_gen)) = cached_plan
                 {
-                    self.insert_pending_admission_plan(&incoming, plan);
+                    self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                 }
                 match parked {
                     Some(parked) => self.parked.insert(position, (incoming, parked)),
@@ -3571,8 +3479,6 @@ impl<'a> Worker<'a> {
             });
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
-            let free_pages_before = self.scheduler.free_page_count();
-            let max_reserved_pages = self.max_admission_pages_without_inbound(&spec, speculative);
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
@@ -3606,15 +3512,27 @@ impl<'a> Worker<'a> {
                     &mut incoming.restore_wait,
                 )
             } else {
+                let current_ready_gen = self.scheduler.cache().ready_generation();
                 let planned = match cached_plan.take() {
-                    Some(plan) if !spec.prompt_logprobs => Ok(plan),
-                    _ => self.scheduler.plan_admission_with_core_parameters(
-                        &spec,
-                        &incoming.prompt.core_parameters,
-                    ),
+                    Some((mut plan, plan_gen)) if !spec.prompt_logprobs => {
+                        if plan_gen != current_ready_gen {
+                            self.scheduler
+                                .refresh_admission_plan_in_place(&mut plan)
+                                .map(|()| (plan, current_ready_gen))
+                        } else {
+                            Ok((plan, plan_gen))
+                        }
+                    }
+                    _ => self
+                        .scheduler
+                        .plan_admission_with_core_parameters(
+                            &spec,
+                            &incoming.prompt.core_parameters,
+                        )
+                        .map(|plan| (plan, current_ready_gen)),
                 };
                 match planned {
-                    Ok(plan) => {
+                    Ok((plan, plan_gen)) => {
                         if fresh_prompt
                             && let Some((leader, target_tokens)) = prefix_coalesce::find_leader(
                                 &self.active,
@@ -3626,7 +3544,7 @@ impl<'a> Worker<'a> {
                             )
                         {
                             if parked.is_none() && !spec.prompt_logprobs {
-                                self.insert_pending_admission_plan(&incoming, plan);
+                                self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                             }
                             incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
                                 leader,
@@ -3655,30 +3573,13 @@ impl<'a> Worker<'a> {
                     if outcome.is_some() {
                         incoming.host_lookup_outcome = outcome;
                     }
-                    let no_cache_mutation = (self.store.is_none()
-                        || matches!(
-                            outcome,
-                            None
-                                | Some(crate::offload::LookupOutcome::NoMatch)
-                                | Some(crate::offload::LookupOutcome::CostRejected)
-                        ))
-                        && self
-                            .scheduler
-                            .request(handle)
-                            .is_ok_and(|req| req.phase != RequestPhase::Inbound)
-                        && free_pages_before >= max_reserved_pages;
-                    if no_cache_mutation {
-                        self.record_pending_admission_plan_guard();
-                    } else {
-                        self.invalidate_pending_admission_plans();
-                    }
                     handle
                 }
                 Ok(HostAdmission::DeferredStoreInbound) => {
                     if parked.is_none()
-                        && let Some(plan) = cached_plan
+                        && let Some((plan, plan_gen)) = cached_plan
                     {
-                        self.insert_pending_admission_plan(&incoming, plan);
+                        self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                     }
                     incoming.blocked = Some(AdmissionBlock::StoreInbound);
                     match parked {
@@ -3692,9 +3593,9 @@ impl<'a> Worker<'a> {
                     target_tokens,
                 }) => {
                     if parked.is_none()
-                        && let Some(plan) = cached_plan
+                        && let Some((plan, plan_gen)) = cached_plan
                     {
-                        self.insert_pending_admission_plan(&incoming, plan);
+                        self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                     }
                     incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
                         leader,
@@ -3708,11 +3609,14 @@ impl<'a> Worker<'a> {
                 }
                 // Pages are short: wait for running requests to finish or yield theirs.
                 Err(Error::Admission(AdmissionError::Capacity(_))) => {
-                    self.invalidate_pending_admission_plans();
                     if parked.is_none()
-                        && let Some(plan) = cached_plan
+                        && let Some((plan, plan_gen)) = cached_plan
                     {
-                        self.insert_pending_admission_plan(&incoming, plan);
+                        // Preserve the exact `ready_generation` at which `plan.lookup`
+                        // was computed: if `ensure_resources` evicted checkpoints
+                        // before returning `Capacity`, `cache.ready_generation()` has
+                        // already advanced past `plan_gen`, forcing a refresh next scan.
+                        self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                     }
                     incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                     match parked {
@@ -3722,7 +3626,6 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 Err(error) => {
-                    self.invalidate_pending_admission_plans();
                     incoming.reject_admission(error);
                     progress = true;
                     continue;
@@ -3741,7 +3644,6 @@ impl<'a> Worker<'a> {
                 .set_prefill_spans(handle, &incoming.prompt.data.spans)
             {
                 self.scheduler.cancel(handle)?;
-                self.invalidate_pending_admission_plans();
                 incoming.fail(error);
                 progress = true;
                 continue;
@@ -3763,12 +3665,8 @@ impl<'a> Worker<'a> {
                 .cloned()
                 .collect();
             let inputs = conditioned_inputs_from_images(&selected_images);
-            if !inputs.is_empty() {
-                self.invalidate_pending_admission_plans();
-            }
             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
                 self.scheduler.cancel(handle)?;
-                self.invalidate_pending_admission_plans();
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
                     incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                     match parked {
@@ -3798,7 +3696,6 @@ impl<'a> Worker<'a> {
                 Ok(admission) => admission,
                 Err(error) => {
                     self.scheduler.cancel(handle)?;
-                    self.invalidate_pending_admission_plans();
                     incoming.fail(error);
                     progress = true;
                     continue;
@@ -3814,7 +3711,6 @@ impl<'a> Worker<'a> {
                         Ok(stops) => stops,
                         Err(error) => {
                             self.scheduler.cancel(handle)?;
-                            self.invalidate_pending_admission_plans();
                             incoming.fail(error);
                             progress = true;
                             continue;
@@ -3835,7 +3731,6 @@ impl<'a> Worker<'a> {
                             }
                             Err(error) => {
                                 self.scheduler.cancel(handle)?;
-                                self.invalidate_pending_admission_plans();
                                 incoming.fail(error);
                                 progress = true;
                                 continue;
@@ -3912,7 +3807,6 @@ impl<'a> Worker<'a> {
             self.pending_admission_plans.clear();
             self.pending_admission_bypass_streak = 0;
         }
-        self.record_pending_admission_plan_guard();
         if self.preparing_image.is_none() {
             if let Some(preparation) = &self.image_preparation {
                 for offset in 0..self.active.len() {
@@ -6014,7 +5908,6 @@ impl<'a> Worker<'a> {
                             .incoming
                             .fail(ExecutionError::Device { code: error }.into());
                         self.scheduler.finish(handle)?;
-                        self.invalidate_pending_admission_plans();
                         self.clear_active_slot(slot);
                     } else {
                         let tokens = live.tokens()[..park.exact_len].to_vec();
@@ -6226,7 +6119,6 @@ impl<'a> Worker<'a> {
                     }
                     let handle = request.request;
                     self.scheduler.finish(handle)?;
-                    self.invalidate_pending_admission_plans();
                     self.clear_active_slot(slot);
                     progress = true;
                 }
@@ -6334,7 +6226,6 @@ impl<'a> Worker<'a> {
         let live_last_output_ns = live.accounting().last_output_ns;
         if publish_terminal {
             self.scheduler.finish(handle)?;
-            self.invalidate_pending_admission_plans();
         } else {
             self.scheduler.cancel(handle)?;
         }
@@ -6860,7 +6751,6 @@ impl<'a> Worker<'a> {
         for &(key, ok) in completions {
             if self.scheduler.has_inbound_ticket(&key) {
                 requeued.extend(self.scheduler.finish_inbound(key, ok)?);
-                self.invalidate_pending_admission_plans();
                 applied = true;
             }
         }
@@ -6987,12 +6877,6 @@ impl<'a> Worker<'a> {
         }
         for key in self.scheduler.take_reused() {
             store.reused(key);
-        }
-        if fetched {
-            Self::invalidate_plan_epoch(
-                &mut self.admission_plan_epoch,
-                &mut self.admission_plan_guard,
-            );
         }
         if released || fetched {
             for incoming in self
@@ -7589,7 +7473,7 @@ struct HostAdmissionProbe<'w, 'a> {
     core_parameters: &'a crate::model::CoreParameters,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
-    owned_plan: &'a mut Option<crate::scheduler::AdmissionPlan>,
+    owned_plan: &'a mut Option<(crate::scheduler::AdmissionPlan, u64)>,
     plan_refreshed: bool,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     coalesce: Option<(&'a [Option<Active<'w>>], usize, &'a Prompt)>,
@@ -7624,21 +7508,26 @@ fn admit_with_host_store(
         accounting,
         coalesce,
     } = probe;
-    let plan = if let Some(plan) = queued_plan {
+    let current_ready_gen = scheduler.cache().ready_generation();
+    let (plan, plan_gen) = if let Some(plan) = queued_plan {
         if plan_refreshed {
-            plan.clone()
+            (plan.clone(), current_ready_gen)
         } else {
             let mut plan = plan.clone();
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
-            plan
+            (plan, current_ready_gen)
         }
-    } else if let Some(mut plan) = owned_plan.take() {
-        if !plan_refreshed {
+    } else if let Some((mut plan, mut plan_gen)) = owned_plan.take() {
+        if !plan_refreshed || plan_gen != current_ready_gen {
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
+            plan_gen = current_ready_gen;
         }
-        plan
+        (plan, plan_gen)
     } else {
-        scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?
+        (
+            scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
+            current_ready_gen,
+        )
     };
     let return_owned_plan = queued_plan.is_none();
     let reused = (plan.resident_tokens() != 0)
@@ -7736,7 +7625,7 @@ fn admit_with_host_store(
                 )
             {
                 if return_owned_plan {
-                    *owned_plan = Some(plan);
+                    *owned_plan = Some((plan, plan_gen));
                 }
                 return Ok(HostAdmission::DeferredInFlightPrefix {
                     leader,
@@ -7754,7 +7643,7 @@ fn admit_with_host_store(
                 && restore_wait.defer(transfer_seconds, prefill_saved_seconds)
             {
                 if return_owned_plan {
-                    *owned_plan = Some(plan);
+                    *owned_plan = Some((plan, plan_gen));
                 }
                 return Ok(HostAdmission::DeferredStoreInbound);
             }
@@ -7769,7 +7658,7 @@ fn admit_with_host_store(
                 )
             {
                 if return_owned_plan {
-                    *owned_plan = Some(plan);
+                    *owned_plan = Some((plan, plan_gen));
                 }
                 return Ok(HostAdmission::DeferredInFlightPrefix {
                     leader,
