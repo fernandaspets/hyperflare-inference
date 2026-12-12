@@ -403,6 +403,13 @@ pub trait HostStore {
     fn inbound_in_flight(&self) -> usize {
         0
     }
+    /// Whether the store currently holds at least one lookup-visible record.
+    ///
+    /// Defaults to `true` so custom or remote stores are always probed; local
+    /// stores override this to let empty-store fast paths skip lookup overhead.
+    fn has_records(&self) -> bool {
+        true
+    }
     /// Refresh the indexed host record for a GPU checkpoint used at admission
     /// or refreshed on request completion. An absent key needs no copy-out.
     fn reused(&mut self, _key: PrefixKey) {}

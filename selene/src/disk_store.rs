@@ -2237,6 +2237,9 @@ pub struct DiskStore {
     reserved_bytes: u64,
     transport: Box<dyn DiskTransport>,
     target_rank: Option<usize>,
+    /// Maximum concurrent inbound records allowed in flight (`RECORDS_IN_FLIGHT`
+    /// by default; scaled by `world_size` for shared single-host DP-EP stores).
+    max_inbound: usize,
     stats: StoreStats,
     next_job: u64,
     geometry: Vec<CacheGeometry>,
@@ -2428,6 +2431,7 @@ impl DiskStore {
             reserved_bytes: 0,
             transport,
             target_rank: None,
+            max_inbound: RECORDS_IN_FLIGHT,
             stats: StoreStats::default(),
             next_job: 1,
             geometry,
@@ -3929,6 +3933,14 @@ impl DiskStore {
         }
     }
 
+    pub fn max_inbound(&self) -> usize {
+        self.max_inbound
+    }
+
+    pub fn set_max_inbound(&mut self, limit: usize) {
+        self.max_inbound = limit.max(1);
+    }
+
     /// Apply one transport completion to the index, counters, and rates.
     pub fn apply(&mut self, event: TransportEvent, events: &mut Vec<StoreEvent>) {
         let mut ranked = Vec::new();
@@ -4192,15 +4204,19 @@ impl HostStore for DiskStore {
     }
 
     fn can_fetch(&self, _hit: &HostHit) -> bool {
-        self.inbound.len() < RECORDS_IN_FLIGHT
+        self.inbound.len() < self.max_inbound
     }
 
     fn can_fetch_ranks(&self, _hit: &HostHit, ranks: usize) -> bool {
-        ranks > 0 && self.inbound.len().saturating_add(ranks) <= RECORDS_IN_FLIGHT
+        ranks > 0 && self.inbound.len().saturating_add(ranks) <= self.max_inbound
     }
 
     fn inbound_in_flight(&self) -> usize {
         self.inbound.len()
+    }
+
+    fn has_records(&self) -> bool {
+        self.committed_records > 0
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -4209,9 +4225,10 @@ impl HostStore for DiskStore {
                 "inbound ticket names a different key than the host hit",
             ));
         }
-        if self.inbound.len() >= RECORDS_IN_FLIGHT {
+        if self.inbound.len() >= self.max_inbound {
             return Err(invalid(format!(
-                "disk store already has {RECORDS_IN_FLIGHT} inbound records in flight"
+                "disk store already has {} inbound records in flight",
+                self.max_inbound
             )));
         }
         let chain = hit.chain;
@@ -6148,6 +6165,50 @@ mod tests {
         assert!(store.can_fetch(&hit));
         store.fetch(hit, ticket).unwrap();
         assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT);
+    }
+
+    #[test]
+    fn set_max_inbound_scales_concurrent_fetches_and_tracks_has_records() {
+        let geometry = geometry();
+        let directory = directory();
+        let (empty_store, _) = store_with(Vec::new(), 64 << 20);
+        assert!(!empty_store.has_records());
+        drop(empty_store);
+
+        let full = history(1000);
+        let root = header(&geometry, &full, 700, None);
+        let record = scanned(&directory, root, 0, true);
+        let bytes = record.bytes;
+        let (mut store, _log) = store_with(vec![record], 2 * bytes);
+        assert!(store.has_records());
+        assert_eq!(store.max_inbound(), RECORDS_IN_FLIGHT);
+
+        let scaled = RECORDS_IN_FLIGHT * 4;
+        store.set_max_inbound(scaled);
+        assert_eq!(store.max_inbound(), scaled);
+
+        let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        let ticket = InboundTicket {
+            key: hit.key,
+            pages: (100..100 + hit.pages as u32).map(PageId).collect(),
+            slot: StateSlotId(1),
+        };
+
+        // 4-rank parallel fan-out fits RECORDS_IN_FLIGHT concurrent returning prompts (32 in flight).
+        for wave in 0..RECORDS_IN_FLIGHT {
+            assert!(
+                store.can_fetch_ranks(&hit, 4),
+                "4-rank wave {wave} should fit inside scaled max_inbound={scaled}"
+            );
+            for rank in 0..4 {
+                store.set_target_rank(Some(rank));
+                store.fetch(hit.clone(), ticket.clone()).unwrap();
+            }
+        }
+        assert_eq!(store.stats().inbound_in_flight, scaled);
+        assert!(!store.can_fetch(&hit));
+        assert!(!store.can_fetch_ranks(&hit, 4));
+        assert!(store.fetch(hit, ticket).is_err());
     }
 
     #[test]

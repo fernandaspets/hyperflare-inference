@@ -4269,6 +4269,10 @@ impl HostStore for MemoryStore {
         self.core.inbound.len()
     }
 
+    fn has_records(&self) -> bool {
+        !self.core.index.is_empty()
+    }
+
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
         self.fetch_chain(&hit.chain, ticket)
     }

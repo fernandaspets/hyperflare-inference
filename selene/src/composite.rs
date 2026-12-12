@@ -2183,7 +2183,14 @@ impl HostStore for CompositeStore {
     }
 
     fn can_fetch_ranks(&self, hit: &HostHit, ranks: usize) -> bool {
-        ranks > 0 && (self.retains_chain(&hit.chain) || self.disk.can_fetch_ranks(hit, ranks))
+        if ranks == 0 {
+            return false;
+        }
+        if self.retains_chain(&hit.chain) {
+            self.inbound.len().saturating_add(ranks) <= self.disk.max_inbound()
+        } else {
+            self.disk.can_fetch_ranks(hit, ranks)
+        }
     }
 
     fn set_target_rank(&mut self, rank: Option<usize>) {
@@ -2194,6 +2201,10 @@ impl HostStore for CompositeStore {
 
     fn inbound_in_flight(&self) -> usize {
         self.inbound.len() + self.disk.inbound_in_flight()
+    }
+
+    fn has_records(&self) -> bool {
+        !self.disk.index().is_empty()
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {

@@ -1195,6 +1195,12 @@ pub fn open_shared_dp_ep(
             )?;
             store.index_mut().max_age = max_age;
             store.share_budget(disk_budget.clone());
+            // Scale concurrent NVMe inbound ceiling by `world_size` so W independent
+            // Wide ranks keep full per-rank restore depth and Narrow W-rank parallel
+            // fan-out can overlap up to RECORDS_IN_FLIGHT concurrent returning users.
+            store.set_max_inbound(
+                disk_store::RECORDS_IN_FLIGHT.saturating_mul(world_size.max(1)),
+            );
             Ok::<_, crate::Error>(store)
         })
         .transpose()?;
@@ -1522,6 +1528,14 @@ mod shared_dp_ep_parity_tests {
         let layout = Layout::new(&single_prep.geometry[..1]).unwrap();
         assert_eq!(single_prep.required_intake, intake_slots(&layout, 8));
         assert_eq!(single_prep.sized_concurrency, 8);
+        assert_eq!(
+            single_prep
+                .memory_pool
+                .as_ref()
+                .expect("single-rank disk pool")
+                .intake_slots(),
+            intake_slots(&layout, 8),
+        );
         drop(single_prep);
 
         let four = prepare_shared_dp_ep_with_scan_progress(
@@ -1542,7 +1556,116 @@ mod shared_dp_ep_parity_tests {
         };
         assert_eq!(four_prep.required_intake, intake_slots(&layout, 32));
         assert_eq!(four_prep.sized_concurrency, 32);
+        assert_eq!(
+            four_prep
+                .memory_pool
+                .as_ref()
+                .expect("4-rank shared DP-EP disk pool")
+                .intake_slots(),
+            intake_slots(&layout, 32),
+        );
         drop(four_prep);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_dp_ep_rank_store_mirrors_has_records_lock_free() {
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        struct EmptyThenWarmStore {
+            populated: bool,
+            closed: Arc<AtomicBool>,
+        }
+        impl crate::HostStore for EmptyThenWarmStore {
+            fn lookup(
+                &mut self,
+                _history: &dyn crate::History,
+                _resident: u64,
+                _before: u64,
+            ) -> Option<crate::HostHit> {
+                None
+            }
+            fn store(
+                &mut self,
+                checkpoint: &crate::PublishedCheckpoint,
+            ) -> crate::Result<crate::StoreOutcome> {
+                let _ = checkpoint;
+                self.populated = true;
+                Ok(crate::StoreOutcome::Present)
+            }
+            fn can_fetch(&self, _hit: &crate::HostHit) -> bool {
+                true
+            }
+            fn has_records(&self) -> bool {
+                self.populated
+            }
+            fn fetch(
+                &mut self,
+                _hit: crate::HostHit,
+                _ticket: crate::InboundTicket,
+            ) -> crate::Result<()> {
+                Ok(())
+            }
+            fn poll(&mut self, _events: &mut Vec<crate::StoreEvent>) -> crate::Result<()> {
+                Ok(())
+            }
+            fn stats(&self) -> crate::StoreStats {
+                crate::StoreStats::default()
+            }
+            fn close(&mut self) -> crate::Result<()> {
+                self.closed.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut handles = super::share_across_dp_ep_ranks(
+            Box::new(EmptyThenWarmStore {
+                populated: false,
+                closed: Arc::clone(&closed),
+            }),
+            4,
+        )
+        .unwrap();
+        assert!(handles.iter().all(|h| !h.has_records()));
+
+        let checkpoint = crate::PublishedCheckpoint {
+            capture_role: crate::CaptureRole::Endpoint,
+            id: crate::CheckpointId::new(1),
+            key: crate::PrefixKey {
+                digest: [1; 16],
+                consumed_tokens: 64,
+            },
+            ancestors: Vec::new(),
+            bucket: [2; 16],
+            chain_pages: vec![crate::PageId(0)],
+            tail_pages: 1,
+            slot: crate::StateSlotId(1),
+            prefill_saved_ns: 0,
+        };
+        assert_eq!(
+            handles[0].store(&checkpoint).unwrap(),
+            crate::StoreOutcome::Present
+        );
+        assert!(handles.iter().all(|h| h.has_records()));
+        for h in &mut handles {
+            h.close().unwrap();
+        }
+        assert!(closed.load(std::sync::atomic::Ordering::Acquire));
+
+        // Pre-populated store starts with has_records() == true across every rank.
+        let warm_closed = Arc::new(AtomicBool::new(false));
+        let mut warm = super::share_across_dp_ep_ranks(
+            Box::new(EmptyThenWarmStore {
+                populated: true,
+                closed: Arc::clone(&warm_closed),
+            }),
+            4,
+        )
+        .unwrap();
+        assert!(warm.iter().all(|h| h.has_records()));
+        for h in &mut warm {
+            h.close().unwrap();
+        }
     }
 }

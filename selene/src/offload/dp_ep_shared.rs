@@ -15,7 +15,10 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -48,6 +51,9 @@ struct SharedDpEpInner {
     closed_ranks: Vec<bool>,
     closed_inner: bool,
     fatal_poll_error: Option<String>,
+    /// Lock-free mirror of `self.store.has_records()` updated under `self` mutex so
+    /// cold-start admission checks avoid contending on the shared store mutex.
+    has_records: Arc<AtomicBool>,
 }
 
 impl SharedDpEpInner {
@@ -146,6 +152,8 @@ impl SharedDpEpInner {
                 }
             }
         }
+        self.has_records
+            .store(self.store.has_records(), Ordering::Release);
         Ok(())
     }
 }
@@ -154,6 +162,7 @@ impl SharedDpEpInner {
 pub struct SharedDpEpRankStore {
     rank: usize,
     shared: Arc<Mutex<SharedDpEpInner>>,
+    has_records: Arc<AtomicBool>,
 }
 
 /// Wraps one single-rank-layout local [`HostStore`] for concurrent use across
@@ -165,6 +174,7 @@ pub fn share_across_dp_ep_ranks(
     if world_size == 0 {
         return Err(Error::new("shared DP-EP host store requires at least one rank"));
     }
+    let has_records = Arc::new(AtomicBool::new(store.has_records()));
     let shared = Arc::new(Mutex::new(SharedDpEpInner {
         store,
         world_size,
@@ -177,11 +187,13 @@ pub fn share_across_dp_ep_ranks(
         closed_ranks: vec![false; world_size],
         closed_inner: false,
         fatal_poll_error: None,
+        has_records: Arc::clone(&has_records),
     }));
     Ok((0..world_size)
         .map(|rank| SharedDpEpRankStore {
             rank,
             shared: Arc::clone(&shared),
+            has_records: Arc::clone(&has_records),
         })
         .collect())
 }
@@ -223,6 +235,9 @@ impl HostStore for SharedDpEpRankStore {
                 .outbound_by_tag
                 .insert(tag, (self.rank, checkpoint.id, checkpoint.key));
             inner.outbound_keys.insert(checkpoint.key, tag);
+        }
+        if inner.store.has_records() {
+            self.has_records.store(true, Ordering::Release);
         }
         Ok(outcome)
     }
@@ -276,6 +291,10 @@ impl HostStore for SharedDpEpRankStore {
             .inbound_owners
             .len()
             .max(inner.store.inbound_in_flight())
+    }
+
+    fn has_records(&self) -> bool {
+        self.has_records.load(Ordering::Acquire)
     }
 
     fn reused(&mut self, key: PrefixKey) {

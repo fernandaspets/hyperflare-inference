@@ -4064,6 +4064,7 @@ impl<'a> Worker<'a> {
         let mut host_hit: Option<flare_selene::HostHit> = None;
         if let Some(dual) = dual
             && dual.shared_host_store()
+            && dual.narrow_cycle_store_nonempty()
             && incoming.prompt.conditioned_inputs.is_empty()
             && plan.resident_tokens() < plan.history().token_count()
         {
