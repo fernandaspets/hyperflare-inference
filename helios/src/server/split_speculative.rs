@@ -8,6 +8,7 @@
 //! and per-position packed grammar mask construction.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use crate::{
     Result,
@@ -26,17 +27,16 @@ use crate::{
 /// a phase-2 split verifier budget before all ladder timings have been measured.
 const COLD_USEFUL_SURVIVAL_THRESHOLD: f32 = 0.25;
 
-/// Inline lane stack capacity for zero-allocation causal frontier simulation (covers up to
-/// 128 lanes/rank = C512 fleet without heap allocation).
-const INLINE_CAUSAL_LANES: usize = 128;
-/// Wider inline lane stack capacity covering C1024 fleets (`129..=256` lanes/rank) without
-/// heap allocation or falling out of precomputed calibration factors.
-const INLINE_CAUSAL_LANES_WIDE: usize = 256;
-/// Ultra-wide inline lane stack capacity covering C2048 fleets (`257..=512` lanes/rank,
-/// matching `REQUEST_LANES`) without per-round midpoint heap allocations (~90 KiB stack frame).
-const INLINE_CAUSAL_LANES_XL: usize = 512;
-/// Inline draft depth stack capacity covering common draft horizons without heap spill.
+/// Maximum per-rank lane count served by the branchless stack-allocated power-of-two
+/// `u128` winner tree (`LEAVES = 8..=512`, covering C1..C2048 DP4-EP4 waves without
+/// heap allocations). Waves above 512 lanes fall back to the general binary heap.
+const WINNER_TREE_MAX_LANES: usize = 512;
+/// Inline draft depth stack capacity covering common draft horizons (`D = 5` Export 2+
+/// and `D = 7` standard) without heap spill.
 const INLINE_CAUSAL_DEPTHS: usize = 7;
+/// Power-of-two padded inline depth stride (`8`) so `d & 7` avoids bounds checks in
+/// the inner winner-tree loop.
+const INLINE_CAUSAL_DEPTHS_PADDED: usize = 8;
 /// Maximum draft depth tracked for online per-depth confidence calibration.
 pub(crate) const MAX_CALIBRATION_DRAFTS: usize = 16;
 const POP_CAL_DECAY: f64 = 255.0 / 256.0;
@@ -53,6 +53,8 @@ const CAL_FACTOR_MAX: f64 = 4.00;
 /// `SlotCalibration::depths` initialized to `DecayedRatio::ZERO` instead of `(1.0, 1.0)`).
 const SLOT_PRIOR_WEIGHT: f64 = 3.0;
 const CONF_PRIOR_INIT: f64 = 0.65;
+/// Precomputed `conf_bin(CONF_PRIOR_INIT)` (`0.50 <= 0.65 < 0.68` -> bin `2`).
+const CONF_PRIOR_INIT_BIN: u8 = 2;
 const CONF_PRIOR_MIN: f64 = 0.05;
 const CONF_PRIOR_MAX: f64 = 0.99;
 /// Number of tail-concentrated bins (`[0.25, 0.50, 0.68, 0.80, 0.88, 0.94, 0.98]`) for the
@@ -193,6 +195,10 @@ impl DecayedRatio {
 struct SlotCalibration {
     generation: i64,
     depths: Vec<DecayedRatio>,
+    /// Precomputed blended calibration factors for depths `0..INLINE_CAUSAL_DEPTHS`,
+    /// refreshed at the end of `observe_round` (off the midpoint critical path) so
+    /// `causal_rung_matrix_winner` reads factors with zero per-round divisions.
+    factors_inline: [f64; INLINE_CAUSAL_DEPTHS_PADDED],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -286,6 +292,124 @@ fn ordered_f64_bits(value: f64) -> i64 {
     } else {
         bits
     }
+}
+
+/// Maps any finite `f64` to an unsigned bit-order key matching `ordered_f64_bits`.
+/// For every `value >= 0.0`, the top bit is set (`>= 0x8000_0000_0000_0000`), so
+/// every active packed winner-tree key is strictly non-zero (`0u128` is the empty sentinel).
+#[inline(always)]
+fn ordered_f64_key(value: f64) -> u64 {
+    let value = if value == 0.0 { 0.0 } else { value };
+    let bits = value.to_bits();
+    if (bits as i64) < 0 {
+        !bits
+    } else {
+        bits ^ (1u64 << 63)
+    }
+}
+
+#[inline(always)]
+fn f64_from_ordered_key(key: u64) -> f64 {
+    let bits = if (key & (1u64 << 63)) != 0 {
+        key ^ (1u64 << 63)
+    } else {
+        !key
+    };
+    f64::from_bits(bits)
+}
+
+/// Packs `(prob DESC, slot ASC, lane ASC)` into one 16-byte `u128` winner-tree key.
+/// Matches `FrontierEntry::beats` (`prob DESC, slot ASC`) bit-for-bit on every wave
+/// with unique active slots, and breaks ties deterministically by `lane ASC`.
+#[inline(always)]
+fn compact_pack(prob: f64, slot: u32, lane: u16) -> u128 {
+    let tie_key = (u64::from(slot) << 16) | u64::from(lane);
+    ((ordered_f64_key(prob) as u128) << 64) | u128::from(!tie_key)
+}
+
+/// Branchless calibrated survival clamp `prev_cal.min((prob * factor).clamp(0.0, 1.0))`.
+/// Because `0.0 <= prev_cal <= 1.0` and `prob * factor >= 0.0` (both finite), the
+/// upper clamp to `1.0` and lower clamp to `0.0` are algebraically redundant.
+#[inline(always)]
+fn fast_min_cal(prev_cal: f64, raw: f64) -> f64 {
+    debug_assert!(prev_cal.is_finite() && (0.0..=1.0).contains(&prev_cal));
+    debug_assert!(raw.is_finite() && raw >= 0.0);
+    prev_cal.min(raw)
+}
+
+/// Builds a 1-indexed power-of-two winner tree (`leaves` at `LEAVES..TREE_LEN`,
+/// overall maximum at `tree[1]`) and returns the root winner.
+#[inline(always)]
+fn winner_tree_build<const LEAVES: usize, const TREE_LEN: usize>(
+    tree: &mut [u128; TREE_LEN],
+) -> u128 {
+    debug_assert!(LEAVES.is_power_of_two() && TREE_LEN == LEAVES * 2);
+    for p in (1..LEAVES).rev() {
+        let l = tree[p << 1];
+        let r = tree[(p << 1) | 1];
+        tree[p] = std::hint::select_unpredictable(l > r, l, r);
+    }
+    tree[1]
+}
+
+/// Updates leaf `lane` (`0..LEAVES`) of a power-of-two winner tree, propagates the
+/// new maximum up to `tree[1]`, and returns the new root directly in registers.
+#[inline(always)]
+fn winner_tree_update<const LEAVES: usize, const TREE_LEN: usize>(
+    tree: &mut [u128; TREE_LEN],
+    lane: usize,
+    mut cur: u128,
+) -> u128 {
+    debug_assert!(LEAVES.is_power_of_two() && TREE_LEN == LEAVES * 2);
+    let mut p = LEAVES + (lane & (LEAVES - 1));
+    tree[p] = cur;
+    let mut lvl = LEAVES;
+    while lvl > 1 {
+        let sib = tree[p ^ 1];
+        cur = std::hint::select_unpredictable(sib > cur, sib, cur);
+        p >>= 1;
+        tree[p] = cur;
+        lvl >>= 1;
+    }
+    cur
+}
+
+/// Collects up to `MAX_DP_EP_SPLIT_RUNGS` eligible verifier entries into a fixed-size
+/// stack array with zero heap allocation, falling back to `verifiers[0]` when none
+/// match `min_packed..=max_budget`.
+#[inline]
+fn collect_candidate_verifiers<'a>(
+    verifiers: &'a [SplitVerifyEntry],
+    min_packed: usize,
+    max_budget: usize,
+) -> ([&'a SplitVerifyEntry; MAX_DP_EP_SPLIT_RUNGS], usize) {
+    debug_assert!(!verifiers.is_empty());
+    let mut out = [&verifiers[0]; MAX_DP_EP_SPLIT_RUNGS];
+    let mut len = 0usize;
+    for entry in verifiers {
+        if entry.packed_token_capacity >= min_packed && entry.packed_token_capacity <= max_budget {
+            out[len] = entry;
+            len += 1;
+            if len == MAX_DP_EP_SPLIT_RUNGS {
+                break;
+            }
+        }
+    }
+    if len == 0 && min_packed > 0 {
+        for entry in verifiers {
+            if entry.packed_token_capacity <= max_budget {
+                out[len] = entry;
+                len += 1;
+                if len == MAX_DP_EP_SPLIT_RUNGS {
+                    break;
+                }
+            }
+        }
+    }
+    if len == 0 {
+        len = 1;
+    }
+    (out, len)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -382,7 +506,11 @@ pub(crate) struct SplitDepthController {
     /// un-admitted drafts.
     cond_conf: Vec<[DecayedMean; COND_CONF_BINS]>,
     cached_pop_factors: [f64; MAX_CALIBRATION_DRAFTS],
+    cached_pop_factors_inline: [f64; INLINE_CAUSAL_DEPTHS_PADDED],
     cached_cond_table: [[f64; COND_CONF_BINS]; MAX_CALIBRATION_DRAFTS],
+    /// Precomputed `conf_bin(cached_cond_table[d][b])` eliminating per-pop float
+    /// bin comparisons inside lookahead frontier rollouts.
+    cached_cond_bins: [[u8; COND_CONF_BINS]; MAX_CALIBRATION_DRAFTS],
     slots: Vec<Option<SlotCalibration>>,
     round_us: BTreeMap<(bool, usize, usize, usize, usize), RunningTime>,
     rates: BTreeMap<(bool, usize, usize, usize), LocalRateEstimate>,
@@ -413,7 +541,9 @@ impl Default for SplitDepthController {
             conf_prior: Vec::new(),
             cond_conf: Vec::new(),
             cached_pop_factors: [1.0; MAX_CALIBRATION_DRAFTS],
+            cached_pop_factors_inline: [1.0; INLINE_CAUSAL_DEPTHS_PADDED],
             cached_cond_table: [[CONF_PRIOR_INIT; COND_CONF_BINS]; MAX_CALIBRATION_DRAFTS],
+            cached_cond_bins: [[CONF_PRIOR_INIT_BIN; COND_CONF_BINS]; MAX_CALIBRATION_DRAFTS],
             slots: Vec::new(),
             round_us: BTreeMap::new(),
             rates: BTreeMap::new(),
@@ -448,7 +578,11 @@ impl SplitDepthController {
         let limit = count.min(MAX_CALIBRATION_DRAFTS);
         for d in 0..limit {
             if let Some(pop) = self.population.get(d) {
-                self.cached_pop_factors[d] = pop.factor();
+                let f = pop.factor();
+                self.cached_pop_factors[d] = f;
+                if d < INLINE_CAUSAL_DEPTHS {
+                    self.cached_pop_factors_inline[d] = f;
+                }
             }
             let prior = self
                 .conf_prior
@@ -461,7 +595,44 @@ impl SplitDepthController {
             } else {
                 self.cached_cond_table[d] = [prior; COND_CONF_BINS];
             }
+            for b in 0..COND_CONF_BINS {
+                self.cached_cond_bins[d][b] = conf_bin(self.cached_cond_table[d][b]) as u8;
+            }
         }
+        // Keep every resident slot's inline calibration factor table synchronized with
+        // the latest population factors off the midpoint critical path.
+        for slot_cal in self.slots.iter_mut().flatten() {
+            for d in 0..INLINE_CAUSAL_DEPTHS {
+                let pop_factor = self.cached_pop_factors_inline[d];
+                slot_cal.factors_inline[d] = match slot_cal.depths.get(d).copied() {
+                    Some(est) if est.weight > 0.0 => {
+                        let blended_predicted = est.predicted + SLOT_PRIOR_WEIGHT;
+                        if blended_predicted > 1e-6 {
+                            ((est.actual + SLOT_PRIOR_WEIGHT * pop_factor) / blended_predicted)
+                                .clamp(CAL_FACTOR_MIN, CAL_FACTOR_MAX)
+                        } else {
+                            pop_factor
+                        }
+                    }
+                    _ => pop_factor,
+                };
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn lane_factors_inline(
+        &self,
+        slot: usize,
+        generation: i64,
+    ) -> &[f64; INLINE_CAUSAL_DEPTHS_PADDED] {
+        self.slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .filter(|entry| entry.generation == generation)
+            .map_or(&self.cached_pop_factors_inline, |entry| {
+                &entry.factors_inline
+            })
     }
 
     #[cfg(test)]
@@ -661,37 +832,312 @@ impl SplitDepthController {
         if lanes.is_empty() || packeds.is_empty() {
             return ([0.0; MAX_DP_EP_SPLIT_RUNGS], [0.0; MAX_DP_EP_SPLIT_PAIRS]);
         }
-        if let [lane] = lanes {
-            self.causal_rung_matrix_inline::<1>(
-                std::slice::from_ref(lane),
-                packeds,
-                min_lookahead_packed,
-            )
-        } else if lanes.len() <= INLINE_CAUSAL_LANES {
-            self.causal_rung_matrix_inline::<INLINE_CAUSAL_LANES>(
-                lanes,
-                packeds,
-                min_lookahead_packed,
-            )
-        } else if lanes.len() <= INLINE_CAUSAL_LANES_WIDE {
-            self.causal_rung_matrix_inline::<INLINE_CAUSAL_LANES_WIDE>(
-                lanes,
-                packeds,
-                min_lookahead_packed,
-            )
-        } else if lanes.len() <= INLINE_CAUSAL_LANES_XL {
-            self.causal_rung_matrix_inline::<INLINE_CAUSAL_LANES_XL>(
-                lanes,
-                packeds,
-                min_lookahead_packed,
-            )
-        } else {
-            self.causal_rung_matrix_inline::<0>(lanes, packeds, min_lookahead_packed)
+        match lanes.len() {
+            1 => self.causal_rung_matrix_single_lane(&lanes[0], packeds, min_lookahead_packed),
+            2..=8 => self
+                .causal_rung_matrix_winner::<8, 16>(lanes, packeds, min_lookahead_packed)
+                .unwrap_or_else(|| {
+                    self.causal_rung_matrix_general(lanes, packeds, min_lookahead_packed)
+                }),
+            9..=16 => self
+                .causal_rung_matrix_winner::<16, 32>(lanes, packeds, min_lookahead_packed)
+                .unwrap_or_else(|| {
+                    self.causal_rung_matrix_general(lanes, packeds, min_lookahead_packed)
+                }),
+            17..=32 => self
+                .causal_rung_matrix_winner::<32, 64>(lanes, packeds, min_lookahead_packed)
+                .unwrap_or_else(|| {
+                    self.causal_rung_matrix_general(lanes, packeds, min_lookahead_packed)
+                }),
+            33..=64 => self
+                .causal_rung_matrix_winner::<64, 128>(lanes, packeds, min_lookahead_packed)
+                .unwrap_or_else(|| {
+                    self.causal_rung_matrix_general(lanes, packeds, min_lookahead_packed)
+                }),
+            65..=128 => self
+                .causal_rung_matrix_winner::<128, 256>(lanes, packeds, min_lookahead_packed)
+                .unwrap_or_else(|| {
+                    self.causal_rung_matrix_general(lanes, packeds, min_lookahead_packed)
+                }),
+            129..=256 => self
+                .causal_rung_matrix_winner::<256, 512>(lanes, packeds, min_lookahead_packed)
+                .unwrap_or_else(|| {
+                    self.causal_rung_matrix_general(lanes, packeds, min_lookahead_packed)
+                }),
+            257..=WINNER_TREE_MAX_LANES => self
+                .causal_rung_matrix_winner::<WINNER_TREE_MAX_LANES, 1024>(
+                    lanes,
+                    packeds,
+                    min_lookahead_packed,
+                )
+                .unwrap_or_else(|| {
+                    self.causal_rung_matrix_general(lanes, packeds, min_lookahead_packed)
+                }),
+            _ => self.causal_rung_matrix_general(lanes, packeds, min_lookahead_packed),
         }
     }
 
-    #[inline]
-    fn causal_rung_matrix_inline<const INLINE: usize>(
+    /// Direct zero-allocation single-lane causal frontier evaluation (Narrow C1).
+    #[inline(never)]
+    fn causal_rung_matrix_single_lane(
+        &self,
+        lane: &SplitLaneInput<'_>,
+        packeds: &[usize],
+        min_lookahead_packed: usize,
+    ) -> ([f64; MAX_DP_EP_SPLIT_RUNGS], [f64; MAX_DP_EP_SPLIT_PAIRS]) {
+        let mut expected_at = [0.0f64; MAX_DP_EP_SPLIT_RUNGS];
+        let mut delta_e_mat = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
+        let rung_count = packeds.len().min(MAX_DP_EP_SPLIT_RUNGS);
+
+        let max_avail = lane.confidence.len().min(MAX_CALIBRATION_DRAFTS);
+        let ceiling = lane.ceiling.clamp(1, max_avail + 1);
+        let max_drafts = ceiling - 1;
+        let inline_factors = self.lane_factors_inline(lane.slot, lane.generation);
+
+        let mut p_real = 1usize;
+        let mut expected_real = 1.0f64;
+        let mut prev_cal = 1.0f64;
+        let mut cur_d = 0usize;
+        let mut cur_prob = if max_drafts > 0 {
+            sanitized_conf(lane.confidence[0])
+        } else {
+            0.0
+        };
+        let mut cur_bin = if max_drafts > 0 {
+            conf_bin(cur_prob)
+        } else {
+            0
+        };
+        let max_p_tail = packeds[rung_count - 1].min(ceiling);
+
+        for (u, &p_u) in packeds.iter().enumerate().take(rung_count) {
+            while p_real < p_u && cur_d < max_drafts {
+                let factor = if cur_d < INLINE_CAUSAL_DEPTHS {
+                    inline_factors[cur_d]
+                } else {
+                    self.calibration_factor(lane.slot, lane.generation, cur_d)
+                };
+                let cal = fast_min_cal(prev_cal, cur_prob * factor);
+                prev_cal = cal;
+                expected_real += cal;
+                p_real += 1;
+                cur_d += 1;
+                if cur_d < max_drafts {
+                    let step_conf = sanitized_conf(lane.confidence[cur_d]);
+                    cur_prob *= step_conf;
+                    cur_bin = conf_bin(step_conf);
+                }
+            }
+            expected_at[u] = expected_real;
+
+            if u + 1 >= rung_count
+                || p_u < min_lookahead_packed
+                || p_real >= max_p_tail
+                || cur_d >= max_drafts
+            {
+                continue;
+            }
+
+            let mut v_cal = prev_cal;
+            let mut l_d = cur_d;
+            let mut l_prob = cur_prob;
+            let mut l_bin = cur_bin;
+            let mut p_cur = p_real;
+            let mut delta_e = 0.0f64;
+            let mut next_idx = u + 1;
+            while next_idx < rung_count && packeds[next_idx] <= p_cur {
+                delta_e_mat[dp_ep_split_pair_index(u, next_idx)] = 0.0;
+                next_idx += 1;
+            }
+            while p_cur < max_p_tail && next_idx < rung_count && l_d < max_drafts {
+                let factor = if l_d < INLINE_CAUSAL_DEPTHS {
+                    inline_factors[l_d]
+                } else {
+                    self.calibration_factor(lane.slot, lane.generation, l_d)
+                };
+                let cal = fast_min_cal(v_cal, l_prob * factor);
+                v_cal = cal;
+                delta_e += cal;
+                p_cur += 1;
+                l_d += 1;
+                if l_d < max_drafts {
+                    let step_conf = self.cached_cond_table[l_d][l_bin];
+                    l_bin = usize::from(self.cached_cond_bins[l_d][l_bin]);
+                    l_prob *= step_conf;
+                }
+                while next_idx < rung_count && packeds[next_idx] <= p_cur {
+                    delta_e_mat[dp_ep_split_pair_index(u, next_idx)] = delta_e;
+                    next_idx += 1;
+                }
+            }
+            while next_idx < rung_count {
+                delta_e_mat[dp_ep_split_pair_index(u, next_idx)] = delta_e;
+                next_idx += 1;
+            }
+        }
+        (expected_at, delta_e_mat)
+    }
+
+    /// Branchless power-of-two `u128` winner-tree evaluation for `2..=512` active lanes
+    /// (`LEAVES` in `8..=512`, `drafts <= 7`, `slot <= u32::MAX`). Produces results bit-for-bit
+    /// identical to [`Self::causal_rung_matrix_general`] on every wave with unique active slots.
+    #[inline(never)]
+    fn causal_rung_matrix_winner<const LEAVES: usize, const TREE_LEN: usize>(
+        &self,
+        lanes: &[SplitLaneInput<'_>],
+        packeds: &[usize],
+        min_lookahead_packed: usize,
+    ) -> Option<([f64; MAX_DP_EP_SPLIT_RUNGS], [f64; MAX_DP_EP_SPLIT_PAIRS])> {
+        let mut expected_at = [0.0f64; MAX_DP_EP_SPLIT_RUNGS];
+        let mut delta_e_mat = [0.0f64; MAX_DP_EP_SPLIT_PAIRS];
+        let rung_count = packeds.len().min(MAX_DP_EP_SPLIT_RUNGS);
+        let lane_count = lanes.len();
+        debug_assert!(
+            LEAVES.is_power_of_two()
+                && TREE_LEN == LEAVES * 2
+                && lane_count <= LEAVES
+                && LEAVES <= u16::MAX as usize
+        );
+
+        let mut max_drafts = [0u8; LEAVES];
+        let mut real_depths = [0u8; LEAVES];
+        let mut real_bins = [0u8; LEAVES];
+        let mut lane_factors: [&[f64; INLINE_CAUSAL_DEPTHS_PADDED]; LEAVES] =
+            [&self.cached_pop_factors_inline; LEAVES];
+        let mut prev_cal = [1.0f64; LEAVES];
+        let mut real_tree = [0u128; TREE_LEN];
+
+        let has_slots = !self.slots.is_empty();
+        let mut total_ceiling = 0usize;
+        for (i, lane) in lanes.iter().enumerate() {
+            let max_avail = lane.confidence.len().min(MAX_CALIBRATION_DRAFTS);
+            let ceiling = lane.ceiling.clamp(1, max_avail + 1);
+            let drafts = ceiling - 1;
+            if drafts > INLINE_CAUSAL_DEPTHS || lane.slot > u32::MAX as usize {
+                return None;
+            }
+            max_drafts[i] = drafts as u8;
+            total_ceiling = total_ceiling.saturating_add(ceiling);
+            if drafts > 0 {
+                if has_slots {
+                    lane_factors[i] = self.lane_factors_inline(lane.slot, lane.generation);
+                }
+                let c0 = sanitized_conf(lane.confidence[0]);
+                real_bins[i] = conf_bin(c0) as u8;
+                real_tree[LEAVES + i] = compact_pack(c0, lane.slot as u32, i as u16);
+            }
+        }
+        let mut real_root = winner_tree_build::<LEAVES, TREE_LEN>(&mut real_tree);
+
+        let mut p_real = lane_count;
+        let mut expected_real = lane_count as f64;
+        let max_p_tail = packeds[rung_count - 1].min(total_ceiling);
+
+        for (u, &p_u) in packeds.iter().enumerate().take(rung_count) {
+            while p_real < p_u && real_root != 0 {
+                let w = real_root;
+                let prob = f64_from_ordered_key((w >> 64) as u64);
+                let lo = w as u64;
+                let i = ((!lo) as usize) & (LEAVES - 1);
+                let d = usize::from(real_depths[i]) & 7;
+
+                let factor = lane_factors[i][d];
+                let cal = fast_min_cal(prev_cal[i], prob * factor);
+                prev_cal[i] = cal;
+                expected_real += cal;
+                p_real += 1;
+
+                let next_d = d + 1;
+                let next_key = if next_d < usize::from(max_drafts[i]) {
+                    real_depths[i] = next_d as u8;
+                    let step_conf = sanitized_conf(lanes[i].confidence[next_d]);
+                    real_bins[i] = conf_bin(step_conf) as u8;
+                    let next_prob = prob * step_conf;
+                    ((ordered_f64_key(next_prob) as u128) << 64) | u128::from(lo)
+                } else {
+                    0u128
+                };
+                real_root = winner_tree_update::<LEAVES, TREE_LEN>(&mut real_tree, i, next_key);
+            }
+            expected_at[u] = expected_real;
+
+            if u + 1 >= rung_count
+                || p_u < min_lookahead_packed
+                || p_real >= max_p_tail
+                || real_root == 0
+            {
+                continue;
+            }
+
+            let mut v_cal = prev_cal;
+            let mut look_depths = real_depths;
+            let mut look_bins = real_bins;
+            let mut look_tree = real_tree;
+            let mut look_root = real_root;
+
+            let mut p_cur = p_real;
+            let mut delta_e = 0.0f64;
+            let mut next_idx = u + 1;
+            while next_idx < rung_count && packeds[next_idx] <= p_cur {
+                delta_e_mat[dp_ep_split_pair_index(u, next_idx)] = 0.0;
+                next_idx += 1;
+            }
+            let mut target_p = if next_idx < rung_count {
+                packeds[next_idx]
+            } else {
+                usize::MAX
+            };
+
+            while p_cur < max_p_tail && next_idx < rung_count && look_root != 0 {
+                let w = look_root;
+                let prob = f64_from_ordered_key((w >> 64) as u64);
+                let lo = w as u64;
+                let i = ((!lo) as usize) & (LEAVES - 1);
+                let d = usize::from(look_depths[i]) & 7;
+
+                let factor = lane_factors[i][d];
+                let cal = fast_min_cal(v_cal[i], prob * factor);
+                v_cal[i] = cal;
+                delta_e += cal;
+                p_cur += 1;
+
+                let next_d = d + 1;
+                let next_key = if next_d < usize::from(max_drafts[i]) {
+                    look_depths[i] = next_d as u8;
+                    let prev_bin = usize::from(look_bins[i]) & (COND_CONF_BINS - 1);
+                    let step_conf = self.cached_cond_table[next_d & 7][prev_bin];
+                    look_bins[i] = self.cached_cond_bins[next_d & 7][prev_bin];
+                    let next_prob = prob * step_conf;
+                    ((ordered_f64_key(next_prob) as u128) << 64) | u128::from(lo)
+                } else {
+                    0u128
+                };
+                look_root = winner_tree_update::<LEAVES, TREE_LEN>(&mut look_tree, i, next_key);
+
+                if p_cur >= target_p {
+                    while next_idx < rung_count && packeds[next_idx] <= p_cur {
+                        delta_e_mat[dp_ep_split_pair_index(u, next_idx)] = delta_e;
+                        next_idx += 1;
+                    }
+                    target_p = if next_idx < rung_count {
+                        packeds[next_idx]
+                    } else {
+                        usize::MAX
+                    };
+                }
+            }
+            while next_idx < rung_count {
+                delta_e_mat[dp_ep_split_pair_index(u, next_idx)] = delta_e;
+                next_idx += 1;
+            }
+        }
+        Some((expected_at, delta_e_mat))
+    }
+
+    /// General heap fallback for waves exceeding `WINNER_TREE_MAX_LANES` (512),
+    /// `drafts > INLINE_CAUSAL_DEPTHS` (7), or `slot > u32::MAX`.
+    #[inline(never)]
+    fn causal_rung_matrix_general(
         &self,
         lanes: &[SplitLaneInput<'_>],
         packeds: &[usize],
@@ -702,58 +1148,12 @@ impl SplitDepthController {
         let rung_count = packeds.len().min(MAX_DP_EP_SPLIT_RUNGS);
         let lane_count = lanes.len();
 
-        let mut ceilings_stack = [1usize; INLINE];
-        let mut ceilings_heap: Vec<usize> = Vec::new();
-        let ceilings: &mut [usize] = if lane_count <= INLINE {
-            &mut ceilings_stack[..lane_count]
-        } else {
-            ceilings_heap.resize(lane_count, 1);
-            &mut ceilings_heap
-        };
-        let mut prev_cal_stack = [1.0f64; INLINE];
-        let mut prev_cal_heap: Vec<f64> = Vec::new();
-        let prev_cal: &mut [f64] = if lane_count <= INLINE {
-            &mut prev_cal_stack[..lane_count]
-        } else {
-            prev_cal_heap.resize(lane_count, 1.0);
-            &mut prev_cal_heap
-        };
-        let mut v_cal_stack = [1.0f64; INLINE];
-        let mut v_cal_heap: Vec<f64> = Vec::new();
-        let v_cal: &mut [f64] = if lane_count <= INLINE {
-            &mut v_cal_stack[..lane_count]
-        } else {
-            v_cal_heap.resize(lane_count, 1.0);
-            &mut v_cal_heap
-        };
-        let mut real_heap_stack = [FrontierEntry::ZERO; INLINE];
-        let mut real_heap_vec: Vec<FrontierEntry> = Vec::new();
-        let real_heap: &mut [FrontierEntry] = if lane_count <= INLINE {
-            &mut real_heap_stack[..lane_count]
-        } else {
-            real_heap_vec.resize(lane_count, FrontierEntry::ZERO);
-            &mut real_heap_vec
-        };
-        let mut look_heap_stack = [FrontierEntry::ZERO; INLINE];
-        let mut look_heap_vec: Vec<FrontierEntry> = Vec::new();
-        let look_heap: &mut [FrontierEntry] = if lane_count <= INLINE {
-            &mut look_heap_stack[..lane_count]
-        } else {
-            look_heap_vec.resize(lane_count, FrontierEntry::ZERO);
-            &mut look_heap_vec
-        };
-        // Precompute per-lane blended calibration factors once for depths `0..INLINE_CAUSAL_DEPTHS`
-        // so both the real frontier and every rung's lookahead heap avoid repeated slot lookups
-        // and `f64` divisions inside the inner pop loops (stack-allocated up to 512 lanes/rank,
-        // heap-backed above 512).
-        let mut cal_stack = [[1.0f64; INLINE_CAUSAL_DEPTHS]; INLINE];
-        let mut cal_heap: Vec<[f64; INLINE_CAUSAL_DEPTHS]> = Vec::new();
-        let cal_table: &mut [[f64; INLINE_CAUSAL_DEPTHS]] = if lane_count <= INLINE {
-            &mut cal_stack[..lane_count]
-        } else {
-            cal_heap.resize(lane_count, [1.0f64; INLINE_CAUSAL_DEPTHS]);
-            &mut cal_heap
-        };
+        let mut ceilings = vec![1usize; lane_count];
+        let mut prev_cal = vec![1.0f64; lane_count];
+        let mut v_cal = vec![1.0f64; lane_count];
+        let mut real_heap = vec![FrontierEntry::ZERO; lane_count];
+        let mut look_heap = vec![FrontierEntry::ZERO; lane_count];
+        let mut cal_table = vec![[1.0f64; INLINE_CAUSAL_DEPTHS]; lane_count];
 
         let mut real_len = 0usize;
         let mut total_ceiling = 0usize;
@@ -799,7 +1199,7 @@ impl SplitDepthController {
                 real_len += 1;
             }
         }
-        heap_build(real_heap, real_len);
+        heap_build(&mut real_heap, real_len);
 
         let mut p_real = lane_count;
         let mut expected_real = lane_count as f64;
@@ -835,12 +1235,12 @@ impl SplitDepthController {
                         prob: next_prob,
                         step_conf,
                     };
-                    heap_sift_down(real_heap, real_len, 0);
+                    heap_sift_down(&mut real_heap, real_len, 0);
                 } else {
                     real_len -= 1;
                     if real_len > 0 {
                         real_heap[0] = real_heap[real_len];
-                        heap_sift_down(real_heap, real_len, 0);
+                        heap_sift_down(&mut real_heap, real_len, 0);
                     }
                 }
             }
@@ -854,7 +1254,7 @@ impl SplitDepthController {
                 continue;
             }
 
-            v_cal.copy_from_slice(prev_cal);
+            v_cal.copy_from_slice(&prev_cal);
             let mut look_len = real_len;
             look_heap[..look_len].copy_from_slice(&real_heap[..look_len]);
 
@@ -897,12 +1297,12 @@ impl SplitDepthController {
                         prob: next_prob,
                         step_conf,
                     };
-                    heap_sift_down(look_heap, look_len, 0);
+                    heap_sift_down(&mut look_heap, look_len, 0);
                 } else {
                     look_len -= 1;
                     if look_len > 0 {
                         look_heap[0] = look_heap[look_len];
-                        heap_sift_down(look_heap, look_len, 0);
+                        heap_sift_down(&mut look_heap, look_len, 0);
                     }
                 }
 
@@ -982,17 +1382,8 @@ impl SplitDepthController {
         max_budget: usize,
     ) -> &'a SplitVerifyEntry {
         debug_assert!(!ladder.verifiers.is_empty());
-        let eligible: Vec<&SplitVerifyEntry> = ladder
-            .verifiers
-            .iter()
-            .filter(|entry| entry.packed_token_capacity <= max_budget)
-            .collect();
-        let mut candidates = if eligible.is_empty() {
-            vec![&ladder.verifiers[0]]
-        } else {
-            eligible
-        };
-        candidates.truncate(MAX_DP_EP_SPLIT_RUNGS);
+        let (cand_buf, cand_len) = collect_candidate_verifiers(&ladder.verifiers, 0, max_budget);
+        let candidates = &cand_buf[..cand_len];
         let live = lanes.len();
         if candidates.len() > 1 && live > 0 {
             let total_ceiling: usize = lanes
@@ -1030,7 +1421,7 @@ impl SplitDepthController {
                         ladder.batch_capacity,
                         ladder.token_capacity,
                         ladder.draft_tokens,
-                        &candidates,
+                        candidates,
                     );
                     let mut stalest_overall: Option<(usize, u64, usize, u8, u64)> = None;
                     let mut stalest_due: Option<(usize, u64, usize)> = None;
@@ -1107,17 +1498,8 @@ impl SplitDepthController {
         max_budget: usize,
     ) -> &'a SplitVerifyEntry {
         debug_assert!(!ladder.verifiers.is_empty());
-        let eligible: Vec<&SplitVerifyEntry> = ladder
-            .verifiers
-            .iter()
-            .filter(|entry| entry.packed_token_capacity <= max_budget)
-            .collect();
-        let mut candidates = if eligible.is_empty() {
-            vec![&ladder.verifiers[0]]
-        } else {
-            eligible
-        };
-        candidates.truncate(MAX_DP_EP_SPLIT_RUNGS);
+        let (cand_buf, cand_len) = collect_candidate_verifiers(&ladder.verifiers, 0, max_budget);
+        let candidates = &cand_buf[..cand_len];
         let live = lanes.len();
         if live == 0 || candidates.len() == 1 {
             return candidates[0];
@@ -1197,12 +1579,11 @@ impl SplitDepthController {
             eval_count += 1;
         }
         let rung_count = eval_count.min(MAX_DP_EP_SPLIT_RUNGS);
-        let packeds: Vec<usize> = candidates
-            .iter()
-            .take(rung_count)
-            .map(|c| c.packed_token_capacity)
-            .collect();
-        let (_, delta_e) = self.causal_rung_matrix(lanes, &packeds);
+        let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        for (idx, cand) in candidates.iter().enumerate().take(rung_count) {
+            packeds[idx] = cand.packed_token_capacity;
+        }
+        let (_, delta_e) = self.causal_rung_matrix(lanes, &packeds[..rung_count]);
         let lambda = self.lambda_for(
             ladder.is_narrow,
             ladder.batch_capacity,
@@ -1266,29 +1647,9 @@ impl SplitDepthController {
     ) -> &'a SplitVerifyEntry {
         debug_assert!(!ladder.verifiers.is_empty());
         let live = lanes.len();
-        let eligible: Vec<&SplitVerifyEntry> = ladder
-            .verifiers
-            .iter()
-            .filter(|entry| {
-                entry.packed_token_capacity >= live && entry.packed_token_capacity <= max_budget
-            })
-            .collect();
-        let mut candidates = if eligible.is_empty() {
-            let fallback: Vec<&SplitVerifyEntry> = ladder
-                .verifiers
-                .iter()
-                .filter(|entry| entry.packed_token_capacity <= max_budget)
-                .collect();
-            if fallback.is_empty() {
-                vec![&ladder.verifiers[0]]
-            } else {
-                fallback
-            }
-        } else {
-            eligible
-        };
-        candidates.truncate(MAX_DP_EP_SPLIT_RUNGS);
-        let rung_count = candidates.len();
+        let (cand_buf, rung_count) =
+            collect_candidate_verifiers(&ladder.verifiers, live, max_budget);
+        let candidates = &cand_buf[..rung_count];
         if live == 0 || rung_count == 1 {
             return candidates[0];
         }
@@ -1742,6 +2103,7 @@ impl SplitDepthController {
                     *slot_opt = Some(SlotCalibration {
                         generation: outcome.generation,
                         depths: vec![DecayedRatio::ZERO; verified],
+                        factors_inline: self.cached_pop_factors_inline,
                     });
                     slot_opt.as_mut().unwrap()
                 }
@@ -2029,6 +2391,11 @@ fn sorted_prefix_survivals(
 
 /// Number of packed verification rows demanded by a rank's active lanes under cold
 /// round-`t` confidence (base rows plus useful speculative prefixes above threshold).
+///
+/// Cumulative survival products are monotonically non-increasing along each lane, so
+/// counting entries `>= COLD_USEFUL_SURVIVAL_THRESHOLD` completes in a single
+/// zero-allocation `O(lanes * useful)` pass with early break instead of materializing
+/// and sorting all `lanes * draft_tokens` survival products.
 pub(crate) fn demanded_verify_tokens(
     confidence: &[Vec<f32>],
     lane_ceilings: &[usize],
@@ -2038,10 +2405,27 @@ pub(crate) fn demanded_verify_tokens(
     if live == 0 {
         return 0;
     }
-    let useful_drafts = sorted_prefix_survivals(confidence, lane_ceilings, draft_tokens)
-        .into_iter()
-        .take_while(|&p| p >= COLD_USEFUL_SURVIVAL_THRESHOLD)
-        .count();
+    let mut useful_drafts = 0usize;
+    for (row, &ceiling) in lane_ceilings.iter().enumerate() {
+        let max_drafts = ceiling.saturating_sub(1).min(draft_tokens);
+        let Some(conf_row) = confidence.get(row) else {
+            continue;
+        };
+        let mut cumulative = 1.0_f32;
+        for &raw in conf_row.iter().take(max_drafts) {
+            let p = if raw.is_finite() {
+                raw.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            cumulative *= p;
+            if cumulative >= COLD_USEFUL_SURVIVAL_THRESHOLD {
+                useful_drafts += 1;
+            } else {
+                break;
+            }
+        }
+    }
     live.saturating_add(useful_drafts)
 }
 
@@ -2388,12 +2772,52 @@ impl PackedGrammarScratch {
     where
         I: IntoIterator<Item = (usize, Option<&'a mut crate::grammar::RequestGrammar>)>,
     {
-        self.spans.clear();
-        if self.slot_to_job.len() < admissions.len() {
-            self.slot_to_job.resize(admissions.len(), None);
+        static AVAILABLE_PARALLELISM: OnceLock<usize> = OnceLock::new();
+
+        /// Guarantees every populated `slot_to_job` entry is reset to `None` on every exit
+        /// path (success, error, or panic), so unconstrained waves skip zero-filling the
+        /// entire slot table while keeping stale slot entries impossible.
+        struct SlotMapGuard<'s> {
+            slot_to_job: &'s mut Vec<Option<usize>>,
+            dirty_slots: Vec<usize>,
         }
-        self.slot_to_job.fill(None);
-        let mut job_meta: Vec<(usize, usize, usize, usize, &[i32], Option<&[i32]>)> = Vec::new();
+
+        impl<'s> SlotMapGuard<'s> {
+            fn new(slot_to_job: &'s mut Vec<Option<usize>>) -> Self {
+                debug_assert!(slot_to_job.iter().all(Option::is_none));
+                Self {
+                    slot_to_job,
+                    dirty_slots: Vec::new(),
+                }
+            }
+
+            fn set(&mut self, slot: usize, job_idx: usize) {
+                if slot >= self.slot_to_job.len() {
+                    self.slot_to_job.resize(slot + 1, None);
+                }
+                if self.slot_to_job[slot].is_none() {
+                    self.dirty_slots.push(slot);
+                }
+                self.slot_to_job[slot] = Some(job_idx);
+            }
+        }
+
+        impl Drop for SlotMapGuard<'_> {
+            fn drop(&mut self) {
+                for &slot in &self.dirty_slots {
+                    self.slot_to_job[slot] = None;
+                }
+            }
+        }
+
+        self.spans.clear();
+        let step_width = if step.token_capacity > 0 {
+            layout.width.min(step.token_capacity)
+        } else {
+            layout.width
+        };
+        let mut slot_guard = SlotMapGuard::new(&mut self.slot_to_job);
+        let mut job_meta: Vec<(usize, usize, usize, &[i32], Option<&[i32]>)> = Vec::new();
         let mut total_words = 0usize;
         for (row, lane) in step.lanes.iter().enumerate() {
             let slot = lane.request.slot as usize;
@@ -2411,7 +2835,7 @@ impl PackedGrammarScratch {
                     .as_slice(),
                 None => &[],
             };
-            let limit = lane.tokens.min(layout.width).max(1);
+            let limit = lane.tokens.min(step_width).max(1);
             let slice_words = limit
                 .checked_mul(layout.mask_words)
                 .ok_or("packed grammar mask row extent overflow")?;
@@ -2420,17 +2844,8 @@ impl PackedGrammarScratch {
                 .checked_add(slice_words)
                 .ok_or("packed grammar scratch extent overflow")?;
             let job_idx = job_meta.len();
-            if slot < self.slot_to_job.len() {
-                self.slot_to_job[slot] = Some(job_idx);
-            }
-            job_meta.push((
-                row,
-                slot,
-                offset,
-                limit,
-                draft_row,
-                Some(admission_mask),
-            ));
+            slot_guard.set(slot, job_idx);
+            job_meta.push((row, offset, limit, draft_row, Some(admission_mask)));
         }
         if job_meta.is_empty() {
             return Ok(());
@@ -2452,7 +2867,7 @@ impl PackedGrammarScratch {
 
         let mut jobs: Vec<Job<'a, '_>> = Vec::with_capacity(job_meta.len());
         let mut rest = &mut self.words[..total_words];
-        for &(row, _, offset, limit, draft_row, admission_mask) in &job_meta {
+        for &(row, offset, limit, draft_row, admission_mask) in &job_meta {
             let slice_words = limit * layout.mask_words;
             let (out, tail) = rest.split_at_mut(slice_words);
             rest = tail;
@@ -2468,15 +2883,11 @@ impl PackedGrammarScratch {
             });
         }
         for (slot, grammar) in grammars_by_slot {
-            if let Some(Some(job_idx)) = self.slot_to_job.get(slot).copied() {
+            if let Some(Some(job_idx)) = slot_guard.slot_to_job.get(slot).copied() {
                 jobs[job_idx].grammar = grammar;
             }
         }
-        for &(_, slot, _, _, _, _) in &job_meta {
-            if slot < self.slot_to_job.len() {
-                self.slot_to_job[slot] = None;
-            }
-        }
+        drop(slot_guard);
         if drafts.is_none()
             && jobs
                 .iter()
@@ -2486,9 +2897,12 @@ impl PackedGrammarScratch {
         }
 
         let workers = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
-            std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1)
+            let avail = *AVAILABLE_PARALLELISM.get_or_init(|| {
+                std::thread::available_parallelism()
+                    .map(std::num::NonZeroUsize::get)
+                    .unwrap_or(1)
+            });
+            avail
                 .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
                 .min(jobs.len() / 2)
         } else {
@@ -4665,7 +5079,7 @@ mod tests {
                 })
                 .collect();
             let via_dispatch = ctrl.causal_rung_matrix_with_floor(&lanes, &packeds, lane_count * 2);
-            let via_heap = ctrl.causal_rung_matrix_inline::<0>(&lanes, &packeds, lane_count * 2);
+            let via_heap = ctrl.causal_rung_matrix_general(&lanes, &packeds, lane_count * 2);
             assert_eq!(
                 via_dispatch.0.map(f64::to_bits),
                 via_heap.0.map(f64::to_bits),
@@ -4720,7 +5134,7 @@ mod tests {
                 })
                 .collect();
             let via_dispatch = ctrl.causal_rung_matrix_with_floor(&lanes, &packeds, lane_count * 2);
-            let via_heap = ctrl.causal_rung_matrix_inline::<0>(&lanes, &packeds, lane_count * 2);
+            let via_heap = ctrl.causal_rung_matrix_general(&lanes, &packeds, lane_count * 2);
             assert_eq!(
                 via_dispatch.0.map(f64::to_bits),
                 via_heap.0.map(f64::to_bits),
@@ -6401,6 +6815,462 @@ mod tests {
             assert!(
                 h_recovered.is_some_and(|w| w <= 61),
                 "[{label}] expected 1-wave recovery at wave 60 or 61, got {h_recovered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn causal_rung_matrix_winner_matches_general_binary_heap_bit_for_bit_d5_and_d7() {
+        let mut ctrl = SplitDepthController::default();
+
+        // Warm population, conditional transition bins, and per-slot calibration across
+        // alternating D=7 and D=5 rounds so both inline cached factors and cold population
+        // fallbacks are exercised.
+        let warm_conf7 = [0.91f32, 0.84, 0.76, 0.68, 0.58, 0.44, 0.30];
+        let warm_conf5 = [0.88f32, 0.79, 0.66, 0.52, 0.37];
+        for step in 0..12usize {
+            let mut outcomes = Vec::new();
+            for s in 0..32usize {
+                if step % 2 == 0 {
+                    outcomes.push(SplitLaneOutcome {
+                        slot: s * 3,
+                        generation: 10 + (s as i64 % 3),
+                        offered: 7,
+                        accepted: (s + step) % 8,
+                        confidence: &warm_conf7,
+                        survival: None,
+                    });
+                } else {
+                    outcomes.push(SplitLaneOutcome {
+                        slot: s * 3,
+                        generation: 10 + (s as i64 % 3),
+                        offered: 5,
+                        accepted: (s + step) % 6,
+                        confidence: &warm_conf5,
+                        survival: None,
+                    });
+                }
+            }
+            let (w, d, p) = if step % 2 == 0 {
+                (8, 7, 128)
+            } else {
+                (6, 5, 96)
+            };
+            ctrl.observe_round(false, 32, w, d, p, 45_000, true, 96, &outcomes);
+        }
+
+        let mut rng = 0x51a7_c0de_2026_1212u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+
+        for &draft_depth in &[5usize, 7usize] {
+            let max_w = draft_depth + 1;
+            for &lane_count in &[1usize, 2, 4, 8, 9, 16, 17, 32, 64, 128, 256, 512] {
+                let mut conf_rows: Vec<Vec<f32>> = Vec::with_capacity(lane_count);
+                let mut lanes: Vec<SplitLaneInput<'_>> = Vec::with_capacity(lane_count);
+                for _ in 0..lane_count {
+                    let mut row = Vec::with_capacity(draft_depth);
+                    for d in 0..draft_depth {
+                        let r = next_u64();
+                        let c = match r % 19 {
+                            0 => 0.0f32,
+                            1 => 1.0f32,
+                            2 => f32::NAN,
+                            // Deliberate exact ties across slots to verify tie-break parity.
+                            3..=5 => 0.75f32 - (d as f32) * 0.05,
+                            _ => ((r >> 16) % 1000) as f32 / 1000.0,
+                        };
+                        row.push(c);
+                    }
+                    conf_rows.push(row);
+                }
+                for (i, row) in conf_rows.iter().enumerate() {
+                    let ceiling = match i % 7 {
+                        0 => 1,
+                        1 => (max_w / 2).max(2),
+                        _ => max_w,
+                    };
+                    lanes.push(SplitLaneInput {
+                        slot: (lane_count - 1 - i) * 3,
+                        generation: 10 + (i as i64 % 4),
+                        ceiling,
+                        confidence: row.as_slice(),
+                    });
+                }
+                let packeds = [
+                    lane_count,
+                    lane_count + (lane_count / 2).max(1),
+                    lane_count * 2,
+                    lane_count * 3,
+                    lane_count * 4,
+                    lane_count * max_w,
+                ];
+                let min_floor = if lane_count >= 16 { lane_count + 1 } else { 0 };
+                let (got_exp, got_de) =
+                    ctrl.causal_rung_matrix_with_floor(&lanes, &packeds, min_floor);
+                let (ref_exp, ref_de) =
+                    ctrl.causal_rung_matrix_general(&lanes, &packeds, min_floor);
+                for r in 0..MAX_DP_EP_SPLIT_RUNGS {
+                    assert_eq!(
+                        got_exp[r].to_bits(),
+                        ref_exp[r].to_bits(),
+                        "D={draft_depth} lanes={lane_count} expected_at[{r}]: got={} ref={}",
+                        got_exp[r],
+                        ref_exp[r]
+                    );
+                }
+                for p in 0..MAX_DP_EP_SPLIT_PAIRS {
+                    assert_eq!(
+                        got_de[p].to_bits(),
+                        ref_de[p].to_bits(),
+                        "D={draft_depth} lanes={lane_count} delta_e[{p}]: got={} ref={}",
+                        got_de[p],
+                        ref_de[p]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn demanded_verify_tokens_matches_sorted_prefix_survivals_oracle_d5_and_d7() {
+        let mut rng = 0xfeed_face_cafe_beefu64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for &drafts in &[5usize, 7usize] {
+            for &lanes in &[0usize, 1, 4, 16, 64, 256, 512] {
+                let mut confidence = Vec::with_capacity(lanes);
+                let mut ceilings = Vec::with_capacity(lanes);
+                for i in 0..lanes {
+                    let mut row = Vec::with_capacity(drafts);
+                    for _ in 0..drafts {
+                        let r = next_u64();
+                        let v = match r % 23 {
+                            0 => f32::NAN,
+                            1 => f32::INFINITY,
+                            2 => -0.5,
+                            3 => 1.5,
+                            4 => 0.25,
+                            _ => ((r >> 12) % 1000) as f32 / 1000.0,
+                        };
+                        row.push(v);
+                    }
+                    confidence.push(row);
+                    ceilings.push(if i % 9 == 0 { 1 } else { 1 + (i % (drafts + 1)) });
+                }
+                let got = demanded_verify_tokens(&confidence, &ceilings, drafts);
+                let want = if lanes == 0 {
+                    0
+                } else {
+                    lanes
+                        + sorted_prefix_survivals(&confidence, &ceilings, drafts)
+                            .into_iter()
+                            .take_while(|&p| p >= COLD_USEFUL_SURVIVAL_THRESHOLD)
+                            .count()
+                };
+                assert_eq!(got, want, "drafts={drafts} lanes={lanes}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_catalog_and_packed_grammar_scratch_support_export2_d5_w6_and_mixed_width_1_6_8() {
+        use crate::model::CoreParameters;
+        use serde_json::json;
+
+        let make_graph =
+            |name: &str, handle: usize, width: usize, drafts: usize, packed: usize, conf: usize, mask: bool| {
+                GraphDescriptor {
+                    name: name.into(),
+                    kind: GraphKind::Speculative,
+                    sampling_mode: crate::execution::SamplingMode::General,
+                    confidence_width: conf,
+                    draft_tokens: drafts,
+                    handle,
+                    batch_capacity: 64,
+                    token_capacity: width,
+                    packed_token_capacity: packed,
+                    prefill_capacity: 0,
+                    estimated_duration_ns: 0,
+                    input_bindings: if mask {
+                        vec![InputBinding {
+                            buffer_name: "packed_grammar_mask".into(),
+                            host_offset: 0,
+                            nbytes: 64 * 8 * 4,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    tuned_bindings: Vec::new(),
+                }
+            };
+        let manifest = ExecutionManifest {
+            abi_version: crate::execution::ABI_VERSION,
+            context: 1,
+            device: 0,
+            max_active: 64,
+            completion_token_capacity: 8,
+            input_frame_bytes: 0,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            async_transfers: None,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "packed_grammar_drafts".into(),
+                    address: 0x1000,
+                    nbytes: 64 * 7 * 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![64, 7],
+                    strides: vec![7, 1],
+                },
+                BufferDescriptor {
+                    name: "packed_grammar_mask".into(),
+                    address: 0x2000,
+                    nbytes: 64 * 8 * 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![64, 8, 1],
+                    strides: vec![8, 1, 1],
+                },
+            ],
+            graphs: vec![
+                // Wide Export 2+ D=5 / W=6 ladder sharing width-8 packed grammar storage.
+                make_graph("packed-proposal64x6-drafts5", 1, 6, 5, 64, 5, false),
+                make_graph("packed-verify64x6-drafts5-tokens128", 2, 6, 5, 128, 0, true),
+                make_graph("packed-verify64x6-drafts5-tokens256", 3, 6, 5, 256, 0, true),
+                make_graph("packed-verify64x6-drafts5-tokens384", 4, 6, 5, 384, 0, true),
+                // Narrow D=7 / W=8 ladder in the same dual-catalog manifest.
+                make_graph("narrow-packed-proposal64x8-drafts7", 5, 8, 7, 64, 7, false),
+                make_graph("narrow-packed-verify64x8-drafts7-tokens256", 6, 8, 7, 256, 0, true),
+            ],
+            tuning_graphs: Vec::new(),
+            peer_copy_graphs: Vec::new(),
+            engram: None,
+            offload: None,
+            cache: None,
+            collectives: None,
+            persistent_workers: Vec::new(),
+        };
+        let catalog = SplitCatalog::from_manifest(&manifest);
+        let wide_d5 = catalog
+            .ladder(false, 64, 6, 5)
+            .expect("wide D=5/W=6 split ladder must register");
+        assert_eq!(wide_d5.verifiers.len(), 3);
+        let narrow_d7 = catalog
+            .ladder(true, 64, 8, 7)
+            .expect("narrow D=7/W=8 split ladder must register alongside wide D=5/W=6");
+        assert_eq!(narrow_d7.verifiers.len(), 1);
+        let shapes = catalog.packed_grammar_shapes();
+        assert!(shapes.contains(&(64, 5, 6, 128, 6)));
+        assert!(shapes.contains(&(64, 5, 6, 256, 6)));
+        assert!(shapes.contains(&(64, 5, 6, 384, 6)));
+        assert!(shapes.contains(&(64, 7, 8, 256, 8)));
+
+        // Verify PackedGrammarScratch clamps a wide W=6/D=5 step to 6 positions even when
+        // sharing a width-8 PackedGrammarLayout, and keeps slot_to_job clean on unconstrained waves.
+        let tok = crate::grammar::GrammarCompiler::new(
+            &tokenizers::Tokenizer::from_bytes(
+                json!({
+                    "version": "1.0",
+                    "model": {
+                        "type": "BPE",
+                        "vocab": { "a": 0, "<eos>": 1 },
+                        "merges": []
+                    },
+                    "added_tokens": [
+                        { "id": 1, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+                    ],
+                    "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false }
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap(),
+            32,
+            &[1],
+            &[],
+        )
+        .unwrap();
+        let mut grammar = tok.compile_lark("start: \"a\"+").unwrap();
+        let layout = catalog.packed_grammar_layout().unwrap();
+        let admissions = vec![
+            Some(Admission {
+                handle: RequestHandle { slot: 0, generation: 1 },
+                sampling: SamplingParameters::default(),
+                core_parameters: CoreParameters::default(),
+                max_new_tokens: 32,
+                prompt: vec![0],
+                data: PromptData::default(),
+                grammar: AdmissionGrammar::Masked(grammar.mask().to_vec()),
+                ignore_eos: false,
+                prompt_logprobs: false,
+            }),
+            Some(Admission {
+                handle: RequestHandle { slot: 1, generation: 1 },
+                sampling: SamplingParameters::default(),
+                core_parameters: CoreParameters::default(),
+                max_new_tokens: 32,
+                prompt: vec![0],
+                data: PromptData::default(),
+                grammar: AdmissionGrammar::Disabled,
+                ignore_eos: false,
+                prompt_logprobs: false,
+            }),
+        ];
+        let step_d5 = ScheduledStep {
+            kind: GraphKind::Speculative,
+            batch_capacity: 64,
+            token_capacity: 6,
+            draft_tokens: 5,
+            packed_token_capacity: 128,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position: 1,
+                // Deliberately pass 8 > step.token_capacity (6) to verify clamping to step width.
+                tokens: 8,
+            }],
+            requires_feedback: true,
+        };
+        let drafts = vec![vec![0i32; 7]];
+        let mut scratch = PackedGrammarScratch::default();
+        scratch
+            .build_active(layout, &step_d5, &drafts, &admissions, [(0, Some(&mut grammar))])
+            .unwrap();
+        let rows = scratch.borrow_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].mask.len(),
+            6 * layout.mask_words,
+            "W=6/D=5 step must clamp active grammar positions to step.token_capacity=6"
+        );
+        // Unconstrained wave leaves slot_to_job untouched and returns empty rows.
+        let step_unconstrained = ScheduledStep {
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 1, generation: 1 },
+                start_position: 1,
+                tokens: 6,
+            }],
+            ..step_d5
+        };
+        scratch
+            .build_active_with_optional_drafts(
+                layout,
+                &step_unconstrained,
+                None,
+                &admissions,
+                std::iter::empty(),
+            )
+            .unwrap();
+        assert!(scratch.borrow_rows().is_empty());
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark; run with --release -- --ignored --nocapture"]
+    fn split_speculative_winner_tree_and_demand_offcard_ab_c16_to_c2048() {
+        let mut ctrl = SplitDepthController::default();
+        let warm_conf7 = [0.90f32, 0.84, 0.76, 0.68, 0.56, 0.44, 0.31];
+        let warm_outcomes: Vec<SplitLaneOutcome<'_>> = (0..64usize)
+            .map(|s| SplitLaneOutcome {
+                slot: s,
+                generation: 1,
+                offered: 7,
+                accepted: 2 + (s % 6),
+                confidence: &warm_conf7,
+                survival: None,
+            })
+            .collect();
+        for _ in 0..8 {
+            ctrl.observe_round(false, 64, 8, 7, 256, 55_000, true, 220, &warm_outcomes);
+        }
+
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+
+        for &(label, batch, d, packeds) in &[
+            ("C16-b4-D7", 4usize, 7usize, [4usize, 8, 12, 16, 24, 32]),
+            ("C64-b16-D7", 16, 7, [16, 32, 48, 64, 96, 128]),
+            ("C256-b64-D7", 64, 7, [64, 128, 192, 256, 384, 512]),
+            ("C512-b128-D7", 128, 7, [128, 256, 384, 512, 768, 1024]),
+            ("C1024-b256-D7", 256, 7, [256, 512, 768, 1024, 1536, 2048]),
+            ("C2048-b512-D7", 512, 7, [512, 768, 1024, 1536, 2048, 3072]),
+            ("C1024-b256-D5", 256, 5, [256, 512, 768, 1024, 1280, 1536]),
+            ("C2048-b512-D5", 512, 5, [512, 768, 1024, 1536, 2048, 3072]),
+        ] {
+            let conf_rows: Vec<Vec<f32>> = (0..batch)
+                .map(|_| {
+                    (0..d)
+                        .map(|k| {
+                            let jitter = ((next_u64() >> 16) % 250) as f32 / 1000.0;
+                            (0.92 - 0.08 * k as f32 - jitter).clamp(0.05, 0.99)
+                        })
+                        .collect()
+                })
+                .collect();
+            let lanes: Vec<SplitLaneInput<'_>> = conf_rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| SplitLaneInput {
+                    slot: i,
+                    generation: 1,
+                    ceiling: d + 1,
+                    confidence: row.as_slice(),
+                })
+                .collect();
+            let ceilings = vec![d + 1; batch];
+            let iters = if batch >= 256 { 150usize } else { 500usize };
+
+            // Warmup & bit-exact check
+            let r_base = ctrl.causal_rung_matrix_general(&lanes, &packeds, batch * 2);
+            let r_win = ctrl.causal_rung_matrix_with_floor(&lanes, &packeds, batch * 2);
+            assert_eq!(r_base.0.map(f64::to_bits), r_win.0.map(f64::to_bits));
+            assert_eq!(r_base.1.map(f64::to_bits), r_win.1.map(f64::to_bits));
+
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(ctrl.causal_rung_matrix_general(&lanes, &packeds, batch * 2));
+            }
+            let base_us = t0.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(ctrl.causal_rung_matrix_with_floor(&lanes, &packeds, batch * 2));
+            }
+            let win_us = t1.elapsed().as_nanos() as f64 / (iters as f64 * 1_000.0);
+
+            let demand_iters = 2_000usize;
+            let td0 = std::time::Instant::now();
+            for _ in 0..demand_iters {
+                let useful = sorted_prefix_survivals(&conf_rows, &ceilings, d)
+                    .into_iter()
+                    .take_while(|&p| p >= COLD_USEFUL_SURVIVAL_THRESHOLD)
+                    .count();
+                std::hint::black_box(batch + useful);
+            }
+            let demand_base_ns = td0.elapsed().as_nanos() as f64 / demand_iters as f64;
+
+            let td1 = std::time::Instant::now();
+            for _ in 0..demand_iters {
+                std::hint::black_box(demanded_verify_tokens(&conf_rows, &ceilings, d));
+            }
+            let demand_new_ns = td1.elapsed().as_nanos() as f64 / demand_iters as f64;
+
+            eprintln!(
+                "Flare SplitSpec A/B [{label}]: causal_rung_matrix={base_us:.2}->{win_us:.2} us ({:.2}x), demanded_verify_tokens={demand_base_ns:.0}->{demand_new_ns:.0} ns ({:.2}x)",
+                base_us / win_us.max(0.001),
+                demand_base_ns / demand_new_ns.max(1.0)
             );
         }
     }
