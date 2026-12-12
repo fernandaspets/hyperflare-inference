@@ -634,6 +634,10 @@ impl DpEpFleetMetrics {
 
     pub fn update_store_stats(&self, rank: usize, stats: flare_selene::StoreStats) {
         if self.shared_host_store {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = state.store_stats.first_mut() {
+                *slot = Some(stats);
+            }
             self.metrics.store(stats);
             return;
         }
@@ -971,6 +975,14 @@ struct DualIngressInner {
     queue: VecDeque<Vec<Incoming>>,
     narrow_batches: Vec<VecDeque<Incoming>>,
     wide_queues: Vec<VecDeque<Incoming>>,
+    narrow_pending_host_hit: Option<flare_selene::HostHit>,
+    narrow_agreed_host_hits: Vec<Option<flare_selene::HostHit>>,
+    /// In-flight Narrow lockstep host-KV restores: `key -> per-rank completion`
+    /// (`None` = DMA still in flight, `Some(ok)` = `StoreEvent::Fetched` received).
+    narrow_fetches: std::collections::HashMap<flare_selene::PrefixKey, Vec<Option<bool>>>,
+    /// Per-rank completed Narrow fetches latched inside `decide_narrow_leader`
+    /// for lockstep application across all `W` ranks.
+    latched_narrow_fetches: Vec<Vec<(flare_selene::PrefixKey, bool)>>,
 }
 
 /// Bounded, closable fleet ingress gate for dual-catalog DP-EP deployments.
@@ -985,6 +997,7 @@ pub(super) struct DualModeIngress {
     router: Arc<DpRouter>,
     world_size: usize,
     max_queue: usize,
+    shared_host_store: bool,
     /// Mirror of `inner.queue.len()` updated under `self.inner` so steady-Wide ranks skip
     /// acquiring `self.inner` when no new requests are queued.
     pending_queue_len: CachePadded<AtomicUsize>,
@@ -994,11 +1007,22 @@ pub(super) struct DualModeIngress {
 }
 
 impl DualModeIngress {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(router: Arc<DpRouter>, world_size: usize, max_queue: usize) -> Self {
+        Self::new_with_shared_host_store(router, world_size, max_queue, false)
+    }
+
+    pub(super) fn new_with_shared_host_store(
+        router: Arc<DpRouter>,
+        world_size: usize,
+        max_queue: usize,
+        shared_host_store: bool,
+    ) -> Self {
         Self {
             router,
             world_size,
             max_queue: max_queue.max(1),
+            shared_host_store,
             pending_queue_len: CachePadded::new(AtomicUsize::new(0)),
             wide_queue_lens: (0..world_size)
                 .map(|_| CachePadded::new(AtomicUsize::new(0)))
@@ -1010,7 +1034,140 @@ impl DualModeIngress {
                 queue: VecDeque::new(),
                 narrow_batches: (0..world_size).map(|_| VecDeque::new()).collect(),
                 wide_queues: (0..world_size).map(|_| VecDeque::new()).collect(),
+                narrow_pending_host_hit: None,
+                narrow_agreed_host_hits: vec![None; world_size],
+                narrow_fetches: std::collections::HashMap::new(),
+                latched_narrow_fetches: (0..world_size).map(|_| Vec::new()).collect(),
             }),
+        }
+    }
+
+    pub(super) fn shared_host_store(&self) -> bool {
+        self.shared_host_store
+    }
+
+    pub(super) fn world_size(&self) -> usize {
+        self.world_size
+    }
+
+    /// Broadcasts Rank 0's selected shared host-store hit to all `W` ranks in
+    /// lockstep using a single abort-aware coordinator barrier.
+    pub(super) fn agree_narrow_host_hit(
+        &self,
+        rank: usize,
+        coordinator: &DpEpCoordinator,
+        rank0_hit: Option<flare_selene::HostHit>,
+    ) -> Result<Option<flare_selene::HostHit>> {
+        if rank == 0 {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.narrow_pending_host_hit = rank0_hit;
+        }
+        coordinator.startup_barrier_with_release(rank, || {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let chosen = inner.narrow_pending_host_hit.take();
+            for slot in &mut inner.narrow_agreed_host_hits {
+                *slot = chosen.clone();
+            }
+        })?;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(inner
+            .narrow_agreed_host_hits
+            .get_mut(rank)
+            .and_then(Option::take))
+    }
+
+    /// Registers a Narrow lockstep host-KV fetch before any rank submits `store.fetch`.
+    pub(super) fn register_narrow_fetch(&self, key: flare_selene::PrefixKey) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .narrow_fetches
+            .entry(key)
+            .or_insert_with(|| vec![None; self.world_size]);
+    }
+
+    /// Records `rank`'s `StoreEvent::Fetched` outcome if `key` belongs to an
+    /// active Narrow lockstep restore. Returns `(was_tracked, all_ranks_done)`.
+    pub(super) fn record_narrow_fetch_done_if_tracked(
+        &self,
+        rank: usize,
+        key: flare_selene::PrefixKey,
+        ok: bool,
+    ) -> (bool, bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ranks) = inner.narrow_fetches.get_mut(&key) else {
+            return (false, false);
+        };
+        if let Some(slot) = ranks.get_mut(rank) {
+            *slot = Some(ok);
+        }
+        let all_done = ranks.iter().all(Option::is_some);
+        (true, all_done)
+    }
+
+    fn latch_completed_narrow_fetches(inner: &mut DualIngressInner, world_size: usize) {
+        let ready: Vec<flare_selene::PrefixKey> = inner
+            .narrow_fetches
+            .iter()
+            .filter(|(_, ranks)| ranks.iter().all(Option::is_some))
+            .map(|(&key, _)| key)
+            .collect();
+        for key in ready {
+            if let Some(ranks) = inner.narrow_fetches.remove(&key) {
+                let all_ok = ranks.iter().all(|r| *r == Some(true));
+                for r in 0..world_size {
+                    inner.latched_narrow_fetches[r].push((key, all_ok));
+                }
+            }
+        }
+    }
+
+    fn drain_all_narrow_fetches_for_wide(inner: &mut DualIngressInner, world_size: usize) {
+        for (key, ranks) in inner.narrow_fetches.drain() {
+            for r in 0..world_size {
+                if let Some(ok) = ranks.get(r).copied().flatten() {
+                    inner.latched_narrow_fetches[r].push((key, ok));
+                }
+            }
+        }
+    }
+
+    pub(super) fn take_latched_narrow_fetches(
+        &self,
+        rank: usize,
+    ) -> Vec<(flare_selene::PrefixKey, bool)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .latched_narrow_fetches
+            .get_mut(rank)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Drains any already-received per-rank Narrow `Fetched` events during an
+    /// admission-triggered `Narrow -> Wide` escalation.
+    pub(super) fn drain_rank_narrow_fetches_for_wide(
+        &self,
+        rank: usize,
+    ) -> Vec<(flare_selene::PrefixKey, bool)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = inner
+            .latched_narrow_fetches
+            .get_mut(rank)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for (&key, ranks) in inner.narrow_fetches.iter_mut() {
+            if let Some(ok) = ranks.get_mut(rank).and_then(Option::take) {
+                out.push((key, ok));
+            }
+        }
+        out
+    }
+
+    pub(super) fn clear_narrow_fetches(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.narrow_fetches.clear();
+        for q in &mut inner.latched_narrow_fetches {
+            q.clear();
         }
     }
 
@@ -1203,6 +1360,7 @@ impl DualModeIngress {
         rank0_step: NarrowStep,
     ) -> NarrowCycleDecision {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::latch_completed_narrow_fetches(&mut inner, self.world_size);
         Self::purge_cancelled(&mut inner);
         self.publish_queue_len(&inner);
         let queued = inner.queued_items;
@@ -1211,6 +1369,7 @@ impl DualModeIngress {
             || surviving.heavy_prefill_burst
             || surviving.total().saturating_add(queued) > narrow_lanes
         {
+            Self::drain_all_narrow_fetches_for_wide(&mut inner, self.world_size);
             self.route_queue_to_wide(&mut inner);
             return NarrowCycleDecision::TransitionToWide { cancels };
         }
@@ -1530,6 +1689,10 @@ fn finish_narrow_escalation_to_wide(
     dual.requeue_wide_from_narrow(owned_remaining);
 
     let local_handoff: Result<()> = (|| {
+        let partial_fetches = dual.drain_rank_narrow_fetches_for_wide(rank);
+        if !partial_fetches.is_empty() {
+            let _ = worker.apply_narrow_fetched_completions(&partial_fetches)?;
+        }
         worker.drop_shadow_replica_slots()?;
         dual.record_wide_owner_prefixes(rank, worker);
         fleet_metrics.update_worker(rank, worker, true);
@@ -1538,6 +1701,9 @@ fn finish_narrow_escalation_to_wide(
         Ok(())
     })();
     coordinator.agree_narrow_to_wide(rank, local_handoff)?;
+    if rank == 0 {
+        dual.clear_narrow_fetches();
+    }
 
     *prefill_wait_waves = 0;
     *decode_wait_waves = 0;
@@ -1628,9 +1794,19 @@ pub(super) unsafe fn start_dp_ep_runtime(
         config.limits.max_active,
         wide_decode_buckets,
     ));
+    let shared_host_store = manifests
+        .first()
+        .and_then(|m| m.offload.as_ref())
+        .is_some_and(|b| b.is_data_parallel_shared());
     let dual_queue_cap = queue_capacity.saturating_add(fleet_slots);
-    let dual_ingress =
-        dual_catalog.then(|| Arc::new(DualModeIngress::new(router.clone(), world_size, dual_queue_cap)));
+    let dual_ingress = dual_catalog.then(|| {
+        Arc::new(DualModeIngress::new_with_shared_host_store(
+            router.clone(),
+            world_size,
+            dual_queue_cap,
+            shared_host_store,
+        ))
+    });
     let fleet_pages = config
         .limits
         .pages
@@ -1653,10 +1829,6 @@ pub(super) unsafe fn start_dp_ep_runtime(
     metrics.async_transfer_health = async_transfer_health;
     let metrics = Arc::new(metrics);
     metrics.scheduler_trace.configure(&manifests[0].graphs);
-    let shared_host_store = manifests
-        .first()
-        .and_then(|m| m.offload.as_ref())
-        .is_some_and(|b| b.is_data_parallel_shared());
     let fleet_metrics = Arc::new(DpEpFleetMetrics::new_with_shared_store(
         metrics.clone(),
         world_size,
@@ -2419,6 +2591,33 @@ fn service_dp_ep_store<B: RankBackend>(
     Ok(progress)
 }
 
+/// Services a shared DP-EP host prefix store during Narrow mode: polls completions
+/// (deferring tracked Narrow lockstep `Fetched` events to `dual`'s cycle latch),
+/// forwards eviction/reuse notices, and publishes Narrow checkpoints solely from
+/// Rank 0 to avoid `W`-way duplicate D2H copies.
+fn service_narrow_dp_ep_store<B: RankBackend>(
+    rank: usize,
+    worker: &mut Worker<'_>,
+    backend: &B,
+    coordinator: &DpEpCoordinator,
+    fleet_metrics: &DpEpFleetMetrics,
+    dual: &DualModeIngress,
+) -> Result<bool> {
+    let (progress, stats) = worker.service_narrow_store_for_dp_ep(rank, dual)?;
+    if let Some(stats) = stats {
+        fleet_metrics.update_store_stats(rank, stats);
+    }
+    fleet_metrics.update_offload_urgent(
+        rank,
+        worker.wants_offload_background_urgent(),
+        backend.copy_gate(),
+    );
+    if progress {
+        coordinator.wake_all();
+    }
+    Ok(progress)
+}
+
 /// Executes one DP-EP rank's serving loop with optional steady-state unmasked Wide
 /// split-speculative stream chaining.
 pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
@@ -2455,6 +2654,16 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
             if drain_narrow_local_snapshots_and_publish(rank, worker, backend, coordinator, dual)? {
                 narrow_want_retry_deferred = true;
                 fleet_metrics.update_worker(rank, worker, true);
+            }
+            if dual.shared_host_store() {
+                let _ = service_narrow_dp_ep_store(
+                    rank,
+                    worker,
+                    backend,
+                    coordinator,
+                    fleet_metrics,
+                    dual,
+                )?;
             }
             let local_pressure = worker.scheduler.inspect_reservation_pressure()?;
             let pressure = NarrowReservationPressure {
@@ -2516,6 +2725,20 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                     )
                 },
             )?;
+            if matches!(decision, NarrowCycleDecision::Stop) {
+                return Ok(());
+            }
+            let latched_fetches = dual.take_latched_narrow_fetches(rank);
+            let applied_fetches = if !latched_fetches.is_empty() {
+                let changed = worker.apply_narrow_fetched_completions(&latched_fetches)?;
+                if changed {
+                    narrow_want_retry_deferred = true;
+                    fleet_metrics.update_worker(rank, worker, true);
+                }
+                changed
+            } else {
+                false
+            };
             match decision {
                 NarrowCycleDecision::Stop => return Ok(()),
                 NarrowCycleDecision::TransitionToWide { cancels } => {
@@ -2569,7 +2792,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                     }
                     // Bounded pass-once FIFO retry executed unanimously by every rank so local
                     // snapshot drain or publication differences cannot split barrier participation.
-                    match worker.retry_narrow_deferred_once(rank, coordinator, fleet_metrics)? {
+                    match worker.retry_narrow_deferred_once(rank, coordinator, fleet_metrics, dual)? {
                         super::NarrowRetryOutcome::Completed {
                             hit_capacity,
                             has_blocked_prefix,
@@ -2611,7 +2834,7 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                             worker.pending.push_back(incoming);
                             continue;
                         }
-                        match worker.admit_narrow_item(rank, incoming, None, coordinator)? {
+                        match worker.admit_narrow_item(rank, incoming, None, coordinator, Some(dual))? {
                             NarrowAdmitOutcome::Admitted { owned_cache_delta } => {
                                 fleet_metrics.record_owned_cache(owned_cache_delta);
                             }
@@ -2673,10 +2896,27 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                     }
                     match step {
                         NarrowStep::Idle => {
+                            if applied_fetches {
+                                continue;
+                            }
                             let completely_idle = worker.active_count() == 0
                                 && worker.parked.is_empty()
                                 && worker.pending.is_empty();
-                            if completely_idle {
+                            if dual.shared_host_store() {
+                                if completely_idle {
+                                    worker.scheduler.assert_idle()?;
+                                }
+                                if service_narrow_dp_ep_store(
+                                    rank,
+                                    worker,
+                                    backend,
+                                    coordinator,
+                                    fleet_metrics,
+                                    dual,
+                                )? {
+                                    continue;
+                                }
+                            } else if completely_idle {
                                 worker.scheduler.assert_idle()?;
                                 let _ = service_dp_ep_store(
                                     rank,
@@ -2723,7 +2963,18 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
                                 coordinator,
                                 dual,
                             )?;
-                            worker.drain_narrow_store_notices();
+                            if dual.shared_host_store() {
+                                let _ = service_narrow_dp_ep_store(
+                                    rank,
+                                    worker,
+                                    backend,
+                                    coordinator,
+                                    fleet_metrics,
+                                    dual,
+                                )?;
+                            } else {
+                                worker.drain_narrow_store_notices();
+                            }
                             if progressed || worker.active_count() < active_count {
                                 narrow_want_retry_deferred = true;
                             }
@@ -15253,7 +15504,7 @@ mod tests {
                     configure_dual_rank_scheduler(&cfg, &mf, PolicyConfig::default()).unwrap();
                 let mut worker = new_dp_ep_worker(&cfg, &fe, &stop, &m, sched, rx, 8);
                 worker.dual_catalog = dual_cat;
-                worker.admit_narrow_item(rank, inc, None, &c).unwrap()
+                worker.admit_narrow_item(rank, inc, None, &c, None).unwrap()
             }));
         }
         for h in handles {
@@ -16642,7 +16893,7 @@ mod tests {
                 assert_eq!(probe.resident_tokens(), 70, "rank {rank} resident mismatch");
 
                 b.wait();
-                let outcome = worker.admit_narrow_item(rank, inc, None, &c).unwrap();
+                let outcome = worker.admit_narrow_item(rank, inc, None, &c, None).unwrap();
                 let (slot, phase, consumed) = {
                     let active = worker
                         .active
@@ -21648,5 +21899,650 @@ mod tests {
             }
         });
         assert!(shared_closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dp_ep_narrow_mode_publishes_on_rank0_only_and_restores_across_all_ranks_in_parallel() {
+        use flare_selene::{
+            History, HostHit, HostStore, InboundTicket, PrefixKey, PublishedCheckpoint, StoreEvent,
+            StoreOutcome, StoreStats, Tier,
+            index::Match,
+        };
+
+        struct NarrowMockSharedStore {
+            page_tokens: u64,
+            saved: std::collections::HashMap<PrefixKey, usize>,
+            events: Vec<(Option<usize>, StoreEvent)>,
+            stats: StoreStats,
+            active_rank: Option<usize>,
+            store_ranks: Arc<Mutex<Vec<Option<usize>>>>,
+            fetch_ranks: Arc<Mutex<Vec<Option<usize>>>>,
+            closed: Arc<AtomicBool>,
+        }
+        impl HostStore for NarrowMockSharedStore {
+            fn set_target_rank(&mut self, rank: Option<usize>) {
+                self.active_rank = rank;
+            }
+            fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
+                self.stats.lookups += 1;
+                let mut best: Option<(PrefixKey, usize)> = None;
+                for (&key, &pages) in &self.saved {
+                    if key.consumed_tokens > resident
+                        && key.consumed_tokens < before
+                        && history.key_at(key.consumed_tokens) == Some(key)
+                        && best.is_none_or(|(b, _)| key.consumed_tokens > b.consumed_tokens)
+                    {
+                        best = Some((key, pages));
+                    }
+                }
+                let (key, _total_pages) = best?;
+                self.stats.hits += 1;
+                let pages = ((key.consumed_tokens / self.page_tokens)
+                    - (resident / self.page_tokens)) as usize;
+                let bytes = (pages as u64) * 4096 + 4096;
+                Some(HostHit {
+                    key,
+                    consumed_tokens: key.consumed_tokens,
+                    resident_tokens: resident,
+                    pages,
+                    bytes,
+                    tier: Tier::Dram,
+                    pooled: false,
+                    estimated_seconds: 1e-6,
+                    chain: Match {
+                        key,
+                        consumed_tokens: key.consumed_tokens,
+                        resident_tokens: resident,
+                        pages,
+                        nodes: vec![key],
+                        skip_pages: 0,
+                    },
+                })
+            }
+            fn store(&mut self, checkpoint: &PublishedCheckpoint) -> flare_selene::Result<StoreOutcome> {
+                self.store_ranks.lock().unwrap().push(self.active_rank);
+                if self.saved.contains_key(&checkpoint.key) {
+                    return Ok(StoreOutcome::Present);
+                }
+                let pages = checkpoint.chain_pages.len();
+                self.saved.insert(checkpoint.key, pages);
+                self.stats.stored += 1;
+                self.stats.memory_records = self.saved.len();
+                self.stats.progress += 1;
+                self.events.push((
+                    None,
+                    StoreEvent::Stored {
+                        checkpoint: checkpoint.id,
+                        key: checkpoint.key,
+                        result: Ok((pages as u64) * 4096),
+                    },
+                ));
+                Ok(StoreOutcome::Queued)
+            }
+            fn can_fetch(&self, _hit: &HostHit) -> bool {
+                true
+            }
+            fn fetch(&mut self, hit: HostHit, _ticket: InboundTicket) -> flare_selene::Result<()> {
+                let target = self.active_rank;
+                self.fetch_ranks.lock().unwrap().push(target);
+                self.stats.fetched += 1;
+                self.stats.restores_by_tier[1] += 1;
+                self.stats.bytes_in += hit.bytes;
+                self.stats.progress += 1;
+                self.events.push((
+                    target,
+                    StoreEvent::Fetched {
+                        key: hit.key,
+                        result: Ok(hit.bytes),
+                    },
+                ));
+                Ok(())
+            }
+            fn poll(&mut self, events: &mut Vec<StoreEvent>) -> flare_selene::Result<()> {
+                events.extend(self.events.drain(..).map(|(_, ev)| ev));
+                Ok(())
+            }
+            fn poll_with_ranks(
+                &mut self,
+                events: &mut Vec<(Option<usize>, StoreEvent)>,
+            ) -> flare_selene::Result<()> {
+                events.extend(self.events.drain(..));
+                Ok(())
+            }
+            fn stats(&self) -> StoreStats {
+                self.stats
+            }
+            fn close(&mut self) -> flare_selene::Result<()> {
+                self.closed.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+        let world_size = 4usize;
+        config.limits.pages = 16;
+        config.limits.snapshots = 1;
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+        let router = Arc::new(DpRouter::new(world_size, config.limits.max_active));
+        let dual_ingress = Arc::new(DualModeIngress::new_with_shared_host_store(
+            router.clone(),
+            world_size,
+            64,
+            true,
+        ));
+        let fabric = Arc::new(MockEpFabric::new(world_size, 1024));
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * world_size as u32,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new_with_shared_store(
+            metrics.clone(),
+            world_size,
+            true,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let store_ranks = Arc::new(Mutex::new(Vec::new()));
+        let fetch_ranks = Arc::new(Mutex::new(Vec::new()));
+        let shared_closed = Arc::new(AtomicBool::new(false));
+        let shared_handles = flare_selene::offload::share_across_dp_ep_ranks(
+            Box::new(NarrowMockSharedStore {
+                page_tokens: config.contract.cache.page_tokens as u64,
+                saved: std::collections::HashMap::new(),
+                events: Vec::new(),
+                stats: StoreStats::default(),
+                active_rank: None,
+                store_ranks: store_ranks.clone(),
+                fetch_ranks: fetch_ranks.clone(),
+                closed: shared_closed.clone(),
+            }),
+            world_size,
+        )
+        .unwrap();
+
+        struct StopGuard<'a> {
+            stop: &'a AtomicBool,
+            coord: &'a DpEpCoordinator,
+        }
+        impl Drop for StopGuard<'_> {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                self.coord.wake_all();
+            }
+        }
+
+        thread::scope(|scope| {
+            let _stop_guard = StopGuard {
+                stop: &stop,
+                coord: &coordinator,
+            };
+            let mut threads = Vec::new();
+            let mut txs = Vec::new();
+            for (rank, store_handle) in shared_handles.into_iter().enumerate() {
+                let cfg = &config;
+                let man = manifest.clone();
+                let fe = &frontend;
+                let st = &stop;
+                let met = &metrics;
+                let fmet = &fleet_metrics;
+                let coord = &coordinator;
+                let dual = &dual_ingress;
+                let fab = fabric.clone();
+                let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+                txs.push(tx);
+                threads.push(scope.spawn(move || {
+                    let (scheduler, dual_catalog_state) =
+                        configure_dual_rank_scheduler(cfg, &man, PolicyConfig::default()).unwrap();
+                    let mut worker = new_dp_ep_worker(cfg, fe, st, met, scheduler, rx, 16);
+                    worker.inputs = Some(crate::model::Inputs::new(cfg, &man).unwrap());
+                    worker.dual_catalog = dual_catalog_state;
+                    worker.attach_store(Some(Box::new(store_handle)));
+                    fmet.update_worker(rank, &worker, coord.mode() == ExecutionMode::Narrow);
+                    let mut backend = MockRankBackend::new(rank, man, cfg, fab, Vec::new());
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_dp_ep_rank_with_ingress(
+                            rank,
+                            &mut worker,
+                            &mut backend,
+                            coord,
+                            fmet,
+                            Some(dual),
+                        )
+                    }));
+                    let run_res = match res {
+                        Ok(r) => r,
+                        Err(payload) => {
+                            coord.abort(Error::execution(
+                                ExecutionError::Worker,
+                                format!("narrow rank {rank} test thread panicked"),
+                            ));
+                            std::panic::resume_unwind(payload);
+                        }
+                    };
+                    if let Err(err) = run_res {
+                        coord.abort(err.clone());
+                        panic!("narrow rank {rank} worker failed: {err}");
+                    }
+                    let mut shutdown = Shutdown {
+                        drained: true,
+                        error: None,
+                    };
+                    worker.close_store(&mut shutdown);
+                    assert!(shutdown.drained);
+                }));
+            }
+
+            let send_narrow = |tokens: Vec<u32>| -> u64 {
+                let prompt = plain_prompt(tokens, 2, None);
+                let (mut inc, mut handle) = make_dual_incoming(prompt, metrics.clone());
+                inc.host_lookup = true;
+                dual_ingress.try_enqueue(vec![inc]).unwrap();
+                coordinator.wake_all();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    match handle.events.try_recv() {
+                        Ok(crate::server::GenerationEvent::Finished {
+                            reused_prompt_tokens,
+                            ..
+                        }) => {
+                            return reused_prompt_tokens;
+                        }
+                        Ok(crate::server::GenerationEvent::Error(e))
+                        | Ok(crate::server::GenerationEvent::AdmissionRejected(e)) => {
+                            panic!("narrow request unexpected error: {e}");
+                        }
+                        Ok(_) => continue,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                            thread::sleep(Duration::from_millis(2))
+                        }
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                    }
+                }
+                panic!("narrow request did not complete within 5s");
+            };
+
+            // 1. Prompt A in Narrow C1 -> Rank 0 publishes checkpoint A into shared host store.
+            let prompt_a: Vec<u32> = vec![65; 160];
+            let _ = send_narrow(prompt_a.clone());
+            // Confirm only Narrow mode ran (never escalated to Wide) and only Rank 0 stored.
+            assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+            // 2. Prompt B in Narrow C1 -> evicts Prompt A from all 4 GPUs (snapshots = 1).
+            let prompt_b: Vec<u32> = vec![66; 160];
+            let _ = send_narrow(prompt_b);
+            assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+
+            // 3. Returning Prompt A extended in Narrow C1 -> must restore from shared host store
+            //    across all 4 GPUs in parallel and stay in Narrow mode!
+            let mut prompt_a_ext = prompt_a;
+            prompt_a_ext.extend(std::iter::repeat_n(67u32, 20));
+            let cached_tokens = send_narrow(prompt_a_ext);
+            assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+            assert!(
+                cached_tokens >= 128,
+                "returning Narrow request must reuse host-restored prefix, got cached_tokens={cached_tokens}"
+            );
+
+            let stored_by = store_ranks.lock().unwrap().clone();
+            assert!(!stored_by.is_empty(), "expected Rank 0 Narrow publications");
+            assert!(
+                stored_by.iter().all(|r| *r == Some(0)),
+                "Narrow publications must run solely on Rank 0 to avoid 4x duplicate D2H: {stored_by:?}"
+            );
+
+            let mut fetched_by = fetch_ranks.lock().unwrap().clone();
+            fetched_by.sort();
+            assert_eq!(
+                fetched_by,
+                vec![Some(0), Some(1), Some(2), Some(3)],
+                "Narrow returning user must fan out parallel host restore to all 4 ranks"
+            );
+
+            stop.store(true, Ordering::Release);
+            coordinator.wake_all();
+            drop(txs);
+            for t in threads {
+                t.join().unwrap();
+            }
+        });
+        assert!(shared_closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dp_ep_narrow_mode_host_restore_partial_failure_and_mid_restore_escalation_stay_lockstep() {
+        use flare_selene::{
+            History, HostHit, HostStore, InboundTicket, PrefixKey, PublishedCheckpoint, StoreEvent,
+            StoreOutcome, StoreStats, Tier,
+            index::Match,
+        };
+
+        struct FaultyNarrowStore {
+            page_tokens: u64,
+            saved: std::collections::HashMap<PrefixKey, usize>,
+            events: Vec<(Option<usize>, StoreEvent)>,
+            held_fetches: Vec<(Option<usize>, StoreEvent)>,
+            stats: StoreStats,
+            active_rank: Option<usize>,
+            fail_fetch_rank: Option<usize>,
+            hold_fetch_ranks: Arc<AtomicBool>,
+            held_seen: Arc<std::sync::atomic::AtomicUsize>,
+            closed: Arc<AtomicBool>,
+        }
+        impl HostStore for FaultyNarrowStore {
+            fn set_target_rank(&mut self, rank: Option<usize>) {
+                self.active_rank = rank;
+            }
+            fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit> {
+                let mut best: Option<(PrefixKey, usize)> = None;
+                for (&key, &pages) in &self.saved {
+                    if key.consumed_tokens > resident
+                        && key.consumed_tokens < before
+                        && history.key_at(key.consumed_tokens) == Some(key)
+                        && best.is_none_or(|(b, _)| key.consumed_tokens > b.consumed_tokens)
+                    {
+                        best = Some((key, pages));
+                    }
+                }
+                let (key, _) = best?;
+                let pages = ((key.consumed_tokens / self.page_tokens)
+                    - (resident / self.page_tokens)) as usize;
+                let bytes = (pages as u64) * 4096 + 4096;
+                Some(HostHit {
+                    key,
+                    consumed_tokens: key.consumed_tokens,
+                    resident_tokens: resident,
+                    pages,
+                    bytes,
+                    tier: Tier::Dram,
+                    pooled: false,
+                    estimated_seconds: 1e-6,
+                    chain: Match {
+                        key,
+                        consumed_tokens: key.consumed_tokens,
+                        resident_tokens: resident,
+                        pages,
+                        nodes: vec![key],
+                        skip_pages: 0,
+                    },
+                })
+            }
+            fn store(&mut self, checkpoint: &PublishedCheckpoint) -> flare_selene::Result<StoreOutcome> {
+                if self.saved.contains_key(&checkpoint.key) {
+                    return Ok(StoreOutcome::Present);
+                }
+                let pages = checkpoint.chain_pages.len();
+                self.saved.insert(checkpoint.key, pages);
+                self.stats.stored += 1;
+                self.stats.memory_records = self.saved.len();
+                self.stats.progress += 1;
+                self.events.push((
+                    None,
+                    StoreEvent::Stored {
+                        checkpoint: checkpoint.id,
+                        key: checkpoint.key,
+                        result: Ok((pages as u64) * 4096),
+                    },
+                ));
+                Ok(StoreOutcome::Queued)
+            }
+            fn can_fetch(&self, _hit: &HostHit) -> bool {
+                true
+            }
+            fn fetch(&mut self, hit: HostHit, _ticket: InboundTicket) -> flare_selene::Result<()> {
+                let target = self.active_rank;
+                self.stats.progress += 1;
+                if target == self.fail_fetch_rank {
+                    self.events.push((
+                        target,
+                        StoreEvent::Fetched {
+                            key: hit.key,
+                            result: Err(flare_selene::Error::new("simulated rank-2 DMA fault")),
+                        },
+                    ));
+                    return Ok(());
+                }
+                let ev = (
+                    target,
+                    StoreEvent::Fetched {
+                        key: hit.key,
+                        result: Ok(hit.bytes),
+                    },
+                );
+                if self.hold_fetch_ranks.load(Ordering::Acquire) && matches!(target, Some(2 | 3)) {
+                    self.held_fetches.push(ev);
+                    self.held_seen.fetch_add(1, Ordering::Release);
+                } else {
+                    self.events.push(ev);
+                }
+                Ok(())
+            }
+            fn poll(&mut self, events: &mut Vec<StoreEvent>) -> flare_selene::Result<()> {
+                let mut ranked = Vec::new();
+                self.poll_with_ranks(&mut ranked)?;
+                events.extend(ranked.into_iter().map(|(_, ev)| ev));
+                Ok(())
+            }
+            fn poll_with_ranks(
+                &mut self,
+                events: &mut Vec<(Option<usize>, StoreEvent)>,
+            ) -> flare_selene::Result<()> {
+                if !self.hold_fetch_ranks.load(Ordering::Acquire) && !self.held_fetches.is_empty() {
+                    events.extend(self.held_fetches.drain(..));
+                }
+                events.extend(self.events.drain(..));
+                Ok(())
+            }
+            fn stats(&self) -> StoreStats {
+                self.stats
+            }
+            fn close(&mut self) -> flare_selene::Result<()> {
+                self.closed.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let run_case = |fail_rank: Option<usize>, escalate_mid_restore: bool| {
+            let (mut config, manifest, frontend) = dual_catalog_fixture(2);
+            let world_size = 4usize;
+            config.limits.pages = 16;
+            config.limits.snapshots = 1;
+            let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+            let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+            let router = Arc::new(DpRouter::new(world_size, config.limits.max_active));
+            let dual_ingress = Arc::new(DualModeIngress::new_with_shared_host_store(
+                router.clone(),
+                world_size,
+                64,
+                true,
+            ));
+            let fabric = Arc::new(MockEpFabric::new(world_size, 1024));
+            let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+                config.limits.pages * world_size as u32,
+                config.contract.cache.page_tokens,
+                0,
+                config.completion_token_capacity,
+            ));
+            let fleet_metrics = Arc::new(DpEpFleetMetrics::new_with_shared_store(
+                metrics.clone(),
+                world_size,
+                true,
+            ));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hold_fetch_ranks = Arc::new(AtomicBool::new(false));
+            let held_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let shared_closed = Arc::new(AtomicBool::new(false));
+            let shared_handles = flare_selene::offload::share_across_dp_ep_ranks(
+                Box::new(FaultyNarrowStore {
+                    page_tokens: config.contract.cache.page_tokens as u64,
+                    saved: std::collections::HashMap::new(),
+                    events: Vec::new(),
+                    held_fetches: Vec::new(),
+                    stats: StoreStats::default(),
+                    active_rank: None,
+                    fail_fetch_rank: fail_rank,
+                    hold_fetch_ranks: hold_fetch_ranks.clone(),
+                    held_seen: held_seen.clone(),
+                    closed: shared_closed.clone(),
+                }),
+                world_size,
+            )
+            .unwrap();
+
+            struct StopGuard<'a> {
+                stop: &'a AtomicBool,
+                coord: &'a DpEpCoordinator,
+                hold: &'a AtomicBool,
+            }
+            impl Drop for StopGuard<'_> {
+                fn drop(&mut self) {
+                    self.hold.store(false, Ordering::Release);
+                    self.stop.store(true, Ordering::Release);
+                    self.coord.wake_all();
+                }
+            }
+
+            thread::scope(|scope| {
+                let _guard = StopGuard {
+                    stop: &stop,
+                    coord: &coordinator,
+                    hold: &hold_fetch_ranks,
+                };
+                let mut threads = Vec::new();
+                let mut txs = Vec::new();
+                for (rank, store_handle) in shared_handles.into_iter().enumerate() {
+                    let cfg = &config;
+                    let man = manifest.clone();
+                    let fe = &frontend;
+                    let st = &stop;
+                    let met = &metrics;
+                    let fmet = &fleet_metrics;
+                    let coord = &coordinator;
+                    let dual = &dual_ingress;
+                    let fab = fabric.clone();
+                    let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(16);
+                    txs.push(tx);
+                    threads.push(scope.spawn(move || {
+                        let (scheduler, dual_catalog_state) =
+                            configure_dual_rank_scheduler(cfg, &man, PolicyConfig::default())
+                                .unwrap();
+                        let mut worker = new_dp_ep_worker(cfg, fe, st, met, scheduler, rx, 16);
+                        worker.inputs = Some(crate::model::Inputs::new(cfg, &man).unwrap());
+                        worker.dual_catalog = dual_catalog_state;
+                        worker.attach_store(Some(Box::new(store_handle)));
+                        let mut backend = MockRankBackend::new(rank, man, cfg, fab, Vec::new());
+                        let res = run_dp_ep_rank_with_ingress(
+                            rank,
+                            &mut worker,
+                            &mut backend,
+                            coord,
+                            fmet,
+                            Some(dual),
+                        );
+                        if let Err(err) = res {
+                            coord.abort(err.clone());
+                            panic!("rank {rank} worker failed: {err}");
+                        }
+                        let mut shutdown = Shutdown {
+                            drained: true,
+                            error: None,
+                        };
+                        worker.close_store(&mut shutdown);
+                        assert!(shutdown.drained);
+                    }));
+                }
+
+                let wait_finished = |mut handle: super::super::Generation| -> u64 {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        match handle.events.try_recv() {
+                            Ok(crate::server::GenerationEvent::Finished {
+                                reused_prompt_tokens,
+                                ..
+                            }) => return reused_prompt_tokens,
+                            Ok(crate::server::GenerationEvent::Error(e))
+                            | Ok(crate::server::GenerationEvent::AdmissionRejected(e)) => {
+                                panic!("unexpected request error: {e}");
+                            }
+                            Ok(_) => continue,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                        }
+                    }
+                    panic!("request did not complete within 5s");
+                };
+
+                let submit = |tokens: Vec<u32>| {
+                    let prompt = plain_prompt(tokens, 2, None);
+                    let (mut inc, handle) = make_dual_incoming(prompt, metrics.clone());
+                    inc.host_lookup = true;
+                    dual_ingress.try_enqueue(vec![inc]).unwrap();
+                    coordinator.wake_all();
+                    handle
+                };
+
+                // Warm Prompt A -> publish on Rank 0; evict from all 4 GPUs via Prompt B.
+                let prompt_a: Vec<u32> = vec![65; 160];
+                let _ = wait_finished(submit(prompt_a.clone()));
+                let _ = wait_finished(submit(vec![66; 160]));
+
+                let mut prompt_a_ext = prompt_a;
+                prompt_a_ext.extend(std::iter::repeat_n(67u32, 20));
+                if !escalate_mid_restore {
+                    // Case 1: Rank 2 fails DMA fetch -> all 4 ranks cleanly requeue cold in Narrow mode.
+                    let reused = wait_finished(submit(prompt_a_ext));
+                    assert_eq!(coordinator.mode(), ExecutionMode::Narrow);
+                    assert_eq!(
+                        reused, 0,
+                        "partial rank fetch failure must fall back cleanly to cold prefill"
+                    );
+                } else {
+                    // Case 2: Ranks 2 & 3 hold Fetched mid-restore while a C3 burst escalates Narrow -> Wide!
+                    hold_fetch_ranks.store(true, Ordering::Release);
+                    let h_restore = submit(prompt_a_ext);
+                    let hold_deadline = Instant::now() + Duration::from_secs(3);
+                    while held_seen.load(Ordering::Acquire) < 2 {
+                        assert!(
+                            Instant::now() < hold_deadline,
+                            "ranks 2 & 3 did not enter held fetch"
+                        );
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    // Enqueue 3 extra requests (> narrow_lanes = 2) to force TransitionToWide mid-restore!
+                    let burst_handles: Vec<_> = (0..3)
+                        .map(|i| submit(vec![70 + i as u32; 80]))
+                        .collect();
+                    let mode_deadline = Instant::now() + Duration::from_secs(3);
+                    while coordinator.mode() != ExecutionMode::Wide {
+                        assert!(
+                            Instant::now() < mode_deadline,
+                            "burst did not escalate Narrow -> Wide mid-restore"
+                        );
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    // Release held fetches on ranks 2 & 3 now that we are in Wide mode.
+                    hold_fetch_ranks.store(false, Ordering::Release);
+                    coordinator.wake_all();
+                    let _ = wait_finished(h_restore);
+                    for h in burst_handles {
+                        let _ = wait_finished(h);
+                    }
+                }
+
+                stop.store(true, Ordering::Release);
+                coordinator.wake_all();
+                drop(txs);
+                for t in threads {
+                    t.join().unwrap();
+                }
+            });
+            assert!(shared_closed.load(Ordering::Acquire));
+        };
+
+        run_case(Some(2), false);
+        run_case(None, true);
     }
 }

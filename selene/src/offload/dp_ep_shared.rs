@@ -14,7 +14,7 @@
 //! to the originating rank with its original `CheckpointId`.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -31,12 +31,18 @@ struct SharedDpEpInner {
     next_outbound_tag: u64,
     /// Maps a globally unique synthetic `CheckpointId` submitted into `store` back
     /// to `(originating_rank, rank_local_checkpoint_id, prefix_key)`.
+    ///
+    /// Relies on the [`HostStore::store`] contract that every [`StoreOutcome::Queued`]
+    /// publication eventually emits exactly one [`StoreEvent::Stored`] or
+    /// [`StoreEvent::Deferred`] for its tag (and drains on `close()`).
     outbound_by_tag: HashMap<CheckpointId, (usize, CheckpointId, PrefixKey)>,
     /// Tracks active outbound `PrefixKey`s so duplicate concurrent publications
     /// from another rank retry cleanly instead of copying identical bytes twice.
     outbound_keys: HashMap<PrefixKey, CheckpointId>,
-    /// Maps each active inbound `PrefixKey` to its originating rank.
-    inbound_owners: HashMap<PrefixKey, usize>,
+    /// Tracks active `(prefix_key, originating_rank)` inbound restores so
+    /// multiple DP-EP ranks can DMA the same immutable host record in parallel
+    /// while each rank's completion demuxes strictly back to that rank.
+    inbound_owners: HashSet<(PrefixKey, usize)>,
     pending_events: Vec<VecDeque<StoreEvent>>,
     open_ranks: usize,
     closed_ranks: Vec<bool>,
@@ -49,7 +55,7 @@ impl SharedDpEpInner {
         self.outbound_by_tag
             .values()
             .any(|&(owner, _, _)| owner == rank)
-            || self.inbound_owners.values().any(|&owner| owner == rank)
+            || self.inbound_owners.iter().any(|&(_, owner)| owner == rank)
     }
 
     fn drain_inner(&mut self) -> Result<()> {
@@ -60,12 +66,12 @@ impl SharedDpEpInner {
             return Ok(());
         }
         let mut raw = Vec::new();
-        if let Err(error) = self.store.poll(&mut raw) {
+        if let Err(error) = self.store.poll_with_ranks(&mut raw) {
             let message = error.to_string();
             self.fatal_poll_error = Some(message.clone());
             return Err(Error::new(message));
         }
-        for event in raw {
+        for (target_rank, event) in raw {
             match event {
                 StoreEvent::Stored {
                     checkpoint: tag,
@@ -107,7 +113,19 @@ impl SharedDpEpInner {
                     }
                 }
                 StoreEvent::Fetched { key, result } => {
-                    if let Some(owner) = self.inbound_owners.remove(&key)
+                    let owner = match target_rank {
+                        Some(rank) if self.inbound_owners.remove(&(key, rank)) => Some(rank),
+                        _ => self
+                            .inbound_owners
+                            .iter()
+                            .find(|&&(k, _)| k == key)
+                            .copied()
+                            .map(|entry| {
+                                self.inbound_owners.remove(&entry);
+                                entry.1
+                            }),
+                    };
+                    if let Some(owner) = owner
                         && owner < self.world_size
                     {
                         self.pending_events[owner]
@@ -115,6 +133,13 @@ impl SharedDpEpInner {
                     }
                 }
                 other => {
+                    // Shared single-host DP-EP stores reject external pool tiers at startup,
+                    // so only `Stored`/`Deferred`/`Fetched` occur in production. Route any
+                    // remaining unmapped event deterministically to Rank 0.
+                    debug_assert!(
+                        !self.store.pooled(),
+                        "SharedDpEpRankStore does not route multi-rank pool export events"
+                    );
                     if let Some(slot) = self.pending_events.first_mut() {
                         slot.push_back(other);
                     }
@@ -146,7 +171,7 @@ pub fn share_across_dp_ep_ranks(
         next_outbound_tag: 1,
         outbound_by_tag: HashMap::new(),
         outbound_keys: HashMap::new(),
-        inbound_owners: HashMap::new(),
+        inbound_owners: HashSet::new(),
         pending_events: (0..world_size).map(|_| VecDeque::new()).collect(),
         open_ranks: world_size,
         closed_ranks: vec![false; world_size],
@@ -220,11 +245,26 @@ impl HostStore for SharedDpEpRankStore {
             .unwrap_or_else(PoisonError::into_inner);
         if inner.closed_inner
             || inner.fatal_poll_error.is_some()
-            || inner.inbound_owners.contains_key(&hit.key)
+            || inner.inbound_owners.contains(&(hit.key, self.rank))
         {
             return false;
         }
         inner.store.can_fetch(hit)
+    }
+
+    fn can_fetch_ranks(&self, hit: &HostHit, ranks: usize) -> bool {
+        let inner = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if inner.closed_inner
+            || inner.fatal_poll_error.is_some()
+            || ranks == 0
+            || inner.inbound_owners.iter().any(|&(k, _)| k == hit.key)
+        {
+            return false;
+        }
+        inner.store.can_fetch_ranks(hit, ranks)
     }
 
     fn inbound_in_flight(&self) -> usize {
@@ -257,15 +297,15 @@ impl HostStore for SharedDpEpRankStore {
         if inner.closed_inner {
             return Err(Error::new("shared DP-EP host store is closed"));
         }
-        if inner.inbound_owners.contains_key(&ticket.key) {
+        if inner.inbound_owners.contains(&(ticket.key, self.rank)) {
             return Err(Error::new(
-                "another DP-EP rank already has an inbound restore in flight for this prefix key",
+                "this DP-EP rank already has an inbound restore in flight for this prefix key",
             ));
         }
         let key = ticket.key;
         inner.store.set_target_rank(Some(self.rank));
         inner.store.fetch(hit, ticket)?;
-        inner.inbound_owners.insert(key, self.rank);
+        inner.inbound_owners.insert((key, self.rank));
         Ok(())
     }
 

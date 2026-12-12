@@ -106,11 +106,14 @@ struct Parked {
     reserved: bool,
 }
 
+/// Identifies an in-flight inbound restore by `(prefix_key, optional_dp_ep_rank)`.
+type InboundKey = (PrefixKey, Option<usize>);
+
 /// The composite's jobs on the staged transport, by the ids it issued.
 #[derive(Clone, Copy)]
 enum DiskJob {
     Write(PrefixKey),
-    Read { fetch: PrefixKey, node: PrefixKey },
+    Read { fetch: InboundKey, node: PrefixKey },
 }
 
 pub struct CompositeStore {
@@ -120,7 +123,7 @@ pub struct CompositeStore {
     target_rank: Option<usize>,
     stats: StoreStats,
     outbound: HashMap<PrefixKey, Outbound>,
-    inbound: HashMap<PrefixKey, Inbound>,
+    inbound: HashMap<InboundKey, Inbound>,
     jobs: HashMap<JobId, DiskJob>,
     /// Memory copies of records that left the disk index while a job still
     /// pinned them; removed once their pins are released.
@@ -131,7 +134,7 @@ pub struct CompositeStore {
     /// Records whose memory copy landed, by key.
     parked: HashMap<PrefixKey, Parked>,
     /// Scratch reused across polls.
-    memory_events: Vec<StoreEvent>,
+    memory_events: Vec<(Option<usize>, StoreEvent)>,
     transport_events: Vec<TransportEvent>,
     maintenance_progress: u64,
     retry_after: Option<Instant>,
@@ -387,7 +390,11 @@ impl CompositeStore {
         }
     }
 
-    fn streamed_event(&mut self, event: TransportEvent, events: &mut Vec<StoreEvent>) {
+    fn streamed_event(
+        &mut self,
+        event: TransportEvent,
+        events: &mut Vec<(Option<usize>, StoreEvent)>,
+    ) {
         let stored_key = match &event {
             TransportEvent::Stored {
                 id,
@@ -407,7 +414,7 @@ impl CompositeStore {
             }
         }
         let before = self.disk.stats();
-        self.disk.apply(event, events);
+        self.disk.apply_with_ranks(event, events);
         let after = self.disk.stats();
         self.stats.stored += after.stored - before.stored;
         self.stats.store_failed += after.store_failed - before.store_failed;
@@ -1564,7 +1571,7 @@ impl CompositeStore {
     /// Read a chain node's file into freshly allocated memory slots.
     fn start_read(
         &mut self,
-        fetch: PrefixKey,
+        fetch: InboundKey,
         key: PrefixKey,
         tail_pages: usize,
         bucket: [u8; 16],
@@ -1616,7 +1623,7 @@ impl CompositeStore {
     /// Attach waiting nodes to memory copies that became complete and start
     /// reads for those no job owns. A node whose read cannot start fails the fetch.
     fn advance(&mut self, inbound: &mut Inbound) {
-        let fetch = inbound.ticket.key;
+        let fetch = (inbound.ticket.key, inbound.target_rank);
         for index in 0..inbound.nodes.len() {
             if !matches!(inbound.nodes[index].state, NodeState::Waiting) {
                 continue;
@@ -1703,22 +1710,30 @@ impl CompositeStore {
         }
     }
 
-    fn fail_inbound(&mut self, mut inbound: Inbound, events: &mut Vec<StoreEvent>) {
+    fn fail_inbound(
+        &mut self,
+        mut inbound: Inbound,
+        events: &mut Vec<(Option<usize>, StoreEvent)>,
+    ) {
         let error = inbound
             .error
             .take()
             .unwrap_or_else(|| invalid("host restore failed"));
+        let target_rank = inbound.target_rank;
         self.release(&mut inbound);
         self.stats.fetch_failed += 1;
-        events.push(StoreEvent::Fetched {
-            key: inbound.ticket.key,
-            result: Err(error),
-        });
+        events.push((
+            target_rank,
+            StoreEvent::Fetched {
+                key: inbound.ticket.key,
+                result: Err(error),
+            },
+        ));
     }
 
     /// Advance a fetch: start reads, report a failure once every read has
     /// replied, and hand the chain to the memory store once every node is resident.
-    fn settle(&mut self, fetch: PrefixKey, events: &mut Vec<StoreEvent>) {
+    fn settle(&mut self, fetch: InboundKey, events: &mut Vec<(Option<usize>, StoreEvent)>) {
         let Some(mut inbound) = self.inbound.remove(&fetch) else {
             return;
         };
@@ -1759,7 +1774,12 @@ impl CompositeStore {
     }
 
     /// A read of one chain node's file into memory slots has finished.
-    fn disk_read(&mut self, id: JobId, result: Result<u64>, events: &mut Vec<StoreEvent>) {
+    fn disk_read(
+        &mut self,
+        id: JobId,
+        result: Result<u64>,
+        events: &mut Vec<(Option<usize>, StoreEvent)>,
+    ) {
         let Some(DiskJob::Read { fetch, node }) = self.jobs.get(&id).copied() else {
             return;
         };
@@ -1866,11 +1886,12 @@ impl CompositeStore {
     fn memory_fetched(
         &mut self,
         key: PrefixKey,
+        target_rank: Option<usize>,
         result: Result<u64>,
-        events: &mut Vec<StoreEvent>,
+        events: &mut Vec<(Option<usize>, StoreEvent)>,
     ) {
-        let Some(mut inbound) = self.inbound.remove(&key) else {
-            events.push(StoreEvent::Fetched { key, result });
+        let Some(mut inbound) = self.inbound.remove(&(key, target_rank)) else {
+            events.push((target_rank, StoreEvent::Fetched { key, result }));
             return;
         };
         self.release(&mut inbound);
@@ -1895,7 +1916,7 @@ impl CompositeStore {
                 self.stats.fetch_failed += 1;
             }
         }
-        events.push(StoreEvent::Fetched { key, result });
+        events.push((target_rank, StoreEvent::Fetched { key, result }));
     }
 }
 
@@ -2161,6 +2182,10 @@ impl HostStore for CompositeStore {
         self.retains_chain(&hit.chain) || self.disk.can_fetch(hit)
     }
 
+    fn can_fetch_ranks(&self, hit: &HostHit, ranks: usize) -> bool {
+        ranks > 0 && (self.retains_chain(&hit.chain) || self.disk.can_fetch_ranks(hit, ranks))
+    }
+
     fn set_target_rank(&mut self, rank: Option<usize>) {
         self.target_rank = rank;
         self.memory.set_target_rank(rank);
@@ -2181,7 +2206,8 @@ impl HostStore for CompositeStore {
                 "inbound ticket and host chain name different endpoint keys",
             ));
         }
-        if self.inbound.contains_key(&ticket.key) {
+        let fetch_key = (ticket.key, self.target_rank);
+        if self.inbound.contains_key(&fetch_key) {
             return Err(invalid("an inbound transfer for this key is in flight"));
         }
         let Some(last) = chain.nodes.len().checked_sub(1) else {
@@ -2283,11 +2309,19 @@ impl HostStore for CompositeStore {
             }
             inbound.uploading = true;
         }
-        self.inbound.insert(inbound.ticket.key, inbound);
+        let fetch_key = (inbound.ticket.key, inbound.target_rank);
+        self.inbound.insert(fetch_key, inbound);
         Ok(())
     }
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
+        let mut ranked = Vec::new();
+        self.poll_with_ranks(&mut ranked)?;
+        events.extend(ranked.into_iter().map(|(_, event)| event));
+        Ok(())
+    }
+
+    fn poll_with_ranks(&mut self, events: &mut Vec<(Option<usize>, StoreEvent)>) -> Result<()> {
         self.reap_evicted_dram_only();
         for key in self.disk.index_mut().expired(|node| {
             !node.pinned()
@@ -2319,16 +2353,22 @@ impl HostStore for CompositeStore {
             }
         }
         let mut memory_events = std::mem::take(&mut self.memory_events);
-        self.memory.poll(&mut memory_events)?;
-        for event in memory_events.drain(..) {
+        self.memory.poll_with_ranks(&mut memory_events)?;
+        for (target_rank, event) in memory_events.drain(..) {
             match event {
                 StoreEvent::Stored {
                     checkpoint,
                     key,
                     result,
-                } => self.memory_stored(checkpoint, key, result, events),
-                StoreEvent::Fetched { key, result } => self.memory_fetched(key, result, events),
-                other => events.push(other),
+                } => {
+                    let mut plain = Vec::new();
+                    self.memory_stored(checkpoint, key, result, &mut plain);
+                    events.extend(plain.into_iter().map(|ev| (None, ev)));
+                }
+                StoreEvent::Fetched { key, result } => {
+                    self.memory_fetched(key, target_rank, result, events)
+                }
+                other => events.push((None, other)),
             }
         }
         self.memory_events = memory_events;
@@ -2358,7 +2398,7 @@ impl HostStore for CompositeStore {
         }
         self.transport_events = transport_events;
         // Fetches attached to another fetch's reads advance as those copies complete.
-        let waiting: Vec<PrefixKey> = self
+        let waiting: Vec<InboundKey> = self
             .inbound
             .iter()
             .filter(|(_, inbound)| {
@@ -3781,9 +3821,11 @@ mod tests {
             store.disk.poll_transport(&mut transport).unwrap();
             std::thread::sleep(Duration::from_millis(1));
         }
+        let mut ranked = Vec::new();
         for event in transport {
-            store.streamed_event(event, &mut events);
+            store.streamed_event(event, &mut ranked);
         }
+        events.extend(ranked.into_iter().map(|(_, ev)| ev));
         assert_eq!(stored(&events), [(root.key, false)]);
         assert!(store.outbound[&child.key].parent_failed);
         assert_eq!(store.outbound[&child.key].parent, None);
@@ -4402,7 +4444,7 @@ mod tests {
         let hit = store.lookup(&full, 0, u64::MAX).unwrap();
         assert_eq!(hit.tier, Tier::Dram);
         store.fetch(hit, ticket(10, 2)).unwrap();
-        assert!(store.inbound[&root.key].uploading);
+        assert!(store.inbound[&(root.key, None)].uploading);
         assert_eq!(store.memory.index().node(&root.key).unwrap().pins(), 1);
         assert!(!store.disk.index().node(&root.key).unwrap().pinned());
         events.clear();
@@ -4539,10 +4581,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(store.inbound[&child.key].reads, 2);
+        assert_eq!(store.inbound[&(child.key, None)].reads, 2);
         // Give both outstanding reads the same measured wall interval.
         let started = Instant::now() - Duration::from_secs(1);
-        store.inbound.get_mut(&child.key).unwrap().disk_started = Some(started);
+        store.inbound.get_mut(&(child.key, None)).unwrap().disk_started = Some(started);
         let before = started.elapsed();
         poll_until(&mut store, &mut Vec::new(), |s| s.jobs.is_empty());
         let bytes = (20 * PAGE_RECORD + ROW_RECORD) as f64;
@@ -4600,11 +4642,11 @@ mod tests {
         assert_eq!(second.chain.nodes, [root.key, right.key]);
         store.fetch(second, ticket(right.key, 2)).unwrap();
         assert!(matches!(
-            store.inbound[&right.key].nodes[0].state,
+            store.inbound[&(right.key, None)].nodes[0].state,
             NodeState::Waiting
         ));
         assert!(matches!(
-            store.inbound[&right.key].nodes[1].state,
+            store.inbound[&(right.key, None)].nodes[1].state,
             NodeState::Reading
         ));
         assert_eq!(store.disk.index().node(&root.key).unwrap().pins(), 2);
@@ -7464,7 +7506,7 @@ mod tests {
 
         // Reading `cold` (16 slots) cannot fit without spilling `parked` (short=1).
         let err = store
-            .start_read(cold.key, cold.key, 13, cold.bucket, true)
+            .start_read((cold.key, None), cold.key, 13, cold.bucket, true)
             .unwrap_err();
         assert!(
             err.to_string()

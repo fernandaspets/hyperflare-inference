@@ -317,6 +317,8 @@ struct Outbound {
 #[derive(Debug)]
 struct Inbound {
     key: PrefixKey,
+    /// Optional DP-EP rank that owns this inbound transfer's destination GPU IDs.
+    target_rank: Option<usize>,
     /// Chain nodes pinned for the transfer, ascending.
     nodes: Vec<PrefixKey>,
     /// Tokens the restore saves over recomputation.
@@ -2216,7 +2218,7 @@ impl Core {
         if self
             .inbound
             .values()
-            .any(|inbound| inbound.key == ticket.key)
+            .any(|inbound| inbound.key == ticket.key && inbound.target_rank == self.target_rank)
         {
             return Err(invalid("an inbound transfer for this key is in flight"));
         }
@@ -2321,6 +2323,7 @@ impl Core {
             id,
             Inbound {
                 key: ticket.key,
+                target_rank: self.target_rank,
                 nodes: chain.nodes.clone(),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
                 pages: chain.pages,
@@ -2481,6 +2484,7 @@ impl Core {
             id,
             Inbound {
                 key: ticket.key,
+                target_rank: self.target_rank,
                 nodes: chain.nodes.clone(),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
                 pages: chain.pages,
@@ -2540,17 +2544,28 @@ impl Core {
 
     /// Finish every record whose windows have all replied, then start the
     /// publications that waited for a finished copy-out.
+    #[cfg(test)]
     fn settle(&mut self, events: &mut Vec<StoreEvent>) {
+        let mut ranked = Vec::new();
+        self.settle_with_ranks(&mut ranked);
+        events.extend(ranked.into_iter().map(|(_, event)| event));
+    }
+
+    fn settle_with_ranks(&mut self, events: &mut Vec<(Option<usize>, StoreEvent)>) {
         let done: Vec<JobId> = self
             .outbound
             .iter()
             .filter(|(_, outbound)| outbound.pending.done())
             .map(|(id, _)| *id)
             .collect();
-        for id in done {
-            if let Some(outbound) = self.outbound.remove(&id) {
-                self.finish_outbound(outbound, events);
+        if !done.is_empty() {
+            let mut outbound_events = Vec::new();
+            for id in done {
+                if let Some(outbound) = self.outbound.remove(&id) {
+                    self.finish_outbound(outbound, &mut outbound_events);
+                }
             }
+            events.extend(outbound_events.into_iter().map(|event| (None, event)));
         }
         let done: Vec<JobId> = self
             .inbound
@@ -2560,7 +2575,7 @@ impl Core {
             .collect();
         for id in done {
             if let Some(inbound) = self.inbound.remove(&id) {
-                self.finish_inbound(inbound, events);
+                self.finish_inbound_with_ranks(inbound, events);
             }
         }
         self.thin_rows();
@@ -2802,10 +2817,15 @@ impl Core {
         }
     }
 
-    fn finish_inbound(&mut self, inbound: Inbound, events: &mut Vec<StoreEvent>) {
+    fn finish_inbound_with_ranks(
+        &mut self,
+        inbound: Inbound,
+        events: &mut Vec<(Option<usize>, StoreEvent)>,
+    ) {
         self.stats.progress += 1;
         let Inbound {
             key,
+            target_rank,
             nodes,
             tokens,
             pending,
@@ -2833,7 +2853,7 @@ impl Core {
                 Err(error)
             }
         };
-        events.push(StoreEvent::Fetched { key, result });
+        events.push((target_rank, StoreEvent::Fetched { key, result }));
     }
 
     /// Drop every transfer in progress: unready records leave the index and
@@ -3358,7 +3378,7 @@ pub struct MemoryStore {
     /// Reply scratch reused across polls.
     replies: Vec<Reply>,
     /// Completions produced outside `poll`, delivered by the next `poll`.
-    events: Vec<StoreEvent>,
+    events: Vec<(Option<usize>, StoreEvent)>,
 }
 
 impl MemoryStore {
@@ -4173,7 +4193,7 @@ impl MemoryStore {
             .unwrap_or_else(PoisonError::into_inner);
         self.core.pump(&mut |job| transfers.submit(job));
         drop(transfers);
-        self.core.settle(&mut self.events);
+        self.core.settle_with_ranks(&mut self.events);
     }
 }
 
@@ -4254,8 +4274,17 @@ impl HostStore for MemoryStore {
     }
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
+        let mut ranked = Vec::new();
+        self.poll_with_ranks(&mut ranked)?;
+        events.extend(ranked.into_iter().map(|(_, event)| event));
+        Ok(())
+    }
+
+    fn poll_with_ranks(&mut self, events: &mut Vec<(Option<usize>, StoreEvent)>) -> Result<()> {
         events.append(&mut self.events);
-        self.drain_compressed(events);
+        let mut plain = Vec::new();
+        self.drain_compressed(&mut plain);
+        events.extend(plain.drain(..).map(|event| (None, event)));
         self.transfers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -4263,8 +4292,9 @@ impl HostStore for MemoryStore {
         for reply in self.replies.drain(..) {
             self.core.absorb(reply);
         }
-        self.core.settle(events);
-        self.drain_compressed(events);
+        self.core.settle_with_ranks(events);
+        self.drain_compressed(&mut plain);
+        events.extend(plain.drain(..).map(|event| (None, event)));
         self.pump();
         events.append(&mut self.events);
         // Inside a composite the disk index supplies parents, so it flushes.

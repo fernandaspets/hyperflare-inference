@@ -1845,6 +1845,7 @@ fn shared_dp_ep_store_routes_target_rank_dedups_concurrent_work_and_drains_clean
         .expect("rank 2 must hit rank 0's checkpoint in shared store");
     assert_eq!(hit.key, ckpt_a.key);
     assert!(handles[2].can_fetch(&hit));
+    assert!(handles[0].can_fetch_ranks(&hit, 4));
     let ticket2 = InboundTicket {
         key: hit.key,
         pages: (0..hit.pages as u32).map(PageId).collect(),
@@ -1852,19 +1853,31 @@ fn shared_dp_ep_store_routes_target_rank_dedups_concurrent_work_and_drains_clean
     };
     handles[2].fetch(hit.clone(), ticket2).unwrap();
 
-    // While Rank 2's fetch of A is in flight, Rank 3 sees can_fetch == false and inbound_in_flight >= 1.
-    assert!(!handles[3].can_fetch(&hit));
+    // While Rank 2's fetch of A is in flight, Rank 2 itself cannot double-fetch A,
+    // while Rank 3 CAN fetch the exact same PrefixKey A concurrently in parallel!
+    assert!(!handles[2].can_fetch(&hit));
+    assert!(handles[3].can_fetch(&hit));
     assert!(handles[3].inbound_in_flight() >= 1);
 
-    // Verify Rank 2's inbound job targeted Some(2), then release and poll completions.
+    let ticket3 = InboundTicket {
+        key: hit.key,
+        pages: (20..20 + hit.pages as u32).map(PageId).collect(),
+        slot: StateSlotId(6),
+    };
+    handles[3].fetch(hit.clone(), ticket3).unwrap();
+    assert!(!handles[3].can_fetch(&hit));
+
+    // Verify BOTH Rank 2 (Some(2)) and Rank 3 (Some(3)) have concurrent Direction::In jobs,
+    // then release and confirm exact per-rank Fetched demuxing with zero cross-rank leak!
     {
         let mut rec = copier_inner.lock().unwrap();
         assert!(rec.submitted.iter().any(|j| j.direction == Direction::In && j.target_rank == Some(2)));
+        assert!(rec.submitted.iter().any(|j| j.direction == Direction::In && j.target_rank == Some(3)));
         rec.hold = false;
     }
-    let mut ev3_empty = Vec::new();
-    handles[3].poll(&mut ev3_empty).unwrap();
-    assert!(ev3_empty.is_empty(), "rank 2's fetch event must not leak to rank 3");
+    let mut ev0_empty = Vec::new();
+    handles[0].poll(&mut ev0_empty).unwrap();
+    assert!(ev0_empty.is_empty(), "rank 2/3 fetch events must not leak to rank 0");
     let mut ev2 = Vec::new();
     handles[2].poll(&mut ev2).unwrap();
     assert_eq!(ev2.len(), 1);
@@ -1872,19 +1885,22 @@ fn shared_dp_ep_store_routes_target_rank_dedups_concurrent_work_and_drains_clean
         &ev2[0],
         StoreEvent::Fetched { key, result: Ok(_) } if *key == ckpt_a.key
     ));
+    let mut ev3 = Vec::new();
+    handles[3].poll(&mut ev3).unwrap();
+    assert_eq!(ev3.len(), 1);
+    assert!(matches!(
+        &ev3[0],
+        StoreEvent::Fetched { key, result: Ok(_) } if *key == ckpt_a.key
+    ));
 
-    // Once Rank 2 completes, Rank 3 can fetch A immediately on target_rank Some(3).
+    // Once both complete, Rank 3 can fetch A again cleanly.
     assert!(handles[3].can_fetch(&hit));
-    let ticket3 = InboundTicket {
+    let ticket3_again = InboundTicket {
         key: hit.key,
-        pages: (20..20 + hit.pages as u32).map(PageId).collect(),
-        slot: StateSlotId(6),
+        pages: (30..30 + hit.pages as u32).map(PageId).collect(),
+        slot: StateSlotId(7),
     };
-    handles[3].fetch(hit, ticket3).unwrap();
-    {
-        let rec = copier_inner.lock().unwrap();
-        assert!(rec.submitted.iter().any(|j| j.direction == Direction::In && j.target_rank == Some(3)));
-    }
+    handles[3].fetch(hit, ticket3_again).unwrap();
 
     // Closing ranks 0..=2 leaves the shared store open until rank 3 closes (draining its in-flight fetch).
     handles[0].close().unwrap();
@@ -2029,22 +2045,35 @@ fn shared_dp_ep_disk_store_routes_target_rank_and_demuxes_deferred_events() {
     let hit = handles[2]
         .lookup(&hist, 0, hist.token_count() + 1)
         .expect("rank 2 must hit rank 0's disk record in shared DiskStore");
-    let ticket = InboundTicket {
+    assert!(handles[0].can_fetch_ranks(&hit, 4));
+    let ticket2 = InboundTicket {
         key: hit.key,
         pages: (0..hit.pages as u32).map(PageId).collect(),
         slot: StateSlotId(3),
     };
-    handles[2].fetch(hit, ticket).unwrap();
+    let ticket3 = InboundTicket {
+        key: hit.key,
+        pages: (10..10 + hit.pages as u32).map(PageId).collect(),
+        slot: StateSlotId(4),
+    };
+    handles[2].fetch(hit.clone(), ticket2).unwrap();
+    handles[3].fetch(hit, ticket3).unwrap();
     let mut ev2 = Vec::new();
     handles[2].poll(&mut ev2).unwrap();
     assert!(matches!(
         ev2.as_slice(),
         [StoreEvent::Fetched { key, result: Ok(_) }] if *key == ckpt.key
     ));
+    let mut ev3 = Vec::new();
+    handles[3].poll(&mut ev3).unwrap();
+    assert!(matches!(
+        ev3.as_slice(),
+        [StoreEvent::Fetched { key, result: Ok(_) }] if *key == ckpt.key
+    ));
     {
         let guard = log.lock().unwrap();
         assert_eq!(guard.store_ranks, vec![Some(0)]);
-        assert_eq!(guard.fetch_ranks, vec![Some(2)]);
+        assert_eq!(guard.fetch_ranks, vec![Some(2), Some(3)]);
     }
     for handle in &mut handles {
         handle.close().unwrap();
