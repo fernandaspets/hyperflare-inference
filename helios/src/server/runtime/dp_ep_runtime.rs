@@ -2756,6 +2756,7 @@ fn build_rank_proposal_with_class_bypass(
         proposal.alt_prefill = alt;
         proposal.prefill_bypass_waves = bypass_for(primary);
         proposal.alt_prefill_bypass_waves = bypass_for(alt);
+        proposal.ready_prefill_lanes = summary.ready_prefill_lanes;
         cached_prefill_plans = cached;
     }
 
@@ -3458,7 +3459,12 @@ fn select_wide_prefill_for_class(
     class: crate::execution::CollectiveClass,
 ) -> Option<(PrefillProposal, crate::scheduler::PrefillProposalPlan)> {
     worker.scheduler.with_checkpoint_planning_scope(|| {
-        let joiner_active = summary.ready_decode_lanes > 0;
+        // Apply `WIDE_JOINER_PREFILL_CHUNK_CAP` when active decoders match or exceed
+        // queued prefill lanes (steady-state serving & continuous churn), protecting decode
+        // ITL; lift the cap to full `prefill_chunk_size` when queued prefills strictly
+        // outnumber decoders during a cold arrival storm.
+        let joiner_active = summary.ready_decode_lanes > 0
+            && summary.ready_decode_lanes >= summary.ready_prefill_lanes;
         let joiner_cap = if joiner_active {
             worker
                 .config

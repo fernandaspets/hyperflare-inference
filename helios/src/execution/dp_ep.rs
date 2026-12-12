@@ -56,6 +56,12 @@ const ROUTER_DEEP_PREFIX_MAX_QUEUE_SLACK: usize = 8;
 pub(crate) const MAX_PREFILL_WAIT_WAVES: usize = 2;
 /// Maximum consecutive waves ready decode may be deferred behind prefill.
 pub(crate) const MAX_DECODE_WAIT_WAVES: usize = 1;
+/// Maximum consecutive full-fleet prefill waves permitted before yielding to decode
+/// during a prefill-dominated storm (`fleet_ready_prefill > fleet_ready_decode` and
+/// `fleet_ready_prefill >= 4 * world_size`), preventing tiny early-ramp decode waves
+/// from starving hundreds of queued prefills while remaining a strict no-op once
+/// decode lanes reach parity with queued prefills.
+pub(crate) const STORM_MAX_DECODE_WAIT_WAVES: usize = 3;
 /// Maximum consecutive sibling prefill waves that may bypass a waiting prefill
 /// rank (for example, an `EncoderOnly` chunk waiting behind `FullMainOnly`
 /// overlap) before that bypassed prefill receives priority.
@@ -2226,6 +2232,8 @@ pub(crate) struct DpEpRankProposal {
     /// held ready work in `alt_prefill`'s collective class (even when `prefill` ran).
     pub alt_prefill_bypass_waves: usize,
     pub decode_wait_waves: usize,
+    /// Total queued prefill lanes ready on this rank (0 when omitted by synthetic unit tests).
+    pub ready_prefill_lanes: usize,
 }
 
 impl DpEpRankProposal {
@@ -3344,8 +3352,30 @@ pub(crate) fn decide_dp_ep_wave(
                 } else {
                     1
                 };
-                max_decode_wait < MAX_DECODE_WAIT_WAVES
-                    && (max_prefill_wait >= required_wait || any_active_prefill_owner_lacks_decode)
+                let fleet_ready_prefill: usize =
+                    proposals.iter().map(|p| p.ready_prefill_lanes).sum();
+                let fleet_ready_decode: usize = proposals
+                    .iter()
+                    .map(|p| {
+                        p.split_decode
+                            .map(|s| s.lanes)
+                            .or_else(|| p.decode.map(|d| d.lanes))
+                            .unwrap_or(0)
+                    })
+                    .sum();
+                let storm_burst = !underfilled_short
+                    && full_fleet_prefill
+                    && fleet_ready_prefill > fleet_ready_decode
+                    && fleet_ready_prefill >= proposals.len().saturating_mul(4);
+                let decode_wait_limit = if storm_burst {
+                    STORM_MAX_DECODE_WAIT_WAVES
+                } else {
+                    MAX_DECODE_WAIT_WAVES
+                };
+                let eff_required_wait = if storm_burst { 0 } else { required_wait };
+                max_decode_wait < decode_wait_limit
+                    && (max_prefill_wait >= eff_required_wait
+                        || any_active_prefill_owner_lacks_decode)
             } else if underfilled_short {
                 max_prefill_wait >= MAX_UNDERFILLED_PREFILL_WAIT_WAVES
                     && max_decode_wait < MAX_DECODE_WAIT_WAVES
@@ -11457,5 +11487,96 @@ mod tests {
         assert!(err_res.0.is_err());
         assert!(err_res.1.is_err());
         assert_eq!(coord.state.lock().unwrap().condvar_sleepers, 0);
+    }
+
+    #[test]
+    fn storm_prefill_burst_drains_up_to_storm_cap_and_is_noop_in_steady_state() {
+        let mut manifest = dp_ep_manifest();
+        let pf_idx = manifest.graphs.len();
+        manifest.graphs.push(crate::execution::GraphDescriptor {
+            name: "terminal_prefill4096".into(),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: pf_idx + 1,
+            batch_capacity: 1,
+            token_capacity: 4096,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 60_000_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        });
+        let dec_idx = manifest.graphs.len();
+        manifest.graphs.push(crate::execution::GraphDescriptor {
+            name: "spec-b32x8".into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: crate::execution::SamplingMode::General,
+            handle: dec_idx + 1,
+            batch_capacity: 32,
+            token_capacity: 8,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 7,
+            confidence_width: 7,
+            estimated_duration_ns: 50_000_000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+        });
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+
+        let make_props = |ready_pf: usize, dec_lanes: usize, dec_wait: usize| -> Vec<DpEpRankProposal> {
+            (0..4)
+                .map(|_| DpEpRankProposal {
+                    decode: Some(DecodeProposal {
+                        graph_index: dec_idx,
+                        lanes: dec_lanes,
+                    }),
+                    prefill: Some(PrefillProposal {
+                        graph_index: pf_idx,
+                        lanes: 1,
+                        work_tokens: 4096,
+                        packed: false,
+                    }),
+                    prefill_wait_waves: 0,
+                    decode_wait_waves: dec_wait,
+                    ready_prefill_lanes: ready_pf,
+                    ..Default::default()
+                })
+                .collect()
+        };
+
+        // 1. Storm regime (`fleet_ready_prefill = 160 > fleet_ready_decode = 16`, full-fleet prefill):
+        //    allows up to `STORM_MAX_DECODE_WAIT_WAVES` (3) consecutive prefill waves, then yields.
+        for w in 0..STORM_MAX_DECODE_WAIT_WAVES {
+            assert_eq!(
+                decide_dp_ep_wave(&catalog, &make_props(40, 4, w), false),
+                DpEpWaveDecision::Homogeneous { graph_index: pf_idx },
+                "storm burst must continue full-fleet prefill at decode_wait_waves={w}"
+            );
+        }
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &make_props(40, 4, STORM_MAX_DECODE_WAIT_WAVES), false),
+            DpEpWaveDecision::Homogeneous { graph_index: dec_idx },
+            "storm burst must yield to decode once decode_wait_waves reaches STORM_MAX_DECODE_WAIT_WAVES"
+        );
+
+        // 2. Steady-state / decode-dominated regime (`fleet_ready_prefill = 16 <= fleet_ready_decode = 128`):
+        //    strictly honors `MAX_DECODE_WAIT_WAVES` (1) and `required_wait = 1` (exact no-op).
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &make_props(4, 32, MAX_DECODE_WAIT_WAVES), false),
+            DpEpWaveDecision::Homogeneous { graph_index: dec_idx },
+            "steady-state decode-dominated regime must yield at MAX_DECODE_WAIT_WAVES"
+        );
     }
 }

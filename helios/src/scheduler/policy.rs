@@ -23,6 +23,14 @@ const PACKED_PREFILL_STARVATION_AGE_NS: u64 = 2_000_000_000;
 /// bounding worst-case wait.
 const SINGLE_PREFILL_STARVATION_AGE_NS: u64 = 8_000_000_000;
 
+/// Cadence (in submitted steps) at which single-lane prefill selection forces an
+/// oldest-aged FIFO rescue wave when multiple queued requests exceed
+/// [`SINGLE_PREFILL_STARVATION_AGE_NS`]. On the intervening `(K - 1) / K` steps
+/// during a multi-lane prefill storm, single-lane selection uses SRPT (shortest
+/// remaining completing prompt first) so short turns do not stall behind a deep
+/// FIFO convoy while tail latency remains strictly bounded.
+const SINGLE_PREFILL_AGED_RESCUE_PERIOD: u64 = 3;
+
 /// Snapshot of ready collective work on one rank for DP-EP wave proposals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DpEpReadySummary {
@@ -3687,6 +3695,35 @@ impl RequestScheduler {
             usize,
             usize,
         )> = None;
+        let aged_count = self
+            .slots
+            .iter()
+            .filter_map(|e| e.request.as_ref())
+            .filter(|r| {
+                self.eligible(r)
+                    && self.request_kind(r) == Some(expected_request_kind)
+                    && self
+                        .now_ns
+                        .saturating_sub(r.accounting.last_progress_ns)
+                        >= SINGLE_PREFILL_STARVATION_AGE_NS
+            })
+            .count();
+        // When >= 2 eligible single-lane prefills exceed the 8 s starvation threshold
+        // (e.g. during a high-concurrency cold storm), interleave SRPT waves with a
+        // periodic oldest-aged FIFO rescue wave every `SINGLE_PREFILL_AGED_RESCUE_PERIOD`
+        // steps so short completing turns drain promptly without starving long prompts.
+        // When 0 or 1 lanes are aged, preserve the exact non-storm selection order.
+        let use_storm_srpt =
+            aged_count >= 2 && self.submitted.0 % SINGLE_PREFILL_AGED_RESCUE_PERIOD != 0;
+        let mut best_srpt: Option<(
+            bool,                   // prefers
+            bool,                   // in_progress
+            bool,                   // completes_prompt
+            std::cmp::Reverse<u64>, // remaining prompt tokens (shortest first)
+            std::cmp::Reverse<u64>, // admission_order (oldest tie-break)
+            usize,                  // work
+            usize,                  // slot
+        )> = None;
         let is_standalone_full_main = kind == GraphKind::Prefill
             && !self.terminal_prefill_catalog.is_empty()
             && !self.is_non_terminal_prefill(kind, capacity);
@@ -3736,6 +3773,32 @@ impl RequestScheduler {
             // unstarted request so a shared-prefix leader reaches its checkpoint cut and
             // unlocks late-prefix rebinding for waiting peers without redundant prefill.
             let in_progress = r.scheduled_consumed > r.prefix_tokens;
+            if use_storm_srpt {
+                let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
+                let cand = (
+                    prefers,
+                    in_progress,
+                    completes_prompt,
+                    std::cmp::Reverse(remaining),
+                    std::cmp::Reverse(r.admission_order),
+                    work,
+                    slot,
+                );
+                if best_srpt.is_none_or(|b| {
+                    (b.0, b.1, b.2, b.3, b.4, std::cmp::Reverse(b.6))
+                        < (
+                            cand.0,
+                            cand.1,
+                            cand.2,
+                            cand.3,
+                            cand.4,
+                            std::cmp::Reverse(cand.6),
+                        )
+                }) {
+                    best_srpt = Some(cand);
+                }
+                continue;
+            }
             let aged = self
                 .now_ns
                 .saturating_sub(r.accounting.last_progress_ns)
@@ -3773,7 +3836,12 @@ impl RequestScheduler {
                 ));
             }
         }
-        let (_, _, _, _, _, work, slot) = best?;
+        let (work, slot) = if let Some(b) = best_srpt {
+            (b.5, b.6)
+        } else {
+            let (_, _, _, _, _, work, slot) = best?;
+            (work, slot)
+        };
         let r = self.slots[slot].request.as_ref().unwrap();
         let step = ScheduledStep {
             draft_tokens: 0,
