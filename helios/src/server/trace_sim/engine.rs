@@ -374,6 +374,7 @@ struct RankState {
     rank: usize,
     max_active_per_rank: usize,
     kv_pages: u32,
+    usable_kv_pages: u32,
     scheduler: RequestScheduler,
     split_depth: SplitDepthController,
     pending: VecDeque<PendingTurn>,
@@ -568,6 +569,7 @@ impl RankState {
             rank,
             max_active_per_rank,
             kv_pages,
+            usable_kv_pages,
             scheduler,
             split_depth: SplitDepthController::default(),
             pending: VecDeque::new(),
@@ -849,6 +851,9 @@ fn build_wide_proposal(
         prefill_wait_waves: rank.prefill_wait_waves,
         decode_wait_waves: rank.decode_wait_waves,
         ready_prefill_lanes: summary.ready_prefill_lanes,
+        has_prefill_spans: rank.scheduler.has_any_prefill_spans(),
+        kv_free_pages: rank.scheduler.free_page_count(),
+        kv_capacity_pages: rank.usable_kv_pages as usize,
         ..Default::default()
     };
 
@@ -2732,5 +2737,53 @@ mod wide_selector_parity_tests {
         assert!(fm.work_tokens <= 2_048);
         let enc = sim_mixed.alt_prefill.expect("mixed EncoderOnly alt");
         assert_eq!(enc.work_tokens, 4_096);
+    }
+
+    #[test]
+    fn build_wide_proposal_surfaces_live_kv_pages_and_prefill_spans() {
+        let profile = HardwareProfile::dsv41_export1f_240w();
+        let (manifest, catalog) = profile
+            .build_manifest_and_catalog_with_options(true, false, false)
+            .expect("manifest and catalog");
+        let mut rank = RankState::new(0, &profile, &manifest, 32, 2_048, 64, Some(256), None)
+            .expect("rank state");
+
+        let usable_cap = rank.usable_kv_pages as usize;
+        assert!(
+            usable_cap < 2_048,
+            "host-snapshot transfer rows must carve usable_kv_pages below raw 2048 (got {usable_cap})"
+        );
+        let initial_free = rank.scheduler.free_page_count();
+        let empty = build_wide_proposal(&rank, &catalog, 8, true);
+        assert_eq!(empty.kv_free_pages, initial_free);
+        assert_eq!(empty.kv_capacity_pages, usable_cap);
+        assert!(!empty.has_prefill_spans);
+
+        let handle = rank
+            .scheduler
+            .admit(RequestSpec {
+                prompt_logprobs: false,
+                message_boundaries: Vec::new(),
+                prompt: (0..256u32).collect(),
+                conditioning: Vec::new(),
+                max_new_tokens: 4,
+                grammar_constrained: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .expect("admit prompt");
+        rank.scheduler
+            .set_prefill_spans(handle, &[0..32])
+            .expect("set prefill spans");
+
+        let post_free = rank.scheduler.free_page_count();
+        assert!(
+            post_free < initial_free,
+            "admitting a prompt must consume KV pages (before={initial_free}, after={post_free})"
+        );
+        let after = build_wide_proposal(&rank, &catalog, 8, true);
+        assert_eq!(after.kv_free_pages, post_free);
+        assert_eq!(after.kv_capacity_pages, usable_cap);
+        assert!(after.has_prefill_spans);
     }
 }

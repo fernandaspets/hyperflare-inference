@@ -3358,6 +3358,7 @@ fn elect_prefill_winner(
 
 fn should_homogenize_full_fleet_packed_prefill(
     catalog: &DpEpCatalog,
+    proposals: &[DpEpRankProposal],
     win_prefill: PrefillProposal,
     prefill_candidates: &[(usize, PrefillProposal)],
     actions: &[Option<DpEpRankAction>],
@@ -3388,6 +3389,11 @@ fn should_homogenize_full_fleet_packed_prefill(
             return false;
         }
         if pf.graph_index != win_prefill.graph_index {
+            // Never homogenize a rank carrying indivisible `prefill_spans` onto a
+            // different packed shape whose per-lane query limit may exclude its span.
+            if proposals[r].has_prefill_spans {
+                return false;
+            }
             let strictly_smaller = info.batch_capacity < win_info.batch_capacity
                 || info.packed_token_capacity < win_info.packed_token_capacity;
             let saturated =
@@ -3481,7 +3487,10 @@ fn try_decide_hetero_prefill_wave(
     //   `prefill256`) executes live inside the wider homogeneous `TerminalPrefill`.
     let compatible_for_homog = |p: &DpEpRankProposal| -> Option<PrefillProposal> {
         p.prefill_for_graph(win_prefill.graph_index).or_else(|| {
-            if win_info.kind != GraphKind::TerminalPrefill || win_info.packed_prefill {
+            if p.has_prefill_spans
+                || win_info.kind != GraphKind::TerminalPrefill
+                || win_info.packed_prefill
+            {
                 return None;
             }
             p.prefills()
@@ -3499,13 +3508,24 @@ fn try_decide_hetero_prefill_wave(
         actions[r].is_none() && compatible_for_homog(p).is_some()
     });
     if parked_same_graph_owner {
-        let homog_prefill_tokens: usize = proposals
-            .iter()
-            .filter_map(compatible_for_homog)
-            .map(|pf| pf.work_tokens.min(win_info.token_capacity).max(1))
-            .fold(0usize, usize::saturating_add);
-        if homog_prefill_tokens > hetero_prefill_tokens {
-            return None;
+        // Never fall back to `Homogeneous { win_prefill }` when a span-bearing rank with
+        // a different `win_class` proposal would be forced onto an incompatible graph.
+        let span_excluded_homog_rank = proposals.iter().enumerate().any(|(r, p)| {
+            p.has_prefill_spans
+                && p.prefill_for_graph(win_prefill.graph_index).is_none()
+                && (actions[r].is_some()
+                    || p.prefills()
+                        .any(|pf| catalog.graph(pf.graph_index).collective_class == win_class))
+        });
+        if !span_excluded_homog_rank {
+            let homog_prefill_tokens: usize = proposals
+                .iter()
+                .filter_map(compatible_for_homog)
+                .map(|pf| pf.work_tokens.min(win_info.token_capacity).max(1))
+                .fold(0usize, usize::saturating_add);
+            if homog_prefill_tokens > hetero_prefill_tokens {
+                return None;
+            }
         }
     }
 
@@ -3534,6 +3554,7 @@ fn try_decide_hetero_prefill_wave(
             let cap = cand_info.token_capacity;
             let mut total_toks = 0usize;
             let mut active_ranks = 0usize;
+            let mut span_excluded_prefill_rank = false;
             for p in proposals {
                 if let Some(best_pf) = p
                     .prefills()
@@ -3550,7 +3571,23 @@ fn try_decide_hetero_prefill_wave(
                 {
                     active_ranks += 1;
                     total_toks = total_toks.saturating_add(best_pf.work_tokens.min(cap).max(1));
+                } else if p.has_prefill_spans
+                    && p.prefills().any(|pf| {
+                        let g = catalog.graph(pf.graph_index);
+                        !g.packed_prefill
+                            && g.kind == cand_info.kind
+                            && g.collective_class == CollectiveClass::EncoderOnly
+                            && g.token_capacity >= cap
+                    })
+                {
+                    span_excluded_prefill_rank = true;
                 }
+            }
+            // Never promote to a narrower homogeneous `EncoderOnly` graph when any
+            // rank carrying indivisible `prefill_spans` would be dropped to `ZeroLive`,
+            // even on wider worlds or tighter `ep_hetero_recv_tokens` caps.
+            if span_excluded_prefill_rank {
+                continue;
             }
             let beats_hetero = total_toks > hetero_prefill_tokens
                 || (total_toks == hetero_prefill_tokens && active_ranks > hetero_active_ranks);
@@ -3576,6 +3613,7 @@ fn try_decide_hetero_prefill_wave(
     // so every rank upgrades to `win_prefill`'s wider packed shape in lockstep.
     if should_homogenize_full_fleet_packed_prefill(
         catalog,
+        proposals,
         win_prefill,
         &prefill_candidates,
         &actions,
@@ -13266,5 +13304,324 @@ mod tests {
             DpEpWaveDecision::Homogeneous { graph_index: term4096 },
             "FullMainOnly TerminalPrefill must not be deferred by EncoderOnly KV watermark"
         );
+    }
+
+    #[test]
+    fn dp8_ep8_encoder_down_bucket_refuses_to_drop_span_bearing_rank_to_zero_live() {
+        // On a wider world (`W = 8`, `ep_hetero_recv_tokens = 8192`), 7 non-span ranks
+        // down-bucketed onto `enc2048` yield `7 * 2048 = 14,336` tokens, which beats the
+        // `Hetero` cap of `8,192` tokens (`2 * 4096`). Still, homogeneous down-bucket
+        // rescue MUST NOT fire because rank 0 carries indivisible `has_prefill_spans` on
+        // `enc4096` and would be dropped to `ZeroLive` by `Homogeneous { enc2048 }`.
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("prefill2048", GraphKind::Prefill, 1, 2048, 0, 0));
+        manifest.graphs.push(graph(
+            "terminal_prefill2048",
+            GraphKind::TerminalPrefill,
+            1,
+            2048,
+            0,
+            0,
+        ));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 8,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let enc2048 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::Prefill && !g.packed_prefill && g.token_capacity == 2048
+            })
+            .unwrap();
+        let enc4096 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::Prefill && !g.packed_prefill && g.token_capacity == 4096
+            })
+            .unwrap();
+
+        let mut proposals: Vec<DpEpRankProposal> = (0..8)
+            .map(|rank| DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: if rank < 2 { enc4096 } else { enc2048 },
+                    lanes: 1,
+                    work_tokens: if rank < 2 { 4096 } else { 2048 },
+                    packed: false,
+                }),
+                ..Default::default()
+            })
+            .collect();
+
+        // Without indivisible spans, all 8 ranks down-bucket cleanly onto `enc2048`.
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: enc2048
+            }
+        );
+
+        // Once rank 0 carries indivisible `prefill_spans`, `Homogeneous { enc2048 }`
+        // would exclude rank 0 to `ZeroLive` even though the other 7 ranks total 14,336 > 8,192.
+        // Down-bucket rescue must refuse and keep `Hetero` so rank 0 advances on `enc4096`.
+        proposals[0].has_prefill_spans = true;
+        let decision = decide_dp_ep_wave(&catalog, &proposals, false);
+        assert_ne!(
+            decision,
+            DpEpWaveDecision::Homogeneous {
+                graph_index: enc2048
+            },
+            "down-bucket homogeneous rescue must not drop span-bearing rank 0 to ZeroLive"
+        );
+        match decision {
+            DpEpWaveDecision::Hetero { ref actions, .. } => {
+                assert_eq!(
+                    actions[0],
+                    DpEpRankAction::Prefill {
+                        graph_index: enc4096,
+                        packed: false,
+                    },
+                    "span-bearing rank 0 must run its native enc4096 graph in Hetero"
+                );
+            }
+            other => panic!("expected Hetero keeping rank 0 on enc4096, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dp4_ep4_full_main_homog_rescue_refuses_to_homogenize_span_bearing_rank() {
+        let mut manifest = dp_ep_manifest();
+        manifest.graphs.push(graph(
+            "terminal_prefill2048",
+            GraphKind::TerminalPrefill,
+            1,
+            2048,
+            0,
+            0,
+        ));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 6144,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let term2048 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill
+                    && !g.packed_prefill
+                    && g.token_capacity == 2048
+            })
+            .unwrap();
+        let term4096 = catalog
+            .graphs
+            .iter()
+            .position(|g| {
+                g.kind == GraphKind::TerminalPrefill
+                    && !g.packed_prefill
+                    && g.token_capacity == 4096
+            })
+            .unwrap();
+
+        // Rank 0 wins on `term2048` (`prefill_wait_waves = 2`); ranks 1..2 offer `term2048`
+        // (1 parked by `ep_hetero_recv_tokens = 6144`); rank 3 carries indivisible spans on
+        // `term4096` (work=4096). Homogenizing onto `term2048` would drop rank 3 to `ZeroLive`.
+        let mut proposals = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: term2048,
+                    lanes: 1,
+                    work_tokens: 2048,
+                    packed: false,
+                }),
+                prefill_wait_waves: 2,
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: term2048,
+                    lanes: 1,
+                    work_tokens: 2048,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: term2048,
+                    lanes: 1,
+                    work_tokens: 2048,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: term4096,
+                    lanes: 1,
+                    work_tokens: 4096,
+                    packed: false,
+                }),
+                ..Default::default()
+            },
+        ];
+
+        // Without `has_prefill_spans`, `Hetero` takes ranks 0 (2048) + 3 (4096) = 6144 tokens,
+        // matching `Homogeneous { term2048 }` (3 * 2048 = 6144). With `work_tokens = 2048` on
+        // 3 ranks and `work_tokens = 2500` on rank 3, `Hetero` takes 2048 + 2500 = 4548 < 6144,
+        // so without spans `Homogeneous { term2048 }` wins, while with spans on rank 3 `Hetero`
+        // must be retained so rank 3 runs its native `term4096`.
+        proposals[3].prefill.as_mut().unwrap().work_tokens = 2500;
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: term2048
+            }
+        );
+
+        proposals[3].has_prefill_spans = true;
+        match decide_dp_ep_wave(&catalog, &proposals, false) {
+            DpEpWaveDecision::Hetero { actions, .. } => {
+                assert_eq!(
+                    actions[3],
+                    DpEpRankAction::Prefill {
+                        graph_index: term4096,
+                        packed: false,
+                    }
+                );
+            }
+            other => {
+                panic!("expected Hetero keeping span-bearing rank 3 on term4096, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn dp4_ep4_full_fleet_packed_homog_refuses_span_bearing_non_matching_rank() {
+        let mut manifest = dp_ep_manifest();
+        manifest.graphs.push(graph(
+            "packed_term_b4_w256_p1024",
+            GraphKind::TerminalPrefill,
+            4,
+            256,
+            1024,
+            0,
+        ));
+        manifest.graphs.push(graph(
+            "packed_term_b8_w256_p2048",
+            GraphKind::TerminalPrefill,
+            8,
+            256,
+            2048,
+            0,
+        ));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 12288,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        )
+        .unwrap();
+        let small_packed = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "packed_term_b4_w256_p1024")
+            .unwrap();
+        let wide_packed = manifest
+            .graphs
+            .iter()
+            .position(|g| g.name == "packed_term_b8_w256_p2048")
+            .unwrap();
+
+        let mut proposals = vec![
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: wide_packed,
+                    lanes: 8,
+                    work_tokens: 2048,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: small_packed,
+                    lanes: 4,
+                    work_tokens: 1024,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: small_packed,
+                    lanes: 4,
+                    work_tokens: 1024,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+            DpEpRankProposal {
+                prefill: Some(PrefillProposal {
+                    graph_index: small_packed,
+                    lanes: 4,
+                    work_tokens: 1024,
+                    packed: true,
+                }),
+                ..Default::default()
+            },
+        ];
+
+        // Without `has_prefill_spans`, saturated narrower packed ranks promote to `Homogeneous`.
+        assert_eq!(
+            decide_dp_ep_wave(&catalog, &proposals, false),
+            DpEpWaveDecision::Homogeneous {
+                graph_index: wide_packed
+            }
+        );
+
+        // With `has_prefill_spans` on non-matching rank 1, full-fleet packed homogenization
+        // refuses and keeps `Hetero` so rank 1 runs its native `small_packed` graph.
+        proposals[1].has_prefill_spans = true;
+        match decide_dp_ep_wave(&catalog, &proposals, false) {
+            DpEpWaveDecision::Hetero { actions, .. } => {
+                assert_eq!(
+                    actions[1],
+                    DpEpRankAction::Prefill {
+                        graph_index: small_packed,
+                        packed: true,
+                    }
+                );
+            }
+            other => {
+                panic!("expected Hetero keeping span-bearing rank 1 on small_packed, got {other:?}")
+            }
+        }
     }
 }

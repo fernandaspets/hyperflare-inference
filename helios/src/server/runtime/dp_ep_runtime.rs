@@ -4168,21 +4168,34 @@ fn select_packed_prefill_candidate_index(
     let cold_pos = candidates
         .iter()
         .enumerate()
-        .filter(|(_, c)| {
-            c.batch_capacity >= ready_lanes && c.packed_token_capacity >= target_packed
+        .filter(|&(i, c)| {
+            !is_structurally_dominated(candidates, i)
+                && c.batch_capacity >= ready_lanes
+                && c.packed_token_capacity >= target_packed
         })
         .min_by_key(|(_, c)| (c.packed_token_capacity, c.batch_capacity, c.graph_index))
         .or_else(|| {
             candidates
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.packed_token_capacity >= target_packed)
-                .max_by_key(|(_, c)| (c.batch_capacity, c.packed_token_capacity))
+                .filter(|&(i, c)| {
+                    !is_structurally_dominated(candidates, i)
+                        && c.packed_token_capacity >= target_packed
+                })
+                .max_by_key(|(_, c)| {
+                    (
+                        c.batch_capacity,
+                        c.work_tokens,
+                        std::cmp::Reverse(c.packed_token_capacity),
+                        std::cmp::Reverse(c.graph_index),
+                    )
+                })
         })
         .or_else(|| {
             candidates
                 .iter()
                 .enumerate()
+                .filter(|&(i, _)| !is_structurally_dominated(candidates, i))
                 .max_by_key(|(_, c)| (c.packed_token_capacity, c.batch_capacity))
         })
         .map(|(i, _)| i)?;
@@ -12435,6 +12448,61 @@ mod tests {
             proposal.width_one_decode.is_none(),
             "width_one_decode must not offer width 1 at a batch where speculative_fixed_width=8 exists"
         );
+    }
+
+    #[test]
+    fn dp4_ep4_build_rank_proposal_surfaces_live_kv_pages_and_prefill_spans() {
+        let (config, manifest, frontend) = dp_ep_test_config_and_manifest();
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let stop = AtomicBool::new(false);
+        let (_tx, rx) = mpsc::sync_channel(8);
+        let scheduler = configure_scheduler(&config, &manifest, PolicyConfig::default()).unwrap();
+        let mut worker = new_dp_ep_worker(&config, &frontend, &stop, &metrics, scheduler, rx, 8);
+
+        let initial_free = worker.scheduler.free_page_count();
+        let summary = worker.scheduler.dp_ep_ready_summary();
+        let (proposal_empty, _) = build_rank_proposal(&worker, &catalog, summary, 0, 0, 0);
+        assert_eq!(proposal_empty.kv_free_pages, initial_free);
+        assert_eq!(
+            proposal_empty.kv_capacity_pages,
+            config.limits.pages as usize
+        );
+        assert!(!proposal_empty.has_prefill_spans);
+
+        let h = worker
+            .scheduler
+            .admit(crate::scheduler::RequestSpec {
+                prompt_logprobs: false,
+                message_boundaries: vec![],
+                prompt: (0..40u32).collect(),
+                conditioning: vec![],
+                max_new_tokens: 4,
+                grammar_constrained: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        worker.scheduler.set_prefill_spans(h, &[0..16]).unwrap();
+
+        let post_free = worker.scheduler.free_page_count();
+        assert!(
+            post_free < initial_free,
+            "admitting a request must consume KV pages (before={initial_free}, after={post_free})"
+        );
+        let summary_after = worker.scheduler.dp_ep_ready_summary();
+        let (proposal_after, _) = build_rank_proposal(&worker, &catalog, summary_after, 0, 0, 0);
+        assert_eq!(proposal_after.kv_free_pages, post_free);
+        assert_eq!(
+            proposal_after.kv_capacity_pages,
+            config.limits.pages as usize
+        );
+        assert!(proposal_after.has_prefill_spans);
     }
 
     #[test]

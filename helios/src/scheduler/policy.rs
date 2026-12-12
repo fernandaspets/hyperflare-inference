@@ -3958,7 +3958,18 @@ impl RequestScheduler {
         );
         let need_scope = self.checkpoint_selections.borrow().is_none();
         let _checkpoint_selections = need_scope.then(|| self.checkpoint_planning_scope());
-        let mut candidates: Vec<(bool, bool, bool, u64, usize, usize)> = Vec::new();
+        // On sub-window Contract-3 packed `TerminalPrefill` shapes (`token_capacity <
+        // packed_token_capacity`), `EncoderOnly` multi-chunk prompts (`dp_ep_ready_summary`
+        // classification) stay behind `TerminalPrefill`-class lanes (`prefers = !is_encoder_only`),
+        // and once >= 2 non-`EncoderOnly` lanes form a productive packed wave we stop before
+        // piggybacking `EncoderOnly` cold prompts into spare slots. Legacy `token_capacity ==
+        // packed_token_capacity` shapes and `< 2` non-`EncoderOnly` queues keep `EncoderOnly`
+        // lanes eligible so legacy clamping and liveness fallbacks remain intact.
+        let sub_window_terminal = kind == GraphKind::TerminalPrefill
+            && !self.terminal_prefill_catalog.is_empty()
+            && token_capacity < packed_token_capacity;
+        let max_chunk = self.limits.prefill_chunk_size;
+        let mut candidates: Vec<(bool, bool, bool, bool, u64, u64, usize, usize)> = Vec::new();
         for (slot, entry) in self.slots.iter().enumerate() {
             let Some(r) = entry.request.as_ref().filter(|r| {
                 self.eligible(r)
@@ -3982,6 +3993,23 @@ impl RequestScheduler {
             {
                 continue;
             }
+            let through = r.scheduled_consumed.saturating_add(max_work as u64);
+            let completes_prompt = through >= r.prompt_tokens as u64;
+            let is_encoder_only = sub_window_terminal && !terminal_only && {
+                let full_work = self.prefill_work_through(r, max_chunk, cut);
+                if full_work > max_work {
+                    let full_cap = self
+                        .prefill_catalog
+                        .iter()
+                        .copied()
+                        .find(|&c| c >= full_work)
+                        .unwrap_or(max_chunk);
+                    self.resolve_prefill_kind(r, full_cap, full_work, cut) == GraphKind::Prefill
+                        && self.is_non_terminal_prefill(GraphKind::Prefill, full_cap)
+                } else {
+                    false
+                }
+            };
             let can_use_non_terminal = self.packed_prefill_lane_compatible(
                 r,
                 GraphKind::Prefill,
@@ -3991,27 +4019,62 @@ impl RequestScheduler {
                 cut,
             );
             let prefers = match kind {
-                GraphKind::TerminalPrefill => terminal_only || !can_use_non_terminal,
+                GraphKind::TerminalPrefill => {
+                    if sub_window_terminal {
+                        !is_encoder_only
+                    } else {
+                        terminal_only || !can_use_non_terminal
+                    }
+                }
                 GraphKind::Prefill => can_use_non_terminal,
                 _ => false,
             };
             let in_progress = r.scheduled_consumed > r.prefix_tokens;
-            let aged = self
-                .now_ns
-                .saturating_sub(r.accounting.last_progress_ns)
+            let aged = self.now_ns.saturating_sub(r.accounting.last_progress_ns)
                 >= PACKED_PREFILL_STARVATION_AGE_NS;
-            candidates.push((prefers, in_progress, aged, r.admission_order, max_work, slot));
+            let remaining_prompt = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
+            candidates.push((
+                prefers,
+                in_progress,
+                completes_prompt,
+                aged,
+                r.admission_order,
+                remaining_prompt,
+                max_work,
+                slot,
+            ));
         }
         if candidates.is_empty() {
             return None;
         }
-        // Sort into pure SJF order within `(prefers, in_progress)` tiers. Starvation
-        // freedom is enforced below by reserving at most ONE oldest admissible aged
-        // lane per wave while filling all remaining capacity in ascending `max_work`
-        // order, preventing multi-second bursts from collapsing into pure FIFO.
-        candidates.sort_by_key(|&(prefers, in_progress, _aged, admission_order, max_work, slot)| {
-            (!prefers, !in_progress, max_work, admission_order, slot)
-        });
+        // Sort into completion-first SRPT/SJF order within `(prefers, in_progress)` tiers:
+        // turns that complete within `lane_limit` first in ascending `max_work` order (so
+        // every completing lane that fits inside `remaining` is tried before capacity runs
+        // low), then non-completing lanes by ascending `max_work` and shortest total
+        // `remaining_prompt`. Starvation freedom is enforced below by reserving at most ONE
+        // oldest admissible aged lane per wave, preventing bursts from collapsing into FIFO.
+        candidates.sort_by_key(
+            |&(
+                prefers,
+                in_progress,
+                completes_prompt,
+                _aged,
+                admission_order,
+                rem_prompt,
+                max_work,
+                slot,
+            )| {
+                (
+                    !prefers,
+                    !in_progress,
+                    !completes_prompt,
+                    max_work,
+                    rem_prompt,
+                    admission_order,
+                    slot,
+                )
+            },
+        );
         let mut remaining = packed_token_capacity;
         let mut lanes = Vec::with_capacity(batch_capacity.min(candidates.len()));
         let mut epochs = Vec::with_capacity(batch_capacity.min(candidates.len()));
@@ -4096,16 +4159,28 @@ impl RequestScheduler {
             if lanes.len() >= batch_capacity || remaining == 0 {
                 break;
             }
-            // 1. Finish already-started multi-chunk prefills first (aged oldest first, then SJF).
-            let mut in_prog: Vec<(bool, u64, usize, usize)> = candidates
+            if sub_window_terminal && !want_prefers && lanes.len() >= 2 {
+                break;
+            }
+            // 1. Finish already-started multi-chunk prefills first (aged oldest first, then SRPT/SJF).
+            let mut in_prog: Vec<(bool, bool, u64, u64, usize, usize)> = candidates
                 .iter()
                 .filter(|&&(prefers, in_progress, ..)| prefers == want_prefers && in_progress)
-                .map(|&(_, _, aged, order, work, slot)| (aged, order, work, slot))
+                .map(|&(_, _, comp, aged, order, rem_p, work, slot)| {
+                    (aged, comp, order, rem_p, work, slot)
+                })
                 .collect();
-            in_prog.sort_by_key(|&(aged, order, work, slot)| {
-                (!aged, if aged { order } else { work as u64 }, work, slot)
+            in_prog.sort_by_key(|&(aged, comp, order, rem_p, work, slot)| {
+                (
+                    !aged,
+                    !comp,
+                    if aged { order } else { work as u64 },
+                    rem_p,
+                    work,
+                    slot,
+                )
             });
-            for (aged, _, _, slot) in in_prog {
+            for (aged, _, _, _, _, slot) in in_prog {
                 if lanes.len() >= batch_capacity || remaining == 0 {
                     break;
                 }
@@ -4127,10 +4202,10 @@ impl RequestScheduler {
             if !scheduled_aged && lanes.len() < batch_capacity && remaining > 0 {
                 let mut aged_unstarted: Vec<(u64, usize, usize)> = candidates
                     .iter()
-                    .filter(|&&(prefers, in_progress, aged, ..)| {
+                    .filter(|&&(prefers, in_progress, _, aged, ..)| {
                         prefers == want_prefers && !in_progress && aged
                     })
-                    .map(|&(_, _, _, order, work, slot)| (order, work, slot))
+                    .map(|&(_, _, _, _, order, _, work, slot)| (order, work, slot))
                     .collect();
                 aged_unstarted.sort_unstable();
                 for (_, _, slot) in aged_unstarted {
@@ -4148,8 +4223,8 @@ impl RequestScheduler {
                 }
             }
 
-            // 3. Fill all remaining lanes and tokens in SJF (`max_work` ascending) order.
-            for &(prefers, in_progress, _, _, _, slot) in &candidates {
+            // 3. Fill all remaining lanes and tokens in completion-first SRPT/SJF order.
+            for &(prefers, in_progress, _, _, _, _, _, slot) in &candidates {
                 if lanes.len() >= batch_capacity || remaining == 0 {
                     break;
                 }
