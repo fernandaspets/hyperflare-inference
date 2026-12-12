@@ -936,6 +936,9 @@ struct Carried {
     /// Most recent output publication time carried across preemption/readmission so
     /// readmitted streams do not inherit stale pre-generation arrival age.
     last_output_ns: Option<u64>,
+    /// Monotonic completion timestamp of the most recent step that emitted >= 1
+    /// token for this request, used for server-side `flare_inter_token_seconds`.
+    last_token_ns: Option<u64>,
 }
 
 /// The sampling seed of a preempted request's continuation after `generated` tokens.
@@ -3345,6 +3348,23 @@ impl<'a> Worker<'a> {
             .count()
     }
 
+    fn owned_active_phase_counts(&self) -> (usize, usize) {
+        let (mut decode, mut prefill) = (0, 0);
+        for active in self.active.iter().flatten() {
+            if active.incoming.shadow_replica {
+                continue;
+            }
+            if let Ok(live) = self.scheduler.request(active.request) {
+                if live.is_decode_phase() {
+                    decode += 1;
+                } else if live.is_prefill_phase() {
+                    prefill += 1;
+                }
+            }
+        }
+        (decode, prefill)
+    }
+
     fn owned_pending_count(&self) -> usize {
         self.pending
             .iter()
@@ -4480,6 +4500,20 @@ impl<'a> Worker<'a> {
         let mut burst_counts = vec![0u32; self.active.len()];
         for token in &generated {
             burst_counts[token.request.slot as usize] += 1;
+        }
+        for (slot, &count) in burst_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            if let Some(request) = self.active[slot].as_mut()
+                && !request.incoming.shadow_replica
+            {
+                if let Some(prev_ns) = request.carried.last_token_ns {
+                    self.metrics
+                        .record_inter_token_ns(completed_at_ns.saturating_sub(prev_ns));
+                }
+                request.carried.last_token_ns = Some(completed_at_ns);
+            }
         }
         enum GuardAction {
             Inject(u32),
@@ -5617,6 +5651,7 @@ impl<'a> Worker<'a> {
                 generated_tokens,
                 seed: Some(seed),
                 last_output_ns,
+                last_token_ns: active.carried.last_token_ns,
             },
         };
         self.parked.push_back((incoming, parked));

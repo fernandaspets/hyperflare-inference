@@ -125,6 +125,8 @@ pub struct SchedulerStats {
     pub message_checkpoints: u64,
     pub prompt_checkpoints: u64,
     pub active_requests: usize,
+    pub active_decode_lanes: usize,
+    pub active_prefill_lanes: usize,
     pub free_slots: usize,
     pub retiring_slots: usize,
     pub free_pages: usize,
@@ -381,6 +383,13 @@ impl LiveRequest {
         } else {
             RequestPhase::Prefill
         }
+    }
+    pub fn is_decode_phase(&self) -> bool {
+        self.phase == RequestPhase::Decode
+    }
+    pub fn is_prefill_phase(&self) -> bool {
+        !matches!(self.phase, RequestPhase::Decode | RequestPhase::Finishing)
+            && !(self.phase == RequestPhase::Snapshot && self.generated_tokens > 0)
     }
     pub fn reused_prompt_tokens(&self) -> u64 {
         self.admission_reused_tokens
@@ -2040,12 +2049,21 @@ impl RequestScheduler {
     }
     pub fn stats(&self) -> SchedulerStats {
         let cache = self.cache.stats();
+        let (mut active_requests, mut active_decode_lanes, mut active_prefill_lanes) = (0, 0, 0);
+        for slot in &self.slots {
+            if let Some(request) = slot.request.as_ref() {
+                active_requests += 1;
+                if request.is_decode_phase() {
+                    active_decode_lanes += 1;
+                } else if request.is_prefill_phase() {
+                    active_prefill_lanes += 1;
+                }
+            }
+        }
         SchedulerStats {
-            active_requests: self
-                .slots
-                .iter()
-                .filter(|slot| slot.request.is_some())
-                .count(),
+            active_requests,
+            active_decode_lanes,
+            active_prefill_lanes,
             free_slots: self.free_slot_count(),
             retiring_slots: self.slots.iter().filter(|slot| slot.retiring).count(),
             free_pages: self.free_pages.len(),
