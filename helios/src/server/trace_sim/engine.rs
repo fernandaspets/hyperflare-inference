@@ -29,7 +29,8 @@ use crate::Result;
 
 use super::input::PreparedTrace;
 use super::metrics::{
-    summarize_warm, summarize_window, FleetCacheSnapshot, PhaseWaveStats, SimReport, TurnRecord,
+    percentile, summarize_warm, summarize_window, FleetCacheSnapshot, PhaseWaveStats, SimReport,
+    TurnRecord, WarmMinuteSample,
 };
 use super::timing::HardwareProfile;
 
@@ -89,7 +90,7 @@ struct PendingTurn {
     is_opening_turn: bool,
     in_window: bool,
     started_ns: u64,
-    _load_guard: RankLoadGuard,
+    _load_guard: Option<RankLoadGuard>,
 }
 
 struct LiveTurnMeta {
@@ -103,7 +104,7 @@ struct LiveTurnMeta {
     target_output_tokens: usize,
     started_ns: u64,
     first_output_ns: Option<u64>,
-    _load_guard: RankLoadGuard,
+    _load_guard: Option<RankLoadGuard>,
 }
 
 struct RankState {
@@ -137,6 +138,34 @@ impl RankState {
             .filter(|g| !g.is_narrow())
             .cloned()
             .collect();
+        // Register Wide graphs plus any Narrow-only verifier rungs (e.g. `narrow_verify_rungs`)
+        // so rank 0's scheduler can plan every Narrow split-speculative rung in lockstep mode.
+        let mut duration_graphs = wide_graphs.clone();
+        let mut seen_shapes: std::collections::HashSet<(GraphKind, usize, usize, usize, usize)> =
+            wide_graphs
+                .iter()
+                .map(|g| {
+                    (
+                        g.kind,
+                        g.batch_capacity,
+                        g.token_capacity,
+                        g.draft_tokens,
+                        g.packed_token_capacity,
+                    )
+                })
+                .collect();
+        for g in manifest.graphs.iter().filter(|g| g.is_narrow()) {
+            let key = (
+                g.kind,
+                g.batch_capacity,
+                g.token_capacity,
+                g.draft_tokens,
+                g.packed_token_capacity,
+            );
+            if seen_shapes.insert(key) {
+                duration_graphs.push(g.clone());
+            }
+        }
 
         let effective_snapshots = if profile.snapshot_alias_pages > 0 {
             snapshots.min(kv_pages / profile.snapshot_alias_pages)
@@ -166,7 +195,7 @@ impl RankState {
         };
 
         let mut scheduler = RequestScheduler::new([rank as u8; 32], limits, capabilities)?;
-        scheduler.graph_durations(&wide_graphs)?;
+        scheduler.graph_durations(&duration_graphs)?;
         scheduler.configure_policy(PolicyConfig::default())?;
         if profile.snapshot_alias_pages > 0 && effective_snapshots > 0 {
             let stride = profile.snapshot_alias_pages;
@@ -475,8 +504,11 @@ fn build_wide_proposal(
     }
 
     if summary.ready_prefill_lanes > 0 {
-        // Prefer packed terminal prefill when multiple short prefills are ready; otherwise single prefill.
-        let mut best_full: Option<PrefillProposal> = None;
+        // Mirror live `dp_ep_runtime::select_wide_prefill_for_class` +
+        // `should_prefer_packed_prefill_over_single` so compact w128 packed graphs do not
+        // slice multi-kilotoken prompts ahead of full-width single-lane prefill.
+        let mut packed_full: Option<(PrefillProposal, usize, u64)> = None;
+        let mut single_full: Option<(PrefillProposal, usize, u64)> = None;
         let mut best_enc: Option<PrefillProposal> = None;
 
         // Check packed prefill graphs first when >= 2 prefill lanes are ready.
@@ -489,14 +521,19 @@ fn build_wide_proposal(
                     g.token_capacity,
                     g.packed_token_capacity,
                 ) {
+                    let completed = rank.scheduler.prefill_plan_completed_lanes(&plan);
+                    let work: usize = plan.lanes().iter().map(|l| l.tokens).sum();
+                    let dur_ns = plan.estimated_duration_ns();
                     let cand = PrefillProposal {
                         graph_index: idx,
                         lanes: plan.lanes().len(),
-                        work_tokens: plan.lanes().iter().map(|l| l.tokens).sum(),
+                        work_tokens: work,
                         packed: true,
                     };
-                    if best_full.is_none_or(|b| cand.work_tokens > b.work_tokens) {
-                        best_full = Some(cand);
+                    if packed_full.is_none_or(|(b, b_comp, _)| {
+                        (completed, cand.work_tokens) > (b_comp, b.work_tokens)
+                    }) {
+                        packed_full = Some((cand, completed, dur_ns));
                     }
                 }
             }
@@ -508,29 +545,54 @@ fn build_wide_proposal(
         } else {
             usize::MAX
         };
-        for &idx in catalog.single_full_main_prefill_indices.iter() {
-            let g = catalog.graph(idx);
-            if g.token_capacity > joiner_cap && best_full.is_some() {
-                continue;
-            }
-            if let Some(plan) = rank
-                .scheduler
-                .plan_single_prefill_for_proposal(g.kind, g.token_capacity)
-            {
-                let cand = PrefillProposal {
-                    graph_index: idx,
-                    lanes: plan.lanes().len(),
-                    work_tokens: plan.lanes().iter().map(|l| l.tokens).sum(),
-                    packed: false,
-                };
-                if best_full.is_none_or(|b| {
-                    (!b.packed && cand.work_tokens > b.work_tokens)
-                        || (b.packed && cand.work_tokens > b.work_tokens * 2)
-                }) {
-                    best_full = Some(cand);
+        let short_circuit_packed = packed_full.is_some_and(|(_, comp, _)| comp >= 2);
+        if !short_circuit_packed {
+            for &idx in catalog.single_full_main_prefill_indices.iter() {
+                let g = catalog.graph(idx);
+                if g.token_capacity > joiner_cap && single_full.is_some() {
+                    continue;
+                }
+                if let Some(plan) = rank
+                    .scheduler
+                    .plan_single_prefill_for_proposal(g.kind, g.token_capacity)
+                {
+                    let completed = rank.scheduler.prefill_plan_completed_lanes(&plan);
+                    let work: usize = plan.lanes().iter().map(|l| l.tokens).sum();
+                    let dur_ns = plan.estimated_duration_ns();
+                    let cand = PrefillProposal {
+                        graph_index: idx,
+                        lanes: plan.lanes().len(),
+                        work_tokens: work,
+                        packed: false,
+                    };
+                    if single_full.is_none_or(|(b, _, _)| cand.work_tokens > b.work_tokens) {
+                        single_full = Some((cand, completed, dur_ns));
+                    }
                 }
             }
         }
+
+        let best_full = match (packed_full, single_full) {
+            (Some((p, _, _)), None) => Some(p),
+            (None, Some((s, _, _))) => Some(s),
+            (None, None) => None,
+            (Some((p, p_comp, p_ns)), Some((s, s_comp, s_ns))) => {
+                let p_kind = catalog.graph(p.graph_index).kind;
+                let prefer_packed = if p_comp >= 2 && p_comp > s_comp {
+                    true
+                } else if p_kind == GraphKind::TerminalPrefill && p_comp == 0 && s_comp > 0 {
+                    false
+                } else if p.work_tokens <= s.work_tokens {
+                    false
+                } else if p_ns > 0 && s_ns > 0 {
+                    u128::from(p.work_tokens as u64) * u128::from(s_ns)
+                        >= u128::from(s.work_tokens as u64) * u128::from(p_ns)
+                } else {
+                    true
+                };
+                Some(if prefer_packed { p } else { s })
+            }
+        };
         for &idx in catalog.single_encoder_prefill_indices.iter() {
             let g = catalog.graph(idx);
             if g.token_capacity > joiner_cap && best_enc.is_some() {
@@ -669,6 +731,11 @@ pub fn run_simulation(
     let mut window_waves = PhaseWaveStats::default();
     let mut warm_turns: Vec<TurnRecord> = Vec::new();
     let mut window_turns: Vec<TurnRecord> = Vec::new();
+    let mut warm_minutes: Vec<WarmMinuteSample> = Vec::new();
+    let mut next_warm_sample_ns: u64 = 60_000_000_000;
+    let mut last_warm_sample_ns: u64 = 0;
+    let mut last_warm_turn_idx: usize = 0;
+    let mut last_warm_evictions: u64 = 0;
     let mut cache_at_open = boot_cache.clone();
 
     let narrow_max_fleet = if cfg.enable_narrow {
@@ -692,6 +759,36 @@ pub fn run_simulation(
                     .iter()
                     .all(|r| r.live.is_empty() && r.pending.is_empty());
             if warm_complete {
+                if now_ns > last_warm_sample_ns || warm_turns.len() > last_warm_turn_idx {
+                    let snap = snapshot_fleet_cache(&ranks);
+                    let dt_s = ((now_ns.saturating_sub(last_warm_sample_ns)) as f64 / 1e9).max(1e-6);
+                    let slice = &warm_turns[last_warm_turn_idx..];
+                    let pf_toks: u64 = slice.iter().map(|t| t.uncached_tokens as u64).sum();
+                    let gen_toks: u64 = slice.iter().map(|t| t.output_tokens as u64).sum();
+                    let mut ttfts: Vec<f64> = slice.iter().map(|t| t.ttft_ms).collect();
+                    let backing_pct = if snap.kv_capacity_pages > 0 {
+                        (snap.snapshot_backing_pages as f64) * 100.0
+                            / (snap.kv_capacity_pages as f64)
+                    } else {
+                        0.0
+                    };
+                    warm_minutes.push(WarmMinuteSample {
+                        minute: warm_minutes.len() + 1,
+                        elapsed_s: (now_ns as f64) / 1e9,
+                        prefill_tok_s: (pf_toks as f64) / dt_s,
+                        gen_tok_s: (gen_toks as f64) / dt_s,
+                        turns_completed: slice.len(),
+                        ttft_p50_ms: percentile(&mut ttfts, 0.50),
+                        ttft_p95_ms: percentile(&mut ttfts, 0.95),
+                        active_lanes: ranks.iter().map(|r| r.live.len()).sum(),
+                        pending_lanes: ranks.iter().map(|r| r.pending.len()).sum(),
+                        kv_free_pct: snap.kv_free_pct,
+                        snapshot_backing_pct: backing_pct,
+                        evictions_delta: snap
+                            .snapshot_evictions
+                            .saturating_sub(last_warm_evictions),
+                    });
+                }
                 in_window = true;
                 window_open_ns = now_ns;
                 window_deadline_ns = now_ns.saturating_add(window_duration_ns);
@@ -710,7 +807,20 @@ pub fn run_simulation(
             break;
         }
 
-        // 2. Dispatch ready client lanes into rank pending queues via live DpRouter.
+        // 2. Dispatch ready client lanes into rank pending queues.
+        //    In Narrow mode (`<= narrow_max_fleet` total active+pending lanes), all ranks execute
+        //    the same Narrow catalog in lockstep (modeled on rank 0); crossing `narrow_max_fleet`
+        //    escalates zero-copy into Wide DP-EP routing via live `DpRouter`.
+        if in_narrow_mode && narrow_max_fleet > 0 {
+            let ready_to_dispatch = client_lanes
+                .iter()
+                .filter(|c| !c.in_flight && c.ready_at_ns <= now_ns && (in_window || !c.done_warm))
+                .count();
+            let current_active: usize = ranks.iter().map(|r| r.live.len() + r.pending.len()).sum();
+            if current_active + ready_to_dispatch > narrow_max_fleet {
+                in_narrow_mode = false;
+            }
+        }
         for lane in &mut client_lanes {
             if lane.in_flight || lane.ready_at_ns > now_ns {
                 continue;
@@ -744,7 +854,12 @@ pub fn run_simulation(
             let trace = &traces[lane.trace_idx];
             let turn = &trace.turns[lane.next_turn];
             let prompt_slice = &trace.full_tokens[..turn.prompt_tokens];
-            let (rank_idx, load_guard) = router.route(prompt_slice);
+            let (rank_idx, load_guard) = if in_narrow_mode && narrow_max_fleet > 0 {
+                (0usize, None)
+            } else {
+                let (r, g) = router.route(prompt_slice);
+                (r, Some(g))
+            };
             let is_opening = lane.next_turn == 0;
             lane.in_flight = true;
 
@@ -1112,7 +1227,10 @@ pub fn run_simulation(
                 ..
             } => {
                 let ladder = catalog
-                    .split_ladder(false, batch_capacity, token_capacity, draft_tokens)
+                    .split_ladder(use_narrow_timing, batch_capacity, token_capacity, draft_tokens)
+                    .or_else(|| {
+                        catalog.split_ladder(false, batch_capacity, token_capacity, draft_tokens)
+                    })
                     .ok_or("elected split ladder missing from catalog")?;
                 let mut ladder_packeds_buf = [0usize; MAX_DP_EP_SPLIT_RUNGS + 1];
                 let ladder_packeds_len = ladder.verifiers.len().min(ladder_packeds_buf.len());
@@ -1533,12 +1651,18 @@ pub fn run_simulation(
                         max_ns = max_ns.max(dur);
                     }
                     wave_gpu_ns = max_ns;
-                    stats.prefill_waves += 1;
-                    stats.prefill_gpu_ns += wave_gpu_ns;
-                    let key = if packed {
-                        format!("packed-prefill-b{}-p{}", g.batch_capacity, g.packed_token_capacity)
+                    if use_narrow_timing {
+                        stats.narrow_waves += 1;
+                        stats.narrow_gpu_ns += wave_gpu_ns;
                     } else {
-                        format!("prefill-{}", g.token_capacity)
+                        stats.prefill_waves += 1;
+                        stats.prefill_gpu_ns += wave_gpu_ns;
+                    }
+                    let prefix = if use_narrow_timing { "narrow-" } else { "" };
+                    let key = if packed {
+                        format!("{prefix}packed-prefill-b{}-p{}", g.batch_capacity, g.packed_token_capacity)
+                    } else {
+                        format!("{prefix}prefill-{}", g.token_capacity)
                     };
                     *stats.shape_counts.entry(key.clone()).or_insert(0) += 1;
                     *stats.shape_gpu_ns.entry(key).or_insert(0) += wave_gpu_ns;
@@ -1561,9 +1685,16 @@ pub fn run_simulation(
                         max_ns = max_ns.max(dur);
                     }
                     wave_gpu_ns = max_ns;
-                    stats.spec_waves += 1;
-                    stats.spec_gpu_ns += wave_gpu_ns;
-                    let key = format!("spec-b{}x{}", g.batch_capacity, g.token_capacity);
+                    let prefix = if use_narrow_timing {
+                        stats.narrow_waves += 1;
+                        stats.narrow_gpu_ns += wave_gpu_ns;
+                        "narrow-"
+                    } else {
+                        stats.spec_waves += 1;
+                        stats.spec_gpu_ns += wave_gpu_ns;
+                        ""
+                    };
+                    let key = format!("{prefix}spec-b{}x{}", g.batch_capacity, g.token_capacity);
                     *stats.shape_counts.entry(key.clone()).or_insert(0) += 1;
                     *stats.shape_gpu_ns.entry(key).or_insert(0) += wave_gpu_ns;
                 }
@@ -1577,6 +1708,41 @@ pub fn run_simulation(
         now_ns = now_ns.saturating_add(wave_gpu_ns).saturating_add(host_ns);
         for r in &mut ranks {
             r.scheduler.advance_to(now_ns)?;
+        }
+        if !in_window && now_ns >= next_warm_sample_ns {
+            let snap = snapshot_fleet_cache(&ranks);
+            let dt_s = ((now_ns.saturating_sub(last_warm_sample_ns)) as f64 / 1e9).max(1e-6);
+            let slice = &warm_turns[last_warm_turn_idx..];
+            let pf_toks: u64 = slice.iter().map(|t| t.uncached_tokens as u64).sum();
+            let gen_toks: u64 = slice.iter().map(|t| t.output_tokens as u64).sum();
+            let mut ttfts: Vec<f64> = slice.iter().map(|t| t.ttft_ms).collect();
+            let backing_pct = if snap.kv_capacity_pages > 0 {
+                (snap.snapshot_backing_pages as f64) * 100.0 / (snap.kv_capacity_pages as f64)
+            } else {
+                0.0
+            };
+            warm_minutes.push(WarmMinuteSample {
+                minute: warm_minutes.len() + 1,
+                elapsed_s: (now_ns as f64) / 1e9,
+                prefill_tok_s: (pf_toks as f64) / dt_s,
+                gen_tok_s: (gen_toks as f64) / dt_s,
+                turns_completed: slice.len(),
+                ttft_p50_ms: percentile(&mut ttfts, 0.50),
+                ttft_p95_ms: percentile(&mut ttfts, 0.95),
+                active_lanes: ranks.iter().map(|r| r.live.len()).sum(),
+                pending_lanes: ranks.iter().map(|r| r.pending.len()).sum(),
+                kv_free_pct: snap.kv_free_pct,
+                snapshot_backing_pct: backing_pct,
+                evictions_delta: snap
+                    .snapshot_evictions
+                    .saturating_sub(last_warm_evictions),
+            });
+            last_warm_sample_ns = now_ns;
+            last_warm_turn_idx = warm_turns.len();
+            last_warm_evictions = snap.snapshot_evictions;
+            while next_warm_sample_ns <= now_ns {
+                next_warm_sample_ns = next_warm_sample_ns.saturating_add(60_000_000_000);
+            }
         }
     }
     if iterations >= max_iterations {
@@ -1594,7 +1760,13 @@ pub fn run_simulation(
         0.0
     };
 
-    let warm_summary = summarize_warm(warm_wall_s, &warm_turns, &warm_waves, cache_at_open.clone());
+    let warm_summary = summarize_warm(
+        warm_wall_s,
+        &warm_turns,
+        &warm_waves,
+        cache_at_open.clone(),
+        warm_minutes,
+    );
     let window_summary = summarize_window(
         actual_window_s.max(1e-6),
         &window_turns,

@@ -383,6 +383,8 @@ mod tests {
         );
 
         let p1024 = HardwareProfile::dsv41_c1024_450w();
+        assert_eq!(p1024.kv_pages_per_rank, vec![92_387; 4]);
+        assert_eq!(p1024.snapshots_per_rank, 2_797);
         let (_, cat1024) = p1024
             .build_manifest_and_catalog(true, true)
             .expect("C1024 450W catalog must validate");
@@ -390,11 +392,55 @@ mod tests {
         assert_eq!(cat1024.ep_hetero_recv_tokens, 12_288);
 
         let p2048 = HardwareProfile::dsv41_c2048_450w();
+        assert_eq!(p2048.snapshots_per_rank, 3_371);
         let (_, cat2048) = p2048
             .build_manifest_and_catalog(true, false)
             .expect("C2048 450W no-narrow d=3 catalog must validate");
         assert!(cat2048.split_ladder(false, 512, 4, 3).is_some());
         assert_eq!(cat2048.dp_ep_narrow_max_fleet_concurrency, 0);
         assert_eq!(cat2048.ep_hetero_recv_tokens, 12_288);
+    }
+
+    #[test]
+    fn dp_ep_trace_sim_narrow_lockstep_and_warm_minutes_telemetry() {
+        let wl = synthetic_workload(8);
+        let profile = HardwareProfile::dsv41_export1f_240w();
+        let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
+        let cfg = SimConfig {
+            concurrency: 8,
+            window_seconds: 5.0,
+            warm_turns_per_trace: 2,
+            warm_full_pool: false,
+            skip_warm: false,
+            output_scale: 1.0,
+            seed: 3,
+            enable_split_spec: true,
+            enable_narrow: true,
+            enable_coalesce: true,
+            kv_pages_override: Some(vec![8_192; 4]),
+            snapshots_override: Some(256),
+            snapshot_alias_pages_override: Some(8),
+            max_active_per_rank_override: Some(32),
+            draft_tokens_override: None,
+        };
+        let report = run_simulation(&traces, &profile, &cfg).expect("C8 Narrow run");
+        assert!(
+            report.window.narrow_waves > 0,
+            "C8 <= narrow_max_fleet (32) must execute lockstep Narrow waves"
+        );
+        assert!(
+            report
+                .window
+                .shape_counts
+                .keys()
+                .any(|k| k.starts_with("narrow-split-b")),
+            "Narrow split shapes must be recorded: {:?}",
+            report.window.shape_counts
+        );
+        assert!(
+            !report.warm.minutes.is_empty(),
+            "warm-up minute-by-minute telemetry must emit at least one sample"
+        );
+        assert!(report.window.output_tok_s > 0.0);
     }
 }

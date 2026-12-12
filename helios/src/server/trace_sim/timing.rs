@@ -141,15 +141,16 @@ impl HardwareProfile {
 
     /// 4x RTX PRO 6000 (SM120, 240 W) DP4-EP4 dual-catalog C1024 (256/rank) profile.
     ///
-    /// Uses `max_active_per_rank = 256`, `ep_hetero_recv_tokens = 12,288`, split verify
-    /// rungs up to `P = 2,048`, and a conservative `98,000` KV pages/rank default
-    /// (override via `--kv-pages-per-rank` once hardware boot logs are captured).
+    /// Calibrated to the measured C1024 GPU boot geometry:
+    /// `max_active_per_rank = 256`, `ep_hetero_recv_tokens = 12,288`, `92,387` KV pages/rank
+    /// (`369,548` fleet pages, `42.1 GiB`), and `2,797` shared snapshot slots/rank (`33` KV
+    /// pages/slot VMM aliasing).
     pub fn dsv41_c1024_240w() -> Self {
         Self {
             name: "dsv41-c1024-240w",
             max_active_per_rank: 256,
-            kv_pages_per_rank: vec![98_000; 4],
-            snapshots_per_rank: 3_435,
+            kv_pages_per_rank: vec![92_387; 4],
+            snapshots_per_rank: 2_797,
             ep_hetero_recv_tokens: 12_288,
             ..Self::dsv41_export1f_240w()
         }
@@ -157,13 +158,14 @@ impl HardwareProfile {
 
     /// 4x RTX PRO 6000 (SM120, 450 W) DP4-EP4 dual-catalog C1024 (256/rank) profile.
     ///
-    /// Scales compute/graph durations from 240 W using the Export 1f 450 W factor (`0.577`).
+    /// Uses the measured C1024 pool geometry (`92,387` KV pages/rank, `2,797` snapshots/rank)
+    /// and scales compute/graph durations from 240 W using the Export 1f 450 W factor (`0.577`).
     pub fn dsv41_c1024_450w() -> Self {
         Self {
             name: "dsv41-c1024-450w",
             max_active_per_rank: 256,
-            kv_pages_per_rank: vec![98_000; 4],
-            snapshots_per_rank: 3_435,
+            kv_pages_per_rank: vec![92_387; 4],
+            snapshots_per_rank: 2_797,
             ep_hetero_recv_tokens: 12_288,
             ..Self::dsv41_export1f_450w()
         }
@@ -173,13 +175,14 @@ impl HardwareProfile {
     ///
     /// Models the no-narrow-catalog C2048 shape (`512/rank`, `narrow = 0`, `draft_tokens = 3`,
     /// `cap = 2048`, `ep_hetero_recv_tokens = 12,288`, `~111,250` gross KV pages/rank = `~445k`
-    /// fleet pages; override `--draft-tokens 7 --kv-pages-per-rank 101750` for `n0, d=7`).
+    /// fleet pages, `3,371` VMM snapshot slots/rank at 33 pages/slot; override
+    /// `--draft-tokens 7 --kv-pages-per-rank 101750` for `n0, d=7`).
     pub fn dsv41_c2048_240w() -> Self {
         Self {
             name: "dsv41-c2048-240w",
             max_active_per_rank: 512,
             kv_pages_per_rank: vec![111_250; 4],
-            snapshots_per_rank: 3_435,
+            snapshots_per_rank: 3_371,
             ep_hetero_recv_tokens: 12_288,
             narrow_max_fleet_concurrency: 0,
             draft_tokens: 3,
@@ -193,7 +196,7 @@ impl HardwareProfile {
             name: "dsv41-c2048-450w",
             max_active_per_rank: 512,
             kv_pages_per_rank: vec![111_250; 4],
-            snapshots_per_rank: 3_435,
+            snapshots_per_rank: 3_371,
             ep_hetero_recv_tokens: 12_288,
             narrow_max_fleet_concurrency: 0,
             draft_tokens: 3,
