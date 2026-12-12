@@ -1215,6 +1215,175 @@ impl SplitDepthController {
         candidates[chosen_u]
     }
 
+    /// Strictly causal (`\mathcal{F}_{P_u}`-measurable), online-calibrated verifier selection
+    /// for a `HeteroSplit` wave, maximizing expected committed tokens per wave makespan
+    /// `max(verify_wave_ns(v), prefill_wave_ns)` over eligible verifiers
+    /// (`live <= packed_token_capacity <= max_budget`).
+    ///
+    /// Every stopping or probing decision at rung `P_u` inspects solely `expected_at[u]` and
+    /// `delta_e(u -> v)` from [`Self::causal_rung_matrix`], which depend exclusively on each
+    /// lane's already-admitted prefix and immediate frontier confidence scaled by online
+    /// population, per-slot (`(slot, generation)`), and conditional-transition calibrations.
+    /// This preserves exact speculative rejection-sampling filtration measurability at every
+    /// sampling temperature `T >= 0` while harvesting free drafts hidden behind long sibling
+    /// prefills (`verify_wave_ns <= prefill_wave_ns`) and capping oversized verifiers behind
+    /// short sibling prefills.
+    pub(crate) fn choose_hetero_verify_entry_causal<'a>(
+        &self,
+        ladder: &'a SplitLadder,
+        lanes: &[SplitLaneInput<'_>],
+        max_budget: usize,
+        prefill_wave_ns: Option<u64>,
+        verify_wave_duration_for: impl Fn(&SplitVerifyEntry) -> Option<u64>,
+    ) -> &'a SplitVerifyEntry {
+        debug_assert!(!ladder.verifiers.is_empty());
+        let live = lanes.len();
+        let eligible: Vec<&SplitVerifyEntry> = ladder
+            .verifiers
+            .iter()
+            .filter(|entry| {
+                entry.packed_token_capacity >= live && entry.packed_token_capacity <= max_budget
+            })
+            .collect();
+        let mut candidates = if eligible.is_empty() {
+            let fallback: Vec<&SplitVerifyEntry> = ladder
+                .verifiers
+                .iter()
+                .filter(|entry| entry.packed_token_capacity <= max_budget)
+                .collect();
+            if fallback.is_empty() {
+                vec![&ladder.verifiers[0]]
+            } else {
+                fallback
+            }
+        } else {
+            eligible
+        };
+        candidates.truncate(MAX_DP_EP_SPLIT_RUNGS);
+        let rung_count = candidates.len();
+        if live == 0 || rung_count == 1 {
+            return candidates[0];
+        }
+        let total_ceiling: usize = lanes.iter().fold(0usize, |acc, l| {
+            let max_avail = l.confidence.len().min(MAX_CALIBRATION_DRAFTS);
+            acc.saturating_add(l.ceiling.clamp(1, max_avail + 1))
+        });
+        if total_ceiling <= candidates[0].packed_token_capacity {
+            return candidates[0];
+        }
+
+        let mut packeds = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        for (idx, cand) in candidates.iter().enumerate() {
+            packeds[idx] = cand.packed_token_capacity;
+        }
+        let (expected_at, delta_e) = self.causal_rung_matrix(lanes, &packeds[..rung_count]);
+
+        let cold_causal_step = |start_u: usize| -> usize {
+            let mut u = start_u;
+            while u + 1 < rung_count && packeds[u] < total_ceiling {
+                let p_u = packeds[u].min(total_ceiling);
+                let p_next = packeds[u + 1].min(total_ceiling);
+                let added = p_next.saturating_sub(p_u);
+                if added == 0 {
+                    break;
+                }
+                let marginal = delta_e[dp_ep_split_pair_index(u, u + 1)] / (added as f64);
+                if marginal >= f64::from(COLD_USEFUL_SURVIVAL_THRESHOLD) {
+                    u += 1;
+                } else {
+                    break;
+                }
+            }
+            u
+        };
+
+        let Some(prefill_ns) = prefill_wave_ns.filter(|&ns| ns > 0) else {
+            return candidates[cold_causal_step(0)];
+        };
+
+        let mut measured_ns = [None::<u64>; MAX_DP_EP_SPLIT_RUNGS];
+        let mut cal_indices = [0usize; MAX_DP_EP_SPLIT_RUNGS];
+        let mut cal_len = 0usize;
+        for idx in 0..rung_count {
+            if let Some(ns) = verify_wave_duration_for(candidates[idx]).filter(|&ns| ns > 0) {
+                measured_ns[idx] = Some(ns);
+                cal_indices[cal_len] = idx;
+                cal_len += 1;
+            }
+        }
+        if cal_len == 0 {
+            return candidates[cold_causal_step(0)];
+        }
+
+        // Step ascending through measured rungs (`\mathcal{F}_{P_u}`-measurable at every rung):
+        // upgrade `u -> next_cal` only while some wider measured rung `v > u` strictly improves
+        // calibrated `expected_tokens / max(verify_ns, prefill_ns)`.
+        let mut chosen_pos = 0usize;
+        while chosen_pos < cal_len {
+            let u = cal_indices[chosen_pos];
+            if chosen_pos + 1 >= cal_len || packeds[u] >= total_ceiling {
+                break;
+            }
+            let verify_u = measured_ns[u].unwrap();
+            let m_u = verify_u.max(prefill_ns) as f64;
+            let e_u = expected_at[u];
+            let mut upgrade = false;
+            for &v in &cal_indices[(chosen_pos + 1)..cal_len] {
+                let verify_v = measured_ns[v].unwrap();
+                let m_v = verify_v.max(prefill_ns) as f64;
+                let gain = delta_e[dp_ep_split_pair_index(u, v)];
+                let improves = if m_v <= m_u {
+                    gain > f64::EPSILON
+                } else {
+                    gain * m_u > e_u * (m_v - m_u)
+                };
+                if improves {
+                    upgrade = true;
+                    break;
+                }
+            }
+            if upgrade {
+                chosen_pos += 1;
+            } else {
+                break;
+            }
+        }
+
+        let u = cal_indices[chosen_pos];
+        let verify_u = measured_ns[u].unwrap();
+        if packeds[u] < total_ceiling {
+            // 1. Free-draft probing behind a long sibling prefill: if the chosen measured rung
+            //    finishes strictly before `prefill_ns`, calibrate the smallest unmeasured wider
+            //    rung that adds positive causal expected drafts (depends solely on `\mathcal{F}_{P_u}`).
+            if verify_u < prefill_ns {
+                for probe in (u + 1)..rung_count {
+                    if measured_ns[probe].is_some() || packeds[probe - 1] >= total_ceiling {
+                        continue;
+                    }
+                    if delta_e[dp_ep_split_pair_index(u, probe)] > f64::EPSILON {
+                        return candidates[probe];
+                    }
+                }
+            } else if chosen_pos + 1 == cal_len && u + 1 < rung_count && measured_ns[u + 1].is_none()
+            {
+                // 2. If `u` is the widest measured rung and the immediate unmeasured successor
+                //    still clears the calibrated useful-survival threshold under `\mathcal{F}_{P_u}`,
+                //    probe it once so a faster/wider throughput-optimal rung is never permanently
+                //    hidden behind an incomplete measurement table.
+                let p_u = packeds[u].min(total_ceiling);
+                let p_next = packeds[u + 1].min(total_ceiling);
+                let added = p_next.saturating_sub(p_u);
+                if added > 0
+                    && delta_e[dp_ep_split_pair_index(u, u + 1)] / (added as f64)
+                        >= f64::from(COLD_USEFUL_SURVIVAL_THRESHOLD)
+                {
+                    return candidates[u + 1];
+                }
+            }
+        }
+        candidates[u]
+    }
+
     /// Folds one completed split round's wall timing, emitted tokens, and verified per-lane
     /// acceptance outcomes into online confidence calibration and local timing estimates.
     #[allow(clippy::too_many_arguments)]
@@ -1784,6 +1953,7 @@ pub(crate) fn select_verify_entry<'a>(
 /// - If the best measured verifier finishes strictly faster than `prefill_wave_ns`, probes the
 ///   smallest unmeasured eligible verifier above it that strictly increases `expected_tokens`
 ///   so free drafts hidden behind long sibling prefills are harvested once calibrated.
+#[cfg(test)]
 pub(crate) fn select_hetero_verify_entry<'a>(
     ladder: &'a SplitLadder,
     confidence: &[Vec<f32>],
@@ -4115,6 +4285,614 @@ mod tests {
                 via_dispatch.1.map(f64::to_bits),
                 via_heap.1.map(f64::to_bits),
                 "delta_e mismatch at lane_count={lane_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn choose_hetero_verify_entry_causal_makespan_probing_and_filtration_invariance() {
+        let ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                verify_entry(1, 64, true),
+                verify_entry(2, 109, true),
+                verify_entry(3, 182, true),
+                verify_entry(4, 395, true),
+                verify_entry(5, 512, true),
+            ],
+        };
+        let confs = vec![[0.92f32, 0.85, 0.55, 0.35, 0.28, 0.10, 0.05]; 64];
+        let lanes: Vec<SplitLaneInput<'_>> = (0..64)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 1,
+                ceiling: 8,
+                confidence: &confs[slot],
+            })
+            .collect();
+        let ctrl = SplitDepthController::default();
+
+        // 1. Unmeasured sibling prefill (`None` / `Some(0)`) stops at calibrated causal cold rung.
+        let cold_none = ctrl.choose_hetero_verify_entry_causal(&ladder, &lanes, 512, None, |_| {
+            Some(100_000_000)
+        });
+        let cold_zero =
+            ctrl.choose_hetero_verify_entry_causal(&ladder, &lanes, 512, Some(0), |_| {
+                Some(100_000_000)
+            });
+        assert_eq!(cold_none.packed_token_capacity, 395);
+        assert_eq!(cold_zero.packed_token_capacity, 395);
+
+        // 2. Partial-measured ladder (`P=64, 512` unmeasured): short 62 ms prefill caps at `P=182`
+        //    without probing `P=512`; long 185 ms prefill upgrades to `P=395` and probes `P=512`.
+        let partial_times = |entry: &SplitVerifyEntry| match entry.packed_token_capacity {
+            109 => Some(70_000_000),
+            182 => Some(90_000_000),
+            395 => Some(145_000_000),
+            _ => None,
+        };
+        let short_choice = ctrl.choose_hetero_verify_entry_causal(
+            &ladder,
+            &lanes,
+            512,
+            Some(62_000_000),
+            partial_times,
+        );
+        assert_eq!(short_choice.packed_token_capacity, 182);
+
+        let long_probe = ctrl.choose_hetero_verify_entry_causal(
+            &ladder,
+            &lanes,
+            512,
+            Some(185_000_000),
+            partial_times,
+        );
+        assert_eq!(long_probe.packed_token_capacity, 512);
+
+        // 3. Full-measured (`P=512` at 170 ms <= 185 ms): `P=512` wins behind long prefill,
+        //    while `P=182` still wins behind short prefill.
+        let full_times = |entry: &SplitVerifyEntry| match entry.packed_token_capacity {
+            109 => Some(70_000_000),
+            182 => Some(90_000_000),
+            395 => Some(145_000_000),
+            512 => Some(170_000_000),
+            _ => None,
+        };
+        assert_eq!(
+            ctrl.choose_hetero_verify_entry_causal(
+                &ladder,
+                &lanes,
+                512,
+                Some(185_000_000),
+                full_times,
+            )
+            .packed_token_capacity,
+            512
+        );
+        assert_eq!(
+            ctrl.choose_hetero_verify_entry_causal(
+                &ladder,
+                &lanes,
+                512,
+                Some(62_000_000),
+                full_times,
+            )
+            .packed_token_capacity,
+            182
+        );
+
+        // 4. Widest measured rung `P=182` with unmeasured successor `P=395` probes `P=395` once
+        //    when causal marginal survival clears `COLD_USEFUL_SURVIVAL_THRESHOLD`.
+        let missing_395 = |entry: &SplitVerifyEntry| match entry.packed_token_capacity {
+            109 => Some(70_000_000),
+            182 => Some(90_000_000),
+            _ => None,
+        };
+        assert_eq!(
+            ctrl.choose_hetero_verify_entry_causal(
+                &ladder,
+                &lanes,
+                512,
+                Some(62_000_000),
+                missing_395,
+            )
+            .packed_token_capacity,
+            395
+        );
+
+        // 5. Strict `\mathcal{F}_{P_u}` filtration-invariance proof:
+        //    At `chosen = P=182`, each lane admits at most 2 drafts (`d=0, 1`), exposing at most
+        //    frontier `d=2`; depths `d=3..7` are strictly outside `\mathcal{F}_{182}`.
+        //    Mutating `d=3..7` arbitrarily (0.01 vs 0.999) must produce the EXACT same decision
+        //    under `choose_hetero_verify_entry_causal`, whereas legacy `select_hetero_verify_entry`
+        //    leaks `d=3..7` and flips its rung choice.
+        let mut mutated_high = confs.clone();
+        let mut mutated_low = confs.clone();
+        for row in &mut mutated_high {
+            row[3] = 0.999;
+            row[4] = 0.999;
+            row[5] = 0.999;
+            row[6] = 0.999;
+        }
+        for row in &mut mutated_low {
+            row[3] = 0.001;
+            row[4] = 0.001;
+            row[5] = 0.001;
+            row[6] = 0.001;
+        }
+        let lanes_hi: Vec<SplitLaneInput<'_>> = (0..64)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 1,
+                ceiling: 8,
+                confidence: &mutated_high[slot],
+            })
+            .collect();
+        let lanes_lo: Vec<SplitLaneInput<'_>> = (0..64)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 1,
+                ceiling: 8,
+                confidence: &mutated_low[slot],
+            })
+            .collect();
+        for timing_fn in [&partial_times as &dyn Fn(&SplitVerifyEntry) -> Option<u64>, &full_times] {
+            let p_hi = ctrl
+                .choose_hetero_verify_entry_causal(
+                    &ladder,
+                    &lanes_hi,
+                    512,
+                    Some(62_000_000),
+                    timing_fn,
+                )
+                .packed_token_capacity;
+            let p_lo = ctrl
+                .choose_hetero_verify_entry_causal(
+                    &ladder,
+                    &lanes_lo,
+                    512,
+                    Some(62_000_000),
+                    timing_fn,
+                )
+                .packed_token_capacity;
+            assert_eq!(p_hi, 182, "causal selector must not leak un-admitted d>=3");
+            assert_eq!(p_lo, 182, "causal selector must be invariant to un-admitted d>=3");
+        }
+        // Confirm legacy `select_hetero_verify_entry` violates filtration invariance when `P=395`
+        // is near the rate boundary (`120 ms` vs `90 ms` at `P=182`), whereas our causal selector
+        // stays strictly invariant at `P=182` for both `d>=3 = 0.999` and `d>=3 = 0.001`.
+        let boundary_times = |entry: &SplitVerifyEntry| match entry.packed_token_capacity {
+            109 => Some(70_000_000),
+            182 => Some(90_000_000),
+            395 => Some(120_000_000),
+            512 => Some(170_000_000),
+            _ => None,
+        };
+        let causal_b_hi = ctrl
+            .choose_hetero_verify_entry_causal(
+                &ladder,
+                &lanes_hi,
+                512,
+                Some(62_000_000),
+                boundary_times,
+            )
+            .packed_token_capacity;
+        let causal_b_lo = ctrl
+            .choose_hetero_verify_entry_causal(
+                &ladder,
+                &lanes_lo,
+                512,
+                Some(62_000_000),
+                boundary_times,
+            )
+            .packed_token_capacity;
+        assert_eq!(
+            causal_b_hi, causal_b_lo,
+            "causal selector must remain filtration-invariant even at the rate boundary"
+        );
+        let legacy_hi_vec: Vec<Vec<f32>> = mutated_high.iter().map(|r| r.to_vec()).collect();
+        let legacy_lo_vec: Vec<Vec<f32>> = mutated_low.iter().map(|r| r.to_vec()).collect();
+        let ceilings = vec![8usize; 64];
+        let legacy_hi = select_hetero_verify_entry(
+            &ladder,
+            &legacy_hi_vec,
+            &ceilings,
+            512,
+            Some(62_000_000),
+            boundary_times,
+        )
+        .packed_token_capacity;
+        let legacy_lo = select_hetero_verify_entry(
+            &ladder,
+            &legacy_lo_vec,
+            &ceilings,
+            512,
+            Some(62_000_000),
+            boundary_times,
+        )
+        .packed_token_capacity;
+        assert_ne!(
+            legacy_hi, legacy_lo,
+            "legacy selector should leak un-admitted depths while causal selector is invariant"
+        );
+    }
+
+    #[test]
+    fn choose_hetero_verify_entry_causal_adapts_to_miscalibration_and_isolates_churn_slots() {
+        let ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 0,
+            verifiers: vec![
+                verify_entry(1, 64, true),
+                verify_entry(2, 128, true),
+                verify_entry(3, 192, true),
+                verify_entry(4, 256, true),
+                verify_entry(5, 384, true),
+                verify_entry(6, 512, true),
+            ],
+        };
+        let timings = |entry: &SplitVerifyEntry| match entry.packed_token_capacity {
+            64 => Some(60_000_000),
+            128 => Some(70_000_000),
+            192 => Some(82_000_000),
+            256 => Some(95_000_000),
+            384 => Some(122_000_000),
+            512 => Some(150_000_000),
+            _ => None,
+        };
+        // Over-confident raw proposal scores (`0.90` at every depth), but true acceptance stops
+        // at depth 1 (`accepted = 1` out of 7 offered): raw uncalibrated selector blindly stretches
+        // short 65 ms sibling prefills to `P=512` (240 ms!), whereas calibrated causal selector
+        // learns the true acceptance via `observe_round(..., steady=false)` (exact `HeteroSplit`
+        // feedback path) and drops cleanly to `P=128` (72 ms).
+        let raw_confs = vec![[0.90f32; 7]; 64];
+        let mut ctrl = SplitDepthController::default();
+        let train_outcomes: Vec<SplitLaneOutcome<'_>> = (0..64)
+            .map(|slot| SplitLaneOutcome {
+                slot,
+                generation: 10,
+                offered: 7,
+                accepted: 1,
+                confidence: &raw_confs[slot],
+                survival: None,
+            })
+            .collect();
+        for _ in 0..24 {
+            ctrl.observe_round(false, 64, 8, 7, 512, 240_000, false, 128, &train_outcomes);
+        }
+
+        let warm_lanes: Vec<SplitLaneInput<'_>> = (0..64)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 10,
+                ceiling: 8,
+                confidence: &raw_confs[slot],
+            })
+            .collect();
+        let legacy_raw: Vec<Vec<f32>> = raw_confs.iter().map(|r| r.to_vec()).collect();
+        let ceilings = vec![8usize; 64];
+        let legacy_p = select_hetero_verify_entry(
+            &ladder,
+            &legacy_raw,
+            &ceilings,
+            512,
+            Some(65_000_000),
+            timings,
+        )
+        .packed_token_capacity;
+        let causal_p = ctrl
+            .choose_hetero_verify_entry_causal(
+                &ladder,
+                &warm_lanes,
+                512,
+                Some(65_000_000),
+                timings,
+            )
+            .packed_token_capacity;
+        assert!(
+            legacy_p >= 256,
+            "uncalibrated legacy selector should over-select on over-confident scores, got P={legacy_p}"
+        );
+        assert!(
+            causal_p <= 128 && causal_p < legacy_p,
+            "calibrated causal selector must cap over-confident drafts behind short prefill, got causal P={causal_p} vs legacy P={legacy_p}"
+        );
+
+        // Behind a long 260 ms sibling prefill, even calibrated lanes still harvest deeper
+        // positive-probability drafts when `verify_ns <= prefill_ns`.
+        let causal_long_p = ctrl
+            .choose_hetero_verify_entry_causal(
+                &ladder,
+                &warm_lanes,
+                512,
+                Some(260_000_000),
+                timings,
+            )
+            .packed_token_capacity;
+        assert!(
+            causal_long_p > causal_p,
+            "long prefill floor must harvest free drafts (short P={causal_p}, long P={causal_long_p})"
+        );
+
+        // Continuous cold-churn slot isolation: a freshly arrived cold session occupying slot 0
+        // with `generation = 11` must use the population factor rather than inheriting an old
+        // slot-specific extreme calibration from evicted `generation = 10`.
+        let mut ctrl_churn = SplitDepthController::default();
+        let high_pop: Vec<SplitLaneOutcome<'_>> = (0..64)
+            .map(|slot| SplitLaneOutcome {
+                slot,
+                generation: 10,
+                offered: 7,
+                accepted: if slot == 0 { 0 } else { 6 },
+                confidence: &raw_confs[slot],
+                survival: None,
+            })
+            .collect();
+        for _ in 0..20 {
+            ctrl_churn.observe_round(false, 64, 8, 7, 512, 240_000, false, 440, &high_pop);
+        }
+        let old_slot0_f = ctrl_churn.calibration_factor(0, 10, 0);
+        let new_slot0_f = ctrl_churn.calibration_factor(0, 11, 0);
+        assert!(
+            new_slot0_f > old_slot0_f * 2.0,
+            "churned generation must reset to population prior (old={old_slot0_f:.3}, new={new_slot0_f:.3})"
+        );
+    }
+
+    #[test]
+    fn hetero_split_cold_ramp_and_continuous_churn_ab_c256_to_c2048() {
+        // Seeded deterministic A/B simulation comparing legacy uncalibrated
+        // `select_hetero_verify_entry` vs online-calibrated `choose_hetero_verify_entry_causal`
+        // across C256 (`b64`), C512 (`b128`), C1024 (`b256`), and C2048 (`b512`) under a
+        // mixed cold-ramp + continuous 15% cold-arrival churn workload with over-confident
+        // deep-draft proposal scores (depth 1 ~86%, depth 6-7 ~43% matching live C1024).
+        let mut seed: u64 = 0x51a7_c0de_2048_1212;
+        let mut next_u64 = || -> u64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        let mut next_f64 = || -> f64 { ((next_u64() >> 11) as f64) / ((1u64 << 53) as f64) };
+
+        // Affine GPU HBM + compute verify timing model (`base + slope * P`) spanning C256..C2048.
+        let configs: &[(&str, usize, &[usize], &[u64])] = &[
+            (
+                "C256-b64",
+                64,
+                &[96, 128, 192, 256, 384, 512],
+                &[68_000_000, 76_000_000, 96_000_000, 118_000_000, 165_000_000, 215_000_000],
+            ),
+            (
+                "C512-b128",
+                128,
+                &[192, 256, 384, 512, 768, 1024],
+                &[95_000_000, 108_000_000, 138_000_000, 170_000_000, 235_000_000, 300_000_000],
+            ),
+            (
+                "C1024-b256",
+                256,
+                &[384, 512, 768, 1024, 1536, 2048],
+                &[138_000_000, 158_000_000, 200_000_000, 244_000_000, 330_000_000, 418_000_000],
+            ),
+            (
+                "C2048-b512",
+                512,
+                &[768, 1024, 1536, 2048, 3072, 4096],
+                &[208_000_000, 238_000_000, 298_000_000, 358_000_000, 480_000_000, 602_000_000],
+            ),
+        ];
+
+        for &(label, batch, packeds, verify_ns) in configs {
+            let ladder = SplitLadder {
+                is_narrow: false,
+                batch_capacity: batch,
+                token_capacity: 8,
+                draft_tokens: 7,
+                proposal_graph: 0,
+                verifiers: packeds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &p)| verify_entry(i + 1, p, true))
+                    .collect(),
+            };
+            let timing_for = |entry: &SplitVerifyEntry| -> Option<u64> {
+                packeds
+                    .iter()
+                    .position(|&p| p == entry.packed_token_capacity)
+                    .map(|i| verify_ns[i])
+            };
+            let mut ctrl = SplitDepthController::default();
+            let mut gens = vec![1i64; batch];
+            // Per-slot true acceptance scale: 70% moderate-accept warm lanes, 30% hard/churn lanes.
+            let mut slot_hard = vec![false; batch];
+            for s in 0..batch {
+                slot_hard[s] = s % 10 < 3;
+            }
+
+            let mut leg_toks = 0usize;
+            let mut leg_ns = 0u128;
+            let mut leg_p95_samples = Vec::with_capacity(120);
+            let mut cau_toks = 0usize;
+            let mut cau_ns = 0u128;
+            let mut cau_p95_samples = Vec::with_capacity(120);
+
+            // Simulate 120 `HeteroSplit` waves (40 cold ramp + 80 continuous 15% cold-churn steady).
+            for wave in 0..120usize {
+                let active_lanes = if wave < 20 {
+                    (batch / 4).max(16)
+                } else if wave < 40 {
+                    batch / 2
+                } else {
+                    batch
+                };
+                // 15% of active slots churn to brand-new cold sessions every 8 waves.
+                if wave > 0 && wave % 8 == 0 {
+                    for s in 0..active_lanes {
+                        if next_f64() < 0.15 {
+                            gens[s] += 1;
+                            slot_hard[s] = next_f64() < 0.45;
+                        }
+                    }
+                }
+                // Sibling prefill duration mix: 65% short/medium suffix prefills, 35% long cold prefills.
+                let prefill_wave_ns = if next_f64() < 0.65 {
+                    verify_ns[0].saturating_sub(15_000_000).max(40_000_000)
+                } else {
+                    verify_ns[3].saturating_add(25_000_000)
+                };
+
+                let mut conf_arr = Vec::with_capacity(active_lanes);
+                let mut true_accept = Vec::with_capacity(active_lanes);
+                for s in 0..active_lanes {
+                    // Over-confident raw MTP scores (`0.88..0.80`) whose true per-step acceptance
+                    // drops faster on hard/cold-churn lanes and deep depths.
+                    let base_raw = if slot_hard[s] { 0.84f32 } else { 0.90f32 };
+                    let row = [
+                        base_raw,
+                        base_raw * 0.98,
+                        base_raw * 0.96,
+                        base_raw * 0.94,
+                        base_raw * 0.92,
+                        base_raw * 0.90,
+                        base_raw * 0.88,
+                    ];
+                    let step_true = if slot_hard[s] {
+                        [0.58, 0.42, 0.30, 0.22, 0.16, 0.12, 0.08]
+                    } else {
+                        [0.86, 0.72, 0.58, 0.46, 0.36, 0.28, 0.20]
+                    };
+                    let mut acc = 0usize;
+                    for &p_step in &step_true {
+                        if next_f64() < p_step {
+                            acc += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    conf_arr.push(row);
+                    true_accept.push(acc);
+                }
+
+                let lane_inputs: Vec<SplitLaneInput<'_>> = (0..active_lanes)
+                    .map(|s| SplitLaneInput {
+                        slot: s,
+                        generation: gens[s],
+                        ceiling: 8,
+                        confidence: &conf_arr[s],
+                    })
+                    .collect();
+                let leg_confs: Vec<Vec<f32>> = conf_arr.iter().map(|r| r.to_vec()).collect();
+                let ceilings = vec![8usize; active_lanes];
+
+                let leg_entry = select_hetero_verify_entry(
+                    &ladder,
+                    &leg_confs,
+                    &ceilings,
+                    *packeds.last().unwrap(),
+                    Some(prefill_wave_ns),
+                    timing_for,
+                );
+                let cau_entry = ctrl.choose_hetero_verify_entry_causal(
+                    &ladder,
+                    &lane_inputs,
+                    *packeds.last().unwrap(),
+                    Some(prefill_wave_ns),
+                    timing_for,
+                );
+
+                // Allocate drafts up to `packed_token_capacity` by descending cumulative confidence
+                // (matching the device prefix-packing frontier in `pack_verify_tokens`).
+                let mut draft_order: Vec<(f64, usize)> = Vec::with_capacity(active_lanes * 7);
+                for (s, row) in conf_arr.iter().enumerate() {
+                    let mut prod = 1.0f64;
+                    for &c in row {
+                        prod *= f64::from(c);
+                        draft_order.push((prod, s));
+                    }
+                }
+                draft_order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let eval_entry = |entry: &SplitVerifyEntry| -> (usize, u64, Vec<usize>) {
+                    let cap = entry.packed_token_capacity;
+                    let mut offered = vec![0usize; active_lanes];
+                    let extra = cap.saturating_sub(active_lanes).min(draft_order.len());
+                    for &(_, s) in &draft_order[..extra] {
+                        offered[s] += 1;
+                    }
+                    let emitted: usize = (0..active_lanes)
+                        .map(|s| 1 + true_accept[s].min(offered[s]))
+                        .sum();
+                    let v_ns = timing_for(entry).unwrap();
+                    (emitted, v_ns.max(prefill_wave_ns), offered)
+                };
+
+                let (l_emit, l_wave_ns, _) = eval_entry(leg_entry);
+                let (c_emit, c_wave_ns, c_offered) = eval_entry(cau_entry);
+                let outcomes: Vec<SplitLaneOutcome<'_>> = (0..active_lanes)
+                    .map(|s| SplitLaneOutcome {
+                        slot: s,
+                        generation: gens[s],
+                        offered: c_offered[s],
+                        accepted: true_accept[s].min(c_offered[s]),
+                        confidence: &conf_arr[s],
+                        survival: None,
+                    })
+                    .collect();
+                ctrl.observe_round(
+                    false,
+                    batch,
+                    8,
+                    7,
+                    cau_entry.packed_token_capacity,
+                    (c_wave_ns / 1_000).max(1),
+                    false,
+                    c_emit,
+                    &outcomes,
+                );
+
+                // Score post-warmup steady + churn waves (waves 20..120).
+                if wave >= 20 {
+                    leg_toks += l_emit;
+                    leg_ns += u128::from(l_wave_ns);
+                    leg_p95_samples.push(l_wave_ns);
+                    cau_toks += c_emit;
+                    cau_ns += u128::from(c_wave_ns);
+                    cau_p95_samples.push(c_wave_ns);
+                }
+            }
+
+            leg_p95_samples.sort_unstable();
+            cau_p95_samples.sort_unstable();
+            let leg_rate = (leg_toks as f64) / ((leg_ns as f64) * 1e-9);
+            let cau_rate = (cau_toks as f64) / ((cau_ns as f64) * 1e-9);
+            let leg_mean_ms = (leg_ns as f64) / (leg_p95_samples.len() as f64 * 1e6);
+            let cau_mean_ms = (cau_ns as f64) / (cau_p95_samples.len() as f64 * 1e6);
+            let leg_p95_ms = leg_p95_samples[(leg_p95_samples.len() * 95) / 100] as f64 / 1e6;
+            let cau_p95_ms = cau_p95_samples[(cau_p95_samples.len() * 95) / 100] as f64 / 1e6;
+            eprintln!(
+                "HeteroSplit A/B [{label}]: legacy={leg_rate:.1} tok/s (mean={leg_mean_ms:.1}ms, p95={leg_p95_ms:.1}ms) -> causal={cau_rate:.1} tok/s (mean={cau_mean_ms:.1}ms, p95={cau_p95_ms:.1}ms) | delta_tok_s={:+.1}%, delta_mean_ms={:+.1}%, delta_p95_ms={:+.1}%",
+                100.0 * (cau_rate - leg_rate) / leg_rate,
+                100.0 * (cau_mean_ms - leg_mean_ms) / leg_mean_ms,
+                100.0 * (cau_p95_ms - leg_p95_ms) / leg_p95_ms,
+            );
+            assert!(
+                cau_rate > leg_rate * 1.05,
+                "[{label}] causal calibrated HeteroSplit must beat legacy uncalibrated throughput by >5% (leg={leg_rate:.1}, cau={cau_rate:.1})"
+            );
+            assert!(
+                cau_mean_ms < leg_mean_ms * 0.85,
+                "[{label}] causal calibrated HeteroSplit must cut mean wave makespan/ITL by >15% (leg={leg_mean_ms:.1}ms, cau={cau_mean_ms:.1}ms)"
+            );
+            assert!(
+                cau_p95_ms < leg_p95_ms * 0.90,
+                "[{label}] causal calibrated HeteroSplit must cut p95 wave makespan/ITL by >10% (leg={leg_p95_ms:.1}ms, cau={cau_p95_ms:.1}ms)"
             );
         }
     }
