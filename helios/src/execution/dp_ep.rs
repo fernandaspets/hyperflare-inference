@@ -70,7 +70,7 @@ const ROUTER_COLD_PREFILL_MAX_LOAD_SLACK: usize = 4;
 /// Quantization step (in active KV tokens) for dual-dimension decode load balancing
 /// (`active_seqs` + `active_kv_tokens`) so fresh cold arrivals spread long-context KV
 /// volume evenly across ranks without oscillating on small turn-length jitter.
-const ROUTER_KV_LEN_QUANTUM_TOKENS: u64 = 65_536;
+const ROUTER_KV_LEN_QUANTUM_TOKENS: u64 = 16_384;
 /// Maximum within-bucket active-slot slack permitted when steering fresh cold arrivals
 /// away from a rank under high/critical KV-pool pressure (`<20%` free) toward a healthier rank.
 const ROUTER_KV_PRESSURE_MAX_LOAD_SLACK: usize = 4;
@@ -1816,6 +1816,25 @@ impl PrefixDirectory {
         true
     }
 
+    fn trim_to_cap(&mut self, max_entries: usize) {
+        if max_entries == 0 {
+            self.clear();
+            return;
+        }
+        while self.index.len() > max_entries {
+            if !self.evict_one() {
+                // In release builds, reset the soft-hint directory if tier lists ever
+                // diverge from `index` so memory never grows past `max_entries`.
+                self.clear();
+                return;
+            }
+        }
+        let protected_cap = (max_entries * 3) / 4;
+        while self.tier_len[DIR_TIER_PROTECTED as usize] > protected_cap {
+            self.demote_protected_tail();
+        }
+    }
+
     fn touch_or_insert(
         &mut self,
         world_size: usize,
@@ -1827,7 +1846,6 @@ impl PrefixDirectory {
             self.clear();
             return;
         }
-        let protected_cap = (max_entries * 3) / 4;
         if let Some(&idx) = self.index.get(&key) {
             {
                 let slot = &mut self.slots[idx as usize];
@@ -1838,14 +1856,13 @@ impl PrefixDirectory {
             }
             self.unlink(idx);
             self.push_front(DIR_TIER_PROTECTED, idx);
-            while self.tier_len[DIR_TIER_PROTECTED as usize] > protected_cap {
-                self.demote_protected_tail();
-            }
+            self.trim_to_cap(max_entries);
             return;
         }
 
         while self.index.len() >= max_entries {
             if !self.evict_one() {
+                self.clear();
                 break;
             }
         }
@@ -2066,6 +2083,15 @@ impl DpRouter {
     }
 
     #[cfg(test)]
+    pub(crate) fn rank_kv_snapshot(&self, rank: usize) -> (usize, usize, u64) {
+        (
+            self.rank_free_kv_pages[rank].load(Ordering::Relaxed) as usize,
+            self.rank_total_kv_pages[rank].load(Ordering::Relaxed) as usize,
+            self.rank_active_kv_tokens[rank].load(Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
     fn with_directory_cap(
         world_size: usize,
         max_active_per_rank: usize,
@@ -2074,8 +2100,18 @@ impl DpRouter {
     ) -> Self {
         let router =
             Self::with_batch_capacities(world_size, max_active_per_rank, decode_batch_capacities);
-        router.state.lock().unwrap().max_directory_entries = max_directory_entries;
+        let mut state = router.state.lock().unwrap();
+        state.max_directory_entries = max_directory_entries;
+        state.directory.trim_to_cap(max_directory_entries);
+        drop(state);
         router
+    }
+
+    #[cfg(test)]
+    fn set_directory_cap(&self, max_directory_entries: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.max_directory_entries = max_directory_entries;
+        state.directory.trim_to_cap(max_directory_entries);
     }
 
     #[inline]
@@ -2499,21 +2535,19 @@ impl DpRouter {
     /// backlog without mutating the prefix directory. Replicated residency is recorded only
     /// after Narrow checkpoints actually publish, preventing aborted/escalated Narrow
     /// admissions or dropped shadow replicas from poisoning Wide prefix affinity.
-    fn reserve_narrow_owner_only(&self, prompt_tokens: &[u32], count: usize) -> (usize, u64) {
+    fn reserve_narrow_owner_only(&self, prompt_tokens: &[u32], count: usize) -> usize {
         let (fingerprints, full_hash) = prefix_fingerprints(prompt_tokens);
         let tie_rank = (full_hash as usize) % self.world_size;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let min_load = *state.loads.iter().min().unwrap();
         let max_affinity_load = min_load.saturating_add(ROUTER_MAX_SKEW);
 
-        let mut chosen: Option<(usize, usize)> = None;
-        let mut alt_len = 0usize;
+        let mut chosen: Option<usize> = None;
         for &key in fingerprints.iter().rev() {
             let Some(ranks) = state.directory.get_ranks(&key) else {
                 continue;
             };
             if ranks.len() >= self.world_size {
-                alt_len = key.0;
                 break;
             }
             let mut best: Option<(usize, usize)> = None;
@@ -2531,12 +2565,12 @@ impl DpRouter {
                 }
             }
             if let Some((rank, _)) = best {
-                chosen = Some((rank, key.0));
+                chosen = Some(rank);
                 break;
             }
         }
 
-        let (chosen, matched_len) = chosen.unwrap_or_else(|| {
+        let chosen = chosen.unwrap_or_else(|| {
             let mut best_with_headroom: Option<(usize, usize)> = None;
             let mut best_any: Option<(usize, usize)> = None;
             for offset in 0..self.world_size {
@@ -2551,27 +2585,27 @@ impl DpRouter {
                     best_any = Some((candidate, load));
                 }
             }
-            (best_with_headroom.or(best_any).unwrap().0, alt_len)
+            best_with_headroom.or(best_any).unwrap().0
         });
 
-        let uncached_tokens = prompt_tokens.len().saturating_sub(matched_len) as u64;
+        // Narrow admission executes the same prefill in lockstep across every rank
+        // (shadow replicas run without router load guards), so per-rank differential
+        // uncached prefill backlog is zero, matching `route_replicated`.
         state.loads[chosen] = state.loads[chosen].saturating_add(count);
-        state.inflight_uncached_tokens[chosen] = state.inflight_uncached_tokens[chosen]
-            .saturating_add(uncached_tokens);
-        (chosen, uncached_tokens)
+        chosen
     }
 
     /// Routes one request for tentative Narrow admission without recording phantom
     /// fleet-wide residency before Narrow execution publishes checkpoints.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub fn route_narrow(self: &Arc<Self>, prompt_tokens: &[u32]) -> (usize, RankLoadGuard) {
-        let (chosen, uncached_tokens) = self.reserve_narrow_owner_only(prompt_tokens, 1);
+        let chosen = self.reserve_narrow_owner_only(prompt_tokens, 1);
         (
             chosen,
             RankLoadGuard {
                 router: Arc::clone(self),
                 rank: chosen,
-                uncached_tokens,
+                uncached_tokens: 0,
             },
         )
     }
@@ -2584,22 +2618,12 @@ impl DpRouter {
         prompt_tokens: &[u32],
         count: usize,
     ) -> (usize, Vec<RankLoadGuard>) {
-        let (chosen, uncached_tokens) = self.reserve_narrow_owner_only(prompt_tokens, count);
-        let per_guard = if count > 0 {
-            uncached_tokens / (count as u64)
-        } else {
-            0
-        };
-        let rem = if count > 0 {
-            uncached_tokens % (count as u64)
-        } else {
-            0
-        };
+        let chosen = self.reserve_narrow_owner_only(prompt_tokens, count);
         let guards = (0..count)
-            .map(|i| RankLoadGuard {
+            .map(|_| RankLoadGuard {
                 router: Arc::clone(self),
                 rank: chosen,
-                uncached_tokens: per_guard + if i == 0 { rem } else { 0 },
+                uncached_tokens: 0,
             })
             .collect();
         (chosen, guards)
@@ -6732,7 +6756,8 @@ mod tests {
 
         // Dual-dimension KV-length tie-break: when all 4 ranks have identical load (40)
         // and identical moderate KV pressure tier (25% free, pressure == 1), steer to the
-        // rank carrying the fewest active KV tokens (rank 2).
+        // rank carrying the fewest active KV tokens (rank 2), even at a 32k-token spread
+        // (`ROUTER_KV_LEN_QUANTUM_TOKENS = 16_384`).
         for _ in 0..4 {
             let (_, g) = router.reserve_among(&[0], &seed);
             held.push(g);
@@ -6744,10 +6769,10 @@ mod tests {
             }
         }
         assert_eq!(router.loads(), vec![40, 40, 40, 40]);
-        router.update_rank_kv_state(0, 25_000, 100_000, 2_500_000);
-        router.update_rank_kv_state(1, 25_000, 100_000, 1_800_000);
-        router.update_rank_kv_state(2, 25_000, 100_000, 300_000);
-        router.update_rank_kv_state(3, 25_000, 100_000, 1_200_000);
+        router.update_rank_kv_state(0, 25_000, 100_000, 64_000);
+        router.update_rank_kv_state(1, 25_000, 100_000, 48_000);
+        router.update_rank_kv_state(2, 25_000, 100_000, 16_000);
+        router.update_rank_kv_state(3, 25_000, 100_000, 32_000);
 
         let fresh_b: Vec<u32> = (0u32..4096).map(|j| 620_000_000 + j).collect();
         let (chosen_b, guard_b) = router.route(&fresh_b);
@@ -6825,21 +6850,26 @@ mod tests {
         );
         drop(rep_guard);
 
-        // 2. `route_narrow` tracks uncached prefill tokens on its owner rank and releases on drop.
+        // 2. `route_narrow` executes identical prefill across every rank (shadow replicas
+        //    carry no router load guard), so differential per-rank uncached backlog stays 0.
         let narrow_prompt: Vec<u32> = (0u32..4096).map(|j| 710_000_000 + j).collect();
         let (narrow_rank, narrow_guard) = router.route_narrow(&narrow_prompt);
-        let mut expected = vec![0u64; 4];
-        expected[narrow_rank] = 4096;
-        assert_eq!(router.inflight_uncached_tokens(), expected);
+        assert_eq!(
+            router.inflight_uncached_tokens(),
+            vec![0, 0, 0, 0],
+            "Narrow admission on owner rank {narrow_rank} must not skew per-rank uncached backlog"
+        );
+        assert_eq!(router.loads()[narrow_rank], 1);
         drop(narrow_guard);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
         assert_eq!(router.inflight_uncached_tokens(), vec![0, 0, 0, 0]);
 
-        // 3. `route_group_narrow` splits uncached tokens across returned guards cleanly.
+        // 3. `route_group_narrow` likewise keeps differential backlog at 0 across all guards.
         let (grp_rank, grp_guards) = router.route_group_narrow(&narrow_prompt, 3);
-        let mut expected_grp = vec![0u64; 4];
-        expected_grp[grp_rank] = 4096;
-        assert_eq!(router.inflight_uncached_tokens(), expected_grp);
+        assert_eq!(router.loads()[grp_rank], 3);
+        assert_eq!(router.inflight_uncached_tokens(), vec![0, 0, 0, 0]);
         drop(grp_guards);
+        assert_eq!(router.loads(), vec![0, 0, 0, 0]);
         assert_eq!(router.inflight_uncached_tokens(), vec![0, 0, 0, 0]);
 
         // 4. `reserve_among` accounts only for uncached suffix tokens past verified residency.
@@ -6852,6 +6882,34 @@ mod tests {
         assert_eq!(router.inflight_uncached_tokens(), vec![0, 0, 1024, 0]);
         drop(res_guard);
         assert_eq!(router.inflight_uncached_tokens(), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn router_prefix_directory_enforces_cap_on_shrink_and_hit_trim() {
+        let router = Arc::new(DpRouter::with_directory_cap(4, 32, vec![16, 32], 12));
+        let first_prompt: Vec<u32> = (0u32..128).map(|j| 800_000_000 + j).collect();
+        for i in 0..12u32 {
+            let p: Vec<u32> = (0u32..128).map(|j| 800_000_000 + i * 1_000 + j).collect();
+            router.record_rank_prefix((i as usize) % 4, &p);
+        }
+        assert_eq!(router.state.lock().unwrap().directory.len(), 12);
+
+        // Shrinking the directory cap immediately trims entries down to the new cap.
+        router.set_directory_cap(5);
+        assert!(router.state.lock().unwrap().directory.len() <= 5);
+
+        // Even if `max_directory_entries` shrinks without pre-trimming, a hit in
+        // `touch_or_insert` trims back down to `max_entries` immediately.
+        router.record_rank_prefix(0, &first_prompt);
+        router.state.lock().unwrap().max_directory_entries = 3;
+        router.record_rank_prefix(0, &first_prompt);
+        assert!(router.state.lock().unwrap().directory.len() <= 3);
+
+        // Zero cap clears the directory completely on hit or miss.
+        router.set_directory_cap(0);
+        assert_eq!(router.state.lock().unwrap().directory.len(), 0);
+        router.record_rank_prefix(0, &first_prompt);
+        assert_eq!(router.state.lock().unwrap().directory.len(), 0);
     }
 
     #[test]
