@@ -76,6 +76,8 @@ struct FetchNode {
 struct Inbound {
     ticket: InboundTicket,
     chain: Match,
+    /// Optional DP-EP rank that owns this inbound restore's destination GPU IDs.
+    target_rank: Option<usize>,
     /// Tokens the restore saves over prefill.
     tokens: u64,
     nodes: Vec<FetchNode>,
@@ -115,6 +117,7 @@ pub struct CompositeStore {
     /// Declared before `memory` so Drop joins `DiskThread` before unmapping DRAM slabs.
     disk: DiskStore,
     memory: MemoryStore,
+    target_rank: Option<usize>,
     stats: StoreStats,
     outbound: HashMap<PrefixKey, Outbound>,
     inbound: HashMap<PrefixKey, Inbound>,
@@ -206,6 +209,7 @@ impl CompositeStore {
         Ok(Self {
             memory,
             disk,
+            target_rank: None,
             stats: StoreStats {
                 outbound_rate: memory_stats.outbound_rate,
                 inbound_rate: memory_stats.inbound_rate,
@@ -1738,6 +1742,7 @@ impl CompositeStore {
             .iter()
             .all(|node| matches!(node.state, NodeState::Resident))
         {
+            self.memory.set_target_rank(inbound.target_rank);
             match self
                 .memory
                 .fetch_chain(&inbound.chain, inbound.ticket.clone())
@@ -2156,6 +2161,12 @@ impl HostStore for CompositeStore {
         self.retains_chain(&hit.chain) || self.disk.can_fetch(hit)
     }
 
+    fn set_target_rank(&mut self, rank: Option<usize>) {
+        self.target_rank = rank;
+        self.memory.set_target_rank(rank);
+        self.disk.set_target_rank(rank);
+    }
+
     fn inbound_in_flight(&self) -> usize {
         self.inbound.len() + self.disk.inbound_in_flight()
     }
@@ -2220,6 +2231,7 @@ impl HostStore for CompositeStore {
             tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
             ticket,
             chain,
+            target_rank: self.target_rank,
             nodes,
             disk_pinned: Vec::new(),
             reads: 0,
@@ -2261,6 +2273,7 @@ impl HostStore for CompositeStore {
             .iter()
             .all(|node| matches!(node.state, NodeState::Resident))
         {
+            self.memory.set_target_rank(inbound.target_rank);
             if let Err(error) = self
                 .memory
                 .fetch_chain(&inbound.chain, inbound.ticket.clone())

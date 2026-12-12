@@ -45,6 +45,7 @@ fn usage() -> String {
            --host-snapshot-rows <N>          Model DP-EP host-DRAM state-snapshot overflow with N host rows/rank\n\
            --host-kv-gib <F>                 Model host-DRAM KV-page offload with F GiB/rank (0 = disabled)\n\
            --host-kv-shared                  Pool all ranks' --host-kv-gib into one cross-rank shared host KV cache\n\
+           --simulate-restart                Clear GPU KV and DpRouter SLRU at window open while keeping host/disk KV\n\
            --cold-churn-rate <F>             Fraction of lanes rotated to cold salted sessions per period [default: 0.0]\n\
            --cold-churn-period-s <F>         Cold-churn rotation refill period in seconds [default: 60]\n\
            --cold-churn-scope <full|user>    Cold-churn salting scope (full = token 0, user = after system head) [default: full]\n\
@@ -79,6 +80,7 @@ pub fn run_cli() -> Result<()> {
     let mut host_snapshot_rows_override: Option<u32> = None;
     let mut host_kv_gib: f64 = 0.0;
     let mut host_kv_shared = false;
+    let mut simulate_restart = false;
     let mut cold_churn_rate: f64 = 0.0;
     let mut cold_churn_period_s: f64 = 60.0;
     let mut cold_churn_scope = ColdChurnScope::Full;
@@ -224,6 +226,9 @@ pub fn run_cli() -> Result<()> {
             "--host-kv-shared" => {
                 host_kv_shared = true;
             }
+            "--simulate-restart" => {
+                simulate_restart = true;
+            }
             "--cold-churn-rate" => {
                 i += 1;
                 let v = args
@@ -330,6 +335,7 @@ pub fn run_cli() -> Result<()> {
         cold_churn_scope,
         host_kv_gib,
         host_kv_shared,
+        simulate_restart,
     };
 
     let report = run_simulation(&traces, &profile, &cfg)?;
@@ -425,6 +431,7 @@ mod tests {
             cold_churn_scope: ColdChurnScope::Full,
             host_kv_gib: 0.0,
             host_kv_shared: false,
+            simulate_restart: false,
         };
 
         let r1 = run_simulation(&traces, &profile, &cfg).expect("sim run 1");
@@ -472,6 +479,7 @@ mod tests {
             cold_churn_scope: ColdChurnScope::Full,
             host_kv_gib: 0.0,
             host_kv_shared: false,
+            simulate_restart: false,
         };
         let r240 = run_simulation(&traces, &p240, &cfg).expect("240w run");
         let r450 = run_simulation(&traces, &p450, &cfg).expect("450w run");
@@ -529,6 +537,7 @@ mod tests {
             cold_churn_scope: ColdChurnScope::Full,
             host_kv_gib: 0.0,
             host_kv_shared: false,
+            simulate_restart: false,
         };
         let report = run_simulation(&traces, &profile, &cfg).expect("C8 Narrow run");
         assert!(
@@ -579,6 +588,7 @@ mod tests {
             cold_churn_scope: ColdChurnScope::Full,
             host_kv_gib: 0.0,
             host_kv_shared: false,
+            simulate_restart: false,
         };
         let host_cfg = SimConfig {
             host_snapshot_rows_override: Some(512),
@@ -629,6 +639,7 @@ mod tests {
             cold_churn_scope: ColdChurnScope::Full,
             host_kv_gib: 0.0,
             host_kv_shared: false,
+            simulate_restart: false,
         };
         let report = run_simulation(&traces, &profile, &cfg).expect("cold-churn run");
         let buckets = &report.window.usability_buckets;
@@ -709,15 +720,18 @@ mod tests {
             cold_churn_scope: ColdChurnScope::Full,
             host_kv_gib: 0.0,
             host_kv_shared: false,
+            simulate_restart: false,
         };
         let per_rank_cfg = SimConfig {
             host_kv_gib: 1.0,
             host_kv_shared: false,
+            simulate_restart: false,
             ..base_cfg.clone()
         };
         let shared_cfg = SimConfig {
             host_kv_gib: 1.0,
             host_kv_shared: true,
+            simulate_restart: false,
             ..base_cfg.clone()
         };
 
@@ -760,6 +774,61 @@ mod tests {
             shared.window.cache_at_close.host_kv_capacity_pages,
             per_rank.window.cache_at_close.host_kv_capacity_pages,
             "shared pool total capacity must equal sum of per-rank budgets"
+        );
+    }
+
+    #[test]
+    fn dp_ep_trace_sim_simulate_restart_shared_host_kv_beats_per_rank() {
+        let mut wl = synthetic_workload(64);
+        wl.shared_head_tokens = 0;
+        for tr in &mut wl.traces {
+            tr.shared_head = false;
+            tr.session_boundary = 0;
+        }
+        let profile = HardwareProfile::dsv41_export1f_240w();
+        let traces = prepare_workload(&wl, 1.0, profile.max_sequence_tokens);
+        let stage_a_cfg = SimConfig {
+            concurrency: 32,
+            window_seconds: 15.0,
+            warm_turns_per_trace: 2,
+            warm_full_pool: true,
+            skip_warm: false,
+            output_scale: 1.0,
+            seed: 23,
+            enable_split_spec: true,
+            enable_narrow: false,
+            enable_coalesce: true,
+            enable_wide_packed_prefill: false,
+            kv_pages_override: Some(vec![2048; 4]),
+            snapshots_override: Some(128),
+            snapshot_alias_pages_override: Some(0),
+            host_snapshot_rows_override: None,
+            max_active_per_rank_override: Some(32),
+            draft_tokens_override: None,
+            cold_churn_rate: 0.0,
+            cold_churn_period_s: 60.0,
+            cold_churn_scope: ColdChurnScope::Full,
+            host_kv_gib: 1.0,
+            host_kv_shared: false,
+            simulate_restart: true,
+        };
+        let stage_b_cfg = SimConfig {
+            host_kv_shared: true,
+            ..stage_a_cfg.clone()
+        };
+        let stage_a = run_simulation(&traces, &profile, &stage_a_cfg).expect("stage A restart");
+        let stage_b = run_simulation(&traces, &profile, &stage_b_cfg).expect("stage B restart");
+        assert!(
+            stage_b.window.host_kv_restores_delta > stage_a.window.host_kv_restores_delta,
+            "shared host KV ({} restores) must outperform per-rank ({} restores) after restart",
+            stage_b.window.host_kv_restores_delta,
+            stage_a.window.host_kv_restores_delta,
+        );
+        assert!(
+            stage_b.window.cached_pct > stage_a.window.cached_pct,
+            "shared host KV ({:.1}% cached) must outperform per-rank ({:.1}% cached) after restart",
+            stage_b.window.cached_pct,
+            stage_a.window.cached_pct,
         );
     }
 }

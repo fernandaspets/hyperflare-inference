@@ -578,21 +578,28 @@ mod imp {
                 }
                 if s.length > 0 {
                     let staged = base + s.offset as u64;
-                    let (dst, src) = if gather {
+                    let (dst_base, src_base) = if gather {
                         (staged, s.device)
                     } else {
                         (s.device, staged)
                     };
-                    // SAFETY: Both `staged` (GPU codec staging buffer) and `s.device`
-                    // (either GPU cache memory or portable device-mapped pinned host
-                    // snapshot memory) are live, valid UVA ranges for `s.length` bytes;
-                    // `copy_batch` dispatches direction-agnostic UVA copies across all
-                    // memory spaces.
-                    unsafe {
-                        stream
-                            .copy_batch(&[dst], &[src], &[s.length])
-                            .map_err(io_err)?
-                    };
+                    let mut done = 0usize;
+                    while done < s.length {
+                        let chunk = (s.length - done).min(crate::cuda::BATCH_BYTES);
+                        let dst = dst_base + done as u64;
+                        let src = src_base + done as u64;
+                        // SAFETY: Both `staged` (GPU codec staging buffer) and `s.device`
+                        // (either GPU cache memory or portable device-mapped pinned host
+                        // snapshot memory) are live, valid UVA ranges for `s.length` bytes;
+                        // chunking to `BATCH_BYTES` stays within `copy_batch`'s per-call bound
+                        // while dispatching direction-agnostic UVA copies across memory spaces.
+                        unsafe {
+                            stream
+                                .copy_batch(&[dst], &[src], &[chunk])
+                                .map_err(io_err)?
+                        };
+                        done += chunk;
+                    }
                 }
             }
             Ok(())

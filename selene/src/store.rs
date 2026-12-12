@@ -372,6 +372,9 @@ pub(crate) fn retry_once(failures: &mut u8) -> Retirement {
 /// `poll` and stops producing events. The worker then stops, so ids and pins
 /// held by transfers it cannot account for are never reused or released.
 pub trait HostStore {
+    /// Selects a single target rank for subsequent `store` / `fetch` transfer jobs on a
+    /// shared data-parallel single-host store (`None` targets every local rank).
+    fn set_target_rank(&mut self, _rank: Option<usize>) {}
     /// Deepest record chain extending `resident` and strictly below `before`.
     fn lookup(&mut self, history: &dyn History, resident: u64, before: u64) -> Option<HostHit>;
     /// Copy a published checkpoint. Only Queued promises an event and retains

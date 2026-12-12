@@ -32,6 +32,8 @@ pub enum Direction {
 pub struct Job {
     pub id: JobId,
     pub window: u32,
+    /// Optional single-rank target for shared data-parallel stores (`None` copies all ranks).
+    pub target_rank: Option<usize>,
     pub codec: Option<Arc<crate::codec_copy::Window>>,
     pub direction: Direction,
     /// Inbound pages and row contain one verified share, reused by every local rank.

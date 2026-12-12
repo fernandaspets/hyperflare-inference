@@ -1394,6 +1394,7 @@ mod tests {
         let peer_guard = copy_gate.as_ref().map(|g| g.enter_peer_graph().unwrap());
         transfers
             .submit(Job {
+                target_rank: None,
                 id: flare_selene::JobId(1),
                 window: 0,
                 direction: Direction::Out,
@@ -1448,6 +1449,7 @@ mod tests {
         );
         transfers
             .submit(Job {
+                target_rank: None,
                 id: flare_selene::JobId(2),
                 window: 0,
                 direction: Direction::In,
@@ -1488,6 +1490,7 @@ mod tests {
         );
         transfers
             .submit(Job {
+                target_rank: None,
                 id: flare_selene::JobId(3),
                 window: 0,
                 direction: Direction::In,
@@ -1659,6 +1662,7 @@ mod tests {
         run_one(
             &mut cpu_xfer,
             Job {
+                target_rank: None,
                 id: flare_selene::JobId(1),
                 window: 0,
                 direction: Direction::Out,
@@ -1689,6 +1693,7 @@ mod tests {
         run_one(
             &mut gpu_xfer,
             Job {
+                target_rank: None,
                 id: flare_selene::JobId(2),
                 window: 0,
                 direction: Direction::In,
@@ -1706,6 +1711,7 @@ mod tests {
         run_one(
             &mut gpu_xfer,
             Job {
+                target_rank: None,
                 id: flare_selene::JobId(3),
                 window: 0,
                 direction: Direction::Out,
@@ -1736,6 +1742,7 @@ mod tests {
         run_one(
             &mut cpu_xfer,
             Job {
+                target_rank: None,
                 id: flare_selene::JobId(4),
                 window: 0,
                 direction: Direction::In,

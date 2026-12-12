@@ -81,6 +81,7 @@ impl Drop for Fixture {
 
 fn job(window: usize, distinct_ids: bool) -> Job {
     Job {
+        target_rank: None,
         codec: None,
         id: JobId(if distinct_ids { window as u64 + 1 } else { 1 }),
         window: if distinct_ids { 0 } else { window as u32 },

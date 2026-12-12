@@ -5,7 +5,9 @@
  */
 
 //! Preparation and assembly of local and pooled checkpoint stores.
+pub mod dp_ep_shared;
 pub mod sharded;
+pub use dp_ep_shared::{SharedDpEpRankStore, share_across_dp_ep_ranks};
 use crate::{
     CacheGeometry, HostStore, Layout, Result, composite, disk, disk_store, geometry, input, memory,
     pool, pool::PoolOptions, record, shard, slab,
@@ -385,6 +387,8 @@ pub struct Prepared {
     pub shards: Vec<crate::shard::Link>,
     pub(crate) pool_joined: bool,
     pub pool: Option<pool::PreparedPool>,
+    /// True when one single-rank-layout local store is shared across all DP-EP ranks.
+    pub data_parallel_shared: bool,
     pub drain_on_shutdown: Duration,
     pub max_age: Duration,
     pub timings: PrepareTimings,
@@ -493,6 +497,9 @@ impl Prepared {
                 details.join(", "),
             ));
         }
+        if self.data_parallel_shared && self.geometry.len() > 1 {
+            parts.push(format!("shared across {} DP-EP ranks", self.geometry.len()));
+        }
         parts.join(" · ")
     }
 }
@@ -582,6 +589,15 @@ impl Binding {
             .lock()
             .as_ref()
             .map(|prepared| prepared.geometry.len())
+    }
+
+    /// Whether this prepared store shares one single-rank-layout local store
+    /// across all DP-EP ranks.
+    pub fn is_data_parallel_shared(&self) -> bool {
+        self.shared
+            .lock()
+            .as_ref()
+            .is_some_and(|prepared| prepared.data_parallel_shared)
     }
 
     /// Whether this prepared store can serve ranks running in separate processes:
@@ -675,10 +691,65 @@ pub fn prepare_with_inputs_budget_with_progress(
 pub fn prepare_with_inputs_budget_with_scan_progress(
     options: &PrefixCacheOffload,
     identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    registrar: &dyn crate::HostRegistrar,
+    on_step: impl FnMut(&str),
+    scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
+) -> Result<Preparation> {
+    prepare_inner(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
+        false,
+        registrar,
+        on_step,
+        scan_observer,
+    )
+}
+
+/// Prepare one shared single-rank-layout local host prefix store serving every
+/// local DP-EP rank (`memory` and/or `disk`, rejecting remote pools and shards).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_shared_dp_ep_with_scan_progress(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    registrar: &dyn crate::HostRegistrar,
+    on_step: impl FnMut(&str),
+    scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
+) -> Result<Preparation> {
+    prepare_inner(
+        options,
+        identity,
+        geometry,
+        contexts,
+        inputs,
+        host_budget,
+        true,
+        registrar,
+        on_step,
+        scan_observer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_inner(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
     mut geometry: Vec<CacheGeometry>,
     contexts: Vec<(usize, i32)>,
     inputs: PrepareInputs,
     host_budget: Option<u64>,
+    data_parallel_shared: bool,
     registrar: &dyn crate::HostRegistrar,
     mut on_step: impl FnMut(&str),
     scan_observer: Option<std::sync::Arc<dyn ScanObserver>>,
@@ -694,12 +765,46 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     if !options.enabled() {
         return Ok(Preparation::None("disabled".to_owned()));
     }
+    if data_parallel_shared {
+        if options.pool.is_some() {
+            return Err(
+                "remote prefix-cache pools (--prefix-cache-pool) are not supported with shared DP-EP host stores"
+                    .into(),
+            );
+        }
+        if shard.is_some() {
+            return Err("sharded multi-host prefix stores are not supported with shared DP-EP host stores".into());
+        }
+        if geometry.is_empty() || contexts.len() != geometry.len() {
+            return Err(format!(
+                "shared DP-EP host prefix store requires matching rank geometry ({}) and contexts ({})",
+                geometry.len(),
+                contexts.len()
+            )
+            .into());
+        }
+    }
     for rank in &mut geometry {
         rank.placement = options.compression;
     }
-    let layout = Layout::new(&geometry)?;
-    let fingerprint = match (shard, geometry.as_slice()) {
-        (None, _) => geometry::fingerprint(&geometry),
+    if data_parallel_shared {
+        for (idx, rank) in geometry.iter().enumerate().skip(1) {
+            if !rank.same_layout(&geometry[0]) {
+                return Err(format!(
+                    "shared DP-EP host prefix store requires identical rank cache layouts; rank {idx} differs from rank 0"
+                )
+                .into());
+            }
+        }
+    }
+    let record_geometry: &[CacheGeometry] = if data_parallel_shared {
+        &geometry[..1]
+    } else {
+        &geometry[..]
+    };
+    let layout = Layout::new(record_geometry)?;
+    let fingerprint = match (shard, record_geometry) {
+        (None, _) => geometry::fingerprint(record_geometry),
         (Some((rank, world)), [local]) => geometry::shard_fingerprint(local, rank, world),
         (Some(_), _) => {
             return Err("a rank process of a multi-host core holds exactly one rank".into());
@@ -765,7 +870,11 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
     let mut timings = PrepareTimings::default();
     let memory_pool = if capture || checkpoint_memory != 0 || directory.is_some() {
         let (_, host) = effective.headroom_inner(
-            contexts.len(),
+            if data_parallel_shared {
+                1
+            } else {
+                contexts.len()
+            },
             &layout,
             inputs,
             local_pages,
@@ -784,10 +893,13 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         }
         let size_label = gibibytes(bytes);
         // Shared and compressed records must be readable by the CPU.
-        // Memory-only pools split by rank through HOST_NUMA VMM where the driver
+        // Shared DP-EP pools also require every rank context to access the
+        // complete portable host slab mapping rather than rank-partitioned slices.
+        // Memory-only TP pools split by rank through HOST_NUMA VMM where the driver
         // supports it, and fall back to a registered anonymous mapping on hosts
         // without HOST_NUMA VMM (such as GA10B or Windows).
-        let split = if directory.is_none()
+        let split = if !data_parallel_shared
+            && directory.is_none()
             && effective.pool.is_none()
             && effective.compression == KvCompression::Off
         {
@@ -827,8 +939,8 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
                 directory,
                 &identity,
                 &fingerprint,
-                geometry[0].page_tokens,
-                &record::rank_sizes(&geometry),
+                record_geometry[0].page_tokens,
+                &record::rank_sizes(record_geometry),
                 scan_observer.as_deref(),
             )?;
             timings.disk_scan = Some(started.elapsed());
@@ -876,6 +988,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         shards: Vec::new(),
         pool_joined: false,
         pool: None,
+        data_parallel_shared,
         timings,
     })))
 }
@@ -918,6 +1031,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         shards,
         pool_joined: _,
         pool,
+        data_parallel_shared,
         timings: _,
     } = prepared;
     if let Some(pool) = &pool {
@@ -955,12 +1069,17 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
                     disk::DiskThread::start("flare-offload-disk")?,
                 ))
             };
+            let disk_geometry = if data_parallel_shared {
+                vec![geometry[0].clone()]
+            } else {
+                geometry
+            };
             let mut store = disk_store::DiskStore::new(
                 directory,
                 identity,
                 fingerprint,
                 resolved.disk_limit,
-                geometry,
+                disk_geometry,
                 scanned,
                 transport,
             )?;
@@ -986,6 +1105,108 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
             Ok(store)
         }
     }
+}
+
+/// Opens a prepared shared DP-EP local store (`data_parallel_shared == true`,
+/// no remote pool) and returns one `Send` per-rank [`SharedDpEpRankStore`]
+/// handle per DP-EP rank.
+pub fn open_shared_dp_ep(
+    prepared: Prepared,
+    factory: &dyn CopierFactory,
+) -> Result<Vec<SharedDpEpRankStore>> {
+    if !prepared.data_parallel_shared {
+        return Err("open_shared_dp_ep requires a data-parallel shared preparation".into());
+    }
+    if prepared.pool.is_some() || prepared.pool_joined {
+        return Err(
+            "remote prefix-cache pools (--prefix-cache-pool) are not supported with shared DP-EP host stores"
+                .into(),
+        );
+    }
+    let world_size = prepared.geometry.len();
+    let Prepared {
+        inputs: _,
+        drain_on_shutdown,
+        max_age,
+        disk_budget,
+        resolved,
+        identity,
+        fingerprint,
+        geometry,
+        layout: _,
+        contexts,
+        memory_pool,
+        warm_bytes,
+        required_intake: _,
+        sized_concurrency: _,
+        rank_process: _,
+        scanned,
+        directory_lock,
+        shards,
+        pool_joined: _,
+        pool: _,
+        data_parallel_shared: _,
+        timings: _,
+    } = prepared;
+    if !shards.is_empty() {
+        return Err("sharded multi-host prefix stores are not supported with shared DP-EP host stores".into());
+    }
+    let memory = memory_pool
+        .as_ref()
+        .filter(|_| warm_bytes != 0)
+        .map(|pool| {
+            let transfers = factory.mapped(&contexts, geometry.clone(), pool)?;
+            let mut store = memory::MemoryStore::open(
+                identity,
+                pool.clone(),
+                transfers,
+                directory_lock.is_some(),
+                false,
+            )?;
+            store.index_mut().max_age = max_age;
+            Ok::<_, crate::Error>(store)
+        })
+        .transpose()?;
+    let disk = directory_lock
+        .map(|directory| {
+            let disk_transfers = factory.mapped(
+                &contexts,
+                geometry.clone(),
+                memory_pool
+                    .as_ref()
+                    .ok_or("disk transfers require a slot pool")?,
+            )?;
+            let transport: Box<dyn disk_store::DiskTransport> = Box::new(disk_store::Staged::new(
+                memory_pool.clone(),
+                disk_transfers,
+                disk::DiskThread::start("flare-offload-disk")?,
+            ));
+            let disk_geometry = vec![geometry[0].clone()];
+            let mut store = disk_store::DiskStore::new(
+                directory,
+                identity,
+                fingerprint,
+                resolved.disk_limit,
+                disk_geometry,
+                scanned,
+                transport,
+            )?;
+            store.index_mut().max_age = max_age;
+            store.share_budget(disk_budget.clone());
+            Ok::<_, crate::Error>(store)
+        })
+        .transpose()?;
+    let store: Box<dyn HostStore + Send> = match (memory, disk) {
+        (Some(memory), Some(disk)) => {
+            let mut composite = composite::CompositeStore::new(memory, disk)?;
+            composite.drain_on_shutdown = drain_on_shutdown;
+            Box::new(composite)
+        }
+        (Some(memory), None) => Box::new(memory),
+        (None, Some(disk)) => Box::new(disk),
+        (None, None) => return Err("no prefix store tier is configured".into()),
+    };
+    share_across_dp_ep_ranks(store, world_size)
 }
 
 #[cfg(windows)]

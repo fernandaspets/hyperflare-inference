@@ -197,6 +197,7 @@ struct DeviceInbound {
     segments: Vec<DeviceSegmentRef>,
     pages: Vec<PageId>,
     slot: StateSlotId,
+    target_rank: Option<usize>,
     plans: Vec<WindowPlan>,
     started: Vec<bool>,
     active: Vec<DeviceActiveWindow>,
@@ -211,6 +212,7 @@ impl DeviceInbound {
         segments: Vec<DeviceSegmentRef>,
         pages: Vec<PageId>,
         slot: StateSlotId,
+        target_rank: Option<usize>,
         plans: Vec<WindowPlan>,
     ) -> Self {
         let started = vec![false; plans.len()];
@@ -218,6 +220,7 @@ impl DeviceInbound {
             segments,
             pages,
             slot,
+            target_rank,
             plans,
             started,
             active: Vec::with_capacity(WINDOWS_IN_FLIGHT),
@@ -384,6 +387,7 @@ impl DeviceCoalescer {
         id: JobId,
         plan: Vec<FetchSegment>,
         ticket: &InboundTicket,
+        target_rank: Option<usize>,
     ) -> Result<()> {
         let pages: usize = plan.iter().map(|segment| segment.pages as usize).sum();
         if pages != ticket.pages.len() {
@@ -420,7 +424,7 @@ impl DeviceCoalescer {
         }
         self.device_inbound.insert(
             id,
-            DeviceInbound::new(segments, ticket.pages.clone(), ticket.slot, plans),
+            DeviceInbound::new(segments, ticket.pages.clone(), ticket.slot, target_rank, plans),
         );
         Ok(())
     }
@@ -1180,6 +1184,7 @@ impl DeviceCoalescer {
             }
             let first_logical = layout.offer().first_page + plan.first as u64;
             return Ok(copier::Job {
+                target_rank: record.target_rank,
                 codec: Some(crate::codec_copy::Window::restore_pinned(
                     first_logical,
                     packets,
@@ -1197,6 +1202,7 @@ impl DeviceCoalescer {
             });
         }
         Ok(copier::Job {
+            target_rank: record.target_rank,
             codec: None,
             replication: Default::default(),
             id,

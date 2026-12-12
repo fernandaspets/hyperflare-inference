@@ -1879,6 +1879,7 @@ pub(crate) fn jobs_of(
             )
         });
         jobs.push(Job {
+            target_rank: None,
             codec: None,
             replication: Default::default(),
             id: JobId(0),
@@ -2339,6 +2340,7 @@ mod tests {
         let mk_job = |window: u32, page: u32| Job {
             id: JobId(0),
             window,
+            target_rank: None,
             codec: None,
             direction: Direction::In,
             replication: crate::record::Replication::default(),
