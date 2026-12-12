@@ -129,9 +129,16 @@ pub enum Eviction<L> {
 pub struct Index<L> {
     page_tokens: u64,
     nodes: HashMap<PrefixKey, Node<L>>,
+    /// Per-bucket keys kept sorted descending by `consumed_tokens` so `lookup_below_with`
+    /// scans directly without per-bucket heap allocation or sorting.
     buckets: HashMap<[u8; 16], Vec<PrefixKey>>,
     clock: u64,
     order: BTreeSet<(u64, PrefixKey)>,
+    /// Subset of `order` containing nodes with `ready && pins == 0 && children.is_empty()`.
+    ready_unpinned_leaves: BTreeSet<(u64, PrefixKey)>,
+    /// Subset of `order` containing nodes with `ready && pins == 0 && children.len() == 1`
+    /// (the only non-leaf nodes `has_row_below` can ever compact when `need_row == true`).
+    ready_unpinned_single_child: BTreeSet<(u64, PrefixKey)>,
     pub max_age: Duration,
     swept: Option<Instant>,
     notices: Option<NodeNotices>,
@@ -145,9 +152,75 @@ impl<L> Index<L> {
             buckets: HashMap::new(),
             clock: 0,
             order: BTreeSet::new(),
+            ready_unpinned_leaves: BTreeSet::new(),
+            ready_unpinned_single_child: BTreeSet::new(),
             max_age: Duration::ZERO,
             swept: None,
             notices: None,
+        }
+    }
+
+    #[inline]
+    fn remove_from_eviction_indexes(&mut self, accessed: u64, key: PrefixKey) {
+        let entry = (accessed, key);
+        self.ready_unpinned_leaves.remove(&entry);
+        self.ready_unpinned_single_child.remove(&entry);
+    }
+
+    /// Synchronizes `key`'s membership in `ready_unpinned_leaves` and
+    /// `ready_unpinned_single_child` after any `ready`, `pins`, `children`, or
+    /// `accessed` mutation.
+    #[inline]
+    fn sync_eviction_membership(&mut self, key: PrefixKey, old_accessed: Option<u64>) {
+        if let Some(prev) = old_accessed {
+            self.remove_from_eviction_indexes(prev, key);
+        }
+        let Some(node) = self.nodes.get(&key) else {
+            return;
+        };
+        let entry = (node.accessed, key);
+        if old_accessed.is_none() {
+            self.ready_unpinned_leaves.remove(&entry);
+            self.ready_unpinned_single_child.remove(&entry);
+        }
+        if node.ready && node.pins == 0 {
+            match node.children.len() {
+                0 => {
+                    self.ready_unpinned_leaves.insert(entry);
+                }
+                1 => {
+                    self.ready_unpinned_single_child.insert(entry);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn assert_eviction_invariants(&self) {
+        let mut expected_leaves = BTreeSet::new();
+        let mut expected_single = BTreeSet::new();
+        for node in self.nodes.values() {
+            if node.ready && node.pins == 0 {
+                match node.children.len() {
+                    0 => {
+                        expected_leaves.insert((node.accessed, node.key));
+                    }
+                    1 => {
+                        expected_single.insert((node.accessed, node.key));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        debug_assert_eq!(self.ready_unpinned_leaves, expected_leaves);
+        debug_assert_eq!(self.ready_unpinned_single_child, expected_single);
+        for keys in self.buckets.values() {
+            debug_assert!(
+                keys.windows(2)
+                    .all(|pair| pair[0].consumed_tokens >= pair[1].consumed_tokens),
+                "bucket keys must remain sorted descending by consumed_tokens"
+            );
         }
     }
 
@@ -199,6 +272,7 @@ impl<L> Index<L> {
                     parent.ready_children -= 1;
                 }
             }
+            self.sync_eviction_membership(*key, None);
             let node = &self.nodes[key];
             self.notify(
                 if ready {
@@ -227,6 +301,7 @@ impl<L> Index<L> {
             if was_ready {
                 parent.ready_children = parent.ready_children.saturating_sub(1);
             }
+            self.sync_eviction_membership(parent_key, None);
         }
         let mut stack = Vec::new();
         if let Some(node) = self.nodes.get_mut(key) {
@@ -453,7 +528,9 @@ impl<L> Index<L> {
         } else {
             SystemTime::now()
         };
-        self.buckets.entry(bucket).or_default().push(key);
+        let bucket_keys = self.buckets.entry(bucket).or_default();
+        let insert_at = bucket_keys.partition_point(|k| k.consumed_tokens >= key.consumed_tokens);
+        bucket_keys.insert(insert_at, key);
         self.nodes.insert(
             key,
             Node {
@@ -474,6 +551,10 @@ impl<L> Index<L> {
                 last_used,
             },
         );
+        if let Some(parent_key) = parent {
+            self.sync_eviction_membership(parent_key, None);
+        }
+        self.sync_eviction_membership(key, None);
         self.touch_ancestors(&key);
         if ready {
             self.notify(NodeEvent::Ready, &self.nodes[&key]);
@@ -483,10 +564,17 @@ impl<L> Index<L> {
 
     pub fn access_at(&mut self, key: &PrefixKey, tick: u64) {
         self.clock = self.clock.max(tick);
-        if let Some(node) = self.nodes.get_mut(key) {
-            self.order.remove(&(node.accessed, *key));
+        let old_accessed = if let Some(node) = self.nodes.get_mut(key) {
+            let old = node.accessed;
+            self.order.remove(&(old, *key));
             node.accessed = tick;
             self.order.insert((tick, *key));
+            Some(old)
+        } else {
+            None
+        };
+        if let Some(old) = old_accessed {
+            self.sync_eviction_membership(*key, Some(old));
         }
     }
 
@@ -503,16 +591,18 @@ impl<L> Index<L> {
         }
         let node = self.nodes.remove(key).unwrap();
         self.order.remove(&(node.accessed, *key));
+        self.remove_from_eviction_indexes(node.accessed, *key);
         if let Some(keys) = self.buckets.get_mut(&node.bucket) {
             keys.retain(|k| k != key);
             if keys.is_empty() {
                 self.buckets.remove(&node.bucket);
             }
         }
-        if let Some(parent) = node.parent {
-            let parent = self.nodes.get_mut(&parent).unwrap();
+        if let Some(parent_key) = node.parent {
+            let parent = self.nodes.get_mut(&parent_key).unwrap();
             parent.children.retain(|child| child != key);
             parent.ready_children -= u32::from(node.ready);
+            self.sync_eviction_membership(parent_key, None);
         }
         self.notify(NodeEvent::Gone, &node);
         Ok(node)
@@ -548,6 +638,7 @@ impl<L> Index<L> {
         for key in unique {
             let node = self.nodes.remove(&key).unwrap();
             self.order.remove(&(node.accessed, key));
+            self.remove_from_eviction_indexes(node.accessed, key);
             affected_buckets.insert(node.bucket);
             if let Some(parent) = node.parent
                 && !removed.contains(&parent)
@@ -569,6 +660,7 @@ impl<L> Index<L> {
             if let Some(parent) = self.nodes.get_mut(&parent_key) {
                 parent.children.retain(|child| !removed.contains(child));
                 parent.ready_children -= ready_removed;
+                self.sync_eviction_membership(parent_key, None);
             }
         }
         Ok(out)
@@ -627,10 +719,15 @@ impl<L> Index<L> {
             .nodes
             .get_mut(key)
             .ok_or_else(|| invalid("cannot pin an unindexed host record"))?;
+        let was_unpinned = node.pins == 0;
+        let accessed = node.accessed;
         node.pins = node
             .pins
             .checked_add(1)
             .ok_or_else(|| invalid("host record pin count exhausted"))?;
+        if was_unpinned {
+            self.remove_from_eviction_indexes(accessed, *key);
+        }
         Ok(())
     }
 
@@ -643,6 +740,9 @@ impl<L> Index<L> {
             .pins
             .checked_sub(1)
             .ok_or_else(|| invalid("host record has no pin to release"))?;
+        if node.pins == 0 {
+            self.sync_eviction_membership(*key, None);
+        }
         Ok(())
     }
 
@@ -683,25 +783,32 @@ impl<L> Index<L> {
             .filter(|boundary| boundary.consumed_tokens <= total)
             .chain(std::iter::once(&root))
             .take_while(|boundary| boundary.consumed_tokens + block > resident);
-        for boundary in probes {
+        let mut matched: Option<(PrefixKey, Match)> = None;
+        'probe: for boundary in probes {
             let Some(keys) = self.buckets.get(&boundary.digest) else {
                 continue;
             };
-            let mut candidates: Vec<PrefixKey> = keys
-                .iter()
-                .copied()
-                .filter(|key| key.consumed_tokens > resident && key.consumed_tokens <= total)
-                .collect();
-            candidates.sort_unstable_by_key(|key| std::cmp::Reverse(key.consumed_tokens));
-            for key in candidates {
+            // Each bucket is kept sorted descending by `consumed_tokens`, so we scan
+            // directly without allocating or sorting and stop once keys drop to <= resident.
+            for &key in keys {
+                if key.consumed_tokens > total {
+                    continue;
+                }
+                if key.consumed_tokens <= resident {
+                    break;
+                }
                 if history.key_at(key.consumed_tokens) != Some(key) {
                     continue;
                 }
                 if let Some(found) = self.chain(&key, resident, &usable) {
-                    self.touch(&key);
-                    return Some(found);
+                    matched = Some((key, found));
+                    break 'probe;
                 }
             }
+        }
+        if let Some((key, found)) = matched {
+            self.touch(&key);
+            return Some(found);
         }
         None
     }
@@ -747,6 +854,7 @@ impl<L> Index<L> {
         }
         let mut nodes = vec![*key];
         let mut cursor = endpoint;
+        let mut available = endpoint.tail_pages;
         let parent_tokens = loop {
             match cursor.parent {
                 None => break 0,
@@ -758,6 +866,7 @@ impl<L> Index<L> {
                     if !usable(node, false) {
                         return None;
                     }
+                    available += node.tail_pages;
                     nodes.push(parent);
                     cursor = node;
                 }
@@ -765,7 +874,6 @@ impl<L> Index<L> {
         };
         nodes.reverse();
         let pt = self.page_tokens;
-        let available: usize = nodes.iter().map(|key| self.nodes[key].tail_pages).sum();
         let expected = (key.consumed_tokens / pt - parent_tokens / pt) as usize;
         if available != expected {
             return None;
@@ -805,6 +913,7 @@ impl<L> Index<L> {
         while let Some(key) = next {
             let node = self.nodes.remove(&key).unwrap();
             self.order.remove(&(node.accessed, key));
+            self.remove_from_eviction_indexes(node.accessed, key);
             if let Some(keys) = self.buckets.get_mut(&node.bucket) {
                 keys.retain(|k| *k != key);
                 if keys.is_empty() {
@@ -822,6 +931,8 @@ impl<L> Index<L> {
                     && !keep(parent_node)
                 {
                     next = Some(parent);
+                } else {
+                    self.sync_eviction_membership(parent, None);
                 }
             }
             self.notify(NodeEvent::Gone, &node);
@@ -836,17 +947,48 @@ impl<L> Index<L> {
         need_row: bool,
         evictable: impl Fn(&Node<L>) -> bool,
     ) -> Option<PrefixKey> {
-        self.ordered()
-            .find(|node| {
-                node.ready
-                    && node.pins == 0
+        #[cfg(debug_assertions)]
+        self.assert_eviction_invariants();
+
+        if !need_row {
+            return self
+                .ready_unpinned_leaves
+                .iter()
+                .map(|(_, key)| &self.nodes[key])
+                .find(|node| evictable(node))
+                .map(|node| node.key);
+        }
+
+        // Merge `ready_unpinned_leaves` (`children == 0`) and `ready_unpinned_single_child`
+        // (`children == 1`, the only non-leaf nodes `has_row_below` can compact) in exact
+        // `(accessed, PrefixKey)` LRU order, skipping all branching ancestors, pinned nodes,
+        // and unready writes.
+        let mut leaves = self.ready_unpinned_leaves.iter().peekable();
+        let mut singles = self.ready_unpinned_single_child.iter().peekable();
+        loop {
+            let pick_leaf = match (leaves.peek(), singles.peek()) {
+                (Some(&leaf), Some(&single)) => leaf <= single,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => return None,
+            };
+            if pick_leaf {
+                let (_, key) = leaves.next().unwrap();
+                let node = &self.nodes[key];
+                if evictable(node) {
+                    return Some(node.key);
+                }
+            } else {
+                let (_, key) = singles.next().unwrap();
+                let node = &self.nodes[key];
+                if node.row
                     && evictable(node)
-                    && (node.children() == 0
-                        || (need_row
-                            && node.row
-                            && self.has_row_below(&node.key, |n| n.ready && n.row)))
-            })
-            .map(|node| node.key)
+                    && self.has_row_below(&node.key, |n| n.ready && n.row)
+                {
+                    return Some(node.key);
+                }
+            }
+        }
     }
 
     /// Retire the oldest eligible leaf or, when `need_row`, compactable ancestor.
@@ -1615,5 +1757,315 @@ mod tests {
         assert_eq!(rest.len(), 4);
         assert!(flat.is_empty());
         assert!(!flat.buckets.contains_key(&bucket));
+        flat.assert_eviction_invariants();
+    }
+
+    #[test]
+    fn eviction_indexes_and_sorted_buckets_match_linear_scan_under_random_tree_ops() {
+        let mut tree: Index<u64> = Index::new(64);
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let next = |state: &mut u64| -> u64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        };
+
+        let linear_candidate = |index: &Index<u64>, need_row: bool, min_loc: u64| -> Option<PrefixKey> {
+            index
+                .ordered()
+                .find(|node| {
+                    node.ready
+                        && node.pins == 0
+                        && node.location >= min_loc
+                        && (node.children() == 0
+                            || (need_row
+                                && node.row
+                                && index.has_row_below(&node.key, |n| n.ready && n.row)))
+                })
+                .map(|node| node.key)
+        };
+
+        // Pre-build 8 distinct histories (each up to 4,096 tokens) so we can also test
+        // `lookup_below` equivalence across shared buckets and varying `resident`/`before`.
+        let histories: Vec<PrefixHistory> = (0..8u32)
+            .map(|seed| {
+                let mut h = PrefixHistory::new(IDENTITY);
+                let tokens: Vec<u32> = (0..4096u32)
+                    .map(|t| {
+                        // Share the first 512 tokens across all 8 sessions so they share buckets.
+                        if t < 512 {
+                            t.wrapping_mul(2654435761)
+                        } else {
+                            t.wrapping_mul(2654435761) ^ seed.wrapping_mul(0x517c_c1b7)
+                        }
+                    })
+                    .collect();
+                h.append(&tokens, &[]).unwrap();
+                h
+            })
+            .collect();
+
+        let mut all_keys: Vec<PrefixKey> = Vec::new();
+        for step in 0..2_000u64 {
+            let op = next(&mut rng) % 10;
+            match op {
+                0..=3 => {
+                    // Insert a new node extending either root or an existing parent on one history.
+                    let h = &histories[(next(&mut rng) as usize) % histories.len()];
+                    let candidates_tok: Vec<u64> = (1..=32).map(|p| p * 64 + (p % 7)).collect();
+                    let tok = candidates_tok[(next(&mut rng) as usize) % candidates_tok.len()];
+                    let key = h.key_at(tok).unwrap();
+                    if !tree.contains(&key) {
+                        // Find deepest already-indexed ancestor on this history.
+                        let parent = candidates_tok
+                            .iter()
+                            .copied()
+                            .filter(|&p| p < tok)
+                            .rev()
+                            .find_map(|p| {
+                                let pk = h.key_at(p).unwrap();
+                                tree.contains(&pk).then_some(pk)
+                            });
+                        let parent_pages = parent.map_or(0, |p| p.consumed_tokens / 64);
+                        let tail_pages = (key.consumed_tokens / 64 - parent_pages) as usize;
+                        if tail_pages > 0 {
+                            let bucket = h.bucket_at(tok).unwrap();
+                            let row = (next(&mut rng) % 4) != 0;
+                            let ready = (next(&mut rng) % 5) != 0;
+                            tree.insert(key, parent, bucket, tail_pages, row, ready, step % 3)
+                                .unwrap();
+                            all_keys.push(key);
+                        }
+                    }
+                }
+                4 if !all_keys.is_empty() => {
+                    let key = all_keys[(next(&mut rng) as usize) % all_keys.len()];
+                    if tree.contains(&key) {
+                        let ready = (next(&mut rng) % 2) == 0;
+                        tree.set_ready(&key, ready).unwrap();
+                    }
+                }
+                5 if !all_keys.is_empty() => {
+                    let key = all_keys[(next(&mut rng) as usize) % all_keys.len()];
+                    if let Some(node) = tree.node(&key) {
+                        if node.pins() == 0 || (next(&mut rng) % 3) == 0 {
+                            tree.pin(&key).unwrap();
+                        } else {
+                            tree.unpin(&key).unwrap();
+                        }
+                    }
+                }
+                6 if !all_keys.is_empty() => {
+                    let key = all_keys[(next(&mut rng) as usize) % all_keys.len()];
+                    if tree.contains(&key) {
+                        if (next(&mut rng) % 2) == 0 {
+                            tree.touch(&key);
+                        } else {
+                            let tick = tree.clock.saturating_add(1 + (next(&mut rng) % 5));
+                            tree.access_at(&key, tick);
+                        }
+                    }
+                }
+                7 if !all_keys.is_empty() => {
+                    // Exercise both `drop_row` and external `node.row = true` refills (matching
+                    // `memory.rs` / `disk_store.rs`).
+                    let key = all_keys[(next(&mut rng) as usize) % all_keys.len()];
+                    if tree.contains(&key) {
+                        if (next(&mut rng) % 2) == 0 {
+                            tree.drop_row(&key);
+                        } else {
+                            tree[&key].row = true;
+                        }
+                    }
+                }
+                8 if !all_keys.is_empty() => {
+                    // Exercise `reparent_to_root` or `remove_node` / `remove_nodes`.
+                    let key = all_keys[(next(&mut rng) as usize) % all_keys.len()];
+                    if let Some(node) = tree.node(&key) {
+                        if node.children() == 0 && !node.pinned() {
+                            if (next(&mut rng) % 2) == 0 {
+                                tree.remove_node(&key).unwrap();
+                            } else {
+                                tree.remove_nodes(&[key]).unwrap();
+                            }
+                        } else if node.parent.is_some() && (next(&mut rng) % 3) == 0 {
+                            let pages = (key.consumed_tokens / 64) as usize;
+                            tree.reparent_to_root(&key, pages);
+                        }
+                    }
+                }
+                _ => {
+                    // Exercise `evict(false, ...)` and `evict(true, ...)`.
+                    let need_row = (next(&mut rng) % 2) == 0;
+                    let _ = tree.evict(need_row, |_| true, |_| false);
+                }
+            }
+
+            tree.assert_eviction_invariants();
+            for min_loc in [0u64, 1, 2] {
+                assert_eq!(
+                    tree.candidate(false, |n| n.location >= min_loc),
+                    linear_candidate(&tree, false, min_loc),
+                    "candidate(false, min_loc={min_loc}) diverged at step {step}"
+                );
+                assert_eq!(
+                    tree.candidate(true, |n| n.location >= min_loc),
+                    linear_candidate(&tree, true, min_loc),
+                    "candidate(true, min_loc={min_loc}) diverged at step {step}"
+                );
+            }
+            if step % 25 == 0 {
+                let h = &histories[(step as usize / 25) % histories.len()];
+                let resident = (next(&mut rng) % 4) * 128;
+                let before = resident + 256 + (next(&mut rng) % 1024);
+                let got = tree.lookup_below(h, resident, before, |n| n.ready);
+                // Verify returned match is the deepest ready complete chain in `(resident, before)`.
+                let best_expected = (1..=32)
+                    .map(|p| p * 64 + (p % 7))
+                    .filter(|&tok| tok > resident && tok < before)
+                    .rev()
+                    .find_map(|tok| {
+                        let k = h.key_at(tok).unwrap();
+                        tree.chain(&k, resident, &|n, _| n.ready)
+                    });
+                assert_eq!(got, best_expected, "lookup_below mismatch at step {step}");
+                tree.assert_eviction_invariants();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_selene_index_eviction_and_lookup_8k_tree() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Build an 8,192-node multi-turn returning-user tree:
+        // - 64 shared system-prompt roots (oldest LRU ticks, each branching to 32 sessions)
+        // - 2,048 active session mid-chain nodes (pinned or with children)
+        // - 6,080 leaf endpoints (first 4,096 pinned active turns, last 1,984 unpinned evictable)
+        // This mirrors a busy returning-user DP4-EP4 shared host-KV store where thousands of
+        // shared ancestors and pinned in-flight records sit ahead of the oldest evictable leaf.
+        let mut tree: Index<u64> = Index::new(64);
+        let mut next_id = 1u64;
+        let mk_key = |consumed: u64, id: u64| -> PrefixKey {
+            let mut digest = [0u8; 16];
+            digest[..8].copy_from_slice(&id.to_le_bytes());
+            PrefixKey {
+                consumed_tokens: consumed,
+                digest,
+            }
+        };
+
+        let mut roots = Vec::with_capacity(64);
+        for r in 0..64u64 {
+            let k = mk_key(512, next_id);
+            next_id += 1;
+            let mut bucket = [0u8; 16];
+            bucket[0] = r as u8;
+            tree.insert(k, None, bucket, 8, true, true, r).unwrap();
+            roots.push(k);
+        }
+        let mut mids = Vec::with_capacity(2_048);
+        for (ri, &root) in roots.iter().enumerate() {
+            for s in 0..32u64 {
+                let k = mk_key(1024 + s * 64, next_id);
+                next_id += 1;
+                let mut bucket = [0u8; 16];
+                bucket[0] = ri as u8;
+                bucket[1] = 1;
+                tree.insert(k, Some(root), bucket, 8 + s as usize, true, true, s)
+                    .unwrap();
+                mids.push(k);
+            }
+        }
+        let mut leaves = Vec::with_capacity(6_080);
+        for i in 0..6_080usize {
+            let parent = mids[i % mids.len()];
+            let consumed = parent.consumed_tokens + 64 * (1 + (i / mids.len()) as u64);
+            let k = mk_key(consumed, next_id);
+            next_id += 1;
+            let mut bucket = [0u8; 16];
+            bucket[0] = (i % 64) as u8;
+            bucket[1] = 2;
+            let tail_pages = ((consumed / 64) - (parent.consumed_tokens / 64)) as usize;
+            tree.insert(k, Some(parent), bucket, tail_pages, true, true, i as u64)
+                .unwrap();
+            if i < 4_096 {
+                tree.pin(&k).unwrap();
+            }
+            leaves.push(k);
+        }
+        assert_eq!(tree.len(), 64 + 2_048 + 6_080);
+
+        const EVICT_ITERS: usize = 2_000;
+        let t0 = Instant::now();
+        for _ in 0..EVICT_ITERS {
+            black_box(tree.candidate(false, |_| true));
+        }
+        let cand_false_ns = t0.elapsed().as_nanos() as f64 / EVICT_ITERS as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..EVICT_ITERS {
+            black_box(tree.candidate(true, |_| true));
+        }
+        let cand_true_ns = t1.elapsed().as_nanos() as f64 / EVICT_ITERS as f64;
+
+        // Lookup benchmark: 32 distinct returning-user sessions sharing the same 512-token
+        // system prompt (all 32 endpoints land in the same `[512, 1024)` bucket at distinct
+        // lengths 576..886), probing both hit and miss across 10,000 lookups.
+        let mut lookup_tree: Index<()> = Index::new(64);
+        let shared_root = history(512);
+        let root_key = shared_root.key_at(512).unwrap();
+        let root_bucket = shared_root.bucket_at(512).unwrap();
+        lookup_tree
+            .insert(root_key, None, root_bucket, 8, true, true, ())
+            .unwrap();
+        let mut target_h: Option<PrefixHistory> = None;
+        for session in 0..32u32 {
+            let mut h = PrefixHistory::new(IDENTITY);
+            let mut toks: Vec<u32> = (0..1_024u32).map(|t| t.wrapping_mul(2654435761)).collect();
+            for t in &mut toks[512..] {
+                *t ^= (session + 1).wrapping_mul(0x9e37_79b9);
+            }
+            h.append(&toks, &[]).unwrap();
+            let tok = 576 + u64::from(session) * 8;
+            let k = h.key_at(tok).unwrap();
+            let bucket = h.bucket_at(tok).unwrap();
+            let tail = (k.consumed_tokens / 64 - 512 / 64) as usize;
+            lookup_tree
+                .insert(k, Some(root_key), bucket, tail, true, true, ())
+                .unwrap();
+            if session == 31 {
+                target_h = Some(h);
+            }
+        }
+        let h_hit = target_h.unwrap();
+        let h_miss = {
+            let mut h = PrefixHistory::new(IDENTITY);
+            let mut toks: Vec<u32> = (0..1_024u32).map(|t| t.wrapping_mul(2654435761)).collect();
+            for t in &mut toks[512..] {
+                *t ^= 0xdead_beef;
+            }
+            h.append(&toks, &[]).unwrap();
+            h
+        };
+        const LOOKUP_ITERS: usize = 10_000;
+        let t2 = Instant::now();
+        for _ in 0..LOOKUP_ITERS {
+            black_box(lookup_tree.lookup_below(&h_hit, 512, u64::MAX, |n| n.ready));
+        }
+        let lookup_hit_ns = t2.elapsed().as_nanos() as f64 / LOOKUP_ITERS as f64;
+
+        let t3 = Instant::now();
+        for _ in 0..LOOKUP_ITERS {
+            black_box(lookup_tree.lookup_below(&h_miss, 512, u64::MAX, |n| n.ready));
+        }
+        let lookup_miss_ns = t3.elapsed().as_nanos() as f64 / LOOKUP_ITERS as f64;
+
+        eprintln!(
+            "BENCH selene_index (8192 nodes, 6208 internal/pinned ahead of leaf): candidate(false)={cand_false_ns:.1} ns | candidate(true)={cand_true_ns:.1} ns | lookup_32bkt_hit={lookup_hit_ns:.1} ns | lookup_32bkt_miss={lookup_miss_ns:.1} ns"
+        );
     }
 }
