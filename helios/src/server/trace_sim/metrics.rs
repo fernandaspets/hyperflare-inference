@@ -130,6 +130,15 @@ pub struct FleetCacheSnapshot {
     pub cache_lookups: u64,
     pub cache_hits: u64,
     pub reused_tokens: u64,
+    pub host_kv_capacity_pages: u64,
+    pub host_kv_used_pages: u64,
+    pub host_kv_records: usize,
+    pub host_kv_stored: u64,
+    pub host_kv_evictions: u64,
+    pub host_kv_restores: u64,
+    pub host_kv_reused_tokens: u64,
+    pub host_kv_bytes_in: u64,
+    pub host_kv_bytes_out: u64,
 }
 
 /// Wave-level execution accumulators for one phase (warm or measured window).
@@ -227,6 +236,8 @@ pub struct WindowSummary {
     pub gpu_busy_pct: f64,
     pub snapshot_publications_delta: u64,
     pub snapshot_evictions_delta: u64,
+    pub host_kv_restores_delta: u64,
+    pub host_kv_reused_tokens_delta: u64,
     pub cache_at_close: FleetCacheSnapshot,
     pub shape_counts: BTreeMap<String, u64>,
     pub usability_buckets: UsabilityBuckets,
@@ -247,6 +258,8 @@ pub struct SimReport {
     pub split_spec_enabled: bool,
     pub narrow_enabled: bool,
     pub coalesce_enabled: bool,
+    pub host_kv_gib_per_rank: f64,
+    pub host_kv_shared: bool,
     pub wall_compute_ms: f64,
     pub boot_cache: FleetCacheSnapshot,
     pub warm: WarmSummary,
@@ -409,6 +422,12 @@ pub fn summarize_window(
         snapshot_evictions_delta: cache_at_close
             .snapshot_evictions
             .saturating_sub(cache_at_open.snapshot_evictions),
+        host_kv_restores_delta: cache_at_close
+            .host_kv_restores
+            .saturating_sub(cache_at_open.host_kv_restores),
+        host_kv_reused_tokens_delta: cache_at_close
+            .host_kv_reused_tokens
+            .saturating_sub(cache_at_open.host_kv_reused_tokens),
         cache_at_close,
         shape_counts: waves.shape_counts.clone(),
         usability_buckets: summarize_usability_buckets(completed.iter().copied()),

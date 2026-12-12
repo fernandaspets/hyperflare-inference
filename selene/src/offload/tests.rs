@@ -1553,3 +1553,65 @@ fn host_memory_bytes_reports_positive_bounded_snapshot() {
     assert!(total > 0);
     assert!(available <= total);
 }
+
+#[test]
+fn startup_attach_per_rank_issues_distinct_single_rank_bindings() {
+    let geometry = vec![crate::testing::geometry(64, &[("kv", 8192)], 8192)];
+    let layout = Layout::new(&geometry).unwrap();
+    let options = PrefixCacheOffload {
+        memory_bytes: Some(16 * layout.page_record_bytes),
+        ..Default::default()
+    };
+    let mut preps = Vec::new();
+    for rank in 0..2 {
+        preps.push(
+            super::prepare_with_inputs(
+                &options,
+                [rank as u8; 32],
+                geometry.clone(),
+                vec![(rank + 1, rank as i32)],
+                inputs(4),
+                &SplitFixtureRegistrar,
+            )
+            .unwrap(),
+        );
+    }
+    let mut startup = super::Startup::default();
+    let summary = startup.attach_per_rank(preps).unwrap();
+    assert!(summary.starts_with("2 independent ranks"), "{summary}");
+    assert!(startup.shared().is_none());
+
+    let b0 = startup.binding(0).expect("rank 0 binding");
+    let b1 = startup.binding(1).expect("rank 1 binding");
+    assert!(startup.binding(2).is_none());
+    assert!(!b0.shares(&b1));
+    assert_eq!(b0.rank(), 0);
+    assert_eq!(b1.rank(), 1);
+    assert!(!b0.has_pool());
+    assert!(!b0.sharded());
+    assert_eq!(b0.geometry_ranks(), Some(1));
+    assert_eq!(b1.geometry_ranks(), Some(1));
+
+    assert!(b0.take().is_some());
+    assert!(b0.take().is_none());
+    assert!(b1.take().is_some());
+    assert!(b1.take().is_none());
+
+    // Mixed Store / None preparations fail closed.
+    let mixed = vec![
+        super::Preparation::None("disabled".to_owned()),
+        super::prepare_with_inputs(
+            &options,
+            [9; 32],
+            geometry,
+            vec![(1, 0)],
+            inputs(4),
+            &SplitFixtureRegistrar,
+        )
+        .unwrap(),
+    ];
+    assert!(startup.attach_per_rank(mixed).is_err());
+
+    startup.reset();
+    assert!(startup.binding(0).is_none());
+}

@@ -583,7 +583,16 @@ mod imp {
                     } else {
                         (s.device, staged)
                     };
-                    unsafe { stream.copy_dtod_async(dst, src, s.length).map_err(io_err)? };
+                    // SAFETY: Both `staged` (GPU codec staging buffer) and `s.device`
+                    // (either GPU cache memory or portable device-mapped pinned host
+                    // snapshot memory) are live, valid UVA ranges for `s.length` bytes;
+                    // `copy_batch` dispatches direction-agnostic UVA copies across all
+                    // memory spaces.
+                    unsafe {
+                        stream
+                            .copy_batch(&[dst], &[src], &[s.length])
+                            .map_err(io_err)?
+                    };
                 }
             }
             Ok(())

@@ -2277,8 +2277,19 @@ impl<'a> Worker<'a> {
         if !executor.has_copy_gate() || self.store.is_none() {
             return;
         }
+        let urgent = self.wants_offload_background_urgent();
+        if urgent != self.offload_background_urgent {
+            self.offload_background_urgent = urgent;
+            executor.set_offload_background_urgent(urgent);
+        }
+    }
+
+    fn wants_offload_background_urgent(&self) -> bool {
+        if self.store.is_none() {
+            return false;
+        }
         let outbound_active = self.store_outbound_in_flight > 0 || !self.exports.is_empty();
-        let urgent = outbound_active
+        outbound_active
             && self.scheduler.has_pinned_checkpoints()
             && (!self.deferred_copyouts.is_empty()
                 || self.scheduler.has_pinned_eviction_pressure()
@@ -2289,10 +2300,34 @@ impl<'a> Worker<'a> {
                 || self
                     .parked
                     .iter()
-                    .any(|(r, _)| r.blocked.is_some_and(AdmissionBlock::waits_on_resources)));
-        if urgent != self.offload_background_urgent {
-            self.offload_background_urgent = urgent;
-            executor.set_offload_background_urgent(urgent);
+                    .any(|(r, _)| r.blocked.is_some_and(AdmissionBlock::waits_on_resources)))
+    }
+
+    fn has_store_in_flight(&self) -> bool {
+        self.store.as_ref().is_some_and(|store| {
+            let stats = store.stats();
+            stats.outbound_in_flight > 0
+                || stats.inbound_in_flight > 0
+                || !self.exports.is_empty()
+                || self.scheduler.stats().inbound_waiting > 0
+        })
+    }
+
+    /// Forward eviction and reuse notices to an attached local host store during
+    /// active Narrow execution without pinning GPU checkpoints or submitting new
+    /// outbound transfers mid-wave.
+    fn drain_narrow_store_notices(&mut self) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        for evicted in self.scheduler.take_evictions() {
+            store.evicted(evicted.key, evicted.heir.as_ref());
+        }
+        if self.scheduler.take_evictions_lost() {
+            store.evictions_lost();
+        }
+        for key in self.scheduler.take_reused() {
+            store.reused(key);
         }
     }
 
@@ -6129,10 +6164,25 @@ impl<'a> Worker<'a> {
     /// Copy newly ready checkpoints out and apply finished host transfers.
     /// Re-admit the waiters of a failed restore without the host store.
     fn service_store(&mut self) -> Result<bool> {
+        let (progress, _) = self.service_store_inner(true)?;
+        Ok(progress)
+    }
+
+    /// Like [`Self::service_store`], returning this rank's [`flare_selene::StoreStats`]
+    /// snapshot so DP-EP can aggregate store gauges across all independent rank stores
+    /// before publishing to shared fleet [`Metrics`].
+    fn service_store_for_dp_ep(&mut self) -> Result<(bool, Option<flare_selene::StoreStats>)> {
+        self.service_store_inner(false)
+    }
+
+    fn service_store_inner(
+        &mut self,
+        publish_metrics: bool,
+    ) -> Result<(bool, Option<flare_selene::StoreStats>)> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let Some(store) = self.store.as_mut() else {
-            return Ok(false);
+            return Ok((false, None));
         };
         use flare_selene::{PublishedCheckpoint, StoreEvent, StoreOutcome, StoreReason};
         let mut events = Vec::new();
@@ -6433,11 +6483,14 @@ impl<'a> Worker<'a> {
         }
         self.deferred_stores = waiting;
         // Store gauges change without events, so they are refreshed every pass.
-        self.metrics.store(store.stats());
+        let latest_stats = store.stats();
+        if publish_metrics {
+            self.metrics.store(latest_stats);
+        }
         for handle in requeued {
             self.requeue(handle, false);
         }
-        Ok(progress)
+        Ok((progress, Some(latest_stats)))
     }
 
     /// Reuse the ordinary admission path when an answer beats the first prefill.

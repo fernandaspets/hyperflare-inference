@@ -18,7 +18,7 @@
 //! required: signed `Snapshot` and `Restore` CUDA graphs execute verbatim against valid
 //! physical `state_pool` row indices.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     Error, ExecutionError, Result,
@@ -363,9 +363,18 @@ fn resolve_snapshot_graph_binding(
         _ => return None,
     };
 
+    let forbidden_source = match graph.kind {
+        GraphKind::Restore => ValueSource::SnapshotStateRow,
+        GraphKind::Snapshot => ValueSource::PrefixStateRow,
+        _ => return None,
+    };
+
     let mut state_row = None;
     let mut live_rows = None;
     for input in &semantics.inputs {
+        if input.source == forbidden_source {
+            return None;
+        }
         if input.source == target_source {
             if input.indexing != InputIndexing::SubmissionRow || input.value_offset != 0 {
                 return None;
@@ -718,38 +727,157 @@ fn chunk_location(host_slot: u32, chunk_rows: usize, row_bytes: usize) -> (usize
     (chunk_idx, offset)
 }
 
+fn resolve_host_snapshot_device_address(
+    row_index: u64,
+    execution_rows: u32,
+    host_rows: u32,
+    chunk_rows: usize,
+    row_bytes: usize,
+    chunk_device_addresses: &[Option<u64>],
+) -> flare_selene::Result<Option<u64>> {
+    if row_index == 0 {
+        return Err(flare_selene::geometry::invalid(
+            "state slot 0 is reserved and cannot be resolved",
+        ));
+    }
+    if row_index < u64::from(execution_rows) {
+        return Ok(None);
+    }
+    let host_slot = row_index - u64::from(execution_rows);
+    if host_slot >= u64::from(host_rows) {
+        return Err(flare_selene::geometry::invalid(format!(
+            "host snapshot row index {row_index} exceeds allocated host overflow pool ({execution_rows}..{})",
+            u64::from(execution_rows) + u64::from(host_rows)
+        )));
+    }
+    let (chunk_idx, offset) = chunk_location(host_slot as u32, chunk_rows, row_bytes);
+    let base = chunk_device_addresses
+        .get(chunk_idx)
+        .copied()
+        .flatten()
+        .ok_or_else(|| {
+            flare_selene::geometry::invalid(format!(
+                "host snapshot chunk {chunk_idx} is not device-mapped for offload transfers"
+            ))
+        })?;
+    let addr = base.checked_add(offset as u64).ok_or_else(|| {
+        flare_selene::geometry::invalid("host snapshot device address overflow")
+    })?;
+    Ok(Some(addr))
+}
+
+struct HostChunk {
+    host: PinnedHost,
+    device_address: Option<u64>,
+}
+
+struct HostSnapshotChunks {
+    chunk_rows: usize,
+    row_bytes: usize,
+    execution_rows: u32,
+    host_rows: u32,
+    usable_kv_pages: u32,
+    chunks: Vec<HostChunk>,
+    device_addresses: Vec<Option<u64>>,
+}
+
+impl crate::offload::RowAddressResolver for HostSnapshotChunks {
+    fn resolve_row_address(&self, row_index: u64) -> flare_selene::Result<Option<u64>> {
+        resolve_host_snapshot_device_address(
+            row_index,
+            self.execution_rows,
+            self.host_rows,
+            self.chunk_rows,
+            self.row_bytes,
+            &self.device_addresses,
+        )
+    }
+
+    fn execution_rows(&self) -> u32 {
+        self.execution_rows
+    }
+
+    fn host_rows(&self) -> u32 {
+        self.host_rows
+    }
+
+    fn usable_kv_pages(&self) -> u32 {
+        self.usable_kv_pages
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+}
+
 /// Active per-rank pinned host-DRAM state-snapshot pool owned by [`super::GraphExecutor`].
 ///
 /// Stored inside `GraphExecutor::Resources` so normal `close()` drains all CUDA streams
 /// before dropping [`PinnedHost`] chunks, while `abandon()` leaks `Resources` safely if a
-/// peer failure strands device work.
+/// peer failure strands device work. When host prefix-cache offload is also active on the
+/// rank, [`Self::row_backing`] shares an `Arc` to the device-mapped pinned chunks so the
+/// offload worker thread can address virtual host-snapshot rows directly via CUDA UVA.
 pub(crate) struct HostSnapshotOverflow {
     rewriter: HostSnapshotRewriter,
-    chunk_rows: usize,
-    chunks: Vec<PinnedHost>,
+    chunks: Arc<HostSnapshotChunks>,
 }
 
 impl HostSnapshotOverflow {
     /// Allocates chunked pinned host-DRAM snapshot storage for `plan` on the current CUDA
-    /// context. If pinned allocation hits host memory or memlock limits partway through,
-    /// retains the completed chunks (or returns `Ok(None)` to fall back to the GPU VMM path
-    /// if fewer than [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`] rows could be allocated). Fatal
-    /// CUDA driver or context errors are propagated as `Err`.
+    /// context. When `device_mapped` is true, chunks are allocated with portable device-mapped
+    /// pinned flags (`CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`) so host prefix
+    /// offload streams can copy virtual snapshot rows directly via CUDA UVA.
+    ///
+    /// If pinned allocation hits host memory or memlock limits partway through, retains the
+    /// completed chunks (or returns `Ok(None)` to fall back to the GPU VMM path if fewer than
+    /// [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`] rows could be allocated). Fatal CUDA driver or
+    /// context errors are propagated as `Err`.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    pub(crate) fn allocate(stream: &Stream, plan: &HostSnapshotPlan) -> Result<Option<Self>> {
+    pub(crate) fn allocate(
+        stream: &Stream,
+        plan: &HostSnapshotPlan,
+        device_mapped: bool,
+    ) -> Result<Option<Self>> {
         let Some((chunk_rows, actual_host_rows, chunks)) =
             allocate_chunks_with(plan.target_host_rows, plan.row_bytes, |nbytes| {
-                stream.host_buffer(nbytes)
+                if device_mapped {
+                    let host = stream.mapped_host_buffer(nbytes)?;
+                    let device_address = stream.mapped_address(&host)? as u64;
+                    Ok(HostChunk {
+                        host,
+                        device_address: Some(device_address),
+                    })
+                } else {
+                    Ok(HostChunk {
+                        host: stream.host_buffer(nbytes)?,
+                        device_address: None,
+                    })
+                }
             })?
         else {
             return Ok(None);
         };
+        let device_addresses = chunks.iter().map(|c| c.device_address).collect();
 
         Ok(Some(Self {
             rewriter: HostSnapshotRewriter::from_plan(plan, actual_host_rows),
-            chunk_rows,
-            chunks,
+            chunks: Arc::new(HostSnapshotChunks {
+                chunk_rows,
+                row_bytes: plan.row_bytes,
+                execution_rows: plan.execution_rows,
+                host_rows: actual_host_rows,
+                usable_kv_pages: plan.usable_kv_pages,
+                chunks,
+                device_addresses,
+            }),
         }))
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn row_backing(&self) -> Option<Arc<dyn crate::offload::RowAddressResolver>> {
+        (!self.chunks.device_addresses.is_empty()
+            && self.chunks.device_addresses.iter().all(Option::is_some))
+        .then(|| Arc::clone(&self.chunks) as Arc<dyn crate::offload::RowAddressResolver>)
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
@@ -777,8 +905,8 @@ impl HostSnapshotOverflow {
 
     pub(crate) fn host_location(&self, host_slot: u32) -> (&PinnedHost, usize) {
         let (chunk_idx, offset) =
-            chunk_location(host_slot, self.chunk_rows, self.rewriter.row_bytes());
-        (&self.chunks[chunk_idx], offset)
+            chunk_location(host_slot, self.chunks.chunk_rows, self.rewriter.row_bytes());
+        (&self.chunks.chunks[chunk_idx].host, offset)
     }
 
     pub(crate) fn prepared_copies(&self) -> &[RowTransfer] {
@@ -1313,5 +1441,113 @@ mod tests {
             description: "invalid device context".into(),
         }));
         assert!(allocate_chunks_with::<Vec<u8>>(256, row_bytes, |_| Err(ctx_err.clone())).is_err());
+    }
+
+    #[test]
+    fn resolve_host_snapshot_device_address_maps_virtual_chunks_and_fails_closed() {
+        let execution_rows = 257u32;
+        let host_rows = 128u32;
+        let chunk_rows = 64usize;
+        let row_bytes = 4096usize;
+        let addrs = [Some(0x10_0000_0000u64), Some(0x20_0000_0000u64)];
+
+        // Slot 0 is reserved.
+        assert!(
+            resolve_host_snapshot_device_address(
+                0,
+                execution_rows,
+                host_rows,
+                chunk_rows,
+                row_bytes,
+                &addrs,
+            )
+            .is_err()
+        );
+        // Live execution rows resolve to None (stay on GPU state_pool).
+        assert_eq!(
+            resolve_host_snapshot_device_address(
+                1,
+                execution_rows,
+                host_rows,
+                chunk_rows,
+                row_bytes,
+                &addrs,
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_host_snapshot_device_address(
+                u64::from(execution_rows - 1),
+                execution_rows,
+                host_rows,
+                chunk_rows,
+                row_bytes,
+                &addrs,
+            )
+            .unwrap(),
+            None
+        );
+        // First virtual host slot (chunk 0, offset 0).
+        assert_eq!(
+            resolve_host_snapshot_device_address(
+                u64::from(execution_rows),
+                execution_rows,
+                host_rows,
+                chunk_rows,
+                row_bytes,
+                &addrs,
+            )
+            .unwrap(),
+            Some(0x10_0000_0000)
+        );
+        // Last slot of chunk 0 and first slot of chunk 1.
+        assert_eq!(
+            resolve_host_snapshot_device_address(
+                u64::from(execution_rows + 63),
+                execution_rows,
+                host_rows,
+                chunk_rows,
+                row_bytes,
+                &addrs,
+            )
+            .unwrap(),
+            Some(0x10_0000_0000 + 63 * 4096)
+        );
+        assert_eq!(
+            resolve_host_snapshot_device_address(
+                u64::from(execution_rows + 64),
+                execution_rows,
+                host_rows,
+                chunk_rows,
+                row_bytes,
+                &addrs,
+            )
+            .unwrap(),
+            Some(0x20_0000_0000)
+        );
+        // Out-of-range virtual slot and unmapped chunks fail closed.
+        assert!(
+            resolve_host_snapshot_device_address(
+                u64::from(execution_rows + host_rows),
+                execution_rows,
+                host_rows,
+                chunk_rows,
+                row_bytes,
+                &addrs,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_host_snapshot_device_address(
+                u64::from(execution_rows),
+                execution_rows,
+                host_rows,
+                chunk_rows,
+                row_bytes,
+                &[None, Some(0x20_0000_0000)],
+            )
+            .is_err()
+        );
     }
 }

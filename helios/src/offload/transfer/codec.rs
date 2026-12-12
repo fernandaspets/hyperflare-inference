@@ -159,6 +159,7 @@ impl RankCodec {
         rank: usize,
         geometry: &CacheGeometry,
         layout: &RankLayout,
+        row_resolver: Option<&dyn crate::offload::RowAddressResolver>,
         stream: &Stream,
         event: &Event,
         copy_gate: Option<&TimedGate<'_>>,
@@ -171,6 +172,7 @@ impl RankCodec {
                 rank,
                 geometry,
                 layout,
+                row_resolver,
                 stream,
                 event,
                 copy_gate,
@@ -182,6 +184,7 @@ impl RankCodec {
                 rank,
                 geometry,
                 layout,
+                row_resolver,
                 stream,
                 event,
                 copy_gate,
@@ -226,6 +229,7 @@ impl RankCodec {
         rank: usize,
         geometry: &CacheGeometry,
         layout: &RankLayout,
+        row_resolver: Option<&dyn crate::offload::RowAddressResolver>,
         stream: &Stream,
         event: &Event,
         copy_gate: Option<&TimedGate<'_>>,
@@ -406,7 +410,13 @@ impl RankCodec {
                 }
                 if let Some((slot, _)) = &job.row {
                     let n = self.cpu.row.original_bytes();
-                    let spans = device_spans(geometry, layout, true, u64::from(slot.0))?;
+                    let spans = device_spans_with_resolver(
+                        geometry,
+                        layout,
+                        row_resolver,
+                        true,
+                        u64::from(slot.0),
+                    )?;
                     let base_unit = PackedUnit {
                         kind: Kind::Row as i32,
                         logical_index: 0,
@@ -532,7 +542,13 @@ impl RankCodec {
                 }
                 if let Some((slot, _)) = &job.row {
                     let n = self.cpu.row.original_bytes();
-                    let spans = device_spans(geometry, layout, true, u64::from(slot.0))?;
+                    let spans = device_spans_with_resolver(
+                        geometry,
+                        layout,
+                        row_resolver,
+                        true,
+                        u64::from(slot.0),
+                    )?;
                     zero_span_gaps(&mut self.cpu.staging.bytes_mut()[..n], &spans);
                     copy_spans_batch(
                         stream,
@@ -740,6 +756,7 @@ impl RankCodec {
         rank: usize,
         geometry: &CacheGeometry,
         layout: &RankLayout,
+        row_resolver: Option<&dyn crate::offload::RowAddressResolver>,
         stream: &Stream,
         event: &Event,
         copy_gate: Option<&TimedGate<'_>>,
@@ -893,7 +910,13 @@ impl RankCodec {
 
         if let Some((slot, _)) = &job.row {
             let n = self.original_bytes(true);
-            let spans = device_spans(geometry, layout, true, u64::from(slot.0))?;
+            let spans = device_spans_with_resolver(
+                geometry,
+                layout,
+                row_resolver,
+                true,
+                u64::from(slot.0),
+            )?;
             let (u, representation, chunks) = select_packet(window, true, 0, rank, n)?;
             let route = self.decode_route(u, representation)?;
             stored += u.stored_length;
@@ -1140,32 +1163,37 @@ fn device_spans(
     row: bool,
     id: u64,
 ) -> Result<Vec<DeviceSpan>> {
-    let capacity = if row {
-        geometry.row_capacity
-    } else {
-        geometry.page_capacity
-    };
-    if (row && id == 0) || id >= capacity {
-        return Err(invalid("codec destination id outside cache"));
-    }
+    device_spans_with_resolver(geometry, layout, None, row, id)
+}
+
+fn device_spans_with_resolver(
+    geometry: &CacheGeometry,
+    layout: &RankLayout,
+    row_resolver: Option<&dyn crate::offload::RowAddressResolver>,
+    row: bool,
+    id: u64,
+) -> Result<Vec<DeviceSpan>> {
     if row {
-        Ok(vec![DeviceSpan {
-            device: geometry.row.unit_address(id),
+        let device = super::resolve_row_unit_address(geometry, row_resolver, id)?;
+        return Ok(vec![DeviceSpan {
+            device,
             offset: 0,
             length: geometry.row.unit_bytes as usize,
-        }])
-    } else {
-        Ok(geometry
-            .planes
-            .iter()
-            .zip(&layout.plane_offsets)
-            .map(|(p, off)| DeviceSpan {
-                device: p.unit_address(id),
-                offset: *off as usize,
-                length: p.unit_bytes as usize,
-            })
-            .collect())
+        }]);
     }
+    if id >= geometry.page_capacity {
+        return Err(invalid("codec destination id outside cache"));
+    }
+    Ok(geometry
+        .planes
+        .iter()
+        .zip(&layout.plane_offsets)
+        .map(|(p, off)| DeviceSpan {
+            device: p.unit_address(id),
+            offset: *off as usize,
+            length: p.unit_bytes as usize,
+        })
+        .collect())
 }
 
 fn decode_error(error: std::io::Error) -> Error {

@@ -37,6 +37,24 @@ pub use flare_selene::offload::{
     Resolved, Shared, input_memory_bytes, parse_drain_on_shutdown, parse_max_age, parse_size,
 };
 
+/// Resolves continuation-state row indices to CUDA UVA-accessible addresses when
+/// cached snapshot rows live in pinned host-DRAM overflow storage rather than
+/// GPU `state_pool`.
+pub trait RowAddressResolver: Send + Sync {
+    /// Returns `Ok(Some(device_address))` for a virtual host-overflow row index,
+    /// `Ok(None)` when the row lives in GPU `state_pool` (`1..execution_rows`),
+    /// or `Err` when the row index is out of range.
+    fn resolve_row_address(&self, row_index: u64) -> flare_selene::Result<Option<u64>>;
+    /// Number of physical execution rows (`1 + max_active * state_rows_per_request`).
+    fn execution_rows(&self) -> u32;
+    /// Number of allocated virtual host-snapshot rows starting at `execution_rows`.
+    fn host_rows(&self) -> u32;
+    /// Usable KV page count after excluding any VMM-aliased transfer scratch rows.
+    fn usable_kv_pages(&self) -> u32;
+    /// Byte stride of one continuation-state row.
+    fn row_bytes(&self) -> usize;
+}
+
 #[derive(Clone, Debug)]
 pub struct Binding {
     inner: flare_selene::offload::Binding,
@@ -75,6 +93,14 @@ impl Binding {
 
     pub fn sharded(&self) -> bool {
         self.inner.sharded()
+    }
+
+    pub fn has_pool(&self) -> bool {
+        self.inner.has_pool()
+    }
+
+    pub fn geometry_ranks(&self) -> Option<usize> {
+        self.inner.geometry_ranks()
     }
 
     /// Whether this prepared store can serve ranks running in separate processes:
@@ -172,9 +198,39 @@ pub fn open(
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
 ) -> Result<Box<dyn HostStore>> {
+    open_with_row_resolver(prepared, gpu_cubins, copy_gate, None)
+}
+
+pub fn open_with_row_resolver(
+    mut prepared: Prepared,
+    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    copy_gate: Option<std::sync::Arc<CopyEngineGate>>,
+    row_resolver: Option<std::sync::Arc<dyn RowAddressResolver>>,
+) -> Result<Box<dyn HostStore>> {
+    if let Some(resolver) = row_resolver.as_ref() {
+        if prepared.geometry.len() != 1 {
+            return Err(
+                "host snapshot row resolver requires a single-rank host prefix store".into(),
+            );
+        }
+        let geom = &mut prepared.geometry[0];
+        let expected_row_bytes = u64::try_from(resolver.row_bytes())
+            .map_err(|_| "host snapshot row byte stride exceeds u64")?;
+        if geom.row.unit_bytes != expected_row_bytes {
+            return Err(format!(
+                "host snapshot row stride ({expected_row_bytes} bytes) disagrees with prefix store geometry ({} bytes)",
+                geom.row.unit_bytes
+            )
+            .into());
+        }
+        geom.page_capacity = geom.page_capacity.min(u64::from(resolver.usable_kv_pages()));
+        geom.row_capacity = u64::from(resolver.execution_rows())
+            .checked_add(u64::from(resolver.host_rows()))
+            .ok_or("host snapshot row capacity overflow")?;
+    }
     Ok(flare_selene::offload::open(
         prepared,
-        &transfer::Copiers::with_gate(gpu_cubins, copy_gate),
+        &transfer::Copiers::with_gate_and_row_resolver(gpu_cubins, copy_gate, row_resolver),
     )?)
 }
 
