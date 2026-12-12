@@ -300,6 +300,11 @@ impl Server {
             &model.eos_token_ids,
             &delimiters,
         )?);
+        let active_fleet_slots = model
+            .limits
+            .max_active
+            .saturating_mul(model.parallelism.world_size());
+        let world_size = model.parallelism.world_size();
         let ingress_capacity = http_ingress_capacity(
             config.queue_capacity,
             model.limits.max_active,
@@ -346,7 +351,9 @@ impl Server {
             response_model: models::response_name(model.config(), &config.served_names).to_owned(),
             started: Instant::now(),
             generated: Mutex::new(VecDeque::new()),
-            prefix_cache: Mutex::new(http::RenderedPrefixCache::default()),
+            prefix_cache: Mutex::new(http::RenderedPrefixCache::for_fleet_slots(
+                active_fleet_slots,
+            )),
             accepting: Mutex::new(true),
             sleep_paused_admission: AtomicBool::new(false),
             shutdown_tx: shutdown_watch_tx,
@@ -358,8 +365,11 @@ impl Server {
         let runtime_model = model.clone();
         let http_alive = Arc::new(AtomicBool::new(false));
         let worker_alive = http_alive.clone();
-        let http_workers = std::thread::available_parallelism()
-            .map_or(4, |n| n.get().clamp(2, 8));
+        let http_workers = http_worker_threads(
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+            active_fleet_slots,
+            world_size,
+        );
         let thread = match thread::Builder::new()
             .name("flare-http".into())
             .spawn(move || {
@@ -1176,6 +1186,15 @@ async fn admit_http(
     next.run(request).await
 }
 
+fn http_worker_threads(available: usize, active_fleet_slots: usize, world_size: usize) -> usize {
+    if active_fleet_slots <= 256 {
+        return available.clamp(2, 8);
+    }
+    let ceiling = if active_fleet_slots >= 1024 { 24 } else { 16 };
+    let headroom = available.saturating_sub(world_size).max(2);
+    available.min(headroom).clamp(2, ceiling)
+}
+
 fn http_ingress_capacity(
     queue_capacity: usize,
     max_active: usize,
@@ -1775,6 +1794,22 @@ mod observation_tests {
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn http_worker_threads_scales_for_large_dp_ep_fleets_and_preserves_small_defaults() {
+        // <= 256 fleet slots preserves the existing clamp(2, 8) behavior.
+        assert_eq!(http_worker_threads(1, 32, 1), 2);
+        assert_eq!(http_worker_threads(4, 32, 1), 4);
+        assert_eq!(http_worker_threads(64, 256, 4), 8);
+        // C512 scales up to 16 while preserving core headroom for GPU rank threads.
+        assert_eq!(http_worker_threads(64, 512, 4), 16);
+        assert_eq!(http_worker_threads(12, 512, 4), 8);
+        // C1024+ scales up to 24 on multi-core hosts without starving GPU rank threads on small hosts.
+        assert_eq!(http_worker_threads(64, 1024, 4), 24);
+        assert_eq!(http_worker_threads(24, 1024, 4), 20);
+        assert_eq!(http_worker_threads(8, 1024, 4), 4);
+        assert_eq!(http_worker_threads(4, 1024, 4), 2);
     }
 
     #[test]
