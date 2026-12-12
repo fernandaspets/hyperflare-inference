@@ -1641,6 +1641,38 @@ impl GraphExecutor {
         let mut operation = || -> Result<()> {
             // SAFETY: Upload validation bounds each range. The pinned frame stays
             // immutable until completion, including when enqueue fails partway.
+            //
+            // On host-snapshot Restore steps, enqueue coalesced HtoD runs on
+            // `resources.copy` before `input_copies` so PCIe HtoD DMA starts
+            // immediately in parallel with `resources.model` staging, then wait
+            // GPU-side on `restore_ready` ahead of `cuGraphLaunch`.
+            let has_host_restore_runs = host_xfer_dir
+                == Some(super::host_snapshot_overflow::HostTransferDirection::HostToDevice)
+                && !resources
+                    .host_snapshots
+                    .as_ref()
+                    .unwrap()
+                    .prepared_runs()
+                    .is_empty();
+            if has_host_restore_runs {
+                let overflow = resources.host_snapshots.as_ref().unwrap();
+                for &run in overflow.prepared_runs() {
+                    let (chunk, host_offset, nbytes) = overflow.host_run_location(run);
+                    // SAFETY: `prepare_step` validated every coalesced `(host_slot, gpu_state_row)`
+                    // run within a single `HostChunk` and carved `state_pool` range; `must_be_empty`
+                    // ensures prior frames completed on both streams, and `Resources` retains pinned
+                    // chunks and `restore_ready` until `close()` drains both streams.
+                    unsafe {
+                        resources.copy.upload(
+                            overflow.device_row_address(run.gpu_state_row),
+                            chunk,
+                            host_offset,
+                            nbytes,
+                        )?;
+                    }
+                }
+                resources.copy.record(overflow.restore_ready())?;
+            }
             let compute = if queued { resources.queued_copy.as_ref() } else { None };
             if let Some(copy_kernel) = compute {
                 // Leave the copy engine available for expert fetches by the preceding graph.
@@ -1670,43 +1702,11 @@ impl GraphExecutor {
                     engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
             }
-            if host_xfer_dir == Some(super::host_snapshot_overflow::HostTransferDirection::HostToDevice) {
+            if has_host_restore_runs {
                 let overflow = resources.host_snapshots.as_ref().unwrap();
-                let row_bytes = overflow.row_bytes();
-                for copy in overflow.prepared_copies() {
-                    let (chunk, host_offset) = overflow.host_location(copy.host_slot);
-                    // SAFETY: `prepare_step` validated `host_slot` and `gpu_state_row` bounds;
-                    // `must_be_empty && blocks_following` guarantees exclusive ownership of carved
-                    // transfer rows, and `Resources` retains pinned chunks until stream drain.
-                    unsafe {
-                        resources.model.upload(
-                            overflow.device_row_address(copy.gpu_state_row),
-                            chunk,
-                            host_offset,
-                            row_bytes,
-                        )?;
-                    }
-                }
+                resources.model.wait(overflow.restore_ready())?;
             }
             resources.model.launch(graph.handle)?;
-            if host_xfer_dir == Some(super::host_snapshot_overflow::HostTransferDirection::DeviceToHost) {
-                let overflow = resources.host_snapshots.as_ref().unwrap();
-                let row_bytes = overflow.row_bytes();
-                for copy in overflow.prepared_copies() {
-                    let (chunk, host_offset) = overflow.host_location(copy.host_slot);
-                    // SAFETY: `cuGraphLaunch` completed writing `gpu_state_row` earlier on
-                    // `resources.model`; `frame.produced` is recorded strictly after all DtoH
-                    // copies so callers only publish checkpoints once host DRAM holds full rows.
-                    unsafe {
-                        resources.model.download_at(
-                            chunk,
-                            host_offset,
-                            overflow.device_row_address(copy.gpu_state_row),
-                            row_bytes,
-                        )?;
-                    }
-                }
-            }
             resources.model.record(&frame.produced)?;
             resources.copy.wait(&frame.produced)?;
             // Phase-1 split proposals write `proposal_confidence` and optional
@@ -1794,6 +1794,24 @@ impl GraphExecutor {
                         b.shape[3] * 4, (2 + 2 * logprob_width) * 4,
                         self.manifest.request_capacity() * self.manifest.completion_token_capacity,
                     )?;
+                }
+            }
+            if host_xfer_dir == Some(super::host_snapshot_overflow::HostTransferDirection::DeviceToHost) {
+                let overflow = resources.host_snapshots.as_ref().unwrap();
+                for &run in overflow.prepared_runs() {
+                    let (chunk, host_offset, nbytes) = overflow.host_run_location(run);
+                    // SAFETY: `resources.copy` waited on `frame.produced`, recorded strictly
+                    // after `cuGraphLaunch(Snapshot)` on `resources.model`; `frame.transferred`
+                    // is recorded strictly after every coalesced `download_at` so callers only
+                    // publish checkpoints once pinned host DRAM holds all completed rows.
+                    unsafe {
+                        resources.copy.download_at(
+                            chunk,
+                            host_offset,
+                            overflow.device_row_address(run.gpu_state_row),
+                            nbytes,
+                        )?;
+                    }
                 }
             }
             resources.copy.record(&frame.transferred)?;
