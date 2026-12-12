@@ -1318,6 +1318,7 @@ pub(super) async fn start_generation(
     encoder.set_tool_grammars(tool_grammars);
     encoder.set_strict_validators(strict_validators);
     encoder.set_continuous_usage(continuous_usage);
+    encoder.set_stream_mode(decoded.stream);
     let streaming = decoded.stream;
     let stream_state = state.clone();
     let stream_id = id.clone();
@@ -1499,11 +1500,7 @@ pub(super) async fn start_generation(
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
                         }
-                        yield Delivery::Frame(Frame {
-                            event: None,
-                            data,
-                            done: false,
-                        });
+                        yield Delivery::Frame(Frame::json(data));
                     }
                     Ok(vec![])
                 }
@@ -1592,24 +1589,26 @@ pub(super) async fn start_generation(
                 }
             }
         }
-        let mut response = encoder.response();
-        if protocol == Protocol::Chat {
-            if let Some(ids) = prompt_ids {
-                response["prompt_token_ids"] = json!(ids);
-                response["choices"][0]["token_ids"] = json!(raw_tokens);
+        if !streaming {
+            let mut response = encoder.response();
+            if protocol == Protocol::Chat {
+                if let Some(ids) = prompt_ids {
+                    response["prompt_token_ids"] = json!(ids);
+                    response["choices"][0]["token_ids"] = json!(raw_tokens);
+                }
+                if observation.timestamps {
+                    response["choices"][0]["token_timestamps_ns"] = json!(timestamps);
+                }
+                observation.finish(
+                    &mut response,
+                    &encoder.usage_value(),
+                    reused_total,
+                    (ingress_ns, enqueue_ns),
+                    false,
+                );
             }
-            if observation.timestamps {
-                response["choices"][0]["token_timestamps_ns"] = json!(timestamps);
-            }
-            observation.finish(
-                &mut response,
-                &encoder.usage_value(),
-                reused_total,
-                (ingress_ns, enqueue_ns),
-                false,
-            );
+            yield Delivery::Complete(response);
         }
-        yield Delivery::Complete(response);
     };
     StartGenerationResult::Started(StartedGeneration {
         id,
@@ -1708,7 +1707,9 @@ pub(super) async fn generate(
         let events = delivery.filter_map(move |event| {
             let event = match event {
                 Delivery::Frame(frame) => {
-                    if super::latency::stream_text(&frame.data) { first_response.output(); }
+                    if !first_response.is_recorded() && frame.has_stream_text() {
+                        first_response.output();
+                    }
                     Some(Ok::<_, Infallible>(frame.sse()))
                 }
                 Delivery::Failed(error, frame) => {
