@@ -746,4 +746,281 @@ mod tests {
             "{err}"
         );
     }
+
+    #[test]
+    fn export2_d5_w6_and_mixed_width_dual_catalog_validate_and_fail_closed() {
+        use crate::execution::{BufferDescriptor, Dtype, InputBinding};
+        use crate::model::contract::{InputIndexing, ValueSource};
+
+        // 1. Pure Export 2+ D=5 / W=6 package (`completion_token_capacity = 6`,
+        //    `speculative_widths = [1, 6]`, paired `packed-proposal*x6-drafts5` +
+        //    `packed-verify*x6-drafts5-tokens*`).
+        let mut config = test_config();
+        config.completion_token_capacity = 6;
+        config.speculative_widths = vec![1, 6];
+        config.speculative_token_capacity = 24;
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 4096,
+            dp_ep_narrow_max_fleet_concurrency: 2,
+        };
+        let mut manifest = testing::manifest(&config);
+        manifest.completion_token_capacity = 6;
+        let words = config.contract.vocabulary.div_ceil(32);
+        let req_cap = manifest.request_capacity();
+        let conf_offset = manifest.input_frame_bytes;
+        let prefix_nbytes = req_cap * 4;
+        let mask_nbytes = 4 * 6 * words * 4;
+        manifest.buffers.push(BufferDescriptor {
+            name: "proposal_confidence".into(),
+            address: 0x3000_0000,
+            nbytes: 2 * req_cap * 5 * 4,
+            dtype: Dtype::Float32,
+            shape: vec![2, req_cap, 5],
+            strides: vec![req_cap * 5, 5, 1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "speculative_prefix_limits".into(),
+            address: 0x3100_0000,
+            nbytes: prefix_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![req_cap],
+            strides: vec![1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "packed_grammar_drafts".into(),
+            address: 0x3200_0000,
+            nbytes: 4 * 5 * 4,
+            dtype: Dtype::Int32,
+            shape: vec![4, 5],
+            strides: vec![5, 1],
+        });
+        manifest.buffers.push(BufferDescriptor {
+            name: "packed_grammar_mask".into(),
+            address: 0x3300_0000,
+            nbytes: mask_nbytes,
+            dtype: Dtype::Int32,
+            shape: vec![4, 6, words],
+            strides: vec![6 * words, words, 1],
+        });
+        manifest.input_frame_bytes = conf_offset + prefix_nbytes + mask_nbytes;
+
+        // Replace fused width-6 graphs with paired D=5 / W=6 SplitProposal + SplitVerify
+        // across wide and narrow DP-EP catalogs.
+        let template_graph = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Speculative && g.batch_capacity == 1 && g.token_capacity == 1)
+            .unwrap()
+            .clone();
+        let template_contract = config.contract.graph(&template_graph.name).unwrap().clone();
+        let make_contract = |name: &str| {
+            let mut c = template_contract.clone();
+            c.graph = name.into();
+            c.inputs.retain(|i| i.source != ValueSource::QueryLength);
+            c.inputs.push(testing::binding(
+                "speculative_prefix_limits",
+                ValueSource::SpeculativePrefixLimit,
+                InputIndexing::SubmissionRow,
+                0,
+                0,
+            ));
+            c
+        };
+        let mut extra_graphs = Vec::new();
+        let mut extra_contracts = Vec::new();
+        for graph in &manifest.graphs {
+            let mirror_base = match graph.kind {
+                GraphKind::Prefill if graph.batch_capacity == 1 => true,
+                GraphKind::Resume if graph.batch_capacity <= 2 => true,
+                GraphKind::Speculative if graph.batch_capacity <= 2 && graph.token_capacity == 1 => {
+                    true
+                }
+                _ => false,
+            };
+            if mirror_base {
+                let mut narrow = graph.clone();
+                narrow.name = format!("narrow-{}", graph.name);
+                extra_graphs.push(narrow);
+                let mut contract = config.contract.graph(&graph.name).unwrap().clone();
+                contract.graph = format!("narrow-{}", graph.name);
+                extra_contracts.push(contract);
+            }
+        }
+        let wide_batches: Vec<usize> = manifest
+            .graphs
+            .iter()
+            .filter(|g| g.kind == GraphKind::Speculative && g.token_capacity == 1)
+            .map(|g| g.batch_capacity)
+            .collect();
+        manifest.graphs.retain(|g| !(g.kind == GraphKind::Speculative && g.token_capacity > 1));
+        config.contract.graphs.retain(|c| manifest.graphs.iter().any(|g| g.name == c.graph));
+        manifest.graphs.extend(extra_graphs);
+        config.contract.graphs.extend(extra_contracts);
+
+        let add_split_ladder = |graphs: &mut Vec<crate::execution::GraphDescriptor>,
+                                contracts: &mut Vec<crate::model::contract::GraphContract>,
+                                prefix: &str,
+                                batch: usize,
+                                width: usize,
+                                drafts: usize,
+                                packeds: &[usize]| {
+            let mut prop = template_graph.clone();
+            prop.name = format!("{prefix}packed-proposal{batch}x{width}-drafts{drafts}");
+            prop.batch_capacity = batch;
+            prop.token_capacity = width;
+            prop.packed_token_capacity = batch;
+            prop.draft_tokens = drafts;
+            prop.confidence_width = drafts;
+            prop.input_bindings.push(InputBinding {
+                buffer_name: "speculative_prefix_limits".into(),
+                host_offset: conf_offset,
+                nbytes: prefix_nbytes,
+            });
+            contracts.push(make_contract(&prop.name));
+            graphs.push(prop.clone());
+            for &packed in packeds {
+                let mut verify = prop.clone();
+                verify.name =
+                    format!("{prefix}packed-verify{batch}x{width}-drafts{drafts}-tokens{packed}");
+                verify.packed_token_capacity = packed;
+                verify.confidence_width = 0;
+                verify.input_bindings.push(InputBinding {
+                    buffer_name: "packed_grammar_mask".into(),
+                    host_offset: conf_offset + prefix_nbytes,
+                    nbytes: mask_nbytes,
+                });
+                contracts.push(make_contract(&verify.name));
+                graphs.push(verify);
+            }
+        };
+
+        for batch in wide_batches {
+            if batch * 2 <= config.speculative_token_capacity {
+                let top = (batch * 6).min(config.speculative_token_capacity);
+                let mid = ((batch + top) / 2).max(batch + 1);
+                let packeds: Vec<usize> = if mid < top { vec![mid, top] } else { vec![top] };
+                add_split_ladder(&mut manifest.graphs, &mut config.contract.graphs, "", batch, 6, 5, &packeds);
+            }
+        }
+        add_split_ladder(
+            &mut manifest.graphs,
+            &mut config.contract.graphs,
+            "narrow-",
+            1,
+            6,
+            5,
+            &[3, 6],
+        );
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        validate(&config, &manifest).expect("pure Export 2+ D=5/W=6 dual catalog must validate");
+
+        // Fail closed when completion_token_capacity < 6.
+        let mut short_comp_cfg = config.clone();
+        short_comp_cfg.completion_token_capacity = 5;
+        let mut short_comp_man = manifest.clone();
+        short_comp_man.completion_token_capacity = 5;
+        assert!(validate(&short_comp_cfg, &short_comp_man).is_err());
+
+        // Fail closed when speculative_widths omits 6.
+        let mut omitted_width_cfg = config.clone();
+        omitted_width_cfg.speculative_widths = vec![1, 8];
+        omitted_width_cfg.completion_token_capacity = 8;
+        let mut omitted_width_man = manifest.clone();
+        omitted_width_man.completion_token_capacity = 8;
+        assert!(validate(&omitted_width_cfg, &omitted_width_man).is_err());
+
+        // Fail closed when speculative_token_capacity < max packed verifier capacity.
+        let mut short_cap_cfg = config.clone();
+        short_cap_cfg.speculative_token_capacity = 12;
+        assert!(validate(&short_cap_cfg, &manifest).is_err());
+
+        // 2. Mixed-width dual catalog (`[1, 6, 8]`): narrow W=8/D=7 + wide W=6/D=5
+        //    sharing `proposal_confidence[2, R, 7]`, `packed_grammar_drafts[4, 7]`,
+        //    and `packed_grammar_mask[4, 8, words]`.
+        let mut mixed_cfg = config.clone();
+        mixed_cfg.completion_token_capacity = 8;
+        mixed_cfg.speculative_widths = vec![1, 6, 8];
+        let mut mixed_man = manifest.clone();
+        mixed_man.completion_token_capacity = 8;
+        let mask_nbytes_w8 = 4 * 8 * words * 4;
+        for buf in &mut mixed_man.buffers {
+            match buf.name.as_str() {
+                "completion_records" => {
+                    let comp_words = 16 + 8;
+                    buf.address = 0x3400_0000;
+                    buf.shape = vec![2, req_cap, comp_words];
+                    buf.strides = vec![req_cap * comp_words, comp_words, 1];
+                    buf.nbytes = 2 * req_cap * comp_words * 8;
+                }
+                "proposal_confidence" => {
+                    buf.shape = vec![2, req_cap, 7];
+                    buf.strides = vec![req_cap * 7, 7, 1];
+                    buf.nbytes = 2 * req_cap * 7 * 4;
+                }
+                "packed_grammar_drafts" => {
+                    buf.shape = vec![4, 7];
+                    buf.strides = vec![7, 1];
+                    buf.nbytes = 4 * 7 * 4;
+                }
+                "packed_grammar_mask" => {
+                    buf.shape = vec![4, 8, words];
+                    buf.strides = vec![8 * words, words, 1];
+                    buf.nbytes = mask_nbytes_w8;
+                }
+                _ => {}
+            }
+        }
+        mixed_man.input_frame_bytes = conf_offset + prefix_nbytes + mask_nbytes_w8;
+        for graph in &mut mixed_man.graphs {
+            for binding in &mut graph.input_bindings {
+                if binding.buffer_name == "packed_grammar_mask" {
+                    binding.nbytes = mask_nbytes_w8;
+                }
+            }
+        }
+        // Add a narrow W=8/D=7 split ladder alongside wide W=6/D=5.
+        let mut prop8 = template_graph.clone();
+        prop8.name = "narrow-packed-proposal1x8-drafts7".into();
+        prop8.batch_capacity = 1;
+        prop8.token_capacity = 8;
+        prop8.packed_token_capacity = 1;
+        prop8.draft_tokens = 7;
+        prop8.confidence_width = 7;
+        prop8.input_bindings.push(InputBinding {
+            buffer_name: "speculative_prefix_limits".into(),
+            host_offset: conf_offset,
+            nbytes: prefix_nbytes,
+        });
+        let mut ver8 = prop8.clone();
+        ver8.name = "narrow-packed-verify1x8-drafts7-tokens8".into();
+        ver8.packed_token_capacity = 8;
+        ver8.confidence_width = 0;
+        ver8.input_bindings.push(InputBinding {
+            buffer_name: "packed_grammar_mask".into(),
+            host_offset: conf_offset + prefix_nbytes,
+            nbytes: mask_nbytes_w8,
+        });
+        mixed_cfg.contract.graphs.push(make_contract(&prop8.name));
+        mixed_cfg.contract.graphs.push(make_contract(&ver8.name));
+        mixed_man.graphs.push(prop8);
+        mixed_man.graphs.push(ver8);
+        for (index, graph) in mixed_man.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        validate(&mixed_cfg, &mixed_man)
+            .expect("mixed-width [1, 6, 8] dual catalog (wide D=5/W=6 + narrow D=7/W=8) must validate");
+
+        // Undersized packed_grammar_drafts (depth 5 < narrow D=7) must fail closed.
+        let mut bad_drafts = mixed_man.clone();
+        if let Some(buf) = bad_drafts.buffers.iter_mut().find(|b| b.name == "packed_grammar_drafts") {
+            buf.shape = vec![4, 5];
+            buf.strides = vec![5, 1];
+            buf.nbytes = 4 * 5 * 4;
+        }
+        assert!(validate(&mixed_cfg, &bad_drafts).is_err());
+    }
 }
