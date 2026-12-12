@@ -8,6 +8,7 @@
 
 #[cfg(feature = "server")]
 pub(crate) mod dp_ep;
+pub(crate) mod host_snapshot_overflow;
 #[cfg(feature = "server")]
 pub(crate) mod split_chain;
 mod manifest;

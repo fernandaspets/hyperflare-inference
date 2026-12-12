@@ -1,0 +1,1134 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+//! Per-rank pinned host-DRAM state-snapshot overflow tier for DP-EP serving.
+//!
+//! On shared VMM-aliased pools (`manifest.cache.snapshot_pages`), each GPU-resident
+//! state-snapshot row aliases a span of KV pages (e.g., 33 pages/row on large MoE models).
+//! At high per-rank concurrency (`128`–`512` lanes/rank), holding thousands of cached
+//! checkpoints in GPU VMM snapshot rows can displace a large fraction of the KV pool.
+//!
+//! This module keeps KV pages resident on GPU while backing cached state-snapshot rows
+//! in per-rank pinned host DRAM (`cuMemHostAlloc`) and staging stream-ordered `HtoD` /
+//! `DtoH` transfers through a small carved set of physical GPU `state_pool` transfer rows
+//! (`<= 32` rows, ~1% of VRAM) whose VMM KV aliases are permanently excluded from the
+//! rank's scheduler KV page budget. No package re-export or graph-contract change is
+//! required: signed `Snapshot` and `Restore` CUDA graphs execute verbatim against valid
+//! physical `state_pool` row indices.
+
+use std::collections::HashMap;
+
+use crate::{
+    Error, ExecutionError, Result,
+    cuda::{PinnedHost, Stream},
+    execution::{Dtype, ExecutionManifest, GraphKind, Upload},
+    model::{
+        ModelConfig,
+        contract::{InputIndexing, ValueSource},
+    },
+};
+
+/// Default target number of pinned host-DRAM snapshot rows per DP-EP rank.
+pub(crate) const DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK: u32 = 4_096;
+/// Hard per-rank byte cap for pinned host-DRAM snapshot storage (16 GiB).
+const MAX_HOST_SNAPSHOT_BYTES_PER_RANK: u64 = 16 * (1 << 30);
+/// Minimum viable host-DRAM snapshot row count per rank before activating overflow.
+const MIN_HOST_SNAPSHOT_ROWS_PER_RANK: u32 = 64;
+/// Maximum fraction of available host RAM (`MemAvailable / world_size`) dedicated per rank (1/4).
+const HOST_RAM_BUDGET_DIVISOR: u64 = 4;
+/// Upper bound on carved physical GPU transfer scratch rows per rank.
+pub(crate) const MAX_TRANSFER_ROWS: usize = 32;
+/// Never exclude more than `1 / 8` (12.5%) of a rank's KV pages for carved transfer rows.
+const MAX_EXCLUDED_KV_PAGE_DIVISOR: u32 = 8;
+/// Minimum VMM alias width (KV pages per snapshot row) required to activate host overflow.
+const MIN_ALIAS_PAGES_TO_ACTIVATE: u32 = 8;
+/// Allocation chunk size (rows per `cuMemHostAlloc` call) to avoid large contiguous allocations
+/// and allow graceful partial-budget fallback.
+const HOST_ALLOC_CHUNK_ROWS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedGraphBinding {
+    kind: GraphKind,
+    batch_capacity: usize,
+    state_row_buffer: String,
+    state_row_host_offset: usize,
+    state_row_dtype: Dtype,
+    live_rows_buffer: String,
+    live_rows_host_offset: usize,
+    live_rows_dtype: Dtype,
+}
+
+/// Pure-CPU plan describing carved GPU transfer scratch rows and host-DRAM snapshot geometry.
+#[derive(Clone, Debug)]
+pub(crate) struct HostSnapshotPlan {
+    /// Device base address of `state_pool`.
+    pub(crate) state_pool_address: usize,
+    /// Byte stride of one `state_pool` row (`state_pool.shape[1]`).
+    pub(crate) row_bytes: usize,
+    /// First snapshot row index in `state_pool` (`1 + max_active * state_rows_per_request`).
+    pub(crate) execution_rows: u32,
+    /// Total physical rows mapped in GPU `state_pool`.
+    pub(crate) physical_rows: u32,
+    /// Carved physical `state_pool` row indices (`execution_rows <= row < physical_rows`)
+    /// dedicated to stream-ordered transfer staging.
+    pub(crate) transfer_state_rows: Vec<u32>,
+    /// Upper exclusive bound on KV page IDs safe to hand to `RequestScheduler`; every carved
+    /// transfer row's VMM alias range is either empty or starts at `>= usable_kv_pages`.
+    pub(crate) usable_kv_pages: u32,
+    /// Target number of virtual host-DRAM snapshot slots per rank (`limits.snapshots`).
+    pub(crate) target_host_rows: u32,
+    /// Maximum `Snapshot`/`Restore` graph `batch_capacity` permitted in the scheduler catalog.
+    #[cfg(test)]
+    pub(crate) max_scheduled_batch: usize,
+    /// Per-graph binding metadata indexed by `graph_index`.
+    bindings: HashMap<usize, ResolvedGraphBinding>,
+}
+
+/// Direction of a prepared host-snapshot DMA transfer batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostTransferDirection {
+    /// Host DRAM -> carved GPU transfer row (issued on `resources.model` before `Restore`).
+    HostToDevice,
+    /// Carved GPU transfer row -> Host DRAM (issued on `resources.model` after `Snapshot`).
+    DeviceToHost,
+}
+
+/// One row transfer between a pinned host snapshot slot and a carved physical GPU `state_pool` row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RowTransfer {
+    pub(crate) host_slot: u32,
+    pub(crate) gpu_state_row: u32,
+}
+
+/// Prepared DMA batch for a single `Restore` or `Snapshot` submission.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreparedHostTransfer<'a> {
+    pub(crate) direction: HostTransferDirection,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) copies: &'a [RowTransfer],
+}
+
+/// Sample Linux `/proc/meminfo` `MemAvailable` in bytes when available.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) fn available_host_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_meminfo_available_bytes(&text)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_meminfo_available_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("MemAvailable:") {
+            let kib = parts.next()?.parse::<u64>().ok()?;
+            return kib.checked_mul(1024);
+        }
+    }
+    None
+}
+
+impl HostSnapshotPlan {
+    /// Plans a per-rank host-DRAM state-snapshot overflow tier for a DP-EP manifest.
+    ///
+    /// Returns `None` (leaving the standard GPU VMM snapshot path active) whenever the
+    /// manifest is non-DP-EP, unaliased, lacks valid `state_pool` / `Snapshot` / `Restore`
+    /// bindings, cannot carve transfer rows within the 12.5% KV exclusion bound, or lacks
+    /// sufficient host RAM for [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`].
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn plan(
+        config: &ModelConfig,
+        manifest: &ExecutionManifest,
+        available_host_bytes: Option<u64>,
+    ) -> Option<Self> {
+        if !config.parallelism.is_dp_ep() {
+            return None;
+        }
+        let world_size = u64::try_from(config.parallelism.world_size()).ok()?.max(1);
+        let cache = manifest.cache.as_ref()?;
+        let physical_snapshots = cache.snapshot_pages.len();
+        if physical_snapshots == 0 || physical_snapshots != config.limits.snapshots as usize {
+            return None;
+        }
+        let max_alias_pages = cache
+            .snapshot_pages
+            .iter()
+            .map(|r| r.end.saturating_sub(r.start))
+            .max()
+            .unwrap_or(0);
+        if max_alias_pages < MIN_ALIAS_PAGES_TO_ACTIVATE {
+            return None;
+        }
+
+        let state_pool = manifest.buffer("state_pool").ok()?;
+        if state_pool.dtype != Dtype::Uint8
+            || state_pool.shape.len() != 2
+            || state_pool.shape[0] == 0
+            || state_pool.shape[1] == 0
+            || state_pool.strides != [state_pool.shape[1], 1]
+            || state_pool.shape[0].checked_mul(state_pool.shape[1]) != Some(state_pool.nbytes)
+        {
+            return None;
+        }
+        let row_bytes = state_pool.shape[1];
+        let physical_rows = u32::try_from(state_pool.shape[0]).ok()?;
+        let physical_snapshots_u32 = u32::try_from(physical_snapshots).ok()?;
+        let execution_rows = physical_rows.checked_sub(physical_snapshots_u32)?;
+        if execution_rows == 0 {
+            return None;
+        }
+
+        // Cross-check `execution_rows` against the scheduler's `snapshot_slot(0)` formula
+        // (`1 + max_active * execution_rows_per_request`) so host slot indexing can never drift.
+        let wide_graphs: Vec<_> = manifest
+            .graphs
+            .iter()
+            .filter(|g| !g.is_narrow())
+            .cloned()
+            .collect();
+        let caps = crate::model::scheduler_capabilities_for_graphs(config, manifest, &wide_graphs)
+            .ok()?;
+        let rows_per_request = caps.state_rows_per_request.unwrap_or_else(|| {
+            config.speculative_widths.last().copied().unwrap_or(1)
+        });
+        let expected_execution_rows = 1usize
+            .checked_add(config.limits.max_active.checked_mul(rows_per_request)?)?;
+        if u32::try_from(expected_execution_rows).ok()? != execution_rows {
+            return None;
+        }
+
+        // Size per-rank pinned host rows from available host RAM.
+        let avail = available_host_bytes?;
+        let per_rank_budget = (avail / world_size) / HOST_RAM_BUDGET_DIVISOR;
+        let budget = per_rank_budget.min(MAX_HOST_SNAPSHOT_BYTES_PER_RANK);
+        let affordable_rows = (budget / u64::try_from(row_bytes).ok()?).min(u64::from(u32::MAX)) as u32;
+        let max_id_rows = (i32::MAX as u32).saturating_sub(execution_rows);
+        let target_host_rows = DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK
+            .min(affordable_rows)
+            .min(max_id_rows);
+        if target_host_rows < MIN_HOST_SNAPSHOT_ROWS_PER_RANK {
+            return None;
+        }
+
+        // Resolve input bindings for every `Snapshot` and `Restore` graph in the manifest.
+        let mut bindings = HashMap::new();
+        let mut snapshot_batches = Vec::new();
+        let mut restore_batches = Vec::new();
+        for (graph_index, graph) in manifest.graphs.iter().enumerate() {
+            if !matches!(graph.kind, GraphKind::Snapshot | GraphKind::Restore) {
+                continue;
+            }
+            let resolved = resolve_snapshot_graph_binding(config, manifest, graph)?;
+            if graph.kind == GraphKind::Snapshot {
+                snapshot_batches.push(graph.batch_capacity);
+            } else {
+                restore_batches.push(graph.batch_capacity);
+            }
+            bindings.insert(graph_index, resolved);
+        }
+        let min_snap = *snapshot_batches.iter().min()?;
+        let min_restore = *restore_batches.iter().min()?;
+        let max_snap = *snapshot_batches.iter().max()?;
+        let max_restore = *restore_batches.iter().max()?;
+        let min_required_batch = min_snap.max(min_restore).max(1);
+        let desired_transfer = max_snap
+            .max(max_restore)
+            .min(MAX_TRANSFER_ROWS)
+            .min(physical_snapshots);
+        if desired_transfer < min_required_batch {
+            return None;
+        }
+
+        // Rank physical GPU snapshot slots to prefer unaliased padding rows (`0..0`) first,
+        // then top-of-pool aliases (highest `range.start`) so excluding `[usable_kv_pages..pages)`
+        // from the scheduler costs the minimum possible tail of KV pages.
+        let mut candidates: Vec<(bool, u32, usize)> = cache
+            .snapshot_pages
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| (r.is_empty(), r.start, idx))
+            .collect();
+        candidates.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let total_pages = config.limits.pages;
+        let max_excluded = total_pages / MAX_EXCLUDED_KV_PAGE_DIVISOR;
+        let mut chosen: Option<(Vec<u32>, u32)> = None;
+        for count in (min_required_batch..=desired_transfer).rev() {
+            let has_snap = snapshot_batches.iter().any(|&b| b <= count);
+            let has_restore = restore_batches.iter().any(|&b| b <= count);
+            if !has_snap || !has_restore {
+                continue;
+            }
+            let usable_kv_pages = candidates[..count]
+                .iter()
+                .filter_map(|&(_, _, idx)| {
+                    let r = &cache.snapshot_pages[idx];
+                    (!r.is_empty()).then_some(r.start)
+                })
+                .min()
+                .unwrap_or(total_pages);
+            if usable_kv_pages > total_pages {
+                continue;
+            }
+            let excluded = total_pages - usable_kv_pages;
+            if excluded > max_excluded {
+                continue;
+            }
+            if (usable_kv_pages as usize) < config.limits.max_active {
+                continue;
+            }
+            // Verify the disjointness proof explicitly before accepting.
+            let disjoint = candidates[..count].iter().all(|&(_, _, idx)| {
+                let r = &cache.snapshot_pages[idx];
+                r.is_empty() || r.start >= usable_kv_pages
+            });
+            if !disjoint {
+                continue;
+            }
+            let transfer_state_rows: Vec<u32> = candidates[..count]
+                .iter()
+                .map(|&(_, _, idx)| execution_rows + idx as u32)
+                .collect();
+            if transfer_state_rows
+                .iter()
+                .any(|&row| row < execution_rows || row >= physical_rows)
+            {
+                continue;
+            }
+            chosen = Some((transfer_state_rows, usable_kv_pages));
+            break;
+        }
+        let (transfer_state_rows, usable_kv_pages) = chosen?;
+        #[cfg(test)]
+        let max_scheduled_batch = transfer_state_rows.len();
+
+        Some(Self {
+            state_pool_address: state_pool.address,
+            row_bytes,
+            execution_rows,
+            physical_rows,
+            transfer_state_rows,
+            usable_kv_pages,
+            target_host_rows,
+            #[cfg(test)]
+            max_scheduled_batch,
+            bindings,
+        })
+    }
+
+    /// Rewrites `config` for this rank's scheduler with the active host-overflow capacities.
+    #[cfg(test)]
+    pub(crate) fn rank_model_config(&self, base: &ModelConfig, actual_host_rows: u32) -> ModelConfig {
+        let mut config = base.clone();
+        config.limits.pages = self.usable_kv_pages;
+        config.limits.snapshots = actual_host_rows;
+        config
+    }
+}
+
+fn resolve_snapshot_graph_binding(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+    graph: &crate::execution::GraphDescriptor,
+) -> Option<ResolvedGraphBinding> {
+    let semantics = config.contract.graph(&graph.name).ok()?;
+    let target_source = match graph.kind {
+        GraphKind::Restore => ValueSource::PrefixStateRow,
+        GraphKind::Snapshot => ValueSource::SnapshotStateRow,
+        _ => return None,
+    };
+
+    let mut state_row = None;
+    let mut live_rows = None;
+    for input in &semantics.inputs {
+        if input.source == target_source {
+            if input.indexing != InputIndexing::SubmissionRow || input.value_offset != 0 {
+                return None;
+            }
+            if state_row.replace(input.buffer.as_str()).is_some() {
+                return None;
+            }
+        } else if input.source == ValueSource::LiveRows
+            && input.indexing == InputIndexing::Scalar
+            && input.value_offset == 0
+            && live_rows.is_none()
+        {
+            live_rows = Some(input.buffer.as_str());
+        }
+    }
+    let state_row_name = state_row?;
+    let live_rows_name = live_rows?;
+
+    let state_buf = manifest.buffer(state_row_name).ok()?;
+    let live_buf = manifest.buffer(live_rows_name).ok()?;
+    if !matches!(state_buf.dtype, Dtype::Int32 | Dtype::Int64)
+        || !matches!(live_buf.dtype, Dtype::Int32 | Dtype::Int64)
+    {
+        return None;
+    }
+    let state_binding = graph
+        .input_bindings
+        .iter()
+        .find(|b| b.buffer_name == state_row_name)?;
+    let live_binding = graph
+        .input_bindings
+        .iter()
+        .find(|b| b.buffer_name == live_rows_name)?;
+
+    let required_state_bytes = graph.batch_capacity.checked_mul(state_buf.dtype.size())?;
+    if state_binding.nbytes < required_state_bytes || live_binding.nbytes != live_buf.dtype.size() {
+        return None;
+    }
+
+    Some(ResolvedGraphBinding {
+        kind: graph.kind,
+        batch_capacity: graph.batch_capacity,
+        state_row_buffer: state_row_name.to_owned(),
+        state_row_host_offset: state_binding.host_offset,
+        state_row_dtype: state_buf.dtype,
+        live_rows_buffer: live_rows_name.to_owned(),
+        live_rows_host_offset: live_binding.host_offset,
+        live_rows_dtype: live_buf.dtype,
+    })
+}
+
+/// Pure-CPU upload rewriter and DMA planner shared between the CUDA runtime pool and CPU tests.
+pub(crate) struct HostSnapshotRewriter {
+    state_pool_address: usize,
+    row_bytes: usize,
+    execution_rows: u32,
+    physical_rows: u32,
+    host_rows: u32,
+    transfer_state_rows: Vec<u32>,
+    usable_kv_pages: u32,
+    bindings: HashMap<usize, ResolvedGraphBinding>,
+    scratch_copies: Vec<RowTransfer>,
+    scratch_seen: Vec<(u32, u32)>,
+}
+
+impl HostSnapshotRewriter {
+    pub(crate) fn from_plan(plan: &HostSnapshotPlan, actual_host_rows: u32) -> Self {
+        let cap = plan.transfer_state_rows.len();
+        Self {
+            state_pool_address: plan.state_pool_address,
+            row_bytes: plan.row_bytes,
+            execution_rows: plan.execution_rows,
+            physical_rows: plan.physical_rows,
+            host_rows: actual_host_rows,
+            transfer_state_rows: plan.transfer_state_rows.clone(),
+            usable_kv_pages: plan.usable_kv_pages,
+            bindings: plan.bindings.clone(),
+            scratch_copies: Vec::with_capacity(cap),
+            scratch_seen: Vec::with_capacity(cap),
+        }
+    }
+
+    pub(crate) fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    pub(crate) fn host_rows(&self) -> u32 {
+        self.host_rows
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn usable_kv_pages(&self) -> u32 {
+        self.usable_kv_pages
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn max_scheduled_batch(&self) -> usize {
+        self.transfer_state_rows.len()
+    }
+
+    pub(crate) fn device_row_address(&self, gpu_state_row: u32) -> usize {
+        debug_assert!(gpu_state_row >= self.execution_rows && gpu_state_row < self.physical_rows);
+        self.state_pool_address + (gpu_state_row as usize) * self.row_bytes
+    }
+
+    /// Validates and rewrites virtual host-snapshot row IDs in staged `frame_input` bytes
+    /// into carved physical GPU transfer rows, returning the stream-ordered DMA copies.
+    ///
+    /// Runs before `frame.pending` is committed so any validation error fails closed without
+    /// altering CUDA stream state.
+    pub(crate) fn prepare_step(
+        &mut self,
+        graph_index: usize,
+        kind: GraphKind,
+        uploads: &[Upload<'_>],
+        frame_input: &mut [u8],
+    ) -> Result<PreparedHostTransfer<'_>> {
+        let binding = self.bindings.get(&graph_index).ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "host snapshot overflow lacks resolved graph binding",
+            )
+        })?;
+        if binding.kind != kind {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "host snapshot overflow graph kind mismatch",
+            ));
+        }
+
+        // Verify the caller explicitly uploaded both `live_rows` and `state_row` at offset 0.
+        let live_elem_size = binding.live_rows_dtype.size();
+        let state_elem_size = binding.state_row_dtype.size();
+        let has_live = uploads.iter().any(|u| {
+            u.buffer == binding.live_rows_buffer
+                && u.offset == 0
+                && u.bytes.len() == live_elem_size
+        });
+        if !has_live {
+            return Err(Error::execution(
+                ExecutionError::Upload,
+                "host snapshot overflow requires a full scalar live_rows upload",
+            ));
+        }
+
+        let live_rows_raw = read_int_le(
+            frame_input,
+            binding.live_rows_host_offset,
+            binding.live_rows_dtype,
+        )?;
+        let live_rows = usize::try_from(live_rows_raw).map_err(|_| {
+            Error::execution(ExecutionError::Upload, "negative live_rows in snapshot step")
+        })?;
+        if live_rows > binding.batch_capacity {
+            return Err(Error::execution(
+                ExecutionError::Upload,
+                "live_rows exceeds graph batch capacity in snapshot step",
+            ));
+        }
+        let required_state_bytes = live_rows
+            .checked_mul(state_elem_size)
+            .ok_or_else(|| Error::execution(ExecutionError::Upload, "state row byte overflow"))?;
+        if live_rows > 0 {
+            let has_state = uploads.iter().any(|u| {
+                u.buffer == binding.state_row_buffer
+                    && u.offset == 0
+                    && u.bytes.len() >= required_state_bytes
+            });
+            if !has_state {
+                return Err(Error::execution(
+                    ExecutionError::Upload,
+                    "host snapshot overflow requires state-row uploads covering all live rows",
+                ));
+            }
+        }
+
+        self.scratch_copies.clear();
+        self.scratch_seen.clear();
+
+        let direction = match kind {
+            GraphKind::Restore => HostTransferDirection::HostToDevice,
+            GraphKind::Snapshot => HostTransferDirection::DeviceToHost,
+            _ => {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "host snapshot overflow only handles Snapshot and Restore graphs",
+                ));
+            }
+        };
+
+        for lane in 0..live_rows {
+            let offset = binding.state_row_host_offset + lane * state_elem_size;
+            let raw_row = read_int_le(frame_input, offset, binding.state_row_dtype)?;
+            let virtual_row = u32::try_from(raw_row).map_err(|_| {
+                Error::execution(ExecutionError::Upload, "negative state row in snapshot step")
+            })?;
+            let host_slot = virtual_row.checked_sub(self.execution_rows).ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::Upload,
+                    "snapshot/restore state row points into live execution rows",
+                )
+            })?;
+            if host_slot >= self.host_rows {
+                return Err(Error::execution(
+                    ExecutionError::Upload,
+                    "snapshot/restore host slot exceeds allocated host overflow pool",
+                ));
+            }
+
+            let gpu_state_row = match direction {
+                HostTransferDirection::HostToDevice => {
+                    // Deduplicate identical prefix restores within one batch so sibling lanes
+                    // sharing the same checkpoint reuse one carved transfer row and one HtoD DMA.
+                    if let Some(&(_, existing_gpu_row)) = self
+                        .scratch_seen
+                        .iter()
+                        .find(|&&(slot, _)| slot == host_slot)
+                    {
+                        existing_gpu_row
+                    } else {
+                        let next_idx = self.scratch_copies.len();
+                        let gpu_row = *self.transfer_state_rows.get(next_idx).ok_or_else(|| {
+                            Error::execution(
+                                ExecutionError::Capacity,
+                                "restore batch exceeds carved GPU transfer rows",
+                            )
+                        })?;
+                        self.scratch_seen.push((host_slot, gpu_row));
+                        self.scratch_copies.push(RowTransfer {
+                            host_slot,
+                            gpu_state_row: gpu_row,
+                        });
+                        gpu_row
+                    }
+                }
+                HostTransferDirection::DeviceToHost => {
+                    if self.scratch_seen.iter().any(|&(slot, _)| slot == host_slot) {
+                        return Err(Error::execution(
+                            ExecutionError::Upload,
+                            "duplicate destination host snapshot slot in single Snapshot batch",
+                        ));
+                    }
+                    let next_idx = self.scratch_copies.len();
+                    let gpu_row = *self.transfer_state_rows.get(next_idx).ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::Capacity,
+                            "snapshot batch exceeds carved GPU transfer rows",
+                        )
+                    })?;
+                    self.scratch_seen.push((host_slot, gpu_row));
+                    self.scratch_copies.push(RowTransfer {
+                        host_slot,
+                        gpu_state_row: gpu_row,
+                    });
+                    gpu_row
+                }
+            };
+
+            write_int_le(
+                frame_input,
+                offset,
+                binding.state_row_dtype,
+                i64::from(gpu_state_row),
+            )?;
+        }
+
+        Ok(PreparedHostTransfer {
+            direction,
+            copies: &self.scratch_copies,
+        })
+    }
+}
+
+/// Active per-rank pinned host-DRAM state-snapshot pool owned by [`super::GraphExecutor`].
+///
+/// Stored inside `GraphExecutor::Resources` so normal `close()` drains all CUDA streams
+/// before dropping [`PinnedHost`] chunks, while `abandon()` leaks `Resources` safely if a
+/// peer failure strands device work.
+pub(crate) struct HostSnapshotOverflow {
+    rewriter: HostSnapshotRewriter,
+    chunk_rows: usize,
+    chunks: Vec<PinnedHost>,
+}
+
+impl HostSnapshotOverflow {
+    /// Allocates chunked pinned host-DRAM snapshot storage for `plan` on the current CUDA
+    /// context. If pinned allocation hits host memory or memlock limits partway through,
+    /// retains the completed chunks (or returns `Ok(None)` to fall back to the GPU VMM path
+    /// if fewer than [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`] rows could be allocated).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn allocate(stream: &Stream, plan: &HostSnapshotPlan) -> Result<Option<Self>> {
+        let target = plan.target_host_rows as usize;
+        let row_bytes = plan.row_bytes;
+        let chunk_rows = HOST_ALLOC_CHUNK_ROWS.min(target).max(1);
+        let mut chunks = Vec::with_capacity(target.div_ceil(chunk_rows));
+        let mut allocated_rows = 0usize;
+
+        while allocated_rows < target {
+            let rows_this_chunk = (target - allocated_rows).min(chunk_rows);
+            let nbytes = rows_this_chunk
+                .checked_mul(row_bytes)
+                .ok_or_else(|| Error::execution(ExecutionError::Capacity, "host snapshot byte overflow"))?;
+            match stream.host_buffer(nbytes) {
+                Ok(buf) => {
+                    chunks.push(buf);
+                    allocated_rows += rows_this_chunk;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let actual_host_rows = u32::try_from(allocated_rows).unwrap_or(u32::MAX);
+        if actual_host_rows < MIN_HOST_SNAPSHOT_ROWS_PER_RANK {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
+            rewriter: HostSnapshotRewriter::from_plan(plan, actual_host_rows),
+            chunk_rows,
+            chunks,
+        }))
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn host_rows(&self) -> u32 {
+        self.rewriter.host_rows()
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn usable_kv_pages(&self) -> u32 {
+        self.rewriter.usable_kv_pages()
+    }
+
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn max_scheduled_batch(&self) -> usize {
+        self.rewriter.max_scheduled_batch()
+    }
+
+    pub(crate) fn row_bytes(&self) -> usize {
+        self.rewriter.row_bytes()
+    }
+
+    pub(crate) fn device_row_address(&self, gpu_state_row: u32) -> usize {
+        self.rewriter.device_row_address(gpu_state_row)
+    }
+
+    pub(crate) fn host_location(&self, host_slot: u32) -> (&PinnedHost, usize) {
+        let slot = host_slot as usize;
+        let chunk_idx = slot / self.chunk_rows;
+        let offset = (slot % self.chunk_rows) * self.rewriter.row_bytes();
+        (&self.chunks[chunk_idx], offset)
+    }
+
+    pub(crate) fn prepared_copies(&self) -> &[RowTransfer] {
+        &self.rewriter.scratch_copies
+    }
+
+    pub(crate) fn prepare_step(
+        &mut self,
+        graph_index: usize,
+        kind: GraphKind,
+        uploads: &[Upload<'_>],
+        frame_input: &mut [u8],
+    ) -> Result<HostTransferDirection> {
+        Ok(self
+            .rewriter
+            .prepare_step(graph_index, kind, uploads, frame_input)?
+            .direction)
+    }
+}
+
+fn read_int_le(bytes: &[u8], offset: usize, dtype: Dtype) -> Result<i64> {
+    let size = dtype.size();
+    let slice = bytes
+        .get(offset..offset.saturating_add(size))
+        .ok_or_else(|| Error::execution(ExecutionError::Upload, "staged input offset out of bounds"))?;
+    match dtype {
+        Dtype::Int32 => Ok(i64::from(i32::from_le_bytes(slice.try_into().unwrap()))),
+        Dtype::Int64 => Ok(i64::from_le_bytes(slice.try_into().unwrap())),
+        _ => Err(Error::execution(
+            ExecutionError::State,
+            "unsupported integer dtype for host snapshot rewrite",
+        )),
+    }
+}
+
+fn write_int_le(bytes: &mut [u8], offset: usize, dtype: Dtype, value: i64) -> Result<()> {
+    let size = dtype.size();
+    let slice = bytes
+        .get_mut(offset..offset.saturating_add(size))
+        .ok_or_else(|| Error::execution(ExecutionError::Upload, "staged input offset out of bounds"))?;
+    match dtype {
+        Dtype::Int32 => {
+            let v = i32::try_from(value).map_err(|_| {
+                Error::execution(ExecutionError::Upload, "physical state row exceeds i32")
+            })?;
+            slice.copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        Dtype::Int64 => {
+            slice.copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        }
+        _ => Err(Error::execution(
+            ExecutionError::State,
+            "unsupported integer dtype for host snapshot rewrite",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::{GraphKind, Upload};
+    use crate::model::{ParallelismContract, SamplingParameters, testing};
+    use crate::scheduler::SchedulerLimits;
+    use flare_selene::{CacheGeometry, Plane};
+
+    fn dp_ep_fixture(
+        max_active: usize,
+        pages: u32,
+        snapshots: u32,
+        alias_pages: u32,
+        row_bytes: usize,
+        add_b64_snap_restore: bool,
+    ) -> (ModelConfig, ExecutionManifest) {
+        let contract = testing::metadata();
+        let mut config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 2048,
+            contract,
+            identity: [1; 32],
+            model_id: "dsv41-test".into(),
+            limits: SchedulerLimits {
+                request_slots: max_active,
+                max_active,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages,
+                snapshots,
+            },
+            eos_token_ids: vec![1],
+            sampling_ranges: Default::default(),
+            sampling_defaults: SamplingParameters::default(),
+            max_new_tokens: 256,
+            speculative_widths: Vec::new(),
+            speculative_fixed_width: None,
+            speculative_token_capacity: 512,
+            decode_weight_bytes: 0,
+            parallelism: ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            },
+        };
+
+        let mut manifest = testing::manifest(&config);
+        if add_b64_snap_restore {
+            let mut extra_graphs = Vec::new();
+            let mut extra_contracts = Vec::new();
+            for g in &manifest.graphs {
+                if matches!(g.kind, GraphKind::Snapshot | GraphKind::Restore)
+                    && g.batch_capacity == 4
+                {
+                    let mut gc = config.contract.graph(&g.name).unwrap().clone();
+                    let new_name = format!("{}_b64", g.name);
+                    gc.graph = new_name.clone();
+                    extra_contracts.push(gc);
+
+                    let mut gd = g.clone();
+                    gd.name = new_name;
+                    gd.batch_capacity = 64;
+                    for b in &mut gd.input_bindings {
+                        if b.buffer_name == "state_destination_slots"
+                            || b.buffer_name == "state_source_slots"
+                        {
+                            b.nbytes = 64 * 8;
+                        }
+                    }
+                    extra_graphs.push(gd);
+                }
+            }
+            config.contract.graphs.extend(extra_contracts);
+            manifest.graphs.extend(extra_graphs);
+        }
+        let execution_rows = 1 + max_active;
+        let total_rows = execution_rows + snapshots as usize;
+        if let Some(pool) = manifest.buffers.iter_mut().find(|b| b.name == "state_pool") {
+            pool.address = 0x1000_0000;
+            pool.dtype = Dtype::Uint8;
+            pool.shape = vec![total_rows, row_bytes];
+            pool.strides = vec![row_bytes, 1];
+            pool.nbytes = total_rows * row_bytes;
+        }
+        // Build descending top-of-pool aliases matching `runtime_core::cache_memory::Layout`.
+        let mut snapshot_pages = Vec::with_capacity(snapshots as usize);
+        let mut cursor = pages;
+        for _ in 0..snapshots {
+            let start = cursor.saturating_sub(alias_pages);
+            snapshot_pages.push(start..cursor);
+            cursor = start;
+        }
+        manifest.cache = Some(CacheGeometry {
+            placement: Default::default(),
+            codec_fields: Vec::new(),
+            snapshot_pages,
+            page_tokens: 128,
+            page_capacity: u64::from(pages),
+            row_capacity: total_rows as u64,
+            row: Plane {
+                name: "state_pool".into(),
+                address: 0x1000_0000,
+                unit_bytes: row_bytes as u64,
+            },
+            planes: vec![Plane {
+                name: "kv_plane".into(),
+                address: 0x2000_0000,
+                unit_bytes: 128 * 1024,
+            }],
+        });
+        config.limits.snapshots = snapshots;
+        (config, manifest)
+    }
+
+    #[test]
+    fn plan_carves_top_of_pool_transfer_rows_and_excludes_aliased_kv_pages() {
+        // C1024-like geometry: 256/rank, 92,387 pages, 2,797 snapshots, 33 pages/snap, 3.04 MiB/row.
+        let (config, manifest) = dp_ep_fixture(256, 92_387, 2_797, 33, 3_043_840, true);
+        let avail_256gib = 256u64 << 30;
+        let plan = HostSnapshotPlan::plan(&config, &manifest, Some(avail_256gib))
+            .expect("DP-EP VMM-aliased C1024 geometry should activate host overflow");
+
+        assert_eq!(plan.execution_rows, 257);
+        assert_eq!(plan.physical_rows, 257 + 2_797);
+        assert_eq!(plan.transfer_state_rows.len(), MAX_TRANSFER_ROWS);
+        assert_eq!(plan.max_scheduled_batch, MAX_TRANSFER_ROWS);
+        assert_eq!(plan.target_host_rows, DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK);
+        assert_eq!(plan.usable_kv_pages, 92_387 - 32 * 33);
+
+        // Disjointness invariant: no KV page in 0..usable_kv_pages aliases any carved transfer row.
+        let aliases = &manifest.cache.as_ref().unwrap().snapshot_pages;
+        for &gpu_row in &plan.transfer_state_rows {
+            let snap_idx = (gpu_row - plan.execution_rows) as usize;
+            let range = &aliases[snap_idx];
+            assert!(
+                range.is_empty() || range.start >= plan.usable_kv_pages,
+                "transfer row {gpu_row} alias {range:?} overlaps usable KV 0..{}",
+                plan.usable_kv_pages
+            );
+        }
+    }
+
+    #[test]
+    fn plan_declines_non_dp_ep_small_alias_or_low_host_ram() {
+        let (mut config, manifest) = dp_ep_fixture(64, 92_387, 2_797, 33, 3_043_840, false);
+        config.parallelism = ParallelismContract::Tp;
+        assert!(HostSnapshotPlan::plan(&config, &manifest, Some(256u64 << 30)).is_none());
+
+        let (config_small_alias, manifest_small_alias) =
+            dp_ep_fixture(64, 4096, 128, 4, 4096, false);
+        assert!(
+            HostSnapshotPlan::plan(&config_small_alias, &manifest_small_alias, Some(256u64 << 30))
+                .is_none()
+        );
+
+        let (config_c1024, manifest_c1024) = dp_ep_fixture(256, 92_387, 2_797, 33, 3_043_840, false);
+        // Only 128 MiB available host RAM -> < 64 rows per rank -> graceful None.
+        assert!(HostSnapshotPlan::plan(&config_c1024, &manifest_c1024, Some(128u64 << 20)).is_none());
+    }
+
+    #[test]
+    fn snapshot_and_restore_roundtrip_deduplicates_and_preserves_exact_bytes() {
+        let row_bytes = 64;
+        let (config, manifest) = dp_ep_fixture(8, 4096, 64, 16, row_bytes, false);
+        let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
+        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 128);
+
+        let snap_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Snapshot && g.batch_capacity == 4)
+            .unwrap();
+        let rest_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Restore && g.batch_capacity == 4)
+            .unwrap();
+        let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
+        let rest_live_buf = plan.bindings[&rest_idx].live_rows_buffer.as_str();
+
+        // Simulated GPU state_pool and pinned host DRAM.
+        let mut gpu_state_pool = vec![0u8; plan.physical_rows as usize * row_bytes];
+        let mut host_pool = vec![0u8; 128 * row_bytes];
+
+        // Seed live execution rows 1 and 2 with distinct byte patterns.
+        let live1_pattern: Vec<u8> = (0..row_bytes as u8).map(|i| i.wrapping_mul(3).wrapping_add(7)).collect();
+        let live2_pattern: Vec<u8> = (0..row_bytes as u8).map(|i| i.wrapping_mul(5).wrapping_add(11)).collect();
+        gpu_state_pool[row_bytes..2 * row_bytes].copy_from_slice(&live1_pattern);
+        gpu_state_pool[2 * row_bytes..3 * row_bytes].copy_from_slice(&live2_pattern);
+
+        // Snapshot live rows 1 & 2 into virtual host slots 100 & 101 (beyond physical_rows = 73!).
+        let v_slot_100 = i64::from(plan.execution_rows + 100);
+        let v_slot_101 = i64::from(plan.execution_rows + 101);
+        assert!(v_slot_100 as u32 >= plan.physical_rows);
+        let snap_graph = &manifest.graphs[snap_idx];
+        let mut snap_frame = vec![0u8; manifest.input_frame_bytes];
+        let live_rows_bytes = 2i32.to_le_bytes();
+        let dest_bytes: Vec<u8> = [v_slot_100, v_slot_101, 0, 0]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let live_bind = snap_graph.input_bindings.iter().find(|b| b.buffer_name == snap_live_buf).unwrap();
+        let dest_bind = snap_graph.input_bindings.iter().find(|b| b.buffer_name == "state_destination_slots").unwrap();
+        snap_frame[live_bind.host_offset..live_bind.host_offset + 4].copy_from_slice(&live_rows_bytes);
+        snap_frame[dest_bind.host_offset..dest_bind.host_offset + dest_bytes.len()].copy_from_slice(&dest_bytes);
+        let snap_uploads = [
+            Upload { buffer: snap_live_buf, offset: 0, bytes: &live_rows_bytes },
+            Upload { buffer: "state_destination_slots", offset: 0, bytes: &dest_bytes },
+        ];
+
+        let snap_xfer = rewriter
+            .prepare_step(snap_idx, GraphKind::Snapshot, &snap_uploads, &mut snap_frame)
+            .unwrap();
+        assert_eq!(snap_xfer.direction, HostTransferDirection::DeviceToHost);
+        assert_eq!(snap_xfer.copies.len(), 2);
+        let gpu_dst_0 = i64::from_le_bytes(snap_frame[dest_bind.host_offset..dest_bind.host_offset + 8].try_into().unwrap()) as u32;
+        let gpu_dst_1 = i64::from_le_bytes(snap_frame[dest_bind.host_offset + 8..dest_bind.host_offset + 16].try_into().unwrap()) as u32;
+        assert!(gpu_dst_0 >= plan.execution_rows && gpu_dst_0 < plan.physical_rows);
+        assert!(gpu_dst_1 >= plan.execution_rows && gpu_dst_1 < plan.physical_rows);
+        assert_ne!(gpu_dst_0, gpu_dst_1);
+
+        // Simulate signed Snapshot graph copy (live -> carved GPU transfer rows), then DtoH.
+        let copy0 = gpu_state_pool[row_bytes..2 * row_bytes].to_vec();
+        let copy1 = gpu_state_pool[2 * row_bytes..3 * row_bytes].to_vec();
+        gpu_state_pool[gpu_dst_0 as usize * row_bytes..(gpu_dst_0 as usize + 1) * row_bytes]
+            .copy_from_slice(&copy0);
+        gpu_state_pool[gpu_dst_1 as usize * row_bytes..(gpu_dst_1 as usize + 1) * row_bytes]
+            .copy_from_slice(&copy1);
+        for c in snap_xfer.copies {
+            let src = &gpu_state_pool[c.gpu_state_row as usize * row_bytes..(c.gpu_state_row as usize + 1) * row_bytes];
+            host_pool[c.host_slot as usize * row_bytes..(c.host_slot as usize + 1) * row_bytes]
+                .copy_from_slice(src);
+        }
+
+        // Clobber carved GPU transfer rows to prove Restore actually reloads from host DRAM.
+        gpu_state_pool[gpu_dst_0 as usize * row_bytes..(gpu_dst_0 as usize + 1) * row_bytes].fill(0xAA);
+        gpu_state_pool[gpu_dst_1 as usize * row_bytes..(gpu_dst_1 as usize + 1) * row_bytes].fill(0xBB);
+
+        // Restore 3 lanes: lanes 0 & 2 share host slot 100 (deduplicated!), lane 1 restores 101.
+        let rest_graph = &manifest.graphs[rest_idx];
+        let mut rest_frame = vec![0u8; manifest.input_frame_bytes];
+        let rest_live_bytes = 3i32.to_le_bytes();
+        let src_bytes: Vec<u8> = [v_slot_100, v_slot_101, v_slot_100, 0]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let r_live_bind = rest_graph.input_bindings.iter().find(|b| b.buffer_name == rest_live_buf).unwrap();
+        let r_src_bind = rest_graph.input_bindings.iter().find(|b| b.buffer_name == "state_source_slots").unwrap();
+        rest_frame[r_live_bind.host_offset..r_live_bind.host_offset + 4].copy_from_slice(&rest_live_bytes);
+        rest_frame[r_src_bind.host_offset..r_src_bind.host_offset + src_bytes.len()].copy_from_slice(&src_bytes);
+        let rest_uploads = [
+            Upload { buffer: rest_live_buf, offset: 0, bytes: &rest_live_bytes },
+            Upload { buffer: "state_source_slots", offset: 0, bytes: &src_bytes },
+        ];
+
+        let rest_xfer = rewriter
+            .prepare_step(rest_idx, GraphKind::Restore, &rest_uploads, &mut rest_frame)
+            .unwrap();
+        assert_eq!(rest_xfer.direction, HostTransferDirection::HostToDevice);
+        // 3 lanes referencing 2 distinct checkpoints -> only 2 HtoD DMAs!
+        assert_eq!(rest_xfer.copies.len(), 2);
+        let r_gpu_0 = i64::from_le_bytes(rest_frame[r_src_bind.host_offset..r_src_bind.host_offset + 8].try_into().unwrap()) as u32;
+        let r_gpu_1 = i64::from_le_bytes(rest_frame[r_src_bind.host_offset + 8..r_src_bind.host_offset + 16].try_into().unwrap()) as u32;
+        let r_gpu_2 = i64::from_le_bytes(rest_frame[r_src_bind.host_offset + 16..r_src_bind.host_offset + 24].try_into().unwrap()) as u32;
+        assert_eq!(r_gpu_0, r_gpu_2, "shared prefix restore must reuse the same carved GPU row");
+        assert_ne!(r_gpu_0, r_gpu_1);
+
+        // Execute HtoD copies, then verify carved GPU rows hold the exact original bytes.
+        for c in rest_xfer.copies {
+            let src = &host_pool[c.host_slot as usize * row_bytes..(c.host_slot as usize + 1) * row_bytes];
+            gpu_state_pool[c.gpu_state_row as usize * row_bytes..(c.gpu_state_row as usize + 1) * row_bytes]
+                .copy_from_slice(src);
+        }
+        assert_eq!(
+            &gpu_state_pool[r_gpu_0 as usize * row_bytes..(r_gpu_0 as usize + 1) * row_bytes],
+            live1_pattern.as_slice()
+        );
+        assert_eq!(
+            &gpu_state_pool[r_gpu_1 as usize * row_bytes..(r_gpu_1 as usize + 1) * row_bytes],
+            live2_pattern.as_slice()
+        );
+    }
+
+    #[test]
+    fn rewriter_rejects_out_of_range_and_duplicate_snapshot_destinations() {
+        let (config, manifest) = dp_ep_fixture(8, 4096, 64, 16, 64, false);
+        let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
+        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 128);
+        let snap_idx = manifest
+            .graphs
+            .iter()
+            .position(|g| g.kind == GraphKind::Snapshot && g.batch_capacity == 4)
+            .unwrap();
+        let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
+        let snap_graph = &manifest.graphs[snap_idx];
+        let live_bind = snap_graph.input_bindings.iter().find(|b| b.buffer_name == snap_live_buf).unwrap();
+        let dest_bind = snap_graph.input_bindings.iter().find(|b| b.buffer_name == "state_destination_slots").unwrap();
+
+        // Duplicate destination host slot in one Snapshot batch must be rejected.
+        let mut frame = vec![0u8; manifest.input_frame_bytes];
+        let live_bytes = 2i32.to_le_bytes();
+        let dup_row = i64::from(plan.execution_rows + 5);
+        let dest_bytes: Vec<u8> = [dup_row, dup_row, 0, 0]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        frame[live_bind.host_offset..live_bind.host_offset + 4].copy_from_slice(&live_bytes);
+        frame[dest_bind.host_offset..dest_bind.host_offset + dest_bytes.len()].copy_from_slice(&dest_bytes);
+        let uploads = [
+            Upload { buffer: snap_live_buf, offset: 0, bytes: &live_bytes },
+            Upload { buffer: "state_destination_slots", offset: 0, bytes: &dest_bytes },
+        ];
+        assert!(
+            rewriter
+                .prepare_step(snap_idx, GraphKind::Snapshot, &uploads, &mut frame)
+                .is_err()
+        );
+
+        // Out-of-bounds host slot (>= 128) must be rejected.
+        let oob_row = i64::from(plan.execution_rows + 128);
+        let oob_bytes: Vec<u8> = [oob_row, 0, 0, 0]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let one_live = 1i32.to_le_bytes();
+        frame[live_bind.host_offset..live_bind.host_offset + 4].copy_from_slice(&one_live);
+        frame[dest_bind.host_offset..dest_bind.host_offset + oob_bytes.len()].copy_from_slice(&oob_bytes);
+        let uploads_oob = [
+            Upload { buffer: snap_live_buf, offset: 0, bytes: &one_live },
+            Upload { buffer: "state_destination_slots", offset: 0, bytes: &oob_bytes },
+        ];
+        assert!(
+            rewriter
+                .prepare_step(snap_idx, GraphKind::Snapshot, &uploads_oob, &mut frame)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_linux_meminfo_available_bytes() {
+        let sample = "MemTotal:       528311884 kB\nMemFree:        40123456 kB\nMemAvailable:   268435456 kB\n";
+        assert_eq!(parse_meminfo_available_bytes(sample), Some(256u64 << 30));
+        assert_eq!(parse_meminfo_available_bytes("MemTotal: 1024 kB\n"), None);
+    }
+
+    #[test]
+    fn plan_prefers_unaliased_padding_rows_and_caps_excluded_kv_pages() {
+        let (config, mut manifest) = dp_ep_fixture(8, 256, 16, 16, 64, false);
+        // Make the last two physical snapshot slots unaliased alignment padding (`0..0`).
+        let aliases = &mut manifest.cache.as_mut().unwrap().snapshot_pages;
+        aliases[14] = 0..0;
+        aliases[15] = 0..0;
+        // Total KV pages = 256 -> max_excluded = 256 / 8 = 32 pages (= 2 aliased rows of 16 pages).
+        // With 2 unaliased rows (0 pages) + 2 top aliased rows (32 pages), plan should pick 4 transfer rows.
+        let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30))
+            .expect("should fit 4 transfer rows within 1/8 KV exclusion bound");
+        assert_eq!(plan.transfer_state_rows.len(), 4);
+        assert_eq!(plan.transfer_state_rows[0], plan.execution_rows + 14);
+        assert_eq!(plan.transfer_state_rows[1], plan.execution_rows + 15);
+        assert!(256 - plan.usable_kv_pages <= 32);
+
+        let rank_cfg = plan.rank_model_config(&config, 256);
+        assert_eq!(rank_cfg.limits.pages, plan.usable_kv_pages);
+        assert_eq!(rank_cfg.limits.snapshots, 256);
+    }
+}

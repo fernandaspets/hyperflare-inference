@@ -52,6 +52,11 @@ pub struct SimConfig {
     pub kv_pages_override: Option<Vec<u32>>,
     pub snapshots_override: Option<u32>,
     pub snapshot_alias_pages_override: Option<u32>,
+    /// When `Some(n)` with `n > 0`, models the DP-EP host-DRAM state-snapshot overflow tier:
+    /// carves `<= 32` top-of-pool GPU transfer rows (`32 * snapshot_alias_pages` KV pages),
+    /// exposes `n` un-aliased host snapshot rows per rank, caps `Snapshot`/`Restore` batch
+    /// shapes to `<= 32`, and adds `60 µs/lane` PCIe Gen5 DMA overhead per `Snapshot`/`Restore`.
+    pub host_snapshot_rows_override: Option<u32>,
     pub max_active_per_rank_override: Option<usize>,
     pub draft_tokens_override: Option<usize>,
 }
@@ -131,11 +136,21 @@ impl RankState {
         max_active_per_rank: usize,
         kv_pages: u32,
         snapshots: u32,
+        host_snapshot_rows: Option<u32>,
     ) -> Result<Self> {
+        let host_overflow_rows = host_snapshot_rows.filter(|&n| n > 0);
+        let max_snap_restore_batch = host_overflow_rows
+            .map(|_| crate::execution::host_snapshot_overflow::MAX_TRANSFER_ROWS);
         let wide_graphs: Vec<_> = manifest
             .graphs
             .iter()
             .filter(|g| !g.is_narrow())
+            .filter(|g| {
+                max_snap_restore_batch.is_none_or(|cap| {
+                    !matches!(g.kind, GraphKind::Snapshot | GraphKind::Restore)
+                        || g.batch_capacity <= cap
+                })
+            })
             .cloned()
             .collect();
         // Register Wide graphs plus any Narrow-only verifier rungs (e.g. `narrow_verify_rungs`)
@@ -167,17 +182,26 @@ impl RankState {
             }
         }
 
-        let effective_snapshots = if profile.snapshot_alias_pages > 0 {
-            snapshots.min(kv_pages / profile.snapshot_alias_pages)
-        } else {
-            snapshots
-        };
+        let (usable_kv_pages, effective_snapshots, use_aliases) =
+            if let Some(host_rows) = host_overflow_rows {
+                let transfer_rows = crate::execution::host_snapshot_overflow::MAX_TRANSFER_ROWS as u32;
+                let excluded = transfer_rows.saturating_mul(profile.snapshot_alias_pages);
+                (kv_pages.saturating_sub(excluded), host_rows, false)
+            } else if profile.snapshot_alias_pages > 0 {
+                (
+                    kv_pages,
+                    snapshots.min(kv_pages / profile.snapshot_alias_pages),
+                    true,
+                )
+            } else {
+                (kv_pages, snapshots, false)
+            };
         let limits = SchedulerLimits {
             max_active: max_active_per_rank,
             request_slots: max_active_per_rank,
             max_sequence_tokens: profile.max_sequence_tokens,
             prefill_chunk_size: profile.prefill_chunk_size,
-            pages: kv_pages,
+            pages: usable_kv_pages,
             snapshots: effective_snapshots,
         };
         let spec_width = profile.draft_tokens.clamp(1, 7) + 1;
@@ -197,7 +221,7 @@ impl RankState {
         let mut scheduler = RequestScheduler::new([rank as u8; 32], limits, capabilities)?;
         scheduler.graph_durations(&duration_graphs)?;
         scheduler.configure_policy(PolicyConfig::default())?;
-        if profile.snapshot_alias_pages > 0 && effective_snapshots > 0 {
+        if use_aliases && profile.snapshot_alias_pages > 0 && effective_snapshots > 0 {
             let stride = profile.snapshot_alias_pages;
             let ranges: Vec<std::ops::Range<u32>> = (0..effective_snapshots)
                 .map(|s| (s * stride)..((s + 1) * stride))
@@ -694,6 +718,7 @@ pub fn run_simulation(
                 max_active_per_rank,
                 profile.kv_pages_per_rank[r],
                 profile.snapshots_per_rank,
+                cfg.host_snapshot_rows_override,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -977,8 +1002,17 @@ pub fn run_simulation(
             for _ in 0..64 {
                 if let Some(mut plan) = r.scheduler.plan_rank_local_maintenance() {
                     let kind = plan.kind;
+                    let host_dma_ns = if cfg.host_snapshot_rows_override.is_some_and(|n| n > 0)
+                        && matches!(kind, GraphKind::Restore | GraphKind::Snapshot)
+                    {
+                        // ~3.04 MiB/row at ~50 GB/s PCIe Gen5 ~= 60 us per row.
+                        60_000u64.saturating_mul(plan.lanes.len() as u64)
+                    } else {
+                        0
+                    };
                     let dur_ns = match kind {
-                        GraphKind::Restore => profile.restore_us * 1_000,
+                        GraphKind::Restore => profile.restore_us * 1_000 + host_dma_ns,
+                        GraphKind::Snapshot => profile.maintenance_us * 1_000 + host_dma_ns,
                         _ => profile.maintenance_us * 1_000,
                     };
                     r.scheduler.prepare_step_pages(&mut plan)?;

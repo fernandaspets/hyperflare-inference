@@ -629,6 +629,12 @@ impl Metrics {
         self.host_store_reasons[reason].fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(super) fn record_host_dram_restores(&self, count: u64) {
+        if count != 0 {
+            self.host_restores_by_tier[1].fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn host_lookup_cost(
         &self,
         missing_tokens: u64,
