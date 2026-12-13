@@ -1121,40 +1121,117 @@ fn rev8706_hardening_slice_i64_min_range_prealloc_test_kwargs_and_output_cap() {
         assert_eq!(got.text, expected, "expr={expr}");
     }
 
-    // 2. `range_prealloc_capacity` bounds pathological ranges without truncation or OOM pre-sizing.
-    assert_eq!(super::vm::range_prealloc_capacity(0, 10, 1), 10);
-    assert_eq!(super::vm::range_prealloc_capacity(10, 0, -3), 4);
-    assert_eq!(super::vm::range_prealloc_capacity(5, 0, i64::MIN), 1);
-    assert_eq!(super::vm::range_prealloc_capacity(0, 10, -1), 0);
+    // 2. `range_len` computes exact range counts and rejects lengths above `MAX_RANGE_LEN`.
+    assert_eq!(super::vm::range_len(0, 10, 1).unwrap(), 10);
+    assert_eq!(super::vm::range_len(10, 0, -3).unwrap(), 4);
+    assert_eq!(super::vm::range_len(5, 0, i64::MIN).unwrap(), 1);
+    assert_eq!(super::vm::range_len(0, 10, -1).unwrap(), 0);
     assert_eq!(
-        super::vm::range_prealloc_capacity(0, i64::MAX, 1),
-        super::vm::MAX_RANGE_PREALLOC
+        super::vm::range_len(0, super::vm::MAX_RANGE_LEN as i64, 1).unwrap(),
+        super::vm::MAX_RANGE_LEN
     );
+    assert!(super::vm::range_len(0, super::vm::MAX_RANGE_LEN as i64 + 1, 1).is_err());
+    assert!(super::vm::range_len(0, i64::MAX, 1).is_err());
+    assert!(super::vm::range_len(i64::MIN, i64::MAX, 1).is_err());
+    assert!(super::vm::range_len(i64::MAX, i64::MIN, -1).is_err());
+
+    // Rendering an over-limit range fails closed before allocating or looping, while
+    // `MAX_RANGE_LEN` elements and `i64::MIN` steps succeed.
+    for over_tpl in [
+        "{{ range(0, 9223372036854775807) }}",
+        "{{ range(0, 65537) }}",
+        "{{ range(0, -65537, -1) }}",
+    ] {
+        let tpl = CompiledTemplate::compile(over_tpl).unwrap();
+        let err = tpl.render(&serde_json::Map::new(), &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum"),
+            "template={over_tpl} err={err}"
+        );
+    }
+    let at_limit = CompiledTemplate::compile("{{ range(0, 65536)|length }}").unwrap();
     assert_eq!(
-        super::vm::range_prealloc_capacity(i64::MIN, i64::MAX, 1),
-        super::vm::MAX_RANGE_PREALLOC
+        at_limit.render(&serde_json::Map::new(), &[]).unwrap().text,
+        "65536"
     );
+    let neg_step_tpl = CompiledTemplate::compile("{{ range(5, 0, step) }}").unwrap();
     assert_eq!(
-        super::vm::range_prealloc_capacity(i64::MAX, i64::MIN, -1),
-        super::vm::MAX_RANGE_PREALLOC
+        neg_step_tpl
+            .render(min_step_ctx.as_object().unwrap(), &[])
+            .unwrap()
+            .text,
+        "[5]"
     );
 
-    // 3. `estimate_output_capacity` caps eager per-render reservation at 256 KiB.
-    let huge = "x".repeat(2 * 1024 * 1024);
-    let huge_ctx = json!({"messages": [{"role": "user", "content": huge}]});
+    // 3. `estimate_output_capacity` caps eager reservation at 256 KiB and exits early
+    //    without scanning trailing messages once the ceiling is reached.
+    let huge = "x".repeat(super::vm::MAX_ESTIMATED_OUTPUT_CAP + 1024);
+    let mut many_messages = Vec::with_capacity(32);
+    many_messages.push(json!({"role": "user", "content": huge}));
+    for _ in 1..32 {
+        many_messages.push(json!({"role": "user", "content": "tail"}));
+    }
+    let huge_ctx = json!({"messages": many_messages});
+    let (cap, scanned) =
+        super::vm::estimate_output_capacity_with_count(huge_ctx.as_object().unwrap());
+    assert_eq!(cap, super::vm::MAX_ESTIMATED_OUTPUT_CAP);
+    assert_eq!(
+        scanned, 1,
+        "capacity estimator must stop scanning once the 256 KiB ceiling is hit"
+    );
     assert_eq!(
         super::vm::estimate_output_capacity(huge_ctx.as_object().unwrap()),
         super::vm::MAX_ESTIMATED_OUTPUT_CAP
     );
 
-    // 4. Unexpected keyword arguments on Jinja `is <test>(k=v)` fail closed (matching minijinja).
-    for bad_tpl in ["{{ 1 is defined(foo=2) }}", "{{ 'a' is string(extra=1) }}"] {
+    // Renders emitting more than the 256 KiB eager reservation grow incrementally
+    // without truncating output.
+    let chunk = "a".repeat(180 * 1024);
+    let large_ctx = json!({
+        "messages": [
+            {"role": "user", "content": chunk},
+            {"role": "assistant", "content": chunk},
+            {"role": "user", "content": chunk},
+        ]
+    });
+    let large_tpl = CompiledTemplate::compile(
+        "{%- for m in messages -%}[{{ m.role }}:{{ m.content }}]{%- endfor -%}",
+    )
+    .unwrap();
+    let large_rendered = large_tpl
+        .render(large_ctx.as_object().unwrap(), &[])
+        .unwrap();
+    assert!(large_rendered.text.len() > 2 * super::vm::MAX_ESTIMATED_OUTPUT_CAP);
+    assert_eq!(
+        large_rendered.text,
+        format!("[user:{chunk}][assistant:{chunk}][user:{chunk}]")
+    );
+
+    // 4. Unexpected keyword arguments on Jinja `is <test>(k=v)` fail closed and report
+    //    the test name together with all unexpected keyword names.
+    for (bad_tpl, expected_parts) in [
+        (
+            "{{ 1 is defined(foo=2) }}",
+            &["test defined", "unknown keyword argument", "foo"][..],
+        ),
+        (
+            "{{ 1 is defined(foo=2, bar=3) }}",
+            &["test defined", "unknown keyword arguments", "foo, bar"][..],
+        ),
+        (
+            "{{ 'a' is string(extra=1) }}",
+            &["test string", "unknown keyword argument", "extra"][..],
+        ),
+    ] {
         let tpl = CompiledTemplate::compile(bad_tpl).unwrap();
         let err = tpl.render(&serde_json::Map::new(), &[]).unwrap_err();
-        assert!(
-            err.to_string().contains("unknown keyword argument"),
-            "template={bad_tpl} err={err}"
-        );
+        let msg = err.to_string();
+        for part in expected_parts {
+            assert!(
+                msg.contains(part),
+                "template={bad_tpl} expected {part:?} in err={msg:?}"
+            );
+        }
     }
 }
 
