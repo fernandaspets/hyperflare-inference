@@ -182,6 +182,14 @@ pub(super) fn best_cohort(offers: &[(usize, f64)], capacity: usize) -> crate::ex
     if limit == 0 {
         return LaneMask::EMPTY;
     }
+    if limit == offers.len() {
+        let mut mask = LaneMask::EMPTY;
+        for &(slot, value) in offers {
+            debug_assert!(slot < REQUEST_LANES && value.is_finite() && value >= 0.0);
+            mask.insert(slot);
+        }
+        return mask;
+    }
     if offers.len() <= 64 {
         let mut selected = [(0usize, f64::NEG_INFINITY); 64];
         let mut count = 0;
@@ -203,16 +211,36 @@ pub(super) fn best_cohort(offers: &[(usize, f64)], capacity: usize) -> crate::ex
     for &(slot, value) in offers {
         debug_assert!(slot < REQUEST_LANES && value.is_finite() && value >= 0.0);
     }
-    let mut rows = offers.to_vec();
-    if limit < rows.len() {
+    if offers.len() <= REQUEST_LANES {
+        let mut buf = [(0usize, 0.0f64); REQUEST_LANES];
+        let rows = &mut buf[..offers.len()];
+        rows.copy_from_slice(offers);
         rows.select_nth_unstable_by(limit - 1, rank);
-        rows.truncate(limit);
+        let mut mask = LaneMask::EMPTY;
+        for &(slot, _) in &rows[..limit] {
+            mask.insert(slot);
+        }
+        return mask;
     }
+    let mut rows = offers.to_vec();
+    rows.select_nth_unstable_by(limit - 1, rank);
+    rows.truncate(limit);
     rows.iter().map(|&(slot, _)| slot).collect()
+}
+
+/// Reusable scratch buffers for [`best_two_stage_cohort_with_scratch`], eliminating
+/// six heap allocations per candidate graph shape during continuation valuation.
+#[derive(Default)]
+pub(super) struct TwoStageScratch {
+    rows: Vec<(usize, f64)>,
+    prepared: Vec<(crate::execution::LaneMask, f64)>,
+    runnable: Vec<(crate::execution::LaneMask, f64)>,
+    terminal: Vec<(crate::execution::LaneMask, f64)>,
 }
 
 /// Maximize additive value across two fixed graph capacities. Preparing rows
 /// deliver in the second graph; finishing rows deliver in the first graph.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn best_two_stage_cohort(
     preparing: &[(usize, f64)],
     ready: &[(usize, f64)],
@@ -221,38 +249,96 @@ pub(super) fn best_two_stage_cohort(
     execution_capacity: usize,
     minimum_preparing: usize,
 ) -> Option<(crate::execution::LaneMask, crate::execution::LaneMask, f64)> {
+    let mut scratch = TwoStageScratch::default();
+    best_two_stage_cohort_with_scratch(
+        preparing,
+        ready,
+        finishing,
+        preparation_capacity,
+        execution_capacity,
+        minimum_preparing,
+        &mut scratch,
+    )
+}
+
+/// Scratch-reusing implementation of [`best_two_stage_cohort`]. Preserves exact
+/// top-K ranking, tie-breaking, and floating-point prefix summation order while
+/// bounding sorting work to each array's maximum reachable index.
+pub(super) fn best_two_stage_cohort_with_scratch(
+    preparing: &[(usize, f64)],
+    ready: &[(usize, f64)],
+    finishing: &[(usize, f64)],
+    preparation_capacity: usize,
+    execution_capacity: usize,
+    minimum_preparing: usize,
+    scratch: &mut TwoStageScratch,
+) -> Option<(crate::execution::LaneMask, crate::execution::LaneMask, f64)> {
     use crate::execution::{LaneMask, REQUEST_LANES};
-    fn prefixes(offers: &[(usize, f64)]) -> Vec<(LaneMask, f64)> {
+    let max_count = preparing
+        .len()
+        .min(preparation_capacity)
+        .min(execution_capacity);
+    if minimum_preparing > max_count {
+        return None;
+    }
+    let max_ready = ready
+        .len()
+        .min(execution_capacity.saturating_sub(minimum_preparing));
+    let max_finishing = finishing
+        .len()
+        .min(preparation_capacity.saturating_sub(minimum_preparing));
+    let fill_prefixes = |offers: &[(usize, f64)],
+                         max_take: usize,
+                         rows: &mut Vec<(usize, f64)>,
+                         out: &mut Vec<(LaneMask, f64)>| {
         debug_assert!(offers.len() <= REQUEST_LANES);
-        let mut rows = offers.to_vec();
-        rows.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let mut prefixes = Vec::with_capacity(rows.len());
+        out.clear();
+        if max_take == 0 || offers.is_empty() {
+            #[cfg(debug_assertions)]
+            for &(slot, value) in offers {
+                debug_assert!(slot < REQUEST_LANES && value.is_finite() && value >= 0.0);
+            }
+            return;
+        }
+        rows.clear();
+        rows.extend_from_slice(offers);
+        let rank = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if max_take < rows.len() {
+            rows.select_nth_unstable_by(max_take - 1, rank);
+            rows.truncate(max_take);
+        }
+        rows.sort_unstable_by(rank);
+        out.reserve(rows.len());
         let mut prefix = (LaneMask::EMPTY, 0.0);
-        for &(slot, value) in &rows {
+        for &(slot, value) in rows.iter() {
             debug_assert!(slot < REQUEST_LANES && value.is_finite() && value >= 0.0);
             prefix.0.insert(slot);
             prefix.1 += value;
-            prefixes.push(prefix);
+            out.push(prefix);
         }
-        prefixes
-    }
-    let prepared = prefixes(preparing);
-    let runnable = prefixes(ready);
-    let terminal = prefixes(finishing);
+    };
+    fill_prefixes(preparing, max_count, &mut scratch.rows, &mut scratch.prepared);
+    fill_prefixes(ready, max_ready, &mut scratch.rows, &mut scratch.runnable);
+    fill_prefixes(
+        finishing,
+        max_finishing,
+        &mut scratch.rows,
+        &mut scratch.terminal,
+    );
     let prefix = |rows: &[(LaneMask, f64)], count: usize| {
-        count.checked_sub(1).map_or((LaneMask::EMPTY, 0.0), |i| rows[i])
+        count
+            .checked_sub(1)
+            .map_or((LaneMask::EMPTY, 0.0), |i| rows[i])
     };
     let mut best: Option<(LaneMask, LaneMask, f64)> = None;
-    for count in minimum_preparing
-        ..=preparing
-            .len()
-            .min(preparation_capacity)
-            .min(execution_capacity)
-    {
-        let (unlocked, a) = prefix(&prepared, count);
-        let (ready, b) = prefix(&runnable, ready.len().min(execution_capacity - count));
-        let (finished, c) = prefix(&terminal, finishing.len().min(preparation_capacity - count));
-        let candidate = (unlocked | finished, unlocked | ready, a + b + c);
+    for count in minimum_preparing..=max_count {
+        let (unlocked, a) = prefix(&scratch.prepared, count);
+        let (ready_mask, b) = prefix(&scratch.runnable, ready.len().min(execution_capacity - count));
+        let (finished, c) = prefix(
+            &scratch.terminal,
+            finishing.len().min(preparation_capacity - count),
+        );
+        let candidate = (unlocked | finished, unlocked | ready_mask, a + b + c);
         if best.is_none_or(|old| {
             candidate.2.total_cmp(&old.2).is_gt()
                 || (candidate.2 == old.2 && candidate.0.count_ones() > old.0.count_ones())
@@ -510,5 +596,210 @@ mod tests {
             }
         }
         assert!(best_two_stage_cohort(&[], &[(0, 1.0)], &[], 1, 1, 1).is_none());
+    }
+
+    fn reference_best_cohort(
+        offers: &[(usize, f64)],
+        capacity: usize,
+    ) -> crate::execution::LaneMask {
+        use crate::execution::LaneMask;
+        let limit = capacity.min(offers.len());
+        if limit == 0 {
+            return LaneMask::EMPTY;
+        }
+        let mut rows = offers.to_vec();
+        rows.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        rows.truncate(limit);
+        rows.iter().map(|&(slot, _)| slot).collect()
+    }
+
+    fn reference_best_two_stage_cohort(
+        preparing: &[(usize, f64)],
+        ready: &[(usize, f64)],
+        finishing: &[(usize, f64)],
+        preparation_capacity: usize,
+        execution_capacity: usize,
+        minimum_preparing: usize,
+    ) -> Option<(crate::execution::LaneMask, crate::execution::LaneMask, f64)> {
+        use crate::execution::LaneMask;
+        fn prefixes(offers: &[(usize, f64)]) -> Vec<(LaneMask, f64)> {
+            let mut rows = offers.to_vec();
+            rows.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let mut out = Vec::with_capacity(rows.len());
+            let mut prefix = (LaneMask::EMPTY, 0.0);
+            for &(slot, value) in &rows {
+                prefix.0.insert(slot);
+                prefix.1 += value;
+                out.push(prefix);
+            }
+            out
+        }
+        let prepared = prefixes(preparing);
+        let runnable = prefixes(ready);
+        let terminal = prefixes(finishing);
+        let prefix = |rows: &[(LaneMask, f64)], count: usize| {
+            count
+                .checked_sub(1)
+                .map_or((LaneMask::EMPTY, 0.0), |i| rows[i])
+        };
+        let mut best: Option<(LaneMask, LaneMask, f64)> = None;
+        for count in minimum_preparing
+            ..=preparing
+                .len()
+                .min(preparation_capacity)
+                .min(execution_capacity)
+        {
+            let (unlocked, a) = prefix(&prepared, count);
+            let (ready_mask, b) = prefix(&runnable, ready.len().min(execution_capacity - count));
+            let (finished, c) = prefix(&terminal, finishing.len().min(preparation_capacity - count));
+            let candidate = (unlocked | finished, unlocked | ready_mask, a + b + c);
+            if best.is_none_or(|old| {
+                candidate.2.total_cmp(&old.2).is_gt()
+                    || (candidate.2 == old.2 && candidate.0.count_ones() > old.0.count_ones())
+            }) {
+                best = Some(candidate);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn best_cohort_and_two_stage_scratch_match_reference_at_high_concurrency() {
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut scratch = TwoStageScratch::default();
+        for trial in 0..120usize {
+            let n = if trial % 4 == 0 {
+                512
+            } else {
+                65 + (next() as usize % 320)
+            };
+            let mut offers = Vec::with_capacity(n);
+            for slot in 0..n {
+                // Include frequent equal-score ties to exercise slot tie-breaking.
+                let val = ((next() % 37) as f64) * 0.25;
+                offers.push((slot, val));
+            }
+            for &cap in &[1, 8, 32, 64, 128, n, 512] {
+                assert_eq!(
+                    best_cohort(&offers, cap),
+                    reference_best_cohort(&offers, cap),
+                    "best_cohort mismatch trial={trial} n={n} cap={cap}"
+                );
+            }
+
+            // Partition into disjoint preparing / ready / finishing slices.
+            let p_len = (next() as usize % 120).min(n);
+            let r_len = (next() as usize % 180).min(n - p_len);
+            let f_len = (next() as usize % 40).min(n - p_len - r_len);
+            let prep = &offers[..p_len];
+            let ready = &offers[p_len..p_len + r_len];
+            let fin = &offers[p_len + r_len..p_len + r_len + f_len];
+            let prep_cap = 1 + (next() as usize % 96);
+            let exec_cap = 1 + (next() as usize % 128);
+            let min_prep = (next() as usize) % 2;
+            let got = best_two_stage_cohort_with_scratch(
+                prep,
+                ready,
+                fin,
+                prep_cap,
+                exec_cap,
+                min_prep,
+                &mut scratch,
+            );
+            let expected = reference_best_two_stage_cohort(
+                prep, ready, fin, prep_cap, exec_cap, min_prep,
+            );
+            match (got, expected) {
+                (None, None) => {}
+                (Some((g0, g1, gv)), Some((e0, e1, ev))) => {
+                    assert_eq!(g0, e0, "trial={trial} first mask mismatch");
+                    assert_eq!(g1, e1, "trial={trial} second mask mismatch");
+                    assert_eq!(gv.to_bits(), ev.to_bits(), "trial={trial} value bits mismatch");
+                }
+                _ => panic!("trial={trial} Some/None mismatch: got={got:?} expected={expected:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "A/B microbenchmark: run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_utility_cohort_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let offers: Vec<(usize, f64)> = (0..512usize)
+            .map(|slot| (slot, ((slot * 37 + 13) % 97) as f64 * 0.5))
+            .collect();
+        let prep = &offers[..128];
+        let ready = &offers[128..384];
+        let fin = &offers[384..416];
+
+        // 1. best_cohort(512, 64)
+        let iters = 20_000usize;
+        let t0 = Instant::now();
+        let mut acc_ref = 0u32;
+        for _ in 0..iters {
+            acc_ref = acc_ref.wrapping_add(reference_best_cohort(black_box(&offers), 64).count_ones());
+        }
+        let ref_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        let t1 = Instant::now();
+        let mut acc_opt = 0u32;
+        for _ in 0..iters {
+            acc_opt = acc_opt.wrapping_add(best_cohort(black_box(&offers), 64).count_ones());
+        }
+        let opt_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        assert_eq!(acc_ref, acc_opt);
+        println!(
+            "| best_cohort_512_k64 | {ref_us:.3} | {opt_us:.3} | {:.2}x |",
+            ref_us / opt_us.max(1e-9)
+        );
+
+        // 2. best_two_stage_cohort(128, 256, 32, cap=64, exec=64, min=1)
+        let iters2 = 10_000usize;
+        let t2 = Instant::now();
+        let mut sum_ref = 0.0f64;
+        for _ in 0..iters2 {
+            sum_ref += reference_best_two_stage_cohort(
+                black_box(prep),
+                black_box(ready),
+                black_box(fin),
+                64,
+                64,
+                1,
+            )
+            .unwrap()
+            .2;
+        }
+        let ref2_us = t2.elapsed().as_secs_f64() * 1e6 / iters2 as f64;
+
+        let mut scratch = TwoStageScratch::default();
+        let t3 = Instant::now();
+        let mut sum_opt = 0.0f64;
+        for _ in 0..iters2 {
+            sum_opt += best_two_stage_cohort_with_scratch(
+                black_box(prep),
+                black_box(ready),
+                black_box(fin),
+                64,
+                64,
+                1,
+                &mut scratch,
+            )
+            .unwrap()
+            .2;
+        }
+        let opt2_us = t3.elapsed().as_secs_f64() * 1e6 / iters2 as f64;
+        assert_eq!(sum_ref.to_bits(), sum_opt.to_bits());
+        println!(
+            "| best_two_stage_128_256_32_k64 | {ref2_us:.3} | {opt2_us:.3} | {:.2}x |",
+            ref2_us / opt2_us.max(1e-9)
+        );
     }
 }
