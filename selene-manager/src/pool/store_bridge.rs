@@ -330,7 +330,7 @@ impl Core {
             );
             return Ok(());
         }
-        let open = self.puts.keys().filter(|k| (k.0, k.1) == process).count();
+        let open = self.open_puts_for(process);
         if open >= self.cfg.limits.max_open_puts as usize {
             self.put_refusal(sid, put_id, v2::Reason::Queue, "too many open puts");
             return Ok(());
@@ -547,7 +547,7 @@ impl Core {
         {
             p.state = Party::Idle;
         }
-        self.puts.insert(
+        self.insert_put(
             key,
             PutRec {
                 phase: PutPhase::Open,
@@ -730,6 +730,52 @@ impl Core {
         }
     }
 
+    pub(super) fn open_puts_for(&self, process: ProcKey) -> usize {
+        if self.tracked_puts == self.puts.len() {
+            let count = self.puts_by_proc.get(&process).copied().unwrap_or(0);
+            debug_assert_eq!(
+                count,
+                self.puts.keys().filter(|k| (k.0, k.1) == process).count()
+            );
+            count
+        } else {
+            self.puts.keys().filter(|k| (k.0, k.1) == process).count()
+        }
+    }
+
+    pub(super) fn insert_put(&mut self, key: PutKey, rec: PutRec) {
+        let was_synced = self.tracked_puts == self.puts.len();
+        if self.puts.insert(key, rec).is_none() {
+            if was_synced {
+                self.tracked_puts += 1;
+                *self.puts_by_proc.entry((key.0, key.1)).or_insert(0) += 1;
+            } else {
+                self.tracked_puts = usize::MAX;
+            }
+        }
+    }
+
+    pub(super) fn remove_put(&mut self, key: &PutKey) -> Option<PutRec> {
+        let was_synced = self.tracked_puts == self.puts.len();
+        let removed = self.puts.remove(key)?;
+        if was_synced {
+            self.tracked_puts -= 1;
+            let process = (key.0, key.1);
+            if let Some(count) = self.puts_by_proc.get_mut(&process) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.puts_by_proc.remove(&process);
+                }
+            }
+        } else if self.puts.is_empty() {
+            self.tracked_puts = 0;
+            self.puts_by_proc.clear();
+        } else {
+            self.tracked_puts = usize::MAX;
+        }
+        Some(removed)
+    }
+
     /// A finished put with no window the writer may still hold needs no record.
     /// One on the data channel is held until its handler has exited.
     pub(super) fn puts_settle(&mut self, key: PutKey) {
@@ -748,7 +794,7 @@ impl Core {
                 connection: rec.link.connection,
                 transfer: rec.transfer,
             });
-            self.puts.remove(&key);
+            self.remove_put(&key);
         }
     }
 
@@ -2220,5 +2266,176 @@ mod tests {
         core.puts_settle(key);
         core.tick();
         assert!(core.quarantine_logs.is_empty());
+    }
+
+    fn dummy_put_rec(layout: std::sync::Arc<flare_selene::shared::SliceLayout>) -> PutRec {
+        PutRec {
+            phase: PutPhase::Open,
+            link: Link {
+                connection: 1,
+                namespace: [0; 32],
+            },
+            transfer: 1,
+            pending_windows: 0,
+            remaining: 0,
+            windows: Default::default(),
+            parties: Vec::new(),
+            refused: false,
+            key: flare_selene::PrefixKey {
+                consumed_tokens: 64,
+                digest: [1; 16],
+            },
+            chain_pages: 1,
+            row: false,
+            packed: false,
+            accepted: None,
+            legs: Vec::new(),
+            deferred_commit: None,
+            mp: PutMp {
+                layout,
+                peers: Vec::new(),
+                windows: std::collections::BTreeMap::new(),
+                passes: 0,
+                whole: Vec::new(),
+                row: None,
+            },
+        }
+    }
+
+    #[test]
+    fn open_puts_for_index_parity_and_direct_mutation_fallback() {
+        let (mut core, _handle, _events) = Core::new(
+            crate::pool::PoolConfig::default(),
+            v2::SharedMemory::default(),
+            crate::arena::Arena::new(1 << 20).unwrap(),
+            None,
+        );
+        let layout = std::sync::Arc::new(
+            flare_selene::shared::SliceLayout::new(&flare_selene::shared::Geometry {
+                page_tokens: 64,
+                ranks: vec![flare_selene::shared::RankPlanes {
+                    plane_bytes: vec![4096],
+                    row_bytes: 4096,
+                }],
+                page_record_bytes: 4096,
+                row_record_bytes: 4096,
+            })
+            .unwrap(),
+        );
+        let p1 = ([1u8; 16], [11u8; 16]);
+        let p2 = ([2u8; 16], [22u8; 16]);
+        assert_eq!(core.open_puts_for(p1), 0);
+
+        for id in 1..=5u64 {
+            core.insert_put((p1.0, p1.1, id), dummy_put_rec(layout.clone()));
+        }
+        for id in 1..=3u64 {
+            core.insert_put((p2.0, p2.1, id), dummy_put_rec(layout.clone()));
+        }
+        assert_eq!(core.open_puts_for(p1), 5);
+        assert_eq!(core.open_puts_for(p2), 3);
+
+        // Removing all puts for p2 removes its entry from puts_by_proc.
+        for id in 1..=3u64 {
+            assert!(core.remove_put(&(p2.0, p2.1, id)).is_some());
+        }
+        assert_eq!(core.open_puts_for(p2), 0);
+        assert!(!core.puts_by_proc.contains_key(&p2));
+
+        // Direct test mutation of core.puts trips fallback and stays exact until drained.
+        core.puts.insert((p2.0, p2.1, 99), dummy_put_rec(layout.clone()));
+        assert_ne!(core.tracked_puts, core.puts.len());
+        assert_eq!(core.open_puts_for(p1), 5);
+        assert_eq!(core.open_puts_for(p2), 1);
+
+        // Drain all puts via remove_put -> restores synced empty invariant.
+        for id in 1..=5u64 {
+            core.remove_put(&(p1.0, p1.1, id));
+        }
+        core.remove_put(&(p2.0, p2.1, 99));
+        assert_eq!(core.tracked_puts, 0);
+        assert!(core.puts_by_proc.is_empty());
+        assert_eq!(core.open_puts_for(p1), 0);
+        assert_eq!(core.open_puts_for(p2), 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_open_puts_for_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let (mut core, _handle, _events) = Core::new(
+            crate::pool::PoolConfig::default(),
+            v2::SharedMemory::default(),
+            crate::arena::Arena::new(1 << 20).unwrap(),
+            None,
+        );
+        let layout = std::sync::Arc::new(
+            flare_selene::shared::SliceLayout::new(&flare_selene::shared::Geometry {
+                page_tokens: 64,
+                ranks: vec![flare_selene::shared::RankPlanes {
+                    plane_bytes: vec![4096],
+                    row_bytes: 4096,
+                }],
+                page_record_bytes: 4096,
+                row_record_bytes: 4096,
+            })
+            .unwrap(),
+        );
+        let mut procs = Vec::new();
+        // 32 writers x 8 open puts = 256 concurrent puts.
+        for p in 0..32u8 {
+            let proc_key = ([p + 1; 16], [p + 101; 16]);
+            procs.push(proc_key);
+            for id in 1..=8u64 {
+                core.insert_put((proc_key.0, proc_key.1, id), dummy_put_rec(layout.clone()));
+            }
+        }
+
+        let iters = 200_000usize;
+        let mut base_ms = [0.0f64; 3];
+        let mut opt_ms = [0.0f64; 3];
+        let mut base_chk = 0usize;
+        let mut opt_chk = 0usize;
+        for run in 0..3 {
+            let t0 = Instant::now();
+            let mut acc = 0usize;
+            for i in 0..iters {
+                let proc_key = procs[i & 31];
+                let count = core
+                    .puts
+                    .keys()
+                    .filter(|k| (k.0, k.1) == black_box(proc_key))
+                    .count();
+                acc = acc.wrapping_add(count);
+            }
+            base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+            base_chk = acc;
+
+            let t1 = Instant::now();
+            let mut acc = 0usize;
+            for i in 0..iters {
+                let proc_key = procs[i & 31];
+                acc = acc.wrapping_add(core.open_puts_for(black_box(proc_key)));
+            }
+            opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+            opt_chk = acc;
+        }
+        assert_eq!(base_chk, opt_chk);
+        base_ms.sort_by(|a, b| a.total_cmp(b));
+        opt_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "open_puts_for (256 open puts across 32 procs, {} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+            iters,
+            base_ms[1],
+            base_ms[0],
+            base_ms[2],
+            opt_ms[1],
+            opt_ms[0],
+            opt_ms[2],
+            base_ms[1] / opt_ms[1],
+            opt_chk,
+        );
     }
 }

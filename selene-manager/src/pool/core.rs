@@ -371,11 +371,26 @@ pub(super) struct ScopeState {
 /// Capacity ceiling above which reusable per-tick scratch buffers shrink once mostly idle.
 const SCRATCH_SHRINK_THRESHOLD: usize = 4096;
 
+/// Secondary index of live (non-`drain_only`) peer rank attachments for one multi-process
+/// rank-0 session `(instance, rank0)`, indexed directly by `rank` (`0` unused; `1..world`
+/// hold the active attachment id `aid` if live).
+#[derive(Default)]
+pub(super) struct LiveRanks {
+    pub(super) by_rank: Vec<Option<u64>>,
+    pub(super) count: u32,
+}
+
 pub struct Core {
     pub(super) cfg: PoolConfig,
     pub(super) store: Option<StoreHandle>,
     pub(super) self_tx: mpsc::Sender<Event>,
     pub(super) puts: HashMap<PutKey, PutRec>,
+    /// Number of entries in `puts` inserted through `insert_put` and not yet removed via
+    /// `remove_put`; matches `puts.len()` on all production paths so `puts_by_proc` stays
+    /// valid and gracefully falls back if a test mutates `puts` directly.
+    pub(super) tracked_puts: usize,
+    /// Open puts per writer `(instance, nonce)` for O(1) `put_begin` concurrency checks.
+    pub(super) puts_by_proc: HashMap<ProcKey, usize>,
     pub(super) present_puts: u64,
     pub(super) unlinked_puts: u64,
     /// Open data-channel transfers by id.
@@ -390,6 +405,12 @@ pub struct Core {
     pub(super) procs: HashMap<ProcKey, Proc>,
     /// Attached peer ranks of multi-process instances, by attachment id.
     pub(super) agents: HashMap<u64, Agent>,
+    /// Number of entries in `agents` inserted through `insert_live_agent` and not yet removed
+    /// via `remove_agent`; matches `agents.len()` on all production paths so `live_ranks` stays
+    /// valid and gracefully falls back if a test mutates `agents` directly.
+    pub(super) tracked_agents: usize,
+    /// Live (`!drain_only`) peer rank attachments indexed by rank-0 `(instance, rank0)` -> rank.
+    pub(super) live_ranks: HashMap<ProcKey, LiveRanks>,
     /// A session of this process is being replaced by another of the same process.
     pub(super) reconnecting: Option<ProcKey>,
     pub(super) scopes: HashMap<ScopeId, ScopeState>,
@@ -471,6 +492,8 @@ impl Core {
             }),
             self_tx: events.clone(),
             puts: HashMap::new(),
+            tracked_puts: 0,
+            puts_by_proc: HashMap::new(),
             present_puts: 0,
             unlinked_puts: 0,
             channels: HashMap::new(),
@@ -483,6 +506,8 @@ impl Core {
             instances: HashMap::new(),
             procs: HashMap::new(),
             agents: HashMap::new(),
+            tracked_agents: 0,
+            live_ranks: HashMap::new(),
             reconnecting: None,
             scopes: HashMap::new(),
             claims: HashMap::new(),

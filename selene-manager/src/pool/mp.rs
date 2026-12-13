@@ -147,11 +147,9 @@ impl Core {
         let world = session.ranks.as_ref().map_or(1, |r| r.world);
         let (instance, rank0) = (session.instance, session.nonce);
         let layout = self.requester_slices(sid);
-        let mut peers = Vec::new();
+        let mut peers = Vec::with_capacity(world.saturating_sub(1) as usize);
         for rank in 1..world {
-            let Some(agent) = self.agents.values().find(|a| {
-                a.instance == instance && a.rank0 == rank0 && a.rank == rank && !a.drain_only
-            }) else {
+            let Some(agent) = self.live_agent_for(instance, rank0, rank) else {
                 self.discard_legs(legs.drain(..).map(|l| l.ch));
                 return Err(v2::ClaimReason::RanksDetached);
             };

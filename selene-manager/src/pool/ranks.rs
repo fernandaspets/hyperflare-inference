@@ -132,20 +132,37 @@ impl Core {
 
         // A new attachment of this rank supersedes the live one: that one stays here as a
         // drain-only party, so what it may still touch is not forgotten.
-        let held: Vec<u64> = self
-            .agents
-            .values()
-            .filter(|a| {
-                a.instance == instance && a.rank0 == rank0 && a.rank == attach.rank && !a.drain_only
-            })
-            .map(|a| a.aid)
-            .collect();
-        for aid in held {
-            self.rank_detach(
-                aid,
-                v2::ClosingReason::ClosingSuperseded,
-                "a newer agent attached",
-            );
+        if self.live_ranks_valid() {
+            if let Some(aid) = self
+                .live_ranks
+                .get(&(instance, rank0))
+                .and_then(|live| live.by_rank.get(attach.rank as usize).copied().flatten())
+            {
+                self.rank_detach(
+                    aid,
+                    v2::ClosingReason::ClosingSuperseded,
+                    "a newer agent attached",
+                );
+            }
+        } else {
+            let held: Vec<u64> = self
+                .agents
+                .values()
+                .filter(|a| {
+                    a.instance == instance
+                        && a.rank0 == rank0
+                        && a.rank == attach.rank
+                        && !a.drain_only
+                })
+                .map(|a| a.aid)
+                .collect();
+            for aid in held {
+                self.rank_detach(
+                    aid,
+                    v2::ClosingReason::ClosingSuperseded,
+                    "a newer agent attached",
+                );
+            }
         }
 
         self.next_session += 1;
@@ -167,7 +184,7 @@ impl Core {
         if shm {
             self.link_for(key, self.sessions[&sid].scope, peer.pid, true);
         }
-        self.agents.insert(
+        self.insert_live_agent(
             aid,
             Agent {
                 aid,
@@ -232,9 +249,98 @@ impl Core {
         }
     }
 
+    #[inline]
+    pub(super) fn live_ranks_valid(&self) -> bool {
+        self.tracked_agents == self.agents.len()
+    }
+
+    pub(super) fn insert_live_agent(&mut self, aid: u64, agent: Agent) {
+        debug_assert!(!agent.drain_only);
+        let was_synced = self.live_ranks_valid();
+        let key = (agent.instance, agent.rank0);
+        let rank = agent.rank as usize;
+        if self.agents.insert(aid, agent).is_none() {
+            if was_synced {
+                self.tracked_agents += 1;
+            } else {
+                self.tracked_agents = usize::MAX;
+                return;
+            }
+        } else if !was_synced {
+            self.tracked_agents = usize::MAX;
+            return;
+        }
+        let live = self.live_ranks.entry(key).or_default();
+        if live.by_rank.len() <= rank {
+            live.by_rank.resize(rank + 1, None);
+        }
+        if live.by_rank[rank].replace(aid).is_none() {
+            live.count += 1;
+        }
+    }
+
+    fn detach_live_agent(&mut self, instance: InstanceId, rank0: Nonce, rank: u32, aid: u64) {
+        let key = (instance, rank0);
+        let empty = if let Some(live) = self.live_ranks.get_mut(&key) {
+            if let Some(slot) = live.by_rank.get_mut(rank as usize)
+                && *slot == Some(aid)
+            {
+                *slot = None;
+                live.count = live.count.saturating_sub(1);
+            }
+            live.count == 0
+        } else {
+            false
+        };
+        if empty {
+            self.live_ranks.remove(&key);
+        }
+    }
+
+    fn remove_agent(&mut self, aid: u64) -> Option<Agent> {
+        let was_synced = self.live_ranks_valid();
+        let agent = self.agents.remove(&aid)?;
+        if was_synced {
+            self.tracked_agents -= 1;
+            if !agent.drain_only {
+                self.detach_live_agent(agent.instance, agent.rank0, agent.rank, aid);
+            }
+        } else if self.agents.is_empty() {
+            self.tracked_agents = 0;
+            self.live_ranks.clear();
+        } else {
+            self.tracked_agents = usize::MAX;
+        }
+        Some(agent)
+    }
+
+    /// Returns the live (non-`drain_only`) agent attached for `(instance, rank0, rank)` in O(1)
+    /// when the secondary index is in sync, falling back to a scan if tests mutated `agents`.
+    pub(super) fn live_agent_for(
+        &self,
+        instance: InstanceId,
+        rank0: Nonce,
+        rank: u32,
+    ) -> Option<&Agent> {
+        if self.live_ranks_valid() {
+            let aid = self
+                .live_ranks
+                .get(&(instance, rank0))?
+                .by_rank
+                .get(rank as usize)
+                .copied()
+                .flatten()?;
+            self.agents.get(&aid).filter(|a| !a.drain_only)
+        } else {
+            self.agents.values().find(|a| {
+                a.instance == instance && a.rank0 == rank0 && a.rank == rank && !a.drain_only
+            })
+        }
+    }
+
     /// The agent's stream ended.
     pub(super) fn rank_closed(&mut self, aid: u64) {
-        let Some(agent) = self.agents.remove(&aid) else {
+        let Some(agent) = self.remove_agent(aid) else {
             return;
         };
         let proc = agent.proc();
@@ -256,6 +362,7 @@ impl Core {
             return;
         };
         let was_live = !agent.drain_only;
+        let (instance, rank0, rank) = (agent.instance, agent.rank0, agent.rank);
         let proc = agent.proc();
         agent.drain_only = true;
         let _ = agent.tx.try_send(v2::RankServerMessage {
@@ -265,18 +372,25 @@ impl Core {
             })),
         });
         if was_live {
+            self.detach_live_agent(instance, rank0, rank, aid);
             self.agent_gone(proc);
         }
     }
 
     /// Rank 0's session ended: its agents drain and nothing new is granted to them.
     pub(super) fn rank0_lost(&mut self, instance: InstanceId, rank0: Nonce) {
-        let live: Vec<u64> = self
-            .agents
-            .values()
-            .filter(|a| a.instance == instance && a.rank0 == rank0 && !a.drain_only)
-            .map(|a| a.aid)
-            .collect();
+        let live: Vec<u64> = if self.live_ranks_valid() {
+            self.live_ranks
+                .get(&(instance, rank0))
+                .map(|entry| entry.by_rank.iter().flatten().copied().collect())
+                .unwrap_or_default()
+        } else {
+            self.agents
+                .values()
+                .filter(|a| a.instance == instance && a.rank0 == rank0 && !a.drain_only)
+                .map(|a| a.aid)
+                .collect()
+        };
         for aid in live {
             self.rank_detach(
                 aid,
@@ -294,14 +408,46 @@ impl Core {
         let Some(ranks) = &session.ranks else {
             return true;
         };
-        (1..ranks.world).all(|rank| {
-            self.agents.values().any(|a| {
-                a.instance == session.instance
-                    && a.rank0 == session.nonce
-                    && a.rank == rank
-                    && !a.drain_only
+        let expected = ranks.world.saturating_sub(1);
+        if expected == 0 {
+            return true;
+        }
+        if self.live_ranks_valid() {
+            let ready = self
+                .live_ranks
+                .get(&(session.instance, session.nonce))
+                .is_some_and(|live| {
+                    if live.count < expected {
+                        return false;
+                    }
+                    if live.count == expected && live.by_rank.len() <= ranks.world as usize {
+                        return true;
+                    }
+                    (1..ranks.world as usize)
+                        .all(|r| live.by_rank.get(r).is_some_and(Option::is_some))
+                });
+            debug_assert_eq!(
+                ready,
+                (1..ranks.world).all(|rank| {
+                    self.agents.values().any(|a| {
+                        a.instance == session.instance
+                            && a.rank0 == session.nonce
+                            && a.rank == rank
+                            && !a.drain_only
+                    })
+                })
+            );
+            ready
+        } else {
+            (1..ranks.world).all(|rank| {
+                self.agents.values().any(|a| {
+                    a.instance == session.instance
+                        && a.rank0 == session.nonce
+                        && a.rank == rank
+                        && !a.drain_only
+                })
             })
-        })
+        }
     }
 }
 
@@ -753,5 +899,202 @@ mod tests {
             panic!()
         };
         assert_eq!(opened.status, v2::OpenStatus::InvalidScope as i32);
+    }
+
+    fn reference_ranks_ready(core: &Core, sid: u64) -> bool {
+        let Some(session) = core.sessions.get(&sid) else {
+            return false;
+        };
+        let Some(ranks) = &session.ranks else {
+            return true;
+        };
+        (1..ranks.world).all(|rank| {
+            core.agents.values().any(|a| {
+                a.instance == session.instance
+                    && a.rank0 == session.nonce
+                    && a.rank == rank
+                    && !a.drain_only
+            })
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_ranks_index_parity_across_supersede_detach_close_and_fallback() {
+        let mut core = core();
+        let me = unix(&core);
+        let mut sids = Vec::new();
+        for inst_idx in 0..8u8 {
+            let mut inst = [0u8; 16];
+            inst[0] = inst_idx + 10;
+            let mut nonce = [0u8; 16];
+            nonce[0] = inst_idx + 100;
+            let (tx, _rx) = mpsc::channel(4);
+            let sid = core
+                .open(
+                    me.clone(),
+                    v2::OpenSession {
+                        manager_incarnation: core.incarnation,
+                        instance_id: inst.to_vec(),
+                        scope: Some(scope(4)),
+                        process_nonce: nonce.to_vec(),
+                        rank_secret: SECRET.to_vec(),
+                        ..Default::default()
+                    },
+                    tx,
+                )
+                .unwrap();
+            sids.push((sid, inst, nonce));
+            for rank in 1..4u32 {
+                assert!(!core.ranks_ready(sid));
+                assert_eq!(core.ranks_ready(sid), reference_ranks_ready(&core, sid));
+                let mut a = attach(rank, inst_idx * 10 + rank as u8);
+                a.instance_id = inst.to_vec();
+                a.rank0_nonce = nonce.to_vec();
+                let (aid, _) = join(&mut core, a, me.clone());
+                assert!(aid.is_some());
+                assert_eq!(
+                    core.live_agent_for(inst, nonce, rank).map(|ag| ag.aid),
+                    aid
+                );
+            }
+            assert!(core.ranks_ready(sid));
+            assert_eq!(core.ranks_ready(sid), reference_ranks_ready(&core, sid));
+        }
+
+        // Supersede rank 2 on instance 0: stays ready and points to new aid.
+        let (sid0, inst0, nonce0) = sids[0];
+        let old_aid = core.live_agent_for(inst0, nonce0, 2).unwrap().aid;
+        let mut sup = attach(2, 240);
+        sup.instance_id = inst0.to_vec();
+        sup.rank0_nonce = nonce0.to_vec();
+        let (new_aid, _) = join(&mut core, sup, me.clone());
+        let new_aid = new_aid.unwrap();
+        assert_ne!(old_aid, new_aid);
+        assert!(core.ranks_ready(sid0));
+        assert_eq!(
+            core.live_agent_for(inst0, nonce0, 2).map(|ag| ag.aid),
+            Some(new_aid)
+        );
+        // Closing the superseded drain-only agent must NOT clear the live replacement.
+        core.rank_closed(old_aid);
+        assert!(core.ranks_ready(sid0));
+        assert_eq!(
+            core.live_agent_for(inst0, nonce0, 2).map(|ag| ag.aid),
+            Some(new_aid)
+        );
+
+        // Detaching the live replacement drops readiness immediately.
+        core.rank_detach(new_aid, v2::ClosingReason::ClosingShutdown, "test");
+        assert!(!core.ranks_ready(sid0));
+        assert!(core.live_agent_for(inst0, nonce0, 2).is_none());
+
+        // rank0_lost drains all remaining live ranks of instance 1 and cleans up live_ranks entry.
+        let (sid1, inst1, nonce1) = sids[1];
+        assert!(core.ranks_ready(sid1));
+        core.rank0_lost(inst1, nonce1);
+        assert!(!core.ranks_ready(sid1));
+        assert!(!core.live_ranks.contains_key(&(inst1, nonce1)));
+
+        // Direct test mutation of `core.agents` trips tracked_agents fallback seamlessly.
+        let (sid2, inst2, nonce2) = sids[2];
+        let r1_aid = core.live_agent_for(inst2, nonce2, 1).unwrap().aid;
+        core.agents.remove(&r1_aid);
+        assert!(!core.live_ranks_valid());
+        assert!(!core.ranks_ready(sid2));
+        assert_eq!(core.ranks_ready(sid2), reference_ranks_ready(&core, sid2));
+        assert!(core.live_agent_for(inst2, nonce2, 1).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_ranks_ready_and_live_lookup_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (core, sids) = rt.block_on(async {
+            let mut core = core();
+            let me = unix(&core);
+            let mut sids = Vec::new();
+            // 32 multi-process instances x 8 ranks = 224 attached peer agents.
+            for inst_idx in 0..32u8 {
+                let mut inst = [0u8; 16];
+                inst[0] = inst_idx + 1;
+                let mut nonce = [0u8; 16];
+                nonce[0] = inst_idx + 101;
+                let (tx, _rx) = mpsc::channel(4);
+                let sid = core
+                    .open(
+                        me.clone(),
+                        v2::OpenSession {
+                            manager_incarnation: core.incarnation,
+                            instance_id: inst.to_vec(),
+                            scope: Some(scope(8)),
+                            process_nonce: nonce.to_vec(),
+                            rank_secret: SECRET.to_vec(),
+                            ..Default::default()
+                        },
+                        tx,
+                    )
+                    .unwrap();
+                for rank in 1..8u32 {
+                    let mut a = attach(rank, inst_idx.wrapping_mul(8).wrapping_add(rank as u8));
+                    a.instance_id = inst.to_vec();
+                    a.rank0_nonce = nonce.to_vec();
+                    let (aid, _) = join(&mut core, a, me.clone());
+                    assert!(aid.is_some());
+                }
+                sids.push((sid, inst, nonce));
+            }
+            (core, sids)
+        });
+
+        let iters = 100_000usize;
+        let mut base_ms = [0.0f64; 3];
+        let mut opt_ms = [0.0f64; 3];
+        let mut base_chk = 0usize;
+        let mut opt_chk = 0usize;
+        for run in 0..3 {
+            let t0 = Instant::now();
+            let mut acc = 0usize;
+            for i in 0..iters {
+                let (sid, _, _) = sids[i & 31];
+                if reference_ranks_ready(black_box(&core), black_box(sid)) {
+                    acc += 1;
+                }
+            }
+            base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+            base_chk = acc;
+
+            let t1 = Instant::now();
+            let mut acc = 0usize;
+            for i in 0..iters {
+                let (sid, _, _) = sids[i & 31];
+                if core.ranks_ready(black_box(sid)) {
+                    acc += 1;
+                }
+            }
+            opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+            opt_chk = acc;
+        }
+        assert_eq!(base_chk, opt_chk);
+        base_ms.sort_by(|a, b| a.total_cmp(b));
+        opt_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "ranks_ready (32 inst x 8r = {} agents, {} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+            core.agents.len(),
+            iters,
+            base_ms[1],
+            base_ms[0],
+            base_ms[2],
+            opt_ms[1],
+            opt_ms[0],
+            opt_ms[2],
+            base_ms[1] / opt_ms[1],
+            opt_chk,
+        );
     }
 }
