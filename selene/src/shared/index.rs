@@ -1255,6 +1255,27 @@ impl<L> Index<L> {
             .map(|slot| &self.slots[slot as usize].as_ref().unwrap().node)
     }
 
+    /// Collect all strict descendants of `root` in `O(descendants)` time via direct
+    /// slot-indexed `child_slots` traversal (no full-tree scan or per-hop hash lookup).
+    /// Returns an empty vector if `root` is absent or has no children.
+    pub fn descendants(&self, root: &PrefixKey) -> Vec<PrefixKey> {
+        let Some(&root_slot) = self.key_to_slot.get(root) else {
+            return Vec::new();
+        };
+        let initial_children = self.slot_ref(root_slot).child_slots.as_slice();
+        if initial_children.is_empty() {
+            return Vec::new();
+        }
+        let mut stack: Vec<u32> = initial_children.to_vec();
+        let mut out = Vec::with_capacity(stack.len());
+        while let Some(slot_id) = stack.pop() {
+            let slot = self.slot_ref(slot_id);
+            out.push(slot.node.key);
+            stack.extend_from_slice(slot.child_slots.as_slice());
+        }
+        out
+    }
+
     fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock
@@ -4777,5 +4798,187 @@ mod tests {
             ref_churn_ns / opt_churn_ns,
             ref_deep_ns / opt_deep_ns,
         );
+    }
+
+    fn reference_descendants<L>(index: &Index<L>, root: PrefixKey) -> Vec<PrefixKey> {
+        let mut out = Vec::new();
+        for node in index.nodes() {
+            if node.key == root || node.key.consumed_tokens <= root.consumed_tokens {
+                continue;
+            }
+            let mut cursor = node.parent;
+            while let Some(parent) = cursor {
+                if parent == root {
+                    out.push(node.key);
+                    break;
+                }
+                if parent.consumed_tokens < root.consumed_tokens {
+                    break;
+                }
+                cursor = index.node(&parent).and_then(|n| n.parent);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn descendants_matches_parent_walk_oracle_across_branching_and_reparented_trees() {
+        let mut idx: Index<()> = Index::new(64);
+        let mk = |tok: u64, tag: u32| {
+            let mut digest = [0u8; 16];
+            digest[..4].copy_from_slice(&tag.to_le_bytes());
+            digest[4..12].copy_from_slice(&tok.to_le_bytes());
+            PrefixKey {
+                consumed_tokens: tok,
+                digest,
+            }
+        };
+
+        // Absent root -> empty.
+        assert!(idx.descendants(&mk(64, 999)).is_empty());
+
+        // Build 32 branching trees (depth up to 8, ~400 nodes total).
+        let mut all_keys = Vec::new();
+        let mut tag = 1u32;
+        for tree_id in 0..32u32 {
+            let root = mk(64, tag);
+            tag += 1;
+            idx.insert(root, None, [tree_id as u8; 16], 1, true, true, ())
+                .unwrap();
+            all_keys.push(root);
+            let mut frontier = vec![(root, 1u64)];
+            while let Some((parent, depth)) = frontier.pop() {
+                if depth >= 4 {
+                    continue;
+                }
+                let fanout = if depth == 1 { 3 } else { 2 };
+                for _ in 0..fanout {
+                    let child = mk((depth + 1) * 64, tag);
+                    tag += 1;
+                    idx.insert(child, Some(parent), [tree_id as u8; 16], 1, true, true, ())
+                        .unwrap();
+                    all_keys.push(child);
+                    frontier.push((child, depth + 1));
+                }
+            }
+        }
+
+        let assert_all_match = |idx: &Index<()>, keys: &[PrefixKey]| {
+            for &k in keys {
+                let mut got = idx.descendants(&k);
+                let mut exp = reference_descendants(idx, k);
+                got.sort_unstable();
+                exp.sort_unstable();
+                assert_eq!(got, exp, "mismatch for root {k:?}");
+            }
+        };
+        assert_all_match(&idx, &all_keys);
+
+        // Reparent a mid-level node to root and remove a leaf; verify parity still holds.
+        let reparented = all_keys[2];
+        idx.reparent_to_root(&reparented, 2);
+        let leaf = *all_keys.last().unwrap();
+        idx.remove_node(&leaf).unwrap();
+        assert_all_match(&idx, &all_keys);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_index_descendants_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut idx: Index<()> = Index::new(64);
+        let mk = |tok: u64, tag: u32| {
+            let mut digest = [0u8; 16];
+            digest[..4].copy_from_slice(&tag.to_le_bytes());
+            digest[4..12].copy_from_slice(&tok.to_le_bytes());
+            PrefixKey {
+                consumed_tokens: tok,
+                digest,
+            }
+        };
+        let mut tag = 1u32;
+        let mut small_root = mk(64, 0);
+        let mut medium_root = mk(64, 0);
+        // 64 trees x 64 nodes = 4,096 nodes (16-hop chains + branching).
+        for t in 0..64u32 {
+            let root = mk(64, tag);
+            tag += 1;
+            idx.insert(root, None, [t as u8; 16], 1, true, true, ())
+                .unwrap();
+            if t == 0 {
+                medium_root = root;
+            }
+            let mut parent = root;
+            for d in 1..16u64 {
+                let k = mk((d + 1) * 64, tag);
+                tag += 1;
+                idx.insert(k, Some(parent), [t as u8; 16], 1, true, true, ())
+                    .unwrap();
+                if t == 1 && d == 10 {
+                    small_root = k;
+                }
+                for _ in 0..3 {
+                    let b = mk((d + 2) * 64, tag);
+                    tag += 1;
+                    idx.insert(b, Some(k), [t as u8; 16], 1, true, true, ())
+                        .unwrap();
+                }
+                parent = k;
+            }
+        }
+
+        for (label, root, iters) in [
+            ("small_subtree_in_4k_tree", small_root, 2_000usize),
+            ("medium_subtree_in_4k_tree", medium_root, 2_000usize),
+        ] {
+            let mut base_ms = [0.0f64; 3];
+            let mut opt_ms = [0.0f64; 3];
+            let mut base_chk = 0usize;
+            let mut opt_chk = 0usize;
+            for run in 0..3 {
+                let t0 = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    let mut d = reference_descendants(black_box(&idx), black_box(root));
+                    d.sort_unstable_by_key(|k| (std::cmp::Reverse(k.consumed_tokens), k.digest));
+                    acc = acc.wrapping_add(
+                        d.len() + d.first().map_or(0, |k| k.consumed_tokens as usize),
+                    );
+                }
+                base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+                base_chk = acc;
+
+                let t1 = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    let mut d = idx.descendants(black_box(&root));
+                    d.sort_unstable_by_key(|k| (std::cmp::Reverse(k.consumed_tokens), k.digest));
+                    acc = acc.wrapping_add(
+                        d.len() + d.first().map_or(0, |k| k.consumed_tokens as usize),
+                    );
+                }
+                opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+                opt_chk = acc;
+            }
+            assert_eq!(base_chk, opt_chk);
+            base_ms.sort_by(|a, b| a.total_cmp(b));
+            opt_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "index_descendants[{}] (tree={} nodes, {} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+                label,
+                idx.len(),
+                iters,
+                base_ms[1],
+                base_ms[0],
+                base_ms[2],
+                opt_ms[1],
+                opt_ms[0],
+                opt_ms[2],
+                base_ms[1] / opt_ms[1],
+                opt_chk,
+            );
+        }
     }
 }
