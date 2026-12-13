@@ -1781,22 +1781,29 @@ impl PrefixCheckpointCache {
         report
     }
 
-    /// Computes the set of checkpoints whose subtrees contain at least one immovable
-    /// node (`!ready`, `direct_pins > 0`, or the optional tentatively pinned `target`),
-    /// mapped to the number of direct children in that set.
+    /// Populates `surviving` with the set of checkpoints whose subtrees contain at least
+    /// one immovable node (`!ready`, `direct_pins > 0`, or the optional tentatively pinned
+    /// `target`), mapped to the number of direct children in that set.
     ///
     /// Every ready checkpoint absent from this map lies in a completely unpinned,
     /// ready subtree and evaporates (reclaiming both its snapshot and its tail pages).
     /// Every ready checkpoint present in this map retains its tail pages (directly or
     /// compacted into a surviving descendant), and its snapshot is reclaimed via
     /// ancestor compaction iff `direct_pins == 0 && Some(cid) != target && surviving_children == 1`.
-    fn surviving_children(&self, target: Option<CheckpointId>) -> HashMap<CheckpointId, u32> {
+    fn fill_surviving_children(
+        &self,
+        target: Option<CheckpointId>,
+        surviving: &mut HashMap<CheckpointId, u32>,
+    ) {
+        surviving.clear();
         let seed_bound = self
             .direct_pinned
             .len()
             .saturating_add(self.unready_checkpoints)
             .saturating_add(usize::from(target.is_some()));
-        let mut surviving: HashMap<CheckpointId, u32> = HashMap::with_capacity(seed_bound);
+        if surviving.capacity() < seed_bound {
+            surviving.reserve(seed_bound);
+        }
         let mut mark_immovable = |start: CheckpointId| {
             if surviving.contains_key(&start) {
                 return;
@@ -1823,7 +1830,6 @@ impl PrefixCheckpointCache {
                 mark_immovable(unready_id);
             }
         }
-        surviving
     }
 
     fn reclaimable_counts_from_surviving(
@@ -1853,11 +1859,37 @@ impl PrefixCheckpointCache {
 
     /// Exact `(pages, snapshots)` that `evict` could retire if `pin(id)` had happened,
     /// computed in `O(|surviving|)` without scanning unrelated cache entries or
-    /// allocating output vectors.
-    pub(crate) fn reclaimable_counts_if_pinned(&self, id: CheckpointId) -> Result<(usize, usize)> {
+    /// allocating output vectors, reusing caller-owned `surviving` scratch capacity.
+    pub(crate) fn reclaimable_counts_if_pinned_with_scratch(
+        &self,
+        id: CheckpointId,
+        surviving: &mut HashMap<CheckpointId, u32>,
+    ) -> Result<(usize, usize)> {
         self.checkpoint(id)?;
-        let surviving = self.surviving_children(Some(id));
-        Ok(self.reclaimable_counts_from_surviving(Some(id), &surviving))
+        self.fill_surviving_children(Some(id), surviving);
+        Ok(self.reclaimable_counts_from_surviving(Some(id), surviving))
+    }
+
+    /// Exact `(pages, snapshots)` that `evict` could retire if `pin(id)` had happened,
+    /// computed in `O(|surviving|)` without scanning unrelated cache entries or
+    /// allocating output vectors.
+    #[cfg(test)]
+    pub(crate) fn reclaimable_counts_if_pinned(&self, id: CheckpointId) -> Result<(usize, usize)> {
+        let mut surviving = HashMap::new();
+        self.reclaimable_counts_if_pinned_with_scratch(id, &mut surviving)
+    }
+
+    /// Populates `out` with what `evict` could retire if `pin(id)` had happened,
+    /// reusing caller-owned `surviving` and `out` buffer capacities across calls.
+    pub(crate) fn fill_reclaimable_if_pinned_with_scratch(
+        &self,
+        id: CheckpointId,
+        surviving: &mut HashMap<CheckpointId, u32>,
+        out: &mut Reclaimable,
+    ) -> Result<()> {
+        self.checkpoint(id)?;
+        self.fill_reclaimable_for_target_with_scratch(Some(id), surviving, out);
+        Ok(())
     }
 
     /// What `evict` could retire if `pin(id)` had happened: both of its rules
@@ -1865,25 +1897,43 @@ impl PrefixCheckpointCache {
     /// unready children count as live; compaction keeps a node's pages (they
     /// move to its child and are reclaimed with it) and reclaims its snapshot.
     pub fn reclaimable_if_pinned(&self, id: CheckpointId) -> Result<Reclaimable> {
-        self.checkpoint(id)?;
-        Ok(self.reclaimable_for_target(Some(id)))
+        let mut surviving = HashMap::new();
+        let mut out = Reclaimable::default();
+        self.fill_reclaimable_if_pinned_with_scratch(id, &mut surviving, &mut out)?;
+        Ok(out)
     }
 
     #[cfg(test)]
     fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
-        self.reclaimable_for_target(chain.first().copied())
+        let mut surviving = HashMap::new();
+        let mut out = Reclaimable::default();
+        self.fill_reclaimable_for_target_with_scratch(
+            chain.first().copied(),
+            &mut surviving,
+            &mut out,
+        );
+        out
     }
 
-    fn reclaimable_for_target(&self, target: Option<CheckpointId>) -> Reclaimable {
-        let surviving = self.surviving_children(target);
+    fn fill_reclaimable_for_target_with_scratch(
+        &self,
+        target: Option<CheckpointId>,
+        surviving: &mut HashMap<CheckpointId, u32>,
+        out: &mut Reclaimable,
+    ) {
+        self.fill_surviving_children(target, surviving);
         let (reclaim_pages, reclaim_snapshots) =
-            self.reclaimable_counts_from_surviving(target, &surviving);
-        let mut out = Reclaimable {
-            pages: Vec::with_capacity(reclaim_pages),
-            snapshots: Vec::with_capacity(reclaim_snapshots),
-        };
+            self.reclaimable_counts_from_surviving(target, surviving);
+        out.pages.clear();
+        out.snapshots.clear();
+        if out.pages.capacity() < reclaim_pages {
+            out.pages.reserve(reclaim_pages);
+        }
+        if out.snapshots.capacity() < reclaim_snapshots {
+            out.snapshots.reserve(reclaim_snapshots);
+        }
         if reclaim_pages == 0 && reclaim_snapshots == 0 {
-            return out;
+            return;
         }
         for node in self.nodes.values() {
             if !node.ready {
@@ -1903,7 +1953,6 @@ impl PrefixCheckpointCache {
         }
         debug_assert_eq!(out.pages.len(), reclaim_pages);
         debug_assert_eq!(out.snapshots.len(), reclaim_snapshots);
-        out
     }
 
     pub(crate) fn pending_retirement(&self) -> &[RetiredResources] {
