@@ -573,9 +573,8 @@ impl SurplusHistory {
         prefix.push((0.0, 0.0));
         let (mut a_sum, mut f_sum) = (0.0, 0.0);
         for (&ak, &fk) in actual_keys.iter().zip(forecast_keys.iter()) {
-            // Inputs were clamped to `[0.0, 1.0]`, so `desc_f64_key` is invertible via XOR `0x7fff..`.
-            a_sum += f64::from_bits(ak ^ 0x7fff_ffff_ffff_ffff);
-            f_sum += f64::from_bits(fk ^ 0x7fff_ffff_ffff_ffff);
+            a_sum += f64_from_desc_key(ak);
+            f_sum += f64_from_desc_key(fk);
             prefix.push((a_sum, f_sum));
         }
         SurplusTable::new(depth, samples, prefix)
@@ -593,8 +592,8 @@ impl SurplusHistory {
         for &(a0, f0) in &self.depth_one {
             let a = f64::from(a0).clamp(0.0, 1.0);
             let f = f64::from(f0).clamp(0.0, 1.0);
-            cache.actual_keys.push(a.to_bits() ^ 0x7fff_ffff_ffff_ffff);
-            cache.forecast_keys.push(f.to_bits() ^ 0x7fff_ffff_ffff_ffff);
+            cache.actual_keys.push(desc_f64_key(a));
+            cache.forecast_keys.push(desc_f64_key(f));
         }
         Some(Self::build_from_scratch(
             1,
@@ -651,8 +650,8 @@ impl SurplusHistory {
                     for d in 0..eff_depth {
                         let a = f64::from(actual[d]).clamp(0.0, 1.0);
                         let f = f64::from(forecast[d]).clamp(0.0, 1.0);
-                        cache.actual_keys.push(a.to_bits() ^ 0x7fff_ffff_ffff_ffff);
-                        cache.forecast_keys.push(f.to_bits() ^ 0x7fff_ffff_ffff_ffff);
+                        cache.actual_keys.push(desc_f64_key(a));
+                        cache.forecast_keys.push(desc_f64_key(f));
                     }
                 }
                 Some(Self::build_from_scratch(
@@ -3456,6 +3455,139 @@ mod tests {
     }
 
     #[test]
+    fn surplus_history_table_matches_total_cmp_for_negative_nan_and_signed_zeros() {
+        let neg_nan = f32::from_bits(0xffc0_0001);
+        let pos_nan = f32::from_bits(0x7fc0_0001);
+        assert!(neg_nan.is_nan() && neg_nan.is_sign_negative());
+        assert!(pos_nan.is_nan() && pos_nan.is_sign_positive());
+
+        let reference_prefix = |mut actual: Vec<f64>, mut forecast: Vec<f64>| -> Vec<(f64, f64)> {
+            actual.sort_unstable_by(|a, b| b.total_cmp(a));
+            forecast.sort_unstable_by(|a, b| b.total_cmp(a));
+            let mut prefix = Vec::with_capacity(actual.len() + 1);
+            prefix.push((0.0, 0.0));
+            let (mut a_sum, mut f_sum) = (0.0, 0.0);
+            for (a, f) in actual.into_iter().zip(forecast) {
+                a_sum += a;
+                f_sum += f;
+                prefix.push((a_sum, f_sum));
+            }
+            prefix
+        };
+
+        let assert_prefix_eq = |got: &[(f64, f64)], exp: &[(f64, f64)], label: &str| {
+            assert_eq!(got.len(), exp.len(), "{label}: length mismatch");
+            for (i, (&(got_a, got_f), &(exp_a, exp_f))) in got.iter().zip(exp).enumerate() {
+                if exp_a.is_nan() {
+                    assert!(got_a.is_nan(), "{label} actual idx={i}: expected NaN, got {got_a}");
+                } else {
+                    assert_eq!(
+                        got_a.to_bits(),
+                        exp_a.to_bits(),
+                        "{label} actual prefix mismatch at idx={i}"
+                    );
+                }
+                if exp_f.is_nan() {
+                    assert!(got_f.is_nan(), "{label} forecast idx={i}: expected NaN, got {got_f}");
+                } else {
+                    assert_eq!(
+                        got_f.to_bits(),
+                        exp_f.to_bits(),
+                        "{label} forecast prefix mismatch at idx={i}"
+                    );
+                }
+            }
+        };
+
+        // Depth-1 (`build_depth_one_with_cache`): include `-NaN`, `-0.0`, `+0.0`, and finite values
+        // without `+NaN` so prefix entries before the final `-NaN` remain finite; the previous
+        // unconditional `^ 0x7fff_ffff_ffff_ffff` XOR sorted `-NaN` ahead of `-0.0` and turned
+        // `prefix[samples - 1]` into NaN.
+        let d1_samples: &[(f32, f32)] = &[
+            (-0.0, 0.25),
+            (0.8, -0.0),
+            (neg_nan, 0.5),
+            (0.0, neg_nan),
+            (0.4, 0.0),
+        ];
+        let mut history = SurplusHistory::new();
+        for &(a, f) in d1_samples {
+            history.push(vec![a], vec![f]);
+        }
+        let table_d1 = history
+            .table_shared(1)
+            .expect("depth-1 table must build once SURPLUS_MIN_SAMPLES is met");
+        let ref_d1 = reference_prefix(
+            d1_samples
+                .iter()
+                .map(|&(a, _)| f64::from(a).clamp(0.0, 1.0))
+                .collect(),
+            d1_samples
+                .iter()
+                .map(|&(_, f)| f64::from(f).clamp(0.0, 1.0))
+                .collect(),
+        );
+        // With 4 non-NaN entries + 1 trailing `-NaN`, prefix[4] must still be finite.
+        assert!(
+            table_d1.prefix[4].0.is_finite() && table_d1.prefix[4].1.is_finite(),
+            "negative NaN must sort after -0.0 so earlier prefix sums stay finite: {:?}",
+            table_d1.prefix
+        );
+        assert!(table_d1.prefix[5].0.is_nan() && table_d1.prefix[5].1.is_nan());
+        assert_prefix_eq(&table_d1.prefix, &ref_d1, "depth-1");
+
+        // Deep path (`table_shared(2)`): exercise `-NaN`, `-0.0`, `+0.0`, and finite values first,
+        // then also verify `+NaN` sorts first bit-identically to `b.total_cmp(&a)`.
+        let deep_samples: &[([f32; 2], [f32; 2])] = &[
+            ([0.9, -0.0], [0.7, 0.2]),
+            ([neg_nan, 0.3], [0.5, -0.0]),
+            ([0.0, 0.6], [neg_nan, 0.4]),
+            ([-0.0, 0.1], [0.0, 0.8]),
+        ];
+        let mut deep_history = SurplusHistory::new();
+        for &(a, f) in deep_samples {
+            deep_history.push(a.to_vec(), f.to_vec());
+        }
+        let table_d2 = deep_history
+            .table_shared(2)
+            .expect("depth-2 table must build once SURPLUS_MIN_SAMPLES is met");
+        let ref_d2 = reference_prefix(
+            deep_samples
+                .iter()
+                .flat_map(|&(a, _)| a.into_iter().map(|v| f64::from(v).clamp(0.0, 1.0)))
+                .collect(),
+            deep_samples
+                .iter()
+                .flat_map(|&(_, f)| f.into_iter().map(|v| f64::from(v).clamp(0.0, 1.0)))
+                .collect(),
+        );
+        assert!(
+            table_d2.prefix[7].0.is_finite() && table_d2.prefix[7].1.is_finite(),
+            "depth-2 negative NaN must sort after -0.0 so prefix[7] stays finite: {:?}",
+            table_d2.prefix
+        );
+        assert_prefix_eq(&table_d2.prefix, &ref_d2, "depth-2");
+
+        // Also check `+NaN` mixed with `-NaN` and signed zeros on the deep path (`+NaN` sorts
+        // first in `b.total_cmp(&a)`, making `prefix[1..]` NaN while `prefix[0]` stays 0.0).
+        deep_history.push(vec![pos_nan, -0.0], vec![0.1, pos_nan]);
+        let table_d2_pos = deep_history.table_shared(2).unwrap();
+        let mut all_a: Vec<f64> = deep_samples
+            .iter()
+            .flat_map(|&(a, _)| a.into_iter().map(|v| f64::from(v).clamp(0.0, 1.0)))
+            .collect();
+        all_a.extend([f64::from(pos_nan).clamp(0.0, 1.0), f64::from(-0.0_f32).clamp(0.0, 1.0)]);
+        let mut all_f: Vec<f64> = deep_samples
+            .iter()
+            .flat_map(|&(_, f)| f.into_iter().map(|v| f64::from(v).clamp(0.0, 1.0)))
+            .collect();
+        all_f.extend([f64::from(0.1_f32).clamp(0.0, 1.0), f64::from(pos_nan).clamp(0.0, 1.0)]);
+        let ref_d2_pos = reference_prefix(all_a, all_f);
+        assert!(table_d2_pos.prefix[1].0.is_nan() && table_d2_pos.prefix[1].1.is_nan());
+        assert_prefix_eq(&table_d2_pos.prefix, &ref_d2_pos, "depth-2 +NaN");
+    }
+
+    #[test]
     fn select_ordered_slots_matches_reference_sort_across_permutations_and_ties() {
         let available: Vec<usize> = (0..64).map(|i| i * 3).collect();
         let mut hint = available.clone();
@@ -3905,13 +4037,6 @@ mod tests {
                             );
                         }
                     }
-                    // On 512 lanes, checking one alpha/mixed_limits pair is plenty in debug builds.
-                    if lanes == 512 {
-                        break;
-                    }
-                }
-                if lanes == 512 {
-                    break;
                 }
             }
         }
