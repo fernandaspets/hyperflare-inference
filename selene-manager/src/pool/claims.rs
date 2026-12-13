@@ -405,57 +405,213 @@ impl Core {
             || self.agents.values().any(|a| a.proc() == process)
     }
 
+    #[inline]
+    fn is_process_connected(
+        &self,
+        process: ProcKey,
+        connected: Option<&std::collections::HashSet<ProcKey>>,
+    ) -> bool {
+        match connected {
+            Some(set) => set.contains(&process),
+            None => self.process_connected(process),
+        }
+    }
+
+    #[inline]
+    fn claims_index_synced(&self) -> bool {
+        self.tracked_claims == self.claims.len()
+    }
+
+    fn unindex_claim(&mut self, key: ClaimKey, claim: &Claim) {
+        if !claim.is_terminal() {
+            self.active_claims_total = self.active_claims_total.saturating_sub(1);
+            let requester = (key.0, key.1);
+            if let Some(count) = self.active_claims_by_requester.get_mut(&requester) {
+                if *count <= 1 {
+                    self.active_claims_by_requester.remove(&requester);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        if let Some((instance, _)) = claim.source_proc
+            && let Some(bucket) = self.source_claims_by_instance.get_mut(&instance)
+        {
+            if let Some(pos) = bucket.iter().position(|k| *k == key) {
+                bucket.swap_remove(pos);
+            }
+            if bucket.is_empty() {
+                self.source_claims_by_instance.remove(&instance);
+            }
+        }
+    }
+
+    fn note_claim_became_terminal(&mut self, key: ClaimKey) {
+        self.active_claims_total = self.active_claims_total.saturating_sub(1);
+        let requester = (key.0, key.1);
+        if let Some(count) = self.active_claims_by_requester.get_mut(&requester) {
+            if *count <= 1 {
+                self.active_claims_by_requester.remove(&requester);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub(super) fn insert_claim(&mut self, key: ClaimKey, claim: Claim) {
+        let is_active = !claim.is_terminal();
+        let source_instance = claim.source_proc.map(|(instance, _)| instance);
+        if let Some(old) = self.claims.insert(key, claim) {
+            self.unindex_claim(key, &old);
+        } else {
+            self.tracked_claims = self.tracked_claims.saturating_add(1);
+        }
+        if is_active {
+            self.active_claims_total = self.active_claims_total.saturating_add(1);
+            *self
+                .active_claims_by_requester
+                .entry((key.0, key.1))
+                .or_insert(0) += 1;
+        }
+        if let Some(instance) = source_instance {
+            self.source_claims_by_instance
+                .entry(instance)
+                .or_default()
+                .push(key);
+        }
+    }
+
+    pub(super) fn remove_claim(&mut self, key: &ClaimKey) -> Option<Claim> {
+        let was_synced = self.claims_index_synced();
+        let claim = self.claims.remove(key)?;
+        if was_synced {
+            self.tracked_claims = self.tracked_claims.saturating_sub(1);
+        }
+        self.unindex_claim(*key, &claim);
+        Some(claim)
+    }
+
+    pub(super) fn active_claims_count(&self) -> usize {
+        if self.claims_index_synced() {
+            self.active_claims_total
+        } else {
+            self.claims
+                .values()
+                .filter(|claim| !claim.is_terminal())
+                .count()
+        }
+    }
+
     fn proc_exited_flag(&self, key: &ProcKey) -> bool {
         self.procs.get(key).is_none_or(|proc| proc.exited)
     }
 
     fn exports_outstanding(&self, instance: InstanceId) -> usize {
-        self.claims
-            .values()
-            .filter(|claim| {
-                claim
-                    .source_proc
-                    .is_some_and(|(source, _)| source == instance)
-                    && claim.holds_export_slot(
-                        claim
-                            .source_proc
-                            .as_ref()
-                            .is_some_and(|proc| self.proc_exited_flag(proc)),
-                    )
-            })
-            .count()
+        if self.claims_index_synced() {
+            let Some(keys) = self.source_claims_by_instance.get(&instance) else {
+                return 0;
+            };
+            keys.iter()
+                .filter_map(|key| self.claims.get(key))
+                .filter(|claim| {
+                    claim
+                        .source_proc
+                        .is_some_and(|(source, _)| source == instance)
+                        && claim.holds_export_slot(
+                            claim
+                                .source_proc
+                                .as_ref()
+                                .is_some_and(|proc| self.proc_exited_flag(proc)),
+                        )
+                })
+                .count()
+        } else {
+            self.claims
+                .values()
+                .filter(|claim| {
+                    claim
+                        .source_proc
+                        .is_some_and(|(source, _)| source == instance)
+                        && claim.holds_export_slot(
+                            claim
+                                .source_proc
+                                .as_ref()
+                                .is_some_and(|proc| self.proc_exited_flag(proc)),
+                        )
+                })
+                .count()
+        }
     }
 
     fn claims_in_flight(&self, requester: (InstanceId, Nonce)) -> usize {
-        self.claims
-            .values()
-            .filter(|claim| (claim.key.0, claim.key.1) == requester && !claim.is_terminal())
-            .count()
+        if self.claims_index_synced() {
+            self.active_claims_by_requester
+                .get(&requester)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            self.claims
+                .values()
+                .filter(|claim| (claim.key.0, claim.key.1) == requester && !claim.is_terminal())
+                .count()
+        }
     }
 
     /// Bytes of windows no one may reuse yet because a party that held them has
     /// reported it cannot prove it drained, or has gone without saying.
     pub(super) fn quarantined_bytes(&self) -> u64 {
-        self.claims
-            .values()
-            .filter(|c| c.is_terminal())
-            .map(|claim| {
-                claim
-                    .windows
-                    .iter()
-                    .filter(|w| {
-                        let source = match w.phase {
-                            Phase::SourceWrite => true,
-                            Phase::RequesterRead => false,
-                            _ => return false,
-                        };
-                        self.holders(&claim.parties, Some(source), claim.mp.passes)
-                            == Party::Quarantined
-                    })
-                    .map(|w| w.plan.length)
-                    .sum::<u64>()
-            })
-            .sum()
+        if self.claims.len() >= 8 && self.sessions.len() + self.agents.len() >= 8 {
+            let mut connected =
+                std::collections::HashSet::with_capacity(self.sessions.len() + self.agents.len());
+            for session in self.sessions.values() {
+                connected.insert((session.instance, session.nonce));
+            }
+            for agent in self.agents.values() {
+                connected.insert(agent.proc());
+            }
+            self.quarantined_bytes_with_connected(Some(&connected))
+        } else {
+            self.quarantined_bytes_with_connected(None)
+        }
+    }
+
+    pub(super) fn quarantined_bytes_with_connected(
+        &self,
+        connected: Option<&std::collections::HashSet<ProcKey>>,
+    ) -> u64 {
+        let mut total = 0u64;
+        for claim in self.claims.values() {
+            if !claim.is_terminal() || claim.windows.is_empty() {
+                continue;
+            }
+            let mut source_quarantined: Option<bool> = None;
+            let mut requester_quarantined: Option<bool> = None;
+            for w in &claim.windows {
+                let is_quarantined = match w.phase {
+                    Phase::SourceWrite => *source_quarantined.get_or_insert_with(|| {
+                        self.holders_with_connected(
+                            &claim.parties,
+                            Some(true),
+                            claim.mp.passes,
+                            connected,
+                        ) == Party::Quarantined
+                    }),
+                    Phase::RequesterRead => *requester_quarantined.get_or_insert_with(|| {
+                        self.holders_with_connected(
+                            &claim.parties,
+                            Some(false),
+                            claim.mp.passes,
+                            connected,
+                        ) == Party::Quarantined
+                    }),
+                    _ => false,
+                };
+                if is_quarantined {
+                    total += w.plan.length;
+                }
+            }
+        }
+        total
     }
 
     pub(super) fn emit_quarantine_log(&mut self, line: String) {
@@ -489,6 +645,7 @@ impl Core {
         claim: &Claim,
         leg_reason: Option<(u64, &str)>,
         include_inferred: bool,
+        connected: Option<&std::collections::HashSet<ProcKey>>,
         out: &mut Vec<(ClaimKey, usize, String)>,
     ) {
         let terminal = claim.is_terminal();
@@ -505,7 +662,7 @@ impl Core {
                         && p.memory
                         && p.state == Party::Pending
                         && !self.proc_exited_flag(&proc)
-                        && !self.process_connected(proc)
+                        && !self.is_process_connected(proc, connected)
                         && claim_side_bytes(claim, p.source) > 0
                     {
                         "process disconnected without fencing"
@@ -546,11 +703,11 @@ impl Core {
         rec: &super::store_bridge::PutRec,
         leg_reason: Option<(u64, &str)>,
         include_inferred: bool,
+        connected: Option<&std::collections::HashSet<ProcKey>>,
         out: &mut Vec<(super::store_bridge::PutKey, usize, String)>,
     ) {
         let finished = rec.phase == super::store_bridge::PutPhase::Finished;
-        let windows = rec.windows.len();
-        let bytes: u64 = rec.windows.values().map(|w| w.bytes().len() as u64).sum();
+        let mut cached_stats: Option<(usize, u64)> = None;
         for (idx, p) in rec.parties.iter().enumerate() {
             if p.quarantine_logged {
                 continue;
@@ -565,7 +722,7 @@ impl Core {
                         && p.state == Party::Pending
                         && !rec.windows.is_empty()
                         && !self.proc_exited_flag(&proc)
-                        && !self.process_connected(proc)
+                        && !self.is_process_connected(proc, connected)
                     {
                         "process disconnected without fencing"
                     } else {
@@ -583,6 +740,12 @@ impl Core {
                 }
                 Owner::Store => continue,
             };
+            let (windows, bytes) = *cached_stats.get_or_insert_with(|| {
+                (
+                    rec.windows.len(),
+                    rec.windows.values().map(|w| w.bytes().len() as u64).sum(),
+                )
+            });
             let holder = self.format_quarantine_holder(p.owner, key.0);
             let line = format!(
                 "selene: warning: quarantine put {} ({holder}, {windows} windows, {bytes} bytes): {reason}",
@@ -627,7 +790,7 @@ impl Core {
         let mut pending = Vec::new();
         let mut leg_matched = false;
         if let Some(claim) = self.claims.get(&key) {
-            self.collect_claim_quarantines(key, claim, leg_reason, false, &mut pending);
+            self.collect_claim_quarantines(key, claim, leg_reason, false, None, &mut pending);
             if let Some((transfer, _)) = leg_reason {
                 leg_matched = pending
                     .iter()
@@ -652,7 +815,7 @@ impl Core {
         let mut pending = Vec::new();
         let mut leg_matched = false;
         if let Some(rec) = self.puts.get(&key) {
-            self.collect_put_quarantines(key, rec, leg_reason, false, &mut pending);
+            self.collect_put_quarantines(key, rec, leg_reason, false, None, &mut pending);
             if let Some((transfer, _)) = leg_reason {
                 leg_matched = pending
                     .iter()
@@ -669,16 +832,17 @@ impl Core {
 
     /// Scans claims and puts on `tick()` and logs any newly quarantined participant once.
     /// Zero allocations when no participant is newly quarantined.
-    pub(super) fn log_quarantines(&mut self) {
+    pub(super) fn log_quarantines_with_connected(&mut self, use_connected_scratch: bool) {
+        let connected = use_connected_scratch.then_some(&self.scratch_connected);
         let mut pending_claims = Vec::new();
         for (&key, claim) in &self.claims {
-            self.collect_claim_quarantines(key, claim, None, true, &mut pending_claims);
+            self.collect_claim_quarantines(key, claim, None, true, connected, &mut pending_claims);
         }
-        self.flush_claim_quarantines(pending_claims);
         let mut pending_puts = Vec::new();
         for (&key, rec) in &self.puts {
-            self.collect_put_quarantines(key, rec, None, true, &mut pending_puts);
+            self.collect_put_quarantines(key, rec, None, true, connected, &mut pending_puts);
         }
+        self.flush_claim_quarantines(pending_claims);
         self.flush_put_quarantines(pending_puts);
     }
 
@@ -688,6 +852,16 @@ impl Core {
         parties: &[Participant],
         source: Option<bool>,
         passes: u32,
+    ) -> Party {
+        self.holders_with_connected(parties, source, passes, None)
+    }
+
+    pub(super) fn holders_with_connected(
+        &self,
+        parties: &[Participant],
+        source: Option<bool>,
+        passes: u32,
+        connected: Option<&std::collections::HashSet<ProcKey>>,
     ) -> Party {
         let mut result = if passes == 0 {
             Party::Drained
@@ -700,7 +874,9 @@ impl Core {
         {
             let state = match p.owner {
                 Owner::Proc(proc) if self.proc_exited_flag(&proc) => Party::Drained,
-                Owner::Proc(proc) if p.state == Party::Pending && !self.process_connected(proc) => {
+                Owner::Proc(proc)
+                    if p.state == Party::Pending && !self.is_process_connected(proc, connected) =>
+                {
                     Party::Quarantined
                 }
                 Owner::Leg(_) if p.state == Party::Pending => Party::Quarantined,
@@ -885,8 +1061,8 @@ impl Core {
         ) else {
             return refuse(self, v2::ClaimReason::ChainGap);
         };
-        let source_mp = matches!(source, SourceId::Instance(_))
-            && self.sessions[&source_sid].ranks.is_some();
+        let source_mp =
+            matches!(source, SourceId::Instance(_)) && self.sessions[&source_sid].ranks.is_some();
         let packed_caps = super::core::packed_caps(&self.sessions, sid, source_mp);
         if walk.nodes.iter().any(|n| {
             !flare_selene::shared::packed::permits_holding(
@@ -1011,7 +1187,7 @@ impl Core {
         claim.legs = join_legs(requester_leg, source_leg, mp_legs);
         self.bind_claim_legs(&mut claim);
         let reserved = claim.reserved_bytes;
-        self.claims.insert(key, claim);
+        self.insert_claim(key, claim);
         self.exports.insert(export_id, key);
         let source_rank_channels = self.rank_channels_of(key, true);
         self.send(
@@ -1146,7 +1322,7 @@ impl Core {
         });
         claim.legs = join_legs(channel, None, mp_legs);
         self.bind_claim_legs(&mut claim);
-        self.claims.insert(key, claim);
+        self.insert_claim(key, claim);
         let chain: Vec<Key> = walk.nodes.iter().map(|node| node.key).collect();
         if let Err(reason) = self.manager_get(key, chain, walk.skip_pages, walk.pages, m.want_row) {
             self.finish(key, v2::ClaimState::Failed, reason);
@@ -1172,9 +1348,11 @@ impl Core {
                     claim.requester_sid,
                     claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1,
                 );
-                if packed.iter().flatten().any(|offer| {
-                    !flare_selene::shared::packed::permits_offer(caps, offer)
-                }) {
+                if packed
+                    .iter()
+                    .flatten()
+                    .any(|offer| !flare_selene::shared::packed::permits_offer(caps, offer))
+                {
                     self.count("codec_incompatible_total", "action=\"claim\"");
                     self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::ChainGap);
                     return;
@@ -1329,7 +1507,7 @@ impl Core {
         claim.state = v2::ClaimState::Failed;
         claim.reason = reason;
         let message = self.terminal_message(&claim);
-        self.claims.insert(key, claim);
+        self.insert_claim(key, claim);
         self.count("claims_refused_total", format!("reason=\"{reason:?}\""));
         self.send(sid, M::ClaimTerminal(message));
     }
@@ -2009,7 +2187,11 @@ impl Core {
             return;
         }
         claim.state = state;
+        let now_terminal = claim.is_terminal();
         claim.reason = reason;
+        if now_terminal {
+            self.note_claim_became_terminal(key);
+        }
         self.count(
             "claims_total",
             format!("state=\"{state:?}\",reason=\"{reason:?}\""),
@@ -2422,15 +2604,28 @@ impl Core {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn claim_timers(&mut self, now: Instant) {
+        self.claim_timers_with_connected(now, false);
+    }
+
+    pub(super) fn claim_timers_with_connected(
+        &mut self,
+        now: Instant,
+        use_connected_scratch: bool,
+    ) {
         let progress = self.cfg.limits.progress_timeout();
-        let mut expire = Vec::new();
-        let mut forget = Vec::new();
+        let mut expire = std::mem::take(&mut self.scratch_expire);
+        let mut forget = std::mem::take(&mut self.scratch_forget);
+        expire.clear();
+        forget.clear();
+        let connected = use_connected_scratch.then_some(&self.scratch_connected);
         for (key, claim) in &self.claims {
             if claim.is_terminal() {
                 if claim.block.is_none()
                     && claim.windows.iter().all(|w| w.phase == Phase::Free)
-                    && self.holders(&claim.parties, None, claim.mp.passes) == Party::Drained
+                    && self.holders_with_connected(&claim.parties, None, claim.mp.passes, connected)
+                        == Party::Drained
                 {
                     forget.push(*key);
                 }
@@ -2446,14 +2641,24 @@ impl Core {
                 expire.push((*key, v2::ClaimReason::NoProgress));
             }
         }
-        for (key, reason) in expire {
+        for &(key, reason) in &expire {
             self.finish(key, v2::ClaimState::Failed, reason);
         }
-        for key in forget {
-            if let Some(claim) = self.claims.remove(&key) {
+        for &key in &forget {
+            if let Some(claim) = self.remove_claim(&key) {
                 self.exports.remove(&claim.export_id);
             }
         }
+        expire.clear();
+        forget.clear();
+        if expire.capacity() > 4096 {
+            expire.shrink_to(256);
+        }
+        if forget.capacity() > 4096 {
+            forget.shrink_to(256);
+        }
+        self.scratch_expire = expire;
+        self.scratch_forget = forget;
     }
 
     // ------------------------------------------------------------------ rank agents
@@ -2539,7 +2744,18 @@ impl Core {
     }
 
     fn on_proc(&mut self, process: ProcKey, exited: bool) {
-        let keys: Vec<_> = self.claims.keys().copied().collect();
+        let keys: Vec<_> = self
+            .claims
+            .iter()
+            .filter(|(_, claim)| {
+                claim.source_proc == Some(process)
+                    || claim
+                        .parties
+                        .iter()
+                        .any(|p| p.owner == Owner::Proc(process))
+            })
+            .map(|(key, _)| *key)
+            .collect();
         for key in keys {
             let claim = self.claims.get_mut(&key).unwrap();
             attest(
@@ -2785,7 +3001,7 @@ mod tests {
             pending: 0,
             starts: vec![0],
         });
-        core.claims.insert(key, claim);
+        core.insert_claim(key, claim);
         key
     }
 
@@ -2850,9 +3066,7 @@ mod tests {
         let key = delivered(&mut core);
         let window = &mut core.claims.get_mut(&key).unwrap().windows[0];
         window.phase = Phase::RequesterRead;
-        window.extent = Some(
-            std::sync::Arc::new(core.staging.allocate(6 * 4096).unwrap()).into(),
-        );
+        window.extent = Some(std::sync::Arc::new(core.staging.allocate(6 * 4096).unwrap()).into());
         core.get_answer(key, Ok(GetAnswer::Done));
         core.finish(key, v2::ClaimState::Failed, v2::ClaimReason::Cancelled);
         let link = Link {
@@ -4405,5 +4619,619 @@ mod tests {
             core.quarantine_logs[0],
             "selene: warning: quarantine channel transfer 999: RDMA teardown failed; transfer quarantined"
         );
+    }
+
+    fn make_parity_window(index: u32, length: u64, phase: Phase) -> Win {
+        Win {
+            packed: None,
+            plan: PlannedWindow {
+                index,
+                length,
+                record: 0,
+                first_page: index,
+                page_count: 1,
+                row: false,
+            },
+            region: 0,
+            offset: u64::from(index) * length,
+            phase,
+            extent: None,
+            readers: 1,
+            writers: 1,
+            stated: Vec::new(),
+            arrived: false,
+        }
+    }
+
+    fn ref_claims_in_flight(core: &Core, requester: ProcKey) -> usize {
+        core.claims
+            .values()
+            .filter(|claim| (claim.key.0, claim.key.1) == requester && !claim.is_terminal())
+            .count()
+    }
+
+    fn ref_exports_outstanding(core: &Core, instance: InstanceId) -> usize {
+        core.claims
+            .values()
+            .filter(|claim| {
+                claim
+                    .source_proc
+                    .is_some_and(|(source, _)| source == instance)
+                    && claim.holds_export_slot(
+                        claim
+                            .source_proc
+                            .as_ref()
+                            .is_some_and(|proc| core.proc_exited_flag(proc)),
+                    )
+            })
+            .count()
+    }
+
+    fn ref_quarantined_bytes(core: &Core) -> u64 {
+        core.claims
+            .values()
+            .filter(|c| c.is_terminal())
+            .map(|claim| {
+                claim
+                    .windows
+                    .iter()
+                    .filter(|w| {
+                        let source = match w.phase {
+                            Phase::SourceWrite => true,
+                            Phase::RequesterRead => false,
+                            _ => return false,
+                        };
+                        core.holders(&claim.parties, Some(source), claim.mp.passes)
+                            == Party::Quarantined
+                    })
+                    .map(|w| w.plan.length)
+                    .sum::<u64>()
+            })
+            .sum()
+    }
+
+    fn ref_metrics_text(core: &Core) -> String {
+        let info = core.readiness_info();
+        let in_flight = core
+            .claims
+            .values()
+            .filter(|claim| !claim.is_terminal())
+            .count();
+        let entries: usize = core.scopes.values().map(|scope| scope.index.len()).sum();
+        let mut text = String::new();
+        let mut gauge =
+            |name: &str, value: u64| text.push_str(&format!("selene_pool_{name} {value}\n"));
+        gauge("state", info.state as u64);
+        gauge("ready", u64::from(core.ready()));
+        gauge(
+            "regions_held",
+            u64::from(core.cfg.held.load(std::sync::atomic::Ordering::Acquire)),
+        );
+        gauge("sessions", core.sessions.len() as u64);
+        gauge("index_entries", entries as u64);
+        gauge("claims_in_flight", in_flight as u64);
+        gauge("claim_records", core.claims.len() as u64);
+        gauge("puts_open", core.puts.len() as u64);
+        gauge("lookups_queued", core.lookup_queue.len() as u64);
+        gauge("quarantined_bytes", ref_quarantined_bytes(core));
+        for ((name, label), value) in &core.counters {
+            text.push_str(&format!("selene_pool_{name}{{{label}}} {value}\n"));
+        }
+        text
+    }
+
+    fn make_proc_id(idx: usize) -> ProcKey {
+        let mut inst = [0u8; 16];
+        let mut nonce = [0u8; 16];
+        inst[0] = (idx as u8).wrapping_add(1);
+        inst[1] = (idx >> 8) as u8;
+        nonce[0] = (idx as u8).wrapping_mul(17).wrapping_add(3);
+        nonce[1] = (idx >> 8) as u8;
+        (inst, nonce)
+    }
+
+    #[test]
+    fn claim_accounting_and_tick_match_linear_reference_across_randomized_lifecycle() {
+        let (mut core, _out) = self::core();
+        core.sessions.clear();
+        let mut rxs = Vec::new();
+        let proc_count = 24usize;
+        let procs: Vec<ProcKey> = (0..proc_count).map(make_proc_id).collect();
+        for (i, &(inst, nonce)) in procs.iter().enumerate() {
+            let sid = (i + 1) as u64;
+            let (tx, rx) = mpsc::channel(64);
+            rxs.push(rx);
+            core.sessions.insert(
+                sid,
+                Session {
+                    codec: None,
+                    offered_codec: None,
+                    sid,
+                    instance: inst,
+                    nonce,
+                    scope: [0; 32],
+                    tx,
+                    shm: true,
+                    pid: 0,
+                    export_slots: 64,
+                    claim_slots: 64,
+                    need_resync: false,
+                    syncing: false,
+                    lookups: std::collections::HashSet::new(),
+                    goodbye: None,
+                    overflowed: false,
+                    ranks: None,
+                },
+            );
+            core.procs.insert(
+                (inst, nonce),
+                super::super::core::Proc {
+                    pid: None,
+                    pidfd: None,
+                    exited: false,
+                    claim_hw: 0,
+                    put_hw: 0,
+                    idle_since: None,
+                    link: None,
+                },
+            );
+            // Attach a peer rank agent for half the instances.
+            if i % 2 == 0 {
+                let mut agent_nonce = nonce;
+                agent_nonce[15] = 0xAA;
+                let (atx, _arx) = mpsc::channel(16);
+                let aid = 1000 + sid;
+                core.agents.insert(
+                    aid,
+                    super::super::ranks::Agent {
+                        aid,
+                        instance: inst,
+                        rank0: nonce,
+                        rank: 1,
+                        nonce: agent_nonce,
+                        mode: v2::RankMode::RankShared,
+                        drain_only: false,
+                        tx: atx,
+                        goodbye: None,
+                    },
+                );
+                core.procs.insert(
+                    (inst, agent_nonce),
+                    super::super::core::Proc {
+                        pid: None,
+                        pidfd: None,
+                        exited: false,
+                        claim_hw: 0,
+                        put_hw: 0,
+                        idle_since: None,
+                        link: None,
+                    },
+                );
+            }
+        }
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        let mut next_claim_id = 1u64;
+        let mut claim_keys: Vec<ClaimKey> = Vec::new();
+
+        for step in 0..800usize {
+            let op = (next_u64() >> 16) % 10;
+            match op {
+                0..=3 => {
+                    // Insert an active or terminal claim with windows and mixed source/requester parties.
+                    let req_idx = (next_u64() as usize) % proc_count;
+                    let src_idx =
+                        (req_idx + 1 + (next_u64() as usize) % (proc_count - 1)) % proc_count;
+                    let req_proc = procs[req_idx];
+                    let src_proc = ((next_u64() >> 8) % 3 != 0).then_some(procs[src_idx]);
+                    let cid = next_claim_id;
+                    next_claim_id += 1;
+                    let key = (req_proc.0, req_proc.1, cid);
+                    let mp = MpState::new(
+                        MpSide::whole(&rank_layout(1)),
+                        MpSide::whole(&rank_layout(1)),
+                    );
+                    let mut claim =
+                        Claim::new_for_test(key, (req_idx + 1) as u64, mp, &core.cfg.limits);
+                    claim.source_proc = src_proc;
+                    claim.source_sid = if src_proc.is_some() {
+                        (src_idx + 1) as u64
+                    } else {
+                        0
+                    };
+                    claim.export = match (src_proc, (next_u64() >> 12) % 3) {
+                        (None, _) => ExportState::None,
+                        (Some(_), 0) => ExportState::Requested,
+                        (Some(_), 1) => ExportState::Pinned,
+                        (Some(_), _) => ExportState::Ended,
+                    };
+                    claim.state = match (next_u64() >> 20) % 4 {
+                        0 => v2::ClaimState::Requested,
+                        1 => v2::ClaimState::Granted,
+                        2 => v2::ClaimState::Copied,
+                        _ => v2::ClaimState::Failed,
+                    };
+                    let n_win = ((next_u64() >> 24) % 5) as usize;
+                    for w in 0..n_win {
+                        let phase = match (next_u64() >> 28) % 4 {
+                            0 => Phase::Unissued,
+                            1 => Phase::SourceWrite,
+                            2 => Phase::RequesterRead,
+                            _ => Phase::Free,
+                        };
+                        claim.windows.push(make_parity_window(
+                            w as u32,
+                            4096 * (w as u64 + 1),
+                            phase,
+                        ));
+                    }
+                    let req_party_state = match (next_u64() >> 32) % 3 {
+                        0 => Party::Pending,
+                        1 => Party::Drained,
+                        _ => Party::Quarantined,
+                    };
+                    claim.parties.push(Participant {
+                        owner: Owner::Proc(req_proc),
+                        source: false,
+                        memory: true,
+                        state: req_party_state,
+                        quarantine_logged: true,
+                    });
+                    if let Some(sp) = src_proc {
+                        let src_party_state = match (next_u64() >> 36) % 3 {
+                            0 => Party::Pending,
+                            1 => Party::Drained,
+                            _ => Party::Quarantined,
+                        };
+                        claim.parties.push(Participant {
+                            owner: Owner::Proc(sp),
+                            source: true,
+                            memory: true,
+                            state: src_party_state,
+                            quarantine_logged: true,
+                        });
+                    }
+                    core.insert_claim(key, claim);
+                    claim_keys.push(key);
+                }
+                4..=5 if !claim_keys.is_empty() => {
+                    // Transition an active claim to terminal via Core::finish.
+                    let idx = (next_u64() as usize) % claim_keys.len();
+                    let key = claim_keys[idx];
+                    let state = if next_u64() & 1 == 0 {
+                        v2::ClaimState::Copied
+                    } else {
+                        v2::ClaimState::Failed
+                    };
+                    core.finish(key, state, v2::ClaimReason::Cancelled);
+                }
+                6 if !claim_keys.is_empty() => {
+                    // Remove a claim via remove_claim.
+                    let idx = (next_u64() as usize) % claim_keys.len();
+                    let key = claim_keys.swap_remove(idx);
+                    core.remove_claim(&key);
+                }
+                7 => {
+                    // Toggle session connection or process exit to exercise inferred quarantine & on_proc.
+                    let idx = (next_u64() as usize) % proc_count;
+                    let sid = (idx + 1) as u64;
+                    let proc = procs[idx];
+                    if core.sessions.remove(&sid).is_some() {
+                        if let Some(p) = core.procs.get_mut(&proc) {
+                            p.idle_since = Some(Instant::now() - Duration::from_secs(3700));
+                        }
+                    } else {
+                        let (tx, rx) = mpsc::channel(64);
+                        rxs.push(rx);
+                        core.sessions.insert(
+                            sid,
+                            Session {
+                                codec: None,
+                                offered_codec: None,
+                                sid,
+                                instance: proc.0,
+                                nonce: proc.1,
+                                scope: [0; 32],
+                                tx,
+                                shm: true,
+                                pid: 0,
+                                export_slots: 64,
+                                claim_slots: 64,
+                                need_resync: false,
+                                syncing: false,
+                                lookups: std::collections::HashSet::new(),
+                                goodbye: None,
+                                overflowed: false,
+                                ranks: None,
+                            },
+                        );
+                        core.procs
+                            .entry(proc)
+                            .or_insert_with(|| super::super::core::Proc {
+                                pid: None,
+                                pidfd: None,
+                                exited: false,
+                                claim_hw: 0,
+                                put_hw: 0,
+                                idle_since: None,
+                                link: None,
+                            })
+                            .idle_since = None;
+                    }
+                }
+                8 => {
+                    // Exercise on_proc exit/quiesce on a single process.
+                    let idx = (next_u64() as usize) % proc_count;
+                    let proc = procs[idx];
+                    let exited = next_u64() & 1 == 0;
+                    if exited && let Some(p) = core.procs.get_mut(&proc) {
+                        p.exited = true;
+                    }
+                    core.on_proc(proc, exited);
+                }
+                _ => {
+                    // Run a full tick and verify byte-exact metrics and drained/timers parity.
+                    core.tick();
+                    claim_keys.retain(|k| core.claims.contains_key(k));
+                }
+            }
+
+            // Assert exact parity every step.
+            assert!(
+                core.claims_index_synced(),
+                "step {step}: index drifted out of sync"
+            );
+            assert_eq!(
+                core.active_claims_count(),
+                core.claims.values().filter(|c| !c.is_terminal()).count(),
+                "step {step}: active_claims_count mismatch"
+            );
+            for &proc in &procs {
+                assert_eq!(
+                    core.claims_in_flight(proc),
+                    ref_claims_in_flight(&core, proc),
+                    "step {step}: claims_in_flight mismatch"
+                );
+                assert_eq!(
+                    core.exports_outstanding(proc.0),
+                    ref_exports_outstanding(&core, proc.0),
+                    "step {step}: exports_outstanding mismatch"
+                );
+            }
+            core.rebuild_connected_scratch();
+            let q_ref = ref_quarantined_bytes(&core);
+            assert_eq!(
+                core.quarantined_bytes(),
+                q_ref,
+                "step {step}: quarantined_bytes mismatch"
+            );
+            assert_eq!(
+                core.quarantined_bytes_with_connected(Some(&core.scratch_connected)),
+                q_ref,
+                "step {step}: quarantined_bytes_with_connected mismatch"
+            );
+            if step % 16 == 0 {
+                let expected_metrics = ref_metrics_text(&core);
+                core.tick();
+                claim_keys.retain(|k| core.claims.contains_key(k));
+                // Re-compare metrics against the post-tick state.
+                let expected_post_tick = ref_metrics_text(&core);
+                let actual_post_tick = core.shared.metrics.lock().unwrap().clone();
+                assert_eq!(
+                    actual_post_tick, expected_post_tick,
+                    "step {step}: Prometheus metrics text diverged"
+                );
+                let _ = expected_metrics;
+            }
+        }
+    }
+
+    #[test]
+    fn claim_accounting_falls_back_cleanly_when_claims_mutated_directly() {
+        let (mut core, _out) = self::core();
+        let req = (INSTANCE, NONCE);
+        let src_inst = [77u8; 16];
+        let src_proc = (src_inst, [88u8; 16]);
+        let key = (req.0, req.1, 42);
+        let mp = MpState::new(
+            MpSide::whole(&rank_layout(1)),
+            MpSide::whole(&rank_layout(1)),
+        );
+        let mut claim = Claim::new_for_test(key, 1, mp, &core.cfg.limits);
+        claim.source_proc = Some(src_proc);
+        claim.export = ExportState::Pinned;
+        // Bypass insert_claim intentionally to mirror external test harnesses.
+        core.claims.insert(key, claim);
+        assert!(!core.claims_index_synced());
+        assert_eq!(core.claims_in_flight(req), 1);
+        assert_eq!(core.exports_outstanding(src_inst), 1);
+        assert_eq!(core.active_claims_count(), 1);
+    }
+
+    #[test]
+    #[ignore = "A/B microbenchmark; run with --release --ignored --nocapture --test-threads=1"]
+    fn bench_pool_actor_high_concurrency_ab() {
+        let (mut core, _out) = self::core();
+        core.sessions.clear();
+        let mut rxs = Vec::new();
+        let n_sessions = 64usize;
+        let procs: Vec<ProcKey> = (0..n_sessions).map(make_proc_id).collect();
+        for (i, &(inst, nonce)) in procs.iter().enumerate() {
+            let sid = (i + 1) as u64;
+            let (tx, rx) = mpsc::channel(64);
+            rxs.push(rx);
+            core.sessions.insert(
+                sid,
+                Session {
+                    codec: None,
+                    offered_codec: None,
+                    sid,
+                    instance: inst,
+                    nonce,
+                    scope: [0; 32],
+                    tx,
+                    shm: true,
+                    pid: 0,
+                    export_slots: 64,
+                    claim_slots: 64,
+                    need_resync: false,
+                    syncing: false,
+                    lookups: std::collections::HashSet::new(),
+                    goodbye: None,
+                    overflowed: false,
+                    ranks: None,
+                },
+            );
+            core.procs.insert(
+                (inst, nonce),
+                super::super::core::Proc {
+                    pid: None,
+                    pidfd: None,
+                    exited: false,
+                    claim_hw: 0,
+                    put_hw: 0,
+                    idle_since: None,
+                    link: None,
+                },
+            );
+            let mut agent_nonce = nonce;
+            agent_nonce[15] = 0x55;
+            let (atx, _arx) = mpsc::channel(16);
+            let aid = 1000 + sid;
+            core.agents.insert(
+                aid,
+                super::super::ranks::Agent {
+                    aid,
+                    instance: inst,
+                    rank0: nonce,
+                    rank: 1,
+                    nonce: agent_nonce,
+                    mode: v2::RankMode::RankShared,
+                    drain_only: false,
+                    tx: atx,
+                    goodbye: None,
+                },
+            );
+        }
+
+        // Populate 512 claims: 256 active + 256 terminal (16 windows each, half quarantined).
+        let n_claims = 512usize;
+        for c in 0..n_claims {
+            let req_idx = c % n_sessions;
+            let src_idx = (c * 7 + 3) % n_sessions;
+            let req = procs[req_idx];
+            let src = procs[src_idx];
+            let key = (req.0, req.1, (c + 1) as u64);
+            let mp = MpState::new(
+                MpSide::whole(&rank_layout(1)),
+                MpSide::whole(&rank_layout(1)),
+            );
+            let mut claim = Claim::new_for_test(key, (req_idx + 1) as u64, mp, &core.cfg.limits);
+            claim.source_proc = Some(src);
+            claim.source_sid = (src_idx + 1) as u64;
+            claim.deadline = Instant::now() + Duration::from_secs(3600);
+            claim.pin_deadline = Instant::now() + Duration::from_secs(3600);
+            claim.last_progress = Instant::now();
+            if c < 256 {
+                claim.state = v2::ClaimState::Granted;
+                claim.export = ExportState::Pinned;
+            } else {
+                claim.state = v2::ClaimState::Failed;
+                claim.export = ExportState::Ended;
+                let phase = if c % 2 == 0 {
+                    Phase::RequesterRead
+                } else {
+                    Phase::SourceWrite
+                };
+                for w in 0..16u32 {
+                    claim.windows.push(make_parity_window(w, 65_536, phase));
+                }
+                claim.parties.push(Participant {
+                    owner: Owner::Proc(req),
+                    source: false,
+                    memory: true,
+                    state: if c % 4 == 0 {
+                        Party::Quarantined
+                    } else {
+                        Party::Pending
+                    },
+                    quarantine_logged: true,
+                });
+                claim.parties.push(Participant {
+                    owner: Owner::Proc(src),
+                    source: true,
+                    memory: true,
+                    state: if c % 4 == 1 {
+                        Party::Quarantined
+                    } else {
+                        Party::Pending
+                    },
+                    quarantine_logged: true,
+                });
+            }
+            core.insert_claim(key, claim);
+        }
+
+        // Scenario 1: claims_in_flight + exports_outstanding burst checks (C512).
+        let t0 = Instant::now();
+        let mut crc1 = 0u64;
+        for i in 0..10_000usize {
+            let p = procs[i % n_sessions];
+            let a = core.claims_in_flight(p) as u64;
+            let b = core.exports_outstanding(p.0) as u64;
+            crc1 = crc1
+                .wrapping_mul(1_099_511_628_211)
+                .wrapping_add(a.wrapping_shl(16) ^ b);
+        }
+        let d1_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Scenario 2: quarantined_bytes across 256 terminal claims x 16 windows x 128 procs.
+        let t0 = Instant::now();
+        let mut crc2 = 0u64;
+        for _ in 0..400usize {
+            let q = core.quarantined_bytes();
+            crc2 = crc2.wrapping_mul(1_099_511_628_211).wrapping_add(q);
+        }
+        let d2_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Scenario 3: full Core::tick() steady-state (512 claims, 64 sessions, 64 agents).
+        let t0 = Instant::now();
+        let mut crc3 = 0u64;
+        for _ in 0..400usize {
+            core.tick();
+            let m = core.shared.metrics.lock().unwrap();
+            crc3 = crc3
+                .wrapping_mul(1_099_511_628_211)
+                .wrapping_add(m.len() as u64);
+        }
+        let d3_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Scenario 4: idle flush_overflowed per-event cost (64 sessions x 200k events).
+        let t0 = Instant::now();
+        let mut crc4 = 0u64;
+        for _ in 0..200_000usize {
+            core.flush_overflowed();
+            crc4 = crc4.wrapping_add(core.sessions.len() as u64);
+        }
+        let d4_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH_SELENE_POOL claims_exports_c512_ms={d1_ms:.3} crc1=0x{crc1:016x} \
+             quarantined_c512_w16_ms={d2_ms:.3} crc2=0x{crc2:016x} \
+             tick_c512_ms={d3_ms:.3} crc3=0x{crc3:016x} \
+             flush_overflowed_s64_ms={d4_ms:.3} crc4=0x{crc4:016x}"
+        );
+        // Pin deterministic checksums so any behavioral drift fails loudly.
+        assert_eq!(crc1, 0x77ea_2d04_d605_5530);
+        assert_eq!(crc2, 0xeb60_00a1_0000_0000);
+        assert_eq!(crc3, 0x1fad_a09b_0415_9e60);
+        assert_eq!(crc4, 0x0000_0000_00c3_5000);
     }
 }
