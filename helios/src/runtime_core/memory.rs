@@ -1021,33 +1021,6 @@ pub(super) fn should_auto_map_engram(
         .is_some_and(|needed| available >= needed)
 }
 
-/// Compute total host memory required by Engram embedding tables on one host under `options`.
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn plan_engram_host_memory(
-    has_tables: bool,
-    has_scale_planes: bool,
-    weight_bytes: u64,
-    scale_bytes: u64,
-    staging_bytes: u64,
-    prefetch_queue_bytes: u64,
-    integrated: bool,
-    options: &LoadOptions,
-) -> Result<EngramHostPlan> {
-    plan_engram_host_memory_for_host(
-        has_tables,
-        has_scale_planes,
-        weight_bytes,
-        scale_bytes,
-        staging_bytes,
-        prefetch_queue_bytes,
-        0,
-        integrated,
-        None,
-        options,
-    )
-}
-
 /// Computes the disk-backed Engram row-cache budget in bytes when weights remain on disk.
 ///
 /// Honors any explicit `--embedding-table-cache-size` verbatim and preserves the baseline
@@ -6617,6 +6590,86 @@ SwapTotal:              0 kB
         assert_eq!(
             host_plan.transfer_state_rows,
             (execution as u32..rows as u32).collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn auto_disk_engram_plan_wires_cleanly_into_private_and_shared_row_caches() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let weights_row = 256usize;
+        let scales_row = 32usize;
+        let num_rows = 16_384usize;
+        let weight_bytes = (num_rows * weights_row) as u64;
+        let scale_bytes = (num_rows * scales_row) as u64;
+
+        // Wire `plan_engram_host_memory_for_host` -> `plan_group_row_cache_budgets` ->
+        // `CachedReader::{new, new_shared}` across both auto-sized budgets (capped by
+        // `weight_bytes` on small tables, or scaling on multi-GiB budgets with explicit
+        // caps) and tiny explicit budgets for both 1-group (Private) and 4-group (Shared).
+        for (avail_gib, explicit_cache, sim_weight_bytes) in [
+            (64u64, Some(2 * mib), weight_bytes),
+            (64, Some(8 * mib), weight_bytes),
+            (64, None, 100 * gib),
+        ] {
+            let options = LoadOptions {
+                embedding_table_cache_bytes: explicit_cache,
+                ..Default::default()
+            };
+            let plan = plan_engram_host_memory_for_host(
+                true,
+                true,
+                sim_weight_bytes,
+                scale_bytes,
+                8 * mib,
+                64 * mib,
+                0,
+                false,
+                Some(avail_gib * gib),
+                &options,
+            )
+            .unwrap();
+            assert!(!plan.auto_mapped_weights);
+            assert!(plan.cache_bytes > 0);
+            // Cap wired test table allocation to 16 MiB so the CPU unit test stays fast and light
+            // while still asserting that `plan.cache_bytes` feeds through both Private and Shared
+            // constructors cleanly without under-sizing a 4-way cache set.
+            let wired_budget = plan.cache_bytes.min(16 * mib);
+
+            let priv_committed = crate::engram::verify_plan_budget_wiring(
+                num_rows,
+                weights_row,
+                scales_row,
+                128,
+                1,
+                wired_budget,
+            )
+            .unwrap();
+            assert!(
+                priv_committed > 0 && priv_committed <= wired_budget,
+                "private committed {priv_committed} out of bounds for budget {wired_budget}"
+            );
+
+            let shared_committed = crate::engram::verify_plan_budget_wiring(
+                num_rows,
+                weights_row,
+                scales_row,
+                128,
+                4,
+                wired_budget,
+            )
+            .unwrap();
+            assert!(
+                shared_committed > 0 && shared_committed <= wired_budget,
+                "shared committed {shared_committed} out of bounds for budget {wired_budget}"
+            );
+        }
+
+        // Verify an explicit budget too small for a 4-way cache set / miss workspace fails cleanly.
+        assert!(
+            crate::engram::verify_plan_budget_wiring(num_rows, weights_row, scales_row, 128, 4, 1024)
+                .is_err()
         );
     }
 }

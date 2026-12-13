@@ -35,7 +35,7 @@ use super::{
     memory::{
         EngramHostPlan, HEADROOM_BYTES, KvPlaneBounds, MemorySnapshot, MinCacheRequirement,
         PrefixCachePlan, async_transfer_device_reserve_from_specs, integrated_offload_host_budget,
-        limited_budget, max_sequence_pages, min_cache_requirement, plan_engram_host_memory,
+        limited_budget, max_sequence_pages, min_cache_requirement, plan_engram_host_memory_for_host,
         plan_prefix_cache_overhead, pre_context_overhead_bytes, size_device_pool_step,
     },
     protobuf::wire as rwire,
@@ -766,6 +766,17 @@ impl DeploymentCapabilities {
         integrated: bool,
         options: &LoadOptions,
     ) -> Result<EngramHostPlan> {
+        self.plan_engram_for_ranks_with_host(selected_ranks, 0, integrated, None, options)
+    }
+
+    fn plan_engram_for_ranks_with_host(
+        &self,
+        selected_ranks: &[&RankMemoryProfile],
+        mapped_host_bytes: u64,
+        integrated: bool,
+        available_host_bytes: Option<u64>,
+        options: &LoadOptions,
+    ) -> Result<EngramHostPlan> {
         let weight_bytes = selected_ranks.iter().try_fold(
             self.engram.shared_weight_bytes,
             |acc, rank| {
@@ -794,14 +805,16 @@ impl DeploymentCapabilities {
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             },
         )?;
-        plan_engram_host_memory(
+        plan_engram_host_memory_for_host(
             self.engram.has_tables,
             self.engram.has_scale_planes,
             weight_bytes,
             scale_bytes,
             staging_bytes,
             prefetch_queue_bytes,
+            mapped_host_bytes,
             integrated,
+            available_host_bytes,
             options,
         )
     }
@@ -1508,7 +1521,21 @@ fn check_deployment_feasibility(
         .count();
     let any_integrated = integrated_count > 0;
     let active = cap.effective_active(options);
-    let engram_plan = match cap.plan_engram_for_ranks(&selected_ranks, any_integrated, options) {
+    let total_fixed_mapped_host = selected_ranks
+        .iter()
+        .zip(devices.iter())
+        .filter(|(_, dev)| !dev.integrated)
+        .fold(0u64, |acc, (rank, _)| {
+            acc.saturating_add(rank.fixed_mapped_host_bytes)
+        });
+    let discrete_available_host = (!any_integrated && host_ram.total > 0).then_some(host_ram.free);
+    let engram_plan = match cap.plan_engram_for_ranks_with_host(
+        &selected_ranks,
+        total_fixed_mapped_host,
+        any_integrated,
+        discrete_available_host,
+        options,
+    ) {
         Ok(plan) => plan,
         Err(err) => {
             return Ok(Feasibility::Infeasible {
@@ -1682,16 +1709,10 @@ fn check_deployment_feasibility(
         return Ok(Feasibility::Feasible);
     }
 
-    // Aggregate fixed `MappedHost`, Engram host memory, and prefix-cache/input host reservations
-    // across all local discrete ranks before per-rank VRAM checks, and subtract those host bytes
-    // from the RAM available to async transfers.
-    let total_fixed_mapped_host = selected_ranks
-        .iter()
-        .zip(devices.iter())
-        .filter(|(_, dev)| !dev.integrated)
-        .fold(0u64, |acc, (rank, _)| {
-            acc.saturating_add(rank.fixed_mapped_host_bytes)
-        });
+    // Aggregate fixed `MappedHost`, Engram host memory (including any auto-sized disk row cache
+    // or auto-mapped host weights), and prefix-cache/input host reservations across all local
+    // discrete ranks before per-rank VRAM checks, and subtract those host bytes from the RAM
+    // available to async transfers.
     if host_ram.total > 0 && total_fixed_mapped_host > host_ram.free {
         return Ok(Feasibility::Infeasible {
             scope: InfeasibilityScope::Host,
@@ -1720,10 +1741,13 @@ fn check_deployment_feasibility(
         discrete_execution_rows = discrete_execution_rows.max(cache.execution_rows);
         discrete_minimum_pages = discrete_minimum_pages.max(cache.minimum_pages);
     }
+    let engram_host_committed = engram_plan
+        .total_bytes
+        .saturating_add(engram_plan.pending_mapped_weight_bytes);
     let host_after_fixed = host_ram
         .free
         .saturating_sub(total_fixed_mapped_host)
-        .saturating_sub(engram_plan.total_bytes);
+        .saturating_sub(engram_host_committed);
     let offload_plan = match cap.plan_prefix_cache_for_ranks(
         &selected_ranks,
         active,
@@ -1753,7 +1777,7 @@ fn check_deployment_feasibility(
         }
     };
     let total_host_required = total_fixed_mapped_host
-        .saturating_add(engram_plan.total_bytes)
+        .saturating_add(engram_host_committed)
         .saturating_add(offload_plan.host_future);
     if host_ram.total > 0 && total_host_required > host_ram.free {
         return Ok(Feasibility::Infeasible {
@@ -1762,7 +1786,7 @@ fn check_deployment_feasibility(
                 "{host_prefix}needs {} host memory (mapped host {}, embedding tables {}, prefix cache/inputs {}) > {} available host RAM",
                 format_gib(total_host_required),
                 format_gib(total_fixed_mapped_host),
-                format_gib(engram_plan.total_bytes),
+                format_gib(engram_host_committed),
                 format_gib(offload_plan.host_future),
                 format_gib(host_ram.free),
             ),
@@ -4425,5 +4449,76 @@ mod tests {
             assert_eq!(rank.engram.weight_bytes, expected_shard_weight);
             assert_eq!(rank.engram.scale_bytes, expected_shard_scale);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn assess_host_feasibility_accounts_for_auto_sized_disk_engram_cache() {
+        // 188 GiB weights + ~23.5 GiB scales on a discrete Linux host.
+        let mut cap = qwen38_resident(0);
+        cap.engram.has_tables = true;
+        cap.engram.has_scale_planes = true;
+        cap.engram.shared_weight_bytes = 188 * GIB;
+        cap.engram.shared_scale_bytes = 23 * GIB;
+        cap.engram.shared_staging_bytes = 8 * MIB;
+        cap.engram.shared_prefetch_queue_bytes = 64 * MIB;
+        let selected: Vec<&RankMemoryProfile> = cap.ranks.iter().collect();
+
+        // At 128 GiB free host RAM with default disk options, `plan_engram_for_ranks_with_host`
+        // must scale the disk row cache above the 4 GiB baseline (matching startup `model.rs`).
+        let auto_plan = cap
+            .plan_engram_for_ranks_with_host(
+                &selected,
+                0,
+                false,
+                Some(128 * GIB),
+                &LoadOptions::default(),
+            )
+            .unwrap();
+        let baseline_plan = cap
+            .plan_engram_for_ranks(&selected, false, &LoadOptions::default())
+            .unwrap();
+        assert!(!auto_plan.auto_mapped_weights);
+        assert!(
+            auto_plan.cache_bytes > baseline_plan.cache_bytes,
+            "expected auto-sized disk cache ({}) > 4 GiB baseline ({})",
+            auto_plan.cache_bytes,
+            baseline_plan.cache_bytes
+        );
+
+        // Explicit `--prefix-cache-memory 90G` shrinks the auto-sized cache back to 4 GiB.
+        let tight_prefix = LoadOptions {
+            prefix_cache: crate::offload::PrefixCacheOffload {
+                memory_bytes: Some(90 * GIB),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tight_plan = cap
+            .plan_engram_for_ranks_with_host(&selected, 0, false, Some(128 * GIB), &tight_prefix)
+            .unwrap();
+        assert_eq!(tight_plan.cache_bytes, 4 * GIB);
+
+        // At 128 GiB RAM with 104 GiB fixed mapped host + 23 GiB scales + >= 4 GiB cache
+        // -> total > 128 GiB -> Infeasible(Host).
+        cap.ranks[0].fixed_mapped_host_bytes = 104 * GIB;
+        let infeasible = cap
+            .check_feasibility(
+                &[discrete_gpu(94, 96)],
+                ram(128 * GIB, 128 * GIB),
+                None,
+                &LoadOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                infeasible,
+                Feasibility::Infeasible {
+                    scope: InfeasibilityScope::Host,
+                    ..
+                }
+            ),
+            "expected Host infeasibility, got {infeasible:?}"
+        );
     }
 }

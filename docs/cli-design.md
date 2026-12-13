@@ -230,9 +230,13 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   disk|ram` defaults to `disk`. `--embedding-table-workers 1|2|4|8` (disk-only;
   default `4` Windows, `1` elsewhere) shares 128 I/O slots and 8 MiB staging
   per table (overlapping worker counters must not be subtracted from elapsed
-  gather time). `--embedding-table-cache-size` defaults to `4 GiB` discrete /
-  `1 GiB` unified memory (`0` disables; shared across tables and local ranks;
-  committed before KV sizing). `--embedding-table-resident-scales` /
+  gather time). `--embedding-table-cache-size` auto-scales from free host RAM
+  up to `64 GiB` on discrete-GPU Linux hosts without `--memory-limit` (capped
+  by table size while preserving a `max(available/4, 32 GiB)` host reserve),
+  falling back to `4 GiB` on other discrete GPUs or `--memory-limit` boots
+  (pass `--embedding-table-cache-size 4G` to force the fixed baseline) and
+  `1 GiB` on unified memory (`0` disables; shared across tables and local
+  ranks; committed before KV sizing). `--embedding-table-resident-scales` /
   `--no-embedding-table-resident-scales` defaults on discrete / off unified for
   tables with a scale plane (explicit enable fails without scale planes;
   additive to row cache; `flare_engram_resident_scale_bytes`). Advisory
