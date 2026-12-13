@@ -99,6 +99,21 @@ fn cubic(x: f64) -> f64 {
     }
 }
 
+fn axis_fits_i32(spans: &[(usize, usize, usize)], weights: &[i32], precision: u32) -> bool {
+    precision >= 1 && {
+        let round = 1u64 << (precision - 1);
+        spans.iter().all(|&(_, w_off, count)| {
+            let abs_sum = weights[w_off..w_off + count]
+                .iter()
+                .fold(0u64, |acc, &w| acc.saturating_add(u64::from(w.unsigned_abs())));
+            abs_sum
+                .checked_mul(255)
+                .and_then(|v| v.checked_add(round))
+                .is_some_and(|bound| bound <= i32::MAX as u64)
+        })
+    }
+}
+
 fn axis(input: usize, output: usize, pillow: bool, linear: bool) -> Axis {
     let scale = input as f64 / output as f64;
     let support = (if linear { 1.0 } else { 2.0 }) * scale.max(1.0);
@@ -155,18 +170,7 @@ fn axis(input: usize, output: usize, pillow: bool, linear: bool) -> Axis {
             }
         })
         .collect();
-    let fits_i32 = precision >= 1 && {
-        let round = 1u64 << (precision - 1);
-        spans.iter().all(|&(_, w_off, count)| {
-            let abs_sum = weights[w_off..w_off + count]
-                .iter()
-                .fold(0u64, |acc, &w| acc.saturating_add(u64::from(w.unsigned_abs())));
-            abs_sum
-                .checked_mul(255)
-                .and_then(|v| v.checked_add(round))
-                .is_some_and(|bound| bound <= i32::MAX as u64)
-        })
-    };
+    let fits_i32 = axis_fits_i32(&spans, &weights, precision);
     Axis {
         spans,
         weights,
@@ -288,69 +292,68 @@ fn vertical_row_i64(
     }
 }
 
-fn resample(input: &RgbImage, width: usize, height: usize, pillow: bool, linear: bool) -> Vec<u8> {
-    let horizontal = if width == input.width {
-        None
-    } else {
-        let axis = axis(input.width, width, pillow, linear);
-        let src_row_bytes = input.width * 3;
-        let dst_row_bytes = width * 3;
-        let mut pixels = vec![0u8; input.height * dst_row_bytes];
-        let parallel = input.height.saturating_mul(width) >= PARALLEL_RESAMPLE_MIN_PIXELS
-            && input.height >= PARALLEL_RESAMPLE_BAND_ROWS * 2
-            && rayon::current_num_threads() > 1;
-        if parallel {
-            let src_band = PARALLEL_RESAMPLE_BAND_ROWS * src_row_bytes;
-            let dst_band = PARALLEL_RESAMPLE_BAND_ROWS * dst_row_bytes;
-            input
-                .pixels
-                .par_chunks(src_band)
-                .zip(pixels.par_chunks_mut(dst_band))
-                .for_each(|(src_rows, dst_rows)| {
-                    if axis.fits_i32 {
-                        for (src_row, dst_row) in src_rows
-                            .chunks_exact(src_row_bytes)
-                            .zip(dst_rows.chunks_exact_mut(dst_row_bytes))
-                        {
-                            horizontal_row_i32(src_row, dst_row, &axis);
-                        }
-                    } else {
-                        for (src_row, dst_row) in src_rows
-                            .chunks_exact(src_row_bytes)
-                            .zip(dst_rows.chunks_exact_mut(dst_row_bytes))
-                        {
-                            horizontal_row_i64(src_row, dst_row, &axis);
-                        }
-                    }
-                });
-        } else if axis.fits_i32 {
-            for (src_row, dst_row) in input
-                .pixels
-                .chunks_exact(src_row_bytes)
-                .zip(pixels.chunks_exact_mut(dst_row_bytes))
-            {
-                horizontal_row_i32(src_row, dst_row, &axis);
-            }
-        } else {
-            for (src_row, dst_row) in input
-                .pixels
-                .chunks_exact(src_row_bytes)
-                .zip(pixels.chunks_exact_mut(dst_row_bytes))
-            {
-                horizontal_row_i64(src_row, dst_row, &axis);
-            }
-        }
-        Some(pixels)
-    };
-    if height == input.height {
-        return horizontal.unwrap_or_else(|| input.pixels.clone());
-    }
-    let source = horizontal.as_deref().unwrap_or(&input.pixels);
-    let axis = axis(input.height, height, pillow, linear);
-    let row_bytes = width * 3;
-    let mut pixels = vec![0u8; height * row_bytes];
-    let parallel = height.saturating_mul(width) >= PARALLEL_RESAMPLE_MIN_PIXELS
+fn resample_horizontal(
+    source: &[u8],
+    src_width: usize,
+    height: usize,
+    dst_width: usize,
+    axis: &Axis,
+) -> Vec<u8> {
+    let src_row_bytes = src_width * 3;
+    let dst_row_bytes = dst_width * 3;
+    let mut pixels = vec![0u8; height * dst_row_bytes];
+    let parallel = height.saturating_mul(dst_width) >= PARALLEL_RESAMPLE_MIN_PIXELS
         && height >= PARALLEL_RESAMPLE_BAND_ROWS * 2
+        && rayon::current_num_threads() > 1;
+    if parallel {
+        let src_band = PARALLEL_RESAMPLE_BAND_ROWS * src_row_bytes;
+        let dst_band = PARALLEL_RESAMPLE_BAND_ROWS * dst_row_bytes;
+        source
+            .par_chunks(src_band)
+            .zip(pixels.par_chunks_mut(dst_band))
+            .for_each(|(src_rows, dst_rows)| {
+                if axis.fits_i32 {
+                    for (src_row, dst_row) in src_rows
+                        .chunks_exact(src_row_bytes)
+                        .zip(dst_rows.chunks_exact_mut(dst_row_bytes))
+                    {
+                        horizontal_row_i32(src_row, dst_row, axis);
+                    }
+                } else {
+                    for (src_row, dst_row) in src_rows
+                        .chunks_exact(src_row_bytes)
+                        .zip(dst_rows.chunks_exact_mut(dst_row_bytes))
+                    {
+                        horizontal_row_i64(src_row, dst_row, axis);
+                    }
+                }
+            });
+    } else if axis.fits_i32 {
+        for (src_row, dst_row) in source
+            .chunks_exact(src_row_bytes)
+            .zip(pixels.chunks_exact_mut(dst_row_bytes))
+        {
+            horizontal_row_i32(src_row, dst_row, axis);
+        }
+    } else {
+        for (src_row, dst_row) in source
+            .chunks_exact(src_row_bytes)
+            .zip(pixels.chunks_exact_mut(dst_row_bytes))
+        {
+            horizontal_row_i64(src_row, dst_row, axis);
+        }
+    }
+    pixels
+}
+
+/// Vertical separable pass over `source` (`width` pixels wide) into `dst_height` output rows.
+/// Each Rayon worker reuses one single-row scratch buffer (`width * 3` elements: ~20.5 KiB for
+/// `i32` at `width = 1708`), keeping peak transient memory bounded by `pool_threads * row_bytes * 4`.
+fn resample_vertical(source: &[u8], width: usize, dst_height: usize, axis: &Axis) -> Vec<u8> {
+    let row_bytes = width * 3;
+    let mut pixels = vec![0u8; dst_height * row_bytes];
+    let parallel = dst_height.saturating_mul(width) >= PARALLEL_RESAMPLE_MIN_PIXELS
+        && dst_height >= PARALLEL_RESAMPLE_BAND_ROWS * 2
         && rayon::current_num_threads() > 1;
     if parallel {
         let dst_band = PARALLEL_RESAMPLE_BAND_ROWS * row_bytes;
@@ -427,6 +430,27 @@ fn resample(input: &RgbImage, width: usize, height: usize, pillow: bool, linear:
         }
     }
     pixels
+}
+
+fn resample(input: &RgbImage, width: usize, height: usize, pillow: bool, linear: bool) -> Vec<u8> {
+    let horizontal = if width == input.width {
+        None
+    } else {
+        let axis = axis(input.width, width, pillow, linear);
+        Some(resample_horizontal(
+            &input.pixels,
+            input.width,
+            input.height,
+            width,
+            &axis,
+        ))
+    };
+    if height == input.height {
+        return horizontal.unwrap_or_else(|| input.pixels.clone());
+    }
+    let source = horizontal.as_deref().unwrap_or(&input.pixels);
+    let axis = axis(input.height, height, pillow, linear);
+    resample_vertical(source, width, height, &axis)
 }
 
 /// Float32 antialiased bicubic interpolation without integer rounding or clipping.
@@ -699,6 +723,51 @@ pub(super) mod tests {
                 &mut v64,
             );
             assert_eq!(v32, v64);
+        }
+    }
+
+    #[test]
+    fn i64_fallback_dispatch_matches_i32_for_serial_and_parallel_paths() {
+        // Confirm `axis_fits_i32` rejects a span whose `round + 255 * sum(|w|)` exceeds i32::MAX,
+        // and accepts a bounded span.
+        assert!(!axis_fits_i32(&[(0, 0, 2)], &[5_000_000, -5_000_000], 22));
+        assert!(!axis_fits_i32(&[(0, 0, 1)], &[1], 0));
+        assert!(axis_fits_i32(&[(0, 0, 2)], &[1 << 21, 1 << 21], 22));
+
+        // Cover both serial (< PARALLEL_RESAMPLE_MIN_PIXELS) and parallel (>= threshold)
+        // `fits_i32 == false` dispatch branches in `resample_horizontal` and `resample_vertical`.
+        for (sw, sh, dw, dh) in [(64, 48, 42, 28), (640, 480, 336, 252)] {
+            let img = pattern(sw, sh);
+            let h_i32 = axis(sw, dw, true, false);
+            assert!(h_i32.fits_i32);
+            let h_i64 = Axis {
+                spans: h_i32.spans.clone(),
+                weights: h_i32.weights.clone(),
+                precision: h_i32.precision,
+                fits_i32: false,
+            };
+            let h_fast = resample_horizontal(&img.pixels, sw, sh, dw, &h_i32);
+            let h_fallback = resample_horizontal(&img.pixels, sw, sh, dw, &h_i64);
+            assert_eq!(
+                h_fast, h_fallback,
+                "horizontal i64 fallback mismatch on {sw}x{sh} -> {dw}x{dh}"
+            );
+
+            let v_i32 = axis(sh, dh, true, false);
+            assert!(v_i32.fits_i32);
+            let v_i64 = Axis {
+                spans: v_i32.spans.clone(),
+                weights: v_i32.weights.clone(),
+                precision: v_i32.precision,
+                fits_i32: false,
+            };
+            let v_fast = resample_vertical(&h_fast, dw, dh, &v_i32);
+            let v_fallback = resample_vertical(&h_fallback, dw, dh, &v_i64);
+            assert_eq!(
+                v_fast, v_fallback,
+                "vertical i64 fallback mismatch on {sw}x{sh} -> {dw}x{dh}"
+            );
+            assert_eq!(v_fallback, reference_pillow(&img, dw, dh));
         }
     }
 }
