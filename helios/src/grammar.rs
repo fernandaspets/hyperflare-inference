@@ -32,11 +32,20 @@ const REQUEST_GRAMMAR_CACHE_CAP: usize = 256;
 const TEXT_GRAMMAR_CACHE_CAP: usize = 512;
 const VALIDATION_REGEX_CACHE_CAP: usize = 512;
 const MAX_CACHED_GRAMMAR_KEY_BYTES: usize = MAX_GRAMMAR_BYTES * 4;
-/// Sized to align with `REQUEST_GRAMMAR_CACHE_CAP = 256` (~150–180 KiB/entry for a 129k-vocab
-/// composite request template including initial mask buffer and compiled lexer DFA).
+/// Combined worst-case grammar-compiler cache ceiling across all three pools is
+/// `116 MiB` (`48 MiB` request + `64 MiB` text + `4 MiB` validation regex).
+///
+/// Sized to align with `REQUEST_GRAMMAR_CACHE_CAP = 256` on a 129,280-vocab
+/// tokenizer: `bench_grammar_request_cache_256_distinct_schemas_129k_vocab`
+/// measures `33.88 MiB` (`135.5 KiB/entry`) for 256 5-field JSON schemas (a
+/// `32 MiB` cap evicts 15 entries at `241/256`), leaving `~14 MiB` of
+/// headroom for larger composite `OutputEnvelope` + tool request templates
+/// (`~150–180 KiB/entry`, including the 16.2 KiB initial mask buffer, compiled
+/// lexer DFA, and post-`refresh_mask()` Earley step tables).
 const MAX_REQUEST_CACHE_BYTES: usize = 48 * 1024 * 1024;
-/// Sized to align with `TEXT_GRAMMAR_CACHE_CAP = 512` (~121–125 KiB/tool for a 129k-vocab
-/// strict-tool compiled `TokenParser` DFA) so multi-tenant toolsets do not prematurely thrash.
+/// Sized to align with `TEXT_GRAMMAR_CACHE_CAP = 512` (measured `58.28 MiB`, `116.6 KiB/tool`
+/// on 129,280-vocab strict-tool schemas in `bench_grammar_text_cache_512_distinct_tools_129k_vocab`)
+/// so multi-tenant toolsets do not prematurely thrash.
 const MAX_TEXT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_VALIDATION_REGEX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum estimated heap footprint for a compiled `llguidance` `Matcher` (Earley tables +
@@ -72,98 +81,114 @@ struct CanonicalSchema<'a> {
     depth: usize,
 }
 
+#[inline]
+fn serialize_canonical_schema_entry<M: serde::ser::SerializeMap>(
+    map: &mut M,
+    key: &str,
+    val: &Value,
+    depth: usize,
+) -> std::result::Result<(), M::Error> {
+    match key {
+        "additionalProperties"
+        | "additionalItems"
+        | "contains"
+        | "propertyNames"
+        | "not"
+        | "if"
+        | "then"
+        | "else"
+        | "unevaluatedProperties"
+        | "unevaluatedItems"
+        | "contentSchema" => map.serialize_entry(
+            key,
+            &CanonicalSchema {
+                value: val,
+                depth: depth + 1,
+            },
+        ),
+        "items" => match val {
+            Value::Object(_) => map.serialize_entry(
+                key,
+                &CanonicalSchema {
+                    value: val,
+                    depth: depth + 1,
+                },
+            ),
+            Value::Array(arr) => map.serialize_entry(
+                key,
+                &CanonicalSchemaSeq {
+                    items: arr,
+                    depth: depth + 1,
+                },
+            ),
+            _ => map.serialize_entry(key, val),
+        },
+        "prefixItems" | "allOf" | "anyOf" | "oneOf" => match val {
+            Value::Array(arr) => map.serialize_entry(
+                key,
+                &CanonicalSchemaSeq {
+                    items: arr,
+                    depth: depth + 1,
+                },
+            ),
+            _ => map.serialize_entry(key, val),
+        },
+        // `llguidance` compiles `properties` and `patternProperties` through an `IndexMap`
+        // and enforces property emission order; preserve their exact key order while
+        // canonicalizing each property's child schema.
+        "properties"
+        | "patternProperties"
+        | "dependentSchemas"
+        | "$defs"
+        | "definitions" => match val {
+            Value::Object(child_map) => map.serialize_entry(
+                key,
+                &CanonicalSchemaMap {
+                    entries: child_map,
+                    depth: depth + 1,
+                },
+            ),
+            _ => map.serialize_entry(key, val),
+        },
+        _ => map.serialize_entry(key, val),
+    }
+}
+
 impl serde::Serialize for CanonicalSchema<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
+        const INLINE_SORT_KEYS: usize = 16;
         if self.depth > MAX_SCHEMA_DEPTH * 2 {
             return self.value.serialize(serializer);
         }
         let Value::Object(obj) = self.value else {
             return self.value.serialize(serializer);
         };
-        let has_applicator = ORDER_SENSITIVE_SCHEMA_APPLICATORS
-            .iter()
-            .any(|k| obj.contains_key(*k));
-        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-        if !has_applicator {
-            keys.sort_unstable();
-        }
-        let mut map = serializer.serialize_map(Some(obj.len()))?;
-        for key in keys {
-            let val = &obj[key];
-            match key {
-                "additionalProperties"
-                | "additionalItems"
-                | "contains"
-                | "propertyNames"
-                | "not"
-                | "if"
-                | "then"
-                | "else"
-                | "unevaluatedProperties"
-                | "unevaluatedItems"
-                | "contentSchema" => {
-                    map.serialize_entry(
-                        key,
-                        &CanonicalSchema {
-                            value: val,
-                            depth: self.depth + 1,
-                        },
-                    )?;
-                }
-                "items" => match val {
-                    Value::Object(_) => {
-                        map.serialize_entry(
-                            key,
-                            &CanonicalSchema {
-                                value: val,
-                                depth: self.depth + 1,
-                            },
-                        )?;
-                    }
-                    Value::Array(arr) => {
-                        map.serialize_entry(
-                            key,
-                            &CanonicalSchemaSeq {
-                                items: arr,
-                                depth: self.depth + 1,
-                            },
-                        )?;
-                    }
-                    _ => map.serialize_entry(key, val)?,
-                },
-                "prefixItems" | "allOf" | "anyOf" | "oneOf" => match val {
-                    Value::Array(arr) => {
-                        map.serialize_entry(
-                            key,
-                            &CanonicalSchemaSeq {
-                                items: arr,
-                                depth: self.depth + 1,
-                            },
-                        )?;
-                    }
-                    _ => map.serialize_entry(key, val)?,
-                },
-                // `llguidance` compiles `properties` and `patternProperties` through an `IndexMap`
-                // and enforces property emission order; preserve their exact key order while
-                // canonicalizing each property's child schema.
-                "properties"
-                | "patternProperties"
-                | "dependentSchemas"
-                | "$defs"
-                | "definitions" => match val {
-                    Value::Object(child_map) => {
-                        map.serialize_entry(
-                            key,
-                            &CanonicalSchemaMap {
-                                entries: child_map,
-                                depth: self.depth + 1,
-                            },
-                        )?;
-                    }
-                    _ => map.serialize_entry(key, val)?,
-                },
-                _ => map.serialize_entry(key, val)?,
+        let len = obj.len();
+        let has_applicator = len > 1
+            && ORDER_SENSITIVE_SCHEMA_APPLICATORS
+                .iter()
+                .any(|k| obj.contains_key(*k));
+        let mut map = serializer.serialize_map(Some(len))?;
+        if has_applicator || len <= 1 {
+            for (key, val) in obj {
+                serialize_canonical_schema_entry(&mut map, key.as_str(), val, self.depth)?;
+            }
+        } else if len <= INLINE_SORT_KEYS {
+            let mut entries: [(&str, &Value); INLINE_SORT_KEYS] = [("", &Value::Null); INLINE_SORT_KEYS];
+            for (slot, (k, v)) in entries.iter_mut().zip(obj.iter()) {
+                *slot = (k.as_str(), v);
+            }
+            entries[..len].sort_unstable_by_key(|(k, _)| *k);
+            for &(key, val) in &entries[..len] {
+                serialize_canonical_schema_entry(&mut map, key, val, self.depth)?;
+            }
+        } else {
+            let mut entries: Vec<(&str, &Value)> =
+                obj.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            for (key, val) in entries {
+                serialize_canonical_schema_entry(&mut map, key, val, self.depth)?;
             }
         }
         map.end()
@@ -332,12 +357,14 @@ impl GrammarCacheKey {
     }
 
     fn from_grammar(grammar: &TopLevelGrammar) -> Option<Self> {
-        let bytes = serde_json::to_vec(&CanonicalTopLevelGrammar(grammar)).ok()?;
+        let mut bytes = Vec::with_capacity(512);
+        serde_json::to_writer(&mut bytes, &CanonicalTopLevelGrammar(grammar)).ok()?;
         Self::from_bytes(bytes)
     }
 
     fn from_json_schema(schema: &Value) -> Option<Self> {
-        let bytes = serde_json::to_vec(&CanonicalSingleJsonSchema(schema)).ok()?;
+        let mut bytes = Vec::with_capacity(512);
+        serde_json::to_writer(&mut bytes, &CanonicalSingleJsonSchema(schema)).ok()?;
         Self::from_bytes(bytes)
     }
 }
@@ -1506,6 +1533,9 @@ impl GrammarCompiler {
             stopped: false,
             mask_dirty: false,
             error: None,
+            speculative_cache: None,
+            #[cfg(test)]
+            speculative_cache_hits: 0,
         };
         request.refresh_mask()?;
         let value_bytes = estimate_request_grammar_bytes(&request, compiled_parser_bytes);
@@ -1600,6 +1630,75 @@ impl TextGrammar {
     }
 }
 
+/// Reusable per-lane lookahead cache populated during `fill_packed_masks_active` so
+/// subsequent single-threaded `RequestGrammar::advance(token)` commits on accepted
+/// speculative drafts reuse the exact post-draft vocabulary bitmask and `is_accepting()`
+/// state instead of repeating `llguidance`'s full-vocabulary trie walk.
+struct SpeculativeMaskCache {
+    tokens: Vec<u32>,
+    cursor: usize,
+    accepting: Vec<bool>,
+    masks: Vec<i32>,
+    mask_words: usize,
+}
+
+impl SpeculativeMaskCache {
+    fn new() -> Self {
+        Self {
+            tokens: Vec::new(),
+            cursor: 0,
+            accepting: Vec::new(),
+            masks: Vec::new(),
+            mask_words: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.tokens.clear();
+        self.cursor = 0;
+        self.accepting.clear();
+        self.masks.clear();
+    }
+
+    fn reset_for(&mut self, max_drafts: usize, mask_words: usize) {
+        self.clear();
+        self.mask_words = mask_words;
+        self.tokens.reserve(max_drafts);
+        self.accepting.reserve(max_drafts);
+        self.masks.reserve(max_drafts.saturating_mul(mask_words));
+    }
+
+    #[inline]
+    fn push(&mut self, token: u32, accepting: bool, mask: &[i32]) {
+        debug_assert_eq!(mask.len(), self.mask_words);
+        self.tokens.push(token);
+        self.accepting.push(accepting);
+        self.masks.extend_from_slice(mask);
+    }
+
+    #[inline]
+    fn take_hit(&mut self, token: u32, mask_out: &mut [i32]) -> Option<bool> {
+        if self.cursor < self.tokens.len()
+            && self.tokens[self.cursor] == token
+            && self.mask_words == mask_out.len()
+        {
+            let idx = self.cursor;
+            let start = idx * self.mask_words;
+            mask_out.copy_from_slice(&self.masks[start..start + self.mask_words]);
+            let accepting = self.accepting[idx];
+            self.cursor += 1;
+            if self.cursor == self.tokens.len() {
+                self.clear();
+            }
+            Some(accepting)
+        } else {
+            self.clear();
+            None
+        }
+    }
+}
+
 /// Per-generation parser. Advance once per sampled completion before uploading
 /// the following mask; prompt tokens and consumed pending tokens do not advance it.
 pub struct RequestGrammar {
@@ -1612,9 +1711,19 @@ pub struct RequestGrammar {
     /// True after `try_advance_unmasked` consumed a token without recomputing `mask`.
     mask_dirty: bool,
     error: Option<Error>,
+    speculative_cache: Option<Box<SpeculativeMaskCache>>,
+    #[cfg(test)]
+    speculative_cache_hits: usize,
 }
 
 impl RequestGrammar {
+    #[inline]
+    fn clear_speculative_cache(&mut self) {
+        if let Some(cache) = self.speculative_cache.as_mut() {
+            cache.clear();
+        }
+    }
+
     /// Creates an independent clone of this grammar parser and its current mask state.
     pub fn deep_clone(&self) -> Self {
         Self {
@@ -1626,6 +1735,9 @@ impl RequestGrammar {
             stopped: self.stopped,
             mask_dirty: self.mask_dirty,
             error: self.error.clone(),
+            speculative_cache: None,
+            #[cfg(test)]
+            speculative_cache_hits: 0,
         }
     }
 
@@ -1736,6 +1848,7 @@ impl RequestGrammar {
         if self.mask_dirty {
             self.sync_mask()?;
         }
+        self.clear_speculative_cache();
         let mask_words = self.mask.len();
         out[..mask_words].copy_from_slice(&self.mask);
         out[mask_words..words].fill(0);
@@ -1758,6 +1871,10 @@ impl RequestGrammar {
         }
 
         let mut probe = self.matcher.deep_clone();
+        let cache = self
+            .speculative_cache
+            .get_or_insert_with(|| Box::new(SpeculativeMaskCache::new()));
+        cache.reset_for(max_drafts, mask_words);
         let mut valid_positions = 1usize;
         let tail_bits = self.tokenizer_vocab % 32;
         let tail_mask = if tail_bits != 0 {
@@ -1787,6 +1904,9 @@ impl RequestGrammar {
             if probe.consume_token(token).is_err() || !probe.stop_reason().is_ok() {
                 break;
             }
+            let Ok(accepting) = probe.is_accepting() else {
+                break;
+            };
             let Ok(allowed) = probe.compute_mask_or_eos() else {
                 break;
             };
@@ -1803,6 +1923,7 @@ impl RequestGrammar {
             if !dst[..mask_words].iter().any(|&w| w != 0) {
                 break;
             }
+            cache.push(token, accepting, &dst[..mask_words]);
             valid_positions = step + 2;
         }
         Ok(valid_positions)
@@ -1816,6 +1937,7 @@ impl RequestGrammar {
         if !self.mask_dirty || self.stopped {
             return Ok(());
         }
+        self.clear_speculative_cache();
         self.mask_dirty = false;
         self.refresh_mask()
     }
@@ -1847,6 +1969,7 @@ impl RequestGrammar {
             self.accepting = true;
             self.mask.fill(0);
             self.mask_dirty = false;
+            self.speculative_cache = None;
             return Ok(true);
         }
         let consumed = match self.matcher.try_consume_tokens(&[token]) {
@@ -1861,6 +1984,7 @@ impl RequestGrammar {
         if consumed == 0 {
             return Ok(false);
         }
+        self.clear_speculative_cache();
         if !self.matcher.stop_reason().is_ok() {
             return self.fail(Error::admission(
                 AdmissionError::Grammar,
@@ -1909,6 +2033,7 @@ impl RequestGrammar {
             self.stopped = true;
             self.mask.fill(0);
             self.mask_dirty = false;
+            self.speculative_cache = None;
             return Ok(());
         }
         if let Err(error) = self.matcher.consume_token(token) {
@@ -1916,6 +2041,23 @@ impl RequestGrammar {
                 format!("grammar advancement failed: {error:#}"),
                 error.into_boxed_dyn_error(),
             ))));
+        }
+        if !self.matcher.stop_reason().is_ok() {
+            return self.fail(Error::admission(
+                AdmissionError::Grammar,
+                format!("grammar stopped with {:?}", self.matcher.stop_reason()),
+            ));
+        }
+        if let Some(cache) = self.speculative_cache.as_mut()
+            && let Some(accepting) = cache.take_hit(token, &mut self.mask)
+        {
+            self.accepting = accepting;
+            self.mask_dirty = false;
+            #[cfg(test)]
+            {
+                self.speculative_cache_hits += 1;
+            }
+            return Ok(());
         }
         self.refresh_mask()
     }
@@ -1971,6 +2113,7 @@ impl RequestGrammar {
         self.mask.fill(0);
         self.accepting = false;
         self.mask_dirty = false;
+        self.speculative_cache = None;
         self.error = Some(error.clone());
         Err(error)
     }
@@ -1982,6 +2125,19 @@ fn validate_schema_nodes(
     depth: usize,
     nodes: &mut usize,
 ) -> Result<()> {
+    let mut path_buf = String::with_capacity(path.len() + 64);
+    path_buf.push_str(path);
+    validate_schema_nodes_inner(schema, &mut path_buf, depth, nodes)
+}
+
+fn validate_schema_nodes_inner(
+    schema: &Value,
+    path: &mut String,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<()> {
+    use std::fmt::Write as _;
+
     *nodes += 1;
     if depth > MAX_SCHEMA_DEPTH || *nodes > MAX_SCHEMA_NODES {
         return Err(Error::admission(
@@ -1998,8 +2154,11 @@ fn validate_schema_nodes(
             format!("schema {path} must be an object or boolean"),
         )
     })?;
+    let base_len = path.len();
     for (key, value) in object {
-        let child = format!("{path}/{key}");
+        path.push('/');
+        path.push_str(key);
+        let child_len = path.len();
         match key.as_str() {
             "$ref" => {
                 if !value
@@ -2008,7 +2167,7 @@ fn validate_schema_nodes(
                 {
                     return Err(Error::admission(
                         AdmissionError::Grammar,
-                        format!("schema {child} must reference the same document"),
+                        format!("schema {path} must reference the same document"),
                     ));
                 }
             }
@@ -2016,31 +2175,38 @@ fn validate_schema_nodes(
                 let entries = value.as_object().ok_or_else(|| {
                     Error::admission(
                         AdmissionError::Grammar,
-                        format!("schema {child} must be an object"),
+                        format!("schema {path} must be an object"),
                     )
                 })?;
                 for (name, nested) in entries {
-                    validate_schema_nodes(nested, &format!("{child}/{name}"), depth + 1, nodes)?;
+                    path.push('/');
+                    path.push_str(name);
+                    validate_schema_nodes_inner(nested, path, depth + 1, nodes)?;
+                    path.truncate(child_len);
                 }
             }
             "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
                 let entries = value.as_array().ok_or_else(|| {
                     Error::admission(
                         AdmissionError::Grammar,
-                        format!("schema {child} must be an array"),
+                        format!("schema {path} must be an array"),
                     )
                 })?;
                 for (index, nested) in entries.iter().enumerate() {
-                    validate_schema_nodes(nested, &format!("{child}/{index}"), depth + 1, nodes)?;
+                    let _ = write!(path, "/{index}");
+                    validate_schema_nodes_inner(nested, path, depth + 1, nodes)?;
+                    path.truncate(child_len);
                 }
             }
             "items" if value.is_array() => {
                 for (index, nested) in value.as_array().unwrap().iter().enumerate() {
-                    validate_schema_nodes(nested, &format!("{child}/{index}"), depth + 1, nodes)?;
+                    let _ = write!(path, "/{index}");
+                    validate_schema_nodes_inner(nested, path, depth + 1, nodes)?;
+                    path.truncate(child_len);
                 }
             }
             "items" | "additionalItems" | "additionalProperties" => {
-                validate_schema_nodes(value, &child, depth + 1, nodes)?;
+                validate_schema_nodes_inner(value, path, depth + 1, nodes)?;
             }
             "$anchor" | "$schema" | "$id" | "id" | "$comment" | "title" | "description"
             | "default" | "readOnly" | "writeOnly" | "examples" | "contentMediaType"
@@ -2051,10 +2217,11 @@ fn validate_schema_nodes(
             _ => {
                 return Err(Error::admission(
                     AdmissionError::Grammar,
-                    format!("unsupported JSON-schema keyword {child}"),
+                    format!("unsupported JSON-schema keyword {path}"),
                 ));
             }
         }
+        path.truncate(base_len);
     }
     Ok(())
 }
@@ -3950,7 +4117,8 @@ pub(crate) mod tests {
         assert_eq!(stats.request.hits, 1);
 
         // 2. Independently compile both schemas uncached through `llguidance` and assert
-        //    bit-identical initial masks and identical token-by-token acceptance/rejection.
+        //    bit-identical masks and acceptance/rejection at EVERY single token step across
+        //    both independently compiled grammars (without going through the shared cache).
         let uncached_a = compiler
             .compile_uncached(TopLevelGrammar::from_json_schema(schema_a.clone()))
             .unwrap();
@@ -3968,22 +4136,48 @@ pub(crate) mod tests {
             (r#"{"path":"src/main.rs","limit":25,"extra":1}"#, false),
             (r#"{"limit":25,"path":"src/main.rs"}"#, false),
         ] {
+            let mut a = uncached_a.deep_clone();
+            let mut b = uncached_b.deep_clone();
+            let mut a_ok = true;
+            let mut b_ok = true;
+            for (step, &byte) in payload.as_bytes().iter().enumerate() {
+                assert_eq!(
+                    a.mask(),
+                    b.mask(),
+                    "independent masks diverged before byte {step} of {payload}"
+                );
+                assert_eq!(a.is_accepting(), b.is_accepting());
+                let ra = a.advance(u32::from(byte)).is_ok();
+                let rb = b.advance(u32::from(byte)).is_ok();
+                assert_eq!(ra, rb, "independent advance diverged at byte {step} of {payload}");
+                if !ra {
+                    a_ok = false;
+                    b_ok = false;
+                    break;
+                }
+            }
+            if a_ok {
+                assert_eq!(a.mask(), b.mask(), "independent post-payload masks diverged for {payload}");
+                assert_eq!(a.is_accepting(), b.is_accepting());
+                a_ok = a.advance(256).is_ok();
+                b_ok = b.advance(256).is_ok();
+            }
+            assert_eq!(a_ok, expected, "uncached_a mismatch on {payload}");
+            assert_eq!(b_ok, expected, "uncached_b mismatch on {payload}");
             assert_eq!(
                 accepts(&compiler, &schema_a, payload, 256),
                 expected,
-                "schema_a mismatch on {payload}"
+                "cached schema_a mismatch on {payload}"
             );
             assert_eq!(
                 accepts(&compiler, &schema_b, payload, 256),
                 expected,
-                "schema_b mismatch on {payload}"
+                "cached schema_b mismatch on {payload}"
             );
         }
     }
 
-    #[test]
-    #[ignore = "CPU release measurement of 512 distinct strict-tool schemas on 129,280-vocab tokenizer (32 MiB vs 64 MiB)"]
-    fn bench_grammar_text_cache_512_distinct_tools_129k_vocab() {
+    fn synthetic_129k_tokenizer() -> Tokenizer {
         let mut vocab = serde_json::Map::with_capacity(129_278);
         let mut extra = 256u32;
         for byte in 0..=255_u32 {
@@ -4011,7 +4205,13 @@ pub(crate) mod tests {
             "decoder": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
             "model": {"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"vocab":vocab,"merges":[]}
         });
-        let tokenizer = Tokenizer::from_bytes(tok_json.to_string()).unwrap();
+        Tokenizer::from_bytes(tok_json.to_string()).unwrap()
+    }
+
+    #[test]
+    #[ignore = "CPU release measurement of 512 distinct strict-tool schemas on 129,280-vocab tokenizer (32 MiB vs 64 MiB)"]
+    fn bench_grammar_text_cache_512_distinct_tools_129k_vocab() {
+        let tokenizer = synthetic_129k_tokenizer();
         let compiler = GrammarCompiler::new(&tokenizer, 129_280, &[129_278, 129_279], &[]).unwrap();
 
         // Populate 512 distinct strict-tool schemas matching the 129k-vocab coding-agent profile,
@@ -4300,6 +4500,782 @@ pub(crate) mod tests {
         assert!(cold_sf_ms < cold_uncached_ms);
         assert!(cached_ms < uncached_ms);
     }
+    #[test]
+    fn speculative_mask_cache_advance_matches_uncached_reference_across_waves_and_edge_cases() {
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tokenizer, 258, &[256, 257], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1, "maxLength": 64},
+                "mode": {"enum": ["read", "edit", "search"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 999},
+                "ok": {"type": "boolean"}
+            },
+            "required": ["path", "mode", "limit", "ok"],
+            "additionalProperties": false
+        });
+        let payload = br#"{"path":"crates/helios/src/grammar.rs","mode":"edit","limit":420,"ok":true}"#;
+        let tokens: Vec<u32> = payload.iter().map(|&b| u32::from(b)).collect();
+
+        // Multi-wave differential test: vary accepted draft count (0..=5), include bonus
+        // divergence, full-draft acceptance, EOS finish, and deep_clone mid-stream.
+        let mut cached = compiler.compile_json_schema(&schema).unwrap();
+        let mut reference = compiler.compile_json_schema(&schema).unwrap();
+        let words = cached.mask().len();
+        let width = 6usize;
+        let mut out = vec![0i32; width * words];
+        let mut pos = 0usize;
+        let mut wave = 0usize;
+
+        while pos < tokens.len() {
+            let max_drafts = 5usize;
+            let accept_count = match wave % 5 {
+                0 => 4, // 4 accepted drafts + 1 divergent bonus
+                1 => 5, // all 5 drafts accepted + 1 bonus
+                2 => 0, // immediate divergence on draft 0
+                3 => 2, // partial acceptance + wrong draft at slot 2
+                _ => 3,
+            }
+            .min(tokens.len() - pos);
+
+            let mut drafts = Vec::with_capacity(max_drafts);
+            for j in 0..max_drafts {
+                if j < accept_count {
+                    drafts.push(tokens[pos + j] as i32);
+                } else if j == accept_count && pos + j < tokens.len() {
+                    // Offer a different token (possibly allowed or disallowed) to force bonus divergence.
+                    let alt = if tokens[pos + j] == u32::from(b' ') {
+                        u32::from(b'!')
+                    } else {
+                        u32::from(b' ')
+                    };
+                    drafts.push(alt as i32);
+                } else {
+                    drafts.push(256); // EOS tail
+                }
+            }
+            out.fill(-1);
+            let valid = cached
+                .fill_packed_masks_active(&drafts, width, width, words, &mut out)
+                .unwrap();
+            assert!(valid >= 1);
+
+            // Commit `accept_count` matched drafts + 1 bonus token (if remaining).
+            let commit_len = (accept_count + 1).min(tokens.len() - pos);
+            for k in 0..commit_len {
+                let tok = tokens[pos + k];
+                cached.advance(tok).unwrap();
+                reference.advance(tok).unwrap();
+                assert_eq!(
+                    cached.mask(),
+                    reference.mask(),
+                    "mask diverged at wave={wave} pos={} k={k}",
+                    pos + k
+                );
+                assert_eq!(
+                    cached.is_accepting(),
+                    reference.is_accepting(),
+                    "accepting diverged at wave={wave} pos={} k={k}",
+                    pos + k
+                );
+                assert_eq!(cached.is_stopped(), reference.is_stopped());
+            }
+
+            // Verify `deep_clone` stays uncoupled and bit-identical even if a cache is populated.
+            if wave == 2 {
+                let mut cloned = cached.deep_clone();
+                assert_eq!(cloned.mask(), reference.mask());
+                assert!(cloned.speculative_cache.is_none());
+                assert_eq!(cloned.speculative_cache_hits, 0);
+                if pos + commit_len < tokens.len() {
+                    let next_tok = tokens[pos + commit_len];
+                    let mut ref_clone = reference.deep_clone();
+                    cloned.advance(next_tok).unwrap();
+                    ref_clone.advance(next_tok).unwrap();
+                    assert_eq!(cloned.mask(), ref_clone.mask());
+                }
+            }
+            pos += commit_len;
+            wave += 1;
+        }
+        assert!(
+            cached.speculative_cache_hits >= 25,
+            "expected speculative cache hits across accepted drafts, got {}",
+            cached.speculative_cache_hits
+        );
+        assert!(cached.is_accepting());
+        assert!(reference.is_accepting());
+        cached.advance(256).unwrap();
+        reference.advance(256).unwrap();
+        assert!(cached.is_stopped());
+        assert!(cached.speculative_cache.is_none());
+        assert_eq!(cached.mask(), reference.mask());
+
+        // Verify `try_advance_unmasked` + `sync_mask` invalidates any populated cache cleanly.
+        let mut unmasked = compiler.compile_json_schema(&schema).unwrap();
+        let mut unmasked_ref = compiler.compile_json_schema(&schema).unwrap();
+        let drafts: Vec<i32> = tokens[..5].iter().map(|&t| t as i32).collect();
+        let _ = unmasked
+            .fill_packed_masks_active(&drafts, width, width, words, &mut out)
+            .unwrap();
+        assert!(unmasked.try_advance_unmasked(tokens[0]).unwrap());
+        assert!(unmasked_ref.try_advance_unmasked(tokens[0]).unwrap());
+        unmasked.sync_mask().unwrap();
+        unmasked_ref.sync_mask().unwrap();
+        assert_eq!(unmasked.mask(), unmasked_ref.mask());
+        unmasked.advance(tokens[1]).unwrap();
+        unmasked_ref.advance(tokens[1]).unwrap();
+        assert_eq!(unmasked.mask(), unmasked_ref.mask());
+        assert_eq!(unmasked.speculative_cache_hits, 0);
+
+        // Verify forbidden token clears cache and enters identical error state.
+        let mut bad = compiler.compile_json_schema(&schema).unwrap();
+        let _ = bad
+            .fill_packed_masks_active(&drafts, width, width, words, &mut out)
+            .unwrap();
+        assert!(bad.advance(u32::from(b'Z')).is_err());
+        assert!(bad.speculative_cache.is_none());
+    }
+
+    #[test]
+    fn canonical_schema_and_validate_schema_nodes_match_legacy_reference_and_errors() {
+        // Legacy Vec<&str> CanonicalSchema serializer for exact byte-for-byte parity.
+        struct LegacyCanonical<'a>(&'a Value, usize);
+        impl serde::Serialize for LegacyCanonical<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::{SerializeMap, SerializeSeq};
+                struct LegacySeq<'a>(&'a [Value], usize);
+                impl serde::Serialize for LegacySeq<'_> {
+                    fn serialize<S: serde::Serializer>(
+                        &self,
+                        serializer: S,
+                    ) -> std::result::Result<S::Ok, S::Error> {
+                        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                        for item in self.0 {
+                            seq.serialize_element(&LegacyCanonical(item, self.1))?;
+                        }
+                        seq.end()
+                    }
+                }
+                struct LegacyMap<'a>(&'a serde_json::Map<String, Value>, usize);
+                impl serde::Serialize for LegacyMap<'_> {
+                    fn serialize<S: serde::Serializer>(
+                        &self,
+                        serializer: S,
+                    ) -> std::result::Result<S::Ok, S::Error> {
+                        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+                        for (k, v) in self.0 {
+                            map.serialize_entry(k, &LegacyCanonical(v, self.1))?;
+                        }
+                        map.end()
+                    }
+                }
+                if self.1 > MAX_SCHEMA_DEPTH * 2 {
+                    return self.0.serialize(serializer);
+                }
+                let Value::Object(obj) = self.0 else {
+                    return self.0.serialize(serializer);
+                };
+                let has_applicator = ORDER_SENSITIVE_SCHEMA_APPLICATORS
+                    .iter()
+                    .any(|k| obj.contains_key(*k));
+                let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                if !has_applicator {
+                    keys.sort_unstable();
+                }
+                let mut map = serializer.serialize_map(Some(obj.len()))?;
+                for key in keys {
+                    let val = &obj[key];
+                    match key {
+                        "additionalProperties"
+                        | "additionalItems"
+                        | "contains"
+                        | "propertyNames"
+                        | "not"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "unevaluatedProperties"
+                        | "unevaluatedItems"
+                        | "contentSchema" => {
+                            map.serialize_entry(key, &LegacyCanonical(val, self.1 + 1))?;
+                        }
+                        "items" => match val {
+                            Value::Object(_) => {
+                                map.serialize_entry(key, &LegacyCanonical(val, self.1 + 1))?;
+                            }
+                            Value::Array(arr) => {
+                                map.serialize_entry(key, &LegacySeq(arr, self.1 + 1))?;
+                            }
+                            _ => map.serialize_entry(key, val)?,
+                        },
+                        "prefixItems" | "allOf" | "anyOf" | "oneOf" => match val {
+                            Value::Array(arr) => {
+                                map.serialize_entry(key, &LegacySeq(arr, self.1 + 1))?;
+                            }
+                            _ => map.serialize_entry(key, val)?,
+                        },
+                        "properties"
+                        | "patternProperties"
+                        | "dependentSchemas"
+                        | "$defs"
+                        | "definitions" => match val {
+                            Value::Object(child_map) => {
+                                map.serialize_entry(key, &LegacyMap(child_map, self.1 + 1))?;
+                            }
+                            _ => map.serialize_entry(key, val)?,
+                        },
+                        _ => map.serialize_entry(key, val)?,
+                    }
+                }
+                map.end()
+            }
+        }
+
+        // Build >16-key object to cover the heap-spill branch in `CanonicalSchema::serialize`
+        // alongside empty, single-key, <=16-key, and applicator-bearing objects.
+        let mut wide_obj = serde_json::Map::new();
+        for i in (0..20).rev() {
+            wide_obj.insert(format!("k{i:02}"), json!(i));
+        }
+        let schemas = [
+            json!({}),
+            json!({"type": "string"}),
+            json!({
+                "required": ["a", "b"],
+                "type": "object",
+                "additionalProperties": {"minimum": 1, "type": "integer"},
+                "properties": {
+                    "b": {"maxLength": 8, "type": "string", "minLength": 1},
+                    "a": {"items": [{"type": "boolean"}, {"maximum": 5, "type": "integer"}], "type": "array"}
+                }
+            }),
+            json!({
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "title": "Nullable",
+                "description": "order preserved because anyOf is present"
+            }),
+            Value::Object(wide_obj),
+        ];
+        for schema in &schemas {
+            let new_bytes =
+                serde_json::to_vec(&CanonicalSchema { value: schema, depth: 0 }).unwrap();
+            let old_bytes = serde_json::to_vec(&LegacyCanonical(schema, 0)).unwrap();
+            assert_eq!(new_bytes, old_bytes, "canonical mismatch for {schema}");
+        }
+
+        // Exact error message parity for `validate_schema_nodes` with reusable path buffer.
+        let err_cases = [
+            (json!(42), "schema $ must be an object or boolean"),
+            (
+                json!({"properties": {"x": {"$ref": "https://example.com/a"}}}),
+                "schema $/properties/x/$ref must reference the same document",
+            ),
+            (
+                json!({"properties": 123}),
+                "schema $/properties must be an object",
+            ),
+            (
+                json!({"anyOf": "bad"}),
+                "schema $/anyOf must be an array",
+            ),
+            (
+                json!({"anyOf": [{"type": "string"}, {"type": "object", "bogus": 1}]}),
+                "unsupported JSON-schema keyword $/anyOf/1/bogus",
+            ),
+            (
+                json!({"items": [{"type": "string"}, 99]}),
+                "schema $/items/1 must be an object or boolean",
+            ),
+            (
+                json!({"additionalProperties": {"unknown_kw": true}}),
+                "unsupported JSON-schema keyword $/additionalProperties/unknown_kw",
+            ),
+        ];
+        for (schema, expected_msg) in err_cases {
+            let mut nodes = 0usize;
+            let err = validate_schema_nodes(&schema, "$", 0, &mut nodes).unwrap_err();
+            assert_eq!(err.to_string(), expected_msg, "error path mismatch for {schema}");
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release measurement of 256 distinct request schemas on 129,280-vocab tokenizer (32 MiB vs 48 MiB)"]
+    fn bench_grammar_request_cache_256_distinct_schemas_129k_vocab() {
+        let tokenizer = synthetic_129k_tokenizer();
+        let compiler = GrammarCompiler::new(&tokenizer, 129_280, &[129_278, 129_279], &[]).unwrap();
+
+        let mut old_budget_lru =
+            BoundedGrammarLru::<usize>::new(REQUEST_GRAMMAR_CACHE_CAP, 32 * 1024 * 1024);
+        let mut old_budget_evictions = 0u64;
+        let mut prev_resident_bytes = 0usize;
+        for i in 0..REQUEST_GRAMMAR_CACHE_CAP {
+            let schema = json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "mode": {"enum": ["read", "edit", "search", "exec"]},
+                    "start_line": {"type": "integer", "minimum": 1, "maximum": 100000},
+                    "end_line": {"type": "integer", "minimum": 1, "maximum": 100000},
+                    "request_slot": {"const": i}
+                },
+                "required": ["path", "mode", "request_slot"],
+                "additionalProperties": false
+            });
+            let _ = compiler.compile_json_schema(&schema).unwrap();
+            let key = GrammarCacheKey::from_json_schema(&schema).unwrap();
+            let stats_now = compiler.cache_stats().request;
+            let entry_bytes = stats_now.resident_bytes.saturating_sub(prev_resident_bytes);
+            prev_resident_bytes = stats_now.resident_bytes;
+            let value_bytes = entry_bytes.saturating_sub(key.bytes.len());
+            if let InsertOutcome::Inserted { evicted } = old_budget_lru.insert(key, i, value_bytes)
+            {
+                old_budget_evictions += evicted;
+            }
+        }
+        let stats = compiler.cache_stats().request;
+        eprintln!(
+            "BENCH_129K_256_REQUEST_SCHEMAS: entries={}/{} resident_bytes={} ({:.2} MiB, {:.1} KiB/entry) evictions={} skipped_key={} skipped_val={} | old_32MiB_entries={} old_32MiB_evictions={}",
+            stats.entries,
+            REQUEST_GRAMMAR_CACHE_CAP,
+            stats.resident_bytes,
+            stats.resident_bytes as f64 / (1024.0 * 1024.0),
+            stats.resident_bytes as f64 / (stats.entries.max(1) as f64 * 1024.0),
+            stats.evictions,
+            stats.skipped_oversize_key,
+            stats.skipped_oversize_value,
+            old_budget_lru.len(),
+            old_budget_evictions,
+        );
+        assert!(
+            old_budget_evictions > 0,
+            "32 MiB budget must bind prematurely below 256 distinct request schemas on 129k vocab"
+        );
+        assert_eq!(
+            stats.entries, REQUEST_GRAMMAR_CACHE_CAP,
+            "48 MiB MAX_REQUEST_CACHE_BYTES must hold all 256 distinct request schemas without byte-budget eviction"
+        );
+        assert_eq!(stats.evictions, 0);
+    }
+
+    #[test]
+    #[ignore = "CPU release A/B benchmark: SpeculativeMaskCache commit reuse vs uncached advance on 129k vocab"]
+    fn bench_speculative_mask_cache_commit_ab_129k_vocab() {
+        let tokenizer = synthetic_129k_tokenizer();
+        let compiler = GrammarCompiler::new(&tokenizer, 129_280, &[129_278, 129_279], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1, "maxLength": 128},
+                "mode": {"enum": ["read", "edit", "search", "exec"]},
+                "start_line": {"type": "integer", "minimum": 1, "maximum": 100000},
+                "end_line": {"type": "integer", "minimum": 1, "maximum": 100000},
+                "summary": {"type": "string", "maxLength": 256},
+                "ok": {"type": "boolean"}
+            },
+            "required": ["path", "mode", "start_line", "end_line", "summary", "ok"],
+            "additionalProperties": false
+        });
+        let payload = br#"{"path":"helios/src/server/runtime/dp_ep_runtime.rs","mode":"edit","start_line":120,"end_line":185,"summary":"reuse precomputed speculative grammar masks across committed draft tokens","ok":true}"#;
+        let tokens: Vec<u32> = payload.iter().map(|&b| u32::from(b)).collect();
+        let template = compiler.compile_json_schema(&schema).unwrap();
+        let words = template.mask().len();
+        let width = 6usize; // D=5 drafts + 1 base position (Export 2 geometry)
+        let mut out = vec![0i32; width * words];
+
+        // Simulate realistic Export 2 D=5 speculative waves with `accept = 3` matched drafts
+        // + 1 divergent bonus token = 4 committed tokens per wave (typical ~2.5-3.5 acc/rd).
+        let run_arm = |use_cache: bool, out: &mut [i32]| -> (std::time::Duration, std::time::Duration, usize, usize) {
+            let mut commit_elapsed = std::time::Duration::ZERO;
+            let mut total_elapsed = std::time::Duration::ZERO;
+            let mut total_hits = 0usize;
+            let mut total_waves = 0usize;
+            for _rep in 0..8 {
+                let mut g = template.deep_clone();
+                let mut pos = 0usize;
+                while pos < tokens.len() {
+                    let accept = 3usize.min(tokens.len() - pos);
+                    let mut drafts = [129_278i32; 5];
+                    for j in 0..5 {
+                        if j < accept {
+                            drafts[j] = tokens[pos + j] as i32;
+                        } else if pos + j < tokens.len() {
+                            drafts[j] = if tokens[pos + j] == u32::from(b' ') {
+                                u32::from(b'!') as i32
+                            } else {
+                                u32::from(b' ') as i32
+                            };
+                        }
+                    }
+                    let t_wave = std::time::Instant::now();
+                    let _ = g
+                        .fill_packed_masks_active(&drafts, width, width, words, out)
+                        .unwrap();
+                    if !use_cache {
+                        // Disable speculative mask reuse to measure exact pre-change commit cost.
+                        g.clear_speculative_cache();
+                    }
+                    let commit_len = (accept + 1).min(tokens.len() - pos);
+                    let t0 = std::time::Instant::now();
+                    for k in 0..commit_len {
+                        g.advance(tokens[pos + k]).unwrap();
+                    }
+                    commit_elapsed += t0.elapsed();
+                    total_elapsed += t_wave.elapsed();
+                    pos += commit_len;
+                    total_waves += 1;
+                }
+                total_hits += g.speculative_cache_hits;
+            }
+            (commit_elapsed, total_elapsed, total_waves, total_hits)
+        };
+
+        // Warm up once before interleaved A/B/B/A measurement.
+        let _ = run_arm(false, &mut out);
+        let _ = run_arm(true, &mut out);
+        let mut base_commit_us = Vec::new();
+        let mut opt_commit_us = Vec::new();
+        let mut base_total_us = Vec::new();
+        let mut opt_total_us = Vec::new();
+        let mut last_hits = 0usize;
+        let mut last_waves = 0usize;
+        for round in 0..3 {
+            let (b, o) = if round % 2 == 0 {
+                (run_arm(false, &mut out), run_arm(true, &mut out))
+            } else {
+                let o = run_arm(true, &mut out);
+                let b = run_arm(false, &mut out);
+                (b, o)
+            };
+            base_commit_us.push(b.0.as_secs_f64() * 1e6 / b.2 as f64);
+            base_total_us.push(b.1.as_secs_f64() * 1e6 / b.2 as f64);
+            opt_commit_us.push(o.0.as_secs_f64() * 1e6 / o.2 as f64);
+            opt_total_us.push(o.1.as_secs_f64() * 1e6 / o.2 as f64);
+            last_waves = o.2;
+            last_hits = o.3;
+        }
+        base_commit_us.sort_by(|a, b| a.total_cmp(b));
+        opt_commit_us.sort_by(|a, b| a.total_cmp(b));
+        base_total_us.sort_by(|a, b| a.total_cmp(b));
+        opt_total_us.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "BENCH_SPEC_MASK_CACHE_129K(D=5,acc=3,waves={last_waves},hits={last_hits}): commit uncached={:.2}us/wv cached={:.2}us/wv ({:.2}x) runs=({:.2?} vs {:.2?}) | total(fill+commit) uncached={:.2}us/wv cached={:.2}us/wv ({:.2}x) runs=({:.2?} vs {:.2?})",
+            base_commit_us[1],
+            opt_commit_us[1],
+            base_commit_us[1] / opt_commit_us[1],
+            base_commit_us,
+            opt_commit_us,
+            base_total_us[1],
+            opt_total_us[1],
+            base_total_us[1] / opt_total_us[1],
+            base_total_us,
+            opt_total_us,
+        );
+        assert!(last_hits > 0);
+    }
+
+    #[test]
+    #[ignore = "CPU release A/B benchmark: zero-alloc validate_schema_nodes + stack-sorted CanonicalSchema"]
+    fn bench_canonical_schema_and_validate_ab() {
+        // Legacy format!-allocating validate_schema_nodes for apples-to-apples comparison.
+        fn legacy_validate(
+            schema: &Value,
+            path: &str,
+            depth: usize,
+            nodes: &mut usize,
+        ) -> Result<()> {
+            *nodes += 1;
+            if depth > MAX_SCHEMA_DEPTH || *nodes > MAX_SCHEMA_NODES {
+                return Err(Error::admission(
+                    AdmissionError::Grammar,
+                    "JSON schema exceeds the depth or node limit",
+                ));
+            }
+            if schema.is_boolean() {
+                return Ok(());
+            }
+            let object = schema.as_object().ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Grammar,
+                    format!("schema {path} must be an object or boolean"),
+                )
+            })?;
+            for (key, value) in object {
+                let child = format!("{path}/{key}");
+                match key.as_str() {
+                    "$ref" => {
+                        if !value.as_str().is_some_and(|r| r.starts_with('#')) {
+                            return Err(Error::admission(
+                                AdmissionError::Grammar,
+                                format!("schema {child} must reference the same document"),
+                            ));
+                        }
+                    }
+                    "$defs" | "definitions" | "properties" | "patternProperties" => {
+                        let entries = value.as_object().ok_or_else(|| {
+                            Error::admission(
+                                AdmissionError::Grammar,
+                                format!("schema {child} must be an object"),
+                            )
+                        })?;
+                        for (name, nested) in entries {
+                            legacy_validate(nested, &format!("{child}/{name}"), depth + 1, nodes)?;
+                        }
+                    }
+                    "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+                        let entries = value.as_array().ok_or_else(|| {
+                            Error::admission(
+                                AdmissionError::Grammar,
+                                format!("schema {child} must be an array"),
+                            )
+                        })?;
+                        for (index, nested) in entries.iter().enumerate() {
+                            legacy_validate(nested, &format!("{child}/{index}"), depth + 1, nodes)?;
+                        }
+                    }
+                    "items" if value.is_array() => {
+                        for (index, nested) in value.as_array().unwrap().iter().enumerate() {
+                            legacy_validate(nested, &format!("{child}/{index}"), depth + 1, nodes)?;
+                        }
+                    }
+                    "items" | "additionalItems" | "additionalProperties" => {
+                        legacy_validate(value, &child, depth + 1, nodes)?;
+                    }
+                    "$anchor" | "$schema" | "$id" | "id" | "$comment" | "title" | "description"
+                    | "default" | "readOnly" | "writeOnly" | "examples" | "contentMediaType"
+                    | "contentEncoding" | "const" | "enum" | "type" | "minItems" | "maxItems"
+                    | "required" | "minProperties" | "maxProperties" | "minLength"
+                    | "maxLength" | "pattern" | "format" | "minimum" | "maximum"
+                    | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => {}
+                    _ => {
+                        return Err(Error::admission(
+                            AdmissionError::Grammar,
+                            format!("unsupported JSON-schema keyword {child}"),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        let schema = json!({
+            "type": "object",
+            "title": "CodingAgentToolCall",
+            "description": "Structured tool arguments with nested constraints",
+            "additionalProperties": false,
+            "required": ["path", "edits", "options", "mode"],
+            "properties": {
+                "path": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[a-zA-Z0-9_./-]+$"},
+                "mode": {"type": "string", "enum": ["read", "edit", "search", "exec"]},
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["start_line", "end_line", "replacement"],
+                        "properties": {
+                            "start_line": {"type": "integer", "minimum": 1, "maximum": 100000},
+                            "end_line": {"type": "integer", "minimum": 1, "maximum": 100000},
+                            "replacement": {"type": "string", "maxLength": 16384},
+                            "comment": {"type": "string", "maxLength": 256}
+                        }
+                    }
+                },
+                "options": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "dry_run": {"type": "boolean"},
+                        "context_lines": {"type": "integer", "minimum": 0, "maximum": 20},
+                        "encoding": {"type": "string", "enum": ["utf-8", "ascii"]},
+                        "tags": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 32}}
+                    }
+                }
+            }
+        });
+
+        const ITERS: usize = 5_000;
+        let mut base_val = Vec::new();
+        let mut opt_val = Vec::new();
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let mut sum = 0usize;
+            for _ in 0..ITERS {
+                let mut n = 0;
+                legacy_validate(&schema, "$", 0, &mut n).unwrap();
+                sum += n;
+            }
+            std::hint::black_box(sum);
+            base_val.push(t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64);
+
+            let t1 = std::time::Instant::now();
+            let mut sum = 0usize;
+            for _ in 0..ITERS {
+                let mut n = 0;
+                validate_schema_nodes(&schema, "$", 0, &mut n).unwrap();
+                sum += n;
+            }
+            std::hint::black_box(sum);
+            opt_val.push(t1.elapsed().as_secs_f64() * 1e6 / ITERS as f64);
+        }
+        base_val.sort_by(|a, b| a.total_cmp(b));
+        opt_val.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "BENCH_VALIDATE_SCHEMA_NODES(iters={ITERS}): legacy={:.2}us opt={:.2}us speedup={:.2}x | runs base={:.2?} opt={:.2?}",
+            base_val[1],
+            opt_val[1],
+            base_val[1] / opt_val[1],
+            base_val,
+            opt_val,
+        );
+
+        struct LegacyCanonicalBench<'a>(&'a Value, usize);
+        impl serde::Serialize for LegacyCanonicalBench<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::{SerializeMap, SerializeSeq};
+                struct LegacySeq<'a>(&'a [Value], usize);
+                impl serde::Serialize for LegacySeq<'_> {
+                    fn serialize<S: serde::Serializer>(
+                        &self,
+                        serializer: S,
+                    ) -> std::result::Result<S::Ok, S::Error> {
+                        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                        for item in self.0 {
+                            seq.serialize_element(&LegacyCanonicalBench(item, self.1))?;
+                        }
+                        seq.end()
+                    }
+                }
+                struct LegacyMap<'a>(&'a serde_json::Map<String, Value>, usize);
+                impl serde::Serialize for LegacyMap<'_> {
+                    fn serialize<S: serde::Serializer>(
+                        &self,
+                        serializer: S,
+                    ) -> std::result::Result<S::Ok, S::Error> {
+                        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+                        for (k, v) in self.0 {
+                            map.serialize_entry(k, &LegacyCanonicalBench(v, self.1))?;
+                        }
+                        map.end()
+                    }
+                }
+                if self.1 > MAX_SCHEMA_DEPTH * 2 {
+                    return self.0.serialize(serializer);
+                }
+                let Value::Object(obj) = self.0 else {
+                    return self.0.serialize(serializer);
+                };
+                let has_applicator = ORDER_SENSITIVE_SCHEMA_APPLICATORS
+                    .iter()
+                    .any(|k| obj.contains_key(*k));
+                let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                if !has_applicator {
+                    keys.sort_unstable();
+                }
+                let mut map = serializer.serialize_map(Some(obj.len()))?;
+                for key in keys {
+                    let val = &obj[key];
+                    match key {
+                        "additionalProperties"
+                        | "additionalItems"
+                        | "contains"
+                        | "propertyNames"
+                        | "not"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "unevaluatedProperties"
+                        | "unevaluatedItems"
+                        | "contentSchema" => {
+                            map.serialize_entry(key, &LegacyCanonicalBench(val, self.1 + 1))?;
+                        }
+                        "items" => match val {
+                            Value::Object(_) => {
+                                map.serialize_entry(key, &LegacyCanonicalBench(val, self.1 + 1))?;
+                            }
+                            Value::Array(arr) => {
+                                map.serialize_entry(key, &LegacySeq(arr, self.1 + 1))?;
+                            }
+                            _ => map.serialize_entry(key, val)?,
+                        },
+                        "prefixItems" | "allOf" | "anyOf" | "oneOf" => match val {
+                            Value::Array(arr) => {
+                                map.serialize_entry(key, &LegacySeq(arr, self.1 + 1))?;
+                            }
+                            _ => map.serialize_entry(key, val)?,
+                        },
+                        "properties"
+                        | "patternProperties"
+                        | "dependentSchemas"
+                        | "$defs"
+                        | "definitions" => match val {
+                            Value::Object(child_map) => {
+                                map.serialize_entry(key, &LegacyMap(child_map, self.1 + 1))?;
+                            }
+                            _ => map.serialize_entry(key, val)?,
+                        },
+                        _ => map.serialize_entry(key, val)?,
+                    }
+                }
+                map.end()
+            }
+        }
+
+        let mut base_canon = Vec::new();
+        let mut opt_canon = Vec::new();
+        for round in 0..3 {
+            let run_base = || {
+                let t0 = std::time::Instant::now();
+                let mut acc = 0u64;
+                for _ in 0..ITERS {
+                    let bytes = serde_json::to_vec(&LegacyCanonicalBench(&schema, 0)).unwrap();
+                    let k = GrammarCacheKey::from_bytes(bytes).unwrap();
+                    acc ^= k.hash;
+                }
+                std::hint::black_box(acc);
+                t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64
+            };
+            let run_opt = || {
+                let t0 = std::time::Instant::now();
+                let mut acc = 0u64;
+                for _ in 0..ITERS {
+                    let mut bytes = Vec::with_capacity(512);
+                    serde_json::to_writer(&mut bytes, &CanonicalSchema { value: &schema, depth: 0 })
+                        .unwrap();
+                    let k = GrammarCacheKey::from_bytes(bytes).unwrap();
+                    acc ^= k.hash;
+                }
+                std::hint::black_box(acc);
+                t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64
+            };
+            if round % 2 == 0 {
+                base_canon.push(run_base());
+                opt_canon.push(run_opt());
+            } else {
+                opt_canon.push(run_opt());
+                base_canon.push(run_base());
+            }
+        }
+        base_canon.sort_by(|a, b| a.total_cmp(b));
+        opt_canon.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "BENCH_CANONICAL_SCHEMA_KEY(iters={ITERS}): legacy={:.2}us opt={:.2}us speedup={:.2}x | runs base={:.2?} opt={:.2?}",
+            base_canon[1],
+            opt_canon[1],
+            base_canon[1] / opt_canon[1],
+            base_canon,
+            opt_canon
+        );
+    }
 }
 
 #[cfg(all(test,feature="server"))]
@@ -4347,4 +5323,5 @@ mod recipient_tests {
             assert_eq!(accepted,valid,"{text}");
         }
     }
+
 }

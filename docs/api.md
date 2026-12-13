@@ -188,6 +188,12 @@ offload, and async-transfer series. Key invariants:
   `flare_grammar_cache_evictions_total`,
   `flare_grammar_cache_skipped_oversize_total` (`reason="key"|"value"`),
   `flare_grammar_cache_entries`, and `flare_grammar_cache_resident_bytes`.
+  Under `?format=json`, the same pools appear under top-level `grammar_cache`
+  as `{"request": Pool, "text": Pool, "validation_regex": Pool}`, where each
+  `Pool` object has integer fields `hits`, `misses`, `coalesced`, `evictions`,
+  `skipped_oversize_key`, `skipped_oversize_value`, `entries`, and
+  `resident_bytes` (`GrammarCacheStats` / `GrammarCachePoolStats` in
+  `helios/src/grammar.rs`).
 
 ## Administration: VMM sleep, wake, and cache reset
 
