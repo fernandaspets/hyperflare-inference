@@ -6,11 +6,13 @@
 
 //! Native JSON-schema and llguidance Lark constraints over exact tokenizer bytes.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use llguidance::api::{GrammarWithLexer, ParserLimits, TopLevelGrammar};
 use llguidance::earley::ParserStats;
@@ -165,12 +167,30 @@ impl serde::Serialize for CanonicalSchema<'_> {
             return self.value.serialize(serializer);
         };
         let len = obj.len();
-        let has_applicator = len > 1
-            && ORDER_SENSITIVE_SCHEMA_APPLICATORS
-                .iter()
-                .any(|k| obj.contains_key(*k));
         let mut map = serializer.serialize_map(Some(len))?;
-        if has_applicator || len <= 1 {
+        if len <= 1 {
+            for (key, val) in obj {
+                serialize_canonical_schema_entry(&mut map, key.as_str(), val, self.depth)?;
+            }
+            return map.end();
+        }
+        // Single pass over keys avoids 6 separate `IndexMap::contains_key` hash
+        // probes and skips sorting when keys are already in bytewise order.
+        let mut has_applicator = false;
+        let mut is_sorted = true;
+        let mut prev: &str = "";
+        for key in obj.keys() {
+            let ks = key.as_str();
+            if ORDER_SENSITIVE_SCHEMA_APPLICATORS.contains(&ks) {
+                has_applicator = true;
+                break;
+            }
+            if ks < prev {
+                is_sorted = false;
+            }
+            prev = ks;
+        }
+        if has_applicator || is_sorted {
             for (key, val) in obj {
                 serialize_canonical_schema_entry(&mut map, key.as_str(), val, self.depth)?;
             }
@@ -338,6 +358,233 @@ impl serde::Serialize for CanonicalSingleJsonSchema<'_> {
     }
 }
 
+/// Zero-clone borrowed equivalent of `TopLevelGrammar::from_lark(source.to_owned())`
+/// matching `CanonicalTopLevelGrammar` byte-for-byte without cloning `source` on cache hits.
+struct CanonicalSingleLark<'a>(&'a str);
+
+impl serde::Serialize for CanonicalSingleLark<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeSeq, SerializeStruct};
+        struct OneEntry<'a>(&'a str);
+        impl serde::Serialize for OneEntry<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut st = serializer.serialize_struct("GrammarWithLexer", 3)?;
+                st.serialize_field("name", &Some("lark_grammar"))?;
+                st.serialize_field("json_schema", &None::<()>)?;
+                st.serialize_field("lark_grammar", &Some(self.0))?;
+                st.end()
+            }
+        }
+        struct OneSeq<'a>(&'a str);
+        impl serde::Serialize for OneSeq<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(1))?;
+                seq.serialize_element(&OneEntry(self.0))?;
+                seq.end()
+            }
+        }
+        let mut st = serializer.serialize_struct("TopLevelGrammar", 2)?;
+        st.serialize_field("grammars", &OneSeq(self.0))?;
+        st.serialize_field("max_tokens", &None::<usize>)?;
+        st.end()
+    }
+}
+
+/// Per-process randomly seeded fast hasher for grammar cache tables (`0` `unsafe`).
+/// Keys already carry a 64-bit `XxHash3_64` digest; mixing with a process-random
+/// seed preserves hash-table unpredictability while avoiding SipHash-1-3 overhead.
+#[derive(Clone, Copy)]
+struct GrammarKeyBuildHasher {
+    seed: u64,
+}
+
+impl Default for GrammarKeyBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        static SEED: OnceLock<u64> = OnceLock::new();
+        let seed = *SEED.get_or_init(|| {
+            let s = RandomState::new();
+            let mut h = s.build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            h.finish()
+        });
+        Self { seed }
+    }
+}
+
+struct GrammarKeyHasher(u64);
+
+impl GrammarKeyHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        let mut z = (self.0 ^ word).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = z ^ (z >> 31);
+    }
+}
+
+impl Hasher for GrammarKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.mix(u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+}
+
+impl BuildHasher for GrammarKeyBuildHasher {
+    type Hasher = GrammarKeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        GrammarKeyHasher(self.seed)
+    }
+}
+
+/// Zero-`unsafe` borrowed lookup trait enabling `HashMap<GrammarCacheKey, ...>`
+/// probes directly from a thread-local scratch slice without allocating an
+/// `Arc<[u8]>` on cache hits.
+trait KeyLookup {
+    fn key_hash(&self) -> u64;
+    fn key_bytes(&self) -> &[u8];
+}
+
+impl PartialEq for dyn KeyLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_hash() == other.key_hash() && self.key_bytes() == other.key_bytes()
+    }
+}
+
+impl Eq for dyn KeyLookup + '_ {}
+
+impl Hash for dyn KeyLookup + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.key_hash());
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BorrowedGrammarKey<'a> {
+    hash: u64,
+    bytes: &'a [u8],
+}
+
+impl<'a> BorrowedGrammarKey<'a> {
+    #[inline]
+    fn from_slice(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.len() > MAX_CACHED_GRAMMAR_KEY_BYTES {
+            return None;
+        }
+        Some(Self {
+            hash: XxHash3_64::oneshot(bytes),
+            bytes,
+        })
+    }
+
+    #[inline]
+    fn to_owned_key(self) -> GrammarCacheKey {
+        GrammarCacheKey {
+            hash: self.hash,
+            bytes: Arc::from(self.bytes),
+        }
+    }
+}
+
+impl KeyLookup for BorrowedGrammarKey<'_> {
+    #[inline]
+    fn key_hash(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn key_bytes(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
+const TLS_KEY_BUF_CAP_LIMIT: usize = 64 * 1024;
+
+thread_local! {
+    static GRAMMAR_KEY_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(512));
+}
+
+struct TlsBufResetGuard<'a>(&'a mut Vec<u8>);
+
+impl Drop for TlsBufResetGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() > TLS_KEY_BUF_CAP_LIMIT {
+            *self.0 = Vec::with_capacity(512);
+        }
+    }
+}
+
+/// Serialize `ctx` via `write` into a bounded thread-local buffer and pass a
+/// borrowed cache key alongside `ctx` to `f`, avoiding per-lookup `Vec<u8>` and
+/// `Arc<[u8]>` allocations on cache hits without cloning owned inputs like
+/// `TopLevelGrammar`. Re-entrant calls fall back to a local `Vec`.
+fn with_serialized_key_with<C, R>(
+    ctx: C,
+    write: impl FnOnce(&C, &mut Vec<u8>) -> serde_json::Result<()>,
+    f: impl FnOnce(Option<BorrowedGrammarKey<'_>>, C) -> R,
+) -> R {
+    GRAMMAR_KEY_BUF.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut() {
+            let guard = TlsBufResetGuard(&mut borrowed);
+            let key = write(&ctx, guard.0)
+                .ok()
+                .and_then(|()| BorrowedGrammarKey::from_slice(guard.0.as_slice()));
+            f(key, ctx)
+        } else {
+            let mut local = Vec::with_capacity(512);
+            let key = write(&ctx, &mut local)
+                .ok()
+                .and_then(|()| BorrowedGrammarKey::from_slice(local.as_slice()));
+            f(key, ctx)
+        }
+    })
+}
+
+fn with_serialized_key<T: serde::Serialize, R>(
+    value: &T,
+    f: impl FnOnce(Option<BorrowedGrammarKey<'_>>) -> R,
+) -> R {
+    with_serialized_key_with(
+        value,
+        |v, buf| serde_json::to_writer(buf, *v),
+        |key, _| f(key),
+    )
+}
+
 #[derive(Clone, Debug)]
 struct GrammarCacheKey {
     hash: u64,
@@ -345,6 +592,7 @@ struct GrammarCacheKey {
 }
 
 impl GrammarCacheKey {
+    #[cfg(test)]
     fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
         if bytes.len() > MAX_CACHED_GRAMMAR_KEY_BYTES {
             return None;
@@ -356,16 +604,46 @@ impl GrammarCacheKey {
         })
     }
 
+    #[cfg(test)]
     fn from_grammar(grammar: &TopLevelGrammar) -> Option<Self> {
         let mut bytes = Vec::with_capacity(512);
         serde_json::to_writer(&mut bytes, &CanonicalTopLevelGrammar(grammar)).ok()?;
         Self::from_bytes(bytes)
     }
 
+    #[cfg(test)]
     fn from_json_schema(schema: &Value) -> Option<Self> {
         let mut bytes = Vec::with_capacity(512);
         serde_json::to_writer(&mut bytes, &CanonicalSingleJsonSchema(schema)).ok()?;
         Self::from_bytes(bytes)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn as_borrowed(&self) -> BorrowedGrammarKey<'_> {
+        BorrowedGrammarKey {
+            hash: self.hash,
+            bytes: &self.bytes,
+        }
+    }
+}
+
+impl KeyLookup for GrammarCacheKey {
+    #[inline]
+    fn key_hash(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn key_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl<'a> Borrow<dyn KeyLookup + 'a> for GrammarCacheKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn KeyLookup + 'a) {
+        self
     }
 }
 
@@ -379,7 +657,7 @@ impl Eq for GrammarCacheKey {}
 
 impl Hash for GrammarCacheKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.hash.hash(state);
+        state.write_u64(self.hash);
     }
 }
 
@@ -443,18 +721,27 @@ enum InsertOutcome {
     SkippedOversize,
 }
 
-struct LruEntry<V> {
+const LRU_NONE: u32 = u32::MAX;
+
+struct LruSlot<V> {
+    key: GrammarCacheKey,
     value: V,
     resident_bytes: usize,
-    last_used: u64,
+    prev: u32,
+    next: u32,
 }
 
+/// O(1) bounded LRU backed by a compact `u32` slot-arena and intrusive
+/// doubly-linked MRU (`head`) to LRU (`tail`) pointers (`0` `unsafe`).
 struct BoundedGrammarLru<V> {
     cap: usize,
     max_bytes: usize,
     resident_bytes: usize,
-    clock: u64,
-    entries: HashMap<GrammarCacheKey, LruEntry<V>>,
+    entries: HashMap<GrammarCacheKey, u32, GrammarKeyBuildHasher>,
+    slots: Vec<Option<LruSlot<V>>>,
+    free_slots: Vec<u32>,
+    head: u32,
+    tail: u32,
 }
 
 impl<V: Clone> BoundedGrammarLru<V> {
@@ -463,21 +750,90 @@ impl<V: Clone> BoundedGrammarLru<V> {
             cap: cap.max(1),
             max_bytes,
             resident_bytes: 0,
-            clock: 0,
-            entries: HashMap::new(),
+            entries: HashMap::with_hasher(GrammarKeyBuildHasher::default()),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
         }
     }
 
-    fn tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
+    #[inline]
+    fn move_to_head(&mut self, slot_idx: u32) {
+        if self.head == slot_idx {
+            return;
+        }
+        let (prev, next) = {
+            let slot = self.slots[slot_idx as usize]
+                .as_ref()
+                .expect("occupied LRU slot");
+            (slot.prev, slot.next)
+        };
+        if prev != LRU_NONE {
+            self.slots[prev as usize]
+                .as_mut()
+                .expect("occupied prev LRU slot")
+                .next = next;
+        }
+        if next != LRU_NONE {
+            self.slots[next as usize]
+                .as_mut()
+                .expect("occupied next LRU slot")
+                .prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let old_head = self.head;
+        if old_head != LRU_NONE {
+            self.slots[old_head as usize]
+                .as_mut()
+                .expect("occupied head LRU slot")
+                .prev = slot_idx;
+        }
+        let slot = self.slots[slot_idx as usize]
+            .as_mut()
+            .expect("occupied LRU slot");
+        slot.prev = LRU_NONE;
+        slot.next = old_head;
+        self.head = slot_idx;
+        if self.tail == LRU_NONE {
+            self.tail = slot_idx;
+        }
     }
 
+    #[inline]
+    fn pop_tail(&mut self) -> Option<LruSlot<V>> {
+        let tail_idx = self.tail;
+        if tail_idx == LRU_NONE {
+            return None;
+        }
+        let slot = self.slots[tail_idx as usize].take()?;
+        self.free_slots.push(tail_idx);
+        let prev = slot.prev;
+        self.tail = prev;
+        if prev != LRU_NONE {
+            self.slots[prev as usize]
+                .as_mut()
+                .expect("occupied prev LRU slot")
+                .next = LRU_NONE;
+        } else {
+            self.head = LRU_NONE;
+        }
+        Some(slot)
+    }
+
+    #[inline]
+    fn get_borrowed(&mut self, key: &dyn KeyLookup) -> Option<V> {
+        let &slot_idx = self.entries.get(key)?;
+        self.move_to_head(slot_idx);
+        self.slots[slot_idx as usize]
+            .as_ref()
+            .map(|slot| slot.value.clone())
+    }
+
+    #[cfg(test)]
     fn get(&mut self, key: &GrammarCacheKey) -> Option<V> {
-        let now = self.tick();
-        let entry = self.entries.get_mut(key)?;
-        entry.last_used = now;
-        Some(entry.value.clone())
+        self.get_borrowed(key)
     }
 
     /// Insert `value` with estimated `value_bytes`, charging `key.bytes.len() + value_bytes`
@@ -488,9 +844,8 @@ impl<V: Clone> BoundedGrammarLru<V> {
         if entry_bytes > self.max_bytes {
             return InsertOutcome::SkippedOversize;
         }
-        let now = self.tick();
-        if let Some(existing) = self.entries.get_mut(&key) {
-            existing.last_used = now;
+        if let Some(&slot_idx) = self.entries.get(&key) {
+            self.move_to_head(slot_idx);
             return InsertOutcome::Updated;
         }
         let mut evicted = 0u64;
@@ -498,28 +853,39 @@ impl<V: Clone> BoundedGrammarLru<V> {
             && (self.entries.len() >= self.cap
                 || self.resident_bytes.saturating_add(entry_bytes) > self.max_bytes)
         {
-            let Some(victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(k, _)| k.clone())
-            else {
+            let Some(victim) = self.pop_tail() else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&victim) {
-                self.resident_bytes = self.resident_bytes.saturating_sub(removed.resident_bytes);
-                evicted += 1;
-            }
+            self.entries.remove(&victim.key);
+            self.resident_bytes = self.resident_bytes.saturating_sub(victim.resident_bytes);
+            evicted += 1;
         }
+        let slot_idx = if let Some(idx) = self.free_slots.pop() {
+            idx
+        } else {
+            let idx = u32::try_from(self.slots.len()).expect("LRU slot count fits u32");
+            self.slots.push(None);
+            idx
+        };
+        let old_head = self.head;
+        if old_head != LRU_NONE {
+            self.slots[old_head as usize]
+                .as_mut()
+                .expect("occupied head LRU slot")
+                .prev = slot_idx;
+        } else {
+            self.tail = slot_idx;
+        }
+        self.head = slot_idx;
+        self.slots[slot_idx as usize] = Some(LruSlot {
+            key: key.clone(),
+            value,
+            resident_bytes: entry_bytes,
+            prev: LRU_NONE,
+            next: old_head,
+        });
+        self.entries.insert(key, slot_idx);
         self.resident_bytes = self.resident_bytes.saturating_add(entry_bytes);
-        self.entries.insert(
-            key,
-            LruEntry {
-                value,
-                resident_bytes: entry_bytes,
-                last_used: now,
-            },
-        );
         InsertOutcome::Inserted { evicted }
     }
 
@@ -606,7 +972,7 @@ impl<V: Clone> InFlightCompile<V> {
 
 struct SingleFlightState<V> {
     lru: BoundedGrammarLru<V>,
-    in_flight: HashMap<GrammarCacheKey, Arc<InFlightCompile<V>>>,
+    in_flight: HashMap<GrammarCacheKey, Arc<InFlightCompile<V>>, GrammarKeyBuildHasher>,
 }
 
 #[derive(Default)]
@@ -676,7 +1042,7 @@ impl<V: Clone> SingleFlightCache<V> {
         Self {
             state: Mutex::new(SingleFlightState {
                 lru: BoundedGrammarLru::new(cap, max_bytes),
-                in_flight: HashMap::new(),
+                in_flight: HashMap::with_hasher(GrammarKeyBuildHasher::default()),
             }),
             counters: CachePoolCounters::default(),
         }
@@ -702,44 +1068,64 @@ impl<V: Clone> SingleFlightCache<V> {
         flight.wait_for_parked_waiters(expected);
     }
 
-    /// Look up `key` or coalesce concurrent misses for the same key into one `compile` call
-    /// executed outside the cache mutex. Errors never enter the cache and wake followers to
-    /// run `compile` independently so each caller observes its exact error.
+    #[cfg(test)]
     fn get_or_compile<F>(&self, key: Option<GrammarCacheKey>, compile: F) -> Result<V>
     where
         F: FnOnce() -> Result<(V, usize)>,
     {
-        let Some(key) = key else {
+        self.get_or_compile_borrowed(key.as_ref().map(GrammarCacheKey::as_borrowed), |_| {
+            compile()
+        })
+    }
+
+    /// Look up borrowed `key` with zero heap allocation on hit or in-flight
+    /// coalescing, promoting to an owned `GrammarCacheKey` only on cache miss.
+    /// Errors never enter the cache and wake followers to run `compile`
+    /// independently so each caller observes its exact error.
+    fn get_or_compile_borrowed<F>(
+        &self,
+        key: Option<BorrowedGrammarKey<'_>>,
+        compile: F,
+    ) -> Result<V>
+    where
+        F: FnOnce(usize) -> Result<(V, usize)>,
+    {
+        let Some(borrowed) = key else {
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
             self.counters
                 .skipped_oversize_key
                 .fetch_add(1, Ordering::Relaxed);
-            return compile().map(|(v, _)| v);
+            return compile(0).map(|(v, _)| v);
         };
+        let key_len = borrowed.bytes.len();
+        let lookup: &dyn KeyLookup = &borrowed;
 
         let existing_flight = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(hit) = state.lru.get(&key) {
+            if let Some(hit) = state.lru.get_borrowed(lookup) {
                 self.counters.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit);
             }
-            if let Some(flight) = state.in_flight.get(&key).cloned() {
+            if let Some(flight) = state.in_flight.get(lookup).cloned() {
                 Some(flight)
             } else {
+                let owned_key = borrowed.to_owned_key();
                 let flight = Arc::new(InFlightCompile::new());
-                state.in_flight.insert(key.clone(), Arc::clone(&flight));
+                state
+                    .in_flight
+                    .insert(owned_key.clone(), Arc::clone(&flight));
                 drop(state);
                 let mut guard = FlightCleanupGuard {
                     cache: self,
-                    key: key.clone(),
+                    key: owned_key.clone(),
                     flight: Arc::clone(&flight),
                     finished: false,
                 };
                 self.counters.misses.fetch_add(1, Ordering::Relaxed);
-                let (value, value_bytes) = compile()?;
+                let (value, value_bytes) = compile(key_len)?;
                 {
                     let mut state = self
                         .state
@@ -747,12 +1133,12 @@ impl<V: Clone> SingleFlightCache<V> {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if state
                         .in_flight
-                        .get(&key)
+                        .get(&owned_key)
                         .is_some_and(|cur| Arc::ptr_eq(cur, &flight))
                     {
-                        state.in_flight.remove(&key);
+                        state.in_flight.remove(&owned_key);
                     }
-                    match state.lru.insert(key, value.clone(), value_bytes) {
+                    match state.lru.insert(owned_key, value.clone(), value_bytes) {
                         InsertOutcome::Inserted { evicted } if evicted > 0 => {
                             self.counters
                                 .evictions
@@ -788,7 +1174,7 @@ impl<V: Clone> SingleFlightCache<V> {
 
         // Leader errored or panicked; compile independently without caching errors.
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
-        compile().map(|(v, _)| v)
+        compile(key_len).map(|(v, _)| v)
     }
 }
 
@@ -1025,24 +1411,8 @@ impl GrammarCompiler {
         schema: &Value,
         envelope: Option<&OutputEnvelope>,
     ) -> Result<RequestGrammar> {
-        struct ByteCounter(usize);
-        impl std::io::Write for ByteCounter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0 = self.0.saturating_add(buf.len());
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut counter = ByteCounter(0);
-        serde_json::to_writer(&mut counter, schema).map_err(|error| {
-            Error::Admission(AdmissionError::Grammar(Failure::caused_by(
-                format!("failed to serialize JSON schema for size check: {error}"),
-                error,
-            )))
-        })?;
-        if counter.0 > MAX_GRAMMAR_BYTES {
+        let byte_len = json_value_byte_len(schema)?;
+        if byte_len > MAX_GRAMMAR_BYTES {
             return Err(Error::admission(
                 AdmissionError::Grammar,
                 format!("JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"),
@@ -1383,15 +1753,15 @@ impl GrammarCompiler {
 
     /// Compile a complete JSON byte language without sampling masks.
     pub(crate) fn compile_json_schema_text(&self, schema: &Value) -> Result<TextGrammar> {
-        let key = GrammarCacheKey::from_json_schema(schema);
-        let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
-        let template = self.text_cache.get_or_compile(key, || {
-            let (compiled, value_bytes) = self.compile_text_grammar_uncached_with_bytes(
-                TopLevelGrammar::from_json_schema(schema.clone()),
-                "strict tool JSON schema",
-                key_len,
-            )?;
-            Ok((Arc::new(compiled.matcher), value_bytes))
+        let template = with_serialized_key(&CanonicalSingleJsonSchema(schema), |key| {
+            self.text_cache.get_or_compile_borrowed(key, |key_len| {
+                let (compiled, value_bytes) = self.compile_text_grammar_uncached_with_bytes(
+                    TopLevelGrammar::from_json_schema(schema.clone()),
+                    "strict tool JSON schema",
+                    key_len,
+                )?;
+                Ok((Arc::new(compiled.matcher), value_bytes))
+            })
         })?;
         let matcher = Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone());
         Ok(TextGrammar {
@@ -1402,22 +1772,33 @@ impl GrammarCompiler {
 
     /// Compile a complete custom-tool input contract without sampling masks.
     pub(crate) fn compile_text(&self, syntax: &str, source: &str) -> Result<TextGrammar> {
-        let grammar = match syntax {
+        match syntax {
             "lark" => {
                 validate_lark(source)?;
-                TopLevelGrammar::from_lark(source.to_owned())
+                let template = with_serialized_key(&CanonicalSingleLark(source), |key| {
+                    self.text_cache.get_or_compile_borrowed(key, |key_len| {
+                        let (compiled, value_bytes) = self.compile_text_grammar_uncached_with_bytes(
+                            TopLevelGrammar::from_lark(source.to_owned()),
+                            "custom tool grammar",
+                            key_len,
+                        )?;
+                        Ok((Arc::new(compiled.matcher), value_bytes))
+                    })
+                })?;
+                let matcher = Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone());
+                Ok(TextGrammar {
+                    matcher,
+                    description: "custom tool grammar",
+                })
             }
             "regex" if !source.is_empty() && source.len() <= MAX_GRAMMAR_BYTES => {
-                TopLevelGrammar::from_regex(source)
+                self.compile_text_grammar(TopLevelGrammar::from_regex(source), "custom tool grammar")
             }
-            _ => {
-                return Err(Error::admission(
-                    AdmissionError::Grammar,
-                    "custom tool format requires a bounded Lark or regex grammar",
-                ));
-            }
-        };
-        self.compile_text_grammar(grammar, "custom tool grammar")
+            _ => Err(Error::admission(
+                AdmissionError::Grammar,
+                "custom tool format requires a bounded Lark or regex grammar",
+            )),
+        }
     }
 
     fn compile_text_grammar_uncached_with_bytes(
@@ -1474,9 +1855,12 @@ impl GrammarCompiler {
                 "custom tool format requires a bounded Lark or regex grammar",
             ));
         }
-        let grammar = TopLevelGrammar::from_regex(source);
-        let key = GrammarCacheKey::from_grammar(&grammar);
-        self.validation_regex_cache.get_or_compile(key, || {
+        // `validation_regex_cache` is private to `validate_regex_pattern`, so the raw
+        // regex source bytes form an exact 1-to-1 cache key with zero serialization or
+        // `TopLevelGrammar::from_regex` allocation on cache hits.
+        let key = BorrowedGrammarKey::from_slice(source.as_bytes());
+        self.validation_regex_cache.get_or_compile_borrowed(key, |_| {
+            let grammar = TopLevelGrammar::from_regex(source);
             let _ = self.compile_text_grammar_uncached(grammar, "custom tool grammar")?;
             Ok(((), 0))
         })
@@ -1487,13 +1871,20 @@ impl GrammarCompiler {
         grammar: TopLevelGrammar,
         description: &'static str,
     ) -> Result<TextGrammar> {
-        let key = GrammarCacheKey::from_grammar(&grammar);
-        let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
-        let template = self.text_cache.get_or_compile(key, || {
-            let (compiled, value_bytes) =
-                self.compile_text_grammar_uncached_with_bytes(grammar, description, key_len)?;
-            Ok((Arc::new(compiled.matcher), value_bytes))
-        })?;
+        let template = with_serialized_key_with(
+            grammar,
+            |g, buf| serde_json::to_writer(buf, &CanonicalTopLevelGrammar(g)),
+            |key, grammar| {
+                self.text_cache.get_or_compile_borrowed(key, |key_len| {
+                    let (compiled, value_bytes) = self.compile_text_grammar_uncached_with_bytes(
+                        grammar,
+                        description,
+                        key_len,
+                    )?;
+                    Ok((Arc::new(compiled.matcher), value_bytes))
+                })
+            },
+        )?;
         let matcher = Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone());
         Ok(TextGrammar {
             matcher,
@@ -1549,25 +1940,30 @@ impl GrammarCompiler {
     }
 
     fn compile_json_schema_direct(&self, schema: &Value) -> Result<RequestGrammar> {
-        let key = GrammarCacheKey::from_json_schema(schema);
-        let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
-        let template = self.request_cache.get_or_compile(key, || {
-            let (request, value_bytes) = self.compile_uncached_with_bytes(
-                TopLevelGrammar::from_json_schema(schema.clone()),
-                key_len,
-            )?;
-            Ok((Arc::new(request), value_bytes))
+        let template = with_serialized_key(&CanonicalSingleJsonSchema(schema), |key| {
+            self.request_cache.get_or_compile_borrowed(key, |key_len| {
+                let (request, value_bytes) = self.compile_uncached_with_bytes(
+                    TopLevelGrammar::from_json_schema(schema.clone()),
+                    key_len,
+                )?;
+                Ok((Arc::new(request), value_bytes))
+            })
         })?;
         Ok(Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone()))
     }
 
     fn compile(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
-        let key = GrammarCacheKey::from_grammar(&grammar);
-        let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
-        let template = self.request_cache.get_or_compile(key, || {
-            let (request, value_bytes) = self.compile_uncached_with_bytes(grammar, key_len)?;
-            Ok((Arc::new(request), value_bytes))
-        })?;
+        let template = with_serialized_key_with(
+            grammar,
+            |g, buf| serde_json::to_writer(buf, &CanonicalTopLevelGrammar(g)),
+            |key, grammar| {
+                self.request_cache.get_or_compile_borrowed(key, |key_len| {
+                    let (request, value_bytes) =
+                        self.compile_uncached_with_bytes(grammar, key_len)?;
+                    Ok((Arc::new(request), value_bytes))
+                })
+            },
+        )?;
         Ok(Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone()))
     }
 
@@ -2119,25 +2515,195 @@ impl RequestGrammar {
     }
 }
 
+/// Safe 8-byte SWAR scan returning the index of the first byte in `bytes` that
+/// requires JSON string escaping (`< 0x20`, `'"'`, or `'\\'`), or `None` when
+/// the entire slice serializes verbatim inside quotes.
+#[inline]
+fn first_json_escape_byte(bytes: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = LO * (b'"' as u64);
+    const SLASH: u64 = LO * (b'\\' as u64);
+
+    let mut i = 0usize;
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let word = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let has_ctrl = word.wrapping_sub(CTRL) & !word & HI;
+        let q = word ^ QUOTE;
+        let has_quote = q.wrapping_sub(LO) & !q & HI;
+        let s = word ^ SLASH;
+        let has_slash = s.wrapping_sub(LO) & !s & HI;
+        let hit = has_ctrl | has_quote | has_slash;
+        if hit != 0 {
+            return Some(i + ((hit.trailing_zeros() as usize) >> 3));
+        }
+        i += 8;
+    }
+    for &b in rem {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Exact compact `serde_json::to_writer` serialized byte length of `schema`
+/// without allocating or invoking the full serializer on strings and integers.
+fn json_value_byte_len(schema: &Value) -> Result<usize> {
+    #[inline]
+    fn json_str_len(s: &str) -> usize {
+        const ESCAPE_EXTRA: [u8; 256] = {
+            let mut extra = [0u8; 256];
+            let mut i = 0;
+            while i < extra.len() {
+                extra[i] = match i as u8 {
+                    b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 1,
+                    0x00..=0x1f => 5,
+                    _ => 0,
+                };
+                i += 1;
+            }
+            extra
+        };
+        let bytes = s.as_bytes();
+        let Some(first) = first_json_escape_byte(bytes) else {
+            return bytes.len().saturating_add(2);
+        };
+        let mut extra = 0usize;
+        for &b in &bytes[first..] {
+            extra = extra.saturating_add(usize::from(ESCAPE_EXTRA[b as usize]));
+        }
+        bytes.len().saturating_add(2).saturating_add(extra)
+    }
+
+    fn value_len(value: &Value) -> Result<usize> {
+        match value {
+            Value::Null => Ok(4),
+            Value::Bool(true) => Ok(4),
+            Value::Bool(false) => Ok(5),
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    Ok(if u == 0 { 1 } else { u.ilog10() as usize + 1 })
+                } else if let Some(i) = n.as_i64() {
+                    Ok(2 + i.unsigned_abs().ilog10() as usize)
+                } else {
+                    struct ByteCounter(usize);
+                    impl std::io::Write for ByteCounter {
+                        #[inline]
+                        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                            self.0 = self.0.saturating_add(buf.len());
+                            Ok(buf.len())
+                        }
+                        #[inline]
+                        fn flush(&mut self) -> std::io::Result<()> {
+                            Ok(())
+                        }
+                    }
+                    let mut counter = ByteCounter(0);
+                    serde_json::to_writer(&mut counter, n).map_err(|error| {
+                        Error::Admission(AdmissionError::Grammar(Failure::caused_by(
+                            format!("failed to serialize JSON schema for size check: {error}"),
+                            error,
+                        )))
+                    })?;
+                    Ok(counter.0)
+                }
+            }
+            Value::String(s) => Ok(json_str_len(s)),
+            Value::Array(items) => {
+                let mut total = 2usize.saturating_add(items.len().saturating_sub(1));
+                for item in items {
+                    total = total.saturating_add(value_len(item)?);
+                }
+                Ok(total)
+            }
+            Value::Object(map) => {
+                let mut total = 2usize
+                    .saturating_add(map.len().saturating_sub(1))
+                    .saturating_add(map.len());
+                for (k, v) in map {
+                    total = total
+                        .saturating_add(json_str_len(k))
+                        .saturating_add(value_len(v)?);
+                }
+                Ok(total)
+            }
+        }
+    }
+
+    value_len(schema)
+}
+
+/// Zero-allocation stack-linked schema path; materialized into a `String` only
+/// on the cold refusal path so valid schema checks perform zero heap allocations.
+enum SchemaPath<'a> {
+    Root(&'a str),
+    Key(&'a SchemaPath<'a>, &'a str),
+    Index(&'a SchemaPath<'a>, usize),
+}
+
+impl SchemaPath<'_> {
+    #[cold]
+    fn format_path(&self) -> String {
+        use std::fmt::Write as _;
+        enum Seg<'a> {
+            Key(&'a str),
+            Index(usize),
+        }
+        let mut segs = Vec::new();
+        let mut cur = self;
+        let root = loop {
+            match *cur {
+                SchemaPath::Root(r) => break r,
+                SchemaPath::Key(parent, k) => {
+                    segs.push(Seg::Key(k));
+                    cur = parent;
+                }
+                SchemaPath::Index(parent, idx) => {
+                    segs.push(Seg::Index(idx));
+                    cur = parent;
+                }
+            }
+        };
+        let mut out = String::with_capacity(root.len() + segs.len() * 12);
+        out.push_str(root);
+        for seg in segs.into_iter().rev() {
+            match seg {
+                Seg::Key(k) => {
+                    out.push('/');
+                    out.push_str(k);
+                }
+                Seg::Index(idx) => {
+                    let _ = write!(&mut out, "/{idx}");
+                }
+            }
+        }
+        out
+    }
+}
+
 fn validate_schema_nodes(
     schema: &Value,
     path: &str,
     depth: usize,
     nodes: &mut usize,
 ) -> Result<()> {
-    let mut path_buf = String::with_capacity(path.len() + 64);
-    path_buf.push_str(path);
-    validate_schema_nodes_inner(schema, &mut path_buf, depth, nodes)
+    let root = SchemaPath::Root(path);
+    validate_schema_nodes_inner(schema, &root, depth, nodes)
 }
 
 fn validate_schema_nodes_inner(
     schema: &Value,
-    path: &mut String,
+    path: &SchemaPath<'_>,
     depth: usize,
     nodes: &mut usize,
 ) -> Result<()> {
-    use std::fmt::Write as _;
-
     *nodes += 1;
     if depth > MAX_SCHEMA_DEPTH || *nodes > MAX_SCHEMA_NODES {
         return Err(Error::admission(
@@ -2151,14 +2717,11 @@ fn validate_schema_nodes_inner(
     let object = schema.as_object().ok_or_else(|| {
         Error::admission(
             AdmissionError::Grammar,
-            format!("schema {path} must be an object or boolean"),
+            format!("schema {} must be an object or boolean", path.format_path()),
         )
     })?;
-    let base_len = path.len();
     for (key, value) in object {
-        path.push('/');
-        path.push_str(key);
-        let child_len = path.len();
+        let key_path = SchemaPath::Key(path, key.as_str());
         match key.as_str() {
             "$ref" => {
                 if !value
@@ -2167,7 +2730,10 @@ fn validate_schema_nodes_inner(
                 {
                     return Err(Error::admission(
                         AdmissionError::Grammar,
-                        format!("schema {path} must reference the same document"),
+                        format!(
+                            "schema {} must reference the same document",
+                            key_path.format_path()
+                        ),
                     ));
                 }
             }
@@ -2175,38 +2741,34 @@ fn validate_schema_nodes_inner(
                 let entries = value.as_object().ok_or_else(|| {
                     Error::admission(
                         AdmissionError::Grammar,
-                        format!("schema {path} must be an object"),
+                        format!("schema {} must be an object", key_path.format_path()),
                     )
                 })?;
                 for (name, nested) in entries {
-                    path.push('/');
-                    path.push_str(name);
-                    validate_schema_nodes_inner(nested, path, depth + 1, nodes)?;
-                    path.truncate(child_len);
+                    let child_path = SchemaPath::Key(&key_path, name.as_str());
+                    validate_schema_nodes_inner(nested, &child_path, depth + 1, nodes)?;
                 }
             }
             "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
                 let entries = value.as_array().ok_or_else(|| {
                     Error::admission(
                         AdmissionError::Grammar,
-                        format!("schema {path} must be an array"),
+                        format!("schema {} must be an array", key_path.format_path()),
                     )
                 })?;
                 for (index, nested) in entries.iter().enumerate() {
-                    let _ = write!(path, "/{index}");
-                    validate_schema_nodes_inner(nested, path, depth + 1, nodes)?;
-                    path.truncate(child_len);
+                    let child_path = SchemaPath::Index(&key_path, index);
+                    validate_schema_nodes_inner(nested, &child_path, depth + 1, nodes)?;
                 }
             }
             "items" if value.is_array() => {
                 for (index, nested) in value.as_array().unwrap().iter().enumerate() {
-                    let _ = write!(path, "/{index}");
-                    validate_schema_nodes_inner(nested, path, depth + 1, nodes)?;
-                    path.truncate(child_len);
+                    let child_path = SchemaPath::Index(&key_path, index);
+                    validate_schema_nodes_inner(nested, &child_path, depth + 1, nodes)?;
                 }
             }
             "items" | "additionalItems" | "additionalProperties" => {
-                validate_schema_nodes_inner(value, path, depth + 1, nodes)?;
+                validate_schema_nodes_inner(value, &key_path, depth + 1, nodes)?;
             }
             "$anchor" | "$schema" | "$id" | "id" | "$comment" | "title" | "description"
             | "default" | "readOnly" | "writeOnly" | "examples" | "contentMediaType"
@@ -2217,11 +2779,10 @@ fn validate_schema_nodes_inner(
             _ => {
                 return Err(Error::admission(
                     AdmissionError::Grammar,
-                    format!("unsupported JSON-schema keyword {path}"),
+                    format!("unsupported JSON-schema keyword {}", key_path.format_path()),
                 ));
             }
         }
-        path.truncate(base_len);
     }
     Ok(())
 }
@@ -5275,6 +5836,353 @@ pub(crate) mod tests {
             base_canon,
             opt_canon
         );
+    }
+
+    #[test]
+    fn o1_lru_differential_parity_matches_legacy_clock_scan() {
+        struct LegacyEntry<V> {
+            value: V,
+            resident_bytes: usize,
+            last_used: u64,
+        }
+        struct LegacyLru<V> {
+            cap: usize,
+            max_bytes: usize,
+            resident_bytes: usize,
+            clock: u64,
+            entries: HashMap<GrammarCacheKey, LegacyEntry<V>>,
+        }
+        impl<V: Clone> LegacyLru<V> {
+            fn new(cap: usize, max_bytes: usize) -> Self {
+                Self {
+                    cap: cap.max(1),
+                    max_bytes,
+                    resident_bytes: 0,
+                    clock: 0,
+                    entries: HashMap::new(),
+                }
+            }
+            fn tick(&mut self) -> u64 {
+                self.clock = self.clock.wrapping_add(1);
+                self.clock
+            }
+            fn get(&mut self, key: &GrammarCacheKey) -> Option<V> {
+                let now = self.tick();
+                let entry = self.entries.get_mut(key)?;
+                entry.last_used = now;
+                Some(entry.value.clone())
+            }
+            fn insert(&mut self, key: GrammarCacheKey, value: V, value_bytes: usize) -> InsertOutcome {
+                let entry_bytes = key.bytes.len().saturating_add(value_bytes);
+                if entry_bytes > self.max_bytes {
+                    return InsertOutcome::SkippedOversize;
+                }
+                let now = self.tick();
+                if let Some(existing) = self.entries.get_mut(&key) {
+                    existing.last_used = now;
+                    return InsertOutcome::Updated;
+                }
+                let mut evicted = 0u64;
+                while !self.entries.is_empty()
+                    && (self.entries.len() >= self.cap
+                        || self.resident_bytes.saturating_add(entry_bytes) > self.max_bytes)
+                {
+                    let Some(victim) = self
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_used)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    if let Some(removed) = self.entries.remove(&victim) {
+                        self.resident_bytes =
+                            self.resident_bytes.saturating_sub(removed.resident_bytes);
+                        evicted += 1;
+                    }
+                }
+                self.resident_bytes = self.resident_bytes.saturating_add(entry_bytes);
+                self.entries.insert(
+                    key,
+                    LegacyEntry {
+                        value,
+                        resident_bytes: entry_bytes,
+                        last_used: now,
+                    },
+                );
+                InsertOutcome::Inserted { evicted }
+            }
+        }
+
+        let keys: Vec<GrammarCacheKey> = (0..48usize)
+            .map(|i| {
+                let payload = format!("key_{i:02}_{}", "x".repeat(i % 17));
+                GrammarCacheKey::from_bytes(payload.into_bytes()).unwrap()
+            })
+            .collect();
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for (cap, max_bytes) in [(1usize, 128usize), (4, 256), (12, 600), (24, 1200)] {
+            let mut opt = BoundedGrammarLru::<u32>::new(cap, max_bytes);
+            let mut legacy = LegacyLru::<u32>::new(cap, max_bytes);
+            for step in 0..1_500u32 {
+                let idx = (next_u64() as usize) % keys.len();
+                let key = &keys[idx];
+                if next_u64() % 3 == 0 {
+                    // Alternate between owned `get` and borrowed `get_borrowed`.
+                    let got_opt = if step % 2 == 0 {
+                        opt.get(key)
+                    } else {
+                        let borrowed = key.as_borrowed();
+                        opt.get_borrowed(&borrowed)
+                    };
+                    let got_leg = legacy.get(key);
+                    assert_eq!(got_opt, got_leg, "get mismatch cap={cap} step={step}");
+                } else {
+                    let vbytes = match next_u64() % 11 {
+                        0 => max_bytes + 1, // oversize
+                        _ => ((next_u64() as usize) % (max_bytes / 2 + 1)).max(1),
+                    };
+                    let out_opt = opt.insert(key.clone(), step, vbytes);
+                    let out_leg = legacy.insert(key.clone(), step, vbytes);
+                    assert_eq!(out_opt, out_leg, "insert mismatch cap={cap} step={step}");
+                }
+                assert_eq!(opt.len(), legacy.entries.len());
+                assert_eq!(opt.resident_bytes, legacy.resident_bytes);
+                // Verify intrusive linked-list structural invariants.
+                let mut count = 0usize;
+                let mut cur = opt.head;
+                let mut prev = LRU_NONE;
+                while cur != LRU_NONE {
+                    let slot = opt.slots[cur as usize].as_ref().expect("live linked slot");
+                    assert_eq!(slot.prev, prev);
+                    assert_eq!(opt.entries.get(&slot.key), Some(&cur));
+                    prev = cur;
+                    cur = slot.next;
+                    count += 1;
+                    assert!(count <= opt.len());
+                }
+                assert_eq!(prev, opt.tail);
+                assert_eq!(count, opt.len());
+            }
+            // Final membership parity check across all keys.
+            for key in &keys {
+                assert_eq!(opt.entries.contains_key(key), legacy.entries.contains_key(key));
+            }
+        }
+    }
+
+    #[test]
+    fn json_value_byte_len_and_canonical_single_lark_match_serde_json_exactly() {
+        // Exhaustive byte-level SWAR check across all 256 byte values and alignments.
+        for len in 0..=18 {
+            let mut buf = vec![b'a'; len];
+            for pos in 0..len {
+                for byte in 0u8..=255 {
+                    buf[pos] = byte;
+                    let expected = buf
+                        .iter()
+                        .position(|&b| b < 0x20 || b == b'"' || b == b'\\');
+                    assert_eq!(
+                        first_json_escape_byte(&buf),
+                        expected,
+                        "len={len} pos={pos} byte=0x{byte:02x}"
+                    );
+                }
+                buf[pos] = b'a';
+            }
+        }
+
+        // Exact length parity with `serde_json::to_vec` across escapes, UTF-8, ints, floats.
+        let all_ctrl: String = (0u8..=0x25).map(char::from).collect();
+        let sample = json!({
+            "null": null,
+            "t": true,
+            "f": false,
+            "ints": [0, 1, 9, 10, 99, 100, -1, -9, -10, -99, i64::MIN, i64::MAX, u64::MAX],
+            "floats": [0.0, -0.5, 3.141592653589793, 1e25],
+            "plain": "0123456789abcdefghijklmnopqrstuvwxyz",
+            "escaped": format!("q\"s\\c{all_ctrl}日本語🚀"),
+            "empty_obj": {},
+            "empty_arr": [],
+            "nested": [{"k\"1": "\n\t\r\u{0008}\u{000c}\u{0000}\u{001f}"}]
+        });
+        let expected_len = serde_json::to_vec(&sample).unwrap().len();
+        assert_eq!(json_value_byte_len(&sample).unwrap(), expected_len);
+
+        // `CanonicalSingleLark` must match `CanonicalTopLevelGrammar(&TopLevelGrammar::from_lark(...))` byte-for-byte.
+        for lark in [
+            "start: /[a-z]+/\n",
+            "start: \"hello \\\"world\\\"\" /[0-9]{1,4}/\n",
+            "start: \"日本語\" | /[a-z0-9_]+/\n",
+        ] {
+            let expected = serde_json::to_vec(&CanonicalTopLevelGrammar(
+                &TopLevelGrammar::from_lark(lark.to_owned()),
+            ))
+            .unwrap();
+            let got = serde_json::to_vec(&CanonicalSingleLark(lark)).unwrap();
+            assert_eq!(got, expected, "CanonicalSingleLark mismatch for {lark:?}");
+        }
+
+        // Verify `with_serialized_key` resets TLS buffer capacity after an oversized serialization.
+        let big = Value::String("a".repeat(TLS_KEY_BUF_CAP_LIMIT + 1024));
+        with_serialized_key(&CanonicalSingleJsonSchema(&big), |key| {
+            assert!(key.is_some());
+        });
+        GRAMMAR_KEY_BUF.with(|cell| {
+            let buf = cell.borrow();
+            assert!(buf.is_empty());
+            assert!(buf.capacity() <= TLS_KEY_BUF_CAP_LIMIT);
+        });
+    }
+
+    #[test]
+    #[ignore = "CPU release A/B benchmark: O(1) LRU, zero-alloc keys, SWAR size check, stack-linked schema validation"]
+    fn bench_grammar_cache_and_schema_hot_paths_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn build_tool_schema(idx: usize) -> Value {
+            json!({
+                "type": "object",
+                "title": format!("tool_{idx:02}_args"),
+                "description": format!("Structured payload for tool_{idx:02}"),
+                "properties": {
+                    "query": {"type": "string", "description": "Query string to execute"},
+                    "namespace": {"type": "string", "enum": ["default", "prod", "staging", "canary"]},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "filters": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "field": {"type": "string"},
+                                "op": {"type": "string", "enum": ["eq", "ne", "gt", "lt"]},
+                                "value": {"type": ["string", "integer", "boolean"]}
+                            },
+                            "required": ["field", "op", "value"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["query", "namespace"],
+                "additionalProperties": false
+            })
+        }
+
+        let schema_16 = json!({
+            "type": "object",
+            "properties": {
+                "calls": {
+                    "type": "array",
+                    "items": {
+                        "anyOf": (0..16).map(build_tool_schema).collect::<Vec<_>>()
+                    }
+                }
+            },
+            "required": ["calls"],
+            "additionalProperties": false
+        });
+        let schema_small = json!({
+            "type": "object",
+            "properties": {
+                "answer": {"type": "string"},
+                "score": {"type": "integer", "minimum": 0, "maximum": 100}
+            },
+            "required": ["answer", "score"],
+            "additionalProperties": false
+        });
+        let lark_src = "start: /[a-z_]{1,16}/ \"=\" /[0-9]{1,8}/";
+
+        let tokenizer = byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tokenizer, 258, &[256], &[]).unwrap();
+        // Warm caches.
+        let _ = compiler.compile_json_schema(&schema_16).unwrap();
+        let _ = compiler.compile_json_schema(&schema_small).unwrap();
+        let _ = compiler.compile_json_schema_text(&schema_16).unwrap();
+        let _ = compiler.compile_text("lark", lark_src).unwrap();
+        #[cfg(feature = "server")]
+        let regexes: Vec<String> = (0..64)
+            .map(|i| format!("^[a-z]{{1,8}}_{i:02}_[0-9]{{2,6}}$"))
+            .collect();
+        #[cfg(feature = "server")]
+        for rx in &regexes {
+            compiler.validate_regex_pattern(rx).unwrap();
+        }
+
+        // Prebuild 1024 keys for cap=512 eviction churn benchmark.
+        let lru_keys: Vec<GrammarCacheKey> = (0..1024usize)
+            .map(|i| {
+                GrammarCacheKey::from_bytes(format!("schema_cache_entry_{i:04}").into_bytes())
+                    .unwrap()
+            })
+            .collect();
+        let mut lru = BoundedGrammarLru::<u32>::new(512, 64 * 1024 * 1024);
+        for (i, k) in lru_keys.iter().take(512).enumerate() {
+            lru.insert(k.clone(), i as u32, 1024);
+        }
+
+        let mut checksum = 0u64;
+        let mut run = |name: &str, iters: usize, f: &mut dyn FnMut() -> u64| {
+            for _ in 0..32 {
+                checksum ^= black_box(f());
+            }
+            let start = Instant::now();
+            for _ in 0..iters {
+                checksum = checksum.wrapping_add(black_box(f()));
+            }
+            let elapsed_ns = start.elapsed().as_nanos() as f64;
+            println!(
+                "BENCH {name}: {:.1} ns/op ({iters} iters, {:.2} ms)",
+                elapsed_ns / iters as f64,
+                elapsed_ns / 1e6
+            );
+        };
+
+        let mut lru_cursor = 512usize;
+        run("lru_eviction_churn_cap512", 20_000, &mut || {
+            let k = &lru_keys[lru_cursor & 1023];
+            lru_cursor = lru_cursor.wrapping_add(1);
+            match lru.insert(k.clone(), lru_cursor as u32, 1024) {
+                InsertOutcome::Inserted { evicted } => evicted + 1,
+                InsertOutcome::Updated => 2,
+                InsertOutcome::SkippedOversize => 0,
+            }
+        });
+        run("validate_schema_nodes_16tools", 20_000, &mut || {
+            let mut nodes = 0usize;
+            validate_schema_nodes(black_box(&schema_16), "$", 0, &mut nodes).unwrap();
+            nodes as u64
+        });
+        #[cfg(feature = "server")]
+        {
+            let mut rx_idx = 0usize;
+            run("validate_regex_pattern_hit", 50_000, &mut || {
+                let rx = &regexes[rx_idx & 63];
+                rx_idx = rx_idx.wrapping_add(1);
+                compiler.validate_regex_pattern(black_box(rx)).is_ok() as u64
+            });
+        }
+        run("compile_json_schema_hit_small", 2_000, &mut || {
+            let g = compiler.compile_json_schema(black_box(&schema_small)).unwrap();
+            g.mask().len() as u64
+        });
+        run("compile_json_schema_hit_16tools", 1_000, &mut || {
+            let g = compiler.compile_json_schema(black_box(&schema_16)).unwrap();
+            g.mask().len() as u64
+        });
+        run("compile_text_lark_hit", 2_000, &mut || {
+            let g = compiler.compile_text("lark", black_box(lark_src)).unwrap();
+            g.description.len() as u64
+        });
+        println!("BENCH checksum={checksum}");
     }
 }
 
