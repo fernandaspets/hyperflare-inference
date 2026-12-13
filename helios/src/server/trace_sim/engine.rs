@@ -8,9 +8,10 @@
 //! `DpEpSplitWorldController` on CPU.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use crate::cache::{Fence, PrefixKey};
@@ -108,24 +109,105 @@ const SIM_HOST_KV_SETUP_NS: u64 = 150_000;
 /// Conservative effective pinned PCIe Gen5 x16 H2D throughput under concurrent compute (40 GB/s).
 const SIM_HOST_KV_PCIE_BPS: f64 = 40.0e9;
 
+/// Sentinel `heap_pos` value for non-leaf entries absent from `leaf_heap`.
+const NO_HEAP: u32 = u32::MAX;
+
+static HOST_KV_HASH_SEED: OnceLock<u64> = OnceLock::new();
+
+#[inline]
+fn host_kv_hash_seed() -> u64 {
+    *HOST_KV_HASH_SEED.get_or_init(|| {
+        std::collections::hash_map::RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64)
+    })
+}
+
+/// Per-process `RandomState`-seeded Mix64 hasher for fixed-width cryptographic
+/// `PrefixKey` and 16-byte bucket digests in `SimHostKvPool`.
+#[derive(Clone, Copy, Debug)]
+struct SeededMixBuildHasher(u64);
+
+impl Default for SeededMixBuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(host_kv_hash_seed())
+    }
+}
+
+struct SeededMixHasher(u64);
+
+impl BuildHasher for SeededMixBuildHasher {
+    type Hasher = SeededMixHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SeededMixHasher(self.0)
+    }
+}
+
+impl Hasher for SeededMixHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+            h = (h.rotate_left(5) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 #[derive(Clone, Debug)]
 struct HostKvEntry {
+    key: PrefixKey,
     bucket: [u8; 16],
+    bucket_pos: u32,
     consumed_tokens: u64,
-    parent: Option<PrefixKey>,
+    parent_idx: Option<u32>,
     delta_pages: u64,
-    children: usize,
+    children: u32,
     last_touch: u64,
+    heap_pos: u32,
 }
 
 /// Parent-linked delta host-DRAM KV-page retention pool modeled on `flare-selene::MemoryStore`.
+///
+/// Entries live in a contiguous slot arena (`slots` + `free_slots`) indexed by
+/// per-process seeded Mix64 tables (`index` and `buckets`). Parent chains link
+/// directly by arena slot index (never dangling because parents carry
+/// `children >= 1` and cannot be evicted while any child is live), buckets store
+/// arena slot indices with `O(1)` `swap_remove` via `bucket_pos`, and leaves sit
+/// in an indexed contiguous binary min-heap ordered by `(last_touch, key)`.
 struct SimHostKvPool {
     capacity_pages: u64,
     used_pages: u64,
     touch_seq: u64,
-    entries: HashMap<PrefixKey, HostKvEntry>,
-    buckets: HashMap<[u8; 16], Vec<PrefixKey>>,
-    leaves: BTreeSet<(u64, PrefixKey)>,
+    slots: Vec<Option<HostKvEntry>>,
+    free_slots: Vec<u32>,
+    index: HashMap<PrefixKey, u32, SeededMixBuildHasher>,
+    buckets: HashMap<[u8; 16], Vec<u32>, SeededMixBuildHasher>,
+    leaf_heap: Vec<u32>,
     stored: u64,
     evictions: u64,
     restores: u64,
@@ -136,13 +218,16 @@ struct SimHostKvPool {
 
 impl SimHostKvPool {
     fn new(capacity_pages: u64) -> Self {
+        let hasher = SeededMixBuildHasher::default();
         Self {
             capacity_pages,
             used_pages: 0,
             touch_seq: 0,
-            entries: HashMap::new(),
-            buckets: HashMap::new(),
-            leaves: BTreeSet::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            index: HashMap::with_hasher(hasher),
+            buckets: HashMap::with_hasher(hasher),
+            leaf_heap: Vec::new(),
             stored: 0,
             evictions: 0,
             restores: 0,
@@ -152,45 +237,207 @@ impl SimHostKvPool {
         }
     }
 
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[inline]
+    fn leaf_less(slots: &[Option<HostKvEntry>], a: u32, b: u32) -> bool {
+        let ea = slots[a as usize]
+            .as_ref()
+            .expect("leaf heap index must refer to an occupied slot");
+        let eb = slots[b as usize]
+            .as_ref()
+            .expect("leaf heap index must refer to an occupied slot");
+        ea.last_touch < eb.last_touch || (ea.last_touch == eb.last_touch && ea.key < eb.key)
+    }
+
+    #[inline]
+    fn sift_up(&mut self, mut pos: usize) {
+        let idx = self.leaf_heap[pos];
+        while pos > 0 {
+            let parent = (pos - 1) >> 1;
+            let parent_idx = self.leaf_heap[parent];
+            if Self::leaf_less(&self.slots, idx, parent_idx) {
+                self.leaf_heap[pos] = parent_idx;
+                self.slots[parent_idx as usize]
+                    .as_mut()
+                    .expect("heap parent slot occupied")
+                    .heap_pos = pos as u32;
+                pos = parent;
+            } else {
+                break;
+            }
+        }
+        self.leaf_heap[pos] = idx;
+        self.slots[idx as usize]
+            .as_mut()
+            .expect("heap slot occupied")
+            .heap_pos = pos as u32;
+    }
+
+    #[inline]
+    fn sift_down(&mut self, mut pos: usize) {
+        let len = self.leaf_heap.len();
+        let idx = self.leaf_heap[pos];
+        loop {
+            let left = (pos << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut smallest = left;
+            if right < len
+                && Self::leaf_less(&self.slots, self.leaf_heap[right], self.leaf_heap[left])
+            {
+                smallest = right;
+            }
+            let child_idx = self.leaf_heap[smallest];
+            if Self::leaf_less(&self.slots, child_idx, idx) {
+                self.leaf_heap[pos] = child_idx;
+                self.slots[child_idx as usize]
+                    .as_mut()
+                    .expect("heap child slot occupied")
+                    .heap_pos = pos as u32;
+                pos = smallest;
+            } else {
+                break;
+            }
+        }
+        self.leaf_heap[pos] = idx;
+        self.slots[idx as usize]
+            .as_mut()
+            .expect("heap slot occupied")
+            .heap_pos = pos as u32;
+    }
+
+    #[inline]
+    fn heap_push(&mut self, idx: u32) {
+        let pos = self.leaf_heap.len();
+        self.leaf_heap.push(idx);
+        self.slots[idx as usize]
+            .as_mut()
+            .expect("pushed leaf slot occupied")
+            .heap_pos = pos as u32;
+        self.sift_up(pos);
+    }
+
+    #[inline]
+    fn heap_remove(&mut self, pos: usize) {
+        let last_pos = self.leaf_heap.len() - 1;
+        let removed = self.leaf_heap.swap_remove(pos);
+        if let Some(entry) = self.slots[removed as usize].as_mut() {
+            entry.heap_pos = NO_HEAP;
+        }
+        if pos < last_pos {
+            let moved = self.leaf_heap[pos];
+            self.slots[moved as usize]
+                .as_mut()
+                .expect("moved leaf slot occupied")
+                .heap_pos = pos as u32;
+            if pos > 0 && Self::leaf_less(&self.slots, moved, self.leaf_heap[(pos - 1) >> 1]) {
+                self.sift_up(pos);
+            } else {
+                self.sift_down(pos);
+            }
+        }
+    }
+
+    #[inline]
+    fn heap_pop_min(&mut self) -> Option<u32> {
+        if self.leaf_heap.is_empty() {
+            return None;
+        }
+        let min_idx = self.leaf_heap.swap_remove(0);
+        if let Some(entry) = self.slots[min_idx as usize].as_mut() {
+            entry.heap_pos = NO_HEAP;
+        }
+        if !self.leaf_heap.is_empty() {
+            let moved = self.leaf_heap[0];
+            self.slots[moved as usize]
+                .as_mut()
+                .expect("moved root slot occupied")
+                .heap_pos = 0;
+            self.sift_down(0);
+        }
+        Some(min_idx)
+    }
+
     fn touch(&mut self, key: PrefixKey) {
         self.touch_seq = self.touch_seq.saturating_add(1);
         let seq = self.touch_seq;
-        let mut cursor = Some(key);
-        while let Some(k) = cursor {
-            let Some(entry) = self.entries.get_mut(&k) else {
-                break;
+        let Some(&start_idx) = self.index.get(&key) else {
+            return;
+        };
+        self.touch_chain(start_idx, seq);
+    }
+
+    #[inline]
+    fn touch_idx(&mut self, start_idx: u32) {
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        let seq = self.touch_seq;
+        self.touch_chain(start_idx, seq);
+    }
+
+    #[inline]
+    fn touch_chain(&mut self, start_idx: u32, seq: u64) {
+        let mut cursor = Some(start_idx);
+        while let Some(idx) = cursor {
+            let (is_leaf, old_touch, heap_pos, parent_idx) = {
+                let Some(entry) = self.slots[idx as usize].as_mut() else {
+                    break;
+                };
+                let old = entry.last_touch;
+                entry.last_touch = seq;
+                (entry.children == 0, old, entry.heap_pos, entry.parent_idx)
             };
-            let old_touch = entry.last_touch;
-            if entry.children == 0 {
-                self.leaves.remove(&(old_touch, k));
-                self.leaves.insert((seq, k));
+            if is_leaf && heap_pos != NO_HEAP {
+                if seq > old_touch {
+                    self.sift_down(heap_pos as usize);
+                } else if seq < old_touch {
+                    self.sift_up(heap_pos as usize);
+                }
             }
-            entry.last_touch = seq;
-            cursor = entry.parent;
+            cursor = parent_idx;
         }
     }
 
     fn evict_one_leaf(&mut self) -> bool {
-        let Some((_touch, key)) = self.leaves.pop_first() else {
+        let Some(idx) = self.heap_pop_min() else {
             return false;
         };
-        let Some(entry) = self.entries.remove(&key) else {
+        let Some(entry) = self.slots[idx as usize].take() else {
             return false;
         };
+        self.free_slots.push(idx);
+        self.index.remove(&entry.key);
         self.used_pages = self.used_pages.saturating_sub(entry.delta_pages);
         self.evictions = self.evictions.saturating_add(1);
-        if let Some(bucket_keys) = self.buckets.get_mut(&entry.bucket) {
-            bucket_keys.retain(|&k| k != key);
-            if bucket_keys.is_empty() {
+        if let Some(bucket_slots) = self.buckets.get_mut(&entry.bucket) {
+            let bpos = entry.bucket_pos as usize;
+            debug_assert_eq!(bucket_slots[bpos], idx);
+            bucket_slots.swap_remove(bpos);
+            if bpos < bucket_slots.len() {
+                let moved = bucket_slots[bpos];
+                self.slots[moved as usize]
+                    .as_mut()
+                    .expect("moved bucket slot occupied")
+                    .bucket_pos = bpos as u32;
+            }
+            if bucket_slots.is_empty() {
                 self.buckets.remove(&entry.bucket);
             }
         }
-        if let Some(parent_key) = entry.parent
-            && let Some(parent) = self.entries.get_mut(&parent_key)
-        {
-            parent.children = parent.children.saturating_sub(1);
-            if parent.children == 0 {
-                self.leaves.insert((parent.last_touch, parent_key));
+        if let Some(parent_idx) = entry.parent_idx {
+            let became_leaf = if let Some(parent) = self.slots[parent_idx as usize].as_mut() {
+                parent.children = parent.children.saturating_sub(1);
+                parent.children == 0
+            } else {
+                false
+            };
+            if became_leaf {
+                self.heap_push(parent_idx);
             }
         }
         true
@@ -200,29 +447,29 @@ impl SimHostKvPool {
         if self.capacity_pages == 0 || page_tokens == 0 {
             return;
         }
-        if self.entries.contains_key(&ckpt.key) {
-            self.touch(ckpt.key);
+        if let Some(&existing_idx) = self.index.get(&ckpt.key) {
+            self.touch_idx(existing_idx);
             return;
         }
-        let parent = ckpt
+        let parent_info = ckpt
             .ancestors
             .iter()
-            .copied()
-            .find(|anc| self.entries.contains_key(anc));
+            .find_map(|anc| self.index.get(anc).map(|&idx| (idx, anc.consumed_tokens)));
         let total_pages = ckpt.key.consumed_tokens / page_tokens;
-        let parent_pages = parent.map_or(0, |p| p.consumed_tokens / page_tokens);
+        let parent_pages = parent_info.map_or(0, |(_, c)| c / page_tokens);
         let delta_pages = total_pages.saturating_sub(parent_pages);
         if delta_pages > self.capacity_pages {
             return;
         }
         // Protect chosen parent chain from self-eviction while making room.
-        if let Some(p) = parent {
-            self.touch(p);
+        if let Some((p_idx, _)) = parent_info {
+            self.touch_idx(p_idx);
         }
+        let parent_idx = parent_info.map(|(p_idx, _)| p_idx);
         while self.used_pages.saturating_add(delta_pages) > self.capacity_pages {
             // Avoid evicting the chosen parent itself.
-            if let Some(&(_, candidate)) = self.leaves.first()
-                && parent == Some(candidate)
+            if let Some(&candidate_idx) = self.leaf_heap.first()
+                && parent_idx == Some(candidate_idx)
             {
                 break;
             }
@@ -233,34 +480,50 @@ impl SimHostKvPool {
         if self.used_pages.saturating_add(delta_pages) > self.capacity_pages {
             return;
         }
-        if let Some(parent_key) = parent
-            && let Some(p_entry) = self.entries.get_mut(&parent_key)
-        {
-            if p_entry.children == 0 {
-                self.leaves.remove(&(p_entry.last_touch, parent_key));
+        if let Some(p_idx) = parent_idx {
+            let remove_pos = if let Some(p_entry) = self.slots[p_idx as usize].as_mut() {
+                let was_leaf = p_entry.children == 0;
+                p_entry.children += 1;
+                if was_leaf && p_entry.heap_pos != NO_HEAP {
+                    Some(p_entry.heap_pos as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(pos) = remove_pos {
+                self.heap_remove(pos);
             }
-            p_entry.children += 1;
         }
         self.touch_seq = self.touch_seq.saturating_add(1);
         let seq = self.touch_seq;
-        self.entries.insert(
-            ckpt.key,
-            HostKvEntry {
-                bucket: ckpt.bucket,
-                consumed_tokens: ckpt.key.consumed_tokens,
-                parent,
-                delta_pages,
-                children: 0,
-                last_touch: seq,
-            },
-        );
-        self.buckets.entry(ckpt.bucket).or_default().push(ckpt.key);
-        self.leaves.insert((seq, ckpt.key));
+        let idx = self.free_slots.pop().unwrap_or_else(|| {
+            let next = u32::try_from(self.slots.len()).expect("host KV pool slot count fits u32");
+            self.slots.push(None);
+            next
+        });
+        let bucket_vec = self.buckets.entry(ckpt.bucket).or_default();
+        let bucket_pos = u32::try_from(bucket_vec.len()).expect("host KV bucket length fits u32");
+        bucket_vec.push(idx);
+        self.slots[idx as usize] = Some(HostKvEntry {
+            key: ckpt.key,
+            bucket: ckpt.bucket,
+            bucket_pos,
+            consumed_tokens: ckpt.key.consumed_tokens,
+            parent_idx,
+            delta_pages,
+            children: 0,
+            last_touch: seq,
+            heap_pos: NO_HEAP,
+        });
+        self.index.insert(ckpt.key, idx);
+        self.heap_push(idx);
         self.used_pages = self.used_pages.saturating_add(delta_pages);
         self.stored = self.stored.saturating_add(1);
-        self.bytes_out = self
-            .bytes_out
-            .saturating_add(delta_pages.saturating_mul(SIM_HOST_KV_PAGE_BYTES) + SIM_HOST_KV_ROW_BYTES);
+        self.bytes_out = self.bytes_out.saturating_add(
+            delta_pages.saturating_mul(SIM_HOST_KV_PAGE_BYTES) + SIM_HOST_KV_ROW_BYTES,
+        );
     }
 
     fn lookup(
@@ -269,13 +532,13 @@ impl SimHostKvPool {
         resident_tokens: u64,
         page_tokens: u64,
     ) -> Option<(PrefixKey, u64, usize)> {
-        if self.entries.is_empty() || page_tokens == 0 {
+        if self.index.is_empty() || page_tokens == 0 {
             return None;
         }
         let block = flare_selene::HASH_BLOCK_TOKENS as u64;
         let prompt_tokens = history.token_count();
         let root = history.key_at(0)?;
-        let mut best: Option<(PrefixKey, u64)> = None;
+        let mut best: Option<(u32, PrefixKey, u64)> = None;
         let probes = history
             .aligned_boundaries()
             .iter()
@@ -284,15 +547,15 @@ impl SimHostKvPool {
             .chain(std::iter::once(&root))
             .take_while(|b| b.consumed_tokens.saturating_add(block) > resident_tokens);
         for boundary in probes {
-            if let Some(keys) = self.buckets.get(&boundary.digest) {
-                for &key in keys {
-                    if let Some(entry) = self.entries.get(&key)
+            if let Some(slot_indices) = self.buckets.get(&boundary.digest) {
+                for &idx in slot_indices {
+                    if let Some(entry) = self.slots[idx as usize].as_ref()
                         && entry.consumed_tokens > resident_tokens
                         && entry.consumed_tokens <= prompt_tokens
-                        && best.is_none_or(|(_, best_c)| entry.consumed_tokens > best_c)
-                        && history.key_at(entry.consumed_tokens) == Some(key)
+                        && best.is_none_or(|(_, _, best_c)| entry.consumed_tokens > best_c)
+                        && history.key_at(entry.consumed_tokens) == Some(entry.key)
                     {
-                        best = Some((key, entry.consumed_tokens));
+                        best = Some((idx, entry.key, entry.consumed_tokens));
                     }
                 }
             }
@@ -300,10 +563,10 @@ impl SimHostKvPool {
                 break;
             }
         }
-        let (key, consumed_tokens) = best?;
-        self.touch(key);
-        let delta_pages = (consumed_tokens / page_tokens)
-            .saturating_sub(resident_tokens / page_tokens) as usize;
+        let (idx, key, consumed_tokens) = best?;
+        self.touch_idx(idx);
+        let delta_pages =
+            (consumed_tokens / page_tokens).saturating_sub(resident_tokens / page_tokens) as usize;
         Some((key, consumed_tokens, delta_pages))
     }
 
@@ -780,7 +1043,7 @@ fn snapshot_fleet_cache(ranks: &[RankState]) -> FleetCacheSnapshot {
                     .host_kv_capacity_pages
                     .saturating_add(p.capacity_pages);
                 snap.host_kv_used_pages = snap.host_kv_used_pages.saturating_add(p.used_pages);
-                snap.host_kv_records = snap.host_kv_records.saturating_add(p.entries.len());
+                snap.host_kv_records = snap.host_kv_records.saturating_add(p.len());
                 snap.host_kv_stored = snap.host_kv_stored.saturating_add(p.stored);
                 snap.host_kv_evictions = snap.host_kv_evictions.saturating_add(p.evictions);
                 snap.host_kv_restores = snap.host_kv_restores.saturating_add(p.restores);
@@ -3133,5 +3396,536 @@ mod wide_selector_parity_tests {
         );
         assert_eq!(rank.usable_kv_pages, 8_192);
         assert_eq!(rank.scheduler.free_snapshot_count(), 512);
+    }
+}
+
+#[cfg(test)]
+mod sim_host_kv_pool_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Verbatim pre-change `HashMap + BTreeSet + bucket.retain` reference implementation
+    /// used as a differential parity oracle for the arena-indexed `SimHostKvPool`.
+    #[derive(Clone, Debug)]
+    struct RefEntry {
+        bucket: [u8; 16],
+        consumed_tokens: u64,
+        parent: Option<PrefixKey>,
+        delta_pages: u64,
+        children: usize,
+        last_touch: u64,
+    }
+
+    struct RefSimHostKvPool {
+        capacity_pages: u64,
+        used_pages: u64,
+        touch_seq: u64,
+        entries: HashMap<PrefixKey, RefEntry>,
+        buckets: HashMap<[u8; 16], Vec<PrefixKey>>,
+        leaves: BTreeSet<(u64, PrefixKey)>,
+        stored: u64,
+        evictions: u64,
+        bytes_out: u64,
+    }
+
+    impl RefSimHostKvPool {
+        fn new(capacity_pages: u64) -> Self {
+            Self {
+                capacity_pages,
+                used_pages: 0,
+                touch_seq: 0,
+                entries: HashMap::new(),
+                buckets: HashMap::new(),
+                leaves: BTreeSet::new(),
+                stored: 0,
+                evictions: 0,
+                bytes_out: 0,
+            }
+        }
+
+        fn touch(&mut self, key: PrefixKey) {
+            self.touch_seq = self.touch_seq.saturating_add(1);
+            let seq = self.touch_seq;
+            let mut cursor = Some(key);
+            while let Some(k) = cursor {
+                let Some(entry) = self.entries.get_mut(&k) else {
+                    break;
+                };
+                let old_touch = entry.last_touch;
+                if entry.children == 0 {
+                    self.leaves.remove(&(old_touch, k));
+                    self.leaves.insert((seq, k));
+                }
+                entry.last_touch = seq;
+                cursor = entry.parent;
+            }
+        }
+
+        fn evict_one_leaf(&mut self) -> bool {
+            let Some((_touch, key)) = self.leaves.pop_first() else {
+                return false;
+            };
+            let Some(entry) = self.entries.remove(&key) else {
+                return false;
+            };
+            self.used_pages = self.used_pages.saturating_sub(entry.delta_pages);
+            self.evictions = self.evictions.saturating_add(1);
+            if let Some(bucket_keys) = self.buckets.get_mut(&entry.bucket) {
+                bucket_keys.retain(|&k| k != key);
+                if bucket_keys.is_empty() {
+                    self.buckets.remove(&entry.bucket);
+                }
+            }
+            if let Some(parent_key) = entry.parent
+                && let Some(parent) = self.entries.get_mut(&parent_key)
+            {
+                parent.children = parent.children.saturating_sub(1);
+                if parent.children == 0 {
+                    self.leaves.insert((parent.last_touch, parent_key));
+                }
+            }
+            true
+        }
+
+        fn publish(&mut self, ckpt: &PublishedCheckpoint, page_tokens: u64) {
+            if self.capacity_pages == 0 || page_tokens == 0 {
+                return;
+            }
+            if self.entries.contains_key(&ckpt.key) {
+                self.touch(ckpt.key);
+                return;
+            }
+            let parent = ckpt
+                .ancestors
+                .iter()
+                .copied()
+                .find(|anc| self.entries.contains_key(anc));
+            let total_pages = ckpt.key.consumed_tokens / page_tokens;
+            let parent_pages = parent.map_or(0, |p| p.consumed_tokens / page_tokens);
+            let delta_pages = total_pages.saturating_sub(parent_pages);
+            if delta_pages > self.capacity_pages {
+                return;
+            }
+            if let Some(p) = parent {
+                self.touch(p);
+            }
+            while self.used_pages.saturating_add(delta_pages) > self.capacity_pages {
+                if let Some(&(_, candidate)) = self.leaves.first()
+                    && parent == Some(candidate)
+                {
+                    break;
+                }
+                if !self.evict_one_leaf() {
+                    break;
+                }
+            }
+            if self.used_pages.saturating_add(delta_pages) > self.capacity_pages {
+                return;
+            }
+            if let Some(parent_key) = parent
+                && let Some(p_entry) = self.entries.get_mut(&parent_key)
+            {
+                if p_entry.children == 0 {
+                    self.leaves.remove(&(p_entry.last_touch, parent_key));
+                }
+                p_entry.children += 1;
+            }
+            self.touch_seq = self.touch_seq.saturating_add(1);
+            let seq = self.touch_seq;
+            self.entries.insert(
+                ckpt.key,
+                RefEntry {
+                    bucket: ckpt.bucket,
+                    consumed_tokens: ckpt.key.consumed_tokens,
+                    parent,
+                    delta_pages,
+                    children: 0,
+                    last_touch: seq,
+                },
+            );
+            self.buckets.entry(ckpt.bucket).or_default().push(ckpt.key);
+            self.leaves.insert((seq, ckpt.key));
+            self.used_pages = self.used_pages.saturating_add(delta_pages);
+            self.stored = self.stored.saturating_add(1);
+            self.bytes_out = self.bytes_out.saturating_add(
+                delta_pages.saturating_mul(SIM_HOST_KV_PAGE_BYTES) + SIM_HOST_KV_ROW_BYTES,
+            );
+        }
+
+        fn lookup(
+            &mut self,
+            history: &dyn flare_selene::History,
+            resident_tokens: u64,
+            page_tokens: u64,
+        ) -> Option<(PrefixKey, u64, usize)> {
+            if self.entries.is_empty() || page_tokens == 0 {
+                return None;
+            }
+            let block = flare_selene::HASH_BLOCK_TOKENS as u64;
+            let prompt_tokens = history.token_count();
+            let root = history.key_at(0)?;
+            let mut best: Option<(PrefixKey, u64)> = None;
+            let probes = history
+                .aligned_boundaries()
+                .iter()
+                .rev()
+                .filter(|b| b.consumed_tokens <= prompt_tokens)
+                .chain(std::iter::once(&root))
+                .take_while(|b| b.consumed_tokens.saturating_add(block) > resident_tokens);
+            for boundary in probes {
+                if let Some(keys) = self.buckets.get(&boundary.digest) {
+                    for &key in keys {
+                        if let Some(entry) = self.entries.get(&key)
+                            && entry.consumed_tokens > resident_tokens
+                            && entry.consumed_tokens <= prompt_tokens
+                            && best.is_none_or(|(_, best_c)| entry.consumed_tokens > best_c)
+                            && history.key_at(entry.consumed_tokens) == Some(key)
+                        {
+                            best = Some((key, entry.consumed_tokens));
+                        }
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+            }
+            let (key, consumed_tokens) = best?;
+            self.touch(key);
+            let delta_pages = (consumed_tokens / page_tokens)
+                .saturating_sub(resident_tokens / page_tokens)
+                as usize;
+            Some((key, consumed_tokens, delta_pages))
+        }
+    }
+
+    struct SynthHistory {
+        tokens: u64,
+        root: PrefixKey,
+        boundaries: Vec<PrefixKey>,
+        by_consumed: HashMap<u64, PrefixKey>,
+    }
+
+    impl flare_selene::History for SynthHistory {
+        fn token_count(&self) -> u64 {
+            self.tokens
+        }
+        fn key_at(&self, consumed_tokens: u64) -> Option<PrefixKey> {
+            if consumed_tokens == 0 {
+                Some(self.root)
+            } else {
+                self.by_consumed.get(&consumed_tokens).copied()
+            }
+        }
+        fn aligned_boundaries(&self) -> &[PrefixKey] {
+            &self.boundaries
+        }
+    }
+
+    fn make_digest(a: u64, b: u64) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&a.to_le_bytes());
+        out[8..].copy_from_slice(&b.to_le_bytes());
+        out
+    }
+
+    fn make_ckpt(
+        id: u64,
+        key: PrefixKey,
+        bucket: [u8; 16],
+        ancestors: Vec<PrefixKey>,
+    ) -> PublishedCheckpoint {
+        PublishedCheckpoint {
+            capture_role: flare_selene::CaptureRole::Endpoint,
+            id: flare_selene::CheckpointId::new(id),
+            key,
+            ancestors,
+            bucket,
+            chain_pages: Vec::new(),
+            tail_pages: 0,
+            slot: flare_selene::StateSlotId(0),
+            prefill_saved_ns: 0,
+        }
+    }
+
+    fn assert_pool_invariants(pool: &SimHostKvPool) {
+        let mut occupied = 0usize;
+        let mut child_counts = vec![0u32; pool.slots.len()];
+        let mut heap_expected = 0usize;
+        for (slot_idx, slot) in pool.slots.iter().enumerate() {
+            if let Some(entry) = slot {
+                occupied += 1;
+                assert_eq!(pool.index.get(&entry.key), Some(&(slot_idx as u32)));
+                let bvec = pool
+                    .buckets
+                    .get(&entry.bucket)
+                    .expect("occupied entry must be present in bucket");
+                assert_eq!(bvec[entry.bucket_pos as usize], slot_idx as u32);
+                if let Some(p) = entry.parent_idx {
+                    assert!(pool.slots[p as usize].is_some(), "dangling parent_idx");
+                    child_counts[p as usize] += 1;
+                }
+                if entry.children == 0 {
+                    heap_expected += 1;
+                    assert_ne!(entry.heap_pos, NO_HEAP);
+                    assert_eq!(pool.leaf_heap[entry.heap_pos as usize], slot_idx as u32);
+                } else {
+                    assert_eq!(entry.heap_pos, NO_HEAP);
+                }
+            }
+        }
+        assert_eq!(occupied, pool.len());
+        assert_eq!(occupied + pool.free_slots.len(), pool.slots.len());
+        assert_eq!(pool.leaf_heap.len(), heap_expected);
+        for (slot_idx, slot) in pool.slots.iter().enumerate() {
+            if let Some(entry) = slot {
+                assert_eq!(entry.children, child_counts[slot_idx]);
+            }
+        }
+        for pos in 1..pool.leaf_heap.len() {
+            let parent = (pos - 1) >> 1;
+            assert!(
+                !SimHostKvPool::leaf_less(&pool.slots, pool.leaf_heap[pos], pool.leaf_heap[parent]),
+                "min-heap violated at pos={pos}"
+            );
+        }
+    }
+
+    #[test]
+    fn sim_host_kv_pool_matches_reference_oracle_across_10k_randomized_churn_ops() {
+        let block = flare_selene::HASH_BLOCK_TOKENS as u64;
+        let page_tokens = 128u64;
+        let mut opt = SimHostKvPool::new(512);
+        let mut reference = RefSimHostKvPool::new(512);
+        let mut rng = SimRng::new(0x51a7_c0de_2026_1213);
+
+        // Pre-build 64 branching conversation chains sharing 8 root buckets to stress
+        // multi-entry buckets, deep ancestor walks, parent-protected evictions, and
+        // historical-touch leaf re-insertion.
+        let mut chains: Vec<(Vec<PublishedCheckpoint>, SynthHistory)> = Vec::new();
+        let mut ckpt_id = 1u64;
+        for chain_i in 0..64u64 {
+            let root_group = chain_i % 8;
+            let root_digest = make_digest(0xaa00 + root_group, 0xbb00);
+            let root_key = PrefixKey {
+                consumed_tokens: 0,
+                digest: root_digest,
+            };
+            let mut boundaries = Vec::new();
+            let mut by_consumed = HashMap::new();
+            let mut ancestors_so_far: Vec<PrefixKey> = Vec::new();
+            let mut ckpts = Vec::new();
+            let depth = 3 + (chain_i % 6);
+            for step in 1..=depth {
+                let b_idx = step / 2;
+                let b_consumed = b_idx * block;
+                let bucket_digest = if b_idx == 0 {
+                    root_digest
+                } else {
+                    make_digest(0x1000 + root_group * 32 + b_idx, chain_i / 4)
+                };
+                if b_idx > 0
+                    && boundaries
+                        .last()
+                        .is_none_or(|last: &PrefixKey| last.consumed_tokens < b_consumed)
+                {
+                    let bkey = PrefixKey {
+                        consumed_tokens: b_consumed,
+                        digest: bucket_digest,
+                    };
+                    boundaries.push(bkey);
+                    by_consumed.insert(b_consumed, bkey);
+                }
+                let consumed =
+                    b_consumed + ((step % 2) * 1 + 1) * page_tokens + (chain_i % 3) * page_tokens;
+                let key = PrefixKey {
+                    consumed_tokens: consumed,
+                    digest: make_digest(0x5000 + chain_i * 64 + step, consumed),
+                };
+                by_consumed.insert(consumed, key);
+                let mut ancs = ancestors_so_far.clone();
+                ancs.reverse();
+                ckpts.push(make_ckpt(ckpt_id, key, bucket_digest, ancs));
+                ckpt_id += 1;
+                ancestors_so_far.push(key);
+            }
+            let max_tok = ancestors_so_far.last().unwrap().consumed_tokens + page_tokens;
+            chains.push((
+                ckpts,
+                SynthHistory {
+                    tokens: max_tok,
+                    root: root_key,
+                    boundaries,
+                    by_consumed,
+                },
+            ));
+        }
+
+        for op in 0..10_000usize {
+            let pick = (rng.next_u64() as usize) % chains.len();
+            let mode = rng.next_u64() % 10;
+            if mode < 5 {
+                let (ref ckpts, _) = chains[pick];
+                let step = (rng.next_u64() as usize) % ckpts.len();
+                opt.publish(&ckpts[step], page_tokens);
+                reference.publish(&ckpts[step], page_tokens);
+            } else if mode < 8 {
+                let (_, ref hist) = chains[pick];
+                let resident = ((rng.next_u64() % 4) * page_tokens).min(hist.tokens);
+                let got = opt.lookup(hist, resident, page_tokens);
+                let exp = reference.lookup(hist, resident, page_tokens);
+                assert_eq!(
+                    got, exp,
+                    "lookup mismatch at op={op} chain={pick} resident={resident}"
+                );
+            } else {
+                let (ref ckpts, _) = chains[pick];
+                let step = (rng.next_u64() as usize) % ckpts.len();
+                opt.touch(ckpts[step].key);
+                reference.touch(ckpts[step].key);
+            }
+            assert_eq!(opt.used_pages, reference.used_pages, "used_pages op={op}");
+            assert_eq!(opt.len(), reference.entries.len(), "len op={op}");
+            assert_eq!(opt.stored, reference.stored, "stored op={op}");
+            assert_eq!(opt.evictions, reference.evictions, "evictions op={op}");
+            assert_eq!(opt.bytes_out, reference.bytes_out, "bytes_out op={op}");
+            if op % 250 == 0 {
+                assert_pool_invariants(&opt);
+            }
+        }
+        assert_pool_invariants(&opt);
+
+        // Edge case: tie-breaking when `touch_seq` saturates at `u64::MAX` must match
+        // `BTreeSet<(u64, PrefixKey)>` lexicographical `PrefixKey` ordering identically.
+        let mut sat_opt = SimHostKvPool::new(4);
+        let mut sat_ref = RefSimHostKvPool::new(4);
+        sat_opt.touch_seq = u64::MAX;
+        sat_ref.touch_seq = u64::MAX;
+        for i in (0..8u64).rev() {
+            let key = PrefixKey {
+                consumed_tokens: 256,
+                digest: make_digest(i ^ 3, i),
+            };
+            let ckpt = make_ckpt(1000 + i, key, make_digest(0x77, 0x88), Vec::new());
+            sat_opt.publish(&ckpt, page_tokens);
+            sat_ref.publish(&ckpt, page_tokens);
+            assert_eq!(sat_opt.used_pages, sat_ref.used_pages);
+            assert_eq!(sat_opt.evictions, sat_ref.evictions);
+        }
+        let mut opt_keys: Vec<PrefixKey> = sat_opt.index.keys().copied().collect();
+        let mut ref_keys: Vec<PrefixKey> = sat_ref.entries.keys().copied().collect();
+        opt_keys.sort();
+        ref_keys.sort();
+        assert_eq!(opt_keys, ref_keys);
+        assert_pool_invariants(&sat_opt);
+    }
+
+    #[test]
+    #[ignore = "CPU A/B microbenchmark for SimHostKvPool publish/evict/touch/lookup under C256-C2048 churn"]
+    fn bench_sim_host_kv_pool_churn_ab() {
+        use std::hint::black_box;
+
+        let block = flare_selene::HASH_BLOCK_TOKENS as u64;
+        let page_tokens = 128u64;
+
+        for &(label, capacity_pages, num_chains, bucket_groups, ops) in &[
+            ("c256_cap2048_b16", 2_048u64, 512usize, 32usize, 60_000usize),
+            ("c1024_cap4096_b64", 4_096, 1_024, 16, 60_000),
+            ("c2048_cap8192_b128", 8_192, 2_048, 16, 60_000),
+        ] {
+            let mut chains: Vec<(Vec<PublishedCheckpoint>, SynthHistory)> =
+                Vec::with_capacity(num_chains);
+            let mut ckpt_id = 1u64;
+            for chain_i in 0..num_chains as u64 {
+                let root_group = chain_i % (bucket_groups as u64);
+                let root_digest = make_digest(0xaa00 + root_group, 0xbb00);
+                let root_key = PrefixKey {
+                    consumed_tokens: 0,
+                    digest: root_digest,
+                };
+                let mut boundaries = Vec::new();
+                let mut by_consumed = HashMap::new();
+                let mut ancestors: Vec<PrefixKey> = Vec::new();
+                let mut ckpts = Vec::new();
+                for step in 1..=6u64 {
+                    let b_idx = step / 2;
+                    let b_consumed = b_idx * block;
+                    let bucket_digest = if b_idx == 0 {
+                        root_digest
+                    } else {
+                        make_digest(0x1000 + root_group * 16 + b_idx, 0)
+                    };
+                    if b_idx > 0
+                        && boundaries
+                            .last()
+                            .is_none_or(|last: &PrefixKey| last.consumed_tokens < b_consumed)
+                    {
+                        let bkey = PrefixKey {
+                            consumed_tokens: b_consumed,
+                            digest: bucket_digest,
+                        };
+                        boundaries.push(bkey);
+                        by_consumed.insert(b_consumed, bkey);
+                    }
+                    let consumed =
+                        b_consumed + ((step % 2) + 1) * page_tokens + (chain_i % 4) * page_tokens;
+                    let key = PrefixKey {
+                        consumed_tokens: consumed,
+                        digest: make_digest(0x5000 + chain_i * 16 + step, consumed),
+                    };
+                    by_consumed.insert(consumed, key);
+                    let mut ancs = ancestors.clone();
+                    ancs.reverse();
+                    ckpts.push(make_ckpt(ckpt_id, key, bucket_digest, ancs));
+                    ckpt_id += 1;
+                    ancestors.push(key);
+                }
+                let max_tok = ancestors.last().unwrap().consumed_tokens + page_tokens;
+                chains.push((
+                    ckpts,
+                    SynthHistory {
+                        tokens: max_tok,
+                        root: root_key,
+                        boundaries,
+                        by_consumed,
+                    },
+                ));
+            }
+
+            let mut pool = SimHostKvPool::new(capacity_pages);
+            let mut rng = SimRng::new(0x1234_5678_9abc_def0);
+            let mut fnv = 0xcbf2_9ce4_8422_2325u64;
+            let mix = |h: &mut u64, v: u64| {
+                *h = (*h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+            };
+            let t0 = Instant::now();
+            for _ in 0..ops {
+                let pick = (rng.next_u64() as usize) % chains.len();
+                let mode = rng.next_u64() % 10;
+                if mode < 5 {
+                    let step = (rng.next_u64() as usize) % chains[pick].0.len();
+                    pool.publish(&chains[pick].0[step], page_tokens);
+                } else if mode < 8 {
+                    let resident = (rng.next_u64() % 3) * page_tokens;
+                    if let Some((k, c, d)) = pool.lookup(&chains[pick].1, resident, page_tokens) {
+                        mix(
+                            &mut fnv,
+                            c ^ (d as u64) ^ u64::from_le_bytes(k.digest[..8].try_into().unwrap()),
+                        );
+                    }
+                } else {
+                    let step = (rng.next_u64() as usize) % chains[pick].0.len();
+                    pool.touch(chains[pick].0[step].key);
+                }
+            }
+            let elapsed_ns = t0.elapsed().as_nanos() as f64 / ops as f64;
+            mix(&mut fnv, pool.used_pages);
+            mix(&mut fnv, pool.evictions);
+            mix(&mut fnv, pool.stored);
+            black_box(&pool);
+            println!(
+                "SIM_HOST_KV_BENCH {label}: {elapsed_ns:.1} ns/op (ops={ops} evictions={} stored={} hash={fnv:016x})",
+                pool.evictions, pool.stored
+            );
+        }
     }
 }
