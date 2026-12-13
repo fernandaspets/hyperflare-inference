@@ -560,6 +560,14 @@ impl SurplusHistory {
         self.push_slice(&actual, &forecast);
     }
 
+    /// Build prefix sums in descending `f64::total_cmp` order from encoded keys.
+    ///
+    /// Using `desc_f64_key` / `f64_from_desc_key` keeps key encoding and prefix
+    /// construction internally total-order-consistent across all IEEE-754 bit
+    /// patterns (including `-0.0` and signed NaNs). Any NaN sample still yields
+    /// NaN totals in `SurplusTable::new`, which marks the table `valid = false`
+    /// so `factor` / `factor_valid_scaled` fail safe to `1.0` without reading
+    /// `prefix`.
     fn build_from_scratch(
         depth: usize,
         samples: usize,
@@ -697,6 +705,9 @@ pub(super) struct SurplusTable {
 impl SurplusTable {
     fn new(depth: usize, samples: usize, prefix: Vec<(f64, f64)>) -> Self {
         let (actual_total, forecast_total) = prefix.last().copied().unwrap_or((0.0, 0.0));
+        // IEEE-754 comparisons with NaN evaluate false, so any NaN sample keeps
+        // `valid == false` and forces `factor` / `factor_valid_scaled` to return
+        // `1.0` without consulting `prefix`.
         let valid = actual_total > 1e-9 && forecast_total > 1e-9 && !prefix.is_empty();
         let last = prefix.len().saturating_sub(1);
         Self {
@@ -3479,7 +3490,10 @@ mod tests {
             assert_eq!(got.len(), exp.len(), "{label}: length mismatch");
             for (i, (&(got_a, got_f), &(exp_a, exp_f))) in got.iter().zip(exp).enumerate() {
                 if exp_a.is_nan() {
-                    assert!(got_a.is_nan(), "{label} actual idx={i}: expected NaN, got {got_a}");
+                    assert!(
+                        got_a.is_nan(),
+                        "{label} actual idx={i}: expected NaN, got {got_a}"
+                    );
                 } else {
                     assert_eq!(
                         got_a.to_bits(),
@@ -3488,7 +3502,10 @@ mod tests {
                     );
                 }
                 if exp_f.is_nan() {
-                    assert!(got_f.is_nan(), "{label} forecast idx={i}: expected NaN, got {got_f}");
+                    assert!(
+                        got_f.is_nan(),
+                        "{label} forecast idx={i}: expected NaN, got {got_f}"
+                    );
                 } else {
                     assert_eq!(
                         got_f.to_bits(),
@@ -3535,6 +3552,8 @@ mod tests {
         );
         assert!(table_d1.prefix[5].0.is_nan() && table_d1.prefix[5].1.is_nan());
         assert_prefix_eq(&table_d1.prefix, &ref_d1, "depth-1");
+        assert!(!table_d1.valid);
+        assert_eq!(table_d1.factor(4, 2, 1.0), 1.0);
 
         // Deep path (`table_shared(2)`): exercise `-NaN`, `-0.0`, `+0.0`, and finite values first,
         // then also verify `+NaN` sorts first bit-identically to `b.total_cmp(&a)`.
@@ -3567,6 +3586,8 @@ mod tests {
             table_d2.prefix
         );
         assert_prefix_eq(&table_d2.prefix, &ref_d2, "depth-2");
+        assert!(!table_d2.valid);
+        assert_eq!(table_d2.factor(4, 4, 1.0), 1.0);
 
         // Also check `+NaN` mixed with `-NaN` and signed zeros on the deep path (`+NaN` sorts
         // first in `b.total_cmp(&a)`, making `prefix[1..]` NaN while `prefix[0]` stays 0.0).
@@ -3576,15 +3597,23 @@ mod tests {
             .iter()
             .flat_map(|&(a, _)| a.into_iter().map(|v| f64::from(v).clamp(0.0, 1.0)))
             .collect();
-        all_a.extend([f64::from(pos_nan).clamp(0.0, 1.0), f64::from(-0.0_f32).clamp(0.0, 1.0)]);
+        all_a.extend([
+            f64::from(pos_nan).clamp(0.0, 1.0),
+            f64::from(-0.0_f32).clamp(0.0, 1.0),
+        ]);
         let mut all_f: Vec<f64> = deep_samples
             .iter()
             .flat_map(|&(_, f)| f.into_iter().map(|v| f64::from(v).clamp(0.0, 1.0)))
             .collect();
-        all_f.extend([f64::from(0.1_f32).clamp(0.0, 1.0), f64::from(pos_nan).clamp(0.0, 1.0)]);
+        all_f.extend([
+            f64::from(0.1_f32).clamp(0.0, 1.0),
+            f64::from(pos_nan).clamp(0.0, 1.0),
+        ]);
         let ref_d2_pos = reference_prefix(all_a, all_f);
         assert!(table_d2_pos.prefix[1].0.is_nan() && table_d2_pos.prefix[1].1.is_nan());
         assert_prefix_eq(&table_d2_pos.prefix, &ref_d2_pos, "depth-2 +NaN");
+        assert!(!table_d2_pos.valid);
+        assert_eq!(table_d2_pos.factor(4, 4, 1.0), 1.0);
     }
 
     #[test]
