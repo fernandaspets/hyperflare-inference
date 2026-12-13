@@ -269,6 +269,91 @@ pub(crate) fn prefetch_queue_bytes(index: &Index) -> Result<u64> {
     })
 }
 
+pub(crate) use reader::TableCachePlan;
+
+/// Plans per-group, per-table row-cache budgets across all delivery groups on one host.
+///
+/// Tables whose immutable [`Planes`] appear in only one delivery group receive a private
+/// zero-lock [`RowCache`] (`TableCachePlan::Private`), matching single-group TP sizing exactly.
+/// Tables whose [`Planes`] are shared across multiple DP-EP delivery groups receive one shared
+/// sharded [`SharedRowCache`] (`TableCachePlan::Shared`) sized from the table's full proportional
+/// share of `total_cache_bytes` minus every sharing group's bounded miss workspace, avoiding `W`-way
+/// cache fragmentation while keeping aggregate host memory strictly within `total_cache_bytes`.
+#[cfg_attr(not(any(feature = "runtime-core", test)), allow(dead_code))]
+pub(crate) fn plan_group_row_cache_budgets(
+    groups: &[(&Index, usize)],
+    total_cache_bytes: u64,
+) -> Result<Vec<Vec<TableCachePlan>>> {
+    if total_cache_bytes == 0 {
+        return Ok(groups
+            .iter()
+            .map(|(index, _)| vec![TableCachePlan::Disabled; index.tables.len()])
+            .collect());
+    }
+    struct UniqueTable<'a> {
+        planes: &'a Planes,
+        sharing_count: usize,
+        total_shared_workspace: usize,
+    }
+    let mut uniques: Vec<UniqueTable<'_>> = Vec::new();
+    let mut refs: Vec<Vec<usize>> = Vec::with_capacity(groups.len());
+    for &(index, max_tokens) in groups {
+        let mut group_refs = Vec::with_capacity(index.tables.len());
+        for table in &index.tables {
+            let max_rows = max_tokens
+                .checked_mul(table.heads)
+                .ok_or("embedding row capacity exceeds host range")?;
+            let ws = reader::cached_reader_shared_workspace_bytes(max_rows, table.planes.row_bytes())?;
+            if let Some(pos) = uniques.iter().position(|u| u.planes == &table.planes) {
+                uniques[pos].sharing_count += 1;
+                uniques[pos].total_shared_workspace = uniques[pos]
+                    .total_shared_workspace
+                    .checked_add(ws)
+                    .ok_or("embedding row cache workspace size overflow")?;
+                group_refs.push(pos);
+            } else {
+                let pos = uniques.len();
+                uniques.push(UniqueTable {
+                    planes: &table.planes,
+                    sharing_count: 1,
+                    total_shared_workspace: ws,
+                });
+                group_refs.push(pos);
+            }
+        }
+        refs.push(group_refs);
+    }
+    let unique_total_bytes: u128 = uniques.iter().map(|u| u.planes.total_nbytes()).sum();
+    if unique_total_bytes == 0 {
+        return Ok(groups
+            .iter()
+            .map(|(index, _)| vec![TableCachePlan::Disabled; index.tables.len()])
+            .collect());
+    }
+    let mut unique_plans = Vec::with_capacity(uniques.len());
+    for entry in &uniques {
+        let table_total_budget =
+            usize::try_from(total_cache_bytes as u128 * entry.planes.total_nbytes() / unique_total_bytes)
+                .map_err(|_| "embedding row cache exceeds host address range")?;
+        if entry.sharing_count == 1 {
+            unique_plans.push(TableCachePlan::Private {
+                total_budget: table_total_budget,
+            });
+        } else {
+            let shared_payload_budget = table_total_budget
+                .checked_sub(entry.total_shared_workspace)
+                .ok_or("embedding row cache budget cannot hold its bounded miss workspace")?;
+            unique_plans.push(TableCachePlan::Shared {
+                shared_payload_budget,
+            });
+        }
+    }
+    Ok(refs
+        .into_iter()
+        .map(|group_refs| group_refs.into_iter().map(|idx| unique_plans[idx]).collect())
+        .collect())
+}
+
 struct Staging {
     data: PinnedHost,
     ready: PinnedHost,
@@ -724,6 +809,7 @@ impl Shared {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_sharing(
         index: Index,
         files: &[Arc<std::fs::File>],
@@ -744,29 +830,93 @@ impl Shared {
         if (storage == Storage::Ram || map_weights) && cache_bytes != 0 {
             return Err("embedding row cache requires disk table storage".into());
         }
-        let index = Arc::new(index);
-        let stats = Arc::new(Stats::default());
         let table_bytes: u128 = index
             .tables
             .iter()
             .map(|table| table.planes.total_nbytes())
             .sum();
+        let plans = if cache_bytes == 0 || table_bytes == 0 {
+            vec![TableCachePlan::Disabled; index.tables.len()]
+        } else {
+            index
+                .tables
+                .iter()
+                .map(|table| {
+                    let bytes = table.planes.total_nbytes();
+                    let budget = usize::try_from(cache_bytes as u128 * bytes / table_bytes)
+                        .map_err(|_| "embedding row cache exceeds host address range")?;
+                    Ok(if budget == 0 {
+                        TableCachePlan::Disabled
+                    } else {
+                        TableCachePlan::Private {
+                            total_budget: budget,
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        Self::new_sharing_with_plans(
+            index,
+            files,
+            ranks,
+            max_tokens,
+            context,
+            device,
+            storage,
+            map_weights,
+            &plans,
+            workers,
+            resident_scales,
+            prefetch,
+            thp,
+            progress,
+            shared_planes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(any(feature = "runtime-core", test)), allow(dead_code))]
+    pub(crate) fn new_sharing_with_plans(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        ranks: usize,
+        max_tokens: usize,
+        context: usize,
+        device: i32,
+        storage: Storage,
+        map_weights: bool,
+        table_plans: &[TableCachePlan],
+        workers: usize,
+        resident_scales: bool,
+        prefetch: bool,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
+        shared_planes: &ResidentPlanes,
+    ) -> Result<Arc<Self>> {
+        if table_plans.len() != index.tables.len() {
+            return Err("embedding row cache plan count differs from table count".into());
+        }
+        if (storage == Storage::Ram || map_weights)
+            && table_plans.iter().any(|plan| plan.is_enabled())
+        {
+            return Err("embedding row cache requires disk table storage".into());
+        }
+        let index = Arc::new(index);
+        let stats = Arc::new(Stats::default());
         let readers = index
             .tables
             .iter()
-            .map(|table| {
-                let bytes = table.planes.total_nbytes();
-                let budget = usize::try_from(cache_bytes as u128 * bytes / table_bytes)
-                    .map_err(|_| "embedding row cache exceeds host address range")?;
+            .zip(table_plans.iter().copied())
+            .map(|(table, cache_plan)| {
                 let rows = max_tokens
                     .checked_mul(table.heads)
                     .ok_or("embedding row capacity exceeds host range")?;
-                reader::Reader::from_files_sharing_mapped(
+                reader::Reader::from_files_sharing_planned(
                     files,
                     &table.planes,
                     storage == Storage::Ram,
                     map_weights,
-                    budget,
+                    cache_plan,
                     rows,
                     stats.clone(),
                     workers,
@@ -1229,6 +1379,102 @@ mod tests {
         let index = Index { tables: vec![table.clone(), table] };
         assert_eq!(staging_bytes(&index, 128).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
         assert!(staging_bytes(&index, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn plan_group_row_cache_budgets_shares_dp_ep_tables_and_keeps_single_group_private() {
+        let gib = 1u64 << 30;
+        let make_table = |file: usize, offset: u64, partition: Option<usize>| Table {
+            planes: Planes::two(
+                Plane::single(file, offset, 100_000 * 256, 256),
+                Plane::single(file, offset + 100_000 * 256, 100_000 * 8, 8),
+            ),
+            partition,
+            heads: 8,
+            weights: "w".into(),
+            scales: Some("s".into()),
+            hashes: "h".into(),
+            event: "e".into(),
+            request: None,
+            prefetch: None,
+        };
+        let t0 = make_table(0, 0, None);
+        let t1 = make_table(1, 0, None);
+        let single_index = Index {
+            tables: vec![t0.clone(), t1.clone()],
+        };
+
+        // 1. Disabled when total budget == 0.
+        let disabled = plan_group_row_cache_budgets(&[(&single_index, 4096)], 0).unwrap();
+        assert_eq!(
+            disabled,
+            vec![vec![TableCachePlan::Disabled, TableCachePlan::Disabled]]
+        );
+
+        // 2. Single delivery group (TP4 / TP1): keeps Private zero-lock RowCache with 2 GiB/table.
+        let single = plan_group_row_cache_budgets(&[(&single_index, 4096)], 4 * gib).unwrap();
+        assert_eq!(
+            single,
+            vec![vec![
+                TableCachePlan::Private {
+                    total_budget: (2 * gib) as usize,
+                },
+                TableCachePlan::Private {
+                    total_budget: (2 * gib) as usize,
+                },
+            ]]
+        );
+
+        // 3. DP4-EP4 (4 delivery groups sharing the same 2 tables): allocates ONE SharedRowCache
+        //    per table using the full 2 GiB/table share minus 4x bounded workspaces (~1.96 GiB
+        //    shared payload vs ~0.50 GiB legacy split = ~3.9x unique cached rows within 4 GiB).
+        let dp_indices: Vec<Index> = (0..4)
+            .map(|rank| Index {
+                tables: vec![make_table(0, 0, Some(rank)), make_table(1, 0, Some(rank))],
+            })
+            .collect();
+        let dp_specs: Vec<(&Index, usize)> = dp_indices.iter().map(|idx| (idx, 4096)).collect();
+        let dp_plans = plan_group_row_cache_budgets(&dp_specs, 4 * gib).unwrap();
+        assert_eq!(dp_plans.len(), 4);
+        let ws = reader::cached_reader_shared_workspace_bytes(4096 * 8, 264).unwrap();
+        let expected_shared_payload = (2 * gib) as usize - 4 * ws;
+        for group_plan in &dp_plans {
+            assert_eq!(
+                group_plan,
+                &vec![
+                    TableCachePlan::Shared {
+                        shared_payload_budget: expected_shared_payload,
+                    },
+                    TableCachePlan::Shared {
+                        shared_payload_budget: expected_shared_payload,
+                    },
+                ]
+            );
+        }
+        // Aggregate host RAM across all 4 ranks (2 shared payloads + 8 workspaces) equals 4 GiB.
+        assert_eq!(2 * expected_shared_payload + 8 * ws, (4 * gib) as usize);
+
+        // 4. Mixed topology (1 shared table + 1 rank-distinct table per rank): shared table uses
+        //    SharedRowCache while distinct per-rank tables keep Private zero-lock RowCache.
+        let mixed_indices: Vec<Index> = (0..2)
+            .map(|rank| Index {
+                tables: vec![
+                    make_table(0, 0, Some(rank)),
+                    make_table(rank + 1, 0, Some(rank)),
+                ],
+            })
+            .collect();
+        let mixed_specs: Vec<(&Index, usize)> =
+            mixed_indices.iter().map(|idx| (idx, 1024)).collect();
+        let mixed = plan_group_row_cache_budgets(&mixed_specs, 3 * gib).unwrap();
+        assert!(matches!(mixed[0][0], TableCachePlan::Shared { .. }));
+        assert!(matches!(mixed[1][0], TableCachePlan::Shared { .. }));
+        assert_eq!(mixed[0][0], mixed[1][0]);
+        assert!(matches!(mixed[0][1], TableCachePlan::Private { .. }));
+        assert!(matches!(mixed[1][1], TableCachePlan::Private { .. }));
+
+        // 5. Budget too small for 4x shared workspaces fails cleanly.
+        assert!(plan_group_row_cache_budgets(&dp_specs, (ws * 4) as u64).is_err());
     }
 
     #[test]
