@@ -118,12 +118,12 @@ pub struct BoundContract {
 }
 
 impl BoundContract {
-    fn resolve_graph(
+    fn resolve_graph_with_index(
         &self,
         graph_index: Option<usize>,
         step: &crate::scheduler::ScheduledStep,
         missing: &str,
-    ) -> Result<&BoundGraph> {
+    ) -> Result<(usize, &BoundGraph)> {
         if let Some(index) = graph_index {
             let graph = self.graphs.get(index).ok_or("graph index out of range")?;
             if !graph.matches_step(step, true) {
@@ -133,14 +133,28 @@ impl BoundContract {
                 )
                 .into());
             }
-            return Ok(graph);
+            return Ok((index, graph));
         }
-        let mut matches = self.graphs.iter().filter(|g| g.matches_step(step, false));
-        let graph = matches.next().ok_or(missing)?;
+        let mut matches = self
+            .graphs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.matches_step(step, false));
+        let found = matches.next().ok_or(missing)?;
         if matches.next().is_some() {
             return Err("ambiguous equal-shape graph contract requires explicit graph_index".into());
         }
-        Ok(graph)
+        Ok(found)
+    }
+
+    fn resolve_graph(
+        &self,
+        graph_index: Option<usize>,
+        step: &crate::scheduler::ScheduledStep,
+        missing: &str,
+    ) -> Result<&BoundGraph> {
+        self.resolve_graph_with_index(graph_index, step, missing)
+            .map(|(_, graph)| graph)
     }
 }
 
@@ -206,6 +220,11 @@ struct UnconstrainedMaskCache {
 
 impl UnconstrainedMaskCache {
     #[inline]
+    fn is_empty(&self) -> bool {
+        self.buffers.is_empty()
+    }
+
+    #[inline]
     fn clear(&mut self) {
         self.buffers.clear();
     }
@@ -250,11 +269,21 @@ impl UnconstrainedMaskCache {
         {
             spans.remove(&prev_off);
         }
-        let mut to_remove = Vec::new();
+        let mut small = [0usize; 8];
+        let mut count = 0usize;
+        let mut overflow = Vec::new();
         for (&off, _) in spans.range(write_offset..write_end) {
-            to_remove.push(off);
+            if count < small.len() {
+                small[count] = off;
+                count += 1;
+            } else {
+                overflow.push(off);
+            }
         }
-        for off in to_remove {
+        for &off in &small[..count] {
+            spans.remove(&off);
+        }
+        for off in overflow {
             spans.remove(&off);
         }
     }
@@ -302,6 +331,11 @@ struct StateRowCache {
 }
 
 impl StateRowCache {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.buffers.is_empty()
+    }
+
     #[inline]
     fn clear(&mut self) {
         self.buffers.clear();
@@ -360,6 +394,8 @@ pub struct Inputs {
     unconstrained_masks: UnconstrainedMaskCache,
     /// Resident device shadow per buffer and physical slot for read-only `LiveStateRows`.
     resident_state_rows: StateRowCache,
+    /// Last graph index whose cache-retention filter was already applied.
+    last_retained_graph: Option<usize>,
     /// Resident device shadow per submission row of `packed_grammar_mask` for span diffing
     /// and neutral all-ones (`0xff`) elision.
     packed_grammar_resident: Vec<PackedGrammarResident>,
@@ -680,6 +716,7 @@ impl Inputs {
             samples: Vec::with_capacity(request_capacity),
             unconstrained_masks: UnconstrainedMaskCache::default(),
             resident_state_rows: StateRowCache::default(),
+            last_retained_graph: None,
             packed_grammar_resident: vec![PackedGrammarResident::Unknown; packed_grammar_capacity],
             packed_grammar_free_vecs: Vec::new(),
             packed_grammar_written: vec![false; packed_grammar_capacity],
@@ -726,7 +763,39 @@ impl Inputs {
     pub fn invalidate_mask_caches(&mut self) {
         self.unconstrained_masks.clear();
         self.resident_state_rows.clear();
+        self.last_retained_graph = None;
         self.reset_packed_grammar_resident();
+    }
+
+    #[inline]
+    fn retain_caches_for_graph(&mut self, graph_index: usize) {
+        if self.last_retained_graph == Some(graph_index) {
+            return;
+        }
+        let graph = &self.contract.graphs[graph_index];
+        // Only retain cached bytes while this graph treats the same registered
+        // buffer as a read-only mask/state input. Other bindings, graph state writes,
+        // and graphs without that input may replace its contents.
+        if !self.unconstrained_masks.is_empty() {
+            self.unconstrained_masks.retain_buffers(|name| {
+                graph
+                    .inputs
+                    .iter()
+                    .any(|input| input.cache_mask && input.binding.buffer == name)
+            });
+        }
+        if !self.resident_state_rows.is_empty() {
+            self.resident_state_rows
+                .retain_buffers(|name, width, dtype| {
+                    graph.inputs.iter().any(|input| {
+                        input.cache_state_rows
+                            && input.binding.buffer == name
+                            && input.width == width
+                            && input.dtype == dtype
+                    })
+                });
+        }
+        self.last_retained_graph = Some(graph_index);
     }
 
     pub fn completion_contract(
@@ -775,38 +844,23 @@ impl Inputs {
         image: usize,
         destination_feature_offset: usize,
     ) -> Result<()> {
-        let graph = self
+        let (graph_index, _) = self
             .contract
             .graphs
             .iter()
-            .find(|g| g.kind == GraphKind::Vision && g.tokens == step.token_capacity)
+            .enumerate()
+            .find(|(_, g)| g.kind == GraphKind::Vision && g.tokens == step.token_capacity)
             .ok_or("vision submission lacks a prepared packing plan")?;
-        let tensors = crate::frontend::images::packing::prepare(
+        let validated = crate::frontend::images::packing::validate(
             config,
             handle,
             images,
             image,
             destination_feature_offset,
         )?;
-        let tensors = tensors.uploads();
         self.staging.clear();
-        // Only retain cached bytes while this graph treats the same registered
-        // buffer as a read-only mask input. Other bindings, graph state writes,
-        // and graphs without that input may replace its contents.
-        self.unconstrained_masks.retain_buffers(|name| {
-            graph
-                .inputs
-                .iter()
-                .any(|input| input.cache_mask && input.binding.buffer == name)
-        });
-        self.resident_state_rows.retain_buffers(|name, width, dtype| {
-            graph.inputs.iter().any(|input| {
-                input.cache_state_rows
-                    && input.binding.buffer == name
-                    && input.width == width
-                    && input.dtype == dtype
-            })
-        });
+        self.retain_caches_for_graph(graph_index);
+        let graph = &self.contract.graphs[graph_index];
         for input in &graph.inputs {
             match input.binding.source {
                 ValueSource::RequestSlot => {
@@ -822,22 +876,12 @@ impl Inputs {
                     write_integers(&mut self.staging, input, 0, &[image_slot as i64])?
                 }
                 ValueSource::ImageTensor => {
-                    let tensor = tensors
-                        .iter()
-                        .find(|t| t.buffer == input.binding.tensor)
-                        .ok_or("image layout did not produce a required tensor")?;
-                    if tensor
-                        .offset
-                        .checked_add(tensor.bytes.len())
-                        .is_none_or(|end| end > input.elements * input.dtype.size())
-                    {
-                        return Err("image tensor exceeds prepared graph capacity".into());
-                    }
-                    self.staging.put_bytes(
+                    validated.write_tensor(
+                        &input.binding.tensor,
                         &input.binding.buffer,
-                        tensor.offset,
-                        tensor.bytes,
-                    );
+                        input.elements * input.dtype.size(),
+                        &mut self.staging,
+                    )?;
                 }
                 _ => return Err("invalid image graph value source".into()),
             }
@@ -953,29 +997,19 @@ impl Inputs {
     }
 
     fn pack_zero_live_inner(&mut self, graph_index: usize, config: &ModelConfig) -> Result<()> {
-        let graph = self
-            .contract
-            .graphs
-            .get(graph_index)
-            .ok_or("zero-live graph index out of range")?;
-        if graph.kind == GraphKind::ScoredPrefill {
-            return Err("zero-live staging does not support scored prefill graphs".into());
+        {
+            let graph = self
+                .contract
+                .graphs
+                .get(graph_index)
+                .ok_or("zero-live graph index out of range")?;
+            if graph.kind == GraphKind::ScoredPrefill {
+                return Err("zero-live staging does not support scored prefill graphs".into());
+            }
         }
         self.staging.clear();
-        self.unconstrained_masks.retain_buffers(|name| {
-            graph
-                .inputs
-                .iter()
-                .any(|input| input.cache_mask && input.binding.buffer == name)
-        });
-        self.resident_state_rows.retain_buffers(|name, width, dtype| {
-            graph.inputs.iter().any(|input| {
-                input.cache_state_rows
-                    && input.binding.buffer == name
-                    && input.width == width
-                    && input.dtype == dtype
-            })
-        });
+        self.retain_caches_for_graph(graph_index);
+        let graph = &self.contract.graphs[graph_index];
         let request_capacity = config.limits.request_capacity();
         if let Some((cached_capacity, template)) = self.zero_live_templates[graph_index].as_ref()
             && *cached_capacity == request_capacity
@@ -1064,70 +1098,62 @@ impl Inputs {
         packed_grammar_rows: &[PackedGrammarRow<'_>],
         require_full_row: bool,
     ) -> Result<()> {
-        let graph = self.contract.resolve_graph(
+        let (resolved_graph_index, _) = self.contract.resolve_graph_with_index(
             graph_index,
             step,
             "submission has no resolved packing plan",
         )?;
-        let neutralize_slot_grammar = graph.neutralizes_slot_grammar;
-        if graph.kind.is_prefill() && graph.batch >= 2 {
-            let mut total_tokens = 0usize;
-            for lane in &step.lanes {
-                if lane.tokens > graph.packed_prefill_query_limit {
-                    return Err("packed prefill lane exceeds per-request token capacity".into());
-                }
-                let live = scheduler.request(lane.request)?;
-                if live.image_slot.is_some() {
-                    return Err("packed prefill graph does not support image-conditioned lanes".into());
-                }
-                let slot = lane.request.slot as usize;
-                let admission = admissions[slot]
-                    .as_ref()
-                    .ok_or("missing packing admission")?;
-                let start = usize::try_from(lane.start_position)
-                    .map_err(|_| "prompt offset overflow")?;
-                let end = start
-                    .checked_add(lane.tokens)
-                    .ok_or("prompt extent overflow")?;
-                if admission
-                    .data
-                    .spans
-                    .iter()
-                    .any(|span| span.start < end && span.end > start)
-                    || admission
+        {
+            let graph = &self.contract.graphs[resolved_graph_index];
+            if graph.kind.is_prefill() && graph.batch >= 2 {
+                let mut total_tokens = 0usize;
+                for lane in &step.lanes {
+                    if lane.tokens > graph.packed_prefill_query_limit {
+                        return Err("packed prefill lane exceeds per-request token capacity".into());
+                    }
+                    let live = scheduler.request(lane.request)?;
+                    if live.image_slot.is_some() {
+                        return Err(
+                            "packed prefill graph does not support image-conditioned lanes".into(),
+                        );
+                    }
+                    let slot = lane.request.slot as usize;
+                    let admission = admissions[slot]
+                        .as_ref()
+                        .ok_or("missing packing admission")?;
+                    let start = usize::try_from(lane.start_position)
+                        .map_err(|_| "prompt offset overflow")?;
+                    let end = start
+                        .checked_add(lane.tokens)
+                        .ok_or("prompt extent overflow")?;
+                    if admission
                         .data
-                        .vision_token_indices
-                        .get(start..end)
-                        .is_some_and(|indices| indices.iter().any(|&index| index >= 0))
-                {
-                    return Err("packed prefill graph does not support image-conditioned lanes".into());
+                        .spans
+                        .iter()
+                        .any(|span| span.start < end && span.end > start)
+                        || admission
+                            .data
+                            .vision_token_indices
+                            .get(start..end)
+                            .is_some_and(|indices| indices.iter().any(|&index| index >= 0))
+                    {
+                        return Err(
+                            "packed prefill graph does not support image-conditioned lanes".into(),
+                        );
+                    }
+                    total_tokens = total_tokens
+                        .checked_add(lane.tokens)
+                        .ok_or("packed prefill token sum overflow")?;
                 }
-                total_tokens = total_tokens
-                    .checked_add(lane.tokens)
-                    .ok_or("packed prefill token sum overflow")?;
-            }
-            if total_tokens > graph.packed_tokens {
-                return Err("packed prefill lanes exceed packed token capacity".into());
+                if total_tokens > graph.packed_tokens {
+                    return Err("packed prefill lanes exceed packed token capacity".into());
+                }
             }
         }
         self.staging.clear();
-        // Only retain cached bytes while this graph treats the same registered
-        // buffer as a read-only mask input. Other bindings, graph state writes,
-        // and graphs without that input may replace its contents.
-        self.unconstrained_masks.retain_buffers(|name| {
-            graph
-                .inputs
-                .iter()
-                .any(|input| input.cache_mask && input.binding.buffer == name)
-        });
-        self.resident_state_rows.retain_buffers(|name, width, dtype| {
-            graph.inputs.iter().any(|input| {
-                input.cache_state_rows
-                    && input.binding.buffer == name
-                    && input.width == width
-                    && input.dtype == dtype
-            })
-        });
+        self.retain_caches_for_graph(resolved_graph_index);
+        let graph = &self.contract.graphs[resolved_graph_index];
+        let neutralize_slot_grammar = graph.neutralizes_slot_grammar;
         let lanes = step.lanes.len();
         if self.lookahead.len() < lanes {
             self.lookahead.resize(lanes, (0, 0));
@@ -1236,6 +1262,100 @@ impl Inputs {
                     self.integers.clear();
                     self.integers.resize(elements, binding.padding);
                 }
+            }
+            // Fast path for contiguous `ActiveRow` `SamplingParameters` (`width == 6`): batch all
+            // lanes into `self.core_parameters` and emit one upload instead of `lanes` slot writes.
+            if binding.indexing == InputIndexing::ActiveRow
+                && binding.source == ValueSource::SamplingParameters
+                && lanes * 6 * size_of::<f32>() <= 256 * 1024
+            {
+                if lanes == 0 {
+                    continue;
+                }
+                self.core_parameters.clear();
+                self.core_parameters.reserve(lanes * 6);
+                for lane in &step.lanes {
+                    let slot = lane.request.slot as usize;
+                    let admission = admissions[slot]
+                        .as_ref()
+                        .ok_or("missing packing admission")?;
+                    let _ = scheduler.request(lane.request)?;
+                    self.core_parameters
+                        .extend_from_slice(&admission.sampling.values());
+                }
+                write_floats(&mut self.staging, input, 0, &self.core_parameters)?;
+                continue;
+            }
+            // Fast path for dense scalar (`width == 1`) `ActiveRow` / `SubmissionRow` integer
+            // bindings: evaluate all lanes directly into `self.integers` with zero `self.values`
+            // bounce and a single `write_integers` staging call per binding.
+            if input.width == 1
+                && matches!(
+                    binding.indexing,
+                    InputIndexing::ActiveRow | InputIndexing::SubmissionRow
+                )
+                && (binding.indexing == InputIndexing::SubmissionRow
+                    || lanes * input.dtype.size() <= 256 * 1024)
+                && is_dense_scalar_integer_source(binding.source, graph.kind)
+            {
+                let samples = external_samples.unwrap_or(&self.samples);
+                if binding.indexing == InputIndexing::ActiveRow {
+                    if lanes == 0 {
+                        continue;
+                    }
+                    self.integers.clear();
+                    self.integers.reserve(lanes);
+                    for (row, lane) in step.lanes.iter().enumerate() {
+                        let slot = lane.request.slot as usize;
+                        let admission = admissions[slot]
+                            .as_ref()
+                            .ok_or("missing packing admission")?;
+                        let live = scheduler.request(lane.request)?;
+                        let value = eval_dense_scalar_integer(
+                            binding.source,
+                            config,
+                            scheduler,
+                            lane,
+                            row,
+                            slot,
+                            admission,
+                            live,
+                            lookahead,
+                            samples,
+                        )?;
+                        self.integers.push(value);
+                    }
+                    write_integers(&mut self.staging, input, 0, &self.integers)?;
+                } else {
+                    for (row, lane) in step.lanes.iter().enumerate() {
+                        let slot = lane.request.slot as usize;
+                        let admission = admissions[slot]
+                            .as_ref()
+                            .ok_or("missing packing admission")?;
+                        let live = scheduler.request(lane.request)?;
+                        let value = eval_dense_scalar_integer(
+                            binding.source,
+                            config,
+                            scheduler,
+                            lane,
+                            row,
+                            slot,
+                            admission,
+                            live,
+                            lookahead,
+                            samples,
+                        )?;
+                        let shifted = value
+                            .checked_add(binding.value_offset)
+                            .ok_or("input value overflow")?;
+                        *self
+                            .integers
+                            .get_mut(row)
+                            .ok_or("packed values exceed integer staging storage")? = shifted;
+                    }
+                    write_integers_offset(&mut self.staging, input, 0, &self.integers, 0)?;
+                }
+                continue;
             }
             let mut packed_offset: usize = 0;
             let is_lookahead_tokens = binding.source == ValueSource::PromptLookaheadToken;
@@ -1390,13 +1510,13 @@ impl Inputs {
                     let out = self
                         .staging
                         .put_zeroed_mut(&binding.buffer, byte_offset, byte_len);
+                    let (chunks, _) = out.as_chunks_mut::<4>();
                     for &token in &admission.prompt {
                         let idx = token as usize;
-                        if idx < input.width {
-                            let off = idx * size_of::<i32>();
-                            let cur = i32::from_le_bytes(out[off..off + 4].try_into().unwrap());
+                        if let Some(slot_bytes) = chunks.get_mut(idx) {
+                            let cur = i32::from_le_bytes(*slot_bytes);
                             let next = cur.checked_add(1).ok_or("input value exceeds int32")?;
-                            out[off..off + 4].copy_from_slice(&next.to_le_bytes());
+                            *slot_bytes = next.to_le_bytes();
                         }
                     }
                     continue;
@@ -1443,6 +1563,27 @@ impl Inputs {
                             config.limits.request_capacity(),
                             cache_entry,
                         );
+                    }
+                    continue;
+                }
+                if binding.source == ValueSource::PromptPosition
+                    && binding.indexing != InputIndexing::SubmissionRow
+                {
+                    if lane_kind.is_prefill() {
+                        let start = usize::try_from(lane.start_position)
+                            .map_err(|_| "prompt offset overflow")?;
+                        let end = start
+                            .checked_add(lane.tokens)
+                            .ok_or("prompt extent overflow")?;
+                        let slice = admission
+                            .data
+                            .positions
+                            .get(start..end)
+                            .ok_or("prompt positions exceed admission")?;
+                        let flat = slice.as_flattened();
+                        if !flat.is_empty() {
+                            write_integers(&mut self.staging, input, destination, flat)?;
+                        }
                     }
                     continue;
                 }
@@ -1633,22 +1774,24 @@ impl Inputs {
                             ImageFeatureIndex if graph.kind.is_prefill() && graph.batch >= 2 => {
                                 values.resize(lane.tokens, -1);
                             }
-                            ImageFeatureIndex => values.extend(
-                                admission
+                            ImageFeatureIndex => {
+                                let indices = admission
                                     .data
                                     .vision_token_indices
                                     .get(start..end)
-                                    .ok_or("image indices exceed admission")?
-                                    .iter()
-                                    .map(|v| {
-                                        let index = scheduler.request(lane.request)?.feature_index(*v)?;
-                                        if index >= config.contract.vision.features_per_request as i64 {
-                                            return Err("image feature index exceeds prepared execution arena".into());
-                                        }
-                                        Ok(index)
-                                    })
-                                    .collect::<Result<Vec<_>>>()?,
-                            ),
+                                    .ok_or("image indices exceed admission")?;
+                                values.reserve(indices.len());
+                                for &v in indices {
+                                    let index = live.feature_index(v)?;
+                                    if index >= config.contract.vision.features_per_request as i64 {
+                                        return Err(
+                                            "image feature index exceeds prepared execution arena"
+                                                .into(),
+                                        );
+                                    }
+                                    values.push(index);
+                                }
+                            }
                             ImageLeftContext | ImageRightContext
                                 if graph.kind.is_prefill() && graph.batch >= 2 =>
                             {
@@ -2018,6 +2161,89 @@ fn stage_packed_grammar_row(
             *tail_ones_from = new_tail;
         }
     }
+}
+
+#[inline]
+fn is_dense_scalar_integer_source(source: ValueSource, graph_kind: GraphKind) -> bool {
+    use ValueSource::*;
+    match source {
+        Constant
+        | RequestSlot
+        | RequestGeneration
+        | QueryLength
+        | SpeculativePrefixLimit
+        | PromptLookaheadLength
+        | SampleEnabled
+        | LiveStateRow
+        | PrefixStateRow
+        | SnapshotStateRow
+        | ConsumedTokens
+        | SnapshotConsumedTokens
+        | SamplingSeed
+        | SamplingTopK
+        | MaxNewTokens
+        | EosCount
+        | GrammarEnabled
+        | CopyTokenCount
+        | CopyGeneration
+        | CopyGrammarCount
+        | CopyConsumedTokens => true,
+        PendingToken => !graph_kind.is_prefill() && graph_kind != GraphKind::Mixed,
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_dense_scalar_integer(
+    source: ValueSource,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    lane: &crate::scheduler::ScheduledLane,
+    row: usize,
+    slot: usize,
+    admission: &Admission,
+    live: &crate::scheduler::LiveRequest,
+    lookahead: &[(usize, usize)],
+    samples: &[i32],
+) -> Result<i64> {
+    use ValueSource::*;
+    Ok(match source {
+        Constant => 0,
+        RequestSlot => slot as i64,
+        RequestGeneration => lane.request.generation as i64,
+        QueryLength | SpeculativePrefixLimit => lane.tokens as i64,
+        PromptLookaheadLength => lookahead[row].1 as i64,
+        SampleEnabled => samples[row] as i64,
+        PendingToken => *live
+            .tokens()
+            .get(live.consumed_tokens as usize)
+            .ok_or("decode has no completed pending token")? as i64,
+        LiveStateRow => live.state_slot.0 as i64,
+        PrefixStateRow => scheduler
+            .snapshot_slot(
+                live.prefix_snapshot()
+                    .ok_or("restore has no prefix state")?,
+            )
+            .0 as i64,
+        SnapshotStateRow => scheduler.snapshot_slot(live.snapshot_destination()).0 as i64,
+        ConsumedTokens => live.consumed_tokens as i64,
+        SnapshotConsumedTokens => live.snapshot_consumed() as i64,
+        SamplingSeed => admission.sampling.seed as i64,
+        SamplingTopK => admission.sampling.top_k as i64,
+        MaxNewTokens => admission.max_new_tokens as i64,
+        EosCount => {
+            if admission.ignore_eos {
+                0
+            } else {
+                config.eos_token_ids.len() as i64
+            }
+        }
+        GrammarEnabled => i64::from(admission.grammar.is_enabled()),
+        CopyTokenCount | CopyGeneration | CopyGrammarCount => 0,
+        CopyConsumedTokens => -1,
+        _ => unreachable!(),
+    })
 }
 
 fn write_floats(
@@ -2577,5 +2803,369 @@ mod unconstrained_mask_cache_tests {
         assert!(matches!(resident2, PackedGrammarResident::AllOnes));
         assert_eq!(free_vecs.len(), 1);
         assert!(free_vecs[0].iter().all(|&w| w == -1));
+    }
+
+    #[cfg(feature = "images")]
+    #[test]
+    fn direct_vision_packing_matches_two_stage_prepare_byte_for_byte() {
+        use crate::frontend::images::{ImageGeometry, ProcessedImages, packing as img_packing};
+        use crate::model::{
+            contract::ImageLayoutKind,
+            inputs::UploadBatch,
+            testing,
+        };
+        use crate::scheduler::RequestHandle;
+
+        let mut config = crate::frontend::test_support::model_config(testing::metadata());
+        config.limits.max_active = 64;
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Deepseek);
+        config.contract.vision.patch_capacities = vec![576, 2304, 9216];
+        config.contract.vision.patches_per_feature = 9;
+        config.contract.vision.features_per_request = 4096;
+
+        let handle = RequestHandle {
+            slot: 2,
+            generation: 5,
+        };
+        let tensor_names = [
+            ("vision_pixel_values", "buf_pixels", 9216 * 588 * 4),
+            ("vision_position_ids", "buf_pos", 9216 * 2 * 8),
+            ("vision_merge_indices", "buf_merge", 9216 * 4),
+            ("vision_cu_seqlens", "buf_cu", 2 * 4),
+            ("vision_num_patches", "buf_np", 4),
+            ("vision_num_features", "buf_nf", 4),
+            ("vision_feature_offset", "buf_off", 4),
+        ];
+
+        for &(h, w) in &[(1usize, 1usize), (4, 5), (7, 8), (18, 24)] {
+            let patches = h.div_ceil(3) * w.div_ceil(3) * 9;
+            let processed = ProcessedImages {
+                geometry: vec![ImageGeometry {
+                    height: h * 14,
+                    width: w * 14,
+                    grid_thw: [1, h as i64, w as i64],
+                    patches,
+                    tokens: patches / 9,
+                }],
+                pixel_values: (0..patches * 588)
+                    .map(|i| ((i % 251) as f32) * 0.01 - 1.0)
+                    .collect(),
+                position_ids: (0..patches)
+                    .map(|i| [(i / w) as i64, (i % w) as i64])
+                    .collect(),
+                interpolation_indices: Vec::new(),
+                interpolation_weights: Vec::new(),
+                cu_seqlens: vec![0, (h * w) as i32],
+            };
+
+            // Two-stage reference (prepare -> UploadBatch -> copy into target UploadBatch).
+            let legacy_tensors = img_packing::prepare(&config, handle, &processed, 0, 11).unwrap();
+            let mut expected = UploadBatch::default();
+            for &(tname, bname, max_bytes) in &tensor_names {
+                let uploads = legacy_tensors.uploads();
+                let t = uploads.iter().find(|u| u.buffer == tname).unwrap();
+                assert!(t.offset + t.bytes.len() <= max_bytes);
+                expected.put_bytes(bname, t.offset, t.bytes);
+            }
+
+            // Direct single-stage write into staging.
+            let validated = img_packing::validate(&config, handle, &processed, 0, 11).unwrap();
+            let mut actual = UploadBatch::default();
+            for &(tname, bname, max_bytes) in &tensor_names {
+                validated
+                    .write_tensor(tname, bname, max_bytes, &mut actual)
+                    .unwrap();
+            }
+
+            let exp_vec: Vec<_> = expected
+                .uploads()
+                .into_iter()
+                .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+                .collect();
+            let act_vec: Vec<_> = actual
+                .uploads()
+                .into_iter()
+                .map(|u| (u.buffer.to_owned(), u.offset, u.bytes.to_vec()))
+                .collect();
+            assert_eq!(act_vec, exp_vec, "mismatch for {h}x{w}");
+        }
+    }
+
+    #[cfg(feature = "images")]
+    #[test]
+    #[ignore = "microbenchmark; run with --release -- --ignored --nocapture"]
+    fn bench_pack_vision_direct_vs_two_stage() {
+        use crate::frontend::images::{ImageGeometry, ProcessedImages, packing as img_packing};
+        use crate::model::{contract::ImageLayoutKind, inputs::UploadBatch, testing};
+        use crate::scheduler::RequestHandle;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut config = crate::frontend::test_support::model_config(testing::metadata());
+        config.limits.max_active = 64;
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Deepseek);
+        config.contract.vision.patch_capacities = vec![576, 2304, 9216];
+        config.contract.vision.patches_per_feature = 9;
+        config.contract.vision.features_per_request = 4096;
+
+        let handle = RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        let tensor_names = [
+            ("vision_pixel_values", "buf_pixels", 9216 * 588 * 4),
+            ("vision_position_ids", "buf_pos", 9216 * 2 * 8),
+            ("vision_merge_indices", "buf_merge", 9216 * 4),
+            ("vision_cu_seqlens", "buf_cu", 2 * 4),
+            ("vision_num_patches", "buf_np", 4),
+            ("vision_num_features", "buf_nf", 4),
+            ("vision_feature_offset", "buf_off", 4),
+        ];
+
+        for &(label, h, w) in &[("1080p_69x39", 69usize, 39usize), ("4k_96x96", 96, 96)] {
+            let patches = h.div_ceil(3) * w.div_ceil(3) * 9;
+            let processed = ProcessedImages {
+                geometry: vec![ImageGeometry {
+                    height: h * 14,
+                    width: w * 14,
+                    grid_thw: [1, h as i64, w as i64],
+                    patches,
+                    tokens: patches / 9,
+                }],
+                pixel_values: (0..patches * 588)
+                    .map(|i| ((i % 251) as f32) * 0.01 - 1.0)
+                    .collect(),
+                position_ids: (0..patches)
+                    .map(|i| [(i / w) as i64, (i % w) as i64])
+                    .collect(),
+                interpolation_indices: Vec::new(),
+                interpolation_weights: Vec::new(),
+                cu_seqlens: vec![0, (h * w) as i32],
+            };
+
+            let mut legacy_staging = UploadBatch::default();
+            let mut direct_staging = UploadBatch::default();
+            let run_legacy = |dst: &mut UploadBatch| {
+                // Reproduces pre-PR `prepare()` (flat_map into fresh UploadBatch) + `pack_vision` copy.
+                let mut temp = UploadBatch::default();
+                temp.put(
+                    "vision_pixel_values",
+                    0,
+                    processed
+                        .pixel_values
+                        .iter()
+                        .copied()
+                        .flat_map(f32::to_le_bytes),
+                );
+                temp.i64(
+                    "vision_position_ids",
+                    0,
+                    processed.position_ids.iter().flatten().copied(),
+                );
+                let mut indices = Vec::with_capacity(patches);
+                for row in 0..h.div_ceil(3) {
+                    for col in 0..w.div_ceil(3) {
+                        for dy in 0..3 {
+                            for dx in 0..3 {
+                                let (y, x) = (row * 3 + dy, col * 3 + dx);
+                                indices.push(if y < h && x < w { (y * w + x) as i32 } else { -1 });
+                            }
+                        }
+                    }
+                }
+                temp.i32("vision_merge_indices", 0, indices);
+                temp.i32("vision_cu_seqlens", 0, [0, (h * w) as i32]);
+                temp.i32("vision_num_patches", 0, [(h * w) as i32]);
+                temp.i32("vision_num_features", 0, [(patches / 9) as i32]);
+                temp.i32("vision_feature_offset", 0, [0]);
+                dst.clear();
+                let ups = temp.uploads();
+                for &(tname, bname, _) in &tensor_names {
+                    let t = ups.iter().find(|u| u.buffer == tname).unwrap();
+                    dst.put_bytes(bname, t.offset, t.bytes);
+                }
+            };
+            let run_direct = |dst: &mut UploadBatch| {
+                let validated =
+                    img_packing::validate(&config, handle, black_box(&processed), 0, 0).unwrap();
+                dst.clear();
+                for &(tname, bname, max_bytes) in &tensor_names {
+                    validated.write_tensor(tname, bname, max_bytes, dst).unwrap();
+                }
+            };
+
+            for _ in 0..2 {
+                run_legacy(&mut legacy_staging);
+                run_direct(&mut direct_staging);
+            }
+            let rounds = 8;
+            let (mut b_ns, mut n_ns) = (0u128, 0u128);
+            for r in 0..rounds {
+                if r % 2 == 0 {
+                    let t = Instant::now();
+                    run_legacy(&mut legacy_staging);
+                    black_box(legacy_staging.uploads());
+                    b_ns += t.elapsed().as_nanos();
+                    let t = Instant::now();
+                    run_direct(&mut direct_staging);
+                    black_box(direct_staging.uploads());
+                    n_ns += t.elapsed().as_nanos();
+                } else {
+                    let t = Instant::now();
+                    run_direct(&mut direct_staging);
+                    black_box(direct_staging.uploads());
+                    n_ns += t.elapsed().as_nanos();
+                    let t = Instant::now();
+                    run_legacy(&mut legacy_staging);
+                    black_box(legacy_staging.uploads());
+                    b_ns += t.elapsed().as_nanos();
+                }
+            }
+            let b = b_ns as f64 / rounds as f64 / 1e6;
+            let n = n_ns as f64 / rounds as f64 / 1e6;
+            eprintln!(
+                "BENCH pack_vision_warm_{label} (patches={patches}): base={b:.3} ms new={n:.3} ms speedup={:.2}x",
+                b / n
+            );
+        }
+    }
+
+    #[test]
+    fn evict_overlapping_handles_more_than_eight_spans() {
+        let mut cache = UnconstrainedMaskCache::default();
+        for i in 0..16usize {
+            cache.insert("mask", i * 16, 8);
+        }
+        cache.evict_overlapping("mask", 16, 15 * 16);
+        assert!(cache.contains_exact("mask", 0, 8));
+        for i in 1..15 {
+            assert!(!cache.contains_exact("mask", i * 16, 8));
+        }
+        assert!(cache.contains_exact("mask", 15 * 16, 8));
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run with --release -- --ignored --nocapture"]
+    fn bench_pack_step_active_rows_c64_to_c256() {
+        use crate::model::inputs::UploadBatch;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Models staging 12 scalar ActiveRow integer bindings + 1 ActiveRow SamplingParameters
+        // (width 6) binding across B=64 (C256), B=128 (C512), and B=256 (C1024) lanes/rank.
+        let int_names = [
+            "request_slots",
+            "request_generations",
+            "query_lengths",
+            "sample_enabled",
+            "pending_tokens",
+            "live_state_row",
+            "consumed_tokens",
+            "sampling_seed",
+            "sampling_top_k",
+            "max_new_tokens",
+            "eos_count",
+            "grammar_enabled",
+        ];
+        for &(label, lanes) in &[
+            ("C256_b64", 64usize),
+            ("C512_b128", 128usize),
+            ("C1024_b256", 256usize),
+        ] {
+            let vals: Vec<i64> = (0..lanes).map(|i| (i as i64) * 3 + 1).collect();
+            let params: Vec<[f32; 6]> = (0..lanes).map(|_| [0.7, 0.95, 0.0, 0.0, 1.0, 0.0]).collect();
+
+            let mut legacy = UploadBatch::default();
+            let mut batched = UploadBatch::default();
+            let mut int_scratch = Vec::with_capacity(lanes);
+            let mut f32_scratch = Vec::with_capacity(lanes * 6);
+
+            let run_legacy = |staging: &mut UploadBatch| {
+                staging.clear();
+                let mut single = Vec::with_capacity(1);
+                for (b, &name) in int_names.iter().enumerate() {
+                    let is_i64 = b == 1 || b == 7;
+                    for (row, &v) in vals.iter().enumerate() {
+                        single.clear();
+                        single.push(v);
+                        if is_i64 {
+                            staging.try_put_i64_offset(name, row * 8, &single, 0).unwrap();
+                        } else {
+                            staging.try_put_i32_from_i64(name, row * 4, &single, 0).unwrap();
+                        }
+                    }
+                }
+                for (row, p) in params.iter().enumerate() {
+                    staging.put_f32_slice("sampling_params", row * 6 * 4, p);
+                }
+            };
+            let run_batched = |staging: &mut UploadBatch, ints: &mut Vec<i64>, floats: &mut Vec<f32>| {
+                staging.clear();
+                for (b, &name) in int_names.iter().enumerate() {
+                    let is_i64 = b == 1 || b == 7;
+                    ints.clear();
+                    ints.extend_from_slice(&vals);
+                    if is_i64 {
+                        staging.try_put_i64_offset(name, 0, ints, 0).unwrap();
+                    } else {
+                        staging.try_put_i32_from_i64(name, 0, ints, 0).unwrap();
+                    }
+                }
+                floats.clear();
+                for p in &params {
+                    floats.extend_from_slice(p);
+                }
+                staging.put_f32_slice("sampling_params", 0, floats);
+            };
+
+            run_legacy(&mut legacy);
+            run_batched(&mut batched, &mut int_scratch, &mut f32_scratch);
+            assert_eq!(legacy.uploads().len(), batched.uploads().len());
+            for (l, n) in legacy.uploads().iter().zip(batched.uploads().iter()) {
+                assert_eq!(l.buffer, n.buffer);
+                assert_eq!(l.offset, n.offset);
+                assert_eq!(l.bytes, n.bytes);
+            }
+
+            let rounds = 8;
+            let iters = 4_000;
+            let (mut b_ns, mut n_ns) = (0u128, 0u128);
+            for r in 0..rounds {
+                if r % 2 == 0 {
+                    let t = Instant::now();
+                    for _ in 0..iters {
+                        run_legacy(&mut legacy);
+                        black_box(legacy.uploads());
+                    }
+                    b_ns += t.elapsed().as_nanos();
+                    let t = Instant::now();
+                    for _ in 0..iters {
+                        run_batched(&mut batched, &mut int_scratch, &mut f32_scratch);
+                        black_box(batched.uploads());
+                    }
+                    n_ns += t.elapsed().as_nanos();
+                } else {
+                    let t = Instant::now();
+                    for _ in 0..iters {
+                        run_batched(&mut batched, &mut int_scratch, &mut f32_scratch);
+                        black_box(batched.uploads());
+                    }
+                    n_ns += t.elapsed().as_nanos();
+                    let t = Instant::now();
+                    for _ in 0..iters {
+                        run_legacy(&mut legacy);
+                        black_box(legacy.uploads());
+                    }
+                    b_ns += t.elapsed().as_nanos();
+                }
+            }
+            let denom = (rounds * iters) as f64 * 1e3;
+            eprintln!(
+                "BENCH active_row_batching_{label}: base={:.2} us/wave new={:.2} us/wave speedup={:.2}x",
+                b_ns as f64 / denom,
+                n_ns as f64 / denom,
+                b_ns as f64 / n_ns as f64
+            );
+        }
     }
 }
