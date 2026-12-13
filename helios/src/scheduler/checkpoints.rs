@@ -7,10 +7,195 @@
 //! Exact-prefix capture selection and request-local predicted work accounting.
 
 use super::*;
+use std::cell::RefCell;
+use std::hash::{BuildHasher, Hasher};
+
+/// Zero-`unsafe` state-folding SplitMix64 hasher for internal scheduler maps/sets
+/// keyed by `CheckpointId`, `PrefixKey`, or `(RequestHandle, bool)`.
+#[derive(Default)]
+struct FastKeyHasher {
+    state: u64,
+}
+
+impl FastKeyHasher {
+    #[inline]
+    fn mix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn fold_u64(&mut self, word: u64) {
+        self.state = Self::mix64(self.state.rotate_left(19) ^ word.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    }
+}
+
+impl Hasher for FastKeyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            self.fold_u64(word);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.fold_u64(u64::from_le_bytes(buf));
+        }
+        self.fold_u64(bytes.len() as u64);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.fold_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.fold_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.fold_u64(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.fold_u64(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct FastKeyBuildHasher;
+
+impl BuildHasher for FastKeyBuildHasher {
+    type Hasher = FastKeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastKeyHasher::default()
+    }
+}
+
+type FastKeyMap<K, V> = HashMap<K, V, FastKeyBuildHasher>;
+type FastKeySet<T> = std::collections::HashSet<T, FastKeyBuildHasher>;
+
+type SelectionEntry = (CheckpointAccounting, bool, bool);
+
+/// Maximum request-slot index kept on the direct flat array in [`SlotSelectionTable`].
+const SLOT_TABLE_CAP: usize = 32_768;
+
+type SlotTableBuffers = (Vec<[Option<(u64, SelectionEntry)>; 2]>, Vec<u32>);
+
+thread_local! {
+    static RECYCLED_SELECTION_TABLE: RefCell<Option<SlotTableBuffers>> =
+        const { RefCell::new(None) };
+    static DECODE_CREDIT_SCRATCH: RefCell<(Vec<Option<(u64, usize)>>, Vec<u32>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Slot-indexed planning-scope cache replacing per-wave SipHash `HashMap`
+/// allocations for `(RequestHandle, quote_storage)` checkpoint selections.
+///
+/// Touched slots are recorded in `dirty` so `Drop` clears only occupied entries
+/// in O(dirty) and recycles the backing vectors across scheduling waves.
+pub(super) struct SlotSelectionTable {
+    entries: Vec<[Option<(u64, SelectionEntry)>; 2]>,
+    dirty: Vec<u32>,
+    sparse: Option<FastKeyMap<(RequestHandle, bool), SelectionEntry>>,
+}
+
+impl Default for SlotSelectionTable {
+    fn default() -> Self {
+        let (entries, dirty) = RECYCLED_SELECTION_TABLE
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self {
+            entries,
+            dirty,
+            sparse: None,
+        }
+    }
+}
+
+impl Drop for SlotSelectionTable {
+    fn drop(&mut self) {
+        for slot in self.dirty.drain(..) {
+            if let Some(pair) = self.entries.get_mut(slot as usize) {
+                *pair = [None, None];
+            }
+        }
+        if self.entries.capacity() <= SLOT_TABLE_CAP && self.dirty.capacity() <= SLOT_TABLE_CAP {
+            let entries = std::mem::take(&mut self.entries);
+            let dirty = std::mem::take(&mut self.dirty);
+            let _ = RECYCLED_SELECTION_TABLE.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if slot
+                        .as_ref()
+                        .is_none_or(|(prev, _)| entries.len() >= prev.len())
+                    {
+                        *slot = Some((entries, dirty));
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl SlotSelectionTable {
+    #[inline]
+    fn get(&self, handle: RequestHandle, quote_storage: bool) -> Option<&SelectionEntry> {
+        let slot = handle.slot as usize;
+        if slot < SLOT_TABLE_CAP {
+            let pair = self.entries.get(slot)?;
+            let (generation, entry) = pair[usize::from(quote_storage)].as_ref()?;
+            (*generation == handle.generation).then_some(entry)
+        } else {
+            self.sparse
+                .as_ref()
+                .and_then(|map| map.get(&(handle, quote_storage)))
+        }
+    }
+
+    fn insert(
+        &mut self,
+        handle: RequestHandle,
+        quote_storage: bool,
+        value: SelectionEntry,
+    ) {
+        let slot = handle.slot as usize;
+        if slot < SLOT_TABLE_CAP {
+            if slot >= self.entries.len() {
+                let new_len = (slot + 1).next_power_of_two().clamp(16, SLOT_TABLE_CAP);
+                self.entries.resize_with(new_len, || [None, None]);
+            }
+            let pair = &mut self.entries[slot];
+            if pair[0].is_none() && pair[1].is_none() {
+                self.dirty.push(handle.slot);
+            }
+            pair[usize::from(quote_storage)] = Some((handle.generation, value));
+        } else {
+            self.sparse
+                .get_or_insert_with(FastKeyMap::default)
+                .insert((handle, quote_storage), value);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct SelectionCache {
-    pub(super) selections: HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>,
+    pub(super) selections: SlotSelectionTable,
     pub(super) readonly_snapshots: Option<cache_memory::ReadonlySnapshotIndex>,
     pub(super) evictable_catalog: Option<std::sync::Arc<crate::cache::EvictableCatalog>>,
     catalog_plans: [Option<std::sync::Arc<PrefillCatalogPlan>>; 2],
@@ -60,11 +245,11 @@ impl Drop for PlanningScope<'_> {
 pub(super) struct TrailingAnchorGate {
     unstripped_continuations: u32,
     deferred_since_probe: u32,
-    probed_anchors: std::collections::HashSet<CheckpointId>,
+    probed_anchors: FastKeySet<CheckpointId>,
     probed_order: VecDeque<CheckpointId>,
-    suppressed_endpoints: std::collections::HashSet<CheckpointId>,
+    suppressed_endpoints: FastKeySet<CheckpointId>,
     suppressed_order: VecDeque<CheckpointId>,
-    skipped_anchors: HashMap<PrefixKey, u64>,
+    skipped_anchors: FastKeyMap<PrefixKey, u64>,
     skipped_order: VecDeque<PrefixKey>,
 }
 
@@ -710,6 +895,10 @@ impl RequestScheduler {
         let max_terminal_cap = plan.max_terminal_cap;
         let no_spans = prefill_spans.is_empty();
         let mut total = 0u64;
+        debug_assert!(
+            window_ends.windows(2).all(|w| w[0] < w[1]),
+            "window_ends must be strictly increasing"
+        );
         // Fast path for uniform, span-free, constant-cost catalogs (all predictors
         // independent of `start_position` and fill): strides full chunks in O(1) and
         // prices remainder chunks directly from the flat `(capacity, nanos)` slice.
@@ -718,13 +907,11 @@ impl RequestScheduler {
                 let limit = if window_ends.is_empty() {
                     end
                 } else {
+                    let idx = window_ends.partition_point(|&limit| limit <= start);
                     window_ends
-                        .iter()
+                        .get(idx)
                         .copied()
-                        .filter(|&limit| start < limit)
-                        .min()
-                        .unwrap_or(end)
-                        .min(end)
+                        .map_or(end, |limit| limit.min(end))
                 };
                 if let Some((capacity, nanos)) = constant_stride {
                     let chunks = limit.saturating_sub(start) / capacity;
@@ -757,13 +944,11 @@ impl RequestScheduler {
             let limit = if window_ends.is_empty() {
                 end
             } else {
+                let idx = window_ends.partition_point(|&limit| limit <= start);
                 window_ends
-                    .iter()
+                    .get(idx)
                     .copied()
-                    .filter(|&limit| start < limit)
-                    .min()
-                    .unwrap_or(end)
-                    .min(end)
+                    .map_or(end, |limit| limit.min(end))
             };
             let step_remaining = limit.saturating_sub(start);
             let terminal_only = has_terminal_catalog
@@ -1008,7 +1193,7 @@ impl RequestScheduler {
             .checkpoint_selections
             .borrow()
             .as_ref()
-            .and_then(|cache| cache.selections.get(&(request.handle, quote_storage)))
+            .and_then(|cache| cache.selections.get(request.handle, quote_storage))
         {
             return value.clone();
         }
@@ -1016,7 +1201,7 @@ impl RequestScheduler {
         if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
             cache
                 .selections
-                .insert((request.handle, quote_storage), selection.clone());
+                .insert(request.handle, quote_storage, selection.clone());
         }
         selection
     }
@@ -1355,6 +1540,19 @@ impl RequestScheduler {
             .is_some_and(|anchor| endpoint == anchor as u64)
     }
 
+    #[inline]
+    fn has_reusable_cuts(request: &LiveRequest, start: usize) -> bool {
+        let cuts = &request.checkpoints.cuts;
+        cuts.iter().any(|cut| cut.role != RetentionRole::Anchor)
+            || cuts.iter().any(|cut| {
+                cut.role == RetentionRole::Anchor
+                    && cut.endpoint > start
+                    && (request.anchor_guard.is_some()
+                        || request.checkpoints.extra_spent_ns > 0
+                        || cut.split_ns > 0)
+            })
+    }
+
     fn checkpoint_selection_uncached(
         &self,
         request: &LiveRequest,
@@ -1364,18 +1562,7 @@ impl RequestScheduler {
         tests::SELECTIONS.set(tests::SELECTIONS.get() + 1);
         let mut accounting = request.checkpoints.clone();
         let start = Self::prefill_cursor(request);
-        if accounting
-            .cuts
-            .iter()
-            .any(|cut| cut.role != RetentionRole::Anchor)
-            || accounting.cuts.iter().any(|cut| {
-                cut.role == RetentionRole::Anchor
-                    && cut.endpoint > start
-                    && (request.anchor_guard.is_some()
-                        || accounting.extra_spent_ns > 0
-                        || cut.split_ns > 0)
-            })
-        {
+        if Self::has_reusable_cuts(request, start) {
             return (accounting, false, false);
         }
         accounting.cuts.clear();
@@ -1724,15 +1911,25 @@ impl RequestScheduler {
 
     fn next_checkpoint_cut(&self, request: &LiveRequest, quote_storage: bool) -> Option<usize> {
         let start = Self::prefill_cursor(request);
-        let key = (request.handle, quote_storage);
         if let Some(cache) = self.checkpoint_selections.borrow().as_ref()
-            && let Some((accounting, _, _)) = cache.selections.get(&key)
+            && let Some((accounting, _, _)) = cache.selections.get(request.handle, quote_storage)
         {
             return accounting
                 .cuts
                 .iter()
                 .find(|cut| cut.endpoint > start)
                 .map(|cut| cut.endpoint);
+        }
+        if Self::has_reusable_cuts(request, start) {
+            return request
+                .checkpoints
+                .cuts
+                .iter()
+                .find(|cut| cut.endpoint > start)
+                .map(|cut| cut.endpoint);
+        }
+        if self.limits.snapshots == 0 {
+            return None;
         }
         let selection = self.checkpoint_selection_uncached(request, quote_storage);
         let cut = selection
@@ -1742,7 +1939,9 @@ impl RequestScheduler {
             .find(|cut| cut.endpoint > start)
             .map(|cut| cut.endpoint);
         if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
-            cache.selections.insert(key, selection);
+            cache
+                .selections
+                .insert(request.handle, quote_storage, selection);
         }
         cut
     }
@@ -1923,12 +2122,22 @@ impl RequestScheduler {
             .count()
             > 1;
         let mut pool: Option<cache_memory::SnapshotQuotePool<'_>> = None;
+        let lane_by_slot: Option<FastKeyMap<u32, usize>> =
+            (locked.len() > 4 && step.lanes.len() > 8).then(|| {
+                let mut map =
+                    FastKeyMap::with_capacity_and_hasher(step.lanes.len(), FastKeyBuildHasher);
+                for (idx, lane) in step.lanes.iter().enumerate() {
+                    map.entry(lane.request.slot).or_insert(idx);
+                }
+                map
+            });
         for entry in locked {
-            let lane = step
-                .lanes
-                .iter()
-                .find(|lane| lane.request.slot == entry.slot)
-                .ok_or("locked checkpoint capture references unscheduled slot")?;
+            let lane = if let Some(map) = lane_by_slot.as_ref() {
+                map.get(&entry.slot).map(|&idx| &step.lanes[idx])
+            } else {
+                step.lanes.iter().find(|lane| lane.request.slot == entry.slot)
+            }
+            .ok_or("locked checkpoint capture references unscheduled slot")?;
             let request = self.request(lane.request)?;
             let cut = entry.cut;
             let anchor = entry.anchor;
@@ -2223,20 +2432,111 @@ impl RequestScheduler {
         };
         let work =
             gpu_ns.saturating_sub(timing.readiness.map_or(0, |readiness| readiness.wait_ns()));
-        for (row, lane) in step.lanes.iter().enumerate() {
-            if step.lane_kind(row).is_prefill() || useful[lane.request.slot as usize] == 0 {
-                continue;
+        if generated.len() <= 8 || step.lanes.len() <= 4 {
+            for (row, lane) in step.lanes.iter().enumerate() {
+                if step.lane_kind(row).is_prefill() || useful[lane.request.slot as usize] == 0 {
+                    continue;
+                }
+                let output = generated
+                    .iter()
+                    .filter(|event| event.request == lane.request)
+                    .count();
+                let credit = ((u128::from(work) * output as u128) / total) as u64;
+                if let Ok(request) = self.request_mut(lane.request) {
+                    request.checkpoints.productive_decode_ns = request
+                        .checkpoints
+                        .productive_decode_ns
+                        .saturating_add(credit);
+                }
             }
-            let output = generated
-                .iter()
-                .filter(|event| event.request == lane.request)
-                .count();
-            let credit = ((u128::from(work) * output as u128) / total) as u64;
-            if let Ok(request) = self.request_mut(lane.request) {
-                request.checkpoints.productive_decode_ns = request
-                    .checkpoints
-                    .productive_decode_ns
-                    .saturating_add(credit);
+            return;
+        }
+        let max_slot = step
+            .lanes
+            .iter()
+            .map(|lane| lane.request.slot as usize)
+            .max()
+            .unwrap_or(0);
+        let used_dense = max_slot < SLOT_TABLE_CAP
+            && DECODE_CREDIT_SCRATCH
+                .try_with(|cell| {
+                    let Ok(mut scratch) = cell.try_borrow_mut() else {
+                        return false;
+                    };
+                    let (counts, dirty) = &mut *scratch;
+                    let needed = max_slot + 1;
+                    if counts.len() < needed {
+                        counts.resize(needed, None);
+                    }
+                    dirty.clear();
+                    let mut duplicate_slot = false;
+                    for (row, lane) in step.lanes.iter().enumerate() {
+                        if step.lane_kind(row).is_prefill()
+                            || useful[lane.request.slot as usize] == 0
+                        {
+                            continue;
+                        }
+                        let s = lane.request.slot as usize;
+                        if counts[s].is_some() {
+                            duplicate_slot = true;
+                            break;
+                        }
+                        counts[s] = Some((lane.request.generation, 0));
+                        dirty.push(lane.request.slot);
+                    }
+                    if duplicate_slot {
+                        for slot in dirty.drain(..) {
+                            counts[slot as usize] = None;
+                        }
+                        return false;
+                    }
+                    for event in generated {
+                        let s = event.request.slot as usize;
+                        if let Some(Some((generation, cnt))) = counts.get_mut(s)
+                            && *generation == event.request.generation
+                        {
+                            *cnt += 1;
+                        }
+                    }
+                    for (row, lane) in step.lanes.iter().enumerate() {
+                        if step.lane_kind(row).is_prefill()
+                            || useful[lane.request.slot as usize] == 0
+                        {
+                            continue;
+                        }
+                        let output = counts[lane.request.slot as usize].map_or(0, |(_, c)| c);
+                        let credit = ((u128::from(work) * output as u128) / total) as u64;
+                        if let Ok(request) = self.request_mut(lane.request) {
+                            request.checkpoints.productive_decode_ns = request
+                                .checkpoints
+                                .productive_decode_ns
+                                .saturating_add(credit);
+                        }
+                    }
+                    for slot in dirty.drain(..) {
+                        counts[slot as usize] = None;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+        if !used_dense {
+            let mut by_handle: FastKeyMap<RequestHandle, usize> =
+                FastKeyMap::with_capacity_and_hasher(step.lanes.len(), FastKeyBuildHasher);
+            for event in generated {
+                *by_handle.entry(event.request).or_insert(0) += 1;
+            }
+            for (row, lane) in step.lanes.iter().enumerate() {
+                if step.lane_kind(row).is_prefill() || useful[lane.request.slot as usize] == 0 {
+                    continue;
+                }
+                let output = by_handle.get(&lane.request).copied().unwrap_or(0);
+                let credit = ((u128::from(work) * output as u128) / total) as u64;
+                if let Ok(request) = self.request_mut(lane.request) {
+                    request.checkpoints.productive_decode_ns = request
+                        .checkpoints
+                        .productive_decode_ns
+                        .saturating_add(credit);
+                }
             }
         }
     }
@@ -9336,5 +9636,337 @@ mod tests {
             assert_eq!(cache.snapshot_cost_gen, scheduler.costs.snapshot_cost_gen());
             assert_eq!(cache.snapshot_copy_ns, Some(Some(65_432)));
         }
+    }
+
+    #[test]
+    fn slot_selection_table_trailing_gate_and_credit_decode_match_reference() {
+        use std::hash::Hash;
+
+        // 1. FastKeyHasher order-sensitivity and full key folding.
+        let hash_val = |v: &dyn Fn(&mut FastKeyHasher)| {
+            let mut h = FastKeyHasher::default();
+            v(&mut h);
+            h.finish()
+        };
+        let k_a = PrefixKey {
+            consumed_tokens: 128,
+            digest: [0x11; 16],
+        };
+        let k_b = PrefixKey {
+            consumed_tokens: 256,
+            digest: [0x11; 16],
+        };
+        let mut d_c = [0x11; 16];
+        d_c[15] = 0x12;
+        let k_c = PrefixKey {
+            consumed_tokens: 128,
+            digest: d_c,
+        };
+        assert_ne!(hash_val(&|h| k_a.hash(h)), hash_val(&|h| k_b.hash(h)));
+        assert_ne!(hash_val(&|h| k_a.hash(h)), hash_val(&|h| k_c.hash(h)));
+        let h_ab = hash_val(&|h| {
+            h.write_u64(1);
+            h.write_u64(2);
+        });
+        let h_ba = hash_val(&|h| {
+            h.write_u64(2);
+            h.write_u64(1);
+        });
+        assert_ne!(h_ab, h_ba);
+
+        // 2. SlotSelectionTable parity across dense (0..SLOT_TABLE_CAP), sparse (>= SLOT_TABLE_CAP),
+        // generation changes, both `quote_storage` flags, and recycled drops.
+        let mut rng: u64 = 0x7777_2026_1213_beef;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for round in 0..8usize {
+            let mut table = SlotSelectionTable::default();
+            let mut oracle: HashMap<(RequestHandle, bool), SelectionEntry> = HashMap::new();
+            let slots: [u32; 10] = [0, 1, 7, 128, 1023, 2048, 4095, 32_767, 32_768, 99_999];
+            for step in 0..160u64 {
+                let slot = slots[(next_u64() as usize) % slots.len()];
+                let generation = if (next_u64() % 11) == 0 {
+                    u64::MAX
+                } else {
+                    (next_u64() % 3) + round as u64
+                };
+                let handle = RequestHandle { slot, generation };
+                let quote = (next_u64() & 1) == 0;
+                let entry = (
+                    CheckpointAccounting {
+                        demand_epoch: step + 1,
+                        extra_spent_ns: step * 17,
+                        ..CheckpointAccounting::default()
+                    },
+                    (step & 2) != 0,
+                    (step & 4) != 0,
+                );
+                table.insert(handle, quote, entry.clone());
+                if (slot as usize) < SLOT_TABLE_CAP {
+                    oracle.retain(|&(h, q), _| {
+                        !(h.slot == slot && q == quote && h.generation != generation)
+                    });
+                }
+                oracle.insert((handle, quote), entry);
+
+                for &probe_slot in &slots {
+                    for probe_q in [false, true] {
+                        let probe_gen = (next_u64() % 3) + round as u64;
+                        let probe_h = RequestHandle {
+                            slot: probe_slot,
+                            generation: probe_gen,
+                        };
+                        assert_eq!(
+                            table.get(probe_h, probe_q),
+                            oracle.get(&(probe_h, probe_q))
+                        );
+                    }
+                }
+            }
+            drop(table);
+            // Next scope must start completely empty despite buffer recycling!
+            let fresh = SlotSelectionTable::default();
+            for &probe_slot in &slots {
+                for probe_q in [false, true] {
+                    for g in [0, 1, 2, round as u64, u64::MAX] {
+                        assert!(
+                            fresh
+                                .get(
+                                    RequestHandle {
+                                        slot: probe_slot,
+                                        generation: g,
+                                    },
+                                    probe_q
+                                )
+                                .is_none()
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. credit_checkpoint_decode parity against verbatim O(B * |generated|) reference across
+        // 32 decode lanes + mixed prefill lanes + multi-token MTP outputs + stale-generation events.
+        let mut sched_opt = super::super::tests::scheduler(48, 8_192, 64);
+        let mut sched_ref = super::super::tests::scheduler(48, 8_192, 64);
+        let mut handles = Vec::new();
+        for i in 0..36usize {
+            let h1 = sched_opt
+                .admit(super::super::tests::spec(64 + (i % 4) * 16, 16))
+                .unwrap();
+            let h2 = sched_ref
+                .admit(super::super::tests::spec(64 + (i % 4) * 16, 16))
+                .unwrap();
+            assert_eq!(h1, h2);
+            handles.push(h1);
+        }
+        let mut lanes = Vec::new();
+        let mut useful = vec![0u64; sched_opt.slots.len()];
+        let mut generated = Vec::new();
+        for (idx, &h) in handles.iter().enumerate() {
+            let is_prefill = idx == 0;
+            lanes.push(ScheduledLane {
+                request: h,
+                start_position: 64,
+                tokens: 1,
+            });
+            if !is_prefill {
+                let toks = ((idx % 5) + 1) as u64;
+                useful[h.slot as usize] = if idx % 11 == 0 { 0 } else { toks };
+                for k in 0..toks {
+                    generated.push(GeneratedToken {
+                        request: h,
+                        token: 100 + k as u32,
+                        finished: false,
+                    });
+                }
+            }
+        }
+        // Inject a stale-generation event for slot 1 to prove exact generation filtering.
+        generated.push(GeneratedToken {
+            request: RequestHandle {
+                slot: handles[1].slot,
+                generation: handles[1].generation.wrapping_add(77),
+            },
+            token: 999,
+            finished: false,
+        });
+        let step = ScheduledStep {
+            kind: GraphKind::Mixed,
+            batch_capacity: lanes.len(),
+            token_capacity: lanes.len(),
+            packed_token_capacity: 0,
+            draft_tokens: 4,
+            mixed: Some(MixedStep {
+                prefill_capacity: 64,
+                prefill_row: Some(0),
+                speculative: true,
+            }),
+            lanes,
+            requires_feedback: false,
+        };
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(12_345_678);
+        let timing = crate::execution::ExecutionTiming {
+            gpu_ns,
+            readiness: None,
+            wall_ns: 12_345_678,
+            queued: false,
+        };
+        sched_opt.credit_checkpoint_decode(&step, &useful, &generated, timing);
+        // Reference verbatim O(B * |generated|) calculation:
+        let total: u128 = useful.iter().map(|&t| u128::from(t)).sum();
+        let work = 12_345_678u64;
+        for (row, lane) in step.lanes.iter().enumerate() {
+            if step.lane_kind(row).is_prefill() || useful[lane.request.slot as usize] == 0 {
+                continue;
+            }
+            let output = generated
+                .iter()
+                .filter(|event| event.request == lane.request)
+                .count();
+            let credit = ((u128::from(work) * output as u128) / total) as u64;
+            sched_ref
+                .request_mut(lane.request)
+                .unwrap()
+                .checkpoints
+                .productive_decode_ns += credit;
+        }
+        for &h in &handles {
+            assert_eq!(
+                sched_opt.request(h).unwrap().checkpoints.productive_decode_ns,
+                sched_ref.request(h).unwrap().checkpoints.productive_decode_ns,
+                "decode credit diverged for {h:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for checkpoints PlanningScope, TrailingAnchorGate, and credit_checkpoint_decode"]
+    fn bench_checkpoints_max_lanes_planning_and_decode_credit_scaling() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const B: usize = REQUEST_LANES; // 512 lanes/rank (C2048 across 4 DP-EP ranks)
+        const DRAFT: usize = 4;
+        let mut scheduler = super::super::tests::scheduler(B, 32_768, 128);
+        super::super::tests::permissive_checkpoint_costs(
+            &mut scheduler,
+            B,
+            Some(&[64, 128, 256, 512]),
+        );
+        linear_costs(&mut scheduler);
+
+        let mut handles = Vec::with_capacity(B);
+        for i in 0..B {
+            let mut s = super::super::tests::spec(512 + (i % 8) * 64, 16);
+            s.message_boundaries = vec![128, 256, 384, 512];
+            handles.push(scheduler.admit(s).unwrap());
+        }
+
+        // Scenario 1: Repeated PlanningScope waves across 512 active requests/rank (cached
+        // selection + next_checkpoint_cut queries on every wave).
+        let t_scope = Instant::now();
+        let mut scope_chk = 0u64;
+        for _ in 0..32 {
+            let _scope = scheduler.checkpoint_planning_scope();
+            for &h in &handles {
+                let req = scheduler.request(h).unwrap();
+                if let Some(cut) = scheduler.estimated_checkpoint_cut(req) {
+                    scope_chk = scope_chk.wrapping_add(cut as u64);
+                }
+                if let Some(cut) = scheduler.estimated_checkpoint_cut(req) {
+                    scope_chk = scope_chk.wrapping_add(cut as u64);
+                }
+                if let Some(cut) = scheduler.checkpoint_cut(req) {
+                    scope_chk = scope_chk.wrapping_add(cut as u64);
+                }
+            }
+        }
+        let scope_ms = t_scope.elapsed().as_secs_f64() * 1e3;
+
+        // Scenario 2: credit_checkpoint_decode at 512 lanes/rank with MTP4 (2,560 generated events/step x 64 steps).
+        let mut lanes = Vec::with_capacity(B);
+        let mut useful = vec![0u64; scheduler.slots.len()];
+        let mut generated = Vec::with_capacity(B * (DRAFT + 1));
+        for (idx, &h) in handles.iter().enumerate() {
+            lanes.push(ScheduledLane {
+                request: h,
+                start_position: 512,
+                tokens: 1,
+            });
+            let toks = (DRAFT + 1) as u64;
+            useful[h.slot as usize] = toks;
+            for k in 0..toks {
+                generated.push(GeneratedToken {
+                    request: h,
+                    token: (idx as u32) * 16 + k as u32,
+                    finished: false,
+                });
+            }
+        }
+        let step = ScheduledStep {
+            kind: GraphKind::Decode,
+            batch_capacity: B,
+            token_capacity: B,
+            packed_token_capacity: 0,
+            draft_tokens: DRAFT,
+            mixed: None,
+            lanes,
+            requires_feedback: false,
+        };
+        let mut gpu_ns = [None; 16];
+        gpu_ns[0] = Some(8_500_000);
+        let timing = crate::execution::ExecutionTiming {
+            gpu_ns,
+            readiness: None,
+            wall_ns: 8_500_000,
+            queued: false,
+        };
+        let t_credit = Instant::now();
+        for _ in 0..64 {
+            scheduler.credit_checkpoint_decode(&step, &useful, &generated, timing);
+        }
+        let credit_ms = t_credit.elapsed().as_secs_f64() * 1e3;
+        let credit_chk: u64 = handles
+            .iter()
+            .map(|&h| scheduler.request(h).unwrap().checkpoints.productive_decode_ns)
+            .fold(0u64, u64::wrapping_add);
+
+        // Scenario 3: TrailingAnchorGate steady-state record/probe storm (8,192 keys x 4 rounds).
+        let mut gate = TrailingAnchorGate::default();
+        let keys: Vec<PrefixKey> = (0..4_096u64)
+            .map(|i| {
+                let mut d = [0u8; 16];
+                d[0..8].copy_from_slice(&(i + 1).to_le_bytes());
+                d[8..16].copy_from_slice(&(i.wrapping_mul(0x9e37_79b9)).to_le_bytes());
+                PrefixKey {
+                    consumed_tokens: 256 + (i % 64),
+                    digest: d,
+                }
+            })
+            .collect();
+        let t_gate = Instant::now();
+        let mut gate_chk = 0u64;
+        for round in 0..4u64 {
+            for (i, &k) in keys.iter().enumerate() {
+                let id = CheckpointId::new(round * 10_000 + i as u64 + 1);
+                gate.record_probed_anchor(id);
+                gate.record_suppressed(id, k, k.consumed_tokens + 16);
+                gate_chk += u64::from(gate.is_suppressed_endpoint(id));
+                gate_chk += u64::from(gate.skipped_anchor_missed(&k, k.consumed_tokens + 20));
+                gate_chk += u64::from(gate.take_probed_anchor(id));
+            }
+        }
+        let gate_ms = t_gate.elapsed().as_secs_f64() * 1e3;
+
+        black_box((scope_chk, credit_chk, gate_chk));
+        println!(
+            "CHECKPOINTS_BENCH scope_ms={scope_ms:.3} credit_ms={credit_ms:.3} gate_ms={gate_ms:.3} chk=({scope_chk},{credit_chk},{gate_chk})"
+        );
     }
 }
