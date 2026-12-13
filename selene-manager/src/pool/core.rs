@@ -368,6 +368,9 @@ pub(super) struct ScopeState {
     pub index: ScopeIndex,
 }
 
+/// Capacity ceiling above which reusable per-tick scratch buffers shrink once mostly idle.
+const SCRATCH_SHRINK_THRESHOLD: usize = 4096;
+
 pub struct Core {
     pub(super) cfg: PoolConfig,
     pub(super) store: Option<StoreHandle>,
@@ -391,6 +394,26 @@ pub struct Core {
     pub(super) reconnecting: Option<ProcKey>,
     pub(super) scopes: HashMap<ScopeId, ScopeState>,
     pub(super) claims: HashMap<super::claims::ClaimKey, Claim>,
+    /// Number of entries in `claims` inserted through `insert_claim` and not yet removed
+    /// via `remove_claim`; matches `claims.len()` on all production paths so the secondary
+    /// claim counters below stay valid and gracefully fall back if a test mutates `claims`
+    /// directly.
+    pub(super) tracked_claims: usize,
+    /// Non-terminal claims currently tracked in `claims`.
+    pub(super) active_claims_total: usize,
+    /// Non-terminal claims per requester `(instance, nonce)` for O(1) `claims_in_flight`.
+    pub(super) active_claims_by_requester: HashMap<ProcKey, usize>,
+    /// Claims sourced from each peer instance for O(exports_on_instance) `exports_outstanding`.
+    pub(super) source_claims_by_instance: HashMap<InstanceId, Vec<ClaimKey>>,
+    /// Set when any session outbound queue overflows; avoids scanning `sessions` on every event.
+    pub(super) has_overflowed: bool,
+    /// Reusable per-tick set of currently connected `(instance, nonce)` processes (`sessions` U `agents`).
+    pub(super) scratch_connected: HashSet<ProcKey>,
+    /// Reusable per-tick set of processes referenced by claims/puts when `prune_procs` finds candidates.
+    pub(super) scratch_referenced: HashSet<ProcKey>,
+    /// Reusable per-tick scratch buffers for `claim_timers`.
+    pub(super) scratch_expire: Vec<(ClaimKey, v2::ClaimReason)>,
+    pub(super) scratch_forget: Vec<ClaimKey>,
     pub(super) exports: HashMap<u64, super::claims::ClaimKey>,
     pub(super) next_export: u64,
     /// Counters by metric name and label, for the metrics text.
@@ -463,6 +486,15 @@ impl Core {
             reconnecting: None,
             scopes: HashMap::new(),
             claims: HashMap::new(),
+            tracked_claims: 0,
+            active_claims_total: 0,
+            active_claims_by_requester: HashMap::new(),
+            source_claims_by_instance: HashMap::new(),
+            has_overflowed: false,
+            scratch_connected: HashSet::new(),
+            scratch_referenced: HashSet::new(),
+            scratch_expire: Vec::new(),
+            scratch_forget: Vec::new(),
             exports: HashMap::new(),
             next_export: 0,
             counters: Default::default(),
@@ -568,7 +600,10 @@ impl Core {
         };
         match session.tx.try_send(message) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => session.overflowed = true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                session.overflowed = true;
+                self.has_overflowed = true;
+            }
             // The client has gone; its reader reports the end of the stream.
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
@@ -576,7 +611,12 @@ impl Core {
 
     /// A session that cannot keep up with its queue is closed rather than allowed to
     /// grow the manager.
-    fn flush_overflowed(&mut self) {
+    pub(super) fn flush_overflowed(&mut self) {
+        if !self.has_overflowed {
+            debug_assert!(self.sessions.values().all(|session| !session.overflowed));
+            return;
+        }
+        self.has_overflowed = false;
         let stuck: Vec<u64> = self
             .sessions
             .values()
@@ -948,45 +988,88 @@ impl Core {
 
     // ------------------------------------------------------------------ clock
 
+    /// Populates `scratch_connected` with every currently connected session and agent process
+    /// so tick-time helpers check connectivity in O(1) instead of scanning `sessions` and `agents`.
+    pub(super) fn rebuild_connected_scratch(&mut self) {
+        let needed = self.sessions.len() + self.agents.len();
+        self.scratch_connected.clear();
+        if self.scratch_connected.capacity() > SCRATCH_SHRINK_THRESHOLD
+            && needed.saturating_mul(4) < self.scratch_connected.capacity()
+        {
+            self.scratch_connected.shrink_to(needed.max(256));
+        }
+        self.scratch_connected.reserve(needed);
+        for session in self.sessions.values() {
+            self.scratch_connected
+                .insert((session.instance, session.nonce));
+        }
+        for agent in self.agents.values() {
+            self.scratch_connected.insert(agent.proc());
+        }
+    }
+
     pub(super) fn tick(&mut self) {
         let now = Instant::now();
         self.poll_exits();
         self.lookup_pass();
-        self.claim_timers(now);
+        self.rebuild_connected_scratch();
+        self.claim_timers_with_connected(now, true);
         self.pump_store_windows();
-        self.log_quarantines();
-        self.prune_procs();
+        self.log_quarantines_with_connected(true);
+        self.prune_procs_with_connected(now);
         self.update_readiness();
-        self.refresh_metrics();
+        self.refresh_metrics_with_connected(true);
         self.flush_overflowed();
     }
 
     /// Forgets processes that are gone and that nothing refers to any more.
-    fn prune_procs(&mut self) {
-        let referenced: std::collections::HashSet<ProcKey> = self
-            .sessions
-            .values()
-            .map(|session| (session.instance, session.nonce))
-            .chain(self.claims.keys().map(|key| (key.0, key.1)))
-            .chain(self.claims.values().filter_map(|claim| claim.source_proc))
-            .chain(self.puts.keys().map(|key| (key.0, key.1)))
-            .chain(self.agents.values().map(|agent| agent.proc()))
-            .chain(
-                self.claims
-                    .values()
-                    .flat_map(|c| c.parties.iter())
-                    .chain(self.puts.values().flat_map(|r| r.parties.iter()))
-                    .filter_map(|p| match p.owner {
-                        super::claims::Owner::Proc(proc) => Some(proc),
-                        _ => None,
-                    }),
-            )
-            .collect();
-        let now = Instant::now();
+    /// Expects `self.scratch_connected` to reflect current `sessions` U `agents`.
+    fn prune_procs_with_connected(&mut self, now: Instant) {
+        let mut any_candidate = false;
+        for (key, proc) in &self.procs {
+            if self.scratch_connected.contains(key) {
+                continue;
+            }
+            let watched = proc.pidfd.is_some() || proc.pid.is_some();
+            let needs_unlink = !watched && proc.link.is_some();
+            let needs_forget = if watched {
+                proc.exited
+            } else {
+                proc.idle_since
+                    .is_some_and(|since| now.duration_since(since) >= Duration::from_secs(3600))
+            };
+            if needs_unlink || needs_forget {
+                any_candidate = true;
+                break;
+            }
+        }
+        if !any_candidate {
+            return;
+        }
+        self.scratch_referenced.clear();
+        for (key, claim) in &self.claims {
+            self.scratch_referenced.insert((key.0, key.1));
+            if let Some(src) = claim.source_proc {
+                self.scratch_referenced.insert(src);
+            }
+            for p in &claim.parties {
+                if let super::claims::Owner::Proc(proc) = p.owner {
+                    self.scratch_referenced.insert(proc);
+                }
+            }
+        }
+        for (key, put) in &self.puts {
+            self.scratch_referenced.insert((key.0, key.1));
+            for p in &put.parties {
+                if let super::claims::Owner::Proc(proc) = p.owner {
+                    self.scratch_referenced.insert(proc);
+                }
+            }
+        }
         let mut forget = Vec::new();
         let mut unlink = Vec::new();
         for (key, proc) in &self.procs {
-            if referenced.contains(key) {
+            if self.scratch_connected.contains(key) || self.scratch_referenced.contains(key) {
                 continue;
             }
             let watched = proc.pidfd.is_some() || proc.pid.is_some();
@@ -1004,6 +1087,13 @@ impl Core {
             if !keep {
                 forget.push(*key);
             }
+        }
+        if self.scratch_referenced.capacity() > SCRATCH_SHRINK_THRESHOLD
+            && self.scratch_referenced.len().saturating_mul(4) < self.scratch_referenced.capacity()
+        {
+            let keep = self.scratch_referenced.len().max(256);
+            self.scratch_referenced.clear();
+            self.scratch_referenced.shrink_to(keep);
         }
         for key in unlink {
             self.drop_link(key);
@@ -1042,40 +1132,52 @@ impl Core {
         *self.counters.entry((name, label.into())).or_insert(0) += 1;
     }
 
-    fn refresh_metrics(&mut self) {
+    fn refresh_metrics_with_connected(&mut self, use_connected_scratch: bool) {
+        use std::fmt::Write as _;
+
         let info = self.readiness_info();
-        let in_flight = self
-            .claims
-            .values()
-            .filter(|claim| !claim.is_terminal())
-            .count();
+        let in_flight = self.active_claims_count();
         let entries: usize = self.scopes.values().map(|scope| scope.index.len()).sum();
-        let mut text = String::new();
-        let mut gauge =
-            |name: &str, value: u64| text.push_str(&format!("selene_pool_{name} {value}\n"));
-        gauge("state", info.state as u64);
-        gauge("ready", u64::from(self.ready()));
-        gauge(
-            "regions_held",
-            u64::from(self.cfg.held.load(std::sync::atomic::Ordering::Acquire)),
+        let quarantined = if use_connected_scratch {
+            self.quarantined_bytes_with_connected(Some(&self.scratch_connected))
+        } else {
+            self.quarantined_bytes()
+        };
+        let mut text = String::with_capacity(512 + self.counters.len() * 48);
+        let _ = writeln!(&mut text, "selene_pool_state {}", info.state as u64);
+        let _ = writeln!(&mut text, "selene_pool_ready {}", u64::from(self.ready()));
+        let _ = writeln!(
+            &mut text,
+            "selene_pool_regions_held {}",
+            u64::from(self.cfg.held.load(std::sync::atomic::Ordering::Acquire))
         );
-        gauge("sessions", self.sessions.len() as u64);
-        gauge("index_entries", entries as u64);
-        gauge("claims_in_flight", in_flight as u64);
-        gauge("claim_records", self.claims.len() as u64);
-        gauge("puts_open", self.puts.len() as u64);
-        gauge("lookups_queued", self.lookup_queue.len() as u64);
-        gauge("quarantined_bytes", self.quarantined_bytes());
+        let _ = writeln!(&mut text, "selene_pool_sessions {}", self.sessions.len());
+        let _ = writeln!(&mut text, "selene_pool_index_entries {entries}");
+        let _ = writeln!(&mut text, "selene_pool_claims_in_flight {in_flight}");
+        let _ = writeln!(&mut text, "selene_pool_claim_records {}", self.claims.len());
+        let _ = writeln!(&mut text, "selene_pool_puts_open {}", self.puts.len());
+        let _ = writeln!(
+            &mut text,
+            "selene_pool_lookups_queued {}",
+            self.lookup_queue.len()
+        );
+        let _ = writeln!(&mut text, "selene_pool_quarantined_bytes {quarantined}");
         for ((name, label), value) in &self.counters {
-            text.push_str(&format!("selene_pool_{name}{{{label}}} {value}\n"));
+            let _ = writeln!(&mut text, "selene_pool_{name}{{{label}}} {value}");
         }
         if let Some(hub) = &self.cfg.channel {
             let moved = hub.moved();
             for (index, carrier) in ["stream", "rdma"].into_iter().enumerate() {
-                text.push_str(&format!(
-                    "selene_pool_channel_windows_total{{carrier=\"{carrier}\"}} {}\nselene_pool_channel_bytes_total{{carrier=\"{carrier}\"}} {}\n",
-                    moved.windows[index], moved.bytes[index]
-                ));
+                let _ = writeln!(
+                    &mut text,
+                    "selene_pool_channel_windows_total{{carrier=\"{carrier}\"}} {}",
+                    moved.windows[index]
+                );
+                let _ = writeln!(
+                    &mut text,
+                    "selene_pool_channel_bytes_total{{carrier=\"{carrier}\"}} {}",
+                    moved.bytes[index]
+                );
             }
         }
         *self.shared.metrics.lock().unwrap() = text;
@@ -1089,7 +1191,7 @@ impl Core {
     }
 
     fn drained(&self) -> bool {
-        self.claims.values().all(|claim| claim.is_terminal())
+        self.active_claims_count() == 0
             && self.channels.is_empty()
             && self.puts.values().all(|put| {
                 put.phase == PutPhase::Finished
