@@ -6288,6 +6288,26 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     assert!(body.contains("\nflare_prefill_tokens_total 10\n"));
     assert!(body.contains("\nflare_first_response_samples 0\n"));
     assert!(!body.contains("flare_first_response_median_seconds"));
+    for pool in ["request", "text", "validation_regex"] {
+        assert!(
+            body.contains(&format!("\nflare_grammar_cache_hits_total{{pool=\"{pool}\"}} 0\n")),
+            "missing zero grammar_cache_hits_total for pool={pool}: {body}"
+        );
+        assert!(
+            body.contains(&format!("\nflare_grammar_cache_misses_total{{pool=\"{pool}\"}} 0\n")),
+            "missing zero grammar_cache_misses_total for pool={pool}: {body}"
+        );
+        assert!(
+            body.contains(&format!("\nflare_grammar_cache_entries{{pool=\"{pool}\"}} 0\n")),
+            "missing zero grammar_cache_entries for pool={pool}: {body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "\nflare_grammar_cache_resident_bytes{{pool=\"{pool}\"}} 0\n"
+            )),
+            "missing zero grammar_cache_resident_bytes for pool={pool}: {body}"
+        );
+    }
     for (path, accept) in [
         ("/metrics", Some("application/json")),
         ("/metrics?format=json", Some("text/plain")),
@@ -6303,19 +6323,73 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
         assert!(value["first_response"]["median_seconds"].is_null());
         assert_eq!(value["first_response"]["samples"], 0);
         assert_eq!(value["first_response"]["window_seconds"], 60);
+        for pool in ["request", "text", "validation_regex"] {
+            assert_eq!(value["grammar_cache"][pool]["hits"], 0, "{path} {pool}");
+            assert_eq!(value["grammar_cache"][pool]["misses"], 0, "{path} {pool}");
+            assert_eq!(value["grammar_cache"][pool]["entries"], 0, "{path} {pool}");
+            assert_eq!(
+                value["grammar_cache"][pool]["resident_bytes"], 0,
+                "{path} {pool}"
+            );
+        }
         let snapshot: super::super::Snapshot = serde_json::from_value(value).unwrap();
         assert_eq!(
             (snapshot.prefill_tokens, snapshot.generated_tokens),
             (10, 3)
         );
     }
+    let lark = "start: \"a\" \"b\"";
+    let _ = state.grammar.compile_lark(lark).unwrap();
+    let _ = state.grammar.compile_lark(lark).unwrap();
+    state.grammar.validate_regex_pattern("a+b+").unwrap();
+    state.grammar.validate_regex_pattern("a+b+").unwrap();
+    let expected_stats = state.grammar.cache_stats();
+    assert_eq!(expected_stats.request.misses, 1);
+    assert_eq!(expected_stats.request.hits, 1);
+    assert_eq!(expected_stats.request.entries, 1);
+    assert!(expected_stats.request.resident_bytes > 0);
+    assert_eq!(expected_stats.validation_regex.misses, 1);
+    assert_eq!(expected_stats.validation_regex.hits, 1);
     state.first_response.observe(std::time::Instant::now()).output();
     let (_, _, body) = get("/metrics?format=json", None).await.unwrap();
     let value: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(value["first_response"]["samples"], 1);
     assert!(value["first_response"]["median_seconds"].is_number());
+    assert_eq!(value["grammar_cache"]["request"]["misses"], 1);
+    assert_eq!(value["grammar_cache"]["request"]["hits"], 1);
+    assert_eq!(value["grammar_cache"]["request"]["entries"], 1);
+    assert_eq!(
+        value["grammar_cache"]["request"]["resident_bytes"],
+        expected_stats.request.resident_bytes
+    );
+    assert_eq!(value["grammar_cache"]["validation_regex"]["misses"], 1);
+    assert_eq!(value["grammar_cache"]["validation_regex"]["hits"], 1);
+    assert_eq!(value["grammar_cache"]["validation_regex"]["entries"], 1);
     let (_, _, body) = get("/metrics", None).await.unwrap();
     assert!(body.contains("\nflare_first_response_median_seconds "));
+    assert!(
+        body.contains("\nflare_grammar_cache_misses_total{pool=\"request\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("\nflare_grammar_cache_hits_total{pool=\"request\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("\nflare_grammar_cache_entries{pool=\"request\"} 1\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "\nflare_grammar_cache_resident_bytes{{pool=\"request\"}} {}\n",
+            expected_stats.request.resident_bytes
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains("\nflare_grammar_cache_hits_total{pool=\"validation_regex\"} 1\n"),
+        "{body}"
+    );
     assert_eq!(get("/metrics?format=yaml", None).await.unwrap().0, 400);
     assert_eq!(get("/health", None).await.unwrap().0, 200);
     assert_eq!(get("/v1/models", None).await.unwrap().0, 401);

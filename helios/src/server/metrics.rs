@@ -1707,7 +1707,7 @@ pub(super) fn insert_grammar_cache_json(
 ) {
     object.insert(
         "grammar_cache".into(),
-        serde_json::to_value(stats).unwrap_or_default(),
+        serde_json::to_value(stats).expect("GrammarCacheStats must serialize to JSON"),
     );
 }
 
