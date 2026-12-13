@@ -347,13 +347,16 @@ impl ScopeIndex {
     /// Replaces every entry of one source with `entries`, as one step.
     pub fn replace(&mut self, source: SourceId, entries: impl IntoIterator<Item = Entry>) {
         self.clear(source);
-        let iter = entries.into_iter();
+        let mut iter = entries.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
         let (lower, _) = iter.size_hint();
-        if lower > 0 {
-            self.sources.entry(source).or_insert_with(|| {
-                PoolMap::with_capacity_and_hasher(lower, PoolBuildHasher::default())
-            });
-        }
+        let cap = lower.saturating_add(1);
+        self.sources
+            .entry(source)
+            .or_insert_with(|| PoolMap::with_capacity_and_hasher(cap, PoolBuildHasher::default()));
+        self.upsert(source, first);
         for entry in iter {
             self.upsert(source, entry);
         }
@@ -760,12 +763,39 @@ mod tests {
     }
 
     #[test]
+    fn replace_with_empty_nonzero_size_hint_leaves_source_absent() {
+        struct EmptyWithLowerHint;
+        impl Iterator for EmptyWithLowerHint {
+            type Item = Entry;
+            fn next(&mut self) -> Option<Self::Item> {
+                None
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (8, Some(8))
+            }
+        }
+
+        let mut index = ScopeIndex::default();
+        index.upsert(SOURCE, entry(64, 1, None, 1, Tier::Dram));
+        assert!(index.source_entries(SOURCE).is_some());
+
+        index.replace(SOURCE, EmptyWithLowerHint);
+        assert!(
+            index.source_entries(SOURCE).is_none(),
+            "empty iterator with non-zero size_hint must not insert an empty SourceEntries map"
+        );
+        assert_eq!(index.len(), 0);
+        assert_eq!(index.source_len(SOURCE), 0);
+    }
+
+    #[test]
     fn bucket_entries_transitions_one_small_large_and_demote_preserve_strict_order() {
         let mut bucket = BucketEntries::single((SOURCE, key(64, 0), Tier::Dram));
         let mut ref_set = BTreeSet::new();
         ref_set.insert((SOURCE, key(64, 0), Tier::Dram));
+        assert!(matches!(bucket, BucketEntries::One(_)));
 
-        // Grow past SMALL_BUCKET_PROMOTE (32) into Large.
+        // Grow through One -> Small (2..=32) -> Large (exact promote at 33) -> 49.
         for i in 1..=48u64 {
             let item = (
                 SOURCE,
@@ -777,6 +807,17 @@ mod tests {
             let got: Vec<EntryRef> = bucket.iter().collect();
             let want: Vec<EntryRef> = ref_set.iter().copied().collect();
             assert_eq!(got, want, "order mismatch after insert {i}");
+            if ref_set.len() == SMALL_BUCKET_PROMOTE {
+                assert!(
+                    matches!(bucket, BucketEntries::Small(_)),
+                    "len == SMALL_BUCKET_PROMOTE ({SMALL_BUCKET_PROMOTE}) must remain Small"
+                );
+            } else if ref_set.len() == SMALL_BUCKET_PROMOTE + 1 {
+                assert!(
+                    matches!(bucket, BucketEntries::Large(_)),
+                    "len == SMALL_BUCKET_PROMOTE + 1 must promote to Large"
+                );
+            }
         }
         assert!(matches!(bucket, BucketEntries::Large(_)));
 
@@ -785,7 +826,49 @@ mod tests {
         bucket.insert(dup);
         assert_eq!(bucket.iter().count(), ref_set.len());
 
-        // Shrink past LARGE_BUCKET_DEMOTE (16) back into Small, then One, then empty.
+        // Shrink down to LARGE_BUCKET_DEMOTE (16) -> Small.
+        let mut removed_items = Vec::new();
+        while ref_set.len() > LARGE_BUCKET_DEMOTE {
+            let item = *ref_set.iter().next().unwrap();
+            let became_empty = bucket.remove_is_empty(&item);
+            assert!(!became_empty);
+            ref_set.remove(&item);
+            removed_items.push(item);
+            let got: Vec<EntryRef> = bucket.iter().collect();
+            let want: Vec<EntryRef> = ref_set.iter().copied().collect();
+            assert_eq!(got, want, "order mismatch during initial shrink");
+            if ref_set.len() > LARGE_BUCKET_DEMOTE {
+                assert!(matches!(bucket, BucketEntries::Large(_)));
+            }
+        }
+        assert!(
+            matches!(bucket, BucketEntries::Small(_)),
+            "len == LARGE_BUCKET_DEMOTE ({LARGE_BUCKET_DEMOTE}) must demote to Small"
+        );
+
+        // Re-grow across the hysteresis band (17..=32 stays Small) and re-promote at 33.
+        for item in removed_items.drain(..=(SMALL_BUCKET_PROMOTE - LARGE_BUCKET_DEMOTE)) {
+            bucket.insert(item);
+            ref_set.insert(item);
+            let got: Vec<EntryRef> = bucket.iter().collect();
+            let want: Vec<EntryRef> = ref_set.iter().copied().collect();
+            assert_eq!(got, want, "order mismatch during hysteresis re-growth");
+            if ref_set.len() <= SMALL_BUCKET_PROMOTE {
+                assert!(
+                    matches!(bucket, BucketEntries::Small(_)),
+                    "re-growth at len {} (17..={SMALL_BUCKET_PROMOTE}) must stay Small",
+                    ref_set.len()
+                );
+            } else {
+                assert!(
+                    matches!(bucket, BucketEntries::Large(_)),
+                    "re-growth past SMALL_BUCKET_PROMOTE at len {} must promote to Large",
+                    ref_set.len()
+                );
+            }
+        }
+
+        // Drain back down through Small (16), One (1), and empty.
         let items: Vec<EntryRef> = ref_set.iter().copied().collect();
         for (idx, item) in items.iter().enumerate() {
             let became_empty = bucket.remove_is_empty(item);
