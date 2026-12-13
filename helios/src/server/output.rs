@@ -179,12 +179,14 @@ impl Accumulator {
                         .and_then(|calls| (calls.len() == 1).then(|| &mut calls[0]))
                         .filter(|call| call["index"].as_u64() == Some(index as u64))
                     {
-                        let args = previous["function"]["arguments"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_owned()
-                            + &text;
-                        previous["function"]["arguments"] = Value::String(args);
+                        if let Some(Value::String(args)) = previous
+                            .get_mut("function")
+                            .and_then(|f| f.get_mut("arguments"))
+                        {
+                            args.push_str(&text);
+                        } else {
+                            previous["function"]["arguments"] = Value::String(text);
+                        }
                     } else {
                         deltas.push(
                             json!({"tool_calls":[{"index":index,"function":{"arguments":text}}]}),
@@ -219,6 +221,15 @@ impl Accumulator {
             message["tool_calls"] = Value::Array(self.calls.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect());
         }
         message
+    }
+}
+
+#[inline]
+fn extend_events(dst: &mut Vec<Event>, src: Vec<Event>) {
+    if dst.is_empty() {
+        *dst = src;
+    } else if !src.is_empty() {
+        dst.extend(src);
     }
 }
 
@@ -275,20 +286,25 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
         }
     }
     pub fn push_logprob(&mut self, value: crate::execution::TokenLogprobs) -> Result<Vec<Event>> {
-        if self.finished || self.worker_decoded { return Err("invalid token decoding state".into()); }
+        if self.finished || self.worker_decoded {
+            return Err("invalid token decoding state".into());
+        }
         self.local_decoded = true;
         let token = value.token;
         let is_end_of_turn = self.eos.contains(&token);
         let mut events = self.parse(Input::Token(token))?;
-        let tracking = self.tracking.as_mut().ok_or("logprob decoder was not initialized")?;
+        let tracking = self
+            .tracking
+            .as_mut()
+            .ok_or("logprob decoder was not initialized")?;
         if is_end_of_turn {
             if let Some(span) = tracking.silent(token, Some(value)) {
                 self.entries(span.tokens.into_iter().filter_map(|t| t.logprob));
-                events.extend(self.parse(Input::Text(""))?);
+                extend_events(&mut events, self.parse_owned_text(String::new())?);
             }
         } else if let Some(span) = tracking.push(token, Some(value))? {
             self.entries(span.tokens.into_iter().filter_map(|t| t.logprob));
-            events.extend(self.parse(Input::Text(&span.text))?);
+            extend_events(&mut events, self.parse_owned_text(span.text)?);
         }
         self.attribute(u32::from(!is_end_of_turn), &events);
         Ok(events)
@@ -307,10 +323,10 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
             if let Some(tracking) = &mut self.tracking {
                 if let Some(span) = tracking.push(token, None)? {
                     self.entries(span.tokens.into_iter().filter_map(|token| token.logprob));
-                    events.extend(self.parse(Input::Text(&span.text))?);
+                    extend_events(&mut events, self.parse_owned_text(span.text)?);
                 }
             } else if let Some(text) = self.decoder.push(&[token])? {
-                events.extend(self.parse(Input::Text(&text))?);
+                extend_events(&mut events, self.parse_owned_text(text)?);
             }
         }
         // The end-of-turn token publishes nothing in any region, so it stays
@@ -333,12 +349,12 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
                 crate::output::Piece::Token(token) => {
                     let parsed = self.parse(Input::Token(token))?;
                     self.attribute(1, &parsed);
-                    events.extend(parsed);
+                    extend_events(&mut events, parsed);
                 }
                 crate::output::Piece::Text(text) => {
-                    let parsed = self.parse(Input::Text(&text))?;
+                    let parsed = self.parse_owned_text(text)?;
                     self.attribute(0, &parsed);
-                    events.extend(parsed);
+                    extend_events(&mut events, parsed);
                 }
             }
         }
@@ -391,14 +407,14 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
             } else {
                 let span = tracking.finish()?;
                 self.entries(span.tokens.into_iter().filter_map(|t| t.logprob));
-                self.parse(Input::Text(&span.text))
+                self.parse_owned_text(span.text)
             }
         } else if self.worker_decoded {
             Ok(vec![])
         } else {
             self.decoder
                 .finish()
-                .and_then(|text| self.parse(Input::Text(&text)))
+                .and_then(|text| self.parse_owned_text(text))
         };
         let mut events = match final_text {
             Ok(events) => events,
@@ -416,7 +432,7 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
                 vec![]
             };
             let consumed = parser.consumed_bytes();
-            events.extend(self.decorate(final_events, spans, consumed));
+            extend_events(&mut events, self.decorate(final_events, spans, consumed));
         }
         // A parser may withhold a span until termination and publish it from
         // finish(), including the flush of the incremental decoder. Credit the
@@ -466,9 +482,41 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
                 Input::Text(text) if !text.is_empty() => vec![Event::Content(text.into())],
                 _ => vec![],
             };
-            (events, vec![Some(start..self.text_bytes)], self.text_bytes)
+            let spans = if self.attribute_content && !events.is_empty() {
+                vec![Some(start..self.text_bytes)]
+            } else {
+                vec![]
+            };
+            (events, spans, self.text_bytes)
         };
         Ok(self.decorate(events, spans, consumed))
+    }
+    /// Text-specialized counterpart of `parse` that transfers ownership of `text` directly
+    /// into `Event::Content` when no structured parser is configured.
+    fn parse_owned_text(&mut self, text: String) -> Result<Vec<Event>> {
+        if self.parser.is_some() {
+            return self.parse(Input::Text(&text));
+        }
+        if self.tracking.is_none() {
+            return Ok(if text.is_empty() {
+                vec![]
+            } else {
+                vec![Event::Content(text)]
+            });
+        }
+        let start = self.text_bytes;
+        self.text_bytes += text.len();
+        let events = if text.is_empty() {
+            vec![]
+        } else {
+            vec![Event::Content(text)]
+        };
+        let spans = if self.attribute_content && !events.is_empty() {
+            vec![Some(start..self.text_bytes)]
+        } else {
+            vec![]
+        };
+        Ok(self.decorate(events, spans, self.text_bytes))
     }
     fn decorate(
         &mut self,
@@ -479,7 +527,17 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
         if self.tracking.is_none() {
             return events;
         }
-        let mut result = Vec::new();
+        if self.next_entries.is_empty() && (!self.attribute_content || events.is_empty()) {
+            if !self.pending_entries.is_empty() {
+                self.pending_entries.retain(|entry| entry.start >= consumed);
+            }
+            return events;
+        }
+        let mut result = Vec::with_capacity(
+            events.len()
+                + usize::from(!self.next_entries.is_empty())
+                + usize::from(self.attribute_content && !events.is_empty()),
+        );
         if !self.next_entries.is_empty() {
             result.push(Event::TokenLogprobs(std::mem::take(&mut self.next_entries)));
         }
@@ -487,20 +545,33 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
         for event in events {
             if self.attribute_content && matches!(event, Event::Content(_)) {
                 let range = spans.next().flatten();
-                let mut entries = Vec::new();
-                self.pending_entries.retain(|entry| {
-                    if range.as_ref().is_some_and(|r| r.contains(&entry.start)) {
-                        entries.push(entry.clone());
-                        false
+                let entries = if let Some(r) = range {
+                    if self.pending_entries.is_empty() {
+                        Vec::new()
+                    } else if self.pending_entries.iter().all(|e| r.contains(&e.start)) {
+                        std::mem::take(&mut self.pending_entries)
                     } else {
-                        true
+                        let prev = std::mem::take(&mut self.pending_entries);
+                        let mut matched = Vec::with_capacity(prev.len());
+                        for entry in prev {
+                            if r.contains(&entry.start) {
+                                matched.push(entry);
+                            } else {
+                                self.pending_entries.push(entry);
+                            }
+                        }
+                        matched
                     }
-                });
+                } else {
+                    Vec::new()
+                };
                 result.push(Event::ContentLogprobs(entries));
             }
             result.push(event);
         }
-        self.pending_entries.retain(|entry| entry.start >= consumed);
+        if !self.pending_entries.is_empty() {
+            self.pending_entries.retain(|entry| entry.start >= consumed);
+        }
         result
     }
 
@@ -1999,5 +2070,233 @@ mod logprob_retention_tests {
             assert_eq!(decoder.pending_entries.is_empty(), index >= 2);
         }
         assert!(decoder.finish(Termination::OutputLimit).unwrap().is_empty());
+    }
+
+    fn byte_level_test_frontend(pieces: &[&str]) -> Frontend {
+        use crate::frontend::{Asset, FrontendAssets};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flare-output-bl-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ((*s).to_owned(), i as u32))
+            .collect();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tokenizer = tokenizers::Tokenizer::new(model);
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset(
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().as_bytes(),
+                ),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}")),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        frontend
+    }
+
+    #[test]
+    fn decoder_fast_paths_preserve_exact_events_and_logprobs_attribution() {
+        let frontend = byte_level_test_frontend(&["hello", "Ġworld", "!", "Ġend"]);
+        assert_eq!(frontend.decode(&[0, 1, 2], false).unwrap(), "hello world!");
+
+        // 1. Plain push and push_protocol emit identical Event::Content sequences.
+        let mut plain = Decoder::<OutputPipeline>::new(&frontend, &[3], None);
+        let mut proto = Decoder::<OutputPipeline>::new(&frontend, &[3], None);
+        let mut plain_events = Vec::new();
+        let mut proto_events = Vec::new();
+        for (tok, txt) in [(0u32, "hello"), (1, " world"), (2, "!")] {
+            plain_events.extend(plain.push(tok).unwrap());
+            proto_events.extend(
+                proto
+                    .push_protocol(vec![
+                        crate::output::Piece::Token(tok),
+                        crate::output::Piece::Text(txt.to_owned()),
+                    ])
+                    .unwrap(),
+            );
+        }
+        plain_events.extend(plain.push(3).unwrap());
+        plain_events.extend(plain.finish(Termination::Eos).unwrap());
+        proto_events.extend(proto.finish(Termination::Eos).unwrap());
+        assert_eq!(plain_events, proto_events);
+
+        // 2. Partial pending_entries extraction preserves order and drops only matched entries.
+        let mut lp_dec = Decoder::<OutputPipeline>::new(&frontend, &[], None);
+        lp_dec.track_logprobs(&frontend, true);
+        let mk_entry = |tok: u32, start: usize| crate::server::token_spans::ReturnedLogprob {
+            value: TokenLogprobs {
+                token: tok,
+                logprob: -(tok as f32),
+                top: vec![(tok, -(tok as f32)), (tok + 1, -1.5)],
+            },
+            start,
+            text_offset: start,
+            silent: false,
+        };
+        lp_dec.pending_entries = vec![mk_entry(10, 0), mk_entry(11, 5), mk_entry(12, 12)];
+        let decorated = lp_dec.decorate(
+            vec![Event::Content("hello".into())],
+            vec![Some(0..5)],
+            5,
+        );
+        assert_eq!(decorated.len(), 2);
+        match &decorated[0] {
+            Event::ContentLogprobs(matched) => {
+                assert_eq!(matched.len(), 1);
+                assert_eq!(matched[0].value.token, 10);
+            }
+            other => panic!("expected ContentLogprobs, got {other:?}"),
+        }
+        assert_eq!(
+            lp_dec
+                .pending_entries
+                .iter()
+                .map(|e| e.value.token)
+                .collect::<Vec<_>>(),
+            vec![11, 12]
+        );
+
+        // 3. Accumulator::apply coalesces adjacent ToolArguments fragments in place.
+        let mut acc = Accumulator::new("acc-1".into());
+        let deltas = acc
+            .apply(vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "search".into(),
+                    id: Some("call_1".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "{\"q\":".into(),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: "\"rust\"}".into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ])
+            .unwrap();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0]["tool_calls"][0]["function"]["arguments"], "{\"q\":\"rust\"}");
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_decoder_100k_tokens() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let pieces = [
+            "Ġthe", "Ġfunction", "Ġreturns", "Ġvalue", "Ġresult", "Ġ==", "Ġ42", "Ċ",
+        ];
+        let frontend = byte_level_test_frontend(&pieces);
+        assert_eq!(frontend.decode(&[0, 1], false).unwrap(), " the function");
+        const N: usize = 100_000;
+
+        // 1. Plain Decoder::push (no parser, no tracking).
+        let mut plain = Decoder::<OutputPipeline>::new(&frontend, &[], None);
+        let t0 = Instant::now();
+        let mut n0 = 0usize;
+        for i in 0..N {
+            let ev = plain.push((i & 7) as u32).unwrap();
+            n0 += black_box(ev.len());
+        }
+        let plain_ns = t0.elapsed().as_nanos() as f64 / N as f64;
+
+        // 2. DSML OutputPipeline Decoder::push.
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.tools = Some(crate::model::contract::ToolParser {
+            kind: crate::model::contract::ToolParserKind::Dsml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let cfg = OutputConfig {
+            syntax,
+            control_tokens: vec![],
+            content: Tags {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
+            },
+        };
+        let mut dsml = Decoder::<OutputPipeline>::new(&frontend, &[], Some(cfg));
+        let t1 = Instant::now();
+        let mut n1 = 0usize;
+        for i in 0..N {
+            let ev = dsml.push((i & 7) as u32).unwrap();
+            n1 += black_box(ev.len());
+        }
+        let dsml_ns = t1.elapsed().as_nanos() as f64 / N as f64;
+
+        // 3. Plain Decoder::push_protocol (worker-decoded Token + Text pieces).
+        let decoded_pieces = [" the", " function", " returns", " value", " result", " ==", " 42", "\n"];
+        let mut proto = Decoder::<OutputPipeline>::new(&frontend, &[], None);
+        let t2 = Instant::now();
+        let mut n2 = 0usize;
+        for i in 0..N {
+            let idx = i & 7;
+            let ev = proto
+                .push_protocol(vec![
+                    crate::output::Piece::Token(idx as u32),
+                    crate::output::Piece::Text(decoded_pieces[idx].to_owned()),
+                ])
+                .unwrap();
+            n2 += black_box(ev.len());
+        }
+        let proto_ns = t2.elapsed().as_nanos() as f64 / N as f64;
+
+        // 4. Decoder::push_logprob with attribute_content=true and top_logprobs=5.
+        let mut lp = Decoder::<OutputPipeline>::new(&frontend, &[], None);
+        lp.track_logprobs(&frontend, true);
+        let t3 = Instant::now();
+        let mut n3 = 0usize;
+        for i in 0..N {
+            let tok = (i & 7) as u32;
+            let ev = lp
+                .push_logprob(TokenLogprobs {
+                    token: tok,
+                    logprob: -0.25,
+                    top: vec![
+                        (tok, -0.25),
+                        ((tok + 1) & 7, -1.0),
+                        ((tok + 2) & 7, -1.5),
+                        ((tok + 3) & 7, -2.0),
+                        ((tok + 4) & 7, -2.5),
+                    ],
+                })
+                .unwrap();
+            n3 += black_box(ev.len());
+        }
+        let lp_ns = t3.elapsed().as_nanos() as f64 / N as f64;
+
+        eprintln!(
+            "BENCH decoder_output (100k ByteLevel tokens): plain_push={plain_ns:.1} ns/tok (ev={n0}) | dsml_push={dsml_ns:.1} ns/tok (ev={n1}) | push_protocol={proto_ns:.1} ns/tok (ev={n2}) | logprob_attr_top5={lp_ns:.1} ns/tok (ev={n3})"
+        );
     }
 }
