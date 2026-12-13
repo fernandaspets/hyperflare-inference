@@ -229,18 +229,9 @@ pub(super) fn prepare_validated_inference_with_prefix(
             return Err(format!("top_logprobs exceeds this core's maximum of {}", config.max_top_logprobs).into());
         }
     }
-    let mut object = serde_json::to_value(&opts.sampling)
-        .unwrap()
-        .as_object()
-        .unwrap()
-        .clone();
-    if let Some(limit) = opts.output_limit {
-        object.insert("max_tokens".into(), limit.into());
-    }
-    let object = &object;
     let structured = opts.constraint.is_some();
-    let (normalized, raw, options) = template_inputs(frontend, request, index)?;
-    let (rendered, echo, prefix) = if let Some(raw) = raw {
+    let (normalized, raw, mut options) = template_inputs(frontend, request, index)?;
+    let (mut rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
             RawPrompt::Tokens(ids) => {
@@ -289,12 +280,12 @@ pub(super) fn prepare_validated_inference_with_prefix(
     let mut output = if raw.is_some() {
         None
     } else {
-        Some(crate::model::prepare_output(
+        Some(crate::model::prepare_output_taking_options(
             config,
             frontend,
             &rendered,
             &normalized,
-            &options,
+            &mut options,
             structured,
             compiler.delimiters(),
         )?)
@@ -305,7 +296,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
                 .tools
                 .iter()
                 .filter(|tool| match &request.tool_choice {
-                    ToolChoice::Named(name) => tool.native_name() == *name,
+                    ToolChoice::Named(name) => tool_matches_name(tool, name),
                     _ => true,
                 })
                 .map(|tool| crate::grammar::strict::StrictToolSpec {
@@ -369,24 +360,34 @@ pub(super) fn prepare_validated_inference_with_prefix(
             None => None,
         }
     };
-    let mut message_boundaries = rendered.message_boundaries.clone();
+    let mut message_boundaries = std::mem::take(&mut rendered.message_boundaries);
     let crate::model::PreparedInput {
         tokens,
         token_expansions,
         data,
         conditioning,
         conditioned_inputs,
-    } = crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images)?;
-    let mut expansions = token_expansions.iter().peekable();
-    let mut additional = 0;
-    for boundary in &mut message_boundaries {
-        let original = *boundary;
-        while let Some((index, count)) = expansions.peek() {
-            if *index >= original { break; }
-            additional += count;
-            expansions.next();
+    } = crate::model::prepare_image_inputs_owned(
+        config,
+        frontend,
+        processor,
+        &mut rendered,
+        images,
+    )?;
+    if !token_expansions.is_empty() {
+        let mut expansions = token_expansions.iter().peekable();
+        let mut additional = 0;
+        for boundary in &mut message_boundaries {
+            let original = *boundary;
+            while let Some((index, count)) = expansions.peek() {
+                if *index >= original {
+                    break;
+                }
+                additional += count;
+                expansions.next();
+            }
+            *boundary += additional;
         }
-        *boundary += additional;
     }
     if !rendered.image_checkpoint_hints.is_empty() {
         for &index in &rendered.image_checkpoint_hints {
@@ -400,13 +401,17 @@ pub(super) fn prepare_validated_inference_with_prefix(
         message_boundaries.sort_unstable();
         message_boundaries.dedup();
     }
-    let mut sampling = sampling_parameters(object, &config.sampling_defaults, &config.sampling_ranges)?;
+    let mut sampling = sampling_parameters_from_options(
+        &opts.sampling,
+        &config.sampling_defaults,
+        &config.sampling_ranges,
+    )?;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
     let core_parameters = config
         .contract
         .resolve_core_parameters(&opts.core_parameters)?;
+    super::stops::TokenStops::validate(&opts.token_stops, config.contract.vocabulary)?;
     let stop_sequences = opts.token_stops.clone();
-    super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
     super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty())?;
     if grammar.is_some() && !stop_sequences.is_empty() {
@@ -430,8 +435,8 @@ pub(super) fn prepare_validated_inference_with_prefix(
         }
         0
     } else {
-        output_limit(
-            object,
+        output_limit_from_opt(
+            opts.output_limit,
             config.max_new_tokens,
             tokens.len(),
             config.limits.max_sequence_tokens,
@@ -534,25 +539,27 @@ pub(super) fn prepare_validated_inference_with_prefix(
                     && request.tool_choice != ToolChoice::None
             })
             .map(|out| {
-                let mut declared_params =
-                    std::collections::HashMap::with_capacity(request.tools.len());
+                // `DsmlParameterGuard` only consults `declared_params` for tools in
+                // `closed_schema_tools` (`additionalProperties: false`); skip per-property
+                // allocations for open-schema tools.
+                let mut declared_params = std::collections::HashMap::new();
                 let mut closed_schema_tools = std::collections::HashSet::new();
                 for tool in &request.tools {
-                    let native_name = tool.native_name();
-                    if let Some(props) =
-                        tool.parameters.get("properties").and_then(Value::as_object)
-                    {
-                        declared_params.insert(
-                            native_name.clone(),
-                            props.keys().cloned().collect::<Vec<_>>(),
-                        );
-                    }
                     if tool
                         .parameters
                         .get("additionalProperties")
                         .and_then(Value::as_bool)
                         == Some(false)
                     {
+                        let native_name = tool.native_name();
+                        if let Some(props) =
+                            tool.parameters.get("properties").and_then(Value::as_object)
+                        {
+                            declared_params.insert(
+                                native_name.clone(),
+                                props.keys().cloned().collect::<Vec<_>>(),
+                            );
+                        }
                         closed_schema_tools.insert(native_name);
                     }
                 }
@@ -689,32 +696,49 @@ pub(super) fn template_inputs<'a>(
     if request.tool_choice == ToolChoice::None {
         options.insert("tools".into(), Value::Array(vec![]));
     } else if !request.tools.is_empty() {
-        options.insert("tools".into(), Value::Array(request.tools.iter().filter(|tool| {
-            match &request.tool_choice {
-                ToolChoice::Named(name) => tool.native_name() == *name,
-                _ => true,
-            }
-        }).map(|tool| {
-            let base = match tool
-                .namespace_description
-                .as_deref()
-                .filter(|s| !s.is_empty())
+        let omit_undeclared_params =
+            frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0;
+        let mut tools = Vec::with_capacity(if matches!(request.tool_choice, ToolChoice::Named(_)) {
+            1
+        } else {
+            request.tools.len()
+        });
+        for tool in &request.tools {
+            if let ToolChoice::Named(name) = &request.tool_choice
+                && !tool_matches_name(tool, name)
             {
-                Some(prefix) => format!("{prefix}\n{}", tool.description),
-                None => tool.description.clone(),
-            };
-            let description = if let Some(grammar) = &tool.grammar {
-                format!("{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}", grammar.syntax, grammar.source)
-            } else {
-                base
-            };
-            let mut function = serde_json::json!({"name":tool.native_name(), "description":description, "parameters":tool.parameters});
-            // TMLv0 distinguishes absent parameters from an empty object schema.
-            if !tool.declared_parameters && frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0 {
-                function.as_object_mut().unwrap().remove("parameters");
+                continue;
             }
-            serde_json::json!({"type":"function", "function":function})
-        }).collect()));
+            let description = match (
+                tool.namespace_description
+                    .as_deref()
+                    .filter(|s| !s.is_empty()),
+                &tool.grammar,
+            ) {
+                (Some(prefix), Some(grammar)) => format!(
+                    "{prefix}\n{}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}",
+                    tool.description, grammar.syntax, grammar.source
+                ),
+                (Some(prefix), None) => format!("{prefix}\n{}", tool.description),
+                (None, Some(grammar)) => format!(
+                    "{}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}",
+                    tool.description, grammar.syntax, grammar.source
+                ),
+                (None, None) => tool.description.clone(),
+            };
+            let mut function = Map::new();
+            function.insert("name".into(), Value::String(tool.native_name()));
+            function.insert("description".into(), Value::String(description));
+            // TMLv0 distinguishes absent parameters from an empty object schema.
+            if tool.declared_parameters || !omit_undeclared_params {
+                function.insert("parameters".into(), tool.parameters.clone());
+            }
+            let mut entry = Map::new();
+            entry.insert("type".into(), Value::String("function".into()));
+            entry.insert("function".into(), Value::Object(function));
+            tools.push(Value::Object(entry));
+        }
+        options.insert("tools".into(), Value::Array(tools));
     }
     if !options.contains_key("add_generation_prompt")
         && requests_continuation(options.get("continue_final_message"))
@@ -747,21 +771,26 @@ pub(super) fn thinking_budget_close(
     })
 }
 
-fn output_limit(
-    object: &Map<String, Value>,
+#[inline]
+fn tool_matches_name(tool: &super::inference::Tool, name: &str) -> bool {
+    match &tool.namespace {
+        Some(ns) => name
+            .strip_prefix(ns.as_str())
+            .and_then(|rest| rest.strip_prefix("__"))
+            == Some(tool.name.as_str()),
+        None => tool.name == name,
+    }
+}
+
+fn output_limit_from_opt(
+    requested: Option<u64>,
     configured: u32,
     prompt: usize,
     context: usize,
 ) -> Result<u32> {
     let remaining = context.saturating_sub(prompt);
-    let requested = object
-        .get("max_completion_tokens")
-        .filter(|v| !v.is_null())
-        .or_else(|| object.get("max_tokens").filter(|v| !v.is_null()));
     let limit = match requested {
-        Some(value) => value
-            .as_u64()
-            .ok_or("output limit must be a nonnegative integer")?,
+        Some(value) => value,
         None => (configured as usize).min(remaining) as u64,
     };
     let max_new_tokens = u32::try_from(limit).map_err(|error| {
@@ -787,21 +816,125 @@ fn output_limit(
     Ok(max_new_tokens)
 }
 
+#[cfg(test)]
+fn output_limit(
+    object: &Map<String, Value>,
+    configured: u32,
+    prompt: usize,
+    context: usize,
+) -> Result<u32> {
+    let requested = object
+        .get("max_completion_tokens")
+        .filter(|v| !v.is_null())
+        .or_else(|| object.get("max_tokens").filter(|v| !v.is_null()))
+        .map(|value| {
+            value
+                .as_u64()
+                .ok_or_else(|| Error::from("output limit must be a nonnegative integer"))
+        })
+        .transpose()?;
+    output_limit_from_opt(requested, configured, prompt, context)
+}
+
 fn requests_continuation(value: Option<&Value>) -> bool {
     value.is_some_and(|value| {
         value == &Value::Bool(true) || value.as_str().is_some_and(|field| !field.is_empty())
     })
 }
 
+fn clamp_sampling_number(
+    value: Option<f64>,
+    name: &str,
+    default: f32,
+    range: Option<SamplingRange<f32>>,
+) -> Result<f32> {
+    let range = range.unwrap_or_else(|| SamplingRange::fixed(default));
+    match value {
+        Some(v) if v.is_finite() => {
+            Ok(v.clamp(f64::from(range.min), f64::from(range.max)) as f32)
+        }
+        Some(_) => Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("{name} must be a finite number"),
+        )),
+        None => Ok(default),
+    }
+}
+
+fn clamp_top_k(
+    value: Option<&serde_json::Number>,
+    default: i32,
+    range: Option<SamplingRange<i32>>,
+) -> Result<i32> {
+    let top_k = range.unwrap_or_else(|| SamplingRange::fixed(default));
+    match value {
+        Some(num) => num
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| num.as_u64().map(i128::from))
+            .map(|v| v.clamp(i128::from(top_k.min), i128::from(top_k.max)) as i32)
+            .ok_or_else(|| "top_k must be an integer".into()),
+        None => Ok(default),
+    }
+}
+
+pub(super) fn sampling_parameters_from_options(
+    options: &super::inference::Sampling,
+    defaults: &SamplingParameters,
+    ranges: &SamplingRanges,
+) -> Result<SamplingParameters> {
+    ranges.validate(defaults)?;
+    let sampling = SamplingParameters {
+        seed: options.seed.unwrap_or(defaults.seed),
+        temperature: clamp_sampling_number(
+            options.temperature,
+            "temperature",
+            defaults.temperature,
+            ranges.temperature,
+        )?,
+        top_p: clamp_sampling_number(
+            options.top_p,
+            "top_p",
+            defaults.top_p,
+            ranges.top_p,
+        )?,
+        min_p: clamp_sampling_number(
+            options.min_p,
+            "min_p",
+            defaults.min_p,
+            ranges.min_p,
+        )?,
+        repetition_penalty: clamp_sampling_number(
+            options.repetition_penalty,
+            "repetition_penalty",
+            defaults.repetition_penalty,
+            ranges.repetition_penalty,
+        )?,
+        presence_penalty: clamp_sampling_number(
+            options.presence_penalty,
+            "presence_penalty",
+            defaults.presence_penalty,
+            ranges.presence_penalty,
+        )?,
+        frequency_penalty: clamp_sampling_number(
+            options.frequency_penalty,
+            "frequency_penalty",
+            defaults.frequency_penalty,
+            ranges.frequency_penalty,
+        )?,
+        top_k: clamp_top_k(options.top_k.as_ref(), defaults.top_k, ranges.top_k)?,
+    };
+    sampling.validate()?;
+    Ok(sampling)
+}
+
+#[cfg(test)]
 pub(super) fn sampling_parameters(
     object: &Map<String, Value>,
     defaults: &SamplingParameters,
     ranges: &SamplingRanges,
 ) -> Result<SamplingParameters> {
     ranges.validate(defaults)?;
-    let top_k = ranges
-        .top_k
-        .unwrap_or_else(|| SamplingRange::fixed(defaults.top_k));
     let sampling = SamplingParameters {
         seed: integer(object, "seed", defaults.seed)?,
         temperature: sampling_number(
@@ -830,49 +963,36 @@ pub(super) fn sampling_parameters(
             defaults.frequency_penalty,
             ranges.frequency_penalty,
         )?,
-        top_k: object
-            .get("top_k")
-            .filter(|value| !value.is_null())
-            .map(|value| {
-                value
-                    .as_i64()
-                    .map(i128::from)
-                    .or_else(|| value.as_u64().map(i128::from))
-                    .map(|v| v.clamp(i128::from(top_k.min), i128::from(top_k.max)) as i32)
-                    .ok_or("top_k must be an integer")
-            })
-            .transpose()?
-            .unwrap_or(defaults.top_k),
+        top_k: match object.get("top_k").filter(|value| !value.is_null()) {
+            Some(Value::Number(num)) => clamp_top_k(Some(num), defaults.top_k, ranges.top_k)?,
+            Some(_) => return Err("top_k must be an integer".into()),
+            None => defaults.top_k,
+        },
     };
     sampling.validate()?;
     Ok(sampling)
 }
 
+#[cfg(test)]
 fn sampling_number(
     object: &Map<String, Value>,
     name: &str,
     default: f32,
     range: Option<SamplingRange<f32>>,
 ) -> Result<f32> {
-    let range = range.unwrap_or_else(|| SamplingRange::fixed(default));
-    object
-        .get(name)
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_f64()
-                .filter(|v| v.is_finite())
-                .map(|v| v.clamp(f64::from(range.min), f64::from(range.max)) as f32)
-                .ok_or_else(|| {
-                    Error::admission(
-                        AdmissionError::Invalid,
-                        format!("{name} must be a finite number"),
-                    )
-                })
-        })
-        .unwrap_or(Ok(default))
+    let val = match object.get(name).filter(|value| !value.is_null()) {
+        Some(value) => Some(value.as_f64().ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                format!("{name} must be a finite number"),
+            )
+        })?),
+        None => None,
+    };
+    clamp_sampling_number(val, name, default, range)
 }
 
+#[cfg(test)]
 fn integer(object: &Map<String, Value>, name: &str, default: u64) -> Result<u64> {
     object
         .get(name)
@@ -1271,6 +1391,437 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn sampling_parameters_from_options_matches_json_map_path_and_rejects_nonfinite() {
+        use crate::server::inference::Sampling;
+        let defaults = SamplingParameters {
+            seed: 123,
+            temperature: 0.7,
+            top_p: 0.95,
+            min_p: 0.05,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            top_k: 40,
+        };
+        let ranges = SamplingRanges {
+            temperature: Some(SamplingRange { min: 0.2, max: 1.5 }),
+            top_p: Some(SamplingRange { min: 0.5, max: 1.0 }),
+            min_p: Some(SamplingRange { min: 0.0, max: 0.5 }),
+            repetition_penalty: Some(SamplingRange { min: 0.8, max: 2.0 }),
+            presence_penalty: Some(SamplingRange { min: -2.0, max: 2.0 }),
+            frequency_penalty: Some(SamplingRange { min: -1.0, max: 1.0 }),
+            top_k: Some(SamplingRange { min: 1, max: 100 }),
+        };
+        let cases = [
+            Sampling::default(),
+            Sampling {
+                seed: Some(0),
+                temperature: Some(0.0),
+                top_p: Some(1.0),
+                min_p: Some(1.0),
+                top_k: Some(serde_json::Number::from(0)),
+                repetition_penalty: Some(0.0),
+                presence_penalty: Some(-3.0),
+                frequency_penalty: Some(9.0),
+            },
+            Sampling {
+                seed: Some(u64::MAX),
+                temperature: Some(-1e100),
+                top_p: Some(1e100),
+                min_p: Some(0.25),
+                top_k: Some(serde_json::Number::from(i64::MIN)),
+                repetition_penalty: Some(1.2),
+                presence_penalty: Some(0.5),
+                frequency_penalty: Some(-0.5),
+            },
+            Sampling {
+                seed: Some(42),
+                temperature: Some(0.85),
+                top_p: Some(0.9),
+                min_p: Some(0.1),
+                top_k: Some(serde_json::Number::from(u64::MAX)),
+                repetition_penalty: Some(1.1),
+                presence_penalty: Some(0.0),
+                frequency_penalty: Some(0.0),
+            },
+        ];
+        for rset in [SamplingRanges::default(), ranges.clone()] {
+            for sample in &cases {
+                let map = serde_json::to_value(sample)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                let via_map = sampling_parameters(&map, &defaults, &rset).unwrap();
+                let direct = sampling_parameters_from_options(sample, &defaults, &rset).unwrap();
+                assert_eq!(direct.seed, via_map.seed);
+                assert_eq!(direct.values(), via_map.values());
+                assert_eq!(direct.top_k, via_map.top_k);
+            }
+        }
+        // Fractional top_k is rejected identically.
+        let frac = Sampling {
+            top_k: serde_json::Number::from_f64(1.5),
+            ..Sampling::default()
+        };
+        assert!(sampling_parameters_from_options(&frac, &defaults, &ranges).is_err());
+
+        // Non-finite floats are rejected explicitly rather than silently falling back via JSON null.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let s = Sampling {
+                temperature: Some(bad),
+                ..Sampling::default()
+            };
+            let err = sampling_parameters_from_options(&s, &defaults, &ranges)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("temperature must be a finite number"), "{err}");
+        }
+    }
+
+    #[test]
+    fn output_limit_from_opt_matches_json_map_path() {
+        for (opt, configured, prompt, context) in [
+            (None, 262_144, 144, 262_144),
+            (None, 1024, 144, 262_144),
+            (None, 1024, 262_140, 262_144),
+            (Some(4096), 1024, 144, 262_144),
+            (Some(0), 1024, 144, 262_144),
+            (Some(262_144), 1024, 144, 262_144),
+            (Some(u64::from(u32::MAX) + 1), 1024, 144, 262_144),
+            (Some(i32::MAX as u64 + 1), 1024, 144, 262_144),
+        ] {
+            let mut map = Map::new();
+            if let Some(limit) = opt {
+                map.insert("max_tokens".into(), limit.into());
+            }
+            let via_map = output_limit(&map, configured, prompt, context);
+            let direct = output_limit_from_opt(opt, configured, prompt, context);
+            match (via_map, direct) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b),
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                (a, b) => panic!("mismatch for {opt:?}: map={a:?} vs direct={b:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tool_matches_name_handles_namespaces_and_underscores_without_allocating() {
+        use crate::server::inference::Tool;
+        let mk = |namespace: Option<&str>, name: &str| Tool {
+            name: name.into(),
+            namespace: namespace.map(str::to_owned),
+            namespace_description: None,
+            description: String::new(),
+            parameters: serde_json::json!({"type": "object"}),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: false,
+            custom: false,
+            grammar: None,
+        };
+        let plain = mk(None, "read_file");
+        assert!(tool_matches_name(&plain, "read_file"));
+        assert!(!tool_matches_name(&plain, "ns__read_file"));
+
+        let namespaced = mk(Some("fs"), "read__file");
+        assert!(tool_matches_name(&namespaced, "fs__read__file"));
+        assert!(!tool_matches_name(&namespaced, "fs_read__file"));
+        assert!(!tool_matches_name(&namespaced, "fs__read"));
+        assert!(!tool_matches_name(&namespaced, "read__file"));
+    }
+
+    #[test]
+    fn dsml_guard_preserves_open_vs_closed_schema_enforcement() {
+        use crate::frontend::{Asset, FrontendAssets};
+        use crate::server::inference::{Input, Message, Options, Part, Request, Role, Tool};
+        use sha2::{Digest, Sha256};
+
+        static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flare-req-dsml-guard-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let tokenizer = crate::grammar::tests::byte_tokenizer_with(&[
+            "<think>",
+            "</think>",
+            "｜DSML｜",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+        ]);
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset(
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().as_bytes(),
+                ),
+                tokens: Default::default(),
+                chat_template: Some(asset(
+                    "chat_template.jinja",
+                    "{% mark %}<｜User｜>{{ messages[0].content }}<｜Assistant｜>".as_bytes(),
+                )),
+            },
+            Map::new(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let mut contract: crate::model::PreparedContract = serde_json::from_str(include_str!(
+            "../../tests/support/contracts/deepseek41.json"
+        ))
+        .unwrap();
+        contract.frontend.image_layout = None;
+        contract.frontend.image_tokens = None;
+        contract.vocabulary = 320;
+        contract.input_vocabulary = 320;
+        contract.vision.max_images = 0;
+        let config = ModelConfig {
+            completion_token_capacity: 16,
+            max_top_logprobs: 0,
+            logprob_token_id_capacity: 0,
+            prepared_sequence_tokens: 4096,
+            contract,
+            model_id: "dsml-guard-fixture".into(),
+            identity: [0; 32],
+            limits: crate::scheduler::SchedulerLimits {
+                request_slots: 4,
+                max_active: 4,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 4096,
+                pages: 8192,
+                snapshots: 16,
+            },
+            eos_token_ids: vec![256, 257],
+            sampling_ranges: Default::default(),
+            sampling_defaults: Default::default(),
+            max_new_tokens: 2048,
+            speculative_widths: vec![],
+            speculative_fixed_width: None,
+            speculative_token_capacity: 512,
+            decode_weight_bytes: 0,
+            parallelism: Default::default(),
+        };
+
+        let compiler =
+            crate::grammar::GrammarCompiler::new(frontend.tokenizer(), 320, &[256, 257], &[])
+                .unwrap();
+
+        let request = Request {
+            input: Input::Conversation(vec![Message {
+                role: Role::User,
+                parts: vec![Part::Text("hi".into())],
+                phase: None,
+            }]),
+            checkpoint_hints: vec![],
+            options: Options::default(),
+            tools: vec![
+                Tool {
+                    name: "open_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "open schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "string"}}
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+                Tool {
+                    name: "closed_tool".into(),
+                    namespace: None,
+                    namespace_description: None,
+                    description: "closed schema".into(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {"only": {"type": "string"}},
+                        "additionalProperties": false
+                    }),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                },
+            ],
+            tool_choice: ToolChoice::Auto,
+            parallel_tool_calls: true,
+            choices: 1,
+        };
+        let prepared = prepare_validated_inference(
+            &frontend, None, &compiler, &config, &request, 0, false, None,
+        )
+        .unwrap();
+        let mut guard = prepared.prompt.dsml_guard.expect("dsml guard enabled");
+        let dsml_id = frontend.encode("｜DSML｜", false).unwrap()[0];
+        let encode_dsml = |s: &str| -> Vec<u32> {
+            let mut out = Vec::new();
+            for (i, part) in s.split("｜DSML｜").enumerate() {
+                if i > 0 {
+                    out.push(dsml_id);
+                }
+                if !part.is_empty() {
+                    out.extend(frontend.encode(part, false).unwrap());
+                }
+            }
+            out
+        };
+        // Open-schema tool allows arbitrary unseen parameter names.
+        for tok in encode_dsml(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"open_tool\"><｜DSML｜ parameter name=\"extra\">ok</｜DSML｜ parameter></｜DSML｜ invoke>",
+        ) {
+            assert!(matches!(
+                guard.check(tok),
+                crate::output::tml::TmlGuardDecision::Allow
+            ));
+        }
+        // Closed-schema tool rejects undeclared parameter name `bad` before closing quote.
+        let mut masked = false;
+        for tok in encode_dsml("<｜DSML｜ invoke name=\"closed_tool\"><｜DSML｜ parameter name=\"bad\"") {
+            if matches!(
+                guard.check(tok),
+                crate::output::tml::TmlGuardDecision::MaskSingleStep(_)
+            ) {
+                masked = true;
+                break;
+            }
+        }
+        assert!(masked, "closed_tool must mask undeclared parameter name");
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_request_prep_sampling_stops_and_dsml_guard_setup() {
+        use crate::server::inference::{Sampling, Tool};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let defaults = SamplingParameters {
+            temperature: 0.7,
+            ..SamplingParameters::default()
+        };
+        let ranges = SamplingRanges {
+            temperature: Some(SamplingRange { min: 0.01, max: 2.0 }),
+            top_p: Some(SamplingRange { min: 0.1, max: 1.0 }),
+            min_p: Some(SamplingRange { min: 0.0, max: 1.0 }),
+            repetition_penalty: Some(SamplingRange { min: 0.5, max: 2.0 }),
+            presence_penalty: Some(SamplingRange { min: -2.0, max: 2.0 }),
+            frequency_penalty: Some(SamplingRange { min: -2.0, max: 2.0 }),
+            top_k: Some(SamplingRange { min: -1, max: 200 }),
+        };
+        let sampling_opts = Sampling {
+            seed: Some(7),
+            temperature: Some(0.6),
+            top_p: Some(0.95),
+            min_p: Some(0.0),
+            top_k: Some(serde_json::Number::from(40)),
+            repetition_penalty: Some(1.0),
+            presence_penalty: Some(0.0),
+            frequency_penalty: Some(0.0),
+        };
+        let stop_sequences = vec![vec![128_001u32, 128_002], vec![128_009]];
+        let tools: Vec<Tool> = (0..20)
+            .map(|i| {
+                let mut props = Map::new();
+                for p in 0..8 {
+                    props.insert(format!("arg_{p}"), serde_json::json!({"type": "string"}));
+                }
+                Tool {
+                    name: format!("tool_{i}"),
+                    namespace: None,
+                    namespace_description: None,
+                    description: format!("Run tool {i}"),
+                    parameters: serde_json::json!({"type": "object", "properties": props}),
+                    raw_parameters: None,
+                    declared_parameters: true,
+                    strict: false,
+                    custom: false,
+                    grammar: None,
+                }
+            })
+            .collect();
+
+        let iters = 5_000usize;
+        let mut old_us = Vec::with_capacity(5);
+        let mut new_us = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..iters {
+                let mut object = serde_json::to_value(&sampling_opts)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                object.insert("max_tokens".into(), 4096u64.into());
+                let sp = sampling_parameters(&object, &defaults, &ranges).unwrap();
+                let lim = output_limit(&object, 8192, 18_432, 131_072).unwrap();
+                let seqs = stop_sequences.clone();
+                crate::server::stops::TokenStops::new(seqs.clone(), 129_280).unwrap();
+                let mut declared = std::collections::HashMap::with_capacity(tools.len());
+                let mut closed = std::collections::HashSet::new();
+                for tool in &tools {
+                    let native = tool.native_name();
+                    if let Some(props) = tool.parameters.get("properties").and_then(Value::as_object) {
+                        declared.insert(native.clone(), props.keys().cloned().collect::<Vec<_>>());
+                    }
+                    if tool.parameters.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                        closed.insert(native);
+                    }
+                }
+                acc = acc.wrapping_add(sp.seed + u64::from(lim) + declared.len() as u64 + closed.len() as u64 + seqs.len() as u64);
+            }
+            black_box(acc);
+            old_us.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+            let t1 = Instant::now();
+            let mut acc2 = 0u64;
+            for _ in 0..iters {
+                let sp = sampling_parameters_from_options(&sampling_opts, &defaults, &ranges).unwrap();
+                let lim = output_limit_from_opt(Some(4096), 8192, 18_432, 131_072).unwrap();
+                crate::server::stops::TokenStops::validate(&stop_sequences, 129_280).unwrap();
+                let seqs = stop_sequences.clone();
+                let mut declared: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+                let mut closed: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for tool in &tools {
+                    if tool.parameters.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+                        let native = tool.native_name();
+                        if let Some(props) = tool.parameters.get("properties").and_then(Value::as_object) {
+                            declared.insert(native.clone(), props.keys().cloned().collect::<Vec<_>>());
+                        }
+                        closed.insert(native);
+                    }
+                }
+                acc2 = acc2.wrapping_add(sp.seed + u64::from(lim) + declared.len() as u64 + closed.len() as u64 + seqs.len() as u64);
+            }
+            black_box(acc2);
+            new_us.push(t1.elapsed().as_secs_f64() * 1e6 / iters as f64);
+        }
+        old_us.sort_by(f64::total_cmp);
+        new_us.sort_by(f64::total_cmp);
+        println!(
+            "BENCH_REQUEST_PREP_META(tools=20, open_schema): old={:.2}us new={:.2}us speedup={:.2}x",
+            old_us[2],
+            new_us[2],
+            old_us[2] / new_us[2]
+        );
     }
 }
 

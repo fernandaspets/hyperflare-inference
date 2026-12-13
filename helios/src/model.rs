@@ -34,7 +34,9 @@ pub use prompt::{
     declared_control_tokens, prepare_image_inputs, prepare_input, prepare_output, reasoning_delimiter_tokens,
 };
 #[cfg(feature = "server")]
-pub(crate) use prompt::validate_conditioned_inputs;
+pub(crate) use prompt::{
+    prepare_image_inputs_owned, prepare_output_taking_options, validate_conditioned_inputs,
+};
 
 #[cfg_attr(
     any(feature = "frontend", feature = "runtime-core"),
@@ -568,13 +570,18 @@ pub fn validate_continuation_prompt_data(
     initial_prompt_tokens: usize,
 ) -> Result<()> {
     let positions = config.contract.frontend.position_dimensions;
+    let has_vision_indices = !data.vision_token_indices.is_empty();
+    let all_neg1_vision = has_vision_indices
+        && data.vision_token_indices.len() == tokens.len()
+        && data.vision_token_indices.iter().all(|&i| i == -1);
     if (initial_prompt_tokens == 0 && !tokens.is_empty())
         || initial_prompt_tokens > tokens.len()
         || (positions == 0 && !data.positions.is_empty())
         || (positions == 3
             && (data.positions.len() != tokens.len()
                 || data.positions.iter().flatten().any(|p| *p < 0)))
-        || (!data.vision_token_indices.is_empty()
+        || (has_vision_indices
+            && !all_neg1_vision
             && (data.vision_token_indices.len() != tokens.len()
                 || data
                     .vision_token_indices
@@ -600,39 +607,73 @@ pub fn validate_continuation_prompt_data(
         return Err("prompt arrays violate prepared geometry".into());
     }
     if let Some(layout) = &config.contract.frontend.image_tokens {
-        if data.vision_token_indices.len() != tokens.len()
-            || tokens
-                .iter()
-                .zip(&data.vision_token_indices)
-                .enumerate()
-                .any(|(position, (token, index))| {
-                    if position < initial_prompt_tokens {
-                        (*token == layout.feature_token) != (*index >= 0)
-                    } else {
-                        *index != -1
-                    }
-                })
-        {
+        let feature_mismatch = if all_neg1_vision {
+            tokens[..initial_prompt_tokens].contains(&layout.feature_token)
+        } else {
+            data.vision_token_indices.len() != tokens.len()
+                || tokens
+                    .iter()
+                    .zip(&data.vision_token_indices)
+                    .enumerate()
+                    .any(|(position, (token, index))| {
+                        if position < initial_prompt_tokens {
+                            (*token == layout.feature_token) != (*index >= 0)
+                        } else {
+                            *index != -1
+                        }
+                    })
+        };
+        if feature_mismatch {
             return Err("image feature tokens do not match their feature indices".into());
         }
         if let Some(span) = &layout.span {
-            if data.spans.iter().any(|s| {
+            let mut min_scoped = layout
+                .feature_token
+                .min(span.start_token)
+                .min(span.end_token);
+            let mut max_scoped = layout
+                .feature_token
+                .max(span.start_token)
+                .max(span.end_token);
+            for &t in &span.interior_tokens {
+                min_scoped = min_scoped.min(t);
+                max_scoped = max_scoped.max(t);
+            }
+            let scoped_width = max_scoped - min_scoped;
+            let invalid_span_bounds = data.spans.iter().any(|s| {
                 s.len() > span.max_tokens
                     || tokens[s.start] != span.start_token
                     || tokens[s.end - 1] != span.end_token
-            }) || tokens[..initial_prompt_tokens]
-                .iter()
-                .enumerate()
-                .any(|(position, token)| {
-                    let scoped = *token == layout.feature_token
-                        || *token == span.start_token
-                        || *token == span.end_token
-                        || span.interior_tokens.contains(token);
-                    scoped
-                        && !span.unscoped_tokens.contains(token)
-                        && !data.spans.iter().any(|s| s.contains(&position))
-                })
-            {
+            });
+            let invalid_unscoped_token = if invalid_span_bounds {
+                true
+            } else {
+                let mut span_idx = 0usize;
+                tokens[..initial_prompt_tokens]
+                    .iter()
+                    .enumerate()
+                    .any(|(position, &token)| {
+                        if token.wrapping_sub(min_scoped) > scoped_width {
+                            return false;
+                        }
+                        let scoped = token == layout.feature_token
+                            || token == span.start_token
+                            || token == span.end_token
+                            || span.interior_tokens.contains(&token);
+                        if !scoped || span.unscoped_tokens.contains(&token) {
+                            return false;
+                        }
+                        // `data.spans` was validated sorted & non-overlapping above.
+                        while span_idx < data.spans.len() && data.spans[span_idx].end <= position {
+                            span_idx += 1;
+                        }
+                        !data
+                            .spans
+                            .get(span_idx)
+                            .is_some_and(|s| s.start <= position && position < s.end)
+                    })
+            };
+            if invalid_unscoped_token {
                 return Err("image token spans do not match their declared boundaries".into());
             }
         } else if !data.spans.is_empty() {

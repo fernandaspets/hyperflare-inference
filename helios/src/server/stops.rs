@@ -17,7 +17,7 @@ pub(super) struct TokenStops {
     held: Vec<u32>,
 }
 impl TokenStops {
-    pub fn new(sequences: Vec<Vec<u32>>, vocabulary: usize) -> Result<Self> {
+    pub fn validate(sequences: &[Vec<u32>], vocabulary: usize) -> Result<()> {
         if sequences.len() > 16
             || sequences.iter().any(|sequence| {
                 sequence.is_empty()
@@ -30,6 +30,10 @@ impl TokenStops {
                 "token stops allow at most sixteen nonempty sequences of at most 64 vocabulary IDs",
             ));
         }
+        Ok(())
+    }
+    pub fn new(sequences: Vec<Vec<u32>>, vocabulary: usize) -> Result<Self> {
+        Self::validate(&sequences, vocabulary)?;
         let mut single_tokens = Vec::new();
         let mut multi_starts = Vec::new();
         for sequence in &sequences {
