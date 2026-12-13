@@ -6,9 +6,35 @@
 
 //! Mutually exclusive ownership of snapshot aliases and KV page ids.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
+
+/// Maximum pages scanned directly on the aliased `snapshots == 1` fast path in
+/// `free_fits_immediately_status` before handing off to `ProjectionScratch`:
+/// tied to one `PagePool` level-2 summary word (`64 * 64 = 4,096` pages = `512 B`
+/// of availability bitset + `16 KiB` of `page_snapshot_refs`, L1d-resident).
+const IMMEDIATE_DIRECT_SCAN_BUDGET_PAGES: usize = super::page_pool::SUMMARY_WORD_PAGES;
+
+/// Outcome of probing immediately free pages and free snapshots without
+/// touching `ProjectionScratch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImmediateFit {
+    /// Current free pages and free snapshots already satisfy `(pages, snapshots)`.
+    Fits,
+    /// Either free page/snapshot counts are below the demand, or every
+    /// immediately free snapshot was checked within the direct scan budget and
+    /// none fit. When no retirements or reclaimable checkpoints exist, the full
+    /// projection is guaranteed to return `false` without allocating scratch or
+    /// rescanning any page.
+    ExhaustedNoFit,
+    /// The direct scan budget was reached (or `snapshots >= 2` on an aliased
+    /// pool). The first `checked_free` entries of `self.free_snapshots` (in
+    /// deterministic `BTreeSet` order) were already proven rejected against
+    /// `self.free_pages` and `self.page_snapshot_refs` and can be skipped on a
+    /// zero-extra-supply fallback so their pages are never visited twice.
+    BudgetExceeded { checked_free: usize },
+}
 
 #[cfg(test)]
 thread_local! {
@@ -16,9 +42,9 @@ thread_local! {
     pub(super) static SNAPSHOT_POOL_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Reusable scratch buffers for read-only backing and snapshot-fit projections.
-/// Buffers grow on demand to pool capacity and stay resident across calls to avoid
-/// per-call heap churn.
+/// Reusable scratch buffers for read-only backing, cache-reclaimability, and
+/// snapshot-fit projections. Buffers grow on demand to pool/cache capacity and
+/// stay resident across calls to avoid per-call heap churn.
 #[derive(Default)]
 pub(super) struct ProjectionScratch {
     available: Vec<bool>,
@@ -26,12 +52,16 @@ pub(super) struct ProjectionScratch {
     retiring_snapshots: Vec<SnapshotId>,
     free_prefix: Vec<u32>,
     blocked_prefix: Vec<u32>,
+    pub(super) surviving_children: HashMap<CheckpointId, u32>,
+    pub(super) reclaimable: Reclaimable,
 }
 
-// Counts snapshots == 1 prefix-sum fallbacks; read only by projection tests.
+// Counts snapshots == 1 prefix-sum fallbacks and skipped free-snapshot rescans;
+// read only by projection tests.
 #[cfg(test)]
 thread_local! {
     static PROJECTION_PREFIX_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static IMMEDIATE_SKIPPED_FREE_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn fill_projection_prefixes(
@@ -3532,19 +3562,41 @@ impl RequestScheduler {
     /// reaches its fence, together with the snapshots those owners release. Returns the
     /// exact count of `true` entries in `scratch.available`.
     fn fill_pending_backing(&self, extra: &Reclaimable, scratch: &mut ProjectionScratch) -> usize {
-        let num_pages = self.limits.pages as usize;
-        scratch.available.clear();
-        scratch.available.reserve_exact(num_pages);
-        scratch.available.resize(num_pages, false);
-        scratch.retiring_snapshots.clear();
-        scratch
-            .retiring_snapshots
-            .extend_from_slice(&extra.snapshots);
+        self.fill_pending_backing_parts(
+            extra,
+            &mut scratch.available,
+            &mut scratch.retiring_diff,
+            &mut scratch.retiring_snapshots,
+        )
+    }
 
-        self.free_pages.fill_backing(&mut scratch.available);
+    fn fill_pending_backing_from_scratch_reclaimable(&self, scratch: &mut ProjectionScratch) -> usize {
+        self.fill_pending_backing_parts(
+            &scratch.reclaimable,
+            &mut scratch.available,
+            &mut scratch.retiring_diff,
+            &mut scratch.retiring_snapshots,
+        )
+    }
+
+    fn fill_pending_backing_parts(
+        &self,
+        extra: &Reclaimable,
+        available: &mut Vec<bool>,
+        retiring_diff: &mut Vec<i32>,
+        retiring_snapshots: &mut Vec<SnapshotId>,
+    ) -> usize {
+        let num_pages = self.limits.pages as usize;
+        available.clear();
+        available.reserve_exact(num_pages);
+        available.resize(num_pages, false);
+        retiring_snapshots.clear();
+        retiring_snapshots.extend_from_slice(&extra.snapshots);
+
+        self.free_pages.fill_backing(available);
         let mut available_pages = self.free_pages.len();
         for &page in &extra.pages {
-            let slot = &mut scratch.available[page.0 as usize];
+            let slot = &mut available[page.0 as usize];
             if !*slot {
                 *slot = true;
                 available_pages += 1;
@@ -3552,60 +3604,57 @@ impl RequestScheduler {
         }
         for retirement in self.cache.pending_retirement() {
             for &page in &retirement.pages {
-                let slot = &mut scratch.available[page.0 as usize];
+                let slot = &mut available[page.0 as usize];
                 if !*slot {
                     *slot = true;
                     available_pages += 1;
                 }
             }
-            scratch.retiring_snapshots.push(retirement.snapshot);
+            retiring_snapshots.push(retirement.snapshot);
         }
         for retirement in &self.retired {
             for &page in &retirement.pages {
-                let slot = &mut scratch.available[page.0 as usize];
+                let slot = &mut available[page.0 as usize];
                 if !*slot {
                     *slot = true;
                     available_pages += 1;
                 }
             }
-            scratch
-                .retiring_snapshots
-                .extend(retirement.snapshots.iter().flatten().copied());
+            retiring_snapshots.extend(retirement.snapshots.iter().flatten().copied());
         }
 
         // Deduplicate retiring snapshots so duplicate ids in caller-supplied Reclaimable
         // inputs can never double-count retiring_refs or inflate candidate counts.
         // Precondition: every retiring snapshot id is currently reserved (disjoint from
         // self.free_snapshots and counted once in self.page_snapshot_refs).
-        if scratch.retiring_snapshots.len() > 1 {
-            scratch.retiring_snapshots.sort_unstable();
-            scratch.retiring_snapshots.dedup();
+        if retiring_snapshots.len() > 1 {
+            retiring_snapshots.sort_unstable();
+            retiring_snapshots.dedup();
         }
         debug_assert!(
-            scratch
-                .retiring_snapshots
+            retiring_snapshots
                 .iter()
                 .all(|id| !self.free_snapshots.contains(id)),
             "retiring snapshot id must not also be in free_snapshots"
         );
 
-        if !self.snapshot_pages.is_empty() && !scratch.retiring_snapshots.is_empty() {
-            scratch.retiring_diff.clear();
-            scratch.retiring_diff.reserve_exact(num_pages + 1);
-            scratch.retiring_diff.resize(num_pages + 1, 0);
-            for &snapshot in &scratch.retiring_snapshots {
+        if !self.snapshot_pages.is_empty() && !retiring_snapshots.is_empty() {
+            retiring_diff.clear();
+            retiring_diff.reserve_exact(num_pages + 1);
+            retiring_diff.resize(num_pages + 1, 0);
+            for &snapshot in retiring_snapshots.iter() {
                 if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize)
                     && !range.is_empty()
                 {
-                    scratch.retiring_diff[range.start as usize] += 1;
-                    scratch.retiring_diff[range.end as usize] -= 1;
+                    retiring_diff[range.start as usize] += 1;
+                    retiring_diff[range.end as usize] -= 1;
                 }
             }
             let mut retiring_refs = 0i32;
-            for ((&diff, &total_refs), slot) in scratch.retiring_diff[..num_pages]
+            for ((&diff, &total_refs), slot) in retiring_diff[..num_pages]
                 .iter()
                 .zip(&self.page_snapshot_refs)
-                .zip(&mut scratch.available)
+                .zip(available.iter_mut())
             {
                 retiring_refs += diff;
                 debug_assert!(
@@ -3643,7 +3692,7 @@ impl RequestScheduler {
         self.projection_scratch.borrow().available.capacity()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn projected_fits_after_without_immediate_fast_path(
         &self,
         extra: &Reclaimable,
@@ -3652,48 +3701,58 @@ impl RequestScheduler {
     ) -> bool {
         let mut scratch = self.projection_scratch.borrow_mut();
         let available_pages = self.fill_pending_backing(extra, &mut scratch);
-        self.projected_fits_from_scratch(&mut scratch, available_pages, pages, snapshots)
+        self.projected_fits_from_scratch(&mut scratch, available_pages, pages, snapshots, 0)
     }
 
-    /// Whether current immediately free pages and free snapshots already satisfy
-    /// `(pages, snapshots)` without reclaiming cache checkpoints, waiting for
-    /// pending retirements, or touching `ProjectionScratch`.
+    /// Probes whether current immediately free pages and free snapshots already
+    /// satisfy `(pages, snapshots)` without reclaiming cache checkpoints,
+    /// waiting for pending retirements, or touching `ProjectionScratch`.
     ///
     /// Because pending retirements and cache reclamation only add available pages
     /// and snapshot candidates (preserving or improving every candidate's net free
-    /// page budget), returning `true` guarantees `projected_fits_after(extra, pages,
-    /// snapshots)` is also `true` for every valid `extra`. Returning `false` falls
-    /// through to the full projection.
-    pub(super) fn free_fits_immediately(&self, pages: usize, snapshots: usize) -> bool {
+    /// page budget), returning `ImmediateFit::Fits` guarantees
+    /// `projected_fits_after(extra, pages, snapshots)` is `true` for every valid
+    /// `extra`. On an aliased `snapshots == 1` pool, the direct bitset scan is
+    /// bounded by `IMMEDIATE_DIRECT_SCAN_BUDGET_PAGES` (one `PagePool` summary
+    /// word = `4,096` pages); returning `ExhaustedNoFit` or
+    /// `BudgetExceeded { checked_free }` allows zero-extra-supply callers to
+    /// return `false` immediately or resume at candidate `checked_free` without
+    /// revisiting already-rejected pages.
+    pub(super) fn free_fits_immediately_status(
+        &self,
+        pages: usize,
+        snapshots: usize,
+    ) -> ImmediateFit {
         if self.free_pages.len() < pages {
-            return false;
+            return ImmediateFit::ExhaustedNoFit;
         }
         if snapshots == 0 {
-            return true;
+            return ImmediateFit::Fits;
         }
         if self.free_snapshots.len() < snapshots {
-            return false;
+            return ImmediateFit::ExhaustedNoFit;
         }
         if self.snapshot_pages.is_empty() {
-            return true;
+            return ImmediateFit::Fits;
         }
         if snapshots == 1 {
             let budget = self.free_pages.len() - pages;
-            let mut direct_budget = (self.limits.pages as usize).min(4096);
-            for &id in &self.free_snapshots {
+            let mut direct_budget =
+                (self.limits.pages as usize).min(IMMEDIATE_DIRECT_SCAN_BUDGET_PAGES);
+            for (checked_free, &id) in self.free_snapshots.iter().enumerate() {
                 let range = self
                     .snapshot_pages
                     .get(id.0 as usize)
                     .cloned()
                     .unwrap_or(0..0);
                 if range.is_empty() {
-                    return true;
+                    return ImmediateFit::Fits;
                 }
                 let start = range.start as usize;
                 let end = range.end as usize;
                 let len = end - start;
                 if len > direct_budget {
-                    return false;
+                    return ImmediateFit::BudgetExceeded { checked_free };
                 }
                 let mut free_in_range = 0usize;
                 let mut rejected = false;
@@ -3711,11 +3770,20 @@ impl RequestScheduler {
                     }
                 }
                 if !rejected {
-                    return true;
+                    return ImmediateFit::Fits;
                 }
             }
+            return ImmediateFit::ExhaustedNoFit;
         }
-        false
+        ImmediateFit::BudgetExceeded { checked_free: 0 }
+    }
+
+    #[cfg(test)]
+    pub(super) fn free_fits_immediately(&self, pages: usize, snapshots: usize) -> bool {
+        matches!(
+            self.free_fits_immediately_status(pages, snapshots),
+            ImmediateFit::Fits
+        )
     }
 
     /// Whether `pages` pages and `snapshots` snapshot ids are obtainable once every
@@ -3727,24 +3795,91 @@ impl RequestScheduler {
         pages: usize,
         snapshots: usize,
     ) -> bool {
-        if self.free_fits_immediately(pages, snapshots) {
+        let immediate = self.free_fits_immediately_status(pages, snapshots);
+        if matches!(immediate, ImmediateFit::Fits) {
             return true;
         }
-        if extra.pages.is_empty()
+        let no_extra_supply = extra.pages.is_empty()
             && extra.snapshots.is_empty()
             && self.cache.pending_retirement().is_empty()
-            && self.retired.is_empty()
-        {
-            if self.free_pages.len() < pages {
-                return false;
+            && self.retired.is_empty();
+        let skip_free_snapshots = if no_extra_supply {
+            match immediate {
+                ImmediateFit::Fits => unreachable!(),
+                ImmediateFit::ExhaustedNoFit => return false,
+                ImmediateFit::BudgetExceeded { checked_free } => checked_free,
             }
-            if self.snapshot_pages.is_empty() {
-                return self.free_snapshots.len() >= snapshots;
-            }
-        }
+        } else {
+            0
+        };
         let mut scratch = self.projection_scratch.borrow_mut();
         let available_pages = self.fill_pending_backing(extra, &mut scratch);
-        self.projected_fits_from_scratch(&mut scratch, available_pages, pages, snapshots)
+        self.projected_fits_from_scratch(
+            &mut scratch,
+            available_pages,
+            pages,
+            snapshots,
+            skip_free_snapshots,
+        )
+    }
+
+    /// Projection against pending/in-flight retirements only, used by callers
+    /// that already proved `free_fits_immediately_status != Fits`.
+    pub(super) fn projected_fits_after_retirements_only(
+        &self,
+        pages: usize,
+        snapshots: usize,
+    ) -> bool {
+        let mut scratch = self.projection_scratch.borrow_mut();
+        let available_pages = self.fill_pending_backing(&Reclaimable::default(), &mut scratch);
+        self.projected_fits_from_scratch(&mut scratch, available_pages, pages, snapshots, 0)
+    }
+
+    /// Projection against `reclaimable_if_pinned(id)` plus any pending/in-flight
+    /// retirements, reusing `ProjectionScratch::surviving_children` and
+    /// `ProjectionScratch::reclaimable` without per-call heap allocations or
+    /// redundant `free_fits_immediately` rescans.
+    pub(super) fn projected_fits_after_reclaimable_if_pinned(
+        &self,
+        id: CheckpointId,
+        pages: usize,
+        snapshots: usize,
+        immediate: ImmediateFit,
+    ) -> bool {
+        let mut scratch = self.projection_scratch.borrow_mut();
+        let scratch = &mut *scratch;
+        if self
+            .cache
+            .fill_reclaimable_if_pinned_with_scratch(
+                id,
+                &mut scratch.surviving_children,
+                &mut scratch.reclaimable,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let no_extra_supply = scratch.reclaimable.pages.is_empty()
+            && scratch.reclaimable.snapshots.is_empty()
+            && self.cache.pending_retirement().is_empty()
+            && self.retired.is_empty();
+        let skip_free_snapshots = if no_extra_supply {
+            match immediate {
+                ImmediateFit::Fits => return true,
+                ImmediateFit::ExhaustedNoFit => return false,
+                ImmediateFit::BudgetExceeded { checked_free } => checked_free,
+            }
+        } else {
+            0
+        };
+        let available_pages = self.fill_pending_backing_from_scratch_reclaimable(scratch);
+        self.projected_fits_from_scratch(
+            scratch,
+            available_pages,
+            pages,
+            snapshots,
+            skip_free_snapshots,
+        )
     }
 
     fn projected_fits_from_scratch(
@@ -3753,6 +3888,7 @@ impl RequestScheduler {
         available_pages: usize,
         pages: usize,
         snapshots: usize,
+        skip_free_snapshots: usize,
     ) -> bool {
         if available_pages < pages {
             return false;
@@ -3777,10 +3913,16 @@ impl RequestScheduler {
         // identical to (page_snapshot_refs[p] == 0), so blocked-page tests can read
         // self.page_snapshot_refs directly without cloning or decrementing retiring ranges.
         if snapshots == 1 {
+            #[cfg(test)]
+            if skip_free_snapshots > 0 {
+                IMMEDIATE_SKIPPED_FREE_SNAPSHOTS
+                    .set(IMMEDIATE_SKIPPED_FREE_SNAPSHOTS.get() + skip_free_snapshots);
+            }
             let budget = available_pages - pages;
             let mut candidates = self
                 .free_snapshots
                 .iter()
+                .skip(skip_free_snapshots)
                 .copied()
                 .chain(scratch.retiring_snapshots.iter().copied());
             let mut direct_budget = scratch.available.len();
@@ -6559,6 +6701,97 @@ mod tests {
         assert!(s.projected_fits_after(&non_empty_extra, 8, 0));
         assert!(!s.projected_fits_after(&non_empty_extra, 9, 0));
         assert!(s.projection_scratch.borrow().available.capacity() >= 8);
+    }
+
+    #[test]
+    fn free_fits_immediately_reject_path_skips_rescan_and_handles_wide_ranges() {
+        // 1. ExhaustedNoFit with zero extra supply: all 4 free snapshots sit within
+        //    IMMEDIATE_DIRECT_SCAN_BUDGET_PAGES (SUMMARY_WORD_PAGES == 4096) and each
+        //    contains a live non-snapshot page -> projected_fits_after returns false
+        //    without allocating ProjectionScratch::available or rescanning.
+        let mut small = super::super::tests::scheduler(1, 32, 4);
+        small
+            .share_snapshot_pages(&[0..8, 8..16, 16..24, 24..32])
+            .unwrap();
+        for blocked in [7u32, 15, 23, 31] {
+            assert!(small.free_pages.remove(&PageId(blocked)));
+            assert_eq!(small.page_snapshot_refs[blocked as usize], 0);
+        }
+        assert_eq!(
+            small.free_fits_immediately_status(4, 1),
+            ImmediateFit::ExhaustedNoFit
+        );
+        assert!(!small.projected_fits_after(&Reclaimable::default(), 4, 1));
+        assert_eq!(
+            small.projection_scratch_available_capacity(),
+            0,
+            "ExhaustedNoFit with zero extra supply must not allocate ProjectionScratch"
+        );
+        assert!(!small.projected_fits_after_without_immediate_fast_path(
+            &Reclaimable::default(),
+            4,
+            1
+        ));
+
+        // 2. BudgetExceeded { checked_free > 0 } with wide range > SUMMARY_WORD_PAGES (4096):
+        //    Snaps 0 and 1 (2,000 pages each) scan and reject within the 4,096-page budget
+        //    (leaving 96 pages); Snap 2 spans 4,500 pages (> 96 remaining AND > 4,096) so
+        //    immediate scan yields BudgetExceeded { checked_free: 2 } without touching Snap 2.
+        //    Snap 3 (4,000..5,000) is unblocked and fits.
+        let mut wide = super::super::tests::scheduler(1, 6_000, 4);
+        wide.share_snapshot_pages(&[0..2_000, 2_000..4_000, 0..4_500, 4_000..5_000])
+            .unwrap();
+        assert!(wide.free_pages.remove(&PageId(1_999)));
+        assert!(wide.free_pages.remove(&PageId(3_999)));
+        assert_eq!(
+            wide.free_fits_immediately_status(100, 1),
+            ImmediateFit::BudgetExceeded { checked_free: 2 }
+        );
+        IMMEDIATE_SKIPPED_FREE_SNAPSHOTS.set(0);
+        assert!(wide.projected_fits_after(&Reclaimable::default(), 100, 1));
+        assert_eq!(
+            IMMEDIATE_SKIPPED_FREE_SNAPSHOTS.get(),
+            2,
+            "zero-extra-supply fallback must skip the 2 already-rejected free snapshots"
+        );
+        assert!(wide.projected_fits_after_without_immediate_fast_path(
+            &Reclaimable::default(),
+            100,
+            1
+        ));
+
+        // Blocking Snap 3 as well yields false while still skipping Snaps 0 and 1.
+        assert!(wide.free_pages.remove(&PageId(4_999)));
+        IMMEDIATE_SKIPPED_FREE_SNAPSHOTS.set(0);
+        assert!(!wide.projected_fits_after(&Reclaimable::default(), 100, 1));
+        assert_eq!(IMMEDIATE_SKIPPED_FREE_SNAPSHOTS.get(), 2);
+        assert!(!wide.projected_fits_after_without_immediate_fast_path(
+            &Reclaimable::default(),
+            100,
+            1
+        ));
+
+        // 3. First candidate itself exceeds SUMMARY_WORD_PAGES (4,500 > 4,096):
+        //    immediate probe stops before scanning a single page (`checked_free == 0`)
+        //    and fallback agrees with the oracle on both fit and no-fit.
+        let mut first_wide = super::super::tests::scheduler(1, 5_000, 1);
+        first_wide.share_snapshot_pages(&[0..4_500]).unwrap();
+        assert_eq!(
+            first_wide.free_fits_immediately_status(400, 1),
+            ImmediateFit::BudgetExceeded { checked_free: 0 }
+        );
+        assert!(first_wide.projected_fits_after(&Reclaimable::default(), 400, 1));
+        assert!(first_wide.projected_fits_after_without_immediate_fast_path(
+            &Reclaimable::default(),
+            400,
+            1
+        ));
+        assert!(!first_wide.projected_fits_after(&Reclaimable::default(), 501, 1));
+        assert!(!first_wide.projected_fits_after_without_immediate_fast_path(
+            &Reclaimable::default(),
+            501,
+            1
+        ));
     }
 
     #[test]

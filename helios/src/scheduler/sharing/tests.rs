@@ -650,6 +650,130 @@ fn export_fits_fast_paths_cover_some_next_on_dedicated_and_aliased_pools() {
 }
 
 #[test]
+fn export_fits_dedicated_dedups_retirements_and_reuses_projection_scratch() {
+    // 1. Release-safe retirement deduplication on dedicated pools: duplicate retiring
+    //    pages, retiring pages overlapping `free_pages`, and duplicate retiring snapshot
+    //    ids must never inflate `export_fits` supply (in debug OR release builds).
+    let h = history(2);
+    let mut dedicated = scheduler(2, 16, 2);
+    let cp = publish(&mut dedicated, &h, None, 128, &[0, 1], 0);
+    // Reserve the only remaining free snapshot (`SnapshotId(1)`) so `free_snapshots` is empty,
+    // and drain `free_pages` down to 4 pages (`PageId(2..6)`).
+    let snap1 = dedicated.reserve_snapshot(0).unwrap();
+    while dedicated.free_page_count() > 4 {
+        dedicated.free_pages.pop_last().unwrap();
+    }
+    let free_sample = PageId(2);
+    assert!(dedicated.free_pages.contains_raw(free_sample.0 as usize));
+    // Pick a page not in `free_pages` and not owned by `cp` (`0, 1`).
+    let unique_retiring_page = PageId(15);
+    assert!(
+        !dedicated
+            .free_pages
+            .contains_raw(unique_retiring_page.0 as usize)
+    );
+    dedicated.retired.push(RetiredRequest {
+        image_slot: None,
+        // Raw length is 3, but `free_sample` is already free and `unique_retiring_page`
+        // appears twice -> only +1 net new page (4 + 1 = 5 total).
+        pages: vec![unique_retiring_page, unique_retiring_page, free_sample],
+        // Raw Some count is 2, but both slots name `snap1` -> only 1 unique snapshot.
+        snapshots: [Some(snap1), Some(snap1), None, None, None],
+        slot: 0,
+        through: Fence(10),
+    });
+    assert!(dedicated.export_fits(cp, Some(next(5))));
+    assert!(
+        !dedicated.export_fits(cp, Some(next(6))),
+        "duplicate/overlapping retired pages must not over-admit in dedicated export_fits"
+    );
+    assert!(dedicated.export_fits(cp, None));
+    for demand in 1..=10 {
+        let adm = Some(next(demand));
+        let pages = dedicated.admission_pages(
+            adm.unwrap().prompt_tokens,
+            adm.unwrap().max_new_tokens,
+            adm.unwrap().growable,
+            0,
+        );
+        let expected = dedicated.cache.reclaimable_if_pinned(cp).is_ok_and(|r| {
+            dedicated.projected_fits_after_without_immediate_fast_path(&r, pages, 1)
+        });
+        assert_eq!(
+            dedicated.export_fits(cp, adm),
+            expected,
+            "dedicated export_fits diverged from deduping projection at demand={demand}"
+        );
+    }
+
+    // 2. ProjectionScratch reuse on repeated tight-KV calls (dedicated empty-retirement
+    //    count path reuses `surviving_children` without touching `available`; VMM-aliased
+    //    tight-KV path reuses `surviving_children`, `reclaimable.pages`, and `reclaimable.snapshots`).
+    let mut ded_reuse = scheduler(2, 16, 4);
+    let cp0 = publish(&mut ded_reuse, &h, None, 128, &[0, 1], 0);
+    let mut h2 = PrefixHistory::new([9; 32]);
+    h2.append(&(500..692).collect::<Vec<_>>(), &[]).unwrap();
+    let _other = publish(&mut ded_reuse, &h2, None, 192, &[2, 3, 4], 0);
+    assert!(ded_reuse.export_fits(cp0, Some(next(14))));
+    let surviving_cap = ded_reuse
+        .projection_scratch
+        .borrow()
+        .surviving_children
+        .capacity();
+    assert!(surviving_cap > 0);
+    // In debug builds the `debug_assert_eq!` parity cross-check intentionally runs the
+    // full projection once; in release builds `available` is never allocated on this path.
+    #[cfg(not(debug_assertions))]
+    assert_eq!(ded_reuse.projection_scratch_available_capacity(), 0);
+    for _ in 0..8 {
+        assert!(ded_reuse.export_fits(cp0, Some(next(14))));
+        assert!(!ded_reuse.export_fits(cp0, Some(next(15))));
+    }
+    assert_eq!(
+        ded_reuse
+            .projection_scratch
+            .borrow()
+            .surviving_children
+            .capacity(),
+        surviving_cap
+    );
+    #[cfg(not(debug_assertions))]
+    assert_eq!(ded_reuse.projection_scratch_available_capacity(), 0);
+
+    let mut aliased = scheduler(2, 24, 4);
+    aliased
+        .share_snapshot_pages(&[0..4, 4..8, 8..12, 12..16])
+        .unwrap();
+    let a_cp0 = publish(&mut aliased, &h, None, 64, &[16], 0);
+    let _a_other = publish(&mut aliased, &h2, None, 128, &[17, 18], 0);
+    // Drain free pages so `export_fits` must enter `projected_fits_after_reclaimable_if_pinned`.
+    while aliased.free_page_count() > 2 {
+        aliased.free_pages.pop_last().unwrap();
+    }
+    let _ = aliased.export_fits(a_cp0, Some(next(4)));
+    let (surv_cap, pages_ptr, pages_cap, snaps_ptr, snaps_cap) = {
+        let sc = aliased.projection_scratch.borrow();
+        (
+            sc.surviving_children.capacity(),
+            sc.reclaimable.pages.as_ptr(),
+            sc.reclaimable.pages.capacity(),
+            sc.reclaimable.snapshots.as_ptr(),
+            sc.reclaimable.snapshots.capacity(),
+        )
+    };
+    assert!(surv_cap > 0 && pages_cap > 0 && snaps_cap > 0);
+    for _ in 0..8 {
+        let _ = aliased.export_fits(a_cp0, Some(next(4)));
+    }
+    let sc = aliased.projection_scratch.borrow();
+    assert_eq!(sc.surviving_children.capacity(), surv_cap);
+    assert_eq!(sc.reclaimable.pages.as_ptr(), pages_ptr);
+    assert_eq!(sc.reclaimable.pages.capacity(), pages_cap);
+    assert_eq!(sc.reclaimable.snapshots.as_ptr(), snaps_ptr);
+    assert_eq!(sc.reclaimable.snapshots.capacity(), snaps_cap);
+}
+
+#[test]
 #[ignore]
 fn bench_export_fits_c1024_dedicated_and_vmm_aliased() {
     use std::hint::black_box;
