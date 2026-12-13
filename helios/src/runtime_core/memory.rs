@@ -1494,10 +1494,19 @@ fn valid_core_snapshot_graph_binding(
 /// `minimum_pages >= active`, cgroup-clamped host RAM affordability, and `RLIMIT_MEMLOCK`
 /// headroom) so boot-time sizing never trades away VMM-aliased GPU snapshots unless host-DRAM
 /// snapshot overflow will activate.
+/// Validated boot-time dedicated host-snapshot transfer-row plan carried forward from
+/// [`plan_dedicated_host_snapshot_transfer_rows`] into the post-reserve host-RAM re-check so
+/// both stages use the exact `state_pool`-validated `row_bytes` across all ranks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DedicatedHostSnapshotPlan {
+    transfer_rows: u64,
+    row_bytes: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_dedicated_host_snapshot_transfer_rows(
     cores: &[Core],
-    contract: &crate::model::PreparedContract,
+    full_contract: &crate::model::PreparedContract,
     parallelism: crate::model::ParallelismContract,
     is_clustered: bool,
     any_integrated: bool,
@@ -1506,7 +1515,7 @@ fn plan_dedicated_host_snapshot_transfer_rows(
     minimum_pages: u64,
     available_host_bytes: Option<u64>,
     memlock_ok: impl FnOnce(usize, usize) -> bool,
-) -> Option<u64> {
+) -> Option<DedicatedHostSnapshotPlan> {
     use crate::execution::{Dtype, GraphKind, host_snapshot_overflow};
 
     if is_clustered || any_integrated || !parallelism.is_dp_ep() {
@@ -1525,10 +1534,11 @@ fn plan_dedicated_host_snapshot_transfer_rows(
     let active_usize = usize::try_from(active).ok()?;
 
     // Match `HostSnapshotPlan::plan`'s `expected_execution_rows` check: `scheduler_capabilities`
-    // (`model.rs:427-435`) derives `state_rows_per_request` as the max over all
-    // `config.contract.graphs`, while boot sizing (`memory.rs:1960-1974`) derives `width` as the
-    // max over all manifest graphs. Verify both agree across `contract` and every rank's manifest.
-    let contract_width = contract
+    // (`model.rs:427-435`) derives `state_rows_per_request` as the max over all unretained
+    // `config.contract.graphs`, while boot sizing derives `width` as the max over the retained
+    // manifest graphs. Computing `contract_width` from `full_contract` (unretained `prepared`)
+    // ensures an excluded wider graph falls back here instead of failing `plan_required` later.
+    let contract_width = full_contract
         .graphs
         .iter()
         .map(|g| g.state_rows_per_request as u64)
@@ -1589,7 +1599,7 @@ fn plan_dedicated_host_snapshot_transfer_rows(
             .graphs
             .iter()
             .map(|g| {
-                contract
+                full_contract
                     .graph(&g.name)
                     .ok()
                     .map(|s| s.state_rows_per_request as u64)
@@ -1607,14 +1617,17 @@ fn plan_dedicated_host_snapshot_transfer_rows(
         for graph in &exec.graphs {
             let kind = GraphKind::try_from(graph.kind.as_str()).ok()?;
             if !matches!(kind, GraphKind::Snapshot | GraphKind::Restore) {
-                let semantics = contract.graph(&graph.name).ok()?;
+                let semantics = full_contract.graph(&graph.name).ok()?;
                 if host_snapshot_overflow::non_snapshot_graph_uses_state_row_source(semantics) {
                     return None;
                 }
                 continue;
             }
             let batch = usize::try_from(valid_core_snapshot_graph_binding(
-                contract, exec, graph, kind,
+                full_contract,
+                exec,
+                graph,
+                kind,
             )?)
             .ok()?;
             if kind == GraphKind::Snapshot {
@@ -1649,7 +1662,10 @@ fn plan_dedicated_host_snapshot_transfer_rows(
     if !memlock_ok(cores.len(), row_bytes) {
         return None;
     }
-    Some(common_transfer)
+    Some(DedicatedHostSnapshotPlan {
+        transfer_rows: common_transfer,
+        row_bytes,
+    })
 }
 
 pub(super) fn capacities(
@@ -2326,9 +2342,9 @@ impl NativeModel {
         };
         let snapshot_host_avail_initial = available_host_ram_bytes()
             .map(|avail| avail.saturating_sub(host_future.saturating_add(pending_engram_weight_bytes)));
-        let dedicated_transfer_rows = plan_dedicated_host_snapshot_transfer_rows(
+        let dedicated_plan = plan_dedicated_host_snapshot_transfer_rows(
             cores,
-            &contract,
+            prepared,
             parallelism,
             self.cluster().is_some(),
             integrated > 0,
@@ -2338,13 +2354,13 @@ impl NativeModel {
             snapshot_host_avail_initial,
             crate::execution::host_snapshot_overflow::memlock_allows_host_snapshots,
         )
-        .filter(|&transfer_rows| {
+        .filter(|plan| {
             let check_pages = if automatic {
                 target_pages.max(minimum_pages)
             } else {
                 minimum_pages
             };
-            let Some(phys_rows) = execution_rows.checked_add(transfer_rows) else {
+            let Some(phys_rows) = execution_rows.checked_add(plan.transfer_rows) else {
                 return false;
             };
             cores
@@ -2363,6 +2379,7 @@ impl NativeModel {
                         .is_some_and(|need| need <= avail)
                 })
         });
+        let dedicated_transfer_rows = dedicated_plan.map(|plan| plan.transfer_rows);
         let physical_fixed_rows = execution_rows + dedicated_transfer_rows.unwrap_or(0);
         let min_kv_reserve = if has_async_transfers || !device_pool_names.is_empty() {
             let mut reserve_vec = Vec::with_capacity(cores.len());
@@ -2649,31 +2666,24 @@ impl NativeModel {
                     .saturating_add(pending_engram_weight_bytes),
             )
         });
-        let dedicated_transfer_rows = dedicated_transfer_rows.filter(|&transfer_rows| {
+        let dedicated_plan = dedicated_plan.filter(|plan| {
             let check_pages = if automatic {
                 target_pages.max(minimum_pages)
             } else {
                 minimum_pages
             };
-            let Some(phys_rows) = execution_rows.checked_add(transfer_rows) else {
+            let Some(phys_rows) = execution_rows.checked_add(plan.transfer_rows) else {
                 return false;
             };
-            let row_bytes_ok = cores
-                .first()
-                .and_then(|c| {
-                    c.allocations
-                        .iter()
-                        .find_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 0))
-                        .and_then(|s| usize::try_from(s.unit_bytes).ok())
-                })
-                .zip(u32::try_from(execution_rows).ok())
+            let row_bytes_ok = u32::try_from(execution_rows)
+                .ok()
                 .zip(u64::try_from(parallelism.world_size()).ok())
                 .zip(snapshot_host_avail_post_reserve)
-                .is_some_and(|(((row_bytes, exec_u32), world_size), host_avail)| {
+                .is_some_and(|((exec_u32, world_size), host_avail)| {
                     crate::execution::host_snapshot_overflow::host_snapshot_target_rows(
                         active,
                         exec_u32,
-                        row_bytes,
+                        plan.row_bytes,
                         world_size,
                         host_avail,
                     )
@@ -2700,6 +2710,7 @@ impl NativeModel {
                         .is_some_and(|need| need <= budget)
                 })
         });
+        let dedicated_transfer_rows = dedicated_plan.map(|plan| plan.transfer_rows);
         let physical_fixed_rows = execution_rows + dedicated_transfer_rows.unwrap_or(0);
         if automatic {
             // Multi-host proposals can shrink through agreement. A local rank checks the
@@ -5371,7 +5382,8 @@ SwapTotal:              0 kB
             "min_required_batch (64) > MAX_TRANSFER_ROWS (32) must decline"
         );
 
-        // With 32-wide Snapshot/Restore graphs, activates with 32 dedicated transfer rows.
+        // With 32-wide Snapshot/Restore graphs, activates with 32 dedicated transfer rows and
+        // carries the validated `state_pool` row stride forward.
         let cores32: Vec<Core> = (0..4).map(|_| make_core(4096, 32, 32, true)).collect();
         assert_eq!(
             plan_dedicated_host_snapshot_transfer_rows(
@@ -5386,7 +5398,10 @@ SwapTotal:              0 kB
                 ample_ram,
                 |_, _| true,
             ),
-            Some(32)
+            Some(DedicatedHostSnapshotPlan {
+                transfer_rows: 32,
+                row_bytes: row_bytes as usize,
+            })
         );
 
         // 2. Rejects TP, cluster, integrated GPU, tight memlock, low RAM, minimum_pages < active,
@@ -5538,7 +5553,10 @@ SwapTotal:              0 kB
             None
         );
 
-        // 4. Rejects contract-vs-boot `state_rows_per_request` mismatch (width=8 != contract_width=1).
+        // 4. Rejects contract-vs-boot `state_rows_per_request` mismatch (width=8 != contract_width=1)
+        //    AND rejects an unretained contract graph excluded from `cores[*].execution` with a
+        //    larger `state_rows_per_request` (which `HostSnapshotPlan::plan` would reject via
+        //    `scheduler_capabilities` over full `config.contract.graphs`).
         assert_eq!(
             plan_dedicated_host_snapshot_transfer_rows(
                 &cores32,
@@ -5553,6 +5571,34 @@ SwapTotal:              0 kB
                 |_, _| true,
             ),
             None
+        );
+        let mut unretained_wider_contract = contract.clone();
+        unretained_wider_contract.graphs.push(GraphContract {
+            graph: "excluded_wide_verify".into(),
+            kind: GraphOperation::Decode,
+            inputs: vec![],
+            state: vec![],
+            state_rows_per_request: 8,
+            draft_cursor: None,
+            embedding_tables: vec![],
+            pending_token: None,
+            tuned_bindings: vec![],
+        });
+        assert_eq!(
+            plan_dedicated_host_snapshot_transfer_rows(
+                &cores32,
+                &unretained_wider_contract,
+                dp_ep,
+                false,
+                false,
+                256,
+                1,
+                16_384,
+                ample_ram,
+                |_, _| true,
+            ),
+            None,
+            "excluded wider graph in unretained prepared contract must decline dedicated rows"
         );
 
         // 5. Rejects small row/page ratio (< MIN_ALIAS_PAGES_TO_ACTIVATE = 8).
@@ -5789,7 +5835,7 @@ SwapTotal:              0 kB
             .collect();
 
         // 1. Run boot-time dedicated row planning and physical capacity sizing.
-        let planned_transfer = plan_dedicated_host_snapshot_transfer_rows(
+        let planned = plan_dedicated_host_snapshot_transfer_rows(
             &cores,
             &contract,
             dp_ep,
@@ -5802,7 +5848,9 @@ SwapTotal:              0 kB
             |_, _| true,
         )
         .expect("boot planner must approve dedicated transfer rows");
+        let planned_transfer = planned.transfer_rows;
         assert_eq!(planned_transfer, 32);
+        assert_eq!(planned.row_bytes, row_bytes as usize);
 
         let budget_per_gpu = 16u64 << 30;
         let (rows, pages, snapshots) = capacities_with_transfer_rows(

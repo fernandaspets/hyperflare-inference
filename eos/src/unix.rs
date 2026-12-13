@@ -1152,8 +1152,13 @@ fn clamp_cgroup_hierarchy_memory(
     (available.min(total), total)
 }
 
+/// Clamp host `(available, total)` memory bytes to active Linux cgroup v1 and v2 memory limits
+/// read from a caller-supplied `/proc/self/cgroup` snapshot and `cgroup_root` directory.
+///
+/// Exposed for deterministic tests of host-RAM cgroup clamping without depending on the ambient
+/// container's cgroup configuration.
 #[cfg(target_os = "linux")]
-fn clamp_linux_cgroup_memory_at(
+pub fn clamp_linux_cgroup_memory_at(
     available: u64,
     total: u64,
     proc_self_cgroup: &str,
