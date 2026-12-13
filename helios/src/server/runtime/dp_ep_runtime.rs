@@ -610,6 +610,13 @@ pub(super) struct DpEpFleetMetrics {
 /// Computes O(1) physical KV token occupancy on a rank from live scheduler
 /// page-pool counters: `(usable_pages - free_pages - snapshot_backing_pages) * page_tokens`.
 ///
+/// `total_pages - free_pages` counts every non-free page in the pool, including
+/// VMM-aliased snapshot/continuation-state backing pages removed from `free_pages`
+/// by `reserve_snapshot_id`. Subtracting `snapshot_backing_pages` excludes those
+/// continuation-state pages (not a double subtraction) so the value measures
+/// strictly occupied request KV tokens; under host-snapshot overflow with
+/// `skip_snapshot_aliases`, `snapshot_backing_pages` is zero.
+///
 /// Measuring physical KV pages rather than summing per-request prompt lengths avoids
 /// overcounting shared prefix-cached tokens, excludes parked requests whose KV pages
 /// were already released and queued pending requests that have not allocated KV pages
@@ -12192,8 +12199,9 @@ mod tests {
                 "rank {rank} prompt ({tok_len} tokens) must be admitted into scheduler"
             );
         }
-        // Queue an unadmitted pending request on rank 0 without holding a router load guard
-        // on rank 0 (keeping rank 0 lighter in active load than ranks 1..3 below).
+        // Queue an unadmitted pending request on rank 0 (holding its router load guard `g_pend`,
+        // so rank 0 holds 2 guards total — 1 admitted + 1 pending — still lighter than ranks 1..3's
+        // 3 guards below) and verify it does NOT inflate physical KV token occupancy.
         let p_pending = plain_prompt(vec![68; 256], 8, None);
         let (_, g_pend) = router.reserve_among(&[0], &p_pending.tokens);
         let (inc_pend, gen_pend) = make_incoming(p_pending, metrics.clone(), g_pend);
@@ -12233,22 +12241,39 @@ mod tests {
 
         // Physical KV token volume counts occupied non-snapshot KV pages only:
         // queued `workers[0].pending` entries do NOT inflate physical KV tokens.
-        let expected_tokens0 = (17usize
-            .saturating_sub(stats0.free_pages)
-            .saturating_sub(stats0.snapshot_backing_pages) as u64)
-            * page_tokens;
-        let expected_tokens1 = (17usize
-            .saturating_sub(stats1.free_pages)
-            .saturating_sub(stats1.snapshot_backing_pages) as u64)
-            * page_tokens;
+        // Pin literal admission facts (`page_tokens = 64`: rank 0 occupies 16 pages = 1,024
+        // tokens; ranks 1 & 3 occupy 15 pages = 960 tokens; idle rank 2 occupies 0 pages)
+        // rather than mirroring the implementation formula.
+        assert_eq!(page_tokens, 64);
+        assert_eq!(stats0.free_pages, 1);
+        assert_eq!(stats1.free_pages, 2);
+        assert_eq!(stats2.free_pages, 17);
+        assert_eq!(stats3.free_pages, 2);
         assert_eq!(
-            tokens0, expected_tokens0,
-            "published physical KV tokens must reflect occupied physical pages, not pending prompt lengths"
+            (
+                stats0.snapshot_backing_pages,
+                stats1.snapshot_backing_pages,
+                stats2.snapshot_backing_pages,
+                stats3.snapshot_backing_pages,
+            ),
+            (0, 0, 0, 0)
         );
-        assert_eq!(tokens1, expected_tokens1);
+        assert_eq!(
+            tokens0,
+            16 * 64,
+            "rank 0 (960 prompt + 8 max_new -> 16 pages, plus unadmitted pending) must publish 1,024 physical KV tokens"
+        );
+        assert_eq!(
+            tokens1,
+            15 * 64,
+            "rank 1 (896 prompt + 8 max_new -> 15 pages) must publish 960 physical KV tokens"
+        );
         assert_eq!(tokens2, 0);
-        assert_eq!(tokens3, expected_tokens1);
-        assert!(tokens0 > 0);
+        assert_eq!(
+            tokens3,
+            15 * 64,
+            "rank 3 (896 prompt + 8 max_new -> 15 pages) must publish 960 physical KV tokens"
+        );
 
         // Give ranks 1, 2, 3 slightly higher active load than rank 0 (within `kv_load_slack = 2`
         // and inside the `B=4` decode bucket: loads `[2, 3, 3, 3]`, where rank 0 already holds

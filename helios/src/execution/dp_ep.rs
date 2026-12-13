@@ -1975,6 +1975,8 @@ pub(crate) struct DpRouter {
     rank_free_kv_pages: Vec<AtomicU64>,
     rank_total_kv_pages: Vec<AtomicU64>,
     rank_active_kv_tokens: Vec<AtomicU64>,
+    #[cfg(test)]
+    kv_len_quantum_tokens: u64,
     state: Mutex<RouterState>,
 }
 
@@ -2026,6 +2028,8 @@ impl DpRouter {
             rank_free_kv_pages: (0..world_size).map(|_| AtomicU64::new(0)).collect(),
             rank_total_kv_pages: (0..world_size).map(|_| AtomicU64::new(0)).collect(),
             rank_active_kv_tokens: (0..world_size).map(|_| AtomicU64::new(0)).collect(),
+            #[cfg(test)]
+            kv_len_quantum_tokens: ROUTER_KV_LEN_QUANTUM_TOKENS,
             state: Mutex::new(RouterState {
                 loads: vec![0; world_size],
                 inflight_uncached_tokens: vec![0; world_size],
@@ -2081,7 +2085,24 @@ impl DpRouter {
 
     #[inline]
     fn rank_kv_len_bucket(&self, rank: usize) -> u64 {
-        self.rank_active_kv_tokens[rank].load(Ordering::Relaxed) / ROUTER_KV_LEN_QUANTUM_TOKENS
+        #[cfg(test)]
+        let quantum = self.kv_len_quantum_tokens;
+        #[cfg(not(test))]
+        let quantum = ROUTER_KV_LEN_QUANTUM_TOKENS;
+        self.rank_active_kv_tokens[rank].load(Ordering::Relaxed) / quantum
+    }
+
+    #[cfg(test)]
+    fn with_kv_len_quantum(
+        world_size: usize,
+        max_active_per_rank: usize,
+        decode_batch_capacities: Vec<usize>,
+        kv_len_quantum_tokens: u64,
+    ) -> Self {
+        let mut router =
+            Self::with_batch_capacities(world_size, max_active_per_rank, decode_batch_capacities);
+        router.kv_len_quantum_tokens = kv_len_quantum_tokens.max(1);
+        router
     }
 
     #[inline]
@@ -6937,6 +6958,237 @@ mod tests {
         );
         drop(guard);
         drop(held);
+    }
+
+    #[test]
+    fn router_kv_len_quantum_sensitivity_sweep_balances_spread_without_jitter() {
+        // Reproducible in-tree 4-rank sensitivity sweep across real `DpRouter::route`
+        // comparing `quantum = 1`, `4_096`, `ROUTER_KV_LEN_QUANTUM_TOKENS (16_384)`,
+        // and `65_536`:
+        // 1. Mixed cold-arrival spread (200 arrivals: 25% long-context 20k..49k tokens,
+        //    75% short 2k..6k tokens, balanced per-rank baseline load under moderate KV
+        //    pressure `25% free`): measures peak max-min occupied KV token spread.
+        // 2. Sub-quantum jitter flips (99 steps where ranks oscillate +/- 4k tokens within
+        //    one 16,384-token bucket): counts how many steps collapse fresh routing onto
+        //    a single slightly smaller rank instead of preserving balanced round-robin.
+        let run_sweep = |quantum: u64| -> (u64, usize) {
+            let router = Arc::new(DpRouter::with_kv_len_quantum(
+                4,
+                256,
+                vec![16, 32, 64, 128, 256],
+                quantum,
+            ));
+            let seed: Vec<u32> = vec![1, 2, 3, 4];
+            router.record_replicated_prefix(&seed);
+            let mut held = Vec::new();
+            for r in 0..4usize {
+                for _ in 0..32 {
+                    let (_, g) = router.reserve_among(&[r], &seed);
+                    held.push(g);
+                }
+            }
+
+            // Phase 1: 200 mixed cold arrivals (deterministic xorshift64*).
+            let mut rng: u64 = 0x5EED_C0DE_2620_0001;
+            let mut next_u64 = || -> u64 {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            };
+            let mut rank_kv = [200_000u64; 4];
+            let mut peak_spread = 0u64;
+            for step in 0..200usize {
+                for r in 0..4usize {
+                    // Moderate KV pressure (25% free -> pressure bucket 1) so KV-len
+                    // bucketing drives long-context balancing.
+                    router.update_rank_kv_state(r, 25_000, 100_000, rank_kv[r]);
+                }
+                let is_long = (next_u64() % 4) == 0;
+                let req_kv = if is_long {
+                    20_000 + (next_u64() % 29_001)
+                } else {
+                    2_000 + (next_u64() % 4_001)
+                };
+                let prompt: Vec<u32> = (0u32..512)
+                    .map(|j| 800_000_000 + (step as u32) * 1_000 + j)
+                    .collect();
+                let (chosen, guard) = router.route(&prompt);
+                drop(guard);
+                rank_kv[chosen] = rank_kv[chosen].saturating_add(req_kv);
+                let spread = *rank_kv.iter().max().unwrap() - *rank_kv.iter().min().unwrap();
+                peak_spread = peak_spread.max(spread);
+            }
+
+            // Phase 2: 99 sub-quantum jitter probes on a fresh balanced router within
+            // `[17_000, 29_000]` (all inside bucket 1 of `ROUTER_KV_LEN_QUANTUM_TOKENS = 16_384`).
+            // A step counts as a jitter flip if 4 consecutive fresh arrivals fail to fan out
+            // `[1, 1, 1, 1]`.
+            drop(held);
+            let jitter_router = Arc::new(DpRouter::with_kv_len_quantum(
+                4,
+                256,
+                vec![16, 32, 64, 128, 256],
+                quantum,
+            ));
+            jitter_router.record_replicated_prefix(&seed);
+            let mut jitter_held = Vec::new();
+            for r in 0..4usize {
+                for _ in 0..32 {
+                    let (_, g) = jitter_router.reserve_among(&[r], &seed);
+                    jitter_held.push(g);
+                }
+            }
+            let mut jitter_flips = 0usize;
+            for step in 0..99usize {
+                let jitter = ((step * 397) % 4_096) as u64;
+                jitter_router.update_rank_kv_state(0, 25_000, 100_000, 29_000 - jitter);
+                jitter_router.update_rank_kv_state(1, 25_000, 100_000, 25_000 + (jitter / 2));
+                jitter_router.update_rank_kv_state(2, 25_000, 100_000, 21_000 + (jitter / 3));
+                jitter_router.update_rank_kv_state(3, 25_000, 100_000, 17_000 + (jitter / 4));
+                let mut counts = [0usize; 4];
+                for k in 0..4usize {
+                    let prompt: Vec<u32> = (0u32..512)
+                        .map(|j| 850_000_000 + ((step * 4 + k) as u32) * 1_000 + j)
+                        .collect();
+                    let (r, g) = jitter_router.route(&prompt);
+                    counts[r] += 1;
+                    drop(g);
+                }
+                if counts != [1, 1, 1, 1] {
+                    jitter_flips += 1;
+                }
+            }
+            drop(jitter_held);
+            (peak_spread, jitter_flips)
+        };
+
+        let (spread_1, flips_1) = run_sweep(1);
+        let (spread_4k, flips_4k) = run_sweep(4_096);
+        let (spread_16k, flips_16k) = run_sweep(ROUTER_KV_LEN_QUANTUM_TOKENS);
+        let (spread_64k, flips_64k) = run_sweep(65_536);
+
+        assert!(
+            flips_1 > 0 && flips_4k > 0,
+            "fine quanta (1, 4096) must exhibit sub-quantum jitter flips (got flips_1={flips_1}, flips_4k={flips_4k})"
+        );
+        assert_eq!(
+            flips_16k, 0,
+            "ROUTER_KV_LEN_QUANTUM_TOKENS=16384 must suppress all 99 sub-quantum jitter flips"
+        );
+        assert_eq!(flips_64k, 0);
+        assert!(
+            spread_16k * 100 <= spread_64k * 65,
+            "16,384-token quantum must reduce peak mixed-context KV spread by >=35% vs 65,536 \
+             (spread_1={spread_1}, spread_4k={spread_4k}, spread_16k={spread_16k}, spread_64k={spread_64k})"
+        );
+        assert!(
+            spread_16k <= spread_1 + 2 * ROUTER_KV_LEN_QUANTUM_TOKENS,
+            "16,384-token quantum peak spread ({spread_16k}) must remain tightly bounded near quantum=1 ({spread_1})"
+        );
+    }
+
+    #[test]
+    fn router_narrow_primer_warms_all_four_ranks_for_c225_wide_burst() {
+        // Verifies the 4-rank DP-EP Narrow-primer -> C=225 Wide-burst contract:
+        // 1. A single Narrow-mode primer (`route_narrow` + post-publish
+        //    `record_replicated_prefix`) warms the 1,280-token shared system head
+        //    across ALL 4 DP ranks (unlike 1-rank Wide-only priming where 3/4 ranks
+        //    stay cold and ~75% of C=225 burst cases miss the shared head).
+        // 2. Repeating 4 concurrent identical Narrow primers preserves all-4-rank
+        //    residency without skewing `inflight_uncached_tokens`.
+        const SHARED_HEAD_LEN: usize = 1_280;
+        const BURST_CASES: usize = 225;
+
+        let shared_head: Vec<u32> = (0..SHARED_HEAD_LEN as u32).map(|t| 10_000 + t).collect();
+        let mut primer = shared_head.clone();
+        primer.extend((0u32..64).map(|t| 50_000 + t));
+
+        // Build 225 distinct Aider-like cases sharing `shared_head` + unique suffixes
+        // of 1,280..=3,840 tokens (total prompt 2,560..=5,120 tokens).
+        let cases: Vec<(Vec<u32>, u64)> = (0..BURST_CASES)
+            .map(|i| {
+                let suffix_len = 1_280 + ((i % 21) * 128);
+                let mut tok = shared_head.clone();
+                tok.extend((0..suffix_len as u32).map(|t| 1_000_000 + (i as u32) * 10_000 + t));
+                (tok, suffix_len as u64)
+            })
+            .collect();
+        let total_unique_suffix_tokens: u64 = cases.iter().map(|(_, s)| *s).sum();
+
+        // Arm A: Narrow-mode single primer (`p2`) + 4-primer (`p3`) -> C=225 Wide burst.
+        for primer_count in [1usize, 4usize] {
+            let router = Arc::new(DpRouter::with_batch_capacities(
+                4,
+                256,
+                vec![16, 32, 64, 128, 256],
+            ));
+            let mut primer_guards = Vec::with_capacity(primer_count);
+            for _ in 0..primer_count {
+                let (_, g) = router.route_narrow(&primer);
+                primer_guards.push(g);
+            }
+            assert_eq!(
+                router.inflight_uncached_tokens(),
+                vec![0, 0, 0, 0],
+                "Narrow lockstep primers must not skew single-rank uncached backlog"
+            );
+            // Narrow checkpoint publication completes across all 4 ranks.
+            router.record_replicated_prefix(&primer);
+            drop(primer_guards);
+            assert_eq!(router.loads(), vec![0, 0, 0, 0]);
+
+            // Wide C=225 burst fans out evenly across all 4 DP ranks with 0 uncached
+            // shared-head tokens (225/225 cases hit `shared_head` on their chosen rank).
+            let mut burst_guards = Vec::with_capacity(BURST_CASES);
+            for (prompt, _) in &cases {
+                let (_, g) = router.route(prompt);
+                burst_guards.push(g);
+            }
+            let loads = router.loads();
+            assert_eq!(loads.iter().sum::<usize>(), BURST_CASES);
+            let min_load = *loads.iter().min().unwrap();
+            let max_load = *loads.iter().max().unwrap();
+            assert!(
+                max_load - min_load <= ROUTER_COLD_PREFILL_MAX_LOAD_SLACK && min_load >= 54,
+                "C=225 Wide burst after {primer_count} Narrow primer(s) must balance tightly across all 4 ranks (within cold-prefill slack), got {loads:?}"
+            );
+            let uncached_per_rank = router.inflight_uncached_tokens();
+            let uncached_min = *uncached_per_rank.iter().min().unwrap();
+            let uncached_max = *uncached_per_rank.iter().max().unwrap();
+            assert!(
+                uncached_max - uncached_min <= 4_096,
+                "C=225 Wide burst uncached prefill tokens must balance tightly across all 4 ranks, got {uncached_per_rank:?}"
+            );
+            let uncached_sum: u64 = uncached_per_rank.iter().sum();
+            assert_eq!(
+                uncached_sum, total_unique_suffix_tokens,
+                "all 225/225 burst cases must match the 1,280-token Narrow-primed shared head across all 4 ranks"
+            );
+            drop(burst_guards);
+        }
+
+        // Arm B (control): Wide-only single-rank priming (`route` instead of Narrow
+        // replicated publish) warms only 1 of 4 DP ranks, leaving ~3/4 of C=225 burst
+        // cases cold on the 1,280-token shared head during fan-out.
+        let wide_only_router = Arc::new(DpRouter::with_batch_capacities(
+            4,
+            256,
+            vec![16, 32, 64, 128, 256],
+        ));
+        let (_, primer_g) = wide_only_router.route(&primer);
+        drop(primer_g);
+        let mut wide_burst_guards = Vec::with_capacity(BURST_CASES);
+        for (prompt, _) in &cases {
+            let (_, g) = wide_only_router.route(prompt);
+            wide_burst_guards.push(g);
+        }
+        let wide_uncached_sum: u64 = wide_only_router.inflight_uncached_tokens().iter().sum();
+        assert!(
+            wide_uncached_sum >= total_unique_suffix_tokens + (3 * SHARED_HEAD_LEN as u64),
+            "1-rank Wide-only primer control must incur shared-head cold misses on the 3 cold ranks"
+        );
+        drop(wide_burst_guards);
     }
 
     #[test]
