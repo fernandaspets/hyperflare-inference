@@ -2181,8 +2181,16 @@ impl RequestScheduler {
     ///
     /// Returns `false` when the request is absent, has already consumed or scheduled
     /// prefill past `target_tokens`, has suppressed `target_tokens` through
-    /// `trailing_anchor_gate`, or when the current checkpoint selection with known timings
-    /// already omits `target_tokens` (such as budget-skipped or headroom-strided cuts).
+    /// `trailing_anchor_gate`, or when the current checkpoint selection with fully
+    /// known timings (`!unknown`) already omits `target_tokens` (such as budget-skipped
+    /// or headroom-strided cuts).
+    ///
+    /// Note that `unknown` from `estimated_checkpoint_cut_with_unknown` is
+    /// selection-wide: it is `true` whenever *any* candidate split in the selection
+    /// could not be priced, even if other known-cost cuts are present or another
+    /// candidate was skipped for a known work-budget reason. Keeping this predicate
+    /// permissive while `unknown` is `true` is bounded to at most one prefill chunk
+    /// because prefix-coalescing callers also require `scheduled_consumed <= target`.
     #[cfg(feature = "server")]
     pub(crate) fn may_publish_checkpoint_at(
         &self,

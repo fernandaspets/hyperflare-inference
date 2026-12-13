@@ -4635,13 +4635,74 @@ fn may_publish_checkpoint_at_stays_permissive_after_swap_catalog_copies_snapshot
     assert_eq!((cut_ok, unknown_ok), (Some(918), false));
     assert!(s.may_publish_checkpoint_at(h, 918));
 
-    // 6. Scheduled-past guard: once Prefill schedules past 918, even a cold catalog must return
-    //    `false` so followers immediately promote a new leader.
-    for &cap in &[256usize, 512, 1024, 2048, 3072, 4096] {
-        measure(&mut s, GraphKind::Prefill, cap, 0);
-    }
+    // 6. Scheduled-past guard: once Prefill schedules past 918, both a warm catalog and a
+    //    truly cold catalog (`swap_catalog`, all Prefill capacities `None`, `unknown=true`)
+    //    must return `false` so followers immediately promote a new leader.
     let req = s.request_mut(h).unwrap();
     req.phase = RequestPhase::Prefill;
     req.scheduled_consumed = 2698;
     assert!(!s.may_publish_checkpoint_at(h, 918));
+
+    let mut cold_after_past = build_scheduler().into_catalog();
+    s.swap_catalog(&mut cold_after_past).unwrap();
+    for &cap in &[256usize, 512, 1024, 2048, 3072, 4096] {
+        assert_eq!(s.costs.measured_duration(GraphKind::Prefill, cap), None);
+    }
+    assert!(
+        !s.may_publish_checkpoint_at(h, 918),
+        "scheduled-past guard must stay false even on a truly cold catalog after swap_catalog"
+    );
+
+    // 7. Mixed `unknown=true` + known-cost cut + known-budget-skip scenario:
+    //    With only `Prefill(4096)` measured (and no decode floor), splitting `[0..8190)` at
+    //    `4096` is priceable (`Prefill(4096) + Prefill(4096)`), while the smaller candidate
+    //    `1800` needs unmeasured `Prefill(2048)` (`unknown=true`). Under a cheap `Snapshot(1)`,
+    //    known-cost cut `4096` is accepted alongside selection-wide `unknown=true`; under an
+    //    expensive `Snapshot(1)`, `4096` exceeds the 5% work budget (`budget=true`) while
+    //    `1800` still forces `unknown=true`. Because `unknown` is selection-wide,
+    //    `may_publish_checkpoint_at` stays permissive for both boundaries until the remaining
+    //    capacities are measured, then rejects both once `unknown` flips to `false`.
+    let mut s_mixed = build_scheduler();
+    measure(&mut s_mixed, GraphKind::Prefill, 4096, 260_000_000);
+    measure(&mut s_mixed, GraphKind::Snapshot, 1, 300_000);
+    let mut mixed_spec = spec(8192, 32);
+    mixed_spec.message_boundaries = vec![1800, 4096, 8190];
+    mixed_spec.preserve_message_anchor = false;
+    let h_mixed = s_mixed.admit(mixed_spec).unwrap();
+
+    let (cut_known_plus_unknown, unknown_known) =
+        s_mixed.estimated_checkpoint_cut_with_unknown(s_mixed.request(h_mixed).unwrap());
+    assert_eq!(
+        (cut_known_plus_unknown, unknown_known),
+        (Some(4096), true),
+        "known-cost interior cut 4096 must coexist with selection-wide unknown=true from 1800"
+    );
+
+    measure(&mut s_mixed, GraphKind::Snapshot, 1, 50_000_000);
+    let (cut_mixed, unknown_mixed) =
+        s_mixed.estimated_checkpoint_cut_with_unknown(s_mixed.request(h_mixed).unwrap());
+    assert_eq!(cut_mixed, Some(8190));
+    assert!(
+        unknown_mixed,
+        "unpriceable interior boundary 1800 must keep selection-wide unknown=true even when 4096 is budget-skipped"
+    );
+    assert!(s_mixed.may_publish_checkpoint_at(h_mixed, 4096));
+    assert!(s_mixed.may_publish_checkpoint_at(h_mixed, 1800));
+
+    // Once all smaller Prefill capacities are measured, `unknown` clears and both
+    // budget-skipped boundaries are rejected (`false`).
+    for &(cap, ns) in &[
+        (256usize, 20_000_000u64),
+        (512, 35_000_000),
+        (1024, 70_000_000),
+        (2048, 135_000_000),
+        (3072, 200_000_000),
+    ] {
+        measure(&mut s_mixed, GraphKind::Prefill, cap, ns);
+    }
+    let (cut_warm, unknown_warm) =
+        s_mixed.estimated_checkpoint_cut_with_unknown(s_mixed.request(h_mixed).unwrap());
+    assert_eq!((cut_warm, unknown_warm), (Some(8190), false));
+    assert!(!s_mixed.may_publish_checkpoint_at(h_mixed, 4096));
+    assert!(!s_mixed.may_publish_checkpoint_at(h_mixed, 1800));
 }
