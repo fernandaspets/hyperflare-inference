@@ -939,6 +939,15 @@ pub(super) fn min_cache_requirement(
 /// Minimum host RAM headroom preserved when automatically promoting embedding weights
 /// to shared `MAP_PRIVATE` file-backed host RAM on discrete-GPU Linux hosts.
 const AUTO_MAPPED_ENGRAM_MIN_RESERVE_BYTES: u64 = 16 << 30;
+/// Minimum host RAM headroom preserved before expanding the default disk-backed Engram
+/// row cache above its 4 GiB baseline on discrete-GPU Linux hosts.
+const AUTO_DISK_ENGRAM_MIN_RESERVE_BYTES: u64 = 32 << 30;
+/// Upper bound for automatically expanded default disk-backed Engram row caches on
+/// discrete-GPU Linux hosts when `--embedding-table-cache-size` is not set.
+const AUTO_DISK_ENGRAM_CACHE_MAX_BYTES: u64 = 64 << 30;
+/// Quantization step (256 MiB) applied when auto-sizing the default disk-backed Engram
+/// row cache from remaining free host RAM.
+const AUTO_DISK_ENGRAM_CACHE_STEP_BYTES: u64 = 256 << 20;
 
 /// Host memory breakdown planned for a deployment's Engram embedding tables on one host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1039,9 +1048,71 @@ pub(super) fn plan_engram_host_memory(
     )
 }
 
+/// Computes the disk-backed Engram row-cache budget in bytes when weights remain on disk.
+///
+/// Honors any explicit `--embedding-table-cache-size` verbatim and preserves the baseline
+/// `options.embedding_cache_bytes(true, integrated)` (4 GiB discrete, 1 GiB integrated, 0 for
+/// RAM storage) on non-Linux hosts, integrated GPUs, `--memory-limit` boots, or when
+/// `available_host_bytes` is unavailable.
+///
+/// On discrete-GPU Linux hosts where disk storage is active with no explicit cache size or
+/// `--memory-limit`, allocates up to half of remaining free host RAM above fixed Engram
+/// allocations, mapped-host allocations, configured `--prefix-cache-memory`, and a
+/// `max(available / 4, 32 GiB)` host headroom reserve, quantized to 256 MiB steps and clamped
+/// to `[base_cache, min(weight_bytes, 64 GiB)]`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn auto_disk_engram_cache_bytes(
+    weight_bytes: u64,
+    resident_bytes: u64,
+    staging_bytes: u64,
+    prefetch_queue_bytes: u64,
+    mapped_host_bytes: u64,
+    integrated: bool,
+    available_host_bytes: Option<u64>,
+    options: &LoadOptions,
+) -> u64 {
+    let base_cache = options.embedding_cache_bytes(true, integrated);
+    if !cfg!(target_os = "linux")
+        || weight_bytes == 0
+        || integrated
+        || options.embedding_table_storage.unwrap_or_default() != crate::engram::Storage::Disk
+        || options.embedding_table_cache_bytes.is_some()
+        || options.memory_limit.is_some()
+    {
+        return base_cache;
+    }
+    let Some(available) = available_host_bytes else {
+        return base_cache;
+    };
+    let ceiling = weight_bytes.min(AUTO_DISK_ENGRAM_CACHE_MAX_BYTES);
+    if ceiling <= base_cache {
+        return base_cache;
+    }
+    let reserve = (available / 4).max(AUTO_DISK_ENGRAM_MIN_RESERVE_BYTES);
+    let prefix_cache_memory_bytes = options.prefix_cache.memory_bytes.unwrap_or(0);
+    let planned_prefetch_queue_bytes = if options.embedding_prefetch(base_cache) {
+        prefetch_queue_bytes
+    } else {
+        0
+    };
+    let Some(fixed_host_bytes) = resident_bytes
+        .checked_add(staging_bytes)
+        .and_then(|bytes| bytes.checked_add(mapped_host_bytes))
+        .and_then(|bytes| bytes.checked_add(planned_prefetch_queue_bytes))
+        .and_then(|bytes| bytes.checked_add(prefix_cache_memory_bytes))
+        .and_then(|bytes| bytes.checked_add(reserve))
+    else {
+        return base_cache;
+    };
+    let surplus = available.saturating_sub(fixed_host_bytes);
+    let target = (surplus / 2) & !(AUTO_DISK_ENGRAM_CACHE_STEP_BYTES - 1);
+    target.clamp(base_cache, ceiling)
+}
+
 /// Compute total host memory required by Engram embedding tables on one host under `options`,
 /// optionally promoting default disk tables to shared mapped host RAM when `available_host_bytes`
-/// holds the unique weight, scale, staging, and mapped-host allocations with reserve headroom.
+/// holds the unique weight, scale, staging, and mapped-host allocations with reserve headroom,
+/// and scaling the default disk row cache from remaining free host RAM when weights stay on disk.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_engram_host_memory_for_host(
     has_tables: bool,
@@ -1086,7 +1157,16 @@ pub(super) fn plan_engram_host_memory_for_host(
     let cache_bytes = if auto_mapped_weights {
         0
     } else {
-        options.embedding_cache_bytes(true, integrated)
+        auto_disk_engram_cache_bytes(
+            weight_bytes,
+            resident_bytes,
+            staging_bytes,
+            prefetch_queue_bytes,
+            mapped_host_bytes,
+            integrated,
+            available_host_bytes,
+            options,
+        )
     };
     let prefetch_enabled = if auto_mapped_weights {
         false
@@ -5126,7 +5206,10 @@ SwapTotal:              0 kB
         );
 
         // 64 GiB prefix-cache memory on a 256 GiB host exceeds budget with auto-mapped Engram
-        // (183 + 6 + 0.125 + 64 + 32 = 285.125 GiB > 256 GiB), so Engram stays on disk.
+        // (183 + 6 + 0.125 + 64 + 32 = 285.125 GiB > 256 GiB), so Engram stays on disk and
+        // automatically expands its default row cache from remaining free RAM above fixed
+        // reservations (256 - (6 + 0.125 + 0.015625 + 64 + 64) = 121.859375 GiB -> half,
+        // quantized to 256 MiB = 60.75 GiB on Linux; 4 GiB fallback on non-Linux).
         let mut large_kv = LoadOptions::default();
         large_kv.prefix_cache.memory_bytes = Some(64 * gib);
         assert!(!should_auto_map_engram(
@@ -5139,7 +5222,16 @@ SwapTotal:              0 kB
         assert!(!disk_plan.auto_mapped_weights);
         assert_eq!(disk_plan.pending_mapped_weight_bytes, 0);
         assert!(disk_plan.resident_scales);
-        assert_eq!(disk_plan.cache_bytes, 4 * gib);
+        let expected_large_kv_cache = if cfg!(target_os = "linux") {
+            60 * gib + (768 << 20)
+        } else {
+            4 * gib
+        };
+        assert_eq!(disk_plan.cache_bytes, expected_large_kv_cache);
+        assert_eq!(
+            disk_plan.total_bytes,
+            scales + staging + expected_large_kv_cache + prefetch_q
+        );
 
         // The same 64 GiB prefix-cache memory fits cleanly alongside auto-mapped Engram on a
         // 384 GiB host (183 + 6 + 0.125 + 64 + 45 = 298.125 GiB <= 360 GiB).
@@ -5160,6 +5252,306 @@ SwapTotal:              0 kB
             host_384,
             &overflow_kv
         ));
+    }
+
+    #[test]
+    fn auto_disk_engram_cache_scales_with_free_host_ram_and_respects_overrides() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        let weights = 183 * gib;
+        let scales = 6 * gib;
+        let staging = 128 * mib;
+        let prefetch_q = 16 * mib;
+        let defaults = LoadOptions::default();
+
+        // Sub-216 GiB discrete Linux hosts keep Engram on disk and scale the default row cache
+        // monotonically from 4 GiB up to 64 GiB in 256 MiB steps while preserving >= 32 GiB (or
+        // 25% of free RAM) headroom plus half the surplus.
+        let cases = [
+            (32 * gib, 4 * gib),
+            (64 * gib, 12 * gib + 768 * mib),
+            (96 * gib, 28 * gib + 768 * mib),
+            (128 * gib, 44 * gib + 768 * mib),
+            (192 * gib, 64 * gib),
+        ];
+        let mut prev_cache = 0u64;
+        for (avail, expected_linux) in cases {
+            let plan = plan_engram_host_memory_for_host(
+                true,
+                true,
+                weights,
+                scales,
+                staging,
+                prefetch_q,
+                0,
+                false,
+                Some(avail),
+                &defaults,
+            )
+            .unwrap();
+            assert!(!plan.auto_mapped_weights, "avail={avail}");
+            assert_eq!(plan.pending_mapped_weight_bytes, 0);
+            assert!(plan.resident_scales);
+            assert!(plan.prefetch_enabled);
+            let expected = if cfg!(target_os = "linux") {
+                expected_linux
+            } else {
+                4 * gib
+            };
+            assert_eq!(plan.cache_bytes, expected, "avail={avail}");
+            assert_eq!(plan.cache_bytes % (256 * mib), 0);
+            assert!(plan.cache_bytes >= prev_cache);
+            prev_cache = plan.cache_bytes;
+            assert_eq!(
+                plan.total_bytes,
+                scales + staging + plan.cache_bytes + prefetch_q
+            );
+        }
+
+        // Explicit `--embedding-table-storage disk` (with cache size unset) also scales on
+        // ample hosts, while `--embedding-table-storage ram` keeps cache_bytes == 0.
+        let explicit_disk = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Disk),
+            ..Default::default()
+        };
+        let disk_on_256 = plan_engram_host_memory_for_host(
+            true,
+            true,
+            weights,
+            scales,
+            staging,
+            prefetch_q,
+            0,
+            false,
+            Some(256 * gib),
+            &explicit_disk,
+        )
+        .unwrap();
+        assert!(!disk_on_256.auto_mapped_weights);
+        assert_eq!(
+            disk_on_256.cache_bytes,
+            if cfg!(target_os = "linux") {
+                64 * gib
+            } else {
+                4 * gib
+            }
+        );
+
+        let explicit_ram = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Ram),
+            ..Default::default()
+        };
+        let ram_plan = plan_engram_host_memory_for_host(
+            true,
+            true,
+            weights,
+            scales,
+            staging,
+            prefetch_q,
+            0,
+            false,
+            Some(256 * gib),
+            &explicit_ram,
+        )
+        .unwrap();
+        assert_eq!(ram_plan.cache_bytes, 0);
+        assert!(!ram_plan.prefetch_enabled);
+
+        // Explicit `--embedding-table-cache-size` is always honored verbatim (including 0,
+        // below-default, and above the 64 GiB auto cap).
+        for explicit_bytes in [0u64, 2 * gib, 8 * gib, 96 * gib] {
+            let opts = LoadOptions {
+                embedding_table_cache_bytes: Some(explicit_bytes),
+                ..Default::default()
+            };
+            let plan = plan_engram_host_memory_for_host(
+                true,
+                true,
+                weights,
+                scales,
+                staging,
+                prefetch_q,
+                0,
+                false,
+                Some(192 * gib),
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(plan.cache_bytes, explicit_bytes);
+            assert_eq!(plan.prefetch_enabled, explicit_bytes != 0);
+        }
+
+        // Tight `--prefix-cache-memory` leaves zero surplus and falls back cleanly to 4 GiB.
+        let mut huge_kv = LoadOptions::default();
+        huge_kv.prefix_cache.memory_bytes = Some(192 * gib);
+        let huge_kv_plan = plan_engram_host_memory_for_host(
+            true,
+            true,
+            weights,
+            scales,
+            staging,
+            prefetch_q,
+            0,
+            false,
+            Some(256 * gib),
+            &huge_kv,
+        )
+        .unwrap();
+        assert!(!huge_kv_plan.auto_mapped_weights);
+        assert_eq!(huge_kv_plan.cache_bytes, 4 * gib);
+
+        // `--memory-limit`, integrated GPUs, and unknown (`None`) host RAM preserve baselines.
+        let mem_limited = LoadOptions {
+            memory_limit: Some(MemoryLimit::Bytes(128 * gib)),
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_engram_host_memory_for_host(
+                true,
+                true,
+                weights,
+                scales,
+                staging,
+                prefetch_q,
+                0,
+                false,
+                Some(192 * gib),
+                &mem_limited,
+            )
+            .unwrap()
+            .cache_bytes,
+            4 * gib
+        );
+        assert_eq!(
+            plan_engram_host_memory_for_host(
+                true,
+                true,
+                weights,
+                scales,
+                staging,
+                prefetch_q,
+                0,
+                true,
+                Some(192 * gib),
+                &defaults,
+            )
+            .unwrap()
+            .cache_bytes,
+            gib
+        );
+        assert_eq!(
+            plan_engram_host_memory_for_host(
+                true,
+                true,
+                weights,
+                scales,
+                staging,
+                prefetch_q,
+                0,
+                false,
+                None,
+                &defaults,
+            )
+            .unwrap()
+            .cache_bytes,
+            4 * gib
+        );
+
+        // Smaller weight tables clamp the auto cache ceiling at `weight_bytes` (never below the
+        // 4 GiB discrete floor).
+        assert_eq!(
+            auto_disk_engram_cache_bytes(
+                10 * gib,
+                scales,
+                staging,
+                prefetch_q,
+                0,
+                false,
+                Some(192 * gib),
+                &explicit_disk,
+            ),
+            if cfg!(target_os = "linux") {
+                10 * gib
+            } else {
+                4 * gib
+            }
+        );
+        assert_eq!(
+            auto_disk_engram_cache_bytes(
+                2 * gib,
+                0,
+                staging,
+                prefetch_q,
+                0,
+                false,
+                Some(192 * gib),
+                &explicit_disk,
+            ),
+            4 * gib
+        );
+
+        // Overflowing prefix-cache memory or mapped host bytes fail safe to the 4 GiB baseline.
+        let mut overflow_kv = LoadOptions::default();
+        overflow_kv.prefix_cache.memory_bytes = Some(u64::MAX);
+        assert_eq!(
+            auto_disk_engram_cache_bytes(
+                weights,
+                scales,
+                staging,
+                prefetch_q,
+                0,
+                false,
+                Some(192 * gib),
+                &overflow_kv,
+            ),
+            4 * gib
+        );
+        assert_eq!(
+            auto_disk_engram_cache_bytes(
+                weights,
+                scales,
+                staging,
+                prefetch_q,
+                u64::MAX,
+                false,
+                Some(192 * gib),
+                &defaults,
+            ),
+            4 * gib
+        );
+
+        // Disabling prefetch stops subtracting `prefetch_queue_bytes` from surplus.
+        let no_prefetch = LoadOptions {
+            no_embedding_table_prefetch: true,
+            ..Default::default()
+        };
+        let with_pf = auto_disk_engram_cache_bytes(
+            weights,
+            scales,
+            0,
+            512 * mib,
+            0,
+            false,
+            Some(64 * gib),
+            &defaults,
+        );
+        let without_pf = auto_disk_engram_cache_bytes(
+            weights,
+            scales,
+            0,
+            512 * mib,
+            0,
+            false,
+            Some(64 * gib),
+            &no_prefetch,
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(with_pf, 12 * gib + 768 * mib);
+            assert_eq!(without_pf, 13 * gib);
+        } else {
+            assert_eq!(with_pf, 4 * gib);
+            assert_eq!(without_pf, 4 * gib);
+        }
     }
 
     #[test]
