@@ -2270,6 +2270,27 @@ impl RequestScheduler {
             .filter(|request| request.handle == handle)
             .ok_or_else(|| "stale or retired request handle".into())
     }
+    /// Accumulates remaining in-flight advance ceilings per slot across all
+    /// active submissions in `O(|remaining lanes|)`.
+    pub(super) fn pending_by_slot_ceilings(&self) -> [u64; REQUEST_LANES] {
+        let mut pending_by_slot = [0u64; REQUEST_LANES];
+        for sub in self.submissions.values() {
+            for sub_lane in &sub.lanes {
+                let slot = sub_lane.request.slot as usize;
+                if self
+                    .slots
+                    .get(slot)
+                    .and_then(|s| s.request.as_ref())
+                    .is_some_and(|r| r.handle == sub_lane.request)
+                {
+                    pending_by_slot[slot] = pending_by_slot[slot]
+                        .saturating_add(sub.lane_advance_ceiling(sub_lane) as u64);
+                }
+            }
+        }
+        pending_by_slot
+    }
+
     fn request_mut(&mut self, handle: RequestHandle) -> Result<&mut LiveRequest> {
         let request = self
             .slots
@@ -4580,6 +4601,10 @@ impl RequestScheduler {
             let slot_idx = lane.request.slot as usize;
             let request = self.slots[slot_idx].request.as_mut().unwrap();
             debug_assert_eq!(request.handle, lane.request);
+            request.epoch = request
+                .epoch
+                .checked_add(1)
+                .ok_or("request epoch exhausted")?;
             request.pending -= 1;
             if matches!(kind, GraphKind::Speculative)
                 && record.status != 3
@@ -4757,31 +4782,17 @@ impl RequestScheduler {
         } else {
             // Accumulate remaining in-flight advance ceilings per slot in O(|remaining lanes|)
             // instead of scanning every remaining submission per completed lane (O(N^2)).
-            let mut pending_by_slot = [0u64; REQUEST_LANES];
-            for sub in self.submissions.values() {
-                for sub_lane in &sub.lanes {
-                    let slot = sub_lane.request.slot as usize;
-                    if self.slots[slot]
-                        .request
-                        .as_ref()
-                        .is_some_and(|r| r.handle == sub_lane.request)
-                    {
-                        pending_by_slot[slot] = pending_by_slot[slot]
-                            .saturating_add(sub.lane_advance_ceiling(sub_lane) as u64);
-                    }
-                }
-            }
+            let pending_by_slot = self.pending_by_slot_ceilings();
             for lane in &step.lanes {
                 let slot = lane.request.slot as usize;
+                #[cfg(debug_assertions)]
                 if self.request(lane.request).is_ok() {
-                    #[cfg(debug_assertions)]
-                    if step.lanes.len() <= 64 {
-                        debug_assert_eq!(
-                            pending_by_slot[slot],
-                            self.pending_token_ceiling(lane.request) as u64
-                        );
-                    }
-                    let request = self.slots[slot].request.as_mut().unwrap();
+                    debug_assert_eq!(
+                        pending_by_slot[slot],
+                        self.pending_token_ceiling(lane.request) as u64
+                    );
+                }
+                if let Ok(request) = self.request_mut(lane.request) {
                     request.scheduled_consumed =
                         request.consumed_tokens.saturating_add(pending_by_slot[slot]);
                 }
@@ -6656,6 +6667,346 @@ mod prefix_history_cache_tests {
                 stats.total_bytes,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod complete_epoch_and_pending_tests {
+    use super::*;
+    use crate::execution::{CompletionRecord, ExecutionTiming, GraphDescriptor, GraphKind, SamplingMode};
+
+    fn make_graph(
+        name: &str,
+        kind: GraphKind,
+        batch: usize,
+        drafts: usize,
+        width: usize,
+    ) -> GraphDescriptor {
+        GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: drafts,
+            draft_tokens: drafts,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        }
+    }
+
+    fn build_decode_scheduler(slots: usize, batch: usize) -> RequestScheduler {
+        let caps = SchedulerCapabilities {
+            completion_token_capacity: 6,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        };
+        let mut s = RequestScheduler::new(
+            [88; 32],
+            SchedulerLimits {
+                max_active: slots,
+                request_slots: slots,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 512,
+                pages: 4096,
+                snapshots: 64,
+            },
+            caps,
+        )
+        .unwrap();
+        s.graph_durations(&[
+            make_graph("init", GraphKind::Init, 1, 0, 1),
+            make_graph("pref512", GraphKind::Prefill, 1, 0, 512),
+            make_graph("dec", GraphKind::Decode, batch, 0, 1),
+        ])
+        .unwrap();
+        s.prefill_graphs(&[512]).unwrap();
+        let dec_step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Decode,
+            batch_capacity: batch,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        };
+        let pref_step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: 512,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        };
+        s.costs.set_measured(&dec_step, 500_000);
+        s.costs.set_measured(&pref_step, 100_000);
+        s
+    }
+
+    fn make_decode_records(
+        sched: &RequestScheduler,
+        plan: &ScheduledPlan,
+        fence: u64,
+        tok: i64,
+    ) -> Vec<CompletionRecord> {
+        let mut recs = vec![CompletionRecord::default(); sched.limits.request_capacity()];
+        for lane in &plan.lanes {
+            let slot = lane.request.slot as usize;
+            let (consumed, generated) = match sched.request(lane.request) {
+                Ok(r) => (r.consumed_tokens as i64 + 1, r.generated_tokens as i64 + 1),
+                Err(_) => (65, 2),
+            };
+            recs[slot] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: consumed,
+                generated_tokens: generated,
+                token_id: tok,
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+        }
+        recs
+    }
+
+    #[test]
+    fn complete_inner_bumps_epoch_and_rejects_stale_plan_in_both_pipeline_depths() {
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(450_000);
+
+        // Depth 1 (submissions empty after completing fence 1): plan created before completion
+        // must be rejected as stale after completion, and epoch must advance by +2.
+        let mut s_non_pipe = build_decode_scheduler(16, 8);
+        let h1 = s_non_pipe.admit(tests::spec(64, 128)).unwrap();
+        {
+            let r = s_non_pipe.request_mut(h1).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+        }
+        let plan1 = s_non_pipe.plan().unwrap();
+        assert_eq!(plan1.kind, GraphKind::Decode);
+        s_non_pipe.commit(&plan1, Fence(1)).unwrap();
+        let stale_non_pipe = s_non_pipe.plan().unwrap();
+        let epoch_before_non_pipe = s_non_pipe.request(h1).unwrap().epoch;
+        let recs1 = make_decode_records(&s_non_pipe, &plan1, 1, 77);
+        s_non_pipe.complete(Fence(1), &recs1, timing).unwrap();
+        assert!(s_non_pipe.submissions.is_empty());
+        let epoch_delta_non_pipe = s_non_pipe.request(h1).unwrap().epoch - epoch_before_non_pipe;
+        // 4 bumps: per-lane completion update, scheduled_consumed reconciliation,
+        // checkpoint-capture cleanup, and post-step page-reservation refill.
+        assert_eq!(epoch_delta_non_pipe, 4);
+        let err = s_non_pipe
+            .commit(&stale_non_pipe, Fence(2))
+            .expect_err("plan built before non-pipelined completion must be rejected as stale");
+        assert!(
+            err.to_string().contains("stale request state"),
+            "unexpected error: {err}"
+        );
+
+        // Depth 2 (another submission remains in flight when fence 1 completes):
+        // plan for `h_a` built before fence 1 completes must likewise be rejected as stale
+        // and advance `h_a`'s epoch by the exact same delta (+4) as the non-pipelined path.
+        // Using `batch = 1` lets a second higher-urgency decode request `h_b` occupy fence 2
+        // without touching `h_a`'s epoch.
+        let mut s_pipe = build_decode_scheduler(16, 1);
+        let h_a = s_pipe.admit(tests::spec(64, 128)).unwrap();
+        {
+            let r = s_pipe.request_mut(h_a).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+        }
+        let plan_a1 = s_pipe.plan().unwrap();
+        assert_eq!(plan_a1.kind, GraphKind::Decode);
+        s_pipe.commit(&plan_a1, Fence(1)).unwrap();
+
+        // Plan `stale_pipe` for `h_a` BEFORE admitting/submitting `h_b` or completing fence 1.
+        let stale_pipe = s_pipe.plan().unwrap();
+        assert_eq!(stale_pipe.lanes.len(), 1);
+        assert_eq!(stale_pipe.lanes[0].request, h_a);
+
+        // Admit a separate decode request `h_b` with fewer remaining output tokens (higher
+        // priority in batch=1 decode) and commit it at fence 2 so `submissions` remains
+        // non-empty when fence 1 completes without modifying `h_a`'s epoch.
+        let h_b = s_pipe.admit(tests::spec(64, 8)).unwrap();
+        {
+            let r = s_pipe.request_mut(h_b).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+        }
+        let plan_b = s_pipe.plan().unwrap();
+        assert_eq!(plan_b.kind, GraphKind::Decode);
+        assert_eq!(plan_b.lanes.len(), 1);
+        assert_eq!(
+            plan_b.lanes[0].request, h_b,
+            "expected disjoint second submission on h_b, got {:?}",
+            plan_b.lanes
+        );
+        s_pipe.commit(&plan_b, Fence(2)).unwrap();
+        assert_eq!(s_pipe.submissions.len(), 2);
+
+        let epoch_before_pipe = s_pipe.request(h_a).unwrap().epoch;
+        assert_eq!(stale_pipe.epochs[0], epoch_before_pipe);
+
+        let recs_a1 = make_decode_records(&s_pipe, &plan_a1, 1, 78);
+        s_pipe.complete(Fence(1), &recs_a1, timing).unwrap();
+        assert_eq!(
+            s_pipe.submissions.len(),
+            1,
+            "fence 2 must still be in flight so complete_inner took the pipelined branch"
+        );
+        let epoch_delta_pipe = s_pipe.request(h_a).unwrap().epoch - epoch_before_pipe;
+        assert_eq!(
+            epoch_delta_pipe, epoch_delta_non_pipe,
+            "epoch increment must not depend on pipeline depth"
+        );
+
+        let err = s_pipe
+            .commit(&stale_pipe, Fence(3))
+            .expect_err("plan built before pipelined completion must be rejected as stale");
+        assert!(
+            err.to_string().contains("stale request state"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn wide_128_lane_pipelined_complete_verifies_pending_by_slot_ceilings_unbounded() {
+        let slots = 256;
+        let active = 128;
+        let mut s = build_decode_scheduler(slots, active);
+        let mut handles = Vec::with_capacity(active);
+        for _ in 0..active {
+            let h = s.admit(tests::spec(64, 128)).unwrap();
+            let r = s.request_mut(h).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+            handles.push(h);
+        }
+        let plan1 = s.plan().unwrap();
+        assert_eq!(plan1.lanes.len(), active);
+        s.commit(&plan1, Fence(1)).unwrap();
+        let plan2 = s.plan().unwrap();
+        assert_eq!(plan2.lanes.len(), active);
+        s.commit(&plan2, Fence(2)).unwrap();
+        assert_eq!(s.submissions.len(), 2);
+
+        // Cancel a mid-flight lane to test mixed live + cancelled slot accounting above 64 lanes.
+        let cancelled = handles[73];
+        s.cancel(cancelled).unwrap();
+
+        let ceilings_before = s.pending_by_slot_ceilings();
+        for &h in &handles {
+            let expected = if h == cancelled {
+                0
+            } else {
+                s.pending_token_ceiling(h) as u64
+            };
+            assert_eq!(ceilings_before[h.slot as usize], expected);
+        }
+
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(450_000);
+        let recs1 = make_decode_records(&s, &plan1, 1, 91);
+        // Exercises the unbounded debug_assert_eq! in complete_inner for all 128 lanes (> 64).
+        let gen1 = s.complete(Fence(1), &recs1, timing).unwrap();
+        assert_eq!(gen1.len(), active - 1);
+        assert_eq!(s.submissions.len(), 1);
+
+        let ceilings_after = s.pending_by_slot_ceilings();
+        for &h in &handles {
+            if h == cancelled {
+                assert_eq!(ceilings_after[h.slot as usize], 0);
+            } else {
+                assert_eq!(
+                    ceilings_after[h.slot as usize],
+                    s.pending_token_ceiling(h) as u64
+                );
+                let r = s.request(h).unwrap();
+                assert_eq!(r.scheduled_consumed, r.consumed_tokens + 1);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark comparing shipped pending_by_slot_ceilings vs pending_token_ceiling at C512"]
+    fn bench_shipped_pending_by_slot_ceilings_c512() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let active = REQUEST_LANES;
+        let mut s = build_decode_scheduler(active, active);
+        let mut handles = Vec::with_capacity(active);
+        for _ in 0..active {
+            let h = s.admit(tests::spec(64, 128)).unwrap();
+            let r = s.request_mut(h).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+            handles.push(h);
+        }
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.lanes.len(), active);
+        s.commit(&plan, Fence(1)).unwrap();
+
+        let iters = 2_000usize;
+        let mut base_us = Vec::with_capacity(3);
+        let mut opt_us = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let mut sum_base = 0u64;
+            for _ in 0..iters {
+                for &h in black_box(&handles) {
+                    sum_base = sum_base.wrapping_add(s.pending_token_ceiling(h) as u64);
+                }
+            }
+            black_box(sum_base);
+            base_us.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+            let t1 = Instant::now();
+            let mut sum_opt = 0u64;
+            for _ in 0..iters {
+                let pending = s.pending_by_slot_ceilings();
+                for &h in black_box(&handles) {
+                    sum_opt = sum_opt.wrapping_add(pending[h.slot as usize]);
+                }
+            }
+            black_box(sum_opt);
+            assert_eq!(sum_base, sum_opt);
+            opt_us.push(t1.elapsed().as_secs_f64() * 1e6 / iters as f64);
+        }
+        base_us.sort_by(f64::total_cmp);
+        opt_us.sort_by(f64::total_cmp);
+        eprintln!(
+            "AB shipped_pending_by_slot_ceilings_c512: base={:.3}us opt={:.3}us speedup={:.2}x (base_runs={base_us:.3?} opt_runs={opt_us:.3?})",
+            base_us[1],
+            opt_us[1],
+            base_us[1] / opt_us[1]
+        );
     }
 }
 
