@@ -4311,6 +4311,119 @@ impl<T> std::ops::Deref for CachePadded<T> {
     }
 }
 
+/// Consecutive eligible low-occupancy Decode-only Wide waves required before
+/// initiating a mid-wave `Wide -> Narrow` downshift (absorbs brief dips while
+/// entering Narrow within < 1 s of tail entry).
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub const WIDE_DOWNSHIFT_HYSTERESIS_WAVES: usize = 8;
+
+/// Minimum Wide waves after any `Narrow -> Wide` transition before mid-wave
+/// downshift may begin accumulating hysteresis (prevents mode ping-pong).
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub const WIDE_DOWNSHIFT_COOLDOWN_WAVES: usize = 16;
+
+/// Maximum fleet-wide active context tokens (prompt plus generated) permitted for
+/// a mid-wave `Wide -> Narrow` downshift when no shared `HostStore` is attached and
+/// Narrow tensor-parallel execution must re-prefill the active contexts. Bounds the
+/// one-time re-prefill latency while covering low-concurrency long-context tails.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub const WIDE_DOWNSHIFT_MAX_REPREFILL_TOKENS: usize = 512_000;
+
+/// Minimum maximum-remaining output tokens across active Wide lanes required
+/// to amortize a mid-wave `Wide -> Narrow` downshift.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub const WIDE_DOWNSHIFT_MIN_REMAINING_TOKENS: usize = 16;
+
+/// Policy parameters governing sustained low-occupancy mid-wave `Wide -> Narrow`
+/// downshift on dual-catalog DP-EP deployments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub struct WideDownshiftConfig {
+    /// Consecutive eligible low-occupancy Wide waves required (`0` disables mid-wave downshift).
+    pub hysteresis_waves: usize,
+    /// Minimum Wide waves after entering Wide before hysteresis may accumulate.
+    pub cooldown_waves: usize,
+    /// Maximum fleet active context tokens when `shared_host_store == false`.
+    pub max_reprefill_tokens: usize,
+    /// Minimum remaining output tokens on at least one active lane.
+    pub min_remaining_tokens: usize,
+    /// True when a shared multi-rank `HostStore` is attached so Narrow re-admission
+    /// restores KV in parallel instead of re-prefilling from scratch.
+    pub shared_host_store: bool,
+}
+
+impl Default for WideDownshiftConfig {
+    fn default() -> Self {
+        Self::for_dual_catalog(false)
+    }
+}
+
+impl WideDownshiftConfig {
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub const fn for_dual_catalog(shared_host_store: bool) -> Self {
+        Self {
+            hysteresis_waves: WIDE_DOWNSHIFT_HYSTERESIS_WAVES,
+            cooldown_waves: WIDE_DOWNSHIFT_COOLDOWN_WAVES,
+            max_reprefill_tokens: WIDE_DOWNSHIFT_MAX_REPREFILL_TOKENS,
+            min_remaining_tokens: WIDE_DOWNSHIFT_MIN_REMAINING_TOKENS,
+            shared_host_store,
+        }
+    }
+
+    /// Maximum fleet-wide active Wide lanes eligible for mid-wave `Wide -> Narrow`
+    /// downshift under this configuration (`<= narrow_lanes`, leaving headroom
+    /// for late arrivals without immediate re-escalation).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub const fn max_active_lanes(&self, narrow_lanes: usize) -> usize {
+        if narrow_lanes == 0 {
+            return 0;
+        }
+        let target = if self.shared_host_store {
+            narrow_lanes.saturating_mul(3) / 4
+        } else {
+            narrow_lanes / 2
+        };
+        if target == 0 {
+            1
+        } else if target > narrow_lanes {
+            narrow_lanes
+        } else {
+            target
+        }
+    }
+}
+
+/// Per-rank Wide-mode occupancy and safety snapshot reported into
+/// [`DpEpCoordinator::agree_wave_with_downshift`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub struct WideDownshiftRankStatus {
+    /// True when this rank has zero active, parked, pending, in-flight store, or
+    /// rank-local maintenance work (controls immediate idle `ReturnToNarrow`).
+    pub rank_idle: bool,
+    /// Number of active live Wide slots currently resident on this rank.
+    pub active_slots: usize,
+    /// Sum of `live.tokens().len()` across this rank's active live Wide slots.
+    pub active_context_tokens: usize,
+    /// Maximum remaining decode tokens across this rank's active live Wide slots.
+    pub max_remaining_tokens: usize,
+    /// True iff every active slot on this rank is settled in `Decode` phase with
+    /// zero parked/pending/store/vision/grammar-park blockers and exact shadow-replayable
+    /// stop/reasoning state.
+    pub eligible: bool,
+}
+
+/// World-agreed Wide wave outcome returned by [`DpEpCoordinator::agree_wave_with_downshift`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) struct DpEpWaveOutcome {
+    pub wake_epoch: u64,
+    pub decision: DpEpWaveDecision,
+    /// True iff `decision == DpEpWaveDecision::ReturnToNarrow` was triggered mid-wave
+    /// with live active Wide slots requiring lockstep park + shadow-replica handoff.
+    pub live_downshift: bool,
+}
+
 struct CoordState {
     aborted: Option<Error>,
     condvar_sleepers: usize,
@@ -4325,8 +4438,11 @@ struct CoordState {
     wave_arrived: usize,
     wave_proposals: Vec<Option<DpEpRankProposal>>,
     wave_proposals_scratch: Vec<DpEpRankProposal>,
-    wave_rank_idle: Vec<bool>,
-    wave_decision: Option<(u64, DpEpWaveDecision)>,
+    wave_downshift_status: Vec<WideDownshiftRankStatus>,
+    wave_outcome: Option<DpEpWaveOutcome>,
+    wide_downshift_config: WideDownshiftConfig,
+    wide_downshift_streak: usize,
+    wide_downshift_cooldown: usize,
     narrow_generation: u64,
     narrow_arrived: usize,
     narrow_statuses: Vec<Option<NarrowRankStatus>>,
@@ -4400,8 +4516,11 @@ impl DpEpCoordinator {
                 wave_arrived: 0,
                 wave_proposals: vec![None; w],
                 wave_proposals_scratch: Vec::with_capacity(w),
-                wave_rank_idle: vec![false; w],
-                wave_decision: None,
+                wave_downshift_status: vec![WideDownshiftRankStatus::default(); w],
+                wave_outcome: None,
+                wide_downshift_config: WideDownshiftConfig::default(),
+                wide_downshift_streak: 0,
+                wide_downshift_cooldown: 0,
                 narrow_generation: 0,
                 narrow_arrived: 0,
                 narrow_statuses: vec![None; w],
@@ -4552,6 +4671,18 @@ impl DpEpCoordinator {
 
     pub fn mode(&self) -> ExecutionMode {
         ExecutionMode::from_u8(self.mode.load(Ordering::Acquire))
+    }
+
+    /// Updates the mid-wave `Wide -> Narrow` downshift hysteresis/cooldown policy
+    /// (e.g. enabling shared-`HostStore` thresholds once startup wires the store).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn set_wide_downshift_config(&self, config: WideDownshiftConfig) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.wide_downshift_config = config;
+        state.wide_downshift_streak = 0;
+        if state.wide_downshift_cooldown > config.cooldown_waves {
+            state.wide_downshift_cooldown = config.cooldown_waves;
+        }
     }
 
     pub fn any_waiting_at_wave(&self) -> bool {
@@ -4712,6 +4843,7 @@ impl DpEpCoordinator {
     /// re-entering [`ExecutionMode::Narrow`] at a clean idle boundary when every rank has
     /// zero active/parked/pending requests and `can_reenter_narrow` confirms fleet ingress
     /// fits within `dp_ep_narrow_max_fleet_concurrency`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn agree_wave_with_reentry(
         &self,
         rank: usize,
@@ -4720,6 +4852,33 @@ impl DpEpCoordinator {
         stop: &AtomicBool,
         can_reenter_narrow: impl FnOnce() -> bool,
     ) -> Result<(u64, DpEpWaveDecision)> {
+        let outcome = self.agree_wave_with_downshift(
+            rank,
+            proposal,
+            WideDownshiftRankStatus {
+                rank_idle,
+                ..Default::default()
+            },
+            stop,
+            can_reenter_narrow,
+            |_, _| false,
+        )?;
+        Ok((outcome.wake_epoch, outcome.decision))
+    }
+
+    /// Exchanges Wide-mode collective wave proposals across all `W` ranks, supporting
+    /// both clean idle `ReturnToNarrow` (`live_downshift == false`) and sustained
+    /// low-occupancy mid-wave `Wide -> Narrow` downshift (`live_downshift == true`).
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn agree_wave_with_downshift(
+        &self,
+        rank: usize,
+        proposal: DpEpRankProposal,
+        status: WideDownshiftRankStatus,
+        stop: &AtomicBool,
+        can_reenter_narrow: impl FnOnce() -> bool,
+        can_downshift_narrow: impl FnOnce(usize, usize) -> bool,
+    ) -> Result<DpEpWaveOutcome> {
         if rank >= self.catalog.world_size {
             return Err("DP-EP rank index out of range".into());
         }
@@ -4732,7 +4891,7 @@ impl DpEpCoordinator {
         }
         let generation = state.wave_generation;
         state.wave_proposals[rank] = Some(proposal);
-        state.wave_rank_idle[rank] = rank_idle;
+        state.wave_downshift_status[rank] = status;
         state.wave_arrived += 1;
         if state.wave_arrived == self.catalog.world_size {
             let mut proposals = std::mem::take(&mut state.wave_proposals_scratch);
@@ -4740,27 +4899,45 @@ impl DpEpCoordinator {
             for slot in &mut state.wave_proposals {
                 proposals.push(slot.take().unwrap());
             }
-            let all_idle = state.wave_rank_idle.iter().all(|&idle| idle);
-            state.wave_rank_idle.fill(false);
+            let mut all_idle = true;
+            let mut all_eligible = true;
+            let mut fleet_active = 0usize;
+            let mut fleet_context_tokens = 0usize;
+            let mut fleet_max_remaining = 0usize;
+            for rank_status in &state.wave_downshift_status {
+                all_idle &= rank_status.rank_idle;
+                all_eligible &= rank_status.eligible;
+                fleet_active = fleet_active.saturating_add(rank_status.active_slots);
+                fleet_context_tokens =
+                    fleet_context_tokens.saturating_add(rank_status.active_context_tokens);
+                fleet_max_remaining = fleet_max_remaining.max(rank_status.max_remaining_tokens);
+            }
+            state
+                .wave_downshift_status
+                .fill(WideDownshiftRankStatus::default());
             let stopped = stop.load(Ordering::Acquire);
             let mut decision = decide_dp_ep_wave(&self.catalog, &proposals, stopped);
             proposals.clear();
             state.wave_proposals_scratch = proposals;
-            state.last_wave_homogeneous = matches!(
-                decision,
-                DpEpWaveDecision::Homogeneous { .. } | DpEpWaveDecision::SplitSpeculative { .. }
-            );
-            state.hetero_split_prefill_floor_ns = match &decision {
-                DpEpWaveDecision::HeteroSplit { actions, .. } => {
-                    compute_hetero_split_prefill_floor_ns(&state.graph_durations, actions)
-                }
-                _ => 0,
+            let mut live_downshift = false;
+            let abort_on_callback_panic = |state: &mut CoordState, msg: &str| {
+                let err = crate::Error::execution(crate::ExecutionError::Worker, msg);
+                state.aborted.get_or_insert(err);
+                self.aborted.store(true, Ordering::Release);
+                state.wave_arrived = 0;
+                state.wave_outcome = None;
+                state.wave_generation = generation.wrapping_add(1);
+                self.wave_gen_atomic
+                    .store(state.wave_generation, Ordering::Release);
+                self.notify_sleepers(state);
             };
             if !stopped
                 && decision == DpEpWaveDecision::Idle
                 && self.catalog.is_dual_catalog()
                 && all_idle
             {
+                state.wide_downshift_streak = 0;
+                state.wide_downshift_cooldown = 0;
                 let reenter =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(can_reenter_narrow));
                 match reenter {
@@ -4771,31 +4948,90 @@ impl DpEpCoordinator {
                     }
                     Ok(false) => {}
                     Err(payload) => {
-                        let err = crate::Error::execution(
-                            crate::ExecutionError::Worker,
+                        abort_on_callback_panic(
+                            &mut state,
                             "DP-EP coordinator Wide -> Narrow re-entry callback panicked",
                         );
-                        state.aborted.get_or_insert(err);
-                        self.aborted.store(true, Ordering::Release);
-                        state.wave_arrived = 0;
-                        state.wave_decision = None;
-                        state.wave_generation = generation.wrapping_add(1);
-                        self.wave_gen_atomic
-                            .store(state.wave_generation, Ordering::Release);
-                        self.notify_sleepers(&state);
                         drop(state);
                         std::panic::resume_unwind(payload);
                     }
                 }
+            } else if !stopped
+                && self.catalog.is_dual_catalog()
+                && !matches!(decision, DpEpWaveDecision::Stop)
+            {
+                let cfg = state.wide_downshift_config;
+                if state.wide_downshift_cooldown > 0 {
+                    state.wide_downshift_cooldown -= 1;
+                    state.wide_downshift_streak = 0;
+                } else if cfg.hysteresis_waves > 0 {
+                    let downshift_max =
+                        cfg.max_active_lanes(self.catalog.dp_ep_narrow_max_fleet_concurrency);
+                    let tokens_ok = cfg.shared_host_store
+                        || fleet_context_tokens <= cfg.max_reprefill_tokens;
+                    let eligible_wave = all_eligible
+                        && fleet_active >= 1
+                        && fleet_active <= downshift_max
+                        && tokens_ok
+                        && fleet_max_remaining >= cfg.min_remaining_tokens;
+                    if eligible_wave {
+                        state.wide_downshift_streak =
+                            state.wide_downshift_streak.saturating_add(1);
+                        if state.wide_downshift_streak >= cfg.hysteresis_waves {
+                            let allow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || can_downshift_narrow(fleet_active, downshift_max),
+                            ));
+                            match allow {
+                                Ok(true) => {
+                                    state.wide_downshift_streak = 0;
+                                    self.mode
+                                        .store(ExecutionMode::Narrow as u8, Ordering::Release);
+                                    decision = DpEpWaveDecision::ReturnToNarrow;
+                                    live_downshift = true;
+                                }
+                                Ok(false) => {
+                                    state.wide_downshift_streak = 0;
+                                }
+                                Err(payload) => {
+                                    abort_on_callback_panic(
+                                        &mut state,
+                                        "DP-EP coordinator Wide -> Narrow downshift callback panicked",
+                                    );
+                                    drop(state);
+                                    std::panic::resume_unwind(payload);
+                                }
+                            }
+                        }
+                    } else {
+                        state.wide_downshift_streak = 0;
+                    }
+                }
+            } else {
+                state.wide_downshift_streak = 0;
             }
+            state.last_wave_homogeneous = matches!(
+                decision,
+                DpEpWaveDecision::Homogeneous { .. } | DpEpWaveDecision::SplitSpeculative { .. }
+            );
+            state.hetero_split_prefill_floor_ns = match &decision {
+                DpEpWaveDecision::HeteroSplit { actions, .. } => {
+                    compute_hetero_split_prefill_floor_ns(&state.graph_durations, actions)
+                }
+                _ => 0,
+            };
             let epoch = state.wake_epoch;
-            state.wave_decision = Some((epoch, decision.clone()));
+            let outcome = DpEpWaveOutcome {
+                wake_epoch: epoch,
+                decision,
+                live_downshift,
+            };
+            state.wave_outcome = Some(outcome.clone());
             state.wave_arrived = 0;
             state.wave_generation = generation.wrapping_add(1);
             self.wave_gen_atomic
                 .store(state.wave_generation, Ordering::Release);
             self.notify_sleepers(&state);
-            return Ok((epoch, decision));
+            return Ok(outcome);
         }
         self.wave_waiters.fetch_add(1, Ordering::Relaxed);
         let state = self.wait_for_generation(state, &self.wave_gen_atomic, generation, |s| {
@@ -4804,7 +5040,7 @@ impl DpEpCoordinator {
         let result = if let Some(err) = &state.aborted {
             Err(err.clone())
         } else {
-            Ok(state.wave_decision.clone().unwrap())
+            Ok(state.wave_outcome.clone().unwrap())
         };
         drop(state);
         self.wave_waiters.fetch_sub(1, Ordering::Relaxed);
@@ -4990,6 +5226,8 @@ impl DpEpCoordinator {
                 }
             };
             if matches!(decision, NarrowCycleDecision::TransitionToWide { .. }) {
+                state.wide_downshift_streak = 0;
+                state.wide_downshift_cooldown = state.wide_downshift_config.cooldown_waves;
                 self.mode
                     .store(ExecutionMode::Wide as u8, Ordering::Release);
             }
@@ -5262,6 +5500,8 @@ impl DpEpCoordinator {
         state.prepare_arrived += 1;
         if state.prepare_arrived == self.catalog.world_size {
             if transition_to_wide {
+                state.wide_downshift_streak = 0;
+                state.wide_downshift_cooldown = state.wide_downshift_config.cooldown_waves;
                 self.mode
                     .store(ExecutionMode::Wide as u8, Ordering::Release);
             }
@@ -13974,5 +14214,254 @@ mod tests {
                 panic!("expected Hetero keeping span-bearing rank 1 on small_packed, got {other:?}")
             }
         }
+    }
+
+    #[test]
+    fn wide_to_narrow_downshift_enforces_hysteresis_cooldown_reprefill_cap_veto_and_panic_abort() {
+        let mut manifest = dp_ep_manifest();
+        manifest
+            .graphs
+            .push(graph("narrow-prefill256", GraphKind::Prefill, 1, 256, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-decode1", GraphKind::Decode, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-resume1", GraphKind::Resume, 1, 1, 0, 0));
+        manifest
+            .graphs
+            .push(graph("narrow-speculative1x1", GraphKind::Speculative, 1, 1, 1, 0));
+        let catalog = DpEpCatalog::from_manifest(
+            &manifest,
+            ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 4096,
+                dp_ep_narrow_max_fleet_concurrency: 32,
+            },
+        )
+        .unwrap();
+        let coord = Arc::new(DpEpCoordinator::new(catalog));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // Verify `max_active_lanes` sizing for both no-host-store (half) and shared-host-store (3/4).
+        assert_eq!(WideDownshiftConfig::for_dual_catalog(false).max_active_lanes(32), 16);
+        assert_eq!(WideDownshiftConfig::for_dual_catalog(true).max_active_lanes(32), 24);
+        assert_eq!(WideDownshiftConfig::for_dual_catalog(false).max_active_lanes(2), 1);
+        assert_eq!(WideDownshiftConfig::for_dual_catalog(false).max_active_lanes(0), 0);
+
+        coord.set_wide_downshift_config(WideDownshiftConfig {
+            hysteresis_waves: 3,
+            cooldown_waves: 2,
+            max_reprefill_tokens: 100_000,
+            min_remaining_tokens: 16,
+            shared_host_store: false,
+        });
+
+        // Transition Narrow -> Wide arms the 2-wave cooldown.
+        let mut handles = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let s = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                c.agree_narrow_cycle(rank, NarrowRankStatus::default(), &s, |_, cancels, _, _, _| {
+                    NarrowCycleDecision::TransitionToWide { cancels }
+                })
+                .unwrap()
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(coord.mode(), ExecutionMode::Wide);
+
+        let run_wave = |statuses: [WideDownshiftRankStatus; 4], allow_downshift: bool| {
+            let mut hs = Vec::new();
+            for rank in 0..4 {
+                let c = coord.clone();
+                let s = stop.clone();
+                let st = statuses[rank];
+                hs.push(std::thread::spawn(move || {
+                    let mut p = DpEpRankProposal::default();
+                    if st.active_slots > 0 {
+                        p.decode = Some(DecodeProposal {
+                            graph_index: 10,
+                            lanes: st.active_slots,
+                        });
+                    }
+                    c.agree_wave_with_downshift(
+                        rank,
+                        p,
+                        st,
+                        &s,
+                        || false,
+                        move |active, max| allow_downshift && active <= max,
+                    )
+                    .unwrap()
+                }));
+            }
+            let out: Vec<DpEpWaveOutcome> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+            for item in &out[1..] {
+                assert_eq!(*item, out[0], "all ranks must receive identical wave outcome");
+            }
+            out.into_iter().next().unwrap()
+        };
+
+        let eligible_low = [
+            WideDownshiftRankStatus {
+                rank_idle: false,
+                active_slots: 2,
+                active_context_tokens: 20_000,
+                max_remaining_tokens: 64,
+                eligible: true,
+            },
+            WideDownshiftRankStatus {
+                rank_idle: true,
+                active_slots: 0,
+                active_context_tokens: 0,
+                max_remaining_tokens: 0,
+                eligible: true,
+            },
+            WideDownshiftRankStatus {
+                rank_idle: false,
+                active_slots: 2,
+                active_context_tokens: 20_000,
+                max_remaining_tokens: 48,
+                eligible: true,
+            },
+            WideDownshiftRankStatus {
+                rank_idle: true,
+                active_slots: 0,
+                active_context_tokens: 0,
+                max_remaining_tokens: 0,
+                eligible: true,
+            },
+        ];
+
+        // 1. Cooldown suppresses 2 eligible waves before hysteresis starts counting.
+        for _ in 0..2 {
+            let out = run_wave(eligible_low, true);
+            assert!(!out.live_downshift);
+            assert_eq!(coord.mode(), ExecutionMode::Wide);
+        }
+
+        // 2. Two eligible waves build streak to 2/3, then a high-context wave (> 100k tokens)
+        //    resets streak back to 0 without downshifting.
+        for _ in 0..2 {
+            let out = run_wave(eligible_low, true);
+            assert!(!out.live_downshift);
+        }
+        let mut too_much_context = eligible_low;
+        too_much_context[0].active_context_tokens = 120_000;
+        let out = run_wave(too_much_context, true);
+        assert!(!out.live_downshift);
+        assert_eq!(coord.mode(), ExecutionMode::Wide);
+
+        // 3. Low `max_remaining_tokens` (< 16) also refuses downshift.
+        let mut almost_done = eligible_low;
+        almost_done[0].max_remaining_tokens = 8;
+        almost_done[2].max_remaining_tokens = 4;
+        assert!(!run_wave(almost_done, true).live_downshift);
+
+        // 4. Ingress veto (`allow_downshift = false`) on wave 3 resets streak and executes Wide.
+        for _ in 0..2 {
+            assert!(!run_wave(eligible_low, true).live_downshift);
+        }
+        let vetoed = run_wave(eligible_low, false);
+        assert!(!vetoed.live_downshift);
+        assert_ne!(vetoed.decision, DpEpWaveDecision::ReturnToNarrow);
+        assert_eq!(coord.mode(), ExecutionMode::Wide);
+
+        // 5. Three consecutive eligible waves with ingress allowing downshift trigger live
+        //    `ReturnToNarrow { live_downshift: true }` and flip coordinator mode to Narrow!
+        for _ in 0..2 {
+            assert!(!run_wave(eligible_low, true).live_downshift);
+        }
+        let downshift = run_wave(eligible_low, true);
+        assert_eq!(downshift.decision, DpEpWaveDecision::ReturnToNarrow);
+        assert!(downshift.live_downshift);
+        assert_eq!(coord.mode(), ExecutionMode::Narrow);
+
+        // 6. With `shared_host_store = true`, context tokens > `max_reprefill_tokens` and
+        //    occupancy up to 24 (3/4 of 32) are permitted once hysteresis completes.
+        coord.set_wide_downshift_config(WideDownshiftConfig {
+            hysteresis_waves: 1,
+            cooldown_waves: 0,
+            max_reprefill_tokens: 100_000,
+            min_remaining_tokens: 16,
+            shared_host_store: true,
+        });
+        let mut hs = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let s = stop.clone();
+            hs.push(std::thread::spawn(move || {
+                c.agree_narrow_cycle(rank, NarrowRankStatus::default(), &s, |_, cancels, _, _, _| {
+                    NarrowCycleDecision::TransitionToWide { cancels }
+                })
+                .unwrap()
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let mut host_store_wave = [WideDownshiftRankStatus {
+            rank_idle: false,
+            active_slots: 6, // 4 * 6 = 24 <= 24 (3/4 of 32)
+            active_context_tokens: 250_000, // 1M total > 100k reprefill cap, allowed with host store!
+            max_remaining_tokens: 64,
+            eligible: true,
+        }; 4];
+        let out = run_wave(host_store_wave, true);
+        assert_eq!(out.decision, DpEpWaveDecision::ReturnToNarrow);
+        assert!(out.live_downshift);
+        assert_eq!(coord.mode(), ExecutionMode::Narrow);
+
+        // 7. Panic inside `can_downshift_narrow` aborts all peer ranks without deadlock.
+        let mut hs = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let s = stop.clone();
+            hs.push(std::thread::spawn(move || {
+                c.agree_narrow_cycle(rank, NarrowRankStatus::default(), &s, |_, cancels, _, _, _| {
+                    NarrowCycleDecision::TransitionToWide { cancels }
+                })
+                .unwrap()
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        host_store_wave[0].active_slots = 1;
+        let mut panic_hs = Vec::new();
+        for rank in 0..4 {
+            let c = coord.clone();
+            let s = stop.clone();
+            let st = host_store_wave[rank];
+            panic_hs.push(std::thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    c.agree_wave_with_downshift(
+                        rank,
+                        DpEpRankProposal::default(),
+                        st,
+                        &s,
+                        || false,
+                        |_, _| panic!("simulated downshift callback panic"),
+                    )
+                }))
+            }));
+        }
+        let mut saw_panic = 0usize;
+        let mut saw_abort = 0usize;
+        for h in panic_hs {
+            match h.join().unwrap() {
+                Err(_) => saw_panic += 1,
+                Ok(Err(_)) => saw_abort += 1,
+                Ok(Ok(other)) => panic!("expected panic or abort, got {other:?}"),
+            }
+        }
+        assert_eq!(saw_panic, 1);
+        assert_eq!(saw_abort, 3);
+        assert!(coord.is_aborted().is_some());
     }
 }

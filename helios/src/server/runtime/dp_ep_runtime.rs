@@ -1042,6 +1042,8 @@ struct DualIngressInner {
     /// Per-rank completed Narrow fetches latched inside `decide_narrow_leader`
     /// for lockstep application across all `W` ranks.
     latched_narrow_fetches: Vec<Vec<(flare_selene::PrefixKey, bool)>>,
+    /// Staging buffer for lockstep mid-wave `Wide -> Narrow` live downshift.
+    downshift: super::dp_ep_downshift::DownshiftStaging,
 }
 
 /// Bounded, closable fleet ingress gate for dual-catalog DP-EP deployments.
@@ -1106,6 +1108,7 @@ impl DualModeIngress {
                 narrow_agreed_host_hits: vec![None; world_size],
                 narrow_fetches: std::collections::HashMap::new(),
                 latched_narrow_fetches: (0..world_size).map(|_| Vec::new()).collect(),
+                downshift: super::dp_ep_downshift::DownshiftStaging::new(world_size),
             }),
         }
     }
@@ -1543,6 +1546,49 @@ impl DualModeIngress {
             && inner.queued_items <= narrow_lanes
     }
 
+    pub(super) fn can_downshift_narrow(&self, fleet_active: usize, downshift_max: usize) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::purge_cancelled(&mut inner);
+        self.publish_queue_len(&inner);
+        inner.wide_queues.iter().all(VecDeque::is_empty)
+            && !Self::has_image_conditioned(&inner)
+            && fleet_active.saturating_add(inner.queued_items) <= downshift_max
+    }
+
+    pub(super) fn stage_wide_downshift(
+        &self,
+        owner_rank: usize,
+        entries: Vec<(usize, Incoming, super::dp_ep_downshift::DownshiftShadowMeta)>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (owner_slot, shadow_template, meta) in entries {
+            inner
+                .downshift
+                .push_staged(owner_rank, owner_slot, shadow_template, meta);
+        }
+    }
+
+    pub(super) fn finalize_wide_downshift(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let DualIngressInner {
+            next_narrow_request_id,
+            downshift,
+            ..
+        } = &mut *inner;
+        downshift.finalize(self.world_size, next_narrow_request_id);
+    }
+
+    pub(super) fn take_wide_downshift_deliveries(
+        &self,
+        rank: usize,
+    ) -> Vec<super::dp_ep_downshift::DownshiftDelivery> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.downshift.take_deliveries(rank)
+    }
+
     pub(super) fn close_and_fail_all(&self, error: &Error) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.closed = true;
@@ -1562,6 +1608,7 @@ impl DualModeIngress {
                 incoming.fail(error.clone());
             }
         }
+        inner.downshift.close_and_fail_all(error);
         self.publish_all_wide_lens(&inner);
     }
 }
@@ -1692,7 +1739,7 @@ pub(super) fn configure_dual_rank_scheduler_with_overflow_and_cost_cache(
     ))
 }
 
-fn sync_scheduler_mode(worker: &mut Worker<'_>, target: ExecutionMode) -> Result<()> {
+pub(super) fn sync_scheduler_mode(worker: &mut Worker<'_>, target: ExecutionMode) -> Result<()> {
     if let Some((active_mode, inactive_catalog)) = worker.dual_catalog.as_mut() {
         if *active_mode != target {
             worker.scheduler.swap_catalog(inactive_catalog)?;
@@ -1828,7 +1875,7 @@ fn finish_narrow_escalation_to_wide(
 /// Builds a DP-EP rank worker with a detached admin command receiver and default awake sleep
 /// state. DP-EP runtimes run `run_dp_ep_rank` rather than `Worker::run`, and `ModelRuntime`
 /// rejects sleep, wake, and cache-reset admin calls with `AdmissionError::Feature` for DP-EP.
-fn new_dp_ep_worker<'a>(
+pub(super) fn new_dp_ep_worker<'a>(
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
     stop: &'a AtomicBool,
@@ -1935,6 +1982,9 @@ pub(super) unsafe fn start_dp_ep_runtime_with_cost_cache(
         .is_some_and(|b| b.is_data_parallel_shared());
     let dual_queue_cap = queue_capacity.saturating_add(fleet_slots);
     let dual_ingress = dual_catalog.then(|| {
+        coordinator.set_wide_downshift_config(
+            crate::execution::dp_ep::WideDownshiftConfig::for_dual_catalog(shared_host_store),
+        );
         Arc::new(DualModeIngress::new_with_shared_host_store(
             router.clone(),
             world_size,
@@ -3338,24 +3388,27 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
         if local_steps > 0 && (offered_prefill || offered_decode) {
             coordinator.wake_all();
         }
-        let rank_idle = worker.active_count() == 0
-            && worker.parked.is_empty()
-            && worker.pending.is_empty()
-            && !worker.has_store_in_flight()
-            && worker.scheduler.plan_rank_local().is_none();
+        let downshift_status = worker.wide_downshift_rank_status()?;
         let narrow_lanes = coordinator.catalog().dp_ep_narrow_max_fleet_concurrency;
         if let Some(chain) = split_chain {
             let (active_grammar, active_decode) = pre_wave_split_chain_state(worker);
             chain.record_pre_wave(rank, active_grammar, active_decode);
         }
 
-        let (wake_epoch, decision) = coordinator.agree_wave_with_reentry(
+        let wave_outcome = coordinator.agree_wave_with_downshift(
             rank,
             proposal,
-            rank_idle,
+            downshift_status,
             worker.stop,
             || dual_ingress.is_some_and(|dual| dual.can_reenter_narrow(narrow_lanes)),
+            |fleet_active, downshift_max| {
+                dual_ingress
+                    .is_some_and(|dual| dual.can_downshift_narrow(fleet_active, downshift_max))
+            },
         )?;
+        let wake_epoch = wave_outcome.wake_epoch;
+        let decision = wave_outcome.decision;
+        let live_downshift = wave_outcome.live_downshift;
         wide_wave_seq = wide_wave_seq.wrapping_add(1);
         let chained_split = split_chain.and_then(|chain| {
             chain.resolve_wave(wide_wave_seq, rank, coordinator.catalog(), &decision)
@@ -3363,15 +3416,26 @@ pub(super) fn run_dp_ep_rank_with_chain<B: RankBackend>(
         let (did_prefill, did_decode, used_width_one_fallback, wave_had_prefill, wave_prefill_class) = match decision {
             DpEpWaveDecision::Stop => return Ok(()),
             DpEpWaveDecision::ReturnToNarrow => {
-                if rank == 0
-                    && let Some(chain) = split_chain
-                {
-                    chain.clear_settled();
+                if live_downshift && let Some(dual) = dual_ingress {
+                    super::dp_ep_downshift::execute_wide_to_narrow_downshift(
+                        rank,
+                        worker,
+                        coordinator,
+                        fleet_metrics,
+                        dual,
+                        split_chain,
+                    )?;
+                } else {
+                    if rank == 0
+                        && let Some(chain) = split_chain
+                    {
+                        chain.clear_settled();
+                    }
+                    // Flush Wide-mode gauges and cache counters before re-entering Narrow mode so
+                    // idle ranks do not leave stale Wide slot counts in Prometheus metrics.
+                    fleet_metrics.update_worker(rank, worker, false);
+                    sync_scheduler_mode(worker, ExecutionMode::Narrow)?;
                 }
-                // Flush Wide-mode gauges and cache counters before re-entering Narrow mode so
-                // idle ranks do not leave stale Wide slot counts in Prometheus metrics.
-                fleet_metrics.update_worker(rank, worker, false);
-                sync_scheduler_mode(worker, ExecutionMode::Narrow)?;
                 prefill_wait_waves = 0;
                 prefill_bypass_waves = 0;
                 full_main_bypass_waves = 0;
@@ -8611,7 +8675,7 @@ fn poll_chained_split_pair<B: RankBackend>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         execution::{CollectiveClass, CompletionRecord, ExecutionTiming, TokenVector},
@@ -8629,7 +8693,7 @@ mod tests {
 
     /// Shared cross-rank collective barrier checking EP collective invariants on every
     /// collective wave across `W` real worker threads.
-    struct MockEpFabric {
+    pub(in super::super) struct MockEpFabric {
         world_size: usize,
         ep_hetero_recv_tokens: usize,
         barrier: Barrier,
@@ -8657,7 +8721,7 @@ mod tests {
     }
 
     impl MockEpFabric {
-        fn new(world_size: usize, ep_hetero_recv_tokens: usize) -> Self {
+        pub(in super::super) fn new(world_size: usize, ep_hetero_recv_tokens: usize) -> Self {
             Self {
                 world_size,
                 ep_hetero_recv_tokens,
@@ -8684,6 +8748,18 @@ mod tests {
                 confidence_shift_target_bits: std::sync::atomic::AtomicU32::new(0),
                 total_split_verifies: AtomicUsize::new(0),
             }
+        }
+
+        pub(in super::super) fn has_decode_launch(&self, narrow: bool, min_live_lanes: usize) -> bool {
+            self.observed_launches
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, kind, is_narrow, live_lanes)| {
+                    *is_narrow == narrow
+                        && matches!(kind, GraphKind::Decode | GraphKind::Speculative)
+                        && *live_lanes >= min_live_lanes
+                })
         }
 
         fn set_confidence_override(&self, value: Option<f32>) {
@@ -8806,7 +8882,7 @@ mod tests {
         }
     }
 
-    struct MockRankBackend {
+    pub(in super::super) struct MockRankBackend {
         rank: usize,
         manifest: ExecutionManifest,
         fabric: Arc<MockEpFabric>,
@@ -8833,7 +8909,7 @@ mod tests {
     }
 
     impl MockRankBackend {
-        fn new(
+        pub(in super::super) fn new(
             rank: usize,
             manifest: ExecutionManifest,
             config: &ModelConfig,
@@ -10063,7 +10139,7 @@ mod tests {
         (config, manifest, frontend)
     }
 
-    fn byte_tokenizer() -> tokenizers::Tokenizer {
+    pub(in super::super) fn byte_tokenizer() -> tokenizers::Tokenizer {
         let mut vocab = serde_json::Map::new();
         for b in 0u32..256 {
             let s = if (0x20..0x7f).contains(&b) {
@@ -10144,7 +10220,7 @@ mod tests {
         (incoming, generation_id)
     }
 
-    fn plain_prompt(
+    pub(in super::super) fn plain_prompt(
         tokens: Vec<u32>,
         max_new_tokens: u32,
         grammar: Option<crate::grammar::RequestGrammar>,
@@ -15725,7 +15801,7 @@ mod tests {
         }
     }
 
-    fn dual_catalog_fixture(narrow_lanes: usize) -> (ModelConfig, ExecutionManifest, Frontend) {
+    pub(in super::super) fn dual_catalog_fixture(narrow_lanes: usize) -> (ModelConfig, ExecutionManifest, Frontend) {
         let (mut config, mut manifest, frontend) = dp_ep_test_config_and_manifest();
         config.parallelism = ParallelismContract::DpEp {
             world_size: 4,
@@ -15762,7 +15838,7 @@ mod tests {
         (config, manifest, frontend)
     }
 
-    fn make_dual_incoming(
+    pub(in super::super) fn make_dual_incoming(
         prompt: Prompt,
         metrics: Arc<super::super::super::metrics::Metrics>,
     ) -> (Incoming, super::super::Generation) {
@@ -21380,7 +21456,7 @@ mod tests {
         }
     }
 
-    fn spawn_dual_mode_cluster_with_chain(
+    pub(in super::super) fn spawn_dual_mode_cluster_with_chain(
         config: Arc<ModelConfig>,
         manifest: ExecutionManifest,
         frontend: Arc<Frontend>,
@@ -21913,7 +21989,7 @@ mod tests {
         );
     }
 
-    fn assert_prometheus_idle_slot_gauges(
+    pub(in super::super) fn assert_prometheus_idle_slot_gauges(
         metrics: &super::super::super::metrics::Metrics,
         total_slots: u64,
         context: &str,

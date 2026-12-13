@@ -945,7 +945,7 @@ struct Active<'a> {
 
 /// Output accounting retained across admissions.
 #[derive(Clone, Copy, Default)]
-struct Carried {
+pub(super) struct Carried {
     prompt_tokens: Option<usize>,
     reused_prompt_tokens: Option<u64>,
     generated_tokens: u32,
@@ -1018,14 +1018,14 @@ fn trim_incomplete_utf8_tail(
 }
 
 /// The output state of a preempted request whose history waits for readmission.
-struct Parked<'a> {
-    last_token: Option<u32>,
-    stops: super::stops::TokenStops,
-    text_stops: Option<super::stops::TextStops<'a>>,
-    carried: Carried,
-    checkpoint_accounting: crate::scheduler::CheckpointAccounting,
-    held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
-    reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
+pub(super) struct Parked<'a> {
+    pub(super) last_token: Option<u32>,
+    pub(super) stops: super::stops::TokenStops,
+    pub(super) text_stops: Option<super::stops::TextStops<'a>>,
+    pub(super) carried: Carried,
+    pub(super) checkpoint_accounting: crate::scheduler::CheckpointAccounting,
+    pub(super) held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
+    pub(super) reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
 }
 
 impl Active<'_> {
@@ -4436,13 +4436,13 @@ impl<'a> Worker<'a> {
                         reasoning: incoming
                             .prompt
                             .reasoning_cut
-                            .as_mut()
+                            .as_ref()
                             .map(|cut| {
                                 super::output::Decoder::new(
                                     self.frontend,
                                     &self.config.eos_token_ids,
                                     cut.output
-                                        .take()
+                                        .clone()
                                         .or_else(|| incoming.prompt.grammar_reasoning.clone()),
                                 )
                             })
@@ -4694,6 +4694,7 @@ impl<'a> Worker<'a> {
                 continue;
             };
             if active.incoming.shadow_replica
+                || active.incoming.readmitted
                 || NarrowCancelMasks::has_word_bit(&cancels.active, slot)
             {
                 continue;
@@ -5481,13 +5482,13 @@ impl<'a> Worker<'a> {
                         reasoning: incoming
                             .prompt
                             .reasoning_cut
-                            .as_mut()
+                            .as_ref()
                             .map(|cut| {
                                 super::output::Decoder::new(
                                     self.frontend,
                                     &self.config.eos_token_ids,
                                     cut.output
-                                        .take()
+                                        .clone()
                                         .or_else(|| incoming.prompt.grammar_reasoning.clone()),
                                 )
                             })
@@ -6966,6 +6967,212 @@ impl<'a> Worker<'a> {
         };
         self.parked.push_back((incoming, parked));
         Ok(())
+    }
+
+    /// Computes this rank's Wide-mode eligibility snapshot for sustained low-occupancy
+    /// mid-wave `Wide -> Narrow` downshift.
+    pub(super) fn wide_downshift_rank_status(
+        &self,
+    ) -> Result<crate::execution::dp_ep::WideDownshiftRankStatus> {
+        let active_slots = self.active_count();
+        let rank_idle = active_slots == 0
+            && self.parked.is_empty()
+            && self.pending.is_empty()
+            && !self.has_store_in_flight()
+            && self.scheduler.plan_rank_local().is_none()
+            && self.preparing_image.is_none();
+        if rank_idle {
+            return Ok(crate::execution::dp_ep::WideDownshiftRankStatus {
+                rank_idle: true,
+                active_slots: 0,
+                active_context_tokens: 0,
+                max_remaining_tokens: 0,
+                eligible: true,
+            });
+        }
+        let mut eligible = self.parked.is_empty()
+            && self.pending.is_empty()
+            && !self.has_store_in_flight()
+            && self.scheduler.plan_rank_local().is_none()
+            && self.preparing_image.is_none();
+        let mut active_context_tokens = 0usize;
+        let mut max_remaining_tokens = 0usize;
+        if eligible {
+            let completed = self.scheduler.completed();
+            for entry in &self.active {
+                let Some(active) = entry.as_ref() else {
+                    continue;
+                };
+                let live = self.scheduler.request(active.request)?;
+                let remaining = active
+                    .incoming
+                    .prompt
+                    .max_new_tokens
+                    .saturating_sub(live.generated_tokens);
+                let token_len = live.tokens().len();
+                let initial_prompt_tokens = active
+                    .carried
+                    .prompt_tokens
+                    .unwrap_or(live.prompt_tokens);
+                let total_generated = active
+                    .carried
+                    .generated_tokens
+                    .saturating_add(live.generated_tokens);
+                let has_stateful_output = !active.incoming.prompt.stop_sequences.is_empty()
+                    || !active.incoming.prompt.stop_strings.is_empty()
+                    || active.reasoning.is_some();
+                let replayable = !has_stateful_output
+                    || token_len == initial_prompt_tokens.saturating_add(total_generated as usize);
+                if live.phase != RequestPhase::Decode
+                    || live.pending() != 0
+                    || live.last_use() > completed
+                    || live.preempted()
+                    || live.paused_for_park()
+                    || live.error_code.is_some()
+                    || active.pending_grammar_park.is_some()
+                    || active.incoming.cancelled.load(Ordering::Acquire)
+                    || !active.incoming.prompt.conditioned_inputs.is_empty()
+                    || active.incoming.prompt.prompt_logprobs
+                    || active.incoming.shadow_replica
+                    || remaining == 0
+                    || token_len.saturating_add(1) >= self.config.limits.max_sequence_tokens
+                    || !replayable
+                {
+                    eligible = false;
+                    break;
+                }
+                active_context_tokens = active_context_tokens.saturating_add(token_len);
+                max_remaining_tokens = max_remaining_tokens.max(remaining as usize);
+            }
+        }
+        Ok(crate::execution::dp_ep::WideDownshiftRankStatus {
+            rank_idle: false,
+            active_slots,
+            active_context_tokens,
+            max_remaining_tokens,
+            eligible,
+        })
+    }
+
+    /// Parks every live Wide active slot on this rank (in ascending slot order) for
+    /// lockstep `Wide -> Narrow` downshift handoff, returning `(wide_slot, Incoming, Parked)`.
+    pub(super) fn park_wide_slots_for_narrow_downshift(
+        &mut self,
+    ) -> Result<Vec<(usize, Incoming, Parked<'a>)>> {
+        let mut parked_slots = Vec::new();
+        for slot in 0..self.active.len() {
+            let Some(active) = self.active[slot].as_ref() else {
+                continue;
+            };
+            let handle = active.request;
+            let live = self.scheduler.request(handle)?;
+            let tokens = live.tokens().to_vec();
+            let generated = live.generated_tokens;
+            let remaining = active
+                .incoming
+                .prompt
+                .max_new_tokens
+                .saturating_sub(generated);
+            let one_shot_mask = active.incoming.one_shot_mask.clone();
+            self.park_with_tokens_and_mask(
+                slot,
+                tokens,
+                generated,
+                remaining,
+                false,
+                None,
+                false,
+                one_shot_mask,
+            )?;
+            let (mut incoming, parked) = self
+                .parked
+                .pop_back()
+                .expect("park_with_tokens_and_mask pushed parked entry");
+            // Narrow mode uses synchronized lockstep host lookups rather than per-rank Wide lookups.
+            incoming.clear_pool_lookup();
+            parked_slots.push((slot, incoming, parked));
+        }
+        Ok(parked_slots)
+    }
+
+    /// Reconstructs lockstep shadow-replica [`Parked`] state on non-owner ranks for a
+    /// live Wide request migrating into Narrow mode by replaying its emitted token suffix
+    /// through fresh `TokenStops`, `TextStops`, and `output::Decoder` instances.
+    pub(super) fn reconstruct_shadow_parked_for_downshift(
+        &self,
+        incoming: &Incoming,
+        meta: &dp_ep_downshift::DownshiftShadowMeta,
+    ) -> Result<Parked<'a>> {
+        let emitted = incoming
+            .prompt
+            .tokens
+            .get(meta.initial_prompt_tokens..)
+            .unwrap_or(&[]);
+        let mut stops = super::stops::TokenStops::new(
+            incoming.prompt.stop_sequences.clone(),
+            self.config.contract.vocabulary,
+        )?;
+        let mut text_stops = if incoming.prompt.stop_strings.is_empty() {
+            None
+        } else {
+            let mut ts = super::stops::TextStops::new(
+                self.frontend,
+                incoming.prompt.stop_strings.clone(),
+            )?;
+            if incoming.prompt.logprobs {
+                ts.track(self.frontend);
+            }
+            Some(ts)
+        };
+        let mut reasoning = if meta.has_reasoning {
+            let output_cfg = incoming
+                .prompt
+                .reasoning_cut
+                .as_ref()
+                .and_then(|cut| cut.output.clone())
+                .or_else(|| incoming.prompt.grammar_reasoning.clone());
+            Some(super::output::Decoder::new(
+                self.frontend,
+                &self.config.eos_token_ids,
+                output_cfg,
+            ))
+        } else {
+            None
+        };
+        for &tok in emitted {
+            if let Some(decoder) = &mut reasoning {
+                let _ = decoder.push(tok)?;
+            }
+            if let Some(ts) = &mut text_stops {
+                if !self.config.eos_token_ids.contains(&tok) {
+                    let _ = ts.push(tok)?;
+                }
+            } else {
+                let _ = stops.push(tok);
+            }
+        }
+        if let Some(expected_open) = meta.reasoning_open {
+            let actual_open = reasoning
+                .as_ref()
+                .is_some_and(super::output::Decoder::reasoning_open);
+            if actual_open != expected_open {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    format!(
+                        "DP-EP downshift shadow reasoning state mismatch (expected open={expected_open}, got {actual_open})"
+                    ),
+                ));
+            }
+        }
+        Ok(Parked {
+            last_token: meta.last_token,
+            stops,
+            text_stops,
+            carried: meta.carried,
+            checkpoint_accounting: meta.checkpoint_accounting.clone(),
+            held_logprobs: VecDeque::new(),
+            reasoning,
+        })
     }
 
     fn retire(&mut self, stopped: &[RequestHandle]) -> Result<()> {
@@ -11314,6 +11521,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[path = "runtime/dp_ep_downshift.rs"]
+mod dp_ep_downshift;
 
 #[path = "runtime/dp_ep_runtime.rs"]
 pub(super) mod dp_ep_runtime;
