@@ -10,6 +10,8 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+use rayon::prelude::*;
+
 use crate::{
     Result,
     execution::{
@@ -383,9 +385,36 @@ fn collect_candidate_verifiers<'a>(
     min_packed: usize,
     max_budget: usize,
 ) -> ([&'a SplitVerifyEntry; MAX_DP_EP_SPLIT_RUNGS], usize) {
+    collect_candidate_verifiers_with_grammar(verifiers, min_packed, max_budget, false)
+}
+
+#[inline]
+fn collect_candidate_verifiers_with_grammar<'a>(
+    verifiers: &'a [SplitVerifyEntry],
+    min_packed: usize,
+    max_budget: usize,
+    require_packed_grammar_mask: bool,
+) -> ([&'a SplitVerifyEntry; MAX_DP_EP_SPLIT_RUNGS], usize) {
     debug_assert!(!verifiers.is_empty());
     let mut out = [&verifiers[0]; MAX_DP_EP_SPLIT_RUNGS];
     let mut len = 0usize;
+    if require_packed_grammar_mask {
+        for entry in verifiers {
+            if entry.binds_packed_grammar_mask
+                && entry.packed_token_capacity >= min_packed
+                && entry.packed_token_capacity <= max_budget
+            {
+                out[len] = entry;
+                len += 1;
+                if len == MAX_DP_EP_SPLIT_RUNGS {
+                    break;
+                }
+            }
+        }
+        if len > 0 {
+            return (out, len);
+        }
+    }
     for entry in verifiers {
         if entry.packed_token_capacity >= min_packed && entry.packed_token_capacity <= max_budget {
             out[len] = entry;
@@ -512,6 +541,9 @@ pub(crate) struct SplitDepthController {
     /// bin comparisons inside lookahead frontier rollouts.
     cached_cond_bins: [[u8; COND_CONF_BINS]; MAX_CALIBRATION_DRAFTS],
     slots: Vec<Option<SlotCalibration>>,
+    /// Dense indices of currently `Some` entries in `slots`, avoiding full-table `None` scans
+    /// during [`Self::refresh_cached_tables`].
+    populated_slots: Vec<usize>,
     round_us: BTreeMap<(bool, usize, usize, usize, usize), RunningTime>,
     rates: BTreeMap<(bool, usize, usize, usize), LocalRateEstimate>,
     /// EWMA of active submitted lanes on steady rounds per ladder, used to scale `lambda`
@@ -545,6 +577,7 @@ impl Default for SplitDepthController {
             cached_cond_table: [[CONF_PRIOR_INIT; COND_CONF_BINS]; MAX_CALIBRATION_DRAFTS],
             cached_cond_bins: [[CONF_PRIOR_INIT_BIN; COND_CONF_BINS]; MAX_CALIBRATION_DRAFTS],
             slots: Vec::new(),
+            populated_slots: Vec::new(),
             round_us: BTreeMap::new(),
             rates: BTreeMap::new(),
             avg_lanes: BTreeMap::new(),
@@ -574,6 +607,82 @@ impl SplitDepthController {
         }
     }
 
+    #[inline]
+    fn refresh_slot_inline_factors(
+        cached_pop_factors_inline: &[f64; INLINE_CAUSAL_DEPTHS_PADDED],
+        slot_cal: &mut SlotCalibration,
+    ) {
+        for d in 0..INLINE_CAUSAL_DEPTHS {
+            let pop_factor = cached_pop_factors_inline[d];
+            slot_cal.factors_inline[d] = match slot_cal.depths.get(d).copied() {
+                Some(est) if est.weight > 0.0 => {
+                    let blended_predicted = est.predicted + SLOT_PRIOR_WEIGHT;
+                    if blended_predicted > 1e-6 {
+                        ((est.actual + SLOT_PRIOR_WEIGHT * pop_factor) / blended_predicted)
+                            .clamp(CAL_FACTOR_MIN, CAL_FACTOR_MAX)
+                    } else {
+                        pop_factor
+                    }
+                }
+                _ => pop_factor,
+            };
+        }
+    }
+
+    /// Sole mutator for per-slot calibration entries (`self.slots` / `slot_cal.depths`),
+    /// maintaining `populated_slots` and keeping `factors_inline` synchronization enforced by
+    /// `observe_round`'s trailing `refresh_cached_tables`.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_slot_depths(
+        &mut self,
+        slot: usize,
+        generation: i64,
+        verified: usize,
+        confidence: &[f32],
+        survival: Option<&[f32]>,
+        accepted: usize,
+        mut on_depth: impl FnMut(usize, f64, f64),
+    ) {
+        if self.slots.len() <= slot {
+            self.slots.resize_with(slot + 1, || None);
+        }
+        let was_empty = self.slots[slot].is_none();
+        let slot_entry = match &mut self.slots[slot] {
+            Some(entry) if entry.generation == generation => entry,
+            slot_opt => {
+                *slot_opt = Some(SlotCalibration {
+                    generation,
+                    depths: vec![DecayedRatio::ZERO; verified],
+                    factors_inline: self.cached_pop_factors_inline,
+                });
+                if was_empty {
+                    self.populated_slots.push(slot);
+                }
+                slot_opt.as_mut().unwrap()
+            }
+        };
+        if slot_entry.depths.len() < verified {
+            slot_entry.depths.resize(verified, DecayedRatio::ZERO);
+        }
+        let mut raw = 1.0f64;
+        for d in 0..verified {
+            let clamped = sanitized_conf(confidence[d]);
+            raw *= clamped;
+            let actual = match survival.and_then(|s| s.get(d).copied()) {
+                Some(s) if s.is_finite() && (0.0..=1.0).contains(&s) => f64::from(s),
+                _ => {
+                    if accepted > d {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            slot_entry.depths[d].observe(actual, raw, SLOT_CAL_DECAY);
+            on_depth(d, actual, raw);
+        }
+    }
+
     fn refresh_cached_tables(&mut self, count: usize) {
         let limit = count.min(MAX_CALIBRATION_DRAFTS);
         for d in 0..limit {
@@ -599,23 +708,11 @@ impl SplitDepthController {
                 self.cached_cond_bins[d][b] = conf_bin(self.cached_cond_table[d][b]) as u8;
             }
         }
-        // Keep every resident slot's inline calibration factor table synchronized with
-        // the latest population factors off the midpoint critical path.
-        for slot_cal in self.slots.iter_mut().flatten() {
-            for d in 0..INLINE_CAUSAL_DEPTHS {
-                let pop_factor = self.cached_pop_factors_inline[d];
-                slot_cal.factors_inline[d] = match slot_cal.depths.get(d).copied() {
-                    Some(est) if est.weight > 0.0 => {
-                        let blended_predicted = est.predicted + SLOT_PRIOR_WEIGHT;
-                        if blended_predicted > 1e-6 {
-                            ((est.actual + SLOT_PRIOR_WEIGHT * pop_factor) / blended_predicted)
-                                .clamp(CAL_FACTOR_MIN, CAL_FACTOR_MAX)
-                        } else {
-                            pop_factor
-                        }
-                    }
-                    _ => pop_factor,
-                };
+        // Keep every populated slot's inline calibration factor table synchronized with
+        // the latest population factors off the midpoint critical path, skipping `None` gaps.
+        for &slot in &self.populated_slots {
+            if let Some(slot_cal) = self.slots.get_mut(slot).and_then(Option::as_mut) {
+                Self::refresh_slot_inline_factors(&self.cached_pop_factors_inline, slot_cal);
             }
         }
     }
@@ -626,13 +723,23 @@ impl SplitDepthController {
         slot: usize,
         generation: i64,
     ) -> &[f64; INLINE_CAUSAL_DEPTHS_PADDED] {
-        self.slots
+        let factors = self
+            .slots
             .get(slot)
             .and_then(Option::as_ref)
             .filter(|entry| entry.generation == generation)
             .map_or(&self.cached_pop_factors_inline, |entry| {
                 &entry.factors_inline
-            })
+            });
+        #[cfg(debug_assertions)]
+        for (d, &inline_factor) in factors.iter().enumerate().take(INLINE_CAUSAL_DEPTHS) {
+            debug_assert_eq!(
+                inline_factor.to_bits(),
+                self.calibration_factor(slot, generation, d).to_bits(),
+                "factors_inline[{d}] out of sync with calibration_factor for slot={slot} gen={generation}"
+            );
+        }
+        factors
     }
 
     #[cfg(test)]
@@ -1645,10 +1752,37 @@ impl SplitDepthController {
         prefill_wave_ns: Option<u64>,
         verify_wave_duration_for: impl Fn(&SplitVerifyEntry) -> Option<u64>,
     ) -> &'a SplitVerifyEntry {
+        self.choose_hetero_verify_entry_causal_for_grammar(
+            ladder,
+            lanes,
+            max_budget,
+            prefill_wave_ns,
+            false,
+            verify_wave_duration_for,
+        )
+    }
+
+    /// Grammar-aware variant of [`Self::choose_hetero_verify_entry_causal`]: when
+    /// `require_packed_grammar_mask` is `true` and at least one verifier within
+    /// `live..=max_budget` binds `packed_grammar_mask`, restricts candidate election to those
+    /// binding verifiers so draft-dependent masked waves never silently pick a non-binding rung.
+    pub(crate) fn choose_hetero_verify_entry_causal_for_grammar<'a>(
+        &self,
+        ladder: &'a SplitLadder,
+        lanes: &[SplitLaneInput<'_>],
+        max_budget: usize,
+        prefill_wave_ns: Option<u64>,
+        require_packed_grammar_mask: bool,
+        verify_wave_duration_for: impl Fn(&SplitVerifyEntry) -> Option<u64>,
+    ) -> &'a SplitVerifyEntry {
         debug_assert!(!ladder.verifiers.is_empty());
         let live = lanes.len();
-        let (cand_buf, rung_count) =
-            collect_candidate_verifiers(&ladder.verifiers, live, max_budget);
+        let (cand_buf, rung_count) = collect_candidate_verifiers_with_grammar(
+            &ladder.verifiers,
+            live,
+            max_budget,
+            require_packed_grammar_mask,
+        );
         let candidates = &cand_buf[..rung_count];
         if live == 0 || rung_count == 1 {
             return candidates[0];
@@ -1915,11 +2049,36 @@ impl SplitDepthController {
         chosen_packed: usize,
         verify_wave_duration_for: impl Fn(&SplitVerifyEntry) -> Option<u64>,
     ) -> bool {
-        let retro = self.choose_hetero_verify_entry_causal(
+        self.observe_hetero_prestage_retrospective_for_grammar(
+            ladder,
+            lanes,
+            verify_budget,
+            prefill_floor_ns,
+            prefill_wave_ns,
+            chosen_packed,
+            false,
+            verify_wave_duration_for,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_hetero_prestage_retrospective_for_grammar(
+        &mut self,
+        ladder: &SplitLadder,
+        lanes: &[SplitLaneInput<'_>],
+        verify_budget: usize,
+        prefill_floor_ns: Option<u64>,
+        prefill_wave_ns: Option<u64>,
+        chosen_packed: usize,
+        require_packed_grammar_mask: bool,
+        verify_wave_duration_for: impl Fn(&SplitVerifyEntry) -> Option<u64>,
+    ) -> bool {
+        let retro = self.choose_hetero_verify_entry_causal_for_grammar(
             ladder,
             lanes,
             verify_budget,
             prefill_wave_ns,
+            require_packed_grammar_mask,
             verify_wave_duration_for,
         );
         if retro.packed_token_capacity != chosen_packed {
@@ -2094,48 +2253,25 @@ impl SplitDepthController {
             if verified == 0 {
                 continue;
             }
-            if self.slots.len() <= outcome.slot {
-                self.slots.resize_with(outcome.slot + 1, || None);
-            }
-            let slot_entry = match &mut self.slots[outcome.slot] {
-                Some(entry) if entry.generation == outcome.generation => entry,
-                slot_opt => {
-                    *slot_opt = Some(SlotCalibration {
-                        generation: outcome.generation,
-                        depths: vec![DecayedRatio::ZERO; verified],
-                        factors_inline: self.cached_pop_factors_inline,
-                    });
-                    slot_opt.as_mut().unwrap()
-                }
-            };
-            if slot_entry.depths.len() < verified {
-                slot_entry.depths.resize(verified, DecayedRatio::ZERO);
-            }
-            let mut raw = 1.0f64;
-            for d in 0..verified {
-                let clamped = sanitized_conf(outcome.confidence[d]);
-                raw *= clamped;
-                let actual = match outcome.survival.and_then(|s| s.get(d).copied()) {
-                    Some(s) if s.is_finite() && (0.0..=1.0).contains(&s) => f64::from(s),
-                    _ => {
-                        if outcome.accepted > d {
-                            1.0
-                        } else {
-                            0.0
-                        }
+            self.observe_slot_depths(
+                outcome.slot,
+                outcome.generation,
+                verified,
+                outcome.confidence,
+                outcome.survival,
+                outcome.accepted,
+                |d, actual, raw| {
+                    if use_heap {
+                        pop_actual_heap[d] += actual;
+                        pop_pred_heap[d] += raw;
+                        pop_count_heap[d] += 1;
+                    } else {
+                        pop_actual[d] += actual;
+                        pop_pred[d] += raw;
+                        pop_count[d] += 1;
                     }
-                };
-                slot_entry.depths[d].observe(actual, raw, SLOT_CAL_DECAY);
-                if use_heap {
-                    pop_actual_heap[d] += actual;
-                    pop_pred_heap[d] += raw;
-                    pop_count_heap[d] += 1;
-                } else {
-                    pop_actual[d] += actual;
-                    pop_pred[d] += raw;
-                    pop_count[d] += 1;
-                }
-            }
+                },
+            );
         }
 
         for d in 0..cap_d {
@@ -2337,6 +2473,41 @@ impl SplitCatalog {
             }
         }
         shapes
+    }
+
+    /// Maximum effective per-lane packed-grammar verification width across all binding split
+    /// ladders in `is_narrow`, matching [`Self::packed_grammar_shapes`] and
+    /// `RequestScheduler::speculative_tokens_for_shape` (`layout.width.min(width).min(drafts + 1)`).
+    /// Returns `0` when no verifier in the family binds `packed_grammar_mask`.
+    pub fn max_packed_grammar_width_for_family(&self, is_narrow: bool) -> usize {
+        let Some(layout) = self.packed_grammar else {
+            return 0;
+        };
+        self.ladders
+            .iter()
+            .filter(|ladder| {
+                ladder.is_narrow == is_narrow
+                    && ladder
+                        .verifiers
+                        .iter()
+                        .any(|entry| entry.binds_packed_grammar_mask)
+            })
+            .map(|ladder| {
+                layout
+                    .width
+                    .min(ladder.token_capacity)
+                    .min(ladder.draft_tokens.saturating_add(1))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Maximum effective per-lane packed-grammar verification width across any binding split
+    /// ladder in either family (Wide or Narrow). Returns `0` when no verifier binds
+    /// `packed_grammar_mask`.
+    pub fn max_packed_grammar_width(&self) -> usize {
+        self.max_packed_grammar_width_for_family(false)
+            .max(self.max_packed_grammar_width_for_family(true))
     }
 
     #[cfg(test)]
@@ -2703,10 +2874,48 @@ pub(crate) fn fill_packed_grammar_active_for_lane(
 }
 
 /// Minimum constrained active lanes in a single DP-EP split wave before fanning out
-/// `fill_packed_masks_active` across scoped worker threads.
+/// `fill_packed_masks_active` across the persistent packed-grammar worker pool.
 const PARALLEL_PACKED_GRAMMAR_MIN_LANES: usize = 4;
-/// Maximum scoped worker threads used per rank for midpoint packed-grammar mask generation.
+/// Maximum worker threads in the lazily initialized packed-grammar pool per process for
+/// midpoint `packed_grammar_mask` generation.
 const PARALLEL_PACKED_GRAMMAR_MAX_WORKERS: usize = 4;
+
+/// Effective per-lane packed grammar verification width for `step`, shared between
+/// [`PackedGrammarScratch`] and fallback [`build_packed_grammar_buffers`] so both builders clamp
+/// out-of-contract `lane.tokens` identically.
+#[inline]
+pub(crate) fn effective_packed_grammar_step_width(
+    layout: PackedGrammarLayout,
+    step: &ScheduledStep,
+) -> usize {
+    if step.token_capacity > 0 {
+        layout.width.min(step.token_capacity)
+    } else {
+        layout.width
+    }
+}
+
+/// Lazily initialized bounded `rayon::ThreadPool` for midpoint packed-grammar mask generation,
+/// eliminating per-wave OS `pthread_create`/`pthread_join` overhead on constrained C16..C2048
+/// waves without spawning any threads on unmasked workloads or single-core hosts.
+fn packed_grammar_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS);
+        if threads < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("flare-packed-grammar-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
 
 /// Reusable per-rank flat staging scratch for active-prefix `packed_grammar_mask` generation,
 /// eliminating per-round `batch × width × mask_words` heap allocations and neutral tail fills.
@@ -2716,6 +2925,9 @@ pub(crate) struct PackedGrammarScratch {
     /// `(submission_row, word_offset, active_word_len)`
     spans: Vec<(usize, usize, usize)>,
     slot_to_job: Vec<Option<usize>>,
+    /// Reusable dirty-slot list cleared by `SlotMapGuard::drop` so constrained waves avoid
+    /// per-round heap allocations while preserving exact reset on early error or unwind.
+    dirty_slots: Vec<usize>,
 }
 
 impl PackedGrammarScratch {
@@ -2772,22 +2984,25 @@ impl PackedGrammarScratch {
     where
         I: IntoIterator<Item = (usize, Option<&'a mut crate::grammar::RequestGrammar>)>,
     {
-        static AVAILABLE_PARALLELISM: OnceLock<usize> = OnceLock::new();
-
         /// Guarantees every populated `slot_to_job` entry is reset to `None` on every exit
-        /// path (success, error, or panic), so unconstrained waves skip zero-filling the
-        /// entire slot table while keeping stale slot entries impossible.
+        /// path (success, error, or panic), reusing `dirty_slots` capacity across waves so
+        /// unconstrained waves skip zero-filling the entire slot table while keeping stale slot
+        /// entries impossible.
         struct SlotMapGuard<'s> {
             slot_to_job: &'s mut Vec<Option<usize>>,
-            dirty_slots: Vec<usize>,
+            dirty_slots: &'s mut Vec<usize>,
         }
 
         impl<'s> SlotMapGuard<'s> {
-            fn new(slot_to_job: &'s mut Vec<Option<usize>>) -> Self {
+            fn new(
+                slot_to_job: &'s mut Vec<Option<usize>>,
+                dirty_slots: &'s mut Vec<usize>,
+            ) -> Self {
                 debug_assert!(slot_to_job.iter().all(Option::is_none));
+                debug_assert!(dirty_slots.is_empty());
                 Self {
                     slot_to_job,
-                    dirty_slots: Vec::new(),
+                    dirty_slots,
                 }
             }
 
@@ -2804,19 +3019,16 @@ impl PackedGrammarScratch {
 
         impl Drop for SlotMapGuard<'_> {
             fn drop(&mut self) {
-                for &slot in &self.dirty_slots {
+                for &slot in self.dirty_slots.iter() {
                     self.slot_to_job[slot] = None;
                 }
+                self.dirty_slots.clear();
             }
         }
 
         self.spans.clear();
-        let step_width = if step.token_capacity > 0 {
-            layout.width.min(step.token_capacity)
-        } else {
-            layout.width
-        };
-        let mut slot_guard = SlotMapGuard::new(&mut self.slot_to_job);
+        let step_width = effective_packed_grammar_step_width(layout, step);
+        let mut slot_guard = SlotMapGuard::new(&mut self.slot_to_job, &mut self.dirty_slots);
         let mut job_meta: Vec<(usize, usize, usize, &[i32], Option<&[i32]>)> = Vec::new();
         let mut total_words = 0usize;
         for (row, lane) in step.lanes.iter().enumerate() {
@@ -2896,36 +3108,29 @@ impl PackedGrammarScratch {
             return Err("DP-EP split proposal completion lacks packed_grammar_drafts".into());
         }
 
-        let workers = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
-            let avail = *AVAILABLE_PARALLELISM.get_or_init(|| {
-                std::thread::available_parallelism()
-                    .map(std::num::NonZeroUsize::get)
-                    .unwrap_or(1)
-            });
-            avail
-                .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
-                .min(jobs.len() / 2)
+        let parallel_pool = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
+            packed_grammar_pool().filter(|pool| {
+                pool.current_num_threads()
+                    .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
+                    .min(jobs.len() / 2)
+                    >= 2
+            })
         } else {
-            1
+            None
         };
 
-        if workers >= 2 {
-            let chunk = jobs.len().div_ceil(workers);
-            std::thread::scope(|scope| {
-                for slice in jobs.chunks_mut(chunk) {
-                    scope.spawn(move || {
-                        for job in slice {
-                            job.result = fill_packed_grammar_active_for_lane(
-                                layout,
-                                job.grammar.as_deref_mut(),
-                                job.admission_mask,
-                                job.draft_row,
-                                job.limit,
-                                job.out,
-                            );
-                        }
-                    });
-                }
+        if let Some(pool) = parallel_pool {
+            pool.install(|| {
+                jobs.par_iter_mut().with_min_len(2).for_each(|job| {
+                    job.result = fill_packed_grammar_active_for_lane(
+                        layout,
+                        job.grammar.as_deref_mut(),
+                        job.admission_mask,
+                        job.draft_row,
+                        job.limit,
+                        job.out,
+                    );
+                });
             });
         } else {
             for job in &mut jobs {
@@ -2966,6 +3171,7 @@ where
         .width
         .checked_mul(layout.mask_words)
         .ok_or("packed grammar mask row extent overflow")?;
+    let step_width = effective_packed_grammar_step_width(layout, step);
     let mut rows = Vec::new();
     for (row, lane) in step.lanes.iter().enumerate() {
         let slot = lane.request.slot as usize;
@@ -2980,7 +3186,8 @@ where
             .get(row)
             .ok_or("split proposal drafts do not cover active lane row")?;
         let mut mask = vec![0i32; row_words];
-        fill_slot(slot, draft_row, lane.tokens, &mut mask)?;
+        let limit = lane.tokens.min(step_width).max(1);
+        fill_slot(slot, draft_row, limit, &mut mask)?;
         rows.push((row, mask));
     }
     Ok(rows)
@@ -7271,6 +7478,551 @@ mod tests {
                 "Flare SplitSpec A/B [{label}]: causal_rung_matrix={base_us:.2}->{win_us:.2} us ({:.2}x), demanded_verify_tokens={demand_base_ns:.0}->{demand_new_ns:.0} ns ({:.2}x)",
                 base_us / win_us.max(0.001),
                 demand_base_ns / demand_new_ns.max(1.0)
+            );
+        }
+    }
+
+    #[test]
+    fn split_catalog_max_packed_grammar_width_clamps_by_ladder_width_and_drafts() {
+        let mut catalog = SplitCatalog {
+            ladders: vec![
+                SplitLadder {
+                    is_narrow: false,
+                    batch_capacity: 64,
+                    token_capacity: 6,
+                    draft_tokens: 5,
+                    proposal_graph: 1,
+                    verifiers: vec![SplitVerifyEntry {
+                        graph_index: 2,
+                        packed_token_capacity: 128,
+                        binds_packed_grammar_mask: true,
+                    }],
+                },
+                SplitLadder {
+                    is_narrow: true,
+                    batch_capacity: 16,
+                    token_capacity: 8,
+                    draft_tokens: 7,
+                    proposal_graph: 3,
+                    verifiers: vec![SplitVerifyEntry {
+                        graph_index: 4,
+                        packed_token_capacity: 64,
+                        binds_packed_grammar_mask: false,
+                    }],
+                },
+            ],
+            packed_grammar: Some(PackedGrammarLayout {
+                batch_capacity: 64,
+                width: 8,
+                draft_depth: 7,
+                mask_words: 9,
+            }),
+        };
+        assert_eq!(catalog.max_packed_grammar_width_for_family(false), 6);
+        assert_eq!(catalog.max_packed_grammar_width_for_family(true), 0);
+        assert_eq!(catalog.max_packed_grammar_width(), 6);
+
+        // When drafts == 0 while token_capacity == 6, drafts + 1 == 1 clamps width to 1.
+        catalog.ladders[0].draft_tokens = 0;
+        assert_eq!(catalog.max_packed_grammar_width_for_family(false), 1);
+
+        // When no verifier binds packed_grammar_mask, width drops to 0.
+        catalog.ladders[0].verifiers[0].binds_packed_grammar_mask = false;
+        assert_eq!(catalog.max_packed_grammar_width_for_family(false), 0);
+        assert_eq!(catalog.max_packed_grammar_width(), 0);
+    }
+
+    #[test]
+    fn choose_hetero_verify_entry_causal_for_grammar_prefers_binding_and_audits_consistently() {
+        let ladder = SplitLadder {
+            is_narrow: false,
+            batch_capacity: 64,
+            token_capacity: 8,
+            draft_tokens: 7,
+            proposal_graph: 1,
+            verifiers: vec![
+                SplitVerifyEntry {
+                    graph_index: 10,
+                    packed_token_capacity: 64,
+                    binds_packed_grammar_mask: false,
+                },
+                SplitVerifyEntry {
+                    graph_index: 11,
+                    packed_token_capacity: 128,
+                    binds_packed_grammar_mask: true,
+                },
+                SplitVerifyEntry {
+                    graph_index: 12,
+                    packed_token_capacity: 256,
+                    binds_packed_grammar_mask: true,
+                },
+            ],
+        };
+        let conf = [0.20f32; 7];
+        let lanes: Vec<SplitLaneInput<'_>> = (0..32usize)
+            .map(|slot| SplitLaneInput {
+                slot,
+                generation: 1,
+                ceiling: 8,
+                confidence: &conf,
+            })
+            .collect();
+        let mut ctrl = SplitDepthController::default();
+        let dur = |entry: &SplitVerifyEntry| match entry.packed_token_capacity {
+            64 => Some(10_000_000u64),
+            128 => Some(40_000_000u64),
+            256 => Some(80_000_000u64),
+            _ => None,
+        };
+        // Unmasked low-confidence wave picks the smallest/fastest P=64.
+        let unmasked = ctrl.choose_hetero_verify_entry_causal_for_grammar(
+            &ladder,
+            &lanes,
+            256,
+            Some(5_000_000),
+            false,
+            dur,
+        );
+        assert_eq!(unmasked.packed_token_capacity, 64);
+        assert!(!unmasked.binds_packed_grammar_mask);
+
+        // Draft-dependent masked wave restricts candidates to binding rungs -> picks P=128.
+        let masked = ctrl.choose_hetero_verify_entry_causal_for_grammar(
+            &ladder,
+            &lanes,
+            256,
+            Some(5_000_000),
+            true,
+            dur,
+        );
+        assert_eq!(masked.packed_token_capacity, 128);
+        assert!(masked.binds_packed_grammar_mask);
+
+        // Retrospective audit with `require_packed_grammar_mask = true` agrees on P=128.
+        ctrl.observe_hetero_midpoint(&ladder, 256, Some(5_000_000), 128);
+        assert!(ctrl.observe_hetero_prestage_retrospective_for_grammar(
+            &ladder,
+            &lanes,
+            256,
+            Some(5_000_000),
+            Some(5_000_000),
+            128,
+            true,
+            dur,
+        ));
+
+        // When verify_budget=64 excludes every binding rung, safely falls back to P=64.
+        let tight = ctrl.choose_hetero_verify_entry_causal_for_grammar(
+            &ladder,
+            &lanes,
+            64,
+            Some(5_000_000),
+            true,
+            dur,
+        );
+        assert_eq!(tight.packed_token_capacity, 64);
+    }
+
+    #[test]
+    fn split_depth_populated_slots_keep_factors_inline_synced_on_sparse_slots() {
+        let mut ctrl = SplitDepthController::default();
+        let conf = [0.90f32, 0.80, 0.70, 0.60, 0.50, 0.40, 0.30];
+        let sparse_slots = [3usize, 63, 255, 511];
+        for step in 0..6usize {
+            let outcomes: Vec<SplitLaneOutcome<'_>> = sparse_slots
+                .iter()
+                .map(|&slot| SplitLaneOutcome {
+                    slot,
+                    generation: 7,
+                    offered: 7,
+                    accepted: (slot + step) % 8,
+                    confidence: &conf,
+                    survival: None,
+                })
+                .collect();
+            ctrl.observe_round(false, 512, 8, 7, 1024, 90_000, true, 16, &outcomes);
+        }
+        assert_eq!(ctrl.populated_slots.len(), sparse_slots.len());
+        for &slot in &sparse_slots {
+            let inline = ctrl.lane_factors_inline(slot, 7);
+            for d in 0..INLINE_CAUSAL_DEPTHS {
+                assert_eq!(
+                    inline[d].to_bits(),
+                    ctrl.calibration_factor(slot, 7, d).to_bits(),
+                    "sparse slot {slot} depth {d} mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_grammar_scratch_and_legacy_builder_share_step_width_clamp_and_pool_parity() {
+        use crate::execution::PackedGrammarLayout;
+        use crate::grammar::GrammarCompiler;
+        use crate::model::CoreParameters;
+        use serde_json::json;
+
+        let mut vocab = serde_json::Map::new();
+        for b in 0u32..256 {
+            let s = if (0x20..0x7f).contains(&b) {
+                char::from_u32(b).unwrap().to_string()
+            } else {
+                format!("<0x{b:02X}>")
+            };
+            vocab.insert(s, json!(b));
+        }
+        vocab.insert("<eos>".into(), json!(256));
+        let raw = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 256, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}]},
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
+        let tok = tokenizers::Tokenizer::from_bytes(raw.to_string().as_bytes()).unwrap();
+        let compiler = GrammarCompiler::new(&tok, 257, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "k": { "const": "ok" } },
+            "required": ["k"],
+            "additionalProperties": false
+        });
+        let layout = PackedGrammarLayout {
+            batch_capacity: 16,
+            width: 8,
+            draft_depth: 7,
+            mask_words: 9,
+        };
+        let n_lanes = 12usize; // >= PARALLEL_PACKED_GRAMMAR_MIN_LANES (4) -> exercises rayon pool
+        let mut grammars_fast: Vec<crate::grammar::RequestGrammar> = (0..n_lanes)
+            .map(|_| compiler.compile_json_schema(&schema).unwrap())
+            .collect();
+        let mut grammars_legacy: Vec<crate::grammar::RequestGrammar> = (0..n_lanes)
+            .map(|_| compiler.compile_json_schema(&schema).unwrap())
+            .collect();
+        let admissions: Vec<Option<Admission>> = (0..n_lanes)
+            .map(|slot| {
+                Some(Admission {
+                    handle: RequestHandle {
+                        slot: slot as u32,
+                        generation: 1,
+                    },
+                    sampling: SamplingParameters::default(),
+                    core_parameters: CoreParameters::default(),
+                    max_new_tokens: 32,
+                    prompt: vec![0],
+                    data: PromptData::default(),
+                    grammar: AdmissionGrammar::Masked(grammars_fast[slot].mask().to_vec()),
+                    ignore_eos: false,
+                    prompt_logprobs: false,
+                })
+            })
+            .collect();
+        // Deliberately pass `lane.tokens = 8 > step.token_capacity = 6` to verify both builders
+        // clamp identically via `effective_packed_grammar_step_width`.
+        let step_d5 = ScheduledStep {
+            kind: GraphKind::Speculative,
+            batch_capacity: 16,
+            token_capacity: 6,
+            draft_tokens: 5,
+            packed_token_capacity: 96,
+            mixed: None,
+            lanes: (0..n_lanes)
+                .map(|slot| ScheduledLane {
+                    request: RequestHandle {
+                        slot: slot as u32,
+                        generation: 1,
+                    },
+                    start_position: 1,
+                    tokens: 8,
+                })
+                .collect(),
+            requires_feedback: true,
+        };
+        let sample_draft: Vec<i32> = b"{\"k\":\"o".iter().map(|&b| i32::from(b)).collect();
+        let drafts: Vec<Vec<i32>> = (0..n_lanes).map(|_| sample_draft.clone()).collect();
+
+        let mut scratch = PackedGrammarScratch::default();
+        scratch
+            .build_active(
+                layout,
+                &step_d5,
+                &drafts,
+                &admissions,
+                grammars_fast
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(s, g)| (s, Some(g))),
+            )
+            .unwrap();
+        let fast_rows = scratch.borrow_rows();
+        assert_eq!(fast_rows.len(), n_lanes);
+
+        let mut observed_limits = Vec::new();
+        let legacy_rows = build_packed_grammar_buffers(
+            layout,
+            &step_d5,
+            &drafts,
+            &admissions,
+            |slot, draft_row, limit, out| {
+                observed_limits.push(limit);
+                fill_packed_grammar_for_lane(
+                    layout,
+                    Some(&mut grammars_legacy[slot]),
+                    admissions[slot].as_ref().and_then(|a| a.grammar.mask()),
+                    draft_row,
+                    limit,
+                    out,
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(observed_limits, vec![6; n_lanes]);
+        assert_eq!(legacy_rows.len(), n_lanes);
+        for (fast, (leg_row, leg_mask)) in fast_rows.iter().zip(&legacy_rows) {
+            assert_eq!(fast.row, *leg_row);
+            assert!(fast.mask.len() <= 6 * layout.mask_words);
+            assert_eq!(fast.mask, &leg_mask[..fast.mask.len()]);
+            // Trailing omitted positions beyond active prefix must be neutral `-1i32`.
+            assert!(leg_mask[fast.mask.len()..].iter().all(|&w| w == -1));
+        }
+        assert!(scratch.dirty_slots.is_empty());
+        assert!(scratch.slot_to_job.iter().all(Option::is_none));
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark; run with --release -- --ignored --nocapture --test-threads=1"]
+    fn packed_grammar_scratch_pool_vs_scoped_threads_offcard_ab_c16_to_c2048() {
+        use crate::execution::PackedGrammarLayout;
+        use crate::grammar::GrammarCompiler;
+        use crate::model::CoreParameters;
+        use serde_json::json;
+
+        let mut vocab = serde_json::Map::new();
+        for b in 0u32..256 {
+            let s = if (0x20..0x7f).contains(&b) {
+                char::from_u32(b).unwrap().to_string()
+            } else {
+                format!("<0x{b:02X}>")
+            };
+            vocab.insert(s, json!(b));
+        }
+        vocab.insert("<eos>".into(), json!(256));
+        let raw = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 256, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {"type": "Sequence", "decoders": [{"type": "ByteFallback"}]},
+            "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        });
+        let tok = tokenizers::Tokenizer::from_bytes(raw.to_string().as_bytes()).unwrap();
+        let compiler = GrammarCompiler::new(&tok, 257, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "tool": { "type": "string", "minLength": 2, "maxLength": 16 } },
+            "required": ["tool"],
+            "additionalProperties": false
+        });
+        let sample_draft: Vec<i32> = b"{\"tool\"".iter().map(|&b| i32::from(b)).collect();
+
+        // Warm up the lazily initialized rayon pool before timing.
+        let _ = packed_grammar_pool();
+
+        for &(label, batch, w, d) in &[
+            ("C16-b4-D7", 4usize, 8usize, 7usize),
+            ("C64-b16-D7", 16, 8, 7),
+            ("C256-b64-D7", 64, 8, 7),
+            ("C512-b128-D7", 128, 8, 7),
+            ("C1024-b256-D7", 256, 8, 7),
+            ("C2048-b512-D7", 512, 8, 7),
+            ("C1024-b256-D5", 256, 6, 5),
+            ("C2048-b512-D5", 512, 6, 5),
+        ] {
+            let layout = PackedGrammarLayout {
+                batch_capacity: batch,
+                width: w,
+                draft_depth: d,
+                mask_words: 9,
+            };
+            let mut grammars: Vec<crate::grammar::RequestGrammar> = (0..batch)
+                .map(|_| compiler.compile_json_schema(&schema).unwrap())
+                .collect();
+            let admissions: Vec<Option<Admission>> = (0..batch)
+                .map(|slot| {
+                    Some(Admission {
+                        handle: RequestHandle {
+                            slot: slot as u32,
+                            generation: 1,
+                        },
+                        sampling: SamplingParameters::default(),
+                        core_parameters: CoreParameters::default(),
+                        max_new_tokens: 32,
+                        prompt: vec![0],
+                        data: PromptData::default(),
+                        grammar: AdmissionGrammar::Masked(grammars[slot].mask().to_vec()),
+                        ignore_eos: false,
+                        prompt_logprobs: false,
+                    })
+                })
+                .collect();
+            let step = ScheduledStep {
+                kind: GraphKind::Speculative,
+                batch_capacity: batch,
+                token_capacity: w,
+                draft_tokens: d,
+                packed_token_capacity: batch * w,
+                mixed: None,
+                lanes: (0..batch)
+                    .map(|slot| ScheduledLane {
+                        request: RequestHandle {
+                            slot: slot as u32,
+                            generation: 1,
+                        },
+                        start_position: 1,
+                        tokens: w,
+                    })
+                    .collect(),
+                requires_feedback: true,
+            };
+            let drafts: Vec<Vec<i32>> = (0..batch).map(|_| sample_draft[..d].to_vec()).collect();
+            let mut scratch_pool = PackedGrammarScratch::default();
+            let mut scoped_words = vec![0i32; batch * w * layout.mask_words];
+
+            // Warmup + exact parity check against legacy `std::thread::scope` fan-out.
+            scratch_pool
+                .build_active(
+                    layout,
+                    &step,
+                    &drafts,
+                    &admissions,
+                    grammars.iter_mut().enumerate().map(|(s, g)| (s, Some(g))),
+                )
+                .unwrap();
+            let pool_snapshot: Vec<Vec<i32>> = scratch_pool
+                .borrow_rows()
+                .iter()
+                .map(|r| r.mask.to_vec())
+                .collect();
+
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
+                .min(batch / 2)
+                .max(1);
+            let run_scoped = |grammars: &mut [crate::grammar::RequestGrammar],
+                              words: &mut [i32]|
+             -> Vec<usize> {
+                let row_words = w * layout.mask_words;
+                let mut valid_counts = vec![0usize; batch];
+                let chunk = batch.div_ceil(workers);
+                std::thread::scope(|scope| {
+                    for ((g_slice, w_slice), (v_slice, (a_slice, d_slice))) in grammars
+                        .chunks_mut(chunk)
+                        .zip(words.chunks_mut(chunk * row_words))
+                        .zip(
+                            valid_counts.chunks_mut(chunk).zip(
+                                admissions.chunks(chunk).zip(drafts.chunks(chunk)),
+                            ),
+                        )
+                    {
+                        scope.spawn(move || {
+                            for i in 0..g_slice.len() {
+                                let out = &mut w_slice[i * row_words..(i + 1) * row_words];
+                                v_slice[i] = fill_packed_grammar_active_for_lane(
+                                    layout,
+                                    Some(&mut g_slice[i]),
+                                    a_slice[i].as_ref().and_then(|a| a.grammar.mask()),
+                                    &d_slice[i],
+                                    w,
+                                    out,
+                                )
+                                .unwrap();
+                            }
+                        });
+                    }
+                });
+                valid_counts
+            };
+
+            let scoped_counts = run_scoped(&mut grammars, &mut scoped_words);
+            for (row, &cnt) in scoped_counts.iter().enumerate() {
+                let base = row * w * layout.mask_words;
+                assert_eq!(
+                    pool_snapshot[row].as_slice(),
+                    &scoped_words[base..base + cnt * layout.mask_words],
+                    "pool vs scoped mismatch at [{label}] row={row}"
+                );
+            }
+
+            let iters = if batch >= 256 {
+                30usize
+            } else if batch >= 64 {
+                80usize
+            } else {
+                200usize
+            };
+
+            // Interleaved A/B/B/A timing so host scheduling / cgroup bursts affect both arms
+            // symmetrically across every concurrency rung.
+            let half = (iters / 2).max(1);
+            let mut scoped_ns = 0u128;
+            let mut pool_ns = 0u128;
+            for _ in 0..half {
+                let ts = std::time::Instant::now();
+                std::hint::black_box(run_scoped(&mut grammars, &mut scoped_words));
+                scoped_ns += ts.elapsed().as_nanos();
+
+                let tp = std::time::Instant::now();
+                scratch_pool
+                    .build_active(
+                        layout,
+                        &step,
+                        &drafts,
+                        &admissions,
+                        grammars.iter_mut().enumerate().map(|(s, g)| (s, Some(g))),
+                    )
+                    .unwrap();
+                std::hint::black_box(scratch_pool.borrow_rows().len());
+                pool_ns += tp.elapsed().as_nanos();
+
+                let tp2 = std::time::Instant::now();
+                scratch_pool
+                    .build_active(
+                        layout,
+                        &step,
+                        &drafts,
+                        &admissions,
+                        grammars.iter_mut().enumerate().map(|(s, g)| (s, Some(g))),
+                    )
+                    .unwrap();
+                std::hint::black_box(scratch_pool.borrow_rows().len());
+                pool_ns += tp2.elapsed().as_nanos();
+
+                let ts2 = std::time::Instant::now();
+                std::hint::black_box(run_scoped(&mut grammars, &mut scoped_words));
+                scoped_ns += ts2.elapsed().as_nanos();
+            }
+            let total_iters = (half * 2) as f64;
+            let scoped_us = scoped_ns as f64 / (total_iters * 1_000.0);
+            let pool_us = pool_ns as f64 / (total_iters * 1_000.0);
+
+            eprintln!(
+                "Flare PackedGrammar A/B [{label}]: std::thread::scope={scoped_us:.2} us -> rayon::ThreadPool={pool_us:.2} us ({:.2}x, delta={:+.2} us/wave)",
+                scoped_us / pool_us.max(0.001),
+                pool_us - scoped_us,
             );
         }
     }
