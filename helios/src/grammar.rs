@@ -176,6 +176,8 @@ impl serde::Serialize for CanonicalSchema<'_> {
         }
         // Single pass over keys avoids 6 separate `IndexMap::contains_key` hash
         // probes and skips sorting when keys are already in bytewise order.
+        // Complete the scan rather than breaking early on `has_applicator` so
+        // `is_sorted` always reflects the entire key sequence.
         let mut has_applicator = false;
         let mut is_sorted = true;
         let mut prev: &str = "";
@@ -183,7 +185,6 @@ impl serde::Serialize for CanonicalSchema<'_> {
             let ks = key.as_str();
             if ORDER_SENSITIVE_SCHEMA_APPLICATORS.contains(&ks) {
                 has_applicator = true;
-                break;
             }
             if ks < prev {
                 is_sorted = false;
@@ -550,8 +551,10 @@ impl Drop for TlsBufResetGuard<'_> {
 
 /// Serialize `ctx` via `write` into a bounded thread-local buffer and pass a
 /// borrowed cache key alongside `ctx` to `f`, avoiding per-lookup `Vec<u8>` and
-/// `Arc<[u8]>` allocations on cache hits without cloning owned inputs like
-/// `TopLevelGrammar`. Re-entrant calls fall back to a local `Vec`.
+/// `Arc<[u8]>` allocations on non-reentrant cache hits without cloning owned
+/// inputs like `TopLevelGrammar`. Defensive re-entrant calls (none exist among
+/// current admission callers) take the `try_borrow_mut` fallback and allocate a
+/// local `Vec`.
 fn with_serialized_key_with<C, R>(
     ctx: C,
     write: impl FnOnce(&C, &mut Vec<u8>) -> serde_json::Result<()>,
@@ -1855,9 +1858,12 @@ impl GrammarCompiler {
                 "custom tool format requires a bounded Lark or regex grammar",
             ));
         }
-        // `validation_regex_cache` is private to `validate_regex_pattern`, so the raw
-        // regex source bytes form an exact 1-to-1 cache key with zero serialization or
-        // `TopLevelGrammar::from_regex` allocation on cache hits.
+        // `validation_regex_cache` is private to `validate_regex_pattern` and stores
+        // only `()`, so the raw regex source bytes form an exact 1-to-1 cache key
+        // with zero serialization or `TopLevelGrammar::from_regex` allocation on hits.
+        // Note: key length (and therefore `resident_bytes` / eviction accounting) tracks
+        // raw regex bytes rather than `CanonicalTopLevelGrammar`; if this pool is ever
+        // shared with other grammar kinds, revert to canonical grammar keys.
         let key = BorrowedGrammarKey::from_slice(source.as_bytes());
         self.validation_regex_cache.get_or_compile_borrowed(key, |_| {
             let grammar = TopLevelGrammar::from_regex(source);
