@@ -44,9 +44,11 @@ struct Vm<'a> {
     hint_texts: Vec<&'a str>,
 }
 
-fn estimate_output_capacity(context: &Map<String, Json>) -> usize {
+pub(super) const MAX_ESTIMATED_OUTPUT_CAP: usize = 256 * 1024;
+pub(super) const MAX_RANGE_PREALLOC: usize = 65_536;
+
+pub(super) fn estimate_output_capacity(context: &Map<String, Json>) -> usize {
     const BASE_CAP: usize = 256;
-    const MAX_CAP: usize = 4 * 1024 * 1024;
     let mut cap = BASE_CAP;
     if let Some(Json::Array(messages)) = context.get("messages") {
         cap = cap.saturating_add(messages.len().saturating_mul(64));
@@ -67,9 +69,29 @@ fn estimate_output_capacity(context: &Map<String, Json>) -> usize {
                     _ => {}
                 }
             }
+            if cap >= MAX_ESTIMATED_OUTPUT_CAP {
+                return MAX_ESTIMATED_OUTPUT_CAP;
+            }
         }
     }
-    cap.min(MAX_CAP)
+    cap.min(MAX_ESTIMATED_OUTPUT_CAP)
+}
+
+pub(super) fn range_prealloc_capacity(start: i64, end: i64, step: i64) -> usize {
+    let raw = if step < 0 {
+        if start > end {
+            (i128::from(start) - i128::from(end) - 1) / i128::from(step.unsigned_abs()) + 1
+        } else {
+            return 0;
+        }
+    } else if step > 0 && start < end {
+        (i128::from(end) - i128::from(start) - 1) / i128::from(step) + 1
+    } else {
+        return 0;
+    };
+    usize::try_from(raw)
+        .unwrap_or(MAX_RANGE_PREALLOC)
+        .min(MAX_RANGE_PREALLOC)
 }
 
 pub(super) fn render(
@@ -371,7 +393,13 @@ impl<'a> Vm<'a> {
                     }
                     I::Test(id) => {
                         let call = &self.template.calls[id as usize];
-                        let count = call.positional + call.keywords.len();
+                        if let Some(&kw) = call.keywords.first() {
+                            return Err(Error::new(format!(
+                                "unknown keyword argument {}",
+                                self.template.names[kw as usize]
+                            )));
+                        }
+                        let count = call.positional;
                         let args_start = self.stack.len() - count;
                         let target_idx = args_start - 1;
                         let name = self.template.names[call.name as usize].as_str();
@@ -915,15 +943,19 @@ fn slice<'a>(
     let stop = bound(&end, if step < 0 { -1 } else { n }, n)?;
     let count = if step < 0 {
         if i > stop {
-            ((i - stop - 1) / (-step) + 1) as usize
+            let span = i128::from(i) - i128::from(stop) - 1;
+            let stride = i128::from(step.unsigned_abs());
+            usize::try_from(span / stride + 1).unwrap_or(0)
         } else {
             0
         }
     } else if i < stop {
-        ((stop - i - 1) / step + 1) as usize
+        let span = i128::from(stop) - i128::from(i) - 1;
+        usize::try_from(span / i128::from(step) + 1).unwrap_or(0)
     } else {
         0
-    };
+    }
+    .min(value.len());
     let mut items = Vec::with_capacity(count);
     match &value {
         Value::Array(slice) => {
@@ -1089,17 +1121,7 @@ fn function_value<'a>(
             if step == 0 {
                 return Err(Error::new("range step cannot be zero"));
             }
-            let count = if step < 0 {
-                if i > end {
-                    ((i as i128 - end as i128 - 1) / (-(step as i128)) + 1) as usize
-                } else {
-                    0
-                }
-            } else if i < end {
-                ((end as i128 - i as i128 - 1) / (step as i128) + 1) as usize
-            } else {
-                0
-            };
+            let count = range_prealloc_capacity(i, end, step);
             let mut items = Vec::with_capacity(count);
             while if step < 0 { i > end } else { i < end } {
                 items.push(Value::Int(i));

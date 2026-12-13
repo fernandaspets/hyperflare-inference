@@ -1101,6 +1101,64 @@ fn agentic_multi_turn_template_and_string_slices_match_minijinja_and_provenance(
 }
 
 #[test]
+fn rev8706_hardening_slice_i64_min_range_prealloc_test_kwargs_and_output_cap() {
+    // 1. Non-string and string slices with JSON-sourced `i64::MIN` step must not overflow in debug.
+    let min_step_ctx = json!({
+        "arr": [10, 20, 30, 40, 50, 60],
+        "empty": [],
+        "s": "abcdef",
+        "step": i64::MIN,
+    });
+    for expr in ["arr[::step]", "empty[::step]", "s[::step]"] {
+        let tpl = CompiledTemplate::compile(&format!("{{{{ {expr} }}}}")).unwrap();
+        let got = tpl.render(min_step_ctx.as_object().unwrap(), &[]).unwrap();
+        let expected = match expr {
+            "arr[::step]" => "[60]",
+            "empty[::step]" => "[]",
+            "s[::step]" => "f",
+            _ => unreachable!(),
+        };
+        assert_eq!(got.text, expected, "expr={expr}");
+    }
+
+    // 2. `range_prealloc_capacity` bounds pathological ranges without truncation or OOM pre-sizing.
+    assert_eq!(super::vm::range_prealloc_capacity(0, 10, 1), 10);
+    assert_eq!(super::vm::range_prealloc_capacity(10, 0, -3), 4);
+    assert_eq!(super::vm::range_prealloc_capacity(5, 0, i64::MIN), 1);
+    assert_eq!(super::vm::range_prealloc_capacity(0, 10, -1), 0);
+    assert_eq!(
+        super::vm::range_prealloc_capacity(0, i64::MAX, 1),
+        super::vm::MAX_RANGE_PREALLOC
+    );
+    assert_eq!(
+        super::vm::range_prealloc_capacity(i64::MIN, i64::MAX, 1),
+        super::vm::MAX_RANGE_PREALLOC
+    );
+    assert_eq!(
+        super::vm::range_prealloc_capacity(i64::MAX, i64::MIN, -1),
+        super::vm::MAX_RANGE_PREALLOC
+    );
+
+    // 3. `estimate_output_capacity` caps eager per-render reservation at 256 KiB.
+    let huge = "x".repeat(2 * 1024 * 1024);
+    let huge_ctx = json!({"messages": [{"role": "user", "content": huge}]});
+    assert_eq!(
+        super::vm::estimate_output_capacity(huge_ctx.as_object().unwrap()),
+        super::vm::MAX_ESTIMATED_OUTPUT_CAP
+    );
+
+    // 4. Unexpected keyword arguments on Jinja `is <test>(k=v)` fail closed (matching minijinja).
+    for bad_tpl in ["{{ 1 is defined(foo=2) }}", "{{ 'a' is string(extra=1) }}"] {
+        let tpl = CompiledTemplate::compile(bad_tpl).unwrap();
+        let err = tpl.render(&serde_json::Map::new(), &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown keyword argument"),
+            "template={bad_tpl} err={err}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "CPU A/B microbenchmark for Jinja VM multi-turn chat template rendering"]
 fn bench_jinja_vm_multi_turn_and_long_string_slices() {
     use std::hint::black_box;
