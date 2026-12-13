@@ -558,6 +558,10 @@ pub(super) struct RenderedPrefixCache<V = crate::frontend::RenderedPrefix> {
     protected_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    /// Test-only switch allowing corrupted-arena recovery tests to exercise the
+    /// release-mode atomic reset paths without aborting on `debug_assert!`.
+    #[cfg(test)]
+    allow_corrupted_recovery: bool,
 }
 
 impl<V> Default for RenderedPrefixCache<V> {
@@ -593,7 +597,33 @@ impl<V> RenderedPrefixCache<V> {
             protected_bytes: 0,
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(2),
+            #[cfg(test)]
+            allow_corrupted_recovery: false,
         }
+    }
+
+    #[inline]
+    fn report_arena_invariant_violation(&self, msg: &str) {
+        #[cfg(test)]
+        if self.allow_corrupted_recovery {
+            return;
+        }
+        debug_assert!(false, "{msg}");
+    }
+
+    /// Atomically clears all cached entries, tier lists, arena slots, and byte
+    /// accounting while preserving in-flight single-flight waiters and cache
+    /// limits. Invoked on release-mode arena/tier corruption so the cache never
+    /// stays half-open with unreachable `index` or leaked `arc_counts` entries.
+    fn reset_corrupted_state(&mut self) {
+        self.index.clear();
+        self.slots.clear();
+        self.free_head = NONE_SLOT;
+        self.tiers = [TierList::default(), TierList::default()];
+        self.arc_counts.clear();
+        self.total_bytes = 0;
+        self.protected_entries = 0;
+        self.protected_bytes = 0;
     }
 
     #[inline]
@@ -601,7 +631,9 @@ impl<V> RenderedPrefixCache<V> {
         match self.slots.get(idx as usize) {
             Some(ArenaSlot::Occupied(slot)) => Some(slot),
             _ => {
-                debug_assert!(false, "live index referenced an invalid or free SLRU slot");
+                self.report_arena_invariant_violation(
+                    "live index referenced an invalid or free SLRU slot",
+                );
                 None
             }
         }
@@ -609,12 +641,15 @@ impl<V> RenderedPrefixCache<V> {
 
     #[inline]
     fn slot_mut(&mut self, idx: u32) -> Option<&mut PrefixSlot<V>> {
+        if !matches!(self.slots.get(idx as usize), Some(ArenaSlot::Occupied(_))) {
+            self.report_arena_invariant_violation(
+                "live index referenced an invalid or free SLRU slot",
+            );
+            return None;
+        }
         match self.slots.get_mut(idx as usize) {
             Some(ArenaSlot::Occupied(slot)) => Some(slot),
-            _ => {
-                debug_assert!(false, "live index referenced an invalid or free SLRU slot");
-                None
-            }
+            _ => None,
         }
     }
 
@@ -628,15 +663,17 @@ impl<V> RenderedPrefixCache<V> {
                 self.slots[idx as usize] = ArenaSlot::Occupied(slot);
                 return Ok(idx);
             }
-            debug_assert!(false, "free list referenced an invalid or occupied SLRU slot");
+            self.report_arena_invariant_violation(
+                "free list referenced an invalid or occupied SLRU slot",
+            );
             self.free_head = NONE_SLOT;
         }
         let Ok(idx) = u32::try_from(self.slots.len()) else {
-            debug_assert!(false, "SLRU arena exceeded u32::MAX slots");
+            self.report_arena_invariant_violation("SLRU arena exceeded u32::MAX slots");
             return Err(slot);
         };
         if idx == NONE_SLOT {
-            debug_assert!(false, "SLRU arena collided with sentinel slot");
+            self.report_arena_invariant_violation("SLRU arena collided with sentinel slot");
             return Err(slot);
         }
         self.slots.push(ArenaSlot::Occupied(slot));
@@ -646,7 +683,9 @@ impl<V> RenderedPrefixCache<V> {
     #[inline]
     fn free_slot(&mut self, idx: u32) -> Option<PrefixSlot<V>> {
         if !matches!(self.slots.get(idx as usize), Some(ArenaSlot::Occupied(_))) {
-            debug_assert!(false, "double-free or out-of-bounds free of SLRU slot");
+            self.report_arena_invariant_violation(
+                "double-free or out-of-bounds free of SLRU slot",
+            );
             return None;
         }
         let prev_free = self.free_head;
@@ -663,26 +702,28 @@ impl<V> RenderedPrefixCache<V> {
     }
 
     #[inline]
-    fn link_mru(&mut self, tier: u8, idx: u32) {
+    fn link_mru(&mut self, tier: u8, idx: u32) -> bool {
         let t = usize::from(tier);
         let old_mru = self.tiers[t].mru;
         {
             let Some(slot) = self.slot_mut(idx) else {
-                return;
+                return false;
             };
             slot.tier = tier;
             slot.prev = old_mru;
             slot.next = NONE_SLOT;
         }
         if old_mru != NONE_SLOT {
-            if let Some(prev_slot) = self.slot_mut(old_mru) {
-                prev_slot.next = idx;
-            }
+            let Some(prev_slot) = self.slot_mut(old_mru) else {
+                return false;
+            };
+            prev_slot.next = idx;
         } else {
             self.tiers[t].lru = idx;
         }
         self.tiers[t].mru = idx;
         self.tiers[t].len += 1;
+        true
     }
 
     #[inline]
@@ -698,16 +739,18 @@ impl<V> RenderedPrefixCache<V> {
         };
         let t = usize::from(tier);
         if prev != NONE_SLOT {
-            if let Some(prev_slot) = self.slot_mut(prev) {
-                prev_slot.next = next;
-            }
+            let Some(prev_slot) = self.slot_mut(prev) else {
+                return false;
+            };
+            prev_slot.next = next;
         } else {
             self.tiers[t].lru = next;
         }
         if next != NONE_SLOT {
-            if let Some(next_slot) = self.slot_mut(next) {
-                next_slot.prev = prev;
-            }
+            let Some(next_slot) = self.slot_mut(next) else {
+                return false;
+            };
+            next_slot.prev = prev;
         } else {
             self.tiers[t].mru = prev;
         }
@@ -716,16 +759,14 @@ impl<V> RenderedPrefixCache<V> {
     }
 
     #[inline]
-    fn move_to_mru(&mut self, idx: u32, target_tier: u8) {
+    fn move_to_mru(&mut self, idx: u32, target_tier: u8) -> bool {
         let Some(cur_tier) = self.slot_ref(idx).map(|s| s.tier) else {
-            return;
+            return false;
         };
         if cur_tier == target_tier && self.tiers[usize::from(target_tier)].mru == idx {
-            return;
+            return true;
         }
-        if self.unlink(idx) {
-            self.link_mru(target_tier, idx);
-        }
+        self.unlink(idx) && self.link_mru(target_tier, idx)
     }
 
     fn clear_inflight_if_same(&mut self, sys_key: u64, cell: &Arc<SingleFlightCell<V>>) {
@@ -745,7 +786,7 @@ impl<V> RenderedPrefixCache<V> {
             .slot_ref(idx)
             .map(|slot| (slot.tier, slot.estimated_bytes))
         else {
-            self.index.remove(&key);
+            self.reset_corrupted_state();
             return None;
         };
         if old_tier != new_tier {
@@ -757,7 +798,10 @@ impl<V> RenderedPrefixCache<V> {
                 self.protected_bytes = self.protected_bytes.saturating_sub(est_bytes);
             }
         }
-        self.move_to_mru(idx, new_tier);
+        if !self.move_to_mru(idx, new_tier) {
+            self.reset_corrupted_state();
+            return None;
+        }
         self.slot_ref(idx).map(|slot| slot.prefix.clone())
     }
 
@@ -766,10 +810,13 @@ impl<V> RenderedPrefixCache<V> {
     fn touch_keep_tier(&mut self, key: u64) -> Option<Arc<V>> {
         let &idx = self.index.get(&key)?;
         let Some(tier) = self.slot_ref(idx).map(|slot| slot.tier) else {
-            self.index.remove(&key);
+            self.reset_corrupted_state();
             return None;
         };
-        self.move_to_mru(idx, tier);
+        if !self.move_to_mru(idx, tier) {
+            self.reset_corrupted_state();
+            return None;
+        }
         self.slot_ref(idx).map(|slot| slot.prefix.clone())
     }
 
@@ -787,21 +834,20 @@ impl<V> RenderedPrefixCache<V> {
         {
             let victim_idx = self.tiers[usize::from(TIER_PROTECTED)].lru;
             if victim_idx == NONE_SLOT {
+                self.reset_corrupted_state();
                 break;
             }
             let Some(victim_bytes) = self.slot_ref(victim_idx).map(|slot| slot.estimated_bytes)
             else {
-                self.tiers[usize::from(TIER_PROTECTED)] = TierList::default();
-                self.protected_entries = 0;
-                self.protected_bytes = 0;
+                self.reset_corrupted_state();
                 break;
             };
-            if !self.unlink(victim_idx) {
+            if !self.unlink(victim_idx) || !self.link_mru(TIER_PROBATIONARY, victim_idx) {
+                self.reset_corrupted_state();
                 break;
             }
             self.protected_entries = self.protected_entries.saturating_sub(1);
             self.protected_bytes = self.protected_bytes.saturating_sub(victim_bytes);
-            self.link_mru(TIER_PROBATIONARY, victim_idx);
         }
     }
 
@@ -1051,9 +1097,9 @@ impl<V> RenderedPrefixCache<V> {
                 let old_tier = existing.tier;
                 let old_bytes = existing.estimated_bytes;
                 let eff_tier = old_tier.max(tier);
+                let new_arc = Arc::clone(&prefix);
                 let old = std::mem::replace(&mut existing.prefix, prefix);
                 existing.estimated_bytes = bytes;
-                self.move_to_mru(idx, eff_tier);
                 if old_tier == TIER_PROTECTED {
                     self.protected_bytes = self.protected_bytes.saturating_sub(old_bytes);
                 }
@@ -1063,16 +1109,18 @@ impl<V> RenderedPrefixCache<V> {
                     }
                     self.protected_bytes = self.protected_bytes.saturating_add(bytes);
                 }
-                if Arc::as_ptr(&old) as usize != ptr
-                    && let Some(new_arc) = self.slot_ref(idx).map(|s| s.prefix.clone())
-                {
+                if Arc::as_ptr(&old) as usize != ptr {
                     self.release_arc_bytes(&old);
                     self.track_arc_bytes(&new_arc, bytes);
+                }
+                if !self.move_to_mru(idx, eff_tier) {
+                    self.reset_corrupted_state();
+                    return;
                 }
                 self.demote_protected_if_needed();
                 return;
             }
-            self.index.remove(&key);
+            self.reset_corrupted_state();
         }
         let added_bytes = if self.arc_counts.contains_key(&ptr) {
             0
@@ -1083,30 +1131,17 @@ impl<V> RenderedPrefixCache<V> {
             || self.total_bytes.saturating_add(added_bytes) > self.max_bytes)
             && !self.index.is_empty()
         {
-            let (victim_tier, victim_idx) =
-                if self.tiers[usize::from(TIER_PROBATIONARY)].lru != NONE_SLOT {
-                    (
-                        TIER_PROBATIONARY,
-                        self.tiers[usize::from(TIER_PROBATIONARY)].lru,
-                    )
-                } else {
-                    (
-                        TIER_PROTECTED,
-                        self.tiers[usize::from(TIER_PROTECTED)].lru,
-                    )
-                };
-            if victim_idx == NONE_SLOT {
-                break;
-            }
-            if !self.unlink(victim_idx) {
-                self.tiers[usize::from(victim_tier)] = TierList::default();
-                if victim_tier == TIER_PROTECTED {
-                    self.protected_entries = 0;
-                    self.protected_bytes = 0;
-                }
+            let victim_idx = if self.tiers[usize::from(TIER_PROBATIONARY)].lru != NONE_SLOT {
+                self.tiers[usize::from(TIER_PROBATIONARY)].lru
+            } else {
+                self.tiers[usize::from(TIER_PROTECTED)].lru
+            };
+            if victim_idx == NONE_SLOT || !self.unlink(victim_idx) {
+                self.reset_corrupted_state();
                 break;
             }
             let Some(removed) = self.free_slot(victim_idx) else {
+                self.reset_corrupted_state();
                 break;
             };
             let _ = self.index.remove(&removed.key);
@@ -1117,6 +1152,7 @@ impl<V> RenderedPrefixCache<V> {
             }
             self.release_arc_bytes(&removed.prefix);
         }
+        let inserted_prefix = Arc::clone(&prefix);
         let Ok(idx) = self.alloc_slot(PrefixSlot {
             key,
             prefix,
@@ -1127,11 +1163,12 @@ impl<V> RenderedPrefixCache<V> {
         }) else {
             return;
         };
-        if let Some(inserted_prefix) = self.slot_ref(idx).map(|s| s.prefix.clone()) {
-            self.track_arc_bytes(&inserted_prefix, bytes);
+        if !self.link_mru(tier, idx) {
+            self.reset_corrupted_state();
+            return;
         }
+        self.track_arc_bytes(&inserted_prefix, bytes);
         self.index.insert(key, idx);
-        self.link_mru(tier, idx);
         if tier == TIER_PROTECTED {
             self.protected_entries = self.protected_entries.saturating_add(1);
             self.protected_bytes = self.protected_bytes.saturating_add(bytes);
@@ -1287,12 +1324,19 @@ impl PrefixKeys {
         }
     }
 
+    /// Appends a prefix key into the inline 5-key buffer.
+    ///
+    /// Invariant coupled with `conversation_prefix_keys`: callers push at most
+    /// 5 keys (`keys[0]` for the shared system/root message plus the last 4
+    /// message prefixes via `tail_start = n.saturating_sub(4)`). Widening that
+    /// window in `conversation_prefix_keys` must also grow `PrefixKeys::keys`
+    /// so this capacity assertion remains unreachable on request preparation.
     #[inline]
     fn push(&mut self, key: u64) {
         let idx = usize::from(self.len);
         assert!(
             idx < self.keys.len(),
-            "PrefixKeys capacity ({}) exceeded",
+            "PrefixKeys capacity ({}) exceeded (coupled with conversation_prefix_keys <= 5 keys: keys[0] + last 4 messages)",
             self.keys.len()
         );
         self.keys[idx] = key;
@@ -1402,6 +1446,8 @@ fn conversation_prefix_keys(request: &inference::Request) -> Option<PrefixKeys> 
         hash_json_value(&mut hasher, v);
     }
     let n = messages.len();
+    // Coupled with `PrefixKeys::keys` capacity (5): emits at most 5 keys
+    // (`idx == 0` plus the last 4 messages `tail_start..n`).
     let tail_start = n.saturating_sub(4);
     let mut keys = PrefixKeys::new();
     for (idx, msg) in messages.iter().enumerate() {
@@ -4167,5 +4213,86 @@ mod tests {
         });
         assert!(panicked.is_err());
         assert!(!dir.exists(), "TempDirGuard must remove directory on unwind");
+    }
+
+    #[test]
+    fn corrupted_arena_state_resets_atomically_and_keeps_serving() {
+        // 1. Existing-key update on a freed slot resets atomically without leaking
+        //    `arc_counts`/`total_bytes` and cleanly inserts the replacement entry.
+        let mut cache = RenderedPrefixCache::<u32>::with_limits(8, 4096);
+        cache.allow_corrupted_recovery = true;
+        cache.insert_sized(10, Arc::new(1), 128);
+        cache.insert_sized(20, Arc::new(2), 128);
+        let inflight_cell = Arc::new(SingleFlightCell::new());
+        cache.inflight.insert(999, Arc::clone(&inflight_cell));
+        let idx10 = cache.index[&10];
+        cache.slots[idx10 as usize] = ArenaSlot::Free {
+            next_free: NONE_SLOT,
+        };
+        cache.insert_sized(10, Arc::new(11), 256);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes, 256);
+        assert_eq!(cache.arc_counts.len(), 1);
+        assert_eq!(cache.lookup_deepest(&[10]).as_deref(), Some(&11));
+        assert!(cache.inflight.contains_key(&999));
+        cache.assert_invariants();
+
+        // 2. Corrupted protected-tier LRU link during `demote_protected_if_needed`
+        //    resets the entire cache atomically rather than leaving orphaned `index`
+        //    or `arc_counts` entries behind.
+        let mut cache = RenderedPrefixCache::<u32>::with_limits(4, 1024);
+        cache.allow_corrupted_recovery = true;
+        for k in 1..=3u64 {
+            cache.insert_sized_with_tier(k, Arc::new(k as u32), 128, TIER_PROTECTED);
+        }
+        cache.inflight.insert(888, Arc::clone(&inflight_cell));
+        // Point protected LRU at an out-of-bounds slot and trigger demotion cap.
+        cache.tiers[usize::from(TIER_PROTECTED)].lru = 999;
+        cache.insert_sized_with_tier(4, Arc::new(4), 128, TIER_PROTECTED);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+        assert_eq!(cache.protected_entries, 0);
+        assert_eq!(cache.protected_bytes, 0);
+        assert!(cache.arc_counts.is_empty());
+        assert!(cache.inflight.contains_key(&888));
+        cache.assert_invariants();
+        cache.insert_sized(42, Arc::new(42), 64);
+        assert_eq!(cache.lookup_deepest(&[42]).as_deref(), Some(&42));
+        cache.assert_invariants();
+
+        // 3. Corrupted victim slot during eviction loop resets atomically and still
+        //    admits the incoming entry cleanly.
+        let mut cache = RenderedPrefixCache::<u32>::with_limits(2, 512);
+        cache.allow_corrupted_recovery = true;
+        cache.insert_sized(1, Arc::new(1), 64);
+        cache.insert_sized(2, Arc::new(2), 64);
+        let lru = cache.tiers[usize::from(TIER_PROBATIONARY)].lru;
+        cache.slots[lru as usize] = ArenaSlot::Free {
+            next_free: NONE_SLOT,
+        };
+        cache.insert_sized(3, Arc::new(3), 96);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes, 96);
+        assert_eq!(cache.lookup_deepest(&[3]).as_deref(), Some(&3));
+        cache.assert_invariants();
+
+        // 4. Corrupted slot encountered during `lookup_deepest_with_key`
+        //    (`set_tier_and_touch` and `touch_keep_tier`) resets atomically to empty.
+        let mut cache = RenderedPrefixCache::<u32>::with_limits(4, 1024);
+        cache.allow_corrupted_recovery = true;
+        cache.insert_sized(100, Arc::new(100), 64);
+        cache.insert_sized(200, Arc::new(200), 64);
+        let idx200 = cache.index[&200];
+        cache.slots[idx200 as usize] = ArenaSlot::Free {
+            next_free: NONE_SLOT,
+        };
+        assert!(cache.lookup_deepest(&[100, 200]).is_none());
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes, 0);
+        assert!(cache.arc_counts.is_empty());
+        cache.assert_invariants();
+        cache.insert_sized(300, Arc::new(300), 64);
+        assert_eq!(cache.lookup_deepest(&[300]).as_deref(), Some(&300));
+        cache.assert_invariants();
     }
 }
