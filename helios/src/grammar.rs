@@ -32,8 +32,12 @@ const REQUEST_GRAMMAR_CACHE_CAP: usize = 256;
 const TEXT_GRAMMAR_CACHE_CAP: usize = 512;
 const VALIDATION_REGEX_CACHE_CAP: usize = 512;
 const MAX_CACHED_GRAMMAR_KEY_BYTES: usize = MAX_GRAMMAR_BYTES * 4;
-const MAX_REQUEST_CACHE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_TEXT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Sized to align with `REQUEST_GRAMMAR_CACHE_CAP = 256` (~150–180 KiB/entry for a 129k-vocab
+/// composite request template including initial mask buffer and compiled lexer DFA).
+const MAX_REQUEST_CACHE_BYTES: usize = 48 * 1024 * 1024;
+/// Sized to align with `TEXT_GRAMMAR_CACHE_CAP = 512` (~121–125 KiB/tool for a 129k-vocab
+/// strict-tool compiled `TokenParser` DFA) so multi-tenant toolsets do not prematurely thrash.
+const MAX_TEXT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_VALIDATION_REGEX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum estimated heap footprint for a compiled `llguidance` `Matcher` (Earley tables +
 /// compiled regex derivatives + lexer state) when `ParserStats` reports few initial rows.
@@ -375,9 +379,11 @@ fn estimate_parser_stats_bytes(stats: &ParserStats) -> usize {
 /// footprint rather than empty `last_step_stats()`.
 fn estimate_token_parser_bytes(parser: &TokenParser, key_len: usize) -> usize {
     let lexer = parser.parser.lexer_stats();
-    let lexer_dfa_bytes = lexer
-        .num_bytes
-        .saturating_add(lexer.num_ast_nodes.saturating_mul(MATCHER_BYTES_PER_AST_NODE));
+    let lexer_dfa_bytes = lexer.num_bytes.saturating_add(
+        lexer
+            .num_ast_nodes
+            .saturating_mul(MATCHER_BYTES_PER_AST_NODE),
+    );
     let parser_table_bytes = estimate_parser_stats_bytes(parser.parser.stats());
     let base = std::mem::size_of::<TokenParser>()
         .saturating_add(parser.dbg_grammar.capacity())
@@ -388,10 +394,7 @@ fn estimate_token_parser_bytes(parser: &TokenParser, key_len: usize) -> usize {
 
 /// Resident heap-byte estimate for a cached `RequestGrammar` template (initial vocabulary mask
 /// buffer, compiled `TokenParser` DFA/tables, plus post-`refresh_mask()` step allocation).
-fn estimate_request_grammar_bytes(
-    request: &RequestGrammar,
-    compiled_parser_bytes: usize,
-) -> usize {
+fn estimate_request_grammar_bytes(request: &RequestGrammar, compiled_parser_bytes: usize) -> usize {
     let mask_bytes = request
         .mask
         .capacity()
@@ -585,7 +588,8 @@ struct CachePoolCounters {
     misses: AtomicU64,
     coalesced: AtomicU64,
     evictions: AtomicU64,
-    skipped_oversize: AtomicU64,
+    skipped_oversize_key: AtomicU64,
+    skipped_oversize_value: AtomicU64,
     entries: AtomicUsize,
     resident_bytes: AtomicUsize,
 }
@@ -597,7 +601,8 @@ impl CachePoolCounters {
             misses: self.misses.load(Ordering::Relaxed),
             coalesced: self.coalesced.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
-            skipped_oversize: self.skipped_oversize.load(Ordering::Relaxed),
+            skipped_oversize_key: self.skipped_oversize_key.load(Ordering::Relaxed),
+            skipped_oversize_value: self.skipped_oversize_value.load(Ordering::Relaxed),
             entries: self.entries.load(Ordering::Relaxed),
             resident_bytes: self.resident_bytes.load(Ordering::Relaxed),
         }
@@ -680,7 +685,7 @@ impl<V: Clone> SingleFlightCache<V> {
         let Some(key) = key else {
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
             self.counters
-                .skipped_oversize
+                .skipped_oversize_key
                 .fetch_add(1, Ordering::Relaxed);
             return compile().map(|(v, _)| v);
         };
@@ -721,15 +726,15 @@ impl<V: Clone> SingleFlightCache<V> {
                         state.in_flight.remove(&key);
                     }
                     match state.lru.insert(key, value.clone(), value_bytes) {
-                        InsertOutcome::Inserted { evicted } => {
-                            if evicted > 0 {
-                                self.counters.evictions.fetch_add(evicted, Ordering::Relaxed);
-                            }
+                        InsertOutcome::Inserted { evicted } if evicted > 0 => {
+                            self.counters
+                                .evictions
+                                .fetch_add(evicted, Ordering::Relaxed);
                         }
-                        InsertOutcome::Updated => {}
+                        InsertOutcome::Inserted { .. } | InsertOutcome::Updated => {}
                         InsertOutcome::SkippedOversize => {
                             self.counters
-                                .skipped_oversize
+                                .skipped_oversize_value
                                 .fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -761,22 +766,33 @@ impl<V: Clone> SingleFlightCache<V> {
 }
 
 /// Snapshot of a single `GrammarCompiler` cache pool's production counters and resident size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct GrammarCachePoolStats {
     pub hits: u64,
     pub misses: u64,
     pub coalesced: u64,
     pub evictions: u64,
-    /// Compiles bypassed from LRU storage because the key exceeded `MAX_CACHED_GRAMMAR_KEY_BYTES`
-    /// or `key + value` exceeded the pool's resident byte budget (concurrent waiters may still
-    /// coalesce on the leader's result without retaining it in the LRU).
-    pub skipped_oversize: u64,
+    /// Compiles bypassed from LRU storage because the canonical cache key exceeded
+    /// `MAX_CACHED_GRAMMAR_KEY_BYTES` or failed serialization.
+    pub skipped_oversize_key: u64,
+    /// Compiles bypassed from LRU storage because `key.bytes.len() + value_bytes` exceeded the
+    /// pool's resident byte budget (concurrent waiters may still coalesce on the leader's result
+    /// without retaining it in the LRU).
+    pub skipped_oversize_value: u64,
     pub entries: usize,
     pub resident_bytes: usize,
 }
 
+impl GrammarCachePoolStats {
+    /// Total compiles bypassed from LRU storage for oversize keys or values.
+    pub const fn skipped_oversize(&self) -> u64 {
+        self.skipped_oversize_key
+            .saturating_add(self.skipped_oversize_value)
+    }
+}
+
 /// Lock-free production observability snapshot of all `GrammarCompiler` cache pools.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct GrammarCacheStats {
     pub request: GrammarCachePoolStats,
     pub text: GrammarCachePoolStats,
@@ -3328,24 +3344,29 @@ pub(crate) mod tests {
         let snap1 = sf.snapshot();
         assert_eq!(snap1.misses, 1);
         assert_eq!(snap1.coalesced, 1);
-        assert_eq!(snap1.skipped_oversize, 1);
+        assert_eq!(snap1.skipped_oversize_key, 0);
+        assert_eq!(snap1.skipped_oversize_value, 1);
+        assert_eq!(snap1.skipped_oversize(), 1);
         assert_eq!(snap1.entries, 0);
         assert_eq!(snap1.resident_bytes, 0);
 
-        // Subsequent call misses again and increments `skipped_oversize` because entry was dropped.
+        // Subsequent call misses again and increments `skipped_oversize_value` because entry was dropped.
         assert_eq!(
             *sf.get_or_compile(Some(oversize_key), || Ok((Arc::new(502u64), 100)))
                 .unwrap(),
             502
         );
-        // Oversized key (`None`) also increments `skipped_oversize`.
+        // Oversized key (`None`) increments `skipped_oversize_key` independently of value budget.
         assert_eq!(
-            *sf.get_or_compile(None, || Ok((Arc::new(503u64), 8))).unwrap(),
+            *sf.get_or_compile(None, || Ok((Arc::new(503u64), 8)))
+                .unwrap(),
             503
         );
         let snap2 = sf.snapshot();
         assert_eq!(snap2.misses, 3);
-        assert_eq!(snap2.skipped_oversize, 3);
+        assert_eq!(snap2.skipped_oversize_value, 2);
+        assert_eq!(snap2.skipped_oversize_key, 1);
+        assert_eq!(snap2.skipped_oversize(), 3);
         assert_eq!(snap2.entries, 0);
         assert_eq!(snap2.resident_bytes, 0);
     }
@@ -3413,7 +3434,9 @@ pub(crate) mod tests {
         assert_eq!(snap.misses, 1);
         assert_eq!(snap.coalesced, 7, "all 7 parked followers must coalesce deterministically");
         assert_eq!(snap.hits, 0);
-        assert_eq!(snap.skipped_oversize, 0);
+        assert_eq!(snap.skipped_oversize_key, 0);
+        assert_eq!(snap.skipped_oversize_value, 0);
+        assert_eq!(snap.skipped_oversize(), 0);
         assert_eq!(snap.entries, 1);
         assert_eq!(snap.resident_bytes, key.bytes.len() + 64);
 
@@ -3760,13 +3783,102 @@ pub(crate) mod tests {
         );
     }
 
+    /// Parse `dep_name`'s declared version string from `[dependencies]` in a Cargo.toml,
+    /// ignoring `#` comments outside quoted strings and tolerating arbitrary whitespace or
+    /// inline-table key ordering.
+    fn extract_cargo_dependency_version(cargo_toml: &str, dep_name: &str) -> Option<String> {
+        fn strip_comment(line: &str) -> &str {
+            let mut in_double = false;
+            let mut in_single = false;
+            let mut escaped = false;
+            for (idx, ch) in line.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                match ch {
+                    '\\' if in_double => escaped = true,
+                    '"' if !in_single => in_double = !in_double,
+                    '\'' if !in_double => in_single = !in_single,
+                    '#' if !in_double && !in_single => return &line[..idx],
+                    _ => {}
+                }
+            }
+            line
+        }
+
+        fn parse_quoted(raw: &str) -> Option<String> {
+            let s = raw.trim();
+            let quote = s.chars().next()?;
+            if quote != '"' && quote != '\'' {
+                return None;
+            }
+            let rest = &s[1..];
+            let end = rest.find(quote)?;
+            Some(rest[..end].to_owned())
+        }
+
+        let mut section = "";
+        for raw_line in cargo_toml.lines() {
+            let line = strip_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = header.trim();
+                continue;
+            }
+            if section != "dependencies" {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim() != dep_name {
+                continue;
+            }
+            let val = val.trim();
+            if let Some(ver) = parse_quoted(val) {
+                return Some(ver);
+            }
+            if let Some(inner) = val.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                for field in inner.split(',') {
+                    if let Some((fk, fv)) = field.split_once('=')
+                        && fk.trim() == "version"
+                    {
+                        return parse_quoted(fv);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     #[test]
     fn order_sensitive_schema_applicators_match_pinned_llguidance_version() {
+        // Verify the dependency parser rejects comments/wrong sections and accepts cosmetic
+        // reformatting before checking the live `helios/Cargo.toml` pin.
+        assert_eq!(
+            extract_cargo_dependency_version(
+                "# llguidance = \"=1.9.1\"\n[dev-dependencies]\nllguidance = \"=1.9.1\"\n[dependencies]\nllguidance={default-features=false,version=\"=1.9.1\"}\n",
+                "llguidance",
+            ).as_deref(),
+            Some("=1.9.1")
+        );
+        assert_eq!(
+            extract_cargo_dependency_version(
+                "[dependencies]\n# llguidance = { version = \"=1.9.1\" }\n",
+                "llguidance",
+            ),
+            None
+        );
+
         // Pin `ORDER_SENSITIVE_SCHEMA_APPLICATORS` to the exact `llguidance` crate version in
         // `helios/Cargo.toml` so bumping `llguidance` forces re-auditing `in_place_applicator_kwds`.
         let cargo_toml = include_str!("../Cargo.toml");
-        assert!(
-            cargo_toml.contains(r#"llguidance = { version = "=1.9.1""#),
+        assert_eq!(
+            extract_cargo_dependency_version(cargo_toml, "llguidance").as_deref(),
+            Some("=1.9.1"),
             "llguidance version pin changed in helios/Cargo.toml; re-audit ORDER_SENSITIVE_SCHEMA_APPLICATORS against llguidance::json::schema::in_place_applicator_kwds"
         );
 
@@ -3789,6 +3901,171 @@ pub(crate) mod tests {
                 "applicator keyword `{kw}` must preserve sibling key order"
             );
         }
+    }
+
+    #[test]
+    fn canonical_schema_non_order_sensitive_permutations_compile_identical_llguidance_masks() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+
+        // Two semantically identical schemas whose non-order-sensitive keywords are permuted
+        // at both the outer object and nested property levels (preserving `properties` order).
+        let schema_a: Value = serde_json::from_str(
+            r#"{
+                "type": "object",
+                "title": "ReadFile",
+                "description": "Read lines from a file",
+                "additionalProperties": false,
+                "required": ["path", "limit"],
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9_/.-]+$"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+                }
+            }"#,
+        )
+        .unwrap();
+        let schema_b: Value = serde_json::from_str(
+            r#"{
+                "additionalProperties": false,
+                "properties": {
+                    "path": {"pattern": "^[a-z0-9_/.-]+$", "maxLength": 64, "type": "string", "minLength": 1},
+                    "limit": {"maximum": 500, "minimum": 1, "type": "integer"}
+                },
+                "required": ["path", "limit"],
+                "description": "Read lines from a file",
+                "title": "ReadFile",
+                "type": "object"
+            }"#,
+        )
+        .unwrap();
+
+        // 1. Canonical keys match -> second call hits request cache without recompiling.
+        assert_eq!(
+            GrammarCacheKey::from_json_schema(&schema_a).unwrap(),
+            GrammarCacheKey::from_json_schema(&schema_b).unwrap()
+        );
+        let _ = compiler.compile_json_schema(&schema_a).unwrap();
+        let _ = compiler.compile_json_schema(&schema_b).unwrap();
+        let stats = compiler.cache_stats();
+        assert_eq!(stats.request.misses, 1);
+        assert_eq!(stats.request.hits, 1);
+
+        // 2. Independently compile both schemas uncached through `llguidance` and assert
+        //    bit-identical initial masks and identical token-by-token acceptance/rejection.
+        let uncached_a = compiler
+            .compile_uncached(TopLevelGrammar::from_json_schema(schema_a.clone()))
+            .unwrap();
+        let uncached_b = compiler
+            .compile_uncached(TopLevelGrammar::from_json_schema(schema_b.clone()))
+            .unwrap();
+        assert_eq!(
+            uncached_a.mask, uncached_b.mask,
+            "permuted non-order-sensitive keywords must compile to bit-identical initial llguidance masks"
+        );
+        for (payload, expected) in [
+            (r#"{"path":"src/main.rs","limit":25}"#, true),
+            (r#"{"path":"bad path!","limit":25}"#, false),
+            (r#"{"path":"src/main.rs","limit":0}"#, false),
+            (r#"{"path":"src/main.rs","limit":25,"extra":1}"#, false),
+            (r#"{"limit":25,"path":"src/main.rs"}"#, false),
+        ] {
+            assert_eq!(
+                accepts(&compiler, &schema_a, payload, 256),
+                expected,
+                "schema_a mismatch on {payload}"
+            );
+            assert_eq!(
+                accepts(&compiler, &schema_b, payload, 256),
+                expected,
+                "schema_b mismatch on {payload}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release measurement of 512 distinct strict-tool schemas on 129,280-vocab tokenizer (32 MiB vs 64 MiB)"]
+    fn bench_grammar_text_cache_512_distinct_tools_129k_vocab() {
+        let mut vocab = serde_json::Map::with_capacity(129_278);
+        let mut extra = 256u32;
+        for byte in 0..=255_u32 {
+            let mapped = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+                byte
+            } else {
+                extra += 1;
+                extra - 1
+            };
+            vocab.insert(char::from_u32(mapped).unwrap().to_string(), json!(byte));
+        }
+        for id in 256..129_278u32 {
+            vocab.insert(format!("t{id}"), json!(id));
+        }
+        let added_tokens = vec![
+            json!({"id":129_278,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}),
+            json!({"id":129_279,"content":"<end>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}),
+        ];
+        let tok_json = json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": added_tokens,
+            "normalizer": null,
+            "pre_tokenizer": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "post_processor": null,
+            "decoder": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "model": {"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"vocab":vocab,"merges":[]}
+        });
+        let tokenizer = Tokenizer::from_bytes(tok_json.to_string()).unwrap();
+        let compiler = GrammarCompiler::new(&tokenizer, 129_280, &[129_278, 129_279], &[]).unwrap();
+
+        // Populate 512 distinct strict-tool schemas matching the 129k-vocab coding-agent profile,
+        // comparing the exact byte-for-byte resident charges against the old 32 MiB budget.
+        let mut old_budget_lru =
+            BoundedGrammarLru::<usize>::new(TEXT_GRAMMAR_CACHE_CAP, 32 * 1024 * 1024);
+        let mut old_budget_evictions = 0u64;
+        let mut prev_resident_bytes = 0usize;
+        for i in 0..TEXT_GRAMMAR_CACHE_CAP {
+            let schema = json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "mode": {"enum": ["read", "edit", "search", "exec"]},
+                    "start_line": {"type": "integer", "minimum": 1, "maximum": 100000},
+                    "tool_slot": {"const": i}
+                },
+                "required": ["path", "mode", "tool_slot"],
+                "additionalProperties": false
+            });
+            let _ = compiler.compile_json_schema_text(&schema).unwrap();
+            let key = GrammarCacheKey::from_json_schema(&schema).unwrap();
+            let stats_now = compiler.cache_stats().text;
+            let entry_bytes = stats_now.resident_bytes.saturating_sub(prev_resident_bytes);
+            prev_resident_bytes = stats_now.resident_bytes;
+            let value_bytes = entry_bytes.saturating_sub(key.bytes.len());
+            if let InsertOutcome::Inserted { evicted } = old_budget_lru.insert(key, i, value_bytes)
+            {
+                old_budget_evictions += evicted;
+            }
+        }
+        let stats = compiler.cache_stats().text;
+        eprintln!(
+            "BENCH_129K_512_TOOLS: entries={}/{} resident_bytes={} ({:.2} MiB, {:.1} KiB/tool) evictions={} skipped_key={} skipped_val={} | old_32MiB_entries={} old_32MiB_evictions={}",
+            stats.entries,
+            TEXT_GRAMMAR_CACHE_CAP,
+            stats.resident_bytes,
+            stats.resident_bytes as f64 / (1024.0 * 1024.0),
+            stats.resident_bytes as f64 / (stats.entries.max(1) as f64 * 1024.0),
+            stats.evictions,
+            stats.skipped_oversize_key,
+            stats.skipped_oversize_value,
+            old_budget_lru.len(),
+            old_budget_evictions,
+        );
+        assert!(
+            old_budget_evictions > 0,
+            "32 MiB budget must bind prematurely below 512 distinct tools on 129k vocab"
+        );
+        assert_eq!(
+            stats.entries, TEXT_GRAMMAR_CACHE_CAP,
+            "64 MiB MAX_TEXT_CACHE_BYTES must hold all 512 distinct tools without byte-budget eviction"
+        );
+        assert_eq!(stats.evictions, 0);
     }
 
     #[test]

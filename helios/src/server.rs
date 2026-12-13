@@ -991,6 +991,7 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
         state.model.input_store().map(|store| store.stats()).unwrap_or_default(),
         state.images.as_ref().map(|processor| processor.preparation_counts()).unwrap_or_default(),
     );
+    let grammar_cache = state.grammar.cache_stats();
     if format == metrics::Format::Json {
         let learned_drafter = state.model.config().has_learned_drafts();
         let snapshot = state.model.metrics().snapshot(learned_drafter);
@@ -1000,6 +1001,7 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
             for (name, _, _, count) in input_metrics {
                 object.insert(name.into(), count.into());
             }
+            metrics::insert_grammar_cache_json(object, grammar_cache);
             if let Some(worker) = state.model.persistent_worker_snapshot() {
                 object.insert("persistent_worker".into(), serde_json::to_value(worker).unwrap());
             }
@@ -1020,6 +1022,7 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
     for (name, kind, help, value) in input_metrics {
         metrics::metric(&mut text, name, kind, help, value);
     }
+    metrics::render_grammar_cache_metrics(&mut text, grammar_cache);
     for (name, help, value) in [
         (
             "http_inflight_requests",
@@ -1845,5 +1848,78 @@ mod observation_tests {
         .unwrap();
         assert_eq!(level, SleepLevel::Level2);
         assert_eq!(timeout, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn grammar_compiler_cache_stats_serialize_to_metrics_json_and_prometheus() {
+        let mut vocab = serde_json::Map::with_capacity(258);
+        let mut extra = 256u32;
+        for byte in 0..=255_u32 {
+            let mapped = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+                byte
+            } else {
+                extra += 1;
+                extra - 1
+            };
+            vocab.insert(char::from_u32(mapped).unwrap().to_string(), json!(byte));
+        }
+        let tok_json = json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [
+                {"id":256,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},
+                {"id":257,"content":"<end>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "post_processor": null,
+            "decoder": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "model": {"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"vocab":vocab,"merges":[]}
+        });
+        let tokenizer = tokenizers::Tokenizer::from_bytes(tok_json.to_string()).unwrap();
+        let compiler =
+            crate::grammar::GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+
+        let schema = json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let _ = compiler.compile_json_schema(&schema).unwrap();
+        let _ = compiler.compile_json_schema(&schema).unwrap();
+        let _ = compiler.compile_json_schema_text(&schema).unwrap();
+        let _ = compiler.compile_json_schema_text(&schema).unwrap();
+
+        let stats = compiler.cache_stats();
+        let mut json_obj = serde_json::Map::new();
+        metrics::insert_grammar_cache_json(&mut json_obj, stats);
+        let json_val = &json_obj["grammar_cache"];
+        assert_eq!(json_val["request"]["misses"], 1);
+        assert_eq!(json_val["request"]["hits"], 1);
+        assert_eq!(json_val["request"]["entries"], 1);
+        assert!(json_val["request"]["resident_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(json_val["text"]["misses"], 1);
+        assert_eq!(json_val["text"]["hits"], 1);
+        assert_eq!(json_val["text"]["entries"], 1);
+        assert_eq!(json_val["text"]["skipped_oversize_key"], 0);
+        assert_eq!(json_val["text"]["skipped_oversize_value"], 0);
+
+        let mut prom = String::new();
+        metrics::render_grammar_cache_metrics(&mut prom, stats);
+        let resident_line = format!(
+            "flare_grammar_cache_resident_bytes{{pool=\"text\"}} {}\n",
+            stats.text.resident_bytes
+        );
+        assert!(prom.contains("flare_grammar_cache_hits_total{pool=\"request\"} 1\n"));
+        assert!(prom.contains("flare_grammar_cache_misses_total{pool=\"request\"} 1\n"));
+        assert!(prom.contains("flare_grammar_cache_hits_total{pool=\"text\"} 1\n"));
+        assert!(prom.contains("flare_grammar_cache_entries{pool=\"text\"} 1\n"));
+        assert!(prom.contains(&resident_line));
+        assert!(prom.contains(
+            "flare_grammar_cache_skipped_oversize_total{pool=\"request\",reason=\"key\"} 0\n"
+        ));
+        assert!(prom.contains(
+            "flare_grammar_cache_skipped_oversize_total{pool=\"request\",reason=\"value\"} 0\n"
+        ));
     }
 }
