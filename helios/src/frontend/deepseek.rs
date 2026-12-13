@@ -470,6 +470,11 @@ fn encode_deepseek_tail(
     }
 
     let encoded_spans = frontend.encode_ordinary_spans(prompt, &ordinary_spans)?;
+    if encoded_spans.len() != ordinary_spans.len() {
+        return Err(invalid(
+            "encoded ordinary span count does not match input spans",
+        ));
+    }
     let total_tokens: usize = special_ids.len()
         + encoded_spans
             .iter()
@@ -480,7 +485,9 @@ fn encode_deepseek_tail(
 
     let mut span_iter = encoded_spans.into_iter();
     for (id, r_start, r_end, is_image) in special_ids {
-        let (part_ids, part_offsets) = span_iter.next().unwrap();
+        let (part_ids, part_offsets) = span_iter
+            .next()
+            .ok_or_else(|| invalid("missing encoded ordinary span before special token"))?;
         token_ids.extend_from_slice(&part_ids);
         offsets.extend_from_slice(&part_offsets);
         token_ids.push(id);
@@ -626,7 +633,13 @@ pub(super) fn render_with_prefix(
                 image_sources.len(),
                 build_prefix.then_some(&mut special_cuts),
             )?;
+            // `encode_deepseek_tail` starts encoding at `cut_byte`, so every returned
+            // prompt-relative byte offset is >= `cut_byte` and can be rebased to the suffix.
             for span in &mut suffix_offsets {
+                debug_assert!(
+                    span.0 >= cut_byte && span.1 >= cut_byte,
+                    "suffix offset {span:?} precedes cut_byte {cut_byte}"
+                );
                 *span = (span.0 - cut_byte, span.1 - cut_byte);
             }
             let total_tokens = cut_tok + suffix_ids.len();

@@ -2322,7 +2322,7 @@ impl Frontend {
         ids: &mut Vec<u32>,
         offsets: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
-        if range.is_empty() {
+        if range.start == range.end {
             return Ok(());
         }
         let (part_ids, part_offsets) = encode_with_budget(
@@ -2346,10 +2346,15 @@ impl Frontend {
     /// Empty spans skip tokenizer invocation immediately. When a multi-turn prompt splits
     /// `>= PARALLEL_ENCODE_MIN_BYTES` of ordinary text across multiple segments (each
     /// individually below the intra-span parallel threshold), non-empty spans are
-    /// load-balanced across helper threads within `self.encode_threads`. Because each
-    /// span is already an exact tokenization boundary separated by special tokens, the
-    /// output is bit-for-bit identical to sequential `push_ordinary` for every tokenizer.
-    pub(super) fn encode_ordinary_spans(
+    /// load-balanced across helper threads within `self.encode_threads`.
+    ///
+    /// Unlike `encode_with_budget`, this path intentionally does not gate on
+    /// `tokenizer_is_parallel_eligible`: that predicate checks whether an arbitrary
+    /// byte cut inside a single ordinary span is safe against normalizer/pre-tokenizer
+    /// cross-boundary effects, whereas each span passed here is already a pre-delimited
+    /// whole segment between special tokens that sequential `push_ordinary` encodes via
+    /// an independent `self.ordinary_tokenizer.encode(&text[span], false)` call.
+    fn encode_ordinary_spans(
         &self,
         text: &str,
         spans: &[std::ops::Range<usize>],
@@ -2360,8 +2365,12 @@ impl Frontend {
         let mut total_bytes = 0usize;
         let mut max_span_bytes = 0usize;
         for (idx, span) in spans.iter().enumerate() {
-            let len = span.end.saturating_sub(span.start);
-            if len > 0 {
+            debug_assert!(
+                span.start <= span.end,
+                "inverted ordinary span {span:?}"
+            );
+            if span.start != span.end {
+                let len = span.end - span.start;
                 non_empty.push((idx, span.clone()));
                 total_bytes += len;
                 max_span_bytes = max_span_bytes.max(len);
@@ -4429,5 +4438,119 @@ mod tests {
             ref_out.token_ids.len(),
             seq_ms / par_ms,
         );
+    }
+
+    #[test]
+    #[ignore = "requires FLARE_DEEPSEEK_TEST_SNAPSHOT pointing to DeepSeek-V4.1-Flash-1017"]
+    fn deepseek_snapshot_parallel_ordinary_spans_match_sequential() {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let root = std::path::PathBuf::from(
+            std::env::var_os("FLARE_DEEPSEEK_TEST_SNAPSHOT")
+                .expect("FLARE_DEEPSEEK_TEST_SNAPSHOT is required"),
+        );
+        let tok_path = root.join("tokenizer.json");
+        let tok_bytes = std::fs::read(&tok_path).unwrap();
+        let cfg_bytes = std::fs::read(root.join("tokenizer_config.json")).unwrap();
+        let cfg_val: serde_json::Value = serde_json::from_slice(&cfg_bytes).unwrap();
+        let content = |v: &serde_json::Value| v.get("content").unwrap_or(v).clone();
+        let mut tok_settings_map = serde_json::Map::new();
+        for name in [
+            "bos_token",
+            "eos_token",
+            "unk_token",
+            "sep_token",
+            "pad_token",
+            "cls_token",
+            "mask_token",
+        ] {
+            if let Some(value) = cfg_val.get(name).filter(|v| !v.is_null()) {
+                tok_settings_map.insert(name.into(), content(value));
+            }
+        }
+        if let Some(values) = cfg_val
+            .get("additional_special_tokens")
+            .and_then(serde_json::Value::as_array)
+        {
+            tok_settings_map.insert(
+                "additional_special_tokens".into(),
+                json!({"values": values.iter().map(content).collect::<Vec<_>>()}),
+            );
+        }
+        let tokens: TokenizerSettings =
+            serde_json::from_value(serde_json::Value::Object(tok_settings_map)).unwrap();
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::DeepseekV41,
+            image_placeholder_token_id: None,
+            tokenizer: tokens.clone(),
+            eos_token_ids: vec![],
+            template_encoding: Default::default(),
+            #[cfg(feature = "images")]
+            image: None,
+        };
+        let mut fe = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: tok_path,
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                },
+                tokens,
+                chat_template: None,
+            },
+            Map::new(),
+            &settings,
+        )
+        .unwrap()
+        .with_max_encode_threads(1);
+
+        let mut opts = Map::new();
+        opts.insert("add_generation_prompt".into(), json!(true));
+        opts.insert("thinking_mode".into(), json!("thinking"));
+
+        let messages = build_deepseek_v41_multiturn_messages(36);
+        let (seq_prompt, seq_prefix, seq_reused) =
+            fe.render_chat_with_prefix(&messages, &opts, None).unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let (par_prompt, par_prefix, par_reused) =
+            fe.render_chat_with_prefix(&messages, &opts, None).unwrap();
+        assert_eq!(seq_reused, 0);
+        assert_eq!(par_reused, 0);
+        assert_eq!(par_prompt.text, seq_prompt.text);
+        assert_eq!(par_prompt.token_ids, seq_prompt.token_ids);
+        assert_eq!(par_prompt.message_boundaries, seq_prompt.message_boundaries);
+        assert!(
+            fe.encode_threads
+                .peak_helpers
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1,
+            "expected multi-turn DeepSeek snapshot tokenization to engage parallel helpers"
+        );
+
+        let mut extended = messages;
+        for extra_turn in 36..52 {
+            extended.push(json!({
+                "role": "assistant",
+                "reasoning_content": format!("Plan {extra_turn}. {}", "step ".repeat(20)),
+                "content": format!("Done {extra_turn}. {}", "result ".repeat(20))
+            }));
+            extended.push(json!({
+                "role": "user",
+                "content": format!("Follow-up {extra_turn}: {}", "suffix payload text ".repeat(56))
+            }));
+        }
+        fe = fe.with_max_encode_threads(1);
+        let (seq_ext, _, seq_ext_reused) = fe
+            .render_chat_with_prefix(&extended, &opts, seq_prefix.as_ref())
+            .unwrap();
+        fe = fe.with_max_encode_threads(8);
+        let (par_ext, _, par_ext_reused) = fe
+            .render_chat_with_prefix(&extended, &opts, par_prefix.as_ref())
+            .unwrap();
+        assert_eq!(par_ext_reused, seq_ext_reused);
+        assert_eq!(par_ext.text, seq_ext.text);
+        assert_eq!(par_ext.token_ids, seq_ext.token_ids);
+        assert_eq!(par_ext.message_boundaries, seq_ext.message_boundaries);
     }
 }
