@@ -998,7 +998,11 @@ impl ActionCosts {
         if touched_prefill_or_mixed {
             self.refresh_prefill_context_slopes();
         }
+        let prev_decode_floor = self.min_decode_floor_ns;
         self.min_decode_floor_ns = self.recompute_min_decode_floor();
+        if self.min_decode_floor_ns != prev_decode_floor {
+            self.prefill_cost_gen = self.prefill_cost_gen.wrapping_add(1);
+        }
 
         CostCurveLoadOutcome::Applied {
             applied_entries,
@@ -2221,5 +2225,56 @@ mod tests {
             fp_narrow.resolve_cache_path(file_path),
             Path::new("/tmp/custom-curves.narrow.helios-cache")
         );
+    }
+
+    #[test]
+    fn import_cost_profile_bumps_prefill_cost_gen_when_decode_floor_changes() {
+        let graphs = vec![
+            make_graph("snap_b1", GraphKind::Snapshot, 1, 1, 0, 0, 0),
+            make_graph("dec_b1", GraphKind::Decode, 1, 1, 0, 0, 0),
+            make_graph("pf_2048", GraphKind::Prefill, 1, 2048, 0, 0, 0),
+        ];
+        let mut src = ActionCosts::prepared(&graphs, 16).unwrap();
+        let dec_step = make_step(GraphKind::Decode, 1, 1, 0, 0, 0, 0);
+        src.observe(&dec_step, timing(1_200_000));
+
+        let fp = CostCurveFingerprint::new("pkg_decode_floor_gen", 4, "sm_120", 240, "wide");
+        let snapshot = src.export_cost_profile(fp.clone(), 1_797_000_000);
+
+        // 1. Importing a Decode curve that establishes `min_decode_floor_ns` must advance
+        //    `prefill_cost_gen` so cached `PrefillCatalogPlan` / `PlanningScope` entries refresh.
+        let mut dst = ActionCosts::prepared(&graphs, 16).unwrap();
+        let gen_before = dst.prefill_cost_gen();
+        let outcome = dst.import_cost_profile(
+            &snapshot,
+            &fp,
+            &CostCurveCachePolicy::default(),
+            1_797_000_010,
+        );
+        assert_eq!(outcome.applied_entries(), 1);
+        assert_eq!(dst.min_decode_floor_ns, Some(1_200_000));
+        assert!(dst.prefill_cost_gen() > gen_before);
+
+        // 2. If `min_decode_floor_ns` drifted prior to import (without touching a Decode entry
+        //    in the incoming snapshot), the post-loop `recompute_min_decode_floor` pass must
+        //    still bump `prefill_cost_gen` when the recomputed floor differs.
+        let mut snap_only_src = ActionCosts::prepared(&graphs, 16).unwrap();
+        let snap_step = make_step(GraphKind::Snapshot, 1, 1, 0, 0, 0, 0);
+        snap_only_src.observe(&snap_step, timing(400_000));
+        let snap_only = snap_only_src.export_cost_profile(fp.clone(), 1_797_000_020);
+
+        // Simulate a stale cached floor while `dec_b1` is already measured at 1_200_000 ns.
+        dst.min_decode_floor_ns = Some(9_999_999);
+        let gen_before_reconcile = dst.prefill_cost_gen();
+        let outcome2 = dst.import_cost_profile(
+            &snap_only,
+            &fp,
+            &CostCurveCachePolicy::default(),
+            1_797_000_030,
+        );
+        assert_eq!(outcome2.applied_entries(), 1);
+        assert_eq!(dst.min_decode_floor_ns, Some(1_200_000));
+        // Snapshot entry itself bumps once (+1), and floor reconciliation bumps again (+1).
+        assert_eq!(dst.prefill_cost_gen(), gen_before_reconcile.wrapping_add(2));
     }
 }

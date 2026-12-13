@@ -656,11 +656,15 @@ impl LiveRequest {
 /// catalog anchors (sorted ascending by capacity) and an optional positive `decode_floor`
 /// at capacity `0`.
 ///
-/// Requires two bounding points — bracketing `(c_lo, c_hi)`, `(0, decode_floor)` with
-/// `c_hi`, or two upper anchors `(c_hi, c_hi2)` clamped below by the proportional floor —
-/// and never extrapolates above the largest measured catalog capacity, so single-point
-/// catalogs without a decode floor never invent zero-intercept estimates that underprice
-/// a larger measured graph and unmeasured larger capacities stay unknown until executed.
+/// Checkpoint planning intentionally uses a stricter policy than graph selection's peer
+/// interpolators in `scheduler/cost.rs` (`packed_prefill_predictor` and
+/// `mixed_prefill_peer_predictor`, which allow single-anchor upward scaling and downward
+/// secants): checkpoint work-budget admission requires two bounding points — bracketing
+/// `(c_lo, c_hi)`, `(0, decode_floor)` with `c_hi`, or two upper anchors `(c_hi, c_hi2)`
+/// clamped below by the proportional floor — and never extrapolates above the largest
+/// measured catalog capacity. That prevents single-point catalogs without a decode floor
+/// from inventing zero-intercept estimates that underprice a larger measured graph and
+/// keeps unmeasured larger capacities `unknown` until executed.
 fn interpolate_catalog_peer_predictor(
     anchors: &[(usize, u64)],
     capacity: usize,
