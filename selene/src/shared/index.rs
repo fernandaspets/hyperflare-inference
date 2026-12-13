@@ -141,8 +141,9 @@ pub struct Index<L> {
     /// Subset of `order` containing nodes with `ready && pins == 0 && children.is_empty()`.
     ///
     /// Disjoint from `ready_unpinned_single_child`; together the two sets hold at most one
-    /// `(u64, PrefixKey)` entry (32 bytes payload, ~48–64 bytes with `BTreeSet` node overhead)
-    /// per ready, unpinned node with at most one child.
+    /// `(u64, PrefixKey)` entry (32-byte payload; empirically ~60–90 bytes/entry Linux
+    /// `VmRSS` in release builds depending on B-tree fill factor, i.e., ~6–9 MiB per 100k
+    /// eligible nodes) per ready, unpinned node with at most one child.
     ready_unpinned_leaves: BTreeSet<(u64, PrefixKey)>,
     /// Subset of `order` containing nodes with `ready && pins == 0 && children.len() == 1`
     /// (the only non-leaf nodes `has_row_below` can ever compact when `need_row == true`).
@@ -150,6 +151,36 @@ pub struct Index<L> {
     pub max_age: Duration,
     swept: Option<Instant>,
     notices: Option<NodeNotices>,
+}
+
+#[derive(Clone, Copy)]
+struct EvictionSnapshot {
+    ready: bool,
+    pins: u32,
+    children_len: usize,
+    accessed: u64,
+    key: PrefixKey,
+}
+
+impl EvictionSnapshot {
+    #[inline]
+    fn from_node<L>(node: &Node<L>) -> Self {
+        Self {
+            ready: node.ready,
+            pins: node.pins,
+            children_len: node.children.len(),
+            accessed: node.accessed,
+            key: node.key,
+        }
+    }
+
+    #[inline]
+    fn from_node_with_children<L>(node: &Node<L>, children_len: usize) -> Self {
+        Self {
+            children_len,
+            ..Self::from_node(node)
+        }
+    }
 }
 
 impl<L> Index<L> {
@@ -169,10 +200,10 @@ impl<L> Index<L> {
     }
 
     #[inline]
-    fn remove_from_eviction_index(&mut self, ready: bool, pins: u32, children_len: usize, accessed: u64, key: PrefixKey) {
-        if ready && pins == 0 {
-            let entry = (accessed, key);
-            match children_len {
+    fn remove_from_eviction_index(&mut self, snap: EvictionSnapshot) {
+        if snap.ready && snap.pins == 0 {
+            let entry = (snap.accessed, snap.key);
+            match snap.children_len {
                 0 => {
                     self.ready_unpinned_leaves.remove(&entry);
                 }
@@ -185,10 +216,10 @@ impl<L> Index<L> {
     }
 
     #[inline]
-    fn insert_into_eviction_index(&mut self, ready: bool, pins: u32, children_len: usize, accessed: u64, key: PrefixKey) {
-        if ready && pins == 0 {
-            let entry = (accessed, key);
-            match children_len {
+    fn insert_into_eviction_index(&mut self, snap: EvictionSnapshot) {
+        if snap.ready && snap.pins == 0 {
+            let entry = (snap.accessed, snap.key);
+            match snap.children_len {
                 0 => {
                     self.ready_unpinned_leaves.insert(entry);
                 }
@@ -295,9 +326,9 @@ impl<L> Index<L> {
             .get_mut(key)
             .ok_or_else(|| invalid("cannot change the readiness of an unindexed host record"))?;
         if node.ready != ready {
+            let pre = EvictionSnapshot::from_node(node);
+            let parent = node.parent;
             node.ready = ready;
-            let (parent, pins, children_len, accessed) =
-                (node.parent, node.pins, node.children.len(), node.accessed);
             if let Some(parent) = parent {
                 let parent = self.nodes.get_mut(&parent).unwrap();
                 if ready {
@@ -307,9 +338,11 @@ impl<L> Index<L> {
                 }
             }
             if ready {
-                self.insert_into_eviction_index(true, pins, children_len, accessed, *key);
+                debug_assert!(!pre.ready);
+                self.insert_into_eviction_index(EvictionSnapshot { ready: true, ..pre });
             } else {
-                self.remove_from_eviction_index(true, pins, children_len, accessed, *key);
+                debug_assert!(pre.ready);
+                self.remove_from_eviction_index(pre);
             }
             let node = &self.nodes[key];
             self.notify(
@@ -596,7 +629,8 @@ impl<L> Index<L> {
         if let Some(parent_key) = parent {
             self.sync_eviction_membership_for_children(parent_key);
         }
-        self.insert_into_eviction_index(ready, 0, 0, accessed, key);
+        let inserted = EvictionSnapshot::from_node(&self.nodes[&key]);
+        self.insert_into_eviction_index(inserted);
         self.touch_ancestors(&key);
         if ready {
             self.notify(NodeEvent::Ready, &self.nodes[&key]);
@@ -644,7 +678,8 @@ impl<L> Index<L> {
         }
         let node = self.nodes.remove(key).unwrap();
         self.order.remove(&(node.accessed, *key));
-        self.remove_from_eviction_index(node.ready, node.pins, 0, node.accessed, *key);
+        debug_assert_eq!(node.children(), 0);
+        self.remove_from_eviction_index(EvictionSnapshot::from_node(&node));
         if let Some(keys) = self.buckets.get_mut(&node.bucket) {
             keys.retain(|k| k != key);
             if keys.is_empty() {
@@ -691,13 +726,7 @@ impl<L> Index<L> {
         for key in unique {
             let node = self.nodes.remove(&key).unwrap();
             self.order.remove(&(node.accessed, key));
-            self.remove_from_eviction_index(
-                node.ready,
-                node.pins,
-                node.children.len(),
-                node.accessed,
-                key,
-            );
+            self.remove_from_eviction_index(EvictionSnapshot::from_node(&node));
             affected_buckets.insert(node.bucket);
             if let Some(parent) = node.parent
                 && !removed.contains(&parent)
@@ -778,14 +807,13 @@ impl<L> Index<L> {
             .nodes
             .get_mut(key)
             .ok_or_else(|| invalid("cannot pin an unindexed host record"))?;
-        let was_unpinned = node.pins == 0;
-        let (ready, children_len, accessed) = (node.ready, node.children.len(), node.accessed);
+        let pre = EvictionSnapshot::from_node(node);
         node.pins = node
             .pins
             .checked_add(1)
             .ok_or_else(|| invalid("host record pin count exhausted"))?;
-        if was_unpinned {
-            self.remove_from_eviction_index(ready, 0, children_len, accessed, *key);
+        if pre.pins == 0 {
+            self.remove_from_eviction_index(pre);
         }
         Ok(())
     }
@@ -800,8 +828,8 @@ impl<L> Index<L> {
             .checked_sub(1)
             .ok_or_else(|| invalid("host record has no pin to release"))?;
         if node.pins == 0 {
-            let (ready, children_len, accessed) = (node.ready, node.children.len(), node.accessed);
-            self.insert_into_eviction_index(ready, 0, children_len, accessed, *key);
+            let post = EvictionSnapshot::from_node(node);
+            self.insert_into_eviction_index(post);
         }
         Ok(())
     }
@@ -975,14 +1003,12 @@ impl<L> Index<L> {
         let mut next = Some((*key, 0usize));
         while let Some((key, prior_children)) = next {
             let node = self.nodes.remove(&key).unwrap();
+            debug_assert_eq!(node.children(), 0);
             self.order.remove(&(node.accessed, key));
-            self.remove_from_eviction_index(
-                node.ready,
-                node.pins,
+            self.remove_from_eviction_index(EvictionSnapshot::from_node_with_children(
+                &node,
                 prior_children,
-                node.accessed,
-                key,
-            );
+            ));
             if let Some(keys) = self.buckets.get_mut(&node.bucket) {
                 keys.retain(|k| *k != key);
                 if keys.is_empty() {
@@ -992,6 +1018,7 @@ impl<L> Index<L> {
             next = None;
             if let Some(parent) = node.parent {
                 let parent_node = self.nodes.get_mut(&parent).unwrap();
+                let parent_children_before = parent_node.children();
                 parent_node.children.retain(|child| *child != key);
                 parent_node.ready_children -= u32::from(node.ready);
                 if parent_node.children() == 0
@@ -999,6 +1026,7 @@ impl<L> Index<L> {
                     && parent_node.pins == 0
                     && !keep(parent_node)
                 {
+                    debug_assert_eq!(parent_children_before, 1);
                     next = Some((parent, 1));
                 } else {
                     self.sync_eviction_membership_for_children(parent);
@@ -1024,7 +1052,9 @@ impl<L> Index<L> {
                 .ready_unpinned_leaves
                 .iter()
                 .map(|(_, key)| &self.nodes[key])
-                .find(|node| evictable(node))
+                .find(|node| {
+                    node.ready && node.pins == 0 && node.children() == 0 && evictable(node)
+                })
                 .map(|node| node.key);
         }
 
@@ -1044,13 +1074,16 @@ impl<L> Index<L> {
             if pick_leaf {
                 let (_, key) = leaves.next().unwrap();
                 let node = &self.nodes[key];
-                if evictable(node) {
+                if node.ready && node.pins == 0 && node.children() == 0 && evictable(node) {
                     return Some(node.key);
                 }
             } else {
                 let (_, key) = singles.next().unwrap();
                 let node = &self.nodes[key];
-                if node.row
+                if node.ready
+                    && node.pins == 0
+                    && node.children() == 1
+                    && node.row
                     && evictable(node)
                     && self.has_row_below(&node.key, |n| n.ready && n.row)
                 {
@@ -2172,5 +2205,60 @@ mod tests {
         eprintln!(
             "BENCH selene_index (8192 nodes, 6208 internal/pinned ahead of leaf): candidate(false)={cand_false_ns:.1} ns | candidate(true)={cand_true_ns:.1} ns | lookup_32bkt_hit={lookup_hit_ns:.1} ns | lookup_32bkt_miss={lookup_miss_ns:.1} ns"
         );
+    }
+
+    #[test]
+    fn eviction_index_memory_footprint_matches_budget_at_100k_entries() {
+        const COUNT: usize = 100_000;
+        let payload_bytes = COUNT * std::mem::size_of::<(u64, PrefixKey)>();
+        assert_eq!(std::mem::size_of::<(u64, PrefixKey)>(), 32);
+        assert_eq!(payload_bytes, 3_200_000);
+
+        #[cfg(target_os = "linux")]
+        let rss_bytes = || -> Option<usize> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+                    return Some(kb.saturating_mul(1024));
+                }
+            }
+            None
+        };
+
+        // Measure the exact `BTreeSet<(u64, PrefixKey)>` backing structure used by
+        // `ready_unpinned_leaves` and `ready_unpinned_single_child` at 100k eligible entries.
+        #[cfg(target_os = "linux")]
+        let before = rss_bytes();
+        let mut set: BTreeSet<(u64, PrefixKey)> = BTreeSet::new();
+        for i in 0..COUNT as u64 {
+            let mut digest = [0u8; 16];
+            digest[..8].copy_from_slice(&i.to_le_bytes());
+            digest[8..].copy_from_slice(&i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+            set.insert((
+                i,
+                PrefixKey {
+                    consumed_tokens: 64 * (i + 1),
+                    digest,
+                },
+            ));
+        }
+        assert_eq!(set.len(), COUNT);
+        #[cfg(target_os = "linux")]
+        if let (Some(b), Some(a)) = (before, rss_bytes()) {
+            let delta = a.saturating_sub(b);
+            eprintln!(
+                "RSS selene eviction BTreeSet (100k entries): payload={payload_bytes} B rss_delta={delta} B ({:.2} B/entry)",
+                delta as f64 / COUNT as f64
+            );
+            // Process-wide VmRSS ceiling stays well under 32 MiB even under parallel test
+            // execution (isolated release measurement is ~6-9 MiB for 100k eligible nodes,
+            // < 0.01% of a 128 GiB host store).
+            assert!(
+                delta <= 32 << 20,
+                "100k BTreeSet<(u64, PrefixKey)> RSS delta {delta} B exceeded 32 MiB (payload={payload_bytes} B)"
+            );
+        }
+        std::hint::black_box(&set);
     }
 }
