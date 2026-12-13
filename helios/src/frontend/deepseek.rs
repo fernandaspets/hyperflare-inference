@@ -53,8 +53,8 @@ static DEEPSEEK_V41_ENCODING: LazyLock<(DeepseekV41Encoding, &'static str)> = La
 });
 
 /// Cached numeric `reasoning_effort` (`1..=100`) V4.1 encoders, lazily populated
-/// from [`DEEPSEEK_V41_ENCODING`] so repeated scored requests do not clone the
-/// encoder and its internal `AhoCorasick` matcher on every call.
+/// from [`DEEPSEEK_V41_ENCODING`] so repeated scored requests reuse a shared
+/// static encoder handle instead of cloning it on every call.
 static DEEPSEEK_V41_SCORED_ENCODINGS: [OnceLock<DeepseekV41Encoding>; 100] =
     [const { OnceLock::new() }; 100];
 
@@ -707,12 +707,15 @@ fn official(
                     .checked_sub(1)
                     .and_then(|idx| DEEPSEEK_V41_SCORED_ENCODINGS.get(idx as usize))
                 {
-                    let scored = slot.get_or_init(|| {
-                        encoding
+                    let scored = if let Some(cached) = slot.get() {
+                        cached
+                    } else {
+                        let built = encoding
                             .clone()
                             .with_reasoning_effort_score(score)
-                            .expect("reasoning_effort score 1..=100 is always valid")
-                    });
+                            .map_err(|error| invalid(error.to_string()))?;
+                        slot.get_or_init(|| built)
+                    };
                     scored.render_conversation(conversation)
                 } else {
                     encoding
@@ -948,29 +951,37 @@ fn append_assistant_checkpoint_hints(
     Ok(())
 }
 
-/// Checks in one linear merge pass that every non-decreasing `message_end_bytes` mark
-/// strictly below `cut_byte` is present in sorted `prev_marks`.
+/// Checks that every `message_end_bytes` mark strictly below `cut_byte` is present in
+/// `prev_marks`, using an O(M + P) linear merge pass when both slices are non-decreasing
+/// and falling back to an order-independent scan otherwise.
 #[inline]
 fn all_prefix_marks_present(
     message_end_bytes: &[usize],
     cut_byte: usize,
     prev_marks: &[(usize, Option<usize>)],
 ) -> bool {
-    debug_assert!(message_end_bytes.windows(2).all(|w| w[0] <= w[1]));
-    debug_assert!(prev_marks.windows(2).all(|w| w[0].0 <= w[1].0));
-    let mut cursor = 0usize;
-    for &b in message_end_bytes {
-        if b >= cut_byte {
-            break;
+    if message_end_bytes.windows(2).all(|w| w[0] <= w[1])
+        && prev_marks.windows(2).all(|w| w[0].0 <= w[1].0)
+    {
+        let mut cursor = 0usize;
+        for &b in message_end_bytes {
+            if b >= cut_byte {
+                break;
+            }
+            while cursor < prev_marks.len() && prev_marks[cursor].0 < b {
+                cursor += 1;
+            }
+            if prev_marks.get(cursor).is_none_or(|&(m, _)| m != b) {
+                return false;
+            }
         }
-        while cursor < prev_marks.len() && prev_marks[cursor].0 < b {
-            cursor += 1;
-        }
-        if prev_marks.get(cursor).is_none_or(|&(m, _)| m != b) {
-            return false;
-        }
+        true
+    } else {
+        message_end_bytes
+            .iter()
+            .filter(|&&b| b < cut_byte)
+            .all(|&b| prev_marks.iter().any(|&(m, _)| m == b))
     }
-    true
 }
 
 pub(super) fn render(
@@ -2129,6 +2140,12 @@ mod tests {
             // Call twice to exercise both cold `OnceLock` fill and warm cache hit.
             for _ in 0..2 {
                 let (got, bos) = official(PromptEncoder::DeepseekV41, &conv, Some(score)).unwrap();
+                assert!(
+                    super::DEEPSEEK_V41_SCORED_ENCODINGS[usize::from(score) - 1]
+                        .get()
+                        .is_some(),
+                    "score {score} should populate DEEPSEEK_V41_SCORED_ENCODINGS"
+                );
                 assert_eq!(bos, SpecialToken::Bos.default_str());
                 assert_eq!(got.prompt, expected.prompt);
                 assert_eq!(got.special_ranges, expected.special_ranges);
@@ -2271,5 +2288,226 @@ mod tests {
             let actual = super::all_prefix_marks_present(ends, cut, &prev_marks);
             assert_eq!(actual, expected, "ends={ends:?} cut={cut}");
         }
+
+        // Unsorted `message_end_bytes` and unsorted `prev_marks` exercise the fail-safe fallback
+        // without panicking or returning stale merge results.
+        let unsorted_prev_marks = vec![
+            (40usize, None),
+            (10, Some(3)),
+            (60, Some(15)),
+            (25, Some(7)),
+        ];
+        assert!(super::all_prefix_marks_present(
+            &[40, 10, 80, 25],
+            50,
+            &prev_marks
+        ));
+        assert!(!super::all_prefix_marks_present(
+            &[40, 20, 10],
+            50,
+            &prev_marks
+        ));
+        assert!(super::all_prefix_marks_present(
+            &[10, 25, 40, 80],
+            50,
+            &unsorted_prev_marks
+        ));
+        assert!(!super::all_prefix_marks_present(
+            &[25, 20, 10],
+            50,
+            &unsorted_prev_marks
+        ));
+    }
+
+    #[test]
+    fn encode_deepseek_tail_handles_adjacent_specials_and_image_placeholders() {
+        use sha2::{Digest, Sha256};
+        use tokenizers::{AddedToken, Tokenizer, models::wordlevel::WordLevel};
+
+        let bos = SpecialToken::Bos.default_str();
+        let user = SpecialToken::User.default_str();
+        let assistant = SpecialToken::Assistant.default_str();
+        let think_end = SpecialToken::ThinkingEnd.default_str();
+        let image = super::IMAGE_SPECIAL_TOKEN;
+
+        let model = WordLevel::builder()
+            .vocab(
+                [("[UNK]", 0), ("alpha", 1), ("beta", 2), ("gamma", 3)]
+                    .into_iter()
+                    .map(|(w, id)| (w.to_owned(), id))
+                    .collect(),
+            )
+            .unk_token("[UNK]".to_owned())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+        tokenizer
+            .add_special_tokens(
+                [bos, user, assistant, think_end, image]
+                    .map(|s| AddedToken::from(s, true)),
+            )
+            .unwrap();
+        let tokenizer_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tokenizer_path = std::env::temp_dir().join(format!(
+            "flare-dsv41-adj-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&tokenizer_path, &tokenizer_bytes).unwrap();
+        let settings: crate::frontend::FrontendSettings = serde_json::from_value(serde_json::json!({
+            "tokenizer": {},
+            "eos_token_ids": [],
+            "prompt_encoder": i32::from(PromptEncoder::DeepseekV41),
+            "image_placeholder_token_id": 8,
+            "template_encoding": 0,
+        }))
+        .unwrap();
+        let frontend = super::Frontend::load_with_settings(
+            crate::frontend::FrontendAssets {
+                tokenizer: crate::frontend::Asset {
+                    path: tokenizer_path.clone(),
+                    sha256: format!("{:x}", Sha256::digest(&tokenizer_bytes)),
+                    range: None,
+                },
+                tokens: crate::frontend::TokenizerSettings::default(),
+                chat_template: None,
+            },
+            super::Map::new(),
+            &settings,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&tokenizer_path);
+
+        // Reference uncompacted path (passes empty adjacent spans to `encode_ordinary_spans`).
+        let reference_encode = |prompt: &str,
+                                start_byte: usize,
+                                ranges: &[std::ops::Range<usize>],
+                                prefix_tok: usize,
+                                prefix_imgs: usize|
+         -> (Vec<u32>, Vec<(usize, usize)>, Vec<(usize, usize, usize, bool)>) {
+            let added = frontend.tokenizer.get_added_vocabulary().get_vocab();
+            let mut spans = Vec::with_capacity(ranges.len() + 1);
+            let mut specials = Vec::with_capacity(ranges.len());
+            let mut start = start_byte;
+            let mut imgs = prefix_imgs;
+            for r in ranges {
+                spans.push(start..r.start);
+                let sp = &prompt[r.clone()];
+                let is_img = sp == image;
+                let id = if is_img {
+                    imgs += 1;
+                    frontend.image_placeholder_token_id.unwrap()
+                } else {
+                    added[sp]
+                };
+                specials.push((id, r.start, r.end, is_img));
+                start = r.end;
+            }
+            spans.push(start..prompt.len());
+            let _ = imgs;
+            let encoded = frontend.encode_ordinary_spans(prompt, &spans).unwrap();
+            let mut ids = Vec::new();
+            let mut offs = Vec::new();
+            let mut cuts = Vec::new();
+            let mut iter = encoded.into_iter();
+            for (id, rs, re, is_img) in specials {
+                let (pi, po) = iter.next().unwrap();
+                ids.extend_from_slice(&pi);
+                offs.extend_from_slice(&po);
+                ids.push(id);
+                offs.push((rs, re));
+                cuts.push((rs, re, prefix_tok + ids.len(), is_img));
+            }
+            let (ti, to) = iter.next().unwrap();
+            ids.extend_from_slice(&ti);
+            offs.extend_from_slice(&to);
+            (ids, offs, cuts)
+        };
+
+        // Case 1: Leading adjacent specials (`has_preceding == false`), back-to-back images,
+        // middle ordinary text, and trailing adjacent specials (`has_tail == false`).
+        let mut prompt1 = String::new();
+        let mut ranges1 = Vec::new();
+        let push_sp = |p: &mut String, rs: &mut Vec<std::ops::Range<usize>>, s: &str| {
+            let a = p.len();
+            p.push_str(s);
+            rs.push(a..p.len());
+        };
+        push_sp(&mut prompt1, &mut ranges1, bos);
+        push_sp(&mut prompt1, &mut ranges1, user);
+        push_sp(&mut prompt1, &mut ranges1, image);
+        push_sp(&mut prompt1, &mut ranges1, image);
+        prompt1.push_str("alpha beta");
+        push_sp(&mut prompt1, &mut ranges1, assistant);
+        push_sp(&mut prompt1, &mut ranges1, think_end);
+
+        let mut actual_cuts1 = Vec::new();
+        let (actual_ids1, actual_offs1) = super::encode_deepseek_tail(
+            &frontend,
+            &prompt1,
+            0,
+            &ranges1,
+            10,
+            0,
+            2,
+            Some(&mut actual_cuts1),
+        )
+        .unwrap();
+        let (exp_ids1, exp_offs1, exp_cuts1) = reference_encode(&prompt1, 0, &ranges1, 10, 0);
+        assert_eq!(actual_ids1, exp_ids1);
+        assert_eq!(actual_offs1, exp_offs1);
+        assert_eq!(actual_cuts1, exp_cuts1);
+
+        // Case 2: All-special prompt (zero ordinary spans at all; `has_preceding == false` and
+        // `has_tail == false` everywhere).
+        let mut prompt2 = String::new();
+        let mut ranges2 = Vec::new();
+        push_sp(&mut prompt2, &mut ranges2, bos);
+        push_sp(&mut prompt2, &mut ranges2, image);
+        push_sp(&mut prompt2, &mut ranges2, assistant);
+        let mut actual_cuts2 = Vec::new();
+        let (actual_ids2, actual_offs2) = super::encode_deepseek_tail(
+            &frontend,
+            &prompt2,
+            0,
+            &ranges2,
+            0,
+            0,
+            1,
+            Some(&mut actual_cuts2),
+        )
+        .unwrap();
+        let (exp_ids2, exp_offs2, exp_cuts2) = reference_encode(&prompt2, 0, &ranges2, 0, 0);
+        assert_eq!(actual_ids2, exp_ids2);
+        assert_eq!(actual_offs2, exp_offs2);
+        assert_eq!(actual_cuts2, exp_cuts2);
+
+        // Case 3: Trailing non-empty ordinary tail (`has_tail == true`) with prefix offset.
+        let mut prompt3 = prompt1.clone();
+        prompt3.push_str("gamma");
+        let start_byte = ranges1[2].start;
+        let mut actual_cuts3 = Vec::new();
+        let (actual_ids3, actual_offs3) = super::encode_deepseek_tail(
+            &frontend,
+            &prompt3,
+            start_byte,
+            &ranges1[2..],
+            2,
+            1,
+            3,
+            Some(&mut actual_cuts3),
+        )
+        .unwrap();
+        let (exp_ids3, exp_offs3, exp_cuts3) =
+            reference_encode(&prompt3, start_byte, &ranges1[2..], 2, 1);
+        assert_eq!(actual_ids3, exp_ids3);
+        assert_eq!(actual_offs3, exp_offs3);
+        assert_eq!(actual_cuts3, exp_cuts3);
+
+        // Image count mismatch still fails closed.
+        assert!(
+            super::encode_deepseek_tail(&frontend, &prompt1, 0, &ranges1, 0, 0, 1, None).is_err()
+        );
     }
 }
