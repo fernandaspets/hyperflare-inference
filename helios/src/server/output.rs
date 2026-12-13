@@ -281,7 +281,12 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
     }
     fn entries(&mut self, entries: impl IntoIterator<Item = super::token_spans::ReturnedLogprob>) {
         for entry in entries {
-            if self.attribute_content && !entry.silent { self.pending_entries.push(entry.clone()); }
+            // Both `Event::TokenLogprobs` and `Event::ContentLogprobs` carry owned
+            // `ReturnedLogprob` values, so content-attributed decoding retains a copy
+            // until the event boundary shares ownership.
+            if self.attribute_content && !entry.silent {
+                self.pending_entries.push(entry.clone());
+            }
             self.next_entries.push(entry);
         }
     }
@@ -465,31 +470,26 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
                 })
             };
         }
-        let start = self.text_bytes;
-        if let Input::Text(text) = input {
-            self.text_bytes += text.len();
-        }
-        let (events, spans, consumed) = if let Some(parser) = &mut self.parser {
+        if self.parser.is_some() {
+            if let Input::Text(text) = input {
+                self.text_bytes += text.len();
+            }
+            let parser = self.parser.as_mut().expect("checked parser.is_some()");
             let events = parser.push(input)?;
             let spans = if self.attribute_content {
                 parser.content_spans()
             } else {
                 vec![]
             };
-            (events, spans, parser.consumed_bytes())
-        } else {
-            let events = match input {
-                Input::Text(text) if !text.is_empty() => vec![Event::Content(text.into())],
-                _ => vec![],
-            };
-            let spans = if self.attribute_content && !events.is_empty() {
-                vec![Some(start..self.text_bytes)]
-            } else {
-                vec![]
-            };
-            (events, spans, self.text_bytes)
+            let consumed = parser.consumed_bytes();
+            return Ok(self.decorate(events, spans, consumed));
+        }
+        let (text_len, events) = match input {
+            Input::Text(text) if !text.is_empty() => (text.len(), vec![Event::Content(text.into())]),
+            Input::Text(text) => (text.len(), vec![]),
+            Input::Token(_) => (0, vec![]),
         };
-        Ok(self.decorate(events, spans, consumed))
+        Ok(self.finish_no_parser_text(text_len, events))
     }
     /// Text-specialized counterpart of `parse` that transfers ownership of `text` directly
     /// into `Event::Content` when no structured parser is configured.
@@ -497,31 +497,30 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
         if self.parser.is_some() {
             return self.parse(Input::Text(&text));
         }
-        if self.tracking.is_none() {
-            return Ok(if text.is_empty() {
-                vec![]
-            } else {
-                vec![Event::Content(text)]
-            });
-        }
-        let start = self.text_bytes;
-        self.text_bytes += text.len();
+        let text_len = text.len();
         let events = if text.is_empty() {
             vec![]
         } else {
             vec![Event::Content(text)]
         };
-        let spans = if self.attribute_content && !events.is_empty() {
-            vec![Some(start..self.text_bytes)]
-        } else {
-            vec![]
-        };
-        Ok(self.decorate(events, spans, self.text_bytes))
+        if self.tracking.is_none() {
+            return Ok(events);
+        }
+        Ok(self.finish_no_parser_text(text_len, events))
+    }
+    /// Shared no-parser tail for `parse` and `parse_owned_text`: advances `text_bytes` and
+    /// decorates `events` with a zero-allocation optional content span.
+    fn finish_no_parser_text(&mut self, text_len: usize, events: Vec<Event>) -> Vec<Event> {
+        let start = self.text_bytes;
+        self.text_bytes += text_len;
+        let span = (self.attribute_content && !events.is_empty())
+            .then(|| Some(start..self.text_bytes));
+        self.decorate(events, span, self.text_bytes)
     }
     fn decorate(
         &mut self,
         events: Vec<Event>,
-        spans: Vec<Option<std::ops::Range<usize>>>,
+        spans: impl IntoIterator<Item = Option<std::ops::Range<usize>>>,
         consumed: usize,
     ) -> Vec<Event> {
         if self.tracking.is_none() {
@@ -533,10 +532,16 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
             }
             return events;
         }
+        let content_events = if self.attribute_content {
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Content(_)))
+                .count()
+        } else {
+            0
+        };
         let mut result = Vec::with_capacity(
-            events.len()
-                + usize::from(!self.next_entries.is_empty())
-                + usize::from(self.attribute_content && !events.is_empty()),
+            events.len() + usize::from(!self.next_entries.is_empty()) + content_events,
         );
         if !self.next_entries.is_empty() {
             result.push(Event::TokenLogprobs(std::mem::take(&mut self.next_entries)));
@@ -2075,6 +2080,12 @@ mod logprob_retention_tests {
     fn byte_level_test_frontend(pieces: &[&str]) -> Frontend {
         use crate::frontend::{Asset, FrontendAssets};
         use std::sync::atomic::{AtomicUsize, Ordering};
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
             "flare-output-bl-{}-{}",
@@ -2082,6 +2093,7 @@ mod logprob_retention_tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&root).unwrap();
+        let _cleanup = TempDirGuard(root.clone());
         let vocab: tokenizers::models::bpe::Vocab = pieces
             .iter()
             .enumerate()
@@ -2102,20 +2114,21 @@ mod logprob_retention_tests {
                 sha256: format!("{:x}", Sha256::digest(bytes)),
             }
         };
-        let frontend = Frontend::load(
+        Frontend::load(
             FrontendAssets {
                 tokenizer: asset(
                     "tokenizer.json",
                     tokenizer.to_string(false).unwrap().as_bytes(),
                 ),
                 tokens: Default::default(),
-                chat_template: Some(asset("chat_template.jinja", b"{% mark %}{{ messages[0].content }}")),
+                chat_template: Some(asset(
+                    "chat_template.jinja",
+                    b"{% mark %}{{ messages[0].content }}",
+                )),
             },
             Default::default(),
         )
-        .unwrap();
-        std::fs::remove_dir_all(&root).unwrap();
-        frontend
+        .unwrap()
     }
 
     #[test]
@@ -2202,8 +2215,66 @@ mod logprob_retention_tests {
             .unwrap();
         assert_eq!(deltas.len(), 1);
         assert_eq!(deltas[0]["tool_calls"][0]["function"]["arguments"], "{\"q\":\"rust\"}");
+
+        // 4. `!attribute_content` early return with non-empty events and no logprob values:
+        //    preserves `Event::Content`, emits no `TokenLogprobs`/`ContentLogprobs`, and still
+        //    retains only `pending_entries` at or past `consumed`.
+        let mut no_attr = Decoder::<OutputPipeline>::new(&frontend, &[], None);
+        no_attr.track_logprobs(&frontend, false);
+        no_attr.pending_entries = vec![mk_entry(20, 0), mk_entry(21, 5), mk_entry(22, 12)];
+        let emitted = no_attr.push(0).unwrap();
+        assert_eq!(emitted, vec![Event::Content("hello".into())]);
+        assert_eq!(no_attr.text_bytes, 5);
+        assert_eq!(
+            no_attr
+                .pending_entries
+                .iter()
+                .map(|e| e.value.token)
+                .collect::<Vec<_>>(),
+            vec![21, 22],
+            "non-attributed early return must prune consumed pending entries"
+        );
+        let emitted_next = no_attr.push(1).unwrap();
+        assert_eq!(emitted_next, vec![Event::Content(" world".into())]);
+        assert_eq!(no_attr.text_bytes, 11);
+        assert_eq!(
+            no_attr
+                .pending_entries
+                .iter()
+                .map(|e| e.value.token)
+                .collect::<Vec<_>>(),
+            vec![22],
+        );
+
+        // 5. Multiple `Event::Content` events in one `decorate` call allocate exact capacity
+        //    and attribute each content span without dropping or misordering entries.
+        let mut multi = Decoder::<OutputPipeline>::new(&frontend, &[], None);
+        multi.track_logprobs(&frontend, true);
+        multi.pending_entries = vec![mk_entry(30, 0), mk_entry(31, 5), mk_entry(32, 11)];
+        let multi_events = multi.decorate(
+            vec![
+                Event::Content("hello".into()),
+                Event::Reasoning("thought".into()),
+                Event::Content(" world".into()),
+            ],
+            vec![Some(0..5), Some(5..11)],
+            11,
+        );
+        assert_eq!(multi_events.len(), 5);
+        assert!(matches!(&multi_events[0], Event::ContentLogprobs(v) if v.len() == 1 && v[0].value.token == 30));
+        assert_eq!(multi_events[1], Event::Content("hello".into()));
+        assert_eq!(multi_events[2], Event::Reasoning("thought".into()));
+        assert!(matches!(&multi_events[3], Event::ContentLogprobs(v) if v.len() == 1 && v[0].value.token == 31));
+        assert_eq!(multi_events[4], Event::Content(" world".into()));
+        assert_eq!(multi.pending_entries.len(), 1);
+        assert_eq!(multi.pending_entries[0].value.token, 32);
     }
 
+    /// Manual throughput microbenchmark for `Decoder::push`, `Decoder::push_protocol`, and
+    /// `Decoder::push_logprob`. For a base-vs-head A/B against an earlier commit that does not
+    /// yet contain this benchmark, transplant `byte_level_test_frontend` and this test verbatim
+    /// onto the base commit, run `--locked --release -- --exact --ignored --nocapture` at least
+    /// three times on both trees, and compare min/median of N.
     #[test]
     #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
     fn bench_decoder_100k_tokens() {
