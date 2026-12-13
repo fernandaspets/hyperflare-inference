@@ -6091,19 +6091,23 @@ fn execute_hetero_split_wave<B: RankBackend>(
                                 draft_tokens,
                                 agreed.packed_token_capacity,
                             )?;
-                            // Preserve fail-closed protection in release builds as well: if a
-                            // future `retarget_split_verify` ever grew a constrained lane above
-                            // width 1, refuse submitting a non-binding verifier rather than
-                            // relying solely on `debug_assert!`.
-                            if !agreed.binds_packed_grammar_mask {
+                            // Preserve fail-closed protection in release builds for non-binding
+                            // verifiers while keeping debug coverage of binding verifiers too:
+                            // `retarget_split_verify` must not introduce a draft-dependent
+                            // grammar lane inside the pre-stage `!has_draft_dependent_lane`
+                            // (`drafts = None`) path.
+                            let (_, retarget_draft_dependent) =
                                 validate_split_verify_grammar_binding(
                                     worker,
                                     false,
                                     &verify_plan,
-                                    false,
+                                    agreed.binds_packed_grammar_mask,
                                     "HeteroSplit pre-stage retarget introduced a draft-dependent grammar lane on a non-binding verifier",
                                 )?;
-                            }
+                            debug_assert!(
+                                !retarget_draft_dependent,
+                                "retarget_split_verify must not introduce a draft-dependent grammar lane"
+                            );
                             if has_any_constrained_lane {
                                 fill_packed_grammar_for_verify(
                                     worker,
