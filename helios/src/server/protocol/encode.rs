@@ -10,6 +10,7 @@ use crate::{
     output::{Event, Termination},
     server::{
         inference::{Tool, ToolChoice},
+        logprobs::{push_json_string, push_u64},
         output::{Accumulator, Block, Change, ResponseOutput, drops_unfinished_call},
     },
 };
@@ -74,63 +75,6 @@ fn build_responses_tools(tools: &[Tool]) -> Value {
         }
     }
     Value::Array(out)
-}
-#[inline]
-fn push_u64(out: &mut String, mut n: u64) {
-    if n < 10 {
-        out.push((b'0' + n as u8) as char);
-        return;
-    }
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    for &b in &buf[i..] {
-        out.push(b as char);
-    }
-}
-
-/// Appends a JSON-quoted string matching `serde_json::ser::CompactFormatter` byte for byte.
-#[inline]
-fn push_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let escaped = match b {
-            b'"' => Some("\\\""),
-            b'\\' => Some("\\\\"),
-            0x08 => Some("\\b"),
-            0x0c => Some("\\f"),
-            b'\n' => Some("\\n"),
-            b'\r' => Some("\\r"),
-            b'\t' => Some("\\t"),
-            0x00..=0x1f => None,
-            _ => continue,
-        };
-        if start < i {
-            out.push_str(&s[start..i]);
-        }
-        if let Some(esc) = escaped {
-            out.push_str(esc);
-        } else {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            out.push_str("\\u00");
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        start = i + 1;
-    }
-    if start < bytes.len() {
-        out.push_str(&s[start..]);
-    }
-    out.push('"');
 }
 
 #[derive(Clone, Debug)]
@@ -692,6 +636,44 @@ impl Encoder {
         self.push_chat_chunk_tail(&mut out);
         Frame::raw_json(out, !text.is_empty())
     }
+    fn raw_logprobs_chunk(
+        &self,
+        index: usize,
+        entries: &[crate::server::token_spans::ReturnedLogprob],
+        options: &crate::server::inference::LogprobOptions,
+        frontend: &crate::frontend::Frontend,
+        echo_offset: usize,
+    ) -> Result<Frame> {
+        let top_hint = if options.ids.is_empty() {
+            options.top
+        } else {
+            options.ids.len()
+        };
+        let extra = if self.continuous_usage { 256 } else { 64 };
+        let per_entry = 96 + top_hint.saturating_mul(64);
+        let mut out = String::with_capacity(
+            self.chunk_prefix.len() + entries.len().saturating_mul(per_entry) + extra,
+        );
+        out.push_str(&self.chunk_prefix);
+        push_u64(&mut out, index as u64);
+        if self.protocol == Protocol::Completions {
+            out.push_str(r#","text":"","logprobs":"#);
+            crate::server::logprobs::write_legacy_json(
+                &mut out,
+                entries,
+                options,
+                frontend,
+                echo_offset,
+            )?;
+            out.push_str(r#","finish_reason":null}]"#);
+        } else {
+            out.push_str(r#","delta":{},"finish_reason":null,"logprobs":"#);
+            crate::server::logprobs::write_chat_json(&mut out, entries, options, frontend)?;
+            out.push_str("}]");
+        }
+        self.push_chat_chunk_tail(&mut out);
+        Ok(Frame::raw_json(out, false))
+    }
     fn raw_messages_delta(&self, index: usize, text: &str) -> Frame {
         let (kind, field, is_text) = match &self.outputs[0].blocks[index] {
             Block::Text(_) => ("text_delta", "text", !text.is_empty()),
@@ -1012,19 +994,32 @@ impl Encoder {
             match &event {
                 Event::TokenLogprobs(entries) => {
                     if self.protocol != Protocol::Responses {
-                        let (options, frontend) = self.logprob_format.as_ref().ok_or("unexpected logprob entries")?;
-                        let entries = entries.iter().map(|e| {
-                            let mut value = crate::server::logprobs::format(e, options, frontend)?;
-                            value.offset += self.echo_offsets.get(index).copied().unwrap_or(0);
-                            Ok(value)
-                        }).collect::<Result<Vec<_>>>()?;
-                        if !self.stream_mode.is_streaming() { self.logprob_entries[index].extend(entries.iter().cloned()); }
-                        if self.stream_mode.is_streaming() && !entries.is_empty() {
-                            let mut frame = self.chunk(index, if self.protocol == Protocol::Completions { json!("") } else { json!({}) }, Value::Null);
-                            frame.data_mut()["choices"][0]["logprobs"] = if self.protocol == Protocol::Completions {
-                                crate::server::logprobs::legacy(&entries)
-                            } else { crate::server::logprobs::chat(&entries) };
-                            frames.push(frame);
+                        let (options, frontend) = self
+                            .logprob_format
+                            .as_ref()
+                            .ok_or("unexpected logprob entries")?;
+                        let echo_offset = self.echo_offsets.get(index).copied().unwrap_or(0);
+                        if self.stream_mode.is_streaming() {
+                            if !entries.is_empty() {
+                                frames.push(self.raw_logprobs_chunk(
+                                    index,
+                                    entries,
+                                    options,
+                                    frontend,
+                                    echo_offset,
+                                )?);
+                            }
+                        } else {
+                            let formatted = entries
+                                .iter()
+                                .map(|e| {
+                                    let mut value =
+                                        crate::server::logprobs::format(e, options, frontend)?;
+                                    value.offset += echo_offset;
+                                    Ok(value)
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            self.logprob_entries[index].extend(formatted);
                         }
                     }
                     continue;
