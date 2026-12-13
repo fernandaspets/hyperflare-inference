@@ -447,6 +447,10 @@ impl Header {
         version: u32,
         preencoded_directory: Option<&[u8]>,
     ) -> Result<[u8; HEADER_BYTES]> {
+        debug_assert!(
+            self.packed.is_some() || preencoded_directory.is_none(),
+            "preencoded_directory must only be supplied for packed (v4) headers"
+        );
         self.validate_version(version)?;
         let mut bytes = [0u8; HEADER_BYTES];
         let mut cursor = Cursor::new(&mut bytes);
@@ -621,11 +625,13 @@ impl Header {
         let rank_count = cursor.u32("rank count")?;
         let plane_bytes = if version == VERSION { 4usize } else { 8usize };
         let min_rank_bytes = 4 + plane_bytes + 8;
-        let mut ranks =
-            Vec::with_capacity((rank_count as usize).min(cursor.remaining() / min_rank_bytes));
+        let max_var_bytes = HEADER_BYTES.saturating_sub(FIXED_FIELD_BYTES);
+        let max_ranks = cursor.remaining().min(max_var_bytes) / min_rank_bytes;
+        let mut ranks = Vec::with_capacity((rank_count as usize).min(max_ranks));
         for rank in 0..rank_count {
             let plane_count = cursor.u32("plane count")?;
-            let max_planes = cursor.remaining().saturating_sub(8) / plane_bytes;
+            let max_planes =
+                cursor.remaining().min(max_var_bytes).saturating_sub(8) / plane_bytes;
             let mut planes = Vec::with_capacity((plane_count as usize).min(max_planes));
             for _ in 0..plane_count {
                 planes.push(if version == VERSION {
@@ -1657,7 +1663,14 @@ fn scan_inner(
     Ok((records, stats))
 }
 
-pub(crate) fn remove_orphans(mut records: Vec<Scanned>) -> Result<Vec<Scanned>> {
+pub(crate) fn remove_orphans(records: Vec<Scanned>) -> Result<Vec<Scanned>> {
+    remove_orphans_with(records, remove)
+}
+
+fn remove_orphans_with<F>(mut records: Vec<Scanned>, mut remove_path: F) -> Result<Vec<Scanned>>
+where
+    F: FnMut(&Path) -> Result<()>,
+{
     const NO_PARENT: u32 = u32::MAX;
     const MISSING_PARENT: u32 = u32::MAX - 1;
 
@@ -1764,13 +1777,17 @@ pub(crate) fn remove_orphans(mut records: Vec<Scanned>) -> Result<Vec<Scanned>> 
             alive[idx] = false;
         }
 
-        // Process wave-by-wave to preserve exact fixed-point deletion wave order and
-        // stop immediately on any filesystem removal error, in strictly O(N) total time.
+        // Process wave-by-wave to preserve exact fixed-point deletion wave order (including
+        // ascending surviving-record index order on waves >= 2 so mid-wave filesystem errors
+        // leave the exact same partial unlink prefix as the linear fixed-point scan).
         let mut wave_start = 0usize;
         while wave_start < queue.len() {
             let wave_end = queue.len();
+            if wave_start > 0 {
+                queue[wave_start..wave_end].sort_unstable();
+            }
             for &idx in &queue[wave_start..wave_end] {
-                remove(&records[idx].path)?;
+                remove_path(&records[idx].path)?;
             }
             for q_pos in wave_start..wave_end {
                 let idx = queue[q_pos];
@@ -3739,5 +3756,97 @@ mod tests {
             dt_fast.as_secs_f64() * 1e3,
             dt_legacy.as_secs_f64() / dt_fast.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn corrupt_large_file_legacy_header_caps_rank_and_plane_reservations() {
+        // Construct a 1 MiB whole-file buffer whose legacy v3 header declares absurd
+        // `rank_count` / `plane_count` values; decode must reject cleanly without
+        // reserving proportionally to the 1 MiB trailing payload.
+        let geometry = geometries().remove(0);
+        let valid = header(&geometry, 128, None);
+        let encoded = valid.encode().unwrap();
+
+        let mut huge_bad_ranks = vec![0u8; 1024 * 1024];
+        huge_bad_ranks[..HEADER_BYTES].copy_from_slice(&encoded);
+        huge_bad_ranks[173..177].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Header::decode(&huge_bad_ranks).is_err());
+
+        let mut huge_bad_planes = vec![0u8; 1024 * 1024];
+        huge_bad_planes[..HEADER_BYTES].copy_from_slice(&encoded);
+        huge_bad_planes[173..177].copy_from_slice(&1u32.to_le_bytes());
+        huge_bad_planes[177..181].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Header::decode(&huge_bad_planes).is_err());
+    }
+
+    #[test]
+    fn remove_orphans_mid_wave_error_preserves_exact_legacy_unlink_order() {
+        // Build a 2-wave orphan graph where wave 2 contains multiple children whose
+        // CSR discovery order (grouped by dying parent) differs from ascending record order,
+        // and inject an error on the middle wave-2 unlink to pin exact partial-unlink order.
+        let geometry = geometries().remove(0);
+        let base_h = header(&geometry, 128, None);
+        let k_p1 = key(128, 1);
+        let k_p2 = key(128, 2);
+        let k_missing = key(128, 99);
+        let k_c_a = key(256, 10);
+        let k_c_b = key(256, 11);
+        let k_c_c = key(256, 12);
+        let rec = |name: &str, k: PrefixKey, parent: Option<PrefixKey>, row: bool| {
+            let mut h = base_h.clone();
+            h.key = k;
+            h.parent = parent;
+            Scanned {
+                header: h,
+                path: PathBuf::from(name),
+                row,
+                bytes: 4096,
+                modified: UNIX_EPOCH,
+            }
+        };
+        // Record indices:
+        //   0: c_a (parent=p2)      <- wave 2, lowest index (0), discovered via p2 (index 4)
+        //   1: p1  (parent=missing) <- wave 1
+        //   2: c_b (parent=p1)      <- wave 2, middle index (2), discovered via p1 (index 1)
+        //   3: c_c (parent=p2)      <- wave 2, highest index (3), discovered via p2 (index 4)
+        //   4: p2  (parent=missing) <- wave 1
+        let records = vec![
+            rec("0_c_a.ckpt", k_c_a, Some(k_p2), true),
+            rec("1_p1.ckpt", k_p1, Some(k_missing), true),
+            rec("2_c_b.ckpt", k_c_b, Some(k_p1), true),
+            rec("3_c_c.ckpt", k_c_c, Some(k_p2), true),
+            rec("4_p2.ckpt", k_p2, Some(k_missing), true),
+        ];
+
+        let mut seen = Vec::new();
+        let err = remove_orphans_with(records, |path| {
+            seen.push(path.to_path_buf());
+            if path == Path::new("2_c_b.ckpt") {
+                return Err("permission denied".into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        // Wave 1 unlinks indices 1, 4 in ascending order; wave 2 must unlink index 0 before 2
+        // (matching legacy surviving-record scan order) and halt at 2 before touching 3.
+        assert_eq!(
+            seen,
+            vec![
+                PathBuf::from("1_p1.ckpt"),
+                PathBuf::from("4_p2.ckpt"),
+                PathBuf::from("0_c_a.ckpt"),
+                PathBuf::from("2_c_b.ckpt"),
+            ]
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "preencoded_directory must only be supplied for packed (v4) headers")]
+    fn non_packed_header_rejects_preencoded_directory_in_debug() {
+        let geometry = geometries().remove(0);
+        let h = header(&geometry, 128, None);
+        let _ = h.encode_version_with_directory(VERSION, Some(&[]));
     }
 }
