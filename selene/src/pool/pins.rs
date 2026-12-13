@@ -120,24 +120,32 @@ pub struct MemoryPin {
 }
 
 /// Slice the packed page units covering `[start, end)` in `O(log U)` via `partition_point`.
-/// `PackedMemory::pages` is built in non-decreasing `logical_index` order.
+/// `PackedMemory::pages` is built in non-decreasing `logical_index` order (verified once per
+/// pinned record in `MemoryPin::packed_offer_for`, while keeping window slicing strictly
+/// `O(log U)` in debug builds via `O(1)` boundary assertions).
 #[inline]
 fn packed_page_slice(
     pages: &[(crate::shared::wire::PackedUnit, usize)],
     start: u64,
     end: u64,
 ) -> &[(crate::shared::wire::PackedUnit, usize)] {
-    debug_assert!(
-        pages
-            .windows(2)
-            .all(|w| w[0].0.logical_index <= w[1].0.logical_index),
-        "PackedMemory::pages must be sorted by logical_index"
-    );
     if start >= end || pages.is_empty() {
         return &[];
     }
     let lo = pages.partition_point(|(u, _)| u.logical_index < start);
     let hi = lo + pages[lo..].partition_point(|(u, _)| u.logical_index < end);
+    debug_assert!(
+        lo == 0 || pages[lo - 1].0.logical_index < start,
+        "PackedMemory::pages must be sorted by logical_index"
+    );
+    debug_assert!(
+        lo == hi || (pages[lo].0.logical_index >= start && pages[hi - 1].0.logical_index < end),
+        "PackedMemory::pages must be sorted by logical_index"
+    );
+    debug_assert!(
+        hi == pages.len() || pages[hi].0.logical_index >= end,
+        "PackedMemory::pages must be sorted by logical_index"
+    );
     &pages[lo..hi]
 }
 
@@ -157,7 +165,10 @@ fn copy_packed_units(
     for (u, byte_off) in units {
         let len = usize::try_from(u.stored_length)
             .map_err(|_| Error::new("packed put window buffer too small"))?;
-        if *byte_off != start_off.saturating_add(total_len) {
+        let expected_off = start_off
+            .checked_add(total_len)
+            .ok_or_else(|| Error::new("packed put unit offset overflow"))?;
+        if *byte_off != expected_off {
             contiguous = false;
             break;
         }
@@ -203,6 +214,13 @@ impl HostPin for MemoryPin {
     fn packed_offer_for(&self, record: usize) -> Option<crate::shared::wire::PackedOffer> {
         let rec = self.chain.records.get(record)?;
         let packed = self.spans.get(record)?.packed.as_ref()?;
+        debug_assert!(
+            packed
+                .pages
+                .windows(2)
+                .all(|w| w[0].0.logical_index <= w[1].0.logical_index),
+            "PackedMemory::pages must be sorted by logical_index"
+        );
         let start = packed.first_page + u64::from(rec.first_page);
         let end = start + u64::from(rec.pages);
         let page_units = packed_page_slice(&packed.pages, start, end);
@@ -226,6 +244,8 @@ impl HostPin for MemoryPin {
         })
     }
 
+    // Packed units have variable compressed lengths, so callers bound reads by destination
+    // capacity rather than raw `check_window` (`page_count * raw_page_bytes == dst.len()`).
     fn read_packed(&mut self, window: &HostWindow, dst: &mut [u8]) -> Result<usize> {
         let span = self
             .spans
@@ -372,6 +392,8 @@ impl HostPin for FilePin {
         })
     }
 
+    // Packed file windows have variable compressed byte lengths, so page bounds are checked
+    // against `PackedLayout::page_count` and output capacity against `dst.len()`.
     fn read_packed(&mut self, window: &HostWindow, dst: &mut [u8]) -> Result<usize> {
         let rec_idx = window.record as usize;
         let (page_segment, start_rel, len) = {
@@ -1241,6 +1263,278 @@ mod tests {
     }
 
     #[test]
+    fn copy_packed_units_rejects_offset_overflow() {
+        use crate::shared::wire::{
+            PackedUnit,
+            packed_unit::{Kind, Representation},
+        };
+
+        let unit = |stored_length: u64| PackedUnit {
+            kind: Kind::Page as i32,
+            logical_index: 0,
+            stored_rank: 0,
+            replicas: Vec::new(),
+            representation: Representation::Literal as i32,
+            profile: Vec::new(),
+            original_length: 4096,
+            stored_length,
+            stored_crc: 0,
+            original_crc: 0,
+            raw_xxh3: 1,
+        };
+        let units = [(unit(64), usize::MAX - 32), (unit(32), 0)];
+        let mut dst = vec![0u8; 128];
+        let mut written = 0usize;
+        let err = copy_packed_units(&[], 4096, &units, &mut dst, &mut written).unwrap_err();
+        assert!(
+            err.to_string().contains("offset overflow"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(written, 0);
+    }
+
+    #[test]
+    fn file_pin_read_packed_compacted_and_deduplicated_directory() {
+        use crate::shared::{
+            packed::Layout as PackedLayout,
+            wire::{
+                PackedOffer, PackedUnit,
+                packed_unit::{Kind, Representation},
+            },
+        };
+
+        // Exercises a compacted, multi-rank deduplicated packed file directory (matching
+        // `dedup_and_compact_slabs` / `take_direct` output): mixed `Packet` and `Literal`
+        // units, non-uniform per-page physical byte lengths, deduplicated `replicas` across
+        // 4 ranks, and multi-window + tail + row-only reads.
+        let num_ranks = 4u32;
+        let first_page_base = 7u64;
+        let pages = 12u32;
+        let profile = vec![0x5Au8; 32];
+        let mut units = Vec::new();
+        let mut page_payloads: Vec<Vec<u8>> = Vec::with_capacity(pages as usize);
+        let mut seed = 0x11u8;
+
+        for p in 0..pages {
+            let mut page_bytes = Vec::new();
+            if p % 3 == 0 {
+                // Fully deduplicated across all 4 ranks into 1 stored unit (`replicas = [1, 2, 3]`).
+                let len = 192 + (p as usize) * 19;
+                let data: Vec<u8> = (0..len)
+                    .map(|i| seed.wrapping_add((i * 13 + p as usize) as u8))
+                    .collect();
+                seed = seed.wrapping_add(29);
+                page_bytes.extend_from_slice(&data);
+                units.push(PackedUnit {
+                    kind: Kind::Page as i32,
+                    logical_index: first_page_base + u64::from(p),
+                    stored_rank: 0,
+                    replicas: vec![1, 2, 3],
+                    representation: Representation::Packet as i32,
+                    profile: profile.clone(),
+                    original_length: 4096,
+                    stored_length: len as u64,
+                    stored_crc: 10 + p,
+                    original_crc: 20 + p,
+                    raw_xxh3: 0,
+                });
+            } else if p % 3 == 1 {
+                // Paired deduplication: rank 0 covers [2] (Packet), rank 1 covers [3] (Literal).
+                let len0 = 311 + (p as usize) * 7;
+                let data0: Vec<u8> = (0..len0)
+                    .map(|i| seed.wrapping_add((i * 7 + 3) as u8))
+                    .collect();
+                seed = seed.wrapping_add(17);
+                page_bytes.extend_from_slice(&data0);
+                units.push(PackedUnit {
+                    kind: Kind::Page as i32,
+                    logical_index: first_page_base + u64::from(p),
+                    stored_rank: 0,
+                    replicas: vec![2],
+                    representation: Representation::Packet as i32,
+                    profile: profile.clone(),
+                    original_length: 4096,
+                    stored_length: len0 as u64,
+                    stored_crc: 30 + p,
+                    original_crc: 40 + p,
+                    raw_xxh3: 0,
+                });
+                let data1: Vec<u8> = (0..4096)
+                    .map(|i| seed.wrapping_add((i * 5 + p as usize) as u8))
+                    .collect();
+                seed = seed.wrapping_add(23);
+                page_bytes.extend_from_slice(&data1);
+                units.push(PackedUnit {
+                    kind: Kind::Page as i32,
+                    logical_index: first_page_base + u64::from(p),
+                    stored_rank: 1,
+                    replicas: vec![3],
+                    representation: Representation::Literal as i32,
+                    profile: Vec::new(),
+                    original_length: 4096,
+                    stored_length: 4096,
+                    stored_crc: 0,
+                    original_crc: 0,
+                    raw_xxh3: 0xDEAD_BEEF_0000 + u64::from(p),
+                });
+            } else {
+                // Distinct per-rank variable-length packets.
+                for r in 0..num_ranks {
+                    let len = 100 + (p as usize) * 11 + (r as usize) * 37;
+                    let data: Vec<u8> = (0..len)
+                        .map(|i| seed.wrapping_add((i * 3 + r as usize * 17) as u8))
+                        .collect();
+                    seed = seed.wrapping_add(11);
+                    page_bytes.extend_from_slice(&data);
+                    units.push(PackedUnit {
+                        kind: Kind::Page as i32,
+                        logical_index: first_page_base + u64::from(p),
+                        stored_rank: r,
+                        replicas: Vec::new(),
+                        representation: Representation::Packet as i32,
+                        profile: profile.clone(),
+                        original_length: 4096,
+                        stored_length: len as u64,
+                        stored_crc: 100 + p * 4 + r,
+                        original_crc: 200 + p * 4 + r,
+                        raw_xxh3: 0,
+                    });
+                }
+            }
+            page_payloads.push(page_bytes);
+        }
+
+        // Deduplicated row units: rank 0 covers [1, 3], rank 2 is distinct.
+        let row0: Vec<u8> = (0..537).map(|i| (i * 19 + 5) as u8).collect();
+        let row2: Vec<u8> = (0..289).map(|i| (i * 23 + 9) as u8).collect();
+        let mut row_payload = Vec::new();
+        row_payload.extend_from_slice(&row0);
+        row_payload.extend_from_slice(&row2);
+        units.push(PackedUnit {
+            kind: Kind::Row as i32,
+            logical_index: 0,
+            stored_rank: 0,
+            replicas: vec![1, 3],
+            representation: Representation::Packet as i32,
+            profile: profile.clone(),
+            original_length: 4096,
+            stored_length: row0.len() as u64,
+            stored_crc: 701,
+            original_crc: 702,
+            raw_xxh3: 0,
+        });
+        units.push(PackedUnit {
+            kind: Kind::Row as i32,
+            logical_index: 0,
+            stored_rank: 2,
+            replicas: Vec::new(),
+            representation: Representation::Packet as i32,
+            profile,
+            original_length: 4096,
+            stored_length: row2.len() as u64,
+            stored_crc: 703,
+            original_crc: 704,
+            raw_xxh3: 0,
+        });
+
+        let rank_sizes = vec![
+            crate::record::RankSizes {
+                planes: vec![4096],
+                row_bytes: 4096,
+            };
+            num_ranks as usize
+        ];
+        let packed_layout = PackedLayout::new(
+            PackedOffer {
+                first_page: first_page_base,
+                units,
+            },
+            &rank_sizes,
+            first_page_base,
+            pages,
+        )
+        .unwrap();
+        let geom: Vec<_> = (0..num_ranks)
+            .map(|_| crate::testing::geometry(16, &[("k", 4096)], 4096))
+            .collect();
+        let mut header = Header::new(
+            &geom,
+            [1; 32],
+            [2; 16],
+            key(16 * (first_page_base + u64::from(pages)), 42),
+            Some(key(16 * first_page_base, 41)),
+            [3; 16],
+            pages,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        header.packed = Some(Arc::new(packed_layout));
+
+        let all_pages_bytes: Vec<u8> = page_payloads.iter().flatten().copied().collect();
+        let dir =
+            std::env::temp_dir().join(format!("flare-pins-compacted-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("compacted.ckpt");
+        let seg = header.page_segment as usize;
+        let mut file_buf = vec![0u8; seg + all_pages_bytes.len() + row_payload.len()];
+        file_buf[seg..seg + all_pages_bytes.len()].copy_from_slice(&all_pages_bytes);
+        file_buf[seg + all_pages_bytes.len()..].copy_from_slice(&row_payload);
+        std::fs::write(&file_path, &file_buf).unwrap();
+
+        let mut fpin = FilePin {
+            chain: HostChain {
+                total_pages: u64::from(pages),
+                row: true,
+                records: vec![HostRecord {
+                    key: header.key,
+                    first_page: 0,
+                    pages,
+                    row: true,
+                }],
+            },
+            spans: vec![FileSpan::new(file_path, header)],
+            page_bytes: 4096 * u64::from(num_ranks),
+            row_bytes: 4096 * u64::from(num_ranks),
+            keys: Vec::new(),
+            releases: Releases::default(),
+        };
+
+        // Read irregular multi-page windows, combined tail+row, and standalone row-only reads.
+        for &(first, count, want_row) in &[
+            (0u32, 1u32, false),
+            (1, 3, false),
+            (4, 5, false),
+            (9, 3, true),
+            (pages, 0, true),
+            (2, 4, false),
+        ] {
+            let mut expected = Vec::new();
+            for p in first..first + count {
+                expected.extend_from_slice(&page_payloads[p as usize]);
+            }
+            if want_row {
+                expected.extend_from_slice(&row_payload);
+            }
+            let mut dst = vec![0xCCu8; expected.len() + 16];
+            let n = fpin
+                .read_packed(
+                    &HostWindow {
+                        record: 0,
+                        first_page: first,
+                        page_count: count,
+                        row: want_row,
+                    },
+                    &mut dst,
+                )
+                .unwrap();
+            assert_eq!(n, expected.len());
+            assert_eq!(&dst[..n], expected.as_slice());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     #[ignore = "CPU release microbenchmark for pool::pins A/B"]
     fn bench_pool_pins_packed_and_raw_ab() {
         use crate::shared::{
@@ -1542,6 +1836,30 @@ mod tests {
         }
         let file_raw_ms = t3.elapsed().as_secs_f64() * 1000.0;
         let _ = std::fs::remove_dir_all(&base_dir);
+
+        let expected_offer =
+            2_000usize.wrapping_mul((64 * num_ranks + num_ranks + (pages - 64)) as usize);
+        let mut one_pass_packed = 0u64;
+        for w in 0..(pages / 16) {
+            let is_last = w + 1 == pages / 16;
+            let start = w as usize * win_bytes;
+            let n = win_bytes + if is_last { row_off } else { 0 };
+            let first_byte = backing_pages[start];
+            let last_byte = if is_last {
+                backing_row[row_off - 1]
+            } else {
+                backing_pages[start + win_bytes - 1]
+            };
+            one_pass_packed = one_pass_packed
+                .wrapping_add(n as u64 + u64::from(first_byte) + u64::from(last_byte));
+        }
+        let expected_file_packed = one_pass_packed.wrapping_mul(5);
+        let expected_mem_read = one_pass_packed.wrapping_mul(20);
+        let expected_file_raw = 20u64.wrapping_mul(u64::from(raw_pages) + 0x9999_AAAAu64);
+        assert_eq!(chk_offer, expected_offer);
+        assert_eq!(chk_file_packed, expected_file_packed);
+        assert_eq!(chk_mem_read, expected_mem_read);
+        assert_eq!(chk_file_raw, expected_file_raw);
 
         eprintln!(
             "PINS_BENCH mem_offer_ms={mem_offer_ms:.3} mem_read_ms={mem_read_ms:.3} file_packed_ms={file_packed_ms:.3} file_raw_ms={file_raw_ms:.3} chk=({chk_offer},{chk_mem_read},{chk_file_packed},{chk_file_raw})"
