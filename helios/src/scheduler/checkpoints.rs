@@ -15,6 +15,10 @@ pub(super) struct SelectionCache {
     pub(super) evictable_catalog: Option<std::sync::Arc<crate::cache::EvictableCatalog>>,
     catalog_plans: [Option<std::sync::Arc<PrefillCatalogPlan>>; 2],
     snapshot_copy_ns: Option<Option<u64>>,
+    #[cfg(debug_assertions)]
+    prefill_cost_gen: u64,
+    #[cfg(debug_assertions)]
+    snapshot_cost_gen: u64,
 }
 
 /// Scoped immutable planning cache bound to `&RequestScheduler`.
@@ -467,7 +471,13 @@ impl RequestScheduler {
         let mut slot = self.checkpoint_selections.borrow_mut();
         let owns_scope = slot.is_none();
         if owns_scope {
-            *slot = Some(SelectionCache::default());
+            *slot = Some(SelectionCache {
+                #[cfg(debug_assertions)]
+                prefill_cost_gen: self.costs.prefill_cost_gen(),
+                #[cfg(debug_assertions)]
+                snapshot_cost_gen: self.costs.snapshot_cost_gen(),
+                ..SelectionCache::default()
+            });
         }
         PlanningScope {
             cache: &self.checkpoint_selections,
@@ -575,6 +585,11 @@ impl RequestScheduler {
     /// Returns a cached [`PrefillCatalogPlan`] when inside a [`PlanningScope`] so
     /// every request evaluated during a single scheduling step shares one predictor
     /// snapshot without repeating `cost::CostModel` lookups or `Vec` allocations.
+    ///
+    /// **Invariant:** a [`PlanningScope`] is strictly an immutable planning snapshot
+    /// (`&RequestScheduler`); callers must never record cost observations while a
+    /// scope is live, or cached plans would read stale predictors. Debug builds
+    /// enforce this against `self.costs.prefill_cost_gen()`.
     fn prefill_catalog_plan_for(
         &self,
         prompt_logprobs: bool,
@@ -584,7 +599,15 @@ impl RequestScheduler {
             .checkpoint_selections
             .borrow()
             .as_ref()
-            .and_then(|cache| cache.catalog_plans[slot].clone())
+            .and_then(|cache| {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(
+                    cache.prefill_cost_gen,
+                    self.costs.prefill_cost_gen(),
+                    "PlanningScope cached PrefillCatalogPlan observed a prefill cost mutation",
+                );
+                cache.catalog_plans[slot].clone()
+            })
         {
             return plan;
         }
@@ -592,22 +615,47 @@ impl RequestScheduler {
             self.prefill_catalog_costs_for(prompt_logprobs),
         ));
         if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(
+                cache.prefill_cost_gen,
+                self.costs.prefill_cost_gen(),
+                "PlanningScope cached PrefillCatalogPlan observed a prefill cost mutation",
+            );
             cache.catalog_plans[slot] = Some(std::sync::Arc::clone(&plan));
         }
         plan
     }
 
+    /// Returns a cached `GraphKind::Snapshot` batch-1 measured duration when inside
+    /// a [`PlanningScope`].
+    ///
+    /// **Invariant:** a [`PlanningScope`] must not span cost-model mutations; debug
+    /// builds verify `cache.snapshot_cost_gen == self.costs.snapshot_cost_gen()`.
     fn snapshot_copy_ns_cached(&self) -> Option<u64> {
         if let Some(cached) = self
             .checkpoint_selections
             .borrow()
             .as_ref()
-            .and_then(|cache| cache.snapshot_copy_ns)
+            .and_then(|cache| {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(
+                    cache.snapshot_cost_gen,
+                    self.costs.snapshot_cost_gen(),
+                    "PlanningScope cached snapshot_copy_ns observed a snapshot cost mutation",
+                );
+                cache.snapshot_copy_ns
+            })
         {
             return cached;
         }
         let measured = self.costs.measured_duration(GraphKind::Snapshot, 1);
         if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(
+                cache.snapshot_cost_gen,
+                self.costs.snapshot_cost_gen(),
+                "PlanningScope cached snapshot_copy_ns observed a snapshot cost mutation",
+            );
             cache.snapshot_copy_ns = Some(measured);
         }
         measured
@@ -8198,10 +8246,241 @@ mod tests {
         }
     }
 
+    /// Verbatim pre-#294 interval prefill pricer (`interval_prefill_ns_for`),
+    /// kept independent of `PrefillCatalogPlan` and its uniform constant-catalog
+    /// fast path so `reference_checkpoint_selection_uncached` verifies both
+    /// interval pricing and candidate-selection equivalence in one oracle.
+    fn reference_interval_prefill_ns_for(
+        window_ends: &[usize],
+        prefill_spans: &[std::ops::Range<usize>],
+        catalog: &[PrefillCatalogCost],
+        terminal_window: usize,
+        mut start: usize,
+        end: usize,
+    ) -> Option<u64> {
+        let has_terminal_catalog = catalog.iter().any(|entry| entry.has_terminal);
+        let uniform = terminal_window == 0 && !has_terminal_catalog;
+        let constant_stride = catalog
+            .iter()
+            .try_fold(None, |best, entry| {
+                let nanos = entry.non_terminal?.full_chunk_affine().exact_constant_ns?;
+                Some(if cheaper(entry.capacity, nanos, best) {
+                    Some((entry.capacity, nanos))
+                } else {
+                    best
+                })
+            })
+            .flatten();
+        let all_affine = constant_stride.is_none()
+            && !catalog.is_empty()
+            && catalog.iter().all(|entry| entry.non_terminal.is_some());
+        let max_terminal_cap = if has_terminal_catalog {
+            catalog.last().map_or(0, |entry| entry.capacity)
+        } else {
+            0
+        };
+        let mut total = 0u64;
+        while start < end {
+            let limit = window_ends
+                .iter()
+                .copied()
+                .filter(|&limit| start < limit)
+                .min()
+                .unwrap_or(end)
+                .min(end);
+            let step_remaining = limit.saturating_sub(start);
+            let terminal_only = has_terminal_catalog
+                && catalog.last().is_some_and(|last| {
+                    let mut through = start.saturating_add(last.capacity).min(limit);
+                    if let Some(span) = prefill_spans
+                        .iter()
+                        .find(|span| span.start < through && through < span.end)
+                    {
+                        through = span.start;
+                    }
+                    through >= limit && step_remaining <= last.capacity
+                })
+                && catalog
+                    .iter()
+                    .find(|entry| entry.capacity >= step_remaining)
+                    .is_some_and(|entry| entry.has_terminal);
+            if !terminal_only
+                && (constant_stride.is_some() || all_affine)
+                && !prefill_spans
+                    .iter()
+                    .any(|span| span.start <= start && start < span.end)
+            {
+                let mut bound = prefill_spans
+                    .iter()
+                    .map(|span| span.start)
+                    .filter(|&span_start| start < span_start)
+                    .fold(limit, usize::min);
+                if has_terminal_catalog {
+                    bound = bound.min(limit.saturating_sub(max_terminal_cap));
+                }
+                if !uniform {
+                    bound = bound.min(limit.saturating_sub(terminal_window + 1));
+                }
+                if let Some((capacity, nanos)) = constant_stride {
+                    let chunks = bound.saturating_sub(start) / capacity;
+                    if chunks > 0 {
+                        total = total.checked_add(nanos.checked_mul(chunks as u64)?)?;
+                        start += chunks * capacity;
+                        continue;
+                    }
+                } else if all_affine && start < bound {
+                    let mut best: Option<(usize, u64, cost::FullChunkAffine)> = None;
+                    for entry in catalog {
+                        let pred = entry.non_terminal.unwrap();
+                        let aff = pred.full_chunk_affine();
+                        let nanos = pred.predict(entry.capacity, start as u64);
+                        if cheaper(entry.capacity, nanos, best.map(|(w, n, _)| (w, n))) {
+                            best = Some((entry.capacity, nanos, aff));
+                        }
+                    }
+                    if let Some((win_cap, _, win_aff)) = best {
+                        let win_inv_cap = 1.0 / win_cap as f64;
+                        let win_intercept = win_aff.intercept_ns * win_inv_cap;
+                        let win_slope = win_aff.slope_per_pos_ns * win_inv_cap;
+                        let mut limit_pos = bound;
+                        for entry in catalog {
+                            if entry.capacity == win_cap {
+                                continue;
+                            }
+                            let other = entry.non_terminal.unwrap().full_chunk_affine();
+                            let other_inv_cap = 1.0 / entry.capacity as f64;
+                            let other_slope = other.slope_per_pos_ns * other_inv_cap;
+                            if other_slope < win_slope {
+                                let diff_intercept =
+                                    other.intercept_ns * other_inv_cap - win_intercept;
+                                let diff_slope = win_slope - other_slope;
+                                if diff_intercept <= 0.0 {
+                                    limit_pos = start;
+                                    break;
+                                }
+                                let cross = (diff_intercept / diff_slope).floor();
+                                if cross < limit_pos as f64 {
+                                    limit_pos = cross.max(start as f64) as usize;
+                                }
+                            }
+                        }
+                        let chunks = limit_pos.saturating_sub(start) / win_cap;
+                        if chunks > 0 {
+                            let step_ns = if let Some(nanos) = win_aff.exact_constant_ns {
+                                nanos.checked_mul(chunks as u64)?
+                            } else {
+                                let m = chunks as f64;
+                                let sum = m * win_aff.intercept_ns
+                                    + win_aff.slope_per_pos_ns
+                                        * (m * start as f64
+                                            + win_cap as f64 * (m * (m - 1.0) * 0.5));
+                                if !sum.is_finite() || sum >= u64::MAX as f64 {
+                                    return None;
+                                }
+                                sum.floor().max(m) as u64
+                            };
+                            total = total.checked_add(step_ns)?;
+                            start += chunks * win_cap;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let pricing_capacity = catalog
+                .iter()
+                .map(|entry| entry.capacity)
+                .find(|&capacity| capacity >= step_remaining)
+                .or_else(|| catalog.last().map(|entry| entry.capacity));
+            let mut best: Option<(usize, u64)> = None;
+            let mut max_work = 0usize;
+            for entry in catalog {
+                let mut through = start.saturating_add(entry.capacity).min(limit);
+                if let Some(span) = prefill_spans
+                    .iter()
+                    .find(|span| span.start < through && through < span.end)
+                {
+                    through = span.start;
+                }
+                let work = through.saturating_sub(start);
+                if work == 0 {
+                    continue;
+                }
+                let is_terminal = entry.has_terminal
+                    && (through >= limit
+                        || (terminal_window > 0
+                            && limit.saturating_sub(through) <= terminal_window));
+                if terminal_only && !is_terminal {
+                    continue;
+                }
+                let adds_work = work > max_work;
+                max_work = max_work.max(work);
+                let predictor = if is_terminal {
+                    entry.terminal
+                } else {
+                    entry.non_terminal
+                };
+                let Some(predictor) = predictor else {
+                    if !adds_work || Some(entry.capacity) != pricing_capacity {
+                        continue;
+                    }
+                    return None;
+                };
+                let nanos = predictor.predict(work, start as u64);
+                if cheaper(work, nanos, best) {
+                    best = Some((work, nanos));
+                }
+            }
+            let (work, nanos) = best?;
+            start += work;
+            total = total.checked_add(nanos)?;
+        }
+        Some(total)
+    }
+
+    fn reference_catalog_interval_prefill_ns(
+        request: &LiveRequest,
+        catalog: &[PrefillCatalogCost],
+        terminal_window: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<u64> {
+        reference_interval_prefill_ns_for(
+            &request.checkpoints.window_ends,
+            &request.prefill_spans,
+            catalog,
+            terminal_window,
+            start,
+            end,
+        )
+    }
+
+    fn reference_anchor_split_ns(
+        request: &LiveRequest,
+        catalog: &[PrefillCatalogCost],
+        terminal_window: usize,
+        start: usize,
+        end: usize,
+        anchor: usize,
+    ) -> Option<(u64, u64)> {
+        let whole =
+            reference_catalog_interval_prefill_ns(request, catalog, terminal_window, start, end)?;
+        let before = reference_catalog_interval_prefill_ns(
+            request,
+            catalog,
+            terminal_window,
+            start,
+            anchor,
+        )?;
+        let after =
+            reference_catalog_interval_prefill_ns(request, catalog, terminal_window, anchor, end)?;
+        Some((whole, before.saturating_add(after).saturating_sub(whole)))
+    }
+
     /// Reference implementation of `checkpoint_selection_uncached` that resolves
-    /// prefill catalog predictors per call, materializes a candidate `Vec`, and
-    /// scans every candidate without budget early-exit, used as a differential
-    /// parity oracle and A/B benchmark baseline.
+    /// prefill catalog predictors per call, prices intervals through the verbatim
+    /// pre-#294 `reference_interval_prefill_ns_for` walk, materializes a candidate
+    /// `Vec`, and scans every candidate without budget early-exit, used as a
+    /// differential parity oracle and A/B benchmark baseline.
     fn reference_checkpoint_selection_uncached(
         scheduler: &RequestScheduler,
         request: &LiveRequest,
@@ -8240,7 +8519,7 @@ mod tests {
             scheduler.terminal_prefill_window()
         };
         if accounting.initial_prefill_ns.is_none() {
-            accounting.initial_prefill_ns = RequestScheduler::interval_prefill_ns(
+            accounting.initial_prefill_ns = reference_catalog_interval_prefill_ns(
                 request,
                 &catalog,
                 terminal_window,
@@ -8257,7 +8536,7 @@ mod tests {
                 accounting.budgeted_anchor = None;
                 (raw_anchor, 0)
             } else if raw_anchor > start {
-                let (chosen, split_ns) = match RequestScheduler::anchor_split_ns(
+                let (chosen, split_ns) = match reference_anchor_split_ns(
                     request,
                     &catalog,
                     terminal_window,
@@ -8393,7 +8672,7 @@ mod tests {
                 let whole = match between {
                     Some((interval, nanos)) if interval == (left, right) => nanos,
                     _ => {
-                        let nanos = RequestScheduler::interval_prefill_ns(
+                        let nanos = reference_catalog_interval_prefill_ns(
                             request,
                             &catalog,
                             terminal_window,
@@ -8405,14 +8684,14 @@ mod tests {
                     }
                 };
                 whole.and_then(|whole| {
-                    let before = RequestScheduler::interval_prefill_ns(
+                    let before = reference_catalog_interval_prefill_ns(
                         request,
                         &catalog,
                         terminal_window,
                         left,
                         endpoint,
                     )?;
-                    let after = RequestScheduler::interval_prefill_ns(
+                    let after = reference_catalog_interval_prefill_ns(
                         request,
                         &catalog,
                         terminal_window,
@@ -9010,6 +9289,52 @@ mod tests {
             for id in reserved_snaps {
                 scheduler.release_snapshot(id);
             }
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn planning_scope_stamps_and_refreshes_cost_generations_across_scopes() {
+        let mut scheduler = super::super::tests::scheduler(2, 8_192, 64);
+        super::super::tests::permissive_checkpoint_costs(
+            &mut scheduler,
+            2,
+            Some(&[64, 128, 256, 512]),
+        );
+        linear_costs(&mut scheduler);
+        let h = scheduler
+            .admit(super::super::tests::spec(1_024, 1))
+            .unwrap();
+
+        {
+            let _scope = scheduler.checkpoint_planning_scope();
+            let req = scheduler.request(h).unwrap();
+            let _ = scheduler.checkpoint_selection_uncached(req, false);
+            let cache = scheduler.checkpoint_selections.borrow();
+            let cache = cache.as_ref().expect("active PlanningScope cache");
+            assert_eq!(cache.prefill_cost_gen, scheduler.costs.prefill_cost_gen());
+            assert_eq!(cache.snapshot_cost_gen, scheduler.costs.snapshot_cost_gen());
+            assert!(cache.catalog_plans[0].is_some());
+            assert!(cache.snapshot_copy_ns.is_some());
+        }
+        assert!(scheduler.checkpoint_selections.borrow().is_none());
+
+        let prev_prefill_gen = scheduler.costs.prefill_cost_gen();
+        let prev_snapshot_gen = scheduler.costs.snapshot_cost_gen();
+        measure(&mut scheduler, GraphKind::Prefill, 128, 123_456);
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 65_432);
+        assert!(scheduler.costs.prefill_cost_gen() > prev_prefill_gen);
+        assert!(scheduler.costs.snapshot_cost_gen() > prev_snapshot_gen);
+
+        {
+            let _scope = scheduler.checkpoint_planning_scope();
+            let req = scheduler.request(h).unwrap();
+            let _ = scheduler.checkpoint_selection_uncached(req, false);
+            let cache = scheduler.checkpoint_selections.borrow();
+            let cache = cache.as_ref().expect("fresh PlanningScope cache");
+            assert_eq!(cache.prefill_cost_gen, scheduler.costs.prefill_cost_gen());
+            assert_eq!(cache.snapshot_cost_gen, scheduler.costs.snapshot_cost_gen());
+            assert_eq!(cache.snapshot_copy_ns, Some(Some(65_432)));
         }
     }
 }
