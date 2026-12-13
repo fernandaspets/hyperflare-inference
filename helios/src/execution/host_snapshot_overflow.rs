@@ -41,7 +41,11 @@ const MAX_HOST_SNAPSHOT_ROWS_PER_RANK: u32 = 16_384;
 /// Hard per-rank byte cap for pinned host-DRAM snapshot storage (32 GiB).
 const MAX_HOST_SNAPSHOT_BYTES_PER_RANK: u64 = 32 * (1 << 30);
 /// Minimum viable host-DRAM snapshot row count per rank before activating overflow.
-const MIN_HOST_SNAPSHOT_ROWS_PER_RANK: u32 = 64;
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+pub(crate) const MIN_HOST_SNAPSHOT_ROWS_PER_RANK: u32 = 64;
 /// Maximum fraction of available host RAM (`MemAvailable / world_size`) dedicated per rank (1/4).
 const HOST_RAM_BUDGET_DIVISOR: u64 = 4;
 /// Upper bound on carved physical GPU transfer scratch rows per rank.
@@ -49,10 +53,41 @@ pub(crate) const MAX_TRANSFER_ROWS: usize = 32;
 /// Never exclude more than `1 / 8` (12.5%) of a rank's KV pages for carved transfer rows.
 const MAX_EXCLUDED_KV_PAGE_DIVISOR: u32 = 8;
 /// Minimum VMM alias width (KV pages per snapshot row) required to activate host overflow.
-const MIN_ALIAS_PAGES_TO_ACTIVATE: u32 = 8;
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+pub(crate) const MIN_ALIAS_PAGES_TO_ACTIVATE: u32 = 8;
 /// Allocation chunk size (rows per `cuMemHostAlloc` call) to avoid large contiguous allocations
 /// and allow graceful partial-budget fallback.
 const HOST_ALLOC_CHUNK_ROWS: usize = 64;
+
+/// Authoritative host-DRAM snapshot chunk geometry produced once by [`allocate_chunks_with`]
+/// and shared verbatim between [`HostSnapshotRewriter`] and [`HostSnapshotChunks`], making
+/// split-width vs chunk-layout mismatch structurally unrepresentable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostChunkGeometry {
+    host_rows: u32,
+    chunk_rows: usize,
+}
+
+impl HostChunkGeometry {
+    pub(crate) fn new(host_rows: u32, chunk_rows: usize) -> Self {
+        assert!(chunk_rows > 0, "host snapshot chunk_rows must be nonzero");
+        Self {
+            host_rows,
+            chunk_rows,
+        }
+    }
+
+    pub(crate) fn host_rows(self) -> u32 {
+        self.host_rows
+    }
+
+    pub(crate) fn chunk_rows(self) -> usize {
+        self.chunk_rows
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResolvedGraphBinding {
@@ -130,7 +165,10 @@ pub(crate) struct PreparedHostTransfer<'a> {
 }
 
 /// Sample Linux `/proc/meminfo` `MemAvailable` in bytes when available.
-#[cfg_attr(not(feature = "server"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
 pub(crate) fn available_host_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -143,7 +181,13 @@ pub(crate) fn available_host_memory_bytes() -> Option<u64> {
     }
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(target_os = "linux", any(feature = "runtime-core", feature = "server")),
+        test
+    )),
+    allow(dead_code)
+)]
 fn parse_meminfo_available_bytes(meminfo: &str) -> Option<u64> {
     for line in meminfo.lines() {
         let mut parts = line.split_whitespace();
@@ -153,6 +197,115 @@ fn parse_meminfo_available_bytes(meminfo: &str) -> Option<u64> {
         }
     }
     None
+}
+
+/// Parses the soft limit from the `Max locked memory` row of Linux `/proc/self/limits`.
+///
+/// Returns `Some(None)` for `"unlimited"`, `Some(Some(bytes))` for a finite byte limit,
+/// and `None` when the row is absent or malformed.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "runtime-core"), test)),
+    allow(dead_code)
+)]
+fn parse_memlock_limit_bytes(limits: &str) -> Option<Option<u64>> {
+    for line in limits.lines() {
+        if let Some(rest) = line.strip_prefix("Max locked memory") {
+            let soft = rest.split_whitespace().next()?;
+            if soft == "unlimited" {
+                return Some(None);
+            }
+            return soft.parse::<u64>().ok().map(Some);
+        }
+    }
+    None
+}
+
+/// Returns whether the process's `RLIMIT_MEMLOCK` soft limit can pin at least
+/// [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`] snapshot rows across `local_ranks` ranks.
+///
+/// Fails closed (`false`) on non-Linux hosts or when `/proc/self/limits` cannot be parsed so
+/// boot-time cache sizing never trades away VMM-aliased GPU snapshots inside a memlock-capped
+/// container where `cuMemHostAlloc` would fail and fall back.
+#[cfg_attr(not(any(feature = "runtime-core", test)), allow(dead_code))]
+pub(crate) fn memlock_allows_host_snapshots(local_ranks: usize, row_bytes: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(text) = std::fs::read_to_string("/proc/self/limits") else {
+            return false;
+        };
+        memlock_limit_allows_rows(parse_memlock_limit_bytes(&text), local_ranks, row_bytes)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (local_ranks, row_bytes);
+        false
+    }
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "runtime-core"), test)),
+    allow(dead_code)
+)]
+fn memlock_limit_allows_rows(
+    limit: Option<Option<u64>>,
+    local_ranks: usize,
+    row_bytes: usize,
+) -> bool {
+    let Some(soft) = limit else {
+        return false;
+    };
+    let Some(min_bytes) = u64::try_from(local_ranks)
+        .ok()
+        .and_then(|ranks| ranks.checked_mul(u64::from(MIN_HOST_SNAPSHOT_ROWS_PER_RANK)))
+        .and_then(|rows| rows.checked_mul(u64::try_from(row_bytes).ok()?))
+    else {
+        return false;
+    };
+    min_bytes > 0 && soft.is_none_or(|cap| cap >= min_bytes)
+}
+
+/// Returns true when one continuation row is wide enough relative to a KV page
+/// (`ceil(row_bytes / page_bytes) >= MIN_ALIAS_PAGES_TO_ACTIVATE`) that host-DRAM
+/// snapshot overflow protects the KV pool from snapshot-backing displacement.
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+pub(crate) fn row_exceeds_alias_threshold(row_bytes: u64, page_bytes: u64) -> bool {
+    page_bytes > 0 && row_bytes.div_ceil(page_bytes) >= u64::from(MIN_ALIAS_PAGES_TO_ACTIVATE)
+}
+
+/// Computes the target number of pinned host-DRAM snapshot rows per DP-EP rank from
+/// per-rank concurrency, row byte size, world size, and available host RAM.
+///
+/// Returns `None` when available host RAM or signed `i32` state-row headroom cannot
+/// accommodate [`MIN_HOST_SNAPSHOT_ROWS_PER_RANK`]. Shared between boot-time cache
+/// sizing (`runtime_core::memory`) and [`HostSnapshotPlan::plan`].
+#[cfg_attr(
+    not(any(feature = "runtime-core", feature = "server", test)),
+    allow(dead_code)
+)]
+pub(crate) fn host_snapshot_target_rows(
+    max_active: usize,
+    execution_rows: u32,
+    row_bytes: usize,
+    world_size: u64,
+    available_host_bytes: u64,
+) -> Option<u32> {
+    let row_bytes_u64 = u64::try_from(row_bytes).ok().filter(|&n| n > 0)?;
+    let per_rank_budget = (available_host_bytes / world_size.max(1)) / HOST_RAM_BUDGET_DIVISOR;
+    let budget = per_rank_budget.min(MAX_HOST_SNAPSHOT_BYTES_PER_RANK);
+    let affordable_rows = (budget / row_bytes_u64).min(u64::from(u32::MAX)) as u32;
+    let max_id_rows = (i32::MAX as u32).saturating_sub(execution_rows);
+    let scaled_target = u32::try_from(max_active)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(HOST_SNAPSHOT_ROWS_PER_ACTIVE_LANE)
+        .clamp(
+            DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK,
+            MAX_HOST_SNAPSHOT_ROWS_PER_RANK,
+        );
+    let target_host_rows = scaled_target.min(affordable_rows).min(max_id_rows);
+    (target_host_rows >= MIN_HOST_SNAPSHOT_ROWS_PER_RANK).then_some(target_host_rows)
 }
 
 impl HostSnapshotPlan {
@@ -183,7 +336,15 @@ impl HostSnapshotPlan {
             .map(|r| r.end.saturating_sub(r.start))
             .max()
             .unwrap_or(0);
-        if max_alias_pages < MIN_ALIAS_PAGES_TO_ACTIVATE {
+        // Boot-time DP-EP cache sizing can allocate dedicated unaliased GPU transfer rows
+        // (`physical_snapshots <= MAX_TRANSFER_ROWS`, every alias range empty `0..0`) instead
+        // of mapping thousands of VMM-aliased snapshot slots across KV planes. Accept those
+        // dedicated transfer rows when the row-to-page byte ratio meets the same activation
+        // threshold; reject non-aliased pools with tiny rows or full GPU-resident snapshot tables.
+        let dedicated_unaliased = max_alias_pages == 0
+            && physical_snapshots <= MAX_TRANSFER_ROWS
+            && row_exceeds_alias_threshold(cache.row.unit_bytes, cache.page_bytes());
+        if max_alias_pages < MIN_ALIAS_PAGES_TO_ACTIVATE && !dedicated_unaliased {
             return None;
         }
 
@@ -225,21 +386,13 @@ impl HostSnapshotPlan {
         }
 
         // Size per-rank pinned host rows from per-rank concurrency and available host RAM.
-        let avail = available_host_bytes?;
-        let per_rank_budget = (avail / world_size) / HOST_RAM_BUDGET_DIVISOR;
-        let budget = per_rank_budget.min(MAX_HOST_SNAPSHOT_BYTES_PER_RANK);
-        let affordable_rows = (budget / u64::try_from(row_bytes).ok()?).min(u64::from(u32::MAX)) as u32;
-        let max_id_rows = (i32::MAX as u32).saturating_sub(execution_rows);
-        let scaled_target = u32::try_from(config.limits.max_active)
-            .unwrap_or(u32::MAX)
-            .saturating_mul(HOST_SNAPSHOT_ROWS_PER_ACTIVE_LANE)
-            .clamp(DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK, MAX_HOST_SNAPSHOT_ROWS_PER_RANK);
-        let target_host_rows = scaled_target
-            .min(affordable_rows)
-            .min(max_id_rows);
-        if target_host_rows < MIN_HOST_SNAPSHOT_ROWS_PER_RANK {
-            return None;
-        }
+        let target_host_rows = host_snapshot_target_rows(
+            config.limits.max_active,
+            execution_rows,
+            row_bytes,
+            world_size,
+            available_host_bytes?,
+        )?;
 
         // Inspect every graph in the manifest:
         // - Resolve input bindings for `Snapshot` and `Restore`.
@@ -469,8 +622,7 @@ pub(crate) struct HostSnapshotRewriter {
     row_bytes: usize,
     execution_rows: u32,
     physical_rows: u32,
-    host_rows: u32,
-    chunk_rows: usize,
+    geometry: HostChunkGeometry,
     /// Carved physical `state_pool` row indices sorted ascending so pairing with
     /// ascending `host_slot`s maximizes contiguous `(host_slot, gpu_state_row)` DMA runs.
     transfer_state_rows: Vec<u32>,
@@ -487,12 +639,7 @@ pub(crate) struct HostSnapshotRewriter {
 }
 
 impl HostSnapshotRewriter {
-    pub(crate) fn from_plan(
-        plan: &HostSnapshotPlan,
-        actual_host_rows: u32,
-        chunk_rows: usize,
-    ) -> Self {
-        assert!(chunk_rows > 0, "host snapshot chunk_rows must be nonzero");
+    pub(crate) fn from_plan(plan: &HostSnapshotPlan, geometry: HostChunkGeometry) -> Self {
         let cap = plan.transfer_state_rows.len();
         let mut transfer_state_rows = plan.transfer_state_rows.clone();
         transfer_state_rows.sort_unstable();
@@ -501,8 +648,7 @@ impl HostSnapshotRewriter {
             row_bytes: plan.row_bytes,
             execution_rows: plan.execution_rows,
             physical_rows: plan.physical_rows,
-            host_rows: actual_host_rows,
-            chunk_rows,
+            geometry,
             transfer_state_rows,
             usable_kv_pages: plan.usable_kv_pages,
             bindings: plan.bindings.clone(),
@@ -519,7 +665,7 @@ impl HostSnapshotRewriter {
     }
 
     pub(crate) fn host_rows(&self) -> u32 {
-        self.host_rows
+        self.geometry.host_rows()
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
@@ -640,7 +786,7 @@ impl HostSnapshotRewriter {
                     "snapshot/restore state row points into live execution rows",
                 )
             })?;
-            if host_slot >= self.host_rows {
+            if host_slot >= self.geometry.host_rows() {
                 return Err(Error::execution(
                     ExecutionError::Upload,
                     "snapshot/restore host slot exceeds allocated host overflow pool",
@@ -691,10 +837,10 @@ impl HostSnapshotRewriter {
                 host_slot,
                 gpu_state_row,
             });
-            let slot_chunk = (host_slot as usize) / self.chunk_rows;
+            let slot_chunk = (host_slot as usize) / self.geometry.chunk_rows();
             match self.scratch_runs.last_mut() {
                 Some(last)
-                    if ((last.host_slot as usize) / self.chunk_rows) == slot_chunk
+                    if ((last.host_slot as usize) / self.geometry.chunk_rows()) == slot_chunk
                         && last.host_slot.checked_add(last.row_count as u32) == Some(host_slot)
                         && last.gpu_state_row.checked_add(last.row_count as u32)
                             == Some(gpu_state_row) =>
@@ -779,7 +925,7 @@ fn allocate_chunks_with<B>(
     target_rows: u32,
     row_bytes: usize,
     mut alloc: impl FnMut(usize) -> Result<B>,
-) -> Result<Option<(usize, u32, Vec<B>)>> {
+) -> Result<Option<(HostChunkGeometry, Vec<B>)>> {
     let target = target_rows as usize;
     let chunk_rows = HOST_ALLOC_CHUNK_ROWS.min(target).max(1);
     let mut chunks = Vec::with_capacity(target.div_ceil(chunk_rows));
@@ -804,7 +950,10 @@ fn allocate_chunks_with<B>(
     if actual_host_rows < MIN_HOST_SNAPSHOT_ROWS_PER_RANK {
         return Ok(None);
     }
-    Ok(Some((chunk_rows, actual_host_rows, chunks)))
+    Ok(Some((
+        HostChunkGeometry::new(actual_host_rows, chunk_rows),
+        chunks,
+    )))
 }
 
 #[inline]
@@ -818,6 +967,14 @@ fn chunk_location(host_slot: u32, chunk_rows: usize, row_bytes: usize) -> (usize
 /// Resolves a coalesced [`RowTransferRun`] into `(chunk_idx, byte_offset, nbytes)`
 /// and enforces in both debug and release builds that the run stays strictly inside
 /// one pinned host chunk.
+///
+/// # Panics
+///
+/// Deliberately panics fail-closed (rather than returning `Err`) on any invariant violation
+/// (`row_count == 0`, `chunk_rows == 0`, slot/byte overflow, or cross-chunk run). Because
+/// [`HostSnapshotRewriter::prepare_step`] guarantees chunk-contained runs before DMA enqueue,
+/// a violation indicates an internal runtime bug and aborting the executor thread is strictly
+/// safer than issuing a corrupt or out-of-bounds CUDA memcpy.
 #[inline]
 fn host_run_bounds(
     run: RowTransferRun,
@@ -914,10 +1071,9 @@ struct HostChunk {
 }
 
 struct HostSnapshotChunks {
-    chunk_rows: usize,
+    geometry: HostChunkGeometry,
     row_bytes: usize,
     execution_rows: u32,
-    host_rows: u32,
     usable_kv_pages: u32,
     chunks: Vec<HostChunk>,
     device_addresses: Vec<Option<u64>>,
@@ -928,8 +1084,8 @@ impl crate::offload::RowAddressResolver for HostSnapshotChunks {
         resolve_host_snapshot_device_address(
             row_index,
             self.execution_rows,
-            self.host_rows,
-            self.chunk_rows,
+            self.geometry.host_rows(),
+            self.geometry.chunk_rows(),
             self.row_bytes,
             &self.device_addresses,
         )
@@ -940,7 +1096,7 @@ impl crate::offload::RowAddressResolver for HostSnapshotChunks {
     }
 
     fn host_rows(&self) -> u32 {
-        self.host_rows
+        self.geometry.host_rows()
     }
 
     fn usable_kv_pages(&self) -> u32 {
@@ -950,6 +1106,36 @@ impl crate::offload::RowAddressResolver for HostSnapshotChunks {
     fn row_bytes(&self) -> usize {
         self.row_bytes
     }
+}
+
+/// Pure allocation, event-creation, warning-dispatch, and rewriter-assembly seam backing
+/// [`HostSnapshotOverflow::allocate`].
+///
+/// Builds [`HostSnapshotRewriter`] and returns the single authoritative [`HostChunkGeometry`]
+/// from one `allocate_chunks_with` call so rewriter split width and chunk storage cannot diverge,
+/// and invokes `on_warning` only after `make_event` succeeds on a partial allocation.
+#[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+fn allocate_overflow_with<B, E>(
+    plan: &HostSnapshotPlan,
+    alloc_chunk: impl FnMut(usize) -> Result<B>,
+    make_event: impl FnOnce() -> Result<E>,
+    mut on_warning: impl FnMut(&str),
+) -> Result<Option<(HostSnapshotRewriter, HostChunkGeometry, Vec<B>, E)>> {
+    let Some((geometry, chunks)) =
+        allocate_chunks_with(plan.target_host_rows, plan.row_bytes, alloc_chunk)?
+    else {
+        return Ok(None);
+    };
+    let event = make_event()?;
+    if let Some(warning) = format_partial_allocation_warning(
+        geometry.host_rows(),
+        plan.target_host_rows,
+        plan.row_bytes,
+    ) {
+        on_warning(&warning);
+    }
+    let rewriter = HostSnapshotRewriter::from_plan(plan, geometry);
+    Ok(Some((rewriter, geometry, chunks, event)))
 }
 
 /// Active per-rank pinned host-DRAM state-snapshot pool owned by [`super::GraphExecutor`].
@@ -981,8 +1167,9 @@ impl HostSnapshotOverflow {
         plan: &HostSnapshotPlan,
         device_mapped: bool,
     ) -> Result<Option<Self>> {
-        let Some((chunk_rows, actual_host_rows, chunks)) =
-            allocate_chunks_with(plan.target_host_rows, plan.row_bytes, |nbytes| {
+        let Some((rewriter, geometry, chunks, restore_ready)) = allocate_overflow_with(
+            plan,
+            |nbytes| {
                 if device_mapped {
                     let host = stream.mapped_host_buffer(nbytes)?;
                     let device_address = stream.mapped_address(&host)? as u64;
@@ -996,27 +1183,21 @@ impl HostSnapshotOverflow {
                         device_address: None,
                     })
                 }
-            })?
+            },
+            || stream.event(),
+            |warning| eprintln!("warning: {warning}"),
+        )?
         else {
             return Ok(None);
         };
         let device_addresses = chunks.iter().map(|c| c.device_address).collect();
-        let restore_ready = stream.event()?;
-        if let Some(warning) = format_partial_allocation_warning(
-            actual_host_rows,
-            plan.target_host_rows,
-            plan.row_bytes,
-        ) {
-            eprintln!("warning: {warning}");
-        }
 
         Ok(Some(Self {
-            rewriter: HostSnapshotRewriter::from_plan(plan, actual_host_rows, chunk_rows),
+            rewriter,
             chunks: Arc::new(HostSnapshotChunks {
-                chunk_rows,
+                geometry,
                 row_bytes: plan.row_bytes,
                 execution_rows: plan.execution_rows,
-                host_rows: actual_host_rows,
                 usable_kv_pages: plan.usable_kv_pages,
                 chunks,
                 device_addresses,
@@ -1055,10 +1236,17 @@ impl HostSnapshotOverflow {
         &self.restore_ready
     }
 
+    /// Resolves a coalesced run into `(host_chunk, byte_offset, nbytes)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics fail-closed (never returning `Err`) if `run` violates [`host_run_bounds`] or
+    /// exceeds the backing [`PinnedHost`] chunk length.
     pub(crate) fn host_run_location(&self, run: RowTransferRun) -> (&PinnedHost, usize, usize) {
-        debug_assert_eq!(self.rewriter.chunk_rows, self.chunks.chunk_rows);
+        debug_assert_eq!(self.rewriter.geometry, self.chunks.geometry);
         let row_bytes = self.rewriter.row_bytes();
-        let (chunk_idx, offset, nbytes) = host_run_bounds(run, self.chunks.chunk_rows, row_bytes);
+        let (chunk_idx, offset, nbytes) =
+            host_run_bounds(run, self.chunks.geometry.chunk_rows(), row_bytes);
         let host = &self.chunks.chunks[chunk_idx].host;
         assert!(
             offset + nbytes <= host.bytes().len(),
@@ -1289,7 +1477,10 @@ mod tests {
         let row_bytes = 64;
         let (config, manifest) = dp_ep_fixture(8, 4096, 64, 16, row_bytes, false);
         let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
-        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 128, HOST_ALLOC_CHUNK_ROWS);
+        let mut rewriter = HostSnapshotRewriter::from_plan(
+            &plan,
+            HostChunkGeometry::new(128, HOST_ALLOC_CHUNK_ROWS),
+        );
 
         let snap_idx = manifest
             .graphs
@@ -1411,7 +1602,10 @@ mod tests {
     fn rewriter_rejects_out_of_range_and_duplicate_snapshot_destinations() {
         let (config, manifest) = dp_ep_fixture(8, 4096, 64, 16, 64, false);
         let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
-        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 128, HOST_ALLOC_CHUNK_ROWS);
+        let mut rewriter = HostSnapshotRewriter::from_plan(
+            &plan,
+            HostChunkGeometry::new(128, HOST_ALLOC_CHUNK_ROWS),
+        );
         let snap_idx = manifest
             .graphs
             .iter()
@@ -1534,10 +1728,11 @@ mod tests {
         let row_bytes = 128;
 
         // 1. Full allocation across multiple chunks + tail chunk, verifying `chunk_location`.
-        let (chunk_rows, actual, chunks) =
-            allocate_chunks_with(150, row_bytes, |nbytes| Ok(vec![0u8; nbytes]))
-                .unwrap()
-                .expect("full allocation should succeed");
+        let (geom, chunks) = allocate_chunks_with(150, row_bytes, |nbytes| Ok(vec![0u8; nbytes]))
+            .unwrap()
+            .expect("full allocation should succeed");
+        let chunk_rows = geom.chunk_rows();
+        let actual = geom.host_rows();
         assert_eq!(chunk_rows, HOST_ALLOC_CHUNK_ROWS);
         assert_eq!(actual, 150);
         assert_eq!(chunks.len(), 3);
@@ -1562,7 +1757,7 @@ mod tests {
                 description: "out of memory".into(),
             }))
         };
-        let (_, partial_rows, partial_chunks) = allocate_chunks_with(256, row_bytes, |nbytes| {
+        let (partial_geom, partial_chunks) = allocate_chunks_with(256, row_bytes, |nbytes| {
             calls += 1;
             if calls <= 2 {
                 Ok(vec![0u8; nbytes])
@@ -1572,7 +1767,7 @@ mod tests {
         })
         .unwrap()
         .expect("128 allocated rows should stay active");
-        assert_eq!(partial_rows, 128);
+        assert_eq!(partial_geom.host_rows(), 128);
         assert_eq!(partial_chunks.len(), 2);
 
         // 3. Immediate OS memlock limit (0 chunks < MIN 64) degrades gracefully to Ok(None).
@@ -1742,7 +1937,10 @@ mod tests {
         let (config, manifest) = dp_ep_fixture(64, 4096, 64, 16, row_bytes, true);
         let plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
         assert_eq!(plan.transfer_state_rows.len(), MAX_TRANSFER_ROWS);
-        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 256, HOST_ALLOC_CHUNK_ROWS);
+        let mut rewriter = HostSnapshotRewriter::from_plan(
+            &plan,
+            HostChunkGeometry::new(256, HOST_ALLOC_CHUNK_ROWS),
+        );
 
         let snap_idx = manifest
             .graphs
@@ -1877,8 +2075,10 @@ mod tests {
         aliases[14] = 0..0;
         aliases[15] = 0..0;
         let gap_plan = HostSnapshotPlan::plan(&cfg_gap, &man_gap, Some(64u64 << 30)).unwrap();
-        let mut gap_rewriter =
-            HostSnapshotRewriter::from_plan(&gap_plan, 128, HOST_ALLOC_CHUNK_ROWS);
+        let mut gap_rewriter = HostSnapshotRewriter::from_plan(
+            &gap_plan,
+            HostChunkGeometry::new(128, HOST_ALLOC_CHUNK_ROWS),
+        );
         let g_snap_idx = man_gap
             .graphs
             .iter()
@@ -1990,14 +2190,15 @@ mod tests {
             .unwrap();
 
         // Allocate real chunked host backing via `allocate_chunks_with` and pass the
-        // authoritative `chunk_rows` directly into `HostSnapshotRewriter::from_plan`.
-        let (chunk_rows, actual_host_rows, mut host_chunks) =
+        // single authoritative `HostChunkGeometry` directly into `HostSnapshotRewriter::from_plan`.
+        let (geom, mut host_chunks) =
             allocate_chunks_with(256, row_bytes, |nbytes| Ok(vec![0u8; nbytes]))
                 .unwrap()
                 .unwrap();
+        let chunk_rows = geom.chunk_rows();
         assert_eq!(chunk_rows, HOST_ALLOC_CHUNK_ROWS);
-        assert_eq!(actual_host_rows, 256);
-        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, actual_host_rows, chunk_rows);
+        assert_eq!(geom.host_rows(), 256);
+        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, geom);
         let mut gpu_state_pool = vec![0u8; plan.physical_rows as usize * row_bytes];
 
         // Snapshot 10 scrambled slots spanning chunk 0/1 boundary (62..66) + chunk 1 run (100..106).
@@ -2117,7 +2318,8 @@ mod tests {
 
         // Non-default authoritative chunk width (chunk_rows = 3) must split runs at multiples of 3
         // and pass `host_run_bounds` with zero boundary crossings.
-        let mut custom_rewriter = HostSnapshotRewriter::from_plan(&plan, 64, 3);
+        let mut custom_rewriter =
+            HostSnapshotRewriter::from_plan(&plan, HostChunkGeometry::new(64, 3));
         let custom_slots = [1u32, 2, 3, 4, 5, 6];
         let mut cframe = vec![0u8; manifest.input_frame_bytes];
         let clive = (custom_slots.len() as i32).to_le_bytes();
@@ -2179,7 +2381,10 @@ mod tests {
             .unwrap();
         plan.bindings.get_mut(&snap_idx).unwrap().state_row_dtype = Dtype::Int32;
         plan.transfer_state_rows[1] = u32::MAX;
-        let mut rewriter = HostSnapshotRewriter::from_plan(&plan, 128, HOST_ALLOC_CHUNK_ROWS);
+        let mut rewriter = HostSnapshotRewriter::from_plan(
+            &plan,
+            HostChunkGeometry::new(128, HOST_ALLOC_CHUNK_ROWS),
+        );
         let snap_live_buf = plan.bindings[&snap_idx].live_rows_buffer.as_str();
         let s_live_bind = manifest.graphs[snap_idx]
             .input_bindings
@@ -2227,5 +2432,204 @@ mod tests {
             frame, before,
             "pass-2 encoding failure must leave lane 0 in frame_input bit-for-bit unmodified"
         );
+    }
+
+    #[test]
+    fn allocate_overflow_with_seam_emits_warning_only_on_active_partial_allocation() {
+        let (config, manifest) = dp_ep_fixture(8, 512, 16, 16, 128, false);
+        let mut plan = HostSnapshotPlan::plan(&config, &manifest, Some(64u64 << 30)).unwrap();
+        plan.target_host_rows = 256;
+
+        let oom_err = || {
+            Error::from(ExecutionError::Driver(crate::CudaError {
+                operation: "cuMemHostAlloc".into(),
+                code: CUDA_ERROR_OUT_OF_MEMORY,
+                name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
+                description: "out of memory".into(),
+            }))
+        };
+
+        // 1. Full allocation (256/256): succeeds with 0 warnings and matching geometry.
+        let mut warnings = Vec::new();
+        let (rewriter, geom, chunks, event) = allocate_overflow_with(
+            &plan,
+            |nbytes| Ok(vec![0u8; nbytes]),
+            || Ok("event-ok"),
+            |w| warnings.push(w.to_owned()),
+        )
+        .unwrap()
+        .expect("full allocation must succeed");
+        assert_eq!(event, "event-ok");
+        assert_eq!(geom, HostChunkGeometry::new(256, HOST_ALLOC_CHUNK_ROWS));
+        assert_eq!(rewriter.host_rows(), 256);
+        assert_eq!(chunks.len(), 4);
+        assert!(warnings.is_empty(), "full allocation must emit no warnings");
+
+        // 2. Partial allocation (128/256): retains 2 chunks, binds rewriter to 128 rows,
+        //    and invokes the warning callback with the shortfall.
+        let mut calls = 0usize;
+        let mut partial_warnings = Vec::new();
+        let (p_rewriter, p_geom, p_chunks, _) = allocate_overflow_with(
+            &plan,
+            |nbytes| {
+                calls += 1;
+                if calls <= 2 {
+                    Ok(vec![0u8; nbytes])
+                } else {
+                    Err(oom_err())
+                }
+            },
+            || Ok(()),
+            |w| partial_warnings.push(w.to_owned()),
+        )
+        .unwrap()
+        .expect("128/256 partial allocation must stay active");
+        assert_eq!(p_geom, HostChunkGeometry::new(128, HOST_ALLOC_CHUNK_ROWS));
+        assert_eq!(p_rewriter.host_rows(), 128);
+        assert_eq!(p_chunks.len(), 2);
+        assert_eq!(partial_warnings.len(), 1);
+        assert!(
+            partial_warnings[0].contains("128/256"),
+            "{}",
+            partial_warnings[0]
+        );
+        assert!(
+            partial_warnings[0].contains("RLIMIT_MEMLOCK"),
+            "{}",
+            partial_warnings[0]
+        );
+
+        // 3. Event creation failure after partial allocation must propagate Err without
+        //    emitting a misleading "continuing with reduced capacity" warning.
+        let mut calls = 0usize;
+        let mut event_err_warnings = Vec::new();
+        let event_err = Error::from(ExecutionError::Driver(crate::CudaError {
+            operation: "cuEventCreate".into(),
+            code: 201,
+            name: "CUDA_ERROR_INVALID_CONTEXT".into(),
+            description: "invalid context".into(),
+        }));
+        let res = allocate_overflow_with(
+            &plan,
+            |nbytes| {
+                calls += 1;
+                if calls <= 2 {
+                    Ok(vec![0u8; nbytes])
+                } else {
+                    Err(oom_err())
+                }
+            },
+            || Err::<(), _>(event_err.clone()),
+            |w| event_err_warnings.push(w.to_owned()),
+        );
+        assert!(res.is_err());
+        assert!(
+            event_err_warnings.is_empty(),
+            "event failure must suppress partial-allocation warning"
+        );
+
+        // 4. Below-minimum allocation (< 64 rows): returns Ok(None) without calling make_event
+        //    or emitting a partial-allocation warning.
+        let mut event_called = false;
+        let mut none_warnings = Vec::new();
+        let below_min = allocate_overflow_with::<Vec<u8>, ()>(
+            &plan,
+            |_| Err(oom_err()),
+            || {
+                event_called = true;
+                Ok(())
+            },
+            |w| none_warnings.push(w.to_owned()),
+        )
+        .unwrap();
+        assert!(below_min.is_none());
+        assert!(!event_called);
+        assert!(none_warnings.is_empty());
+    }
+
+    #[test]
+    fn plan_accepts_dedicated_unaliased_transfer_rows_with_zero_excluded_kv_pages() {
+        // Boot-time dedicated unaliased transfer rows: 32 unaliased rows (`0..0`) on C1024-like
+        // large-state geometry (3.04 MiB row vs 128 KiB page -> ratio 24 >= 8).
+        let (config, mut manifest) = dp_ep_fixture(256, 91_533, 32, 0, 3_043_840, true);
+        let aliases = &manifest.cache.as_ref().unwrap().snapshot_pages;
+        assert_eq!(aliases.len(), MAX_TRANSFER_ROWS);
+        assert!(aliases.iter().all(|r| r.is_empty()));
+
+        let plan = HostSnapshotPlan::plan(&config, &manifest, Some(256u64 << 30))
+            .expect("dedicated unaliased transfer rows with large row/page ratio must activate");
+        assert_eq!(plan.execution_rows, 257);
+        assert_eq!(plan.physical_rows, 257 + 32);
+        assert_eq!(plan.transfer_state_rows.len(), MAX_TRANSFER_ROWS);
+        assert_eq!(
+            plan.usable_kv_pages, 91_533,
+            "dedicated unaliased transfer rows must exclude zero KV pages"
+        );
+        assert_eq!(plan.target_host_rows, DEFAULT_HOST_SNAPSHOT_ROWS_PER_RANK);
+
+        // Small-state unaliased model (4 KiB row vs 128 KiB page -> ratio 1 < 8) must decline.
+        let (small_cfg, small_man) = dp_ep_fixture(64, 4096, 32, 0, 4096, false);
+        assert!(HostSnapshotPlan::plan(&small_cfg, &small_man, Some(256u64 << 30)).is_none());
+
+        // Large unaliased GPU-resident snapshot pool (> MAX_TRANSFER_ROWS) must decline because
+        // GPU snapshots are already unaliased without host overflow.
+        let (full_gpu_cfg, full_gpu_man) = dp_ep_fixture(256, 91_533, 128, 0, 3_043_840, true);
+        assert!(HostSnapshotPlan::plan(&full_gpu_cfg, &full_gpu_man, Some(256u64 << 30)).is_none());
+
+        // Low host RAM still declines cleanly on dedicated unaliased transfer rows.
+        assert!(HostSnapshotPlan::plan(&config, &manifest, Some(128u64 << 20)).is_none());
+
+        // Non-DP-EP declines cleanly on dedicated unaliased transfer rows.
+        let mut tp_cfg = config.clone();
+        tp_cfg.parallelism = ParallelismContract::Tp;
+        assert!(HostSnapshotPlan::plan(&tp_cfg, &manifest, Some(256u64 << 30)).is_none());
+        manifest.cache.as_mut().unwrap().planes[0].unit_bytes = 1_000_000; // ratio 4 < 8
+        assert!(HostSnapshotPlan::plan(&config, &manifest, Some(256u64 << 30)).is_none());
+    }
+
+    #[test]
+    fn parses_linux_memlock_limit_and_guards_host_snapshot_floor() {
+        let unlimited = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max locked memory         unlimited            unlimited            bytes
+";
+        assert_eq!(parse_memlock_limit_bytes(unlimited), Some(None));
+        assert!(memlock_limit_allows_rows(
+            parse_memlock_limit_bytes(unlimited),
+            4,
+            3_043_840
+        ));
+
+        let tight_64m = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max locked memory         67108864             67108864             bytes
+";
+        assert_eq!(parse_memlock_limit_bytes(tight_64m), Some(Some(67_108_864)));
+        // 4 ranks * 64 min rows * 3.04 MiB ≈ 743 MiB > 64 MiB -> fail closed.
+        assert!(!memlock_limit_allows_rows(
+            parse_memlock_limit_bytes(tight_64m),
+            4,
+            3_043_840
+        ));
+
+        let exact_fit = format!(
+            "Max locked memory         {}             unlimited            bytes\n",
+            4u64 * u64::from(MIN_HOST_SNAPSHOT_ROWS_PER_RANK) * 3_043_840
+        );
+        assert!(memlock_limit_allows_rows(
+            parse_memlock_limit_bytes(&exact_fit),
+            4,
+            3_043_840
+        ));
+        assert!(!memlock_limit_allows_rows(
+            parse_memlock_limit_bytes("Max open files 1024 1024 files\n"),
+            4,
+            3_043_840
+        ));
+        assert!(!memlock_limit_allows_rows(
+            parse_memlock_limit_bytes("Max locked memory badval badval bytes\n"),
+            4,
+            3_043_840
+        ));
     }
 }
