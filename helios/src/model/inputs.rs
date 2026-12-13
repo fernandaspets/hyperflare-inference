@@ -177,9 +177,11 @@ pub fn append_pages(
     Ok(())
 }
 
-/// Upper bound on a single coalesced contiguous upload slice so adjacent `ActiveRow`,
-/// `PackedToken`, and `RequestRow` writes collapse into one copy descriptor without
-/// merging large per-request buffers (such as 512+ KiB `PromptHistogram` tables).
+/// Upper bound on coalescing a contiguous write onto a non-empty preceding upload so
+/// adjacent `ActiveRow`, `PackedToken`, and `RequestRow` writes collapse into one copy
+/// descriptor without merging large per-request buffers (such as 512+ KiB
+/// `PromptHistogram` tables). A single standalone write — or one starting on a zero-length
+/// prior slot — stays intact even when larger than this cap.
 const MAX_COALESCED_UPLOAD_BYTES: usize = 256 * 1024;
 
 /// Graph execution copies active staging bytes before submit returns.
@@ -194,19 +196,29 @@ impl UploadBatch {
         self.used = 0;
     }
 
+    #[cfg(test)]
+    pub(crate) fn slot_capacity(&self, index: usize) -> usize {
+        self.uploads[index].bytes.capacity()
+    }
+
     /// Prepares the target byte vector for a write of `incoming_len` bytes at `(name, offset)`.
     ///
     /// When the immediately preceding upload targets the same buffer and ends exactly at
-    /// `offset` within [`MAX_COALESCED_UPLOAD_BYTES`], appends directly to that upload so
-    /// contiguous `ActiveRow`, `PackedToken`, and adjacent `RequestRow` writes collapse into
-    /// a single host-to-device copy descriptor. Returns `(coalesced, prev_len)` so fallible
-    /// writers can roll back cleanly on error.
+    /// `offset` with `prev.len() + incoming_len <= MAX_COALESCED_UPLOAD_BYTES` (checked),
+    /// appends directly to that upload so contiguous `ActiveRow`, `PackedToken`, and adjacent
+    /// `RequestRow` writes collapse into a single host-to-device copy descriptor. Returns
+    /// `(coalesced, prev_len)` so fallible writers can roll back cleanly on error and
+    /// `finish_slot` can split any write whose realized length overshot the cap.
     fn begin_slot(&mut self, name: &str, offset: usize, incoming_len: usize) -> (bool, usize) {
         if self.used > 0 {
             let prev = &self.uploads[self.used - 1];
             if prev.buffer == name
                 && prev.offset.checked_add(prev.bytes.len()) == Some(offset)
-                && prev.bytes.len().saturating_add(incoming_len) <= MAX_COALESCED_UPLOAD_BYTES
+                && prev
+                    .bytes
+                    .len()
+                    .checked_add(incoming_len)
+                    .is_some_and(|total| total <= MAX_COALESCED_UPLOAD_BYTES)
             {
                 return (true, prev.bytes.len());
             }
@@ -235,19 +247,28 @@ impl UploadBatch {
         }
     }
 
-    fn split_if_coalesced_overshot(
-        &mut self,
-        name: &str,
-        offset: usize,
-        coalesced: bool,
-        prev_len: usize,
-    ) {
+    /// Finalizes a write begun with `begin_slot`, enforcing the non-empty-prefix coalesce
+    /// ceiling in one place across all writers.
+    ///
+    /// If a coalesced write onto a non-empty slot (`prev_len > 0`) exceeded
+    /// `MAX_COALESCED_UPLOAD_BYTES` (for example from an iterator that under-reported its
+    /// `size_hint().1`), the newly written suffix is split out into the next upload slot at
+    /// `(name, offset)` and any oversized capacity on `prev.bytes` is trimmed back to
+    /// `MAX_COALESCED_UPLOAD_BYTES`. Like a standalone non-coalesced write, the split suffix
+    /// itself stays intact as one upload even when larger than `MAX_COALESCED_UPLOAD_BYTES`.
+    #[inline]
+    fn finish_slot(&mut self, name: &str, offset: usize, coalesced: bool, prev_len: usize) {
         if !coalesced
             || prev_len == 0
             || self.uploads[self.used - 1].bytes.len() <= MAX_COALESCED_UPLOAD_BYTES
         {
             return;
         }
+        self.split_overshot_slot(name, offset, prev_len);
+    }
+
+    #[cold]
+    fn split_overshot_slot(&mut self, name: &str, offset: usize, prev_len: usize) {
         if self.used == self.uploads.len() {
             self.uploads.push(OwnedUpload {
                 buffer: String::new(),
@@ -262,9 +283,17 @@ impl UploadBatch {
         next.buffer.clear();
         next.buffer.push_str(name);
         next.offset = offset;
-        next.bytes.clear();
-        next.bytes.extend_from_slice(&prev.bytes[prev_len..]);
-        prev.bytes.truncate(prev_len);
+        let tail_len = prev.bytes.len() - prev_len;
+        if next.bytes.capacity() >= tail_len {
+            next.bytes.clear();
+            next.bytes.extend_from_slice(&prev.bytes[prev_len..]);
+            prev.bytes.truncate(prev_len);
+        } else {
+            next.bytes = prev.bytes.split_off(prev_len);
+        }
+        if prev.bytes.capacity() > MAX_COALESCED_UPLOAD_BYTES {
+            prev.bytes.shrink_to(MAX_COALESCED_UPLOAD_BYTES);
+        }
         self.used += 1;
     }
 
@@ -276,60 +305,67 @@ impl UploadBatch {
             .unwrap_or(MAX_COALESCED_UPLOAD_BYTES.saturating_add(1));
         let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         self.uploads[self.used - 1].bytes.extend(bytes);
-        self.split_if_coalesced_overshot(name, offset, coalesced, prev_len);
+        self.finish_slot(name, offset, coalesced, prev_len);
     }
 
     pub fn put_bytes(&mut self, name: &str, offset: usize, bytes: &[u8]) {
-        self.begin_slot(name, offset, bytes.len());
+        let (coalesced, prev_len) = self.begin_slot(name, offset, bytes.len());
         self.uploads[self.used - 1].bytes.extend_from_slice(bytes);
+        self.finish_slot(name, offset, coalesced, prev_len);
     }
 
     pub fn put_fill(&mut self, name: &str, offset: usize, byte: u8, len: usize) {
-        let (_, prev_len) = self.begin_slot(name, offset, len);
+        let (coalesced, prev_len) = self.begin_slot(name, offset, len);
+        // `begin_slot` already established `prev_len.checked_add(len)` on the coalesced path
+        // and `prev_len == 0` on the fresh-slot path.
         let new_len = prev_len
             .checked_add(len)
             .expect("upload batch length overflow");
         self.uploads[self.used - 1].bytes.resize(new_len, byte);
+        self.finish_slot(name, offset, coalesced, prev_len);
     }
 
     pub fn put_zeroed_mut(&mut self, name: &str, offset: usize, len: usize) -> &mut [u8] {
-        let (_, prev_len) = self.begin_slot(name, offset, len);
+        let (coalesced, prev_len) = self.begin_slot(name, offset, len);
         let new_len = prev_len
             .checked_add(len)
             .expect("upload batch length overflow");
-        let buf = &mut self.uploads[self.used - 1].bytes;
-        buf.resize(new_len, 0);
-        &mut buf[prev_len..]
+        self.uploads[self.used - 1].bytes.resize(new_len, 0);
+        self.finish_slot(name, offset, coalesced, prev_len);
+        &mut self.uploads[self.used - 1].bytes[prev_len..]
     }
 
     pub fn put_i32_slice(&mut self, name: &str, offset: usize, values: &[i32]) {
         let incoming = values.len().saturating_mul(size_of::<i32>());
-        self.begin_slot(name, offset, incoming);
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(incoming);
         for &value in values {
             buf.extend_from_slice(&value.to_le_bytes());
         }
+        self.finish_slot(name, offset, coalesced, prev_len);
     }
 
     pub fn put_f32_slice(&mut self, name: &str, offset: usize, values: &[f32]) {
         let incoming = values.len().saturating_mul(size_of::<f32>());
-        self.begin_slot(name, offset, incoming);
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(incoming);
         for &value in values {
             buf.extend_from_slice(&value.to_le_bytes());
         }
+        self.finish_slot(name, offset, coalesced, prev_len);
     }
 
     pub fn put_i64_slice(&mut self, name: &str, offset: usize, values: &[i64]) {
         let incoming = values.len().saturating_mul(size_of::<i64>());
-        self.begin_slot(name, offset, incoming);
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(incoming);
         for &value in values {
             buf.extend_from_slice(&value.to_le_bytes());
         }
+        self.finish_slot(name, offset, coalesced, prev_len);
     }
 
     pub(crate) fn try_put_u32_as_i32(
@@ -351,18 +387,21 @@ impl UploadBatch {
         })();
         if result.is_err() {
             self.rollback_slot(coalesced, prev_len);
+        } else {
+            self.finish_slot(name, offset, coalesced, prev_len);
         }
         result
     }
 
     pub(crate) fn put_u32_as_i64(&mut self, name: &str, offset: usize, values: &[u32]) {
         let incoming = values.len().saturating_mul(size_of::<i64>());
-        self.begin_slot(name, offset, incoming);
+        let (coalesced, prev_len) = self.begin_slot(name, offset, incoming);
         let buf = &mut self.uploads[self.used - 1].bytes;
         buf.reserve(incoming);
         for &value in values {
             buf.extend_from_slice(&(value as i64).to_le_bytes());
         }
+        self.finish_slot(name, offset, coalesced, prev_len);
     }
 
     pub(crate) fn try_put_i32_from_i64(
@@ -388,6 +427,8 @@ impl UploadBatch {
         })();
         if result.is_err() {
             self.rollback_slot(coalesced, prev_len);
+        } else {
+            self.finish_slot(name, offset, coalesced, prev_len);
         }
         result
     }
@@ -418,6 +459,8 @@ impl UploadBatch {
         })();
         if result.is_err() {
             self.rollback_slot(coalesced, prev_len);
+        } else {
+            self.finish_slot(name, offset, coalesced, prev_len);
         }
         result
     }
@@ -453,7 +496,7 @@ impl UploadBatch {
         for value in iter {
             buf.extend_from_slice(&value.to_le_bytes());
         }
-        self.split_if_coalesced_overshot(name, offset, coalesced, prev_len);
+        self.finish_slot(name, offset, coalesced, prev_len);
     }
 
     #[allow(dead_code)]
@@ -471,7 +514,7 @@ impl UploadBatch {
         for value in iter {
             buf.extend_from_slice(&value.to_le_bytes());
         }
-        self.split_if_coalesced_overshot(name, offset, coalesced, prev_len);
+        self.finish_slot(name, offset, coalesced, prev_len);
     }
 
     pub fn uploads(&self) -> Vec<Upload<'_>> {

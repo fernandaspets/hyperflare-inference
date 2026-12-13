@@ -4733,6 +4733,156 @@ fn upload_batch_splits_under_reporting_iterators_past_coalesce_cap() {
     assert_eq!(uploads.len(), 1);
     assert_eq!(uploads[0].offset, 0);
     assert_eq!(uploads[0].bytes.len(), CAP + 1024);
+
+    // 5. Post-split `begin_slot` state: a subsequent contiguous write within the cap coalesces
+    //    onto the newly split second upload, while a further contiguous write crossing the cap
+    //    opens a third upload at the exact byte offset.
+    batch.clear();
+    batch.put_fill("cont", 0, 0x10, PREFIX);
+    batch.put("cont", PREFIX, UnderReporting(std::iter::repeat_n(0x20u8, SUFFIX)));
+    const TAIL_SMALL: usize = 64 * 1024;
+    const TAIL_OVER: usize = 128 * 1024;
+    batch.put_fill("cont", PREFIX + SUFFIX, 0x30, TAIL_SMALL);
+    batch.put_fill("cont", PREFIX + SUFFIX + TAIL_SMALL, 0x40, TAIL_OVER);
+    let uploads = batch.uploads();
+    assert_eq!(uploads.len(), 3);
+    assert_eq!(uploads[0].offset, 0);
+    assert_eq!(uploads[0].bytes.len(), PREFIX);
+    assert!(uploads[0].bytes.iter().all(|&b| b == 0x10));
+    assert_eq!(uploads[1].offset, PREFIX);
+    assert_eq!(uploads[1].bytes.len(), SUFFIX + TAIL_SMALL);
+    assert!(uploads[1].bytes[..SUFFIX].iter().all(|&b| b == 0x20));
+    assert!(uploads[1].bytes[SUFFIX..].iter().all(|&b| b == 0x30));
+    assert_eq!(uploads[2].offset, PREFIX + SUFFIX + TAIL_SMALL);
+    assert_eq!(uploads[2].bytes.len(), TAIL_OVER);
+    assert!(uploads[2].bytes.iter().all(|&b| b == 0x40));
+
+    // 6. Oversized overshot write (> 256 KiB suffix on a non-empty prefix) keeps the suffix
+    //    intact as one upload and trims the oversized capacity retained on the first slot.
+    let mut fresh = UploadBatch::default();
+    const BIG_SUFFIX: usize = 512 * 1024;
+    fresh.put_fill("big", 0, 0x55, PREFIX);
+    fresh.put("big", PREFIX, UnderReporting(std::iter::repeat_n(0x66u8, BIG_SUFFIX)));
+    let uploads = fresh.uploads();
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(uploads[0].offset, 0);
+    assert_eq!(uploads[0].bytes.len(), PREFIX);
+    assert_eq!(uploads[1].offset, PREFIX);
+    assert_eq!(uploads[1].bytes.len(), BIG_SUFFIX);
+    assert!(
+        fresh.slot_capacity(0) <= CAP,
+        "split must trim retained over-capacity on prior slot (got {})",
+        fresh.slot_capacity(0)
+    );
+    // `snapshot_owned` preserves the exact split uploads produced by `uploads()`.
+    let snap = fresh.snapshot_owned();
+    assert_eq!(snap.len(), uploads.len());
+    for (owned, view) in snap.iter().zip(uploads.iter()) {
+        assert_eq!(owned.buffer.as_str(), view.buffer);
+        assert_eq!(owned.offset, view.offset);
+        assert_eq!(owned.bytes.as_slice(), view.bytes);
+    }
+}
+
+#[test]
+fn packed_inputs_uploads_respect_coalesce_cap_and_preserve_contiguous_ranges() {
+    // Exercise `PackedInputs::uploads()` directly on a 64-lane Init step, verifying that
+    // worker-facing `Upload<'_>` slices stay within the 256 KiB coalesce cap and preserve
+    // strictly non-overlapping offsets per target buffer.
+    let lanes = 64usize;
+    let mut cfg = config();
+    cfg.limits.request_slots = lanes;
+    cfg.limits.max_active = lanes;
+    cfg.limits.pages = 512;
+    cfg.limits.snapshots = 128;
+    cfg.speculative_widths = vec![];
+    cfg.speculative_token_capacity = 0;
+    cfg.contract.vocabulary = 128;
+    cfg.contract.input_vocabulary = 128;
+    let extra: Vec<_> = cfg
+        .contract
+        .graphs
+        .iter()
+        .filter(|g| {
+            g.graph.split('-').nth(1) == Some("4")
+                && g.graph.split('-').nth(2) == Some("1")
+                && matches!(
+                    g.kind,
+                    GraphOperation::Init | GraphOperation::Decode | GraphOperation::Snapshot
+                )
+        })
+        .cloned()
+        .map(|mut g| {
+            let parts: Vec<_> = g.graph.split('-').collect();
+            g.graph = format!("{}-{lanes}-{}", parts[0], parts[2]);
+            g
+        })
+        .collect();
+    cfg.contract.graphs.extend(extra);
+
+    let mut m = manifest(&cfg);
+    for (idx, g) in m.graphs.iter_mut().enumerate() {
+        g.handle = idx + 1;
+    }
+    m.validate().unwrap();
+    let mut inputs = Inputs::new(&cfg, &m).unwrap();
+    let mut scheduler =
+        RequestScheduler::new(cfg.identity, cfg.limits, scheduler_capabilities(&cfg)).unwrap();
+    scheduler.measured_graph_durations(&m.graphs).unwrap();
+    let mut admissions: Vec<Option<Admission>> = (0..lanes).map(|_| None).collect();
+    for i in 0..lanes {
+        let prompt: Vec<u32> = (0..16).map(|k| ((i + k) % 120) as u32).collect();
+        let handle = scheduler
+            .admit(RequestSpec {
+                message_boundaries: vec![],
+                prompt: prompt.clone(),
+                conditioning: vec![],
+                max_new_tokens: 4,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        admissions[handle.slot as usize] = Some(Admission {
+            handle,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 4,
+            prompt,
+            data: PromptData {
+                positions: (0..16).map(|p| [p as i64; 3]).collect(),
+                vision_token_indices: vec![-1; 16],
+                ..Default::default()
+            },
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: false,
+            prompt_logprobs: false,
+        });
+    }
+
+    let init_step = scheduler.plan().unwrap();
+    assert_eq!(init_step.kind, GraphKind::Init);
+    assert_eq!(init_step.lanes.len(), lanes);
+    scheduler.commit(&init_step, Fence(1)).unwrap();
+    pack_inputs(&mut inputs, &cfg, &scheduler, &init_step, &admissions).unwrap();
+
+    let uploads = inputs.uploads();
+    assert!(!uploads.is_empty());
+    let mut last_end: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for upload in uploads {
+        assert!(upload.bytes.len() <= 256 * 1024);
+        if let Some(&prev_end) = last_end.get(upload.buffer) {
+            assert!(
+                upload.offset >= prev_end,
+                "overlapping upload for {}: {} < {}",
+                upload.buffer,
+                upload.offset,
+                prev_end
+            );
+        }
+        last_end.insert(upload.buffer, upload.offset + upload.bytes.len());
+    }
 }
 
 #[test]
