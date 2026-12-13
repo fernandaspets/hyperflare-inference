@@ -4,6 +4,8 @@
 
 //! Physical layout of v4 records. The packet payload is opaque to Selene.
 
+use std::collections::BTreeSet;
+
 use super::{
     record::RankSizes,
     wire::packed_unit::{Kind, Representation},
@@ -51,11 +53,46 @@ pub fn permits<'a>(
     caps: Option<&CodecCaps>,
     profiles: impl IntoIterator<Item = &'a Vec<u8>>,
 ) -> bool {
-    caps.is_some_and(|c| {
-        c.envelope_revision == REVISION
-            && !c.receive_profiles.is_empty()
-            && profiles.into_iter().all(|p| c.receive_profiles.contains(p))
-    })
+    let Some(c) = caps else {
+        return false;
+    };
+    if c.envelope_revision != REVISION || c.receive_profiles.is_empty() {
+        return false;
+    }
+    let receive = &c.receive_profiles;
+    if receive.len() == 1 {
+        let allowed = receive[0].as_slice();
+        return profiles.into_iter().all(|p| p.as_slice() == allowed);
+    }
+    let mut last_ok: Option<&[u8]> = None;
+    let mut is_sorted: Option<bool> = None;
+    for p in profiles {
+        let bytes = p.as_slice();
+        if last_ok == Some(bytes) {
+            continue;
+        }
+        let matched = if receive.len() > 8 {
+            let sorted = *is_sorted.get_or_insert_with(|| {
+                receive
+                    .windows(2)
+                    .all(|w| w[0].as_slice() <= w[1].as_slice())
+            });
+            if sorted {
+                receive
+                    .binary_search_by(|r| r.as_slice().cmp(bytes))
+                    .is_ok()
+            } else {
+                receive.iter().any(|r| r.as_slice() == bytes)
+            }
+        } else {
+            receive.iter().any(|r| r.as_slice() == bytes)
+        };
+        if !matched {
+            return false;
+        }
+        last_ok = Some(bytes);
+    }
+    true
 }
 
 pub fn permits_offer(caps: Option<&CodecCaps>, offer: &PackedOffer) -> bool {
@@ -152,41 +189,54 @@ pub struct Span {
 impl Layout {
     /// Windows contain whole pages. The row is one independent grant, even above the target size.
     pub fn windows(&self, skip: u32, row: bool, max: u64) -> Vec<Span> {
-        let mut windows = Vec::new();
+        let page_count = self.page_count();
         let mut i = skip as usize;
-        while i < self.page_count() {
-            let mut end = i + 1;
-            let offset = self.page_offset(i);
-            while end < self.page_count()
-                && end - i < 64
-                && self.page_offset(end + 1) - offset <= max
-            {
-                end += 1
+        let mut windows =
+            Vec::with_capacity(page_count.saturating_sub(i).div_ceil(64) + usize::from(row));
+        if i < page_count {
+            let mut offset = self.page_offset(i);
+            while i < page_count {
+                let limit = page_count.min(i + 64);
+                let mut end = i + 1;
+                let mut end_offset = self.page_offset(end);
+                while end < limit {
+                    let next_offset = self.page_offset(end + 1);
+                    if next_offset - offset > max {
+                        break;
+                    }
+                    end += 1;
+                    end_offset = next_offset;
+                }
+                windows.push(Span {
+                    first: i as u32,
+                    pages: (end - i) as u32,
+                    row: false,
+                    offset,
+                    length: end_offset - offset,
+                });
+                i = end;
+                offset = end_offset;
             }
-            windows.push(Span {
-                first: i as u32,
-                pages: (end - i) as u32,
-                row: false,
-                offset,
-                length: self.page_offset(end) - offset,
-            });
-            i = end;
         }
-        if row && self.row_bytes() != 0 {
-            windows.push(Span {
-                first: self.page_count() as u32,
-                pages: 0,
-                row: true,
-                offset: self.page_offset(self.page_count()),
-                length: self.row_bytes(),
-            });
+        if row {
+            let row_bytes = self.row_bytes();
+            if row_bytes != 0 {
+                windows.push(Span {
+                    first: page_count as u32,
+                    pages: 0,
+                    row: true,
+                    offset: self.page_offset(page_count),
+                    length: row_bytes,
+                });
+            }
         }
         windows
     }
 
     pub fn new(offer: PackedOffer, ranks: &[RankSizes], first: u64, tail: u32) -> Result<Self> {
-        if ranks.is_empty()
-            || ranks.len() > MAX_RANKS
+        let num_ranks = ranks.len();
+        if num_ranks == 0
+            || num_ranks > MAX_RANKS
             || offer.first_page != first
             || offer.units.is_empty()
             || offer.units.len() > MAX_UNITS
@@ -197,89 +247,141 @@ impl Layout {
                 "packed directory exceeds bounds or has the wrong first page",
             ));
         }
-        // Geometry from disk is untrusted. Check the padding before using the raw size accessors.
+        // Geometry from disk is untrusted. Check the padding once and cache per-rank sizes on the
+        // stack so the per-unit validation loop does not re-sum plane paddings up to MAX_UNITS×.
         use crate::geometry::padded_bytes;
-        for rank in ranks {
-            if rank.planes.is_empty()
-                || rank.planes.contains(&0)
-                || rank.row_bytes == 0
-                || padded_bytes(rank.row_bytes).is_none()
-                || rank
-                    .planes
-                    .iter()
-                    .try_fold(0u64, |n, &p| n.checked_add(padded_bytes(p)?))
-                    .is_none()
-            {
+        let mut rank_page_bytes = [0u64; MAX_RANKS];
+        let mut rank_row_bytes = [0u64; MAX_RANKS];
+        for (idx, rank) in ranks.iter().enumerate() {
+            if rank.planes.is_empty() || rank.row_bytes == 0 {
                 return Err(invalid("packed geometry exceeds address space"));
             }
+            let Some(row_bytes) = padded_bytes(rank.row_bytes) else {
+                return Err(invalid("packed geometry exceeds address space"));
+            };
+            let mut page_bytes = 0u64;
+            for &plane in &rank.planes {
+                if plane == 0 {
+                    return Err(invalid("packed geometry exceeds address space"));
+                }
+                let Some(padded) = padded_bytes(plane) else {
+                    return Err(invalid("packed geometry exceeds address space"));
+                };
+                let Some(sum) = page_bytes.checked_add(padded) else {
+                    return Err(invalid("packed geometry exceeds address space"));
+                };
+                page_bytes = sum;
+            }
+            rank_page_bytes[idx] = page_bytes;
+            rank_row_bytes[idx] = row_bytes;
         }
         let end = first
             .checked_add(tail.into())
             .ok_or_else(|| invalid("packed page overflow"))?;
-        let mut offsets = vec![0u64];
-        let mut pages = Vec::new();
-        let mut i = 0;
-        for (kind, index) in (first..end).map(|p| (Kind::Page, p)).chain(std::iter::once((Kind::Row, 0))) {
-            pages.push(i);
-            if kind == Kind::Row && i == offer.units.len() {
-                break;
-            }
+        let full_mask = if num_ranks == 64 {
+            u64::MAX
+        } else {
+            (1u64 << num_ranks) - 1
+        };
+        let mut offsets = Vec::with_capacity(offer.units.len() + 1);
+        offsets.push(0u64);
+        let mut pages = Vec::with_capacity(tail as usize + 1);
+        let mut total_offset = 0u64;
+        let mut i = 0usize;
+
+        let validate_group = |kind: Kind,
+                              index: u64,
+                              rank_lengths: &[u64],
+                              units: &[PackedUnit],
+                              i: &mut usize,
+                              total_offset: &mut u64,
+                              offsets: &mut Vec<u64>|
+         -> Result<()> {
+            let kind_i32 = kind as i32;
             let mut seen = 0u64;
-            let mut previous = None;
-            while let Some(unit) = offer
-                .units
-                .get(i)
-                .filter(|u| u.kind == kind as i32 && u.logical_index == index)
+            let mut previous: Option<u32> = None;
+            while let Some(unit) = units
+                .get(*i)
+                .filter(|u| u.kind == kind_i32 && u.logical_index == index)
             {
                 if previous.is_some_and(|p| p >= unit.stored_rank)
                     || unit.stored_length == 0
                     || unit.stored_length > unit.original_length
-                    || unit.replicas.len() >= ranks.len()
+                    || unit.replicas.len() >= num_ranks
                 {
                     return Err(invalid("invalid packed unit order or size"));
                 }
                 previous = Some(unit.stored_rank);
                 match Representation::try_from(unit.representation) {
-                    Ok(Representation::Literal) if unit.profile.is_empty()
-                        && unit.original_length == unit.stored_length
-                        && unit.stored_crc == 0
-                        && unit.original_crc == 0 => {}
-                    Ok(Representation::Packet) if unit.profile.len() == 32 && unit.raw_xxh3 == 0 => {}
+                    Ok(Representation::Literal)
+                        if unit.profile.is_empty()
+                            && unit.original_length == unit.stored_length
+                            && unit.stored_crc == 0
+                            && unit.original_crc == 0 => {}
+                    Ok(Representation::Packet)
+                        if unit.profile.len() == 32 && unit.raw_xxh3 == 0 => {}
                     _ => return Err(invalid("unknown unit representation or checksum domain")),
                 }
-                let mut last = None;
-                for rank in std::iter::once(&unit.stored_rank)
-                    .chain(&unit.replicas)
-                    .copied()
-                {
-                    let geometry = ranks
-                        .get(rank as usize)
-                        .ok_or_else(|| invalid("packed unit rank"))?;
-                    let length = if kind == Kind::Page {
-                        geometry.page_record_bytes()
-                    } else {
-                        geometry.row_record_bytes()
-                    };
-                    if last.is_some_and(|r| r >= rank)
-                        || seen & (1u64 << rank) != 0
-                        || length != unit.original_length
-                    {
-                        return Err(invalid("packed unit geometry or replica"));
-                    }
-                    last = Some(rank);
-                    seen |= 1u64 << rank;
+                let stored = unit.stored_rank;
+                let stored_len = *rank_lengths
+                    .get(stored as usize)
+                    .ok_or_else(|| invalid("packed unit rank"))?;
+                let stored_bit = 1u64 << stored;
+                if seen & stored_bit != 0 || stored_len != unit.original_length {
+                    return Err(invalid("packed unit geometry or replica"));
                 }
-                let next = offsets
-                    .last()
-                    .unwrap()
+                seen |= stored_bit;
+                if !unit.replicas.is_empty() {
+                    let mut last = stored;
+                    for &rank in &unit.replicas {
+                        let length = *rank_lengths
+                            .get(rank as usize)
+                            .ok_or_else(|| invalid("packed unit rank"))?;
+                        let bit = 1u64 << rank;
+                        if last >= rank || seen & bit != 0 || length != unit.original_length {
+                            return Err(invalid("packed unit geometry or replica"));
+                        }
+                        last = rank;
+                        seen |= bit;
+                    }
+                }
+                let next = total_offset
                     .checked_add(unit.stored_length)
                     .ok_or_else(|| invalid("packed length overflow"))?;
+                *total_offset = next;
                 offsets.push(next);
-                i += 1;
+                *i += 1;
             }
-            if seen.count_ones() as usize != ranks.len() {
+            if seen != full_mask {
                 return Err(invalid("incomplete packed rank coverage"));
             }
+            Ok(())
+        };
+
+        let page_lengths = &rank_page_bytes[..num_ranks];
+        for page in first..end {
+            pages.push(i);
+            validate_group(
+                Kind::Page,
+                page,
+                page_lengths,
+                &offer.units,
+                &mut i,
+                &mut total_offset,
+                &mut offsets,
+            )?;
+        }
+        pages.push(i);
+        if i != offer.units.len() {
+            validate_group(
+                Kind::Row,
+                0,
+                &rank_row_bytes[..num_ranks],
+                &offer.units,
+                &mut i,
+                &mut total_offset,
+                &mut offsets,
+            )?;
         }
         if i != offer.units.len() {
             return Err(invalid("unexpected trailing packed units"));
@@ -321,16 +423,53 @@ impl Layout {
         self.offer.units.get(self.pages[first]..stop)
     }
     pub fn required_profiles(&self, row: bool) -> Vec<Vec<u8>> {
-        let mut profiles: Vec<_> = self
-            .units(0, self.page_count(), row)
-            .unwrap()
-            .iter()
-            .filter(|u| u.representation == Representation::Packet as i32)
-            .map(|u| u.profile.clone())
-            .collect();
-        profiles.sort_unstable();
-        profiles.dedup();
-        profiles
+        const INLINE_CAP: usize = 8;
+        let mut inline: [&[u8]; INLINE_CAP] = [&[]; INLINE_CAP];
+        let mut inline_len = 0usize;
+        let mut overflow: Option<BTreeSet<&[u8]>> = None;
+        let mut last: Option<&[u8]> = None;
+        for unit in self.units(0, self.page_count(), row).unwrap() {
+            if unit.representation != Representation::Packet as i32 {
+                continue;
+            }
+            let prof = unit.profile.as_slice();
+            if last == Some(prof) {
+                continue;
+            }
+            last = Some(prof);
+            if let Some(set) = overflow.as_mut() {
+                set.insert(prof);
+            } else if inline[..inline_len].contains(&prof) {
+                continue;
+            } else if inline_len < INLINE_CAP {
+                inline[inline_len] = prof;
+                inline_len += 1;
+            } else {
+                let mut set = BTreeSet::new();
+                for &existing in &inline {
+                    set.insert(existing);
+                }
+                set.insert(prof);
+                overflow = Some(set);
+            }
+        }
+        if let Some(set) = overflow {
+            let mut out = Vec::with_capacity(set.len());
+            for prof in set {
+                out.push(prof.to_vec());
+            }
+            out
+        } else {
+            let slice = &mut inline[..inline_len];
+            if slice.len() > 1 {
+                slice.sort_unstable();
+            }
+            let mut out = Vec::with_capacity(slice.len());
+            for &prof in slice.iter() {
+                out.push(prof.to_vec());
+            }
+            out
+        }
     }
 }
 
@@ -501,5 +640,665 @@ mod tests {
         assert!(fits_units(4096, false, 4));
         assert!(!fits_units(4097, false, 4));
         assert!(!fits_units(usize::MAX, true, 4));
+    }
+
+    fn reference_permits<'a>(
+        caps: Option<&CodecCaps>,
+        profiles: impl IntoIterator<Item = &'a Vec<u8>>,
+    ) -> bool {
+        caps.is_some_and(|c| {
+            c.envelope_revision == REVISION
+                && !c.receive_profiles.is_empty()
+                && profiles.into_iter().all(|p| c.receive_profiles.contains(p))
+        })
+    }
+
+    fn reference_layout_new(
+        offer: PackedOffer,
+        ranks: &[RankSizes],
+        first: u64,
+        tail: u32,
+    ) -> Result<Layout> {
+        if ranks.is_empty()
+            || ranks.len() > MAX_RANKS
+            || offer.first_page != first
+            || offer.units.is_empty()
+            || offer.units.len() > MAX_UNITS
+            || tail as usize > offer.units.len()
+            || offer.encoded_len() > MAX_DIRECTORY
+        {
+            return Err(invalid(
+                "packed directory exceeds bounds or has the wrong first page",
+            ));
+        }
+        use crate::geometry::padded_bytes;
+        for rank in ranks {
+            if rank.planes.is_empty()
+                || rank.planes.contains(&0)
+                || rank.row_bytes == 0
+                || padded_bytes(rank.row_bytes).is_none()
+                || rank
+                    .planes
+                    .iter()
+                    .try_fold(0u64, |n, &p| n.checked_add(padded_bytes(p)?))
+                    .is_none()
+            {
+                return Err(invalid("packed geometry exceeds address space"));
+            }
+        }
+        let end = first
+            .checked_add(tail.into())
+            .ok_or_else(|| invalid("packed page overflow"))?;
+        let mut offsets = vec![0u64];
+        let mut pages = Vec::new();
+        let mut i = 0;
+        for (kind, index) in (first..end)
+            .map(|p| (Kind::Page, p))
+            .chain(std::iter::once((Kind::Row, 0)))
+        {
+            pages.push(i);
+            if kind == Kind::Row && i == offer.units.len() {
+                break;
+            }
+            let mut seen = 0u64;
+            let mut previous = None;
+            while let Some(unit) = offer
+                .units
+                .get(i)
+                .filter(|u| u.kind == kind as i32 && u.logical_index == index)
+            {
+                if previous.is_some_and(|p| p >= unit.stored_rank)
+                    || unit.stored_length == 0
+                    || unit.stored_length > unit.original_length
+                    || unit.replicas.len() >= ranks.len()
+                {
+                    return Err(invalid("invalid packed unit order or size"));
+                }
+                previous = Some(unit.stored_rank);
+                match Representation::try_from(unit.representation) {
+                    Ok(Representation::Literal)
+                        if unit.profile.is_empty()
+                            && unit.original_length == unit.stored_length
+                            && unit.stored_crc == 0
+                            && unit.original_crc == 0 => {}
+                    Ok(Representation::Packet)
+                        if unit.profile.len() == 32 && unit.raw_xxh3 == 0 => {}
+                    _ => return Err(invalid("unknown unit representation or checksum domain")),
+                }
+                let mut last = None;
+                for rank in std::iter::once(&unit.stored_rank)
+                    .chain(&unit.replicas)
+                    .copied()
+                {
+                    let geometry = ranks
+                        .get(rank as usize)
+                        .ok_or_else(|| invalid("packed unit rank"))?;
+                    let length = if kind == Kind::Page {
+                        geometry.page_record_bytes()
+                    } else {
+                        geometry.row_record_bytes()
+                    };
+                    if last.is_some_and(|r| r >= rank)
+                        || seen & (1u64 << rank) != 0
+                        || length != unit.original_length
+                    {
+                        return Err(invalid("packed unit geometry or replica"));
+                    }
+                    last = Some(rank);
+                    seen |= 1u64 << rank;
+                }
+                let next = offsets
+                    .last()
+                    .unwrap()
+                    .checked_add(unit.stored_length)
+                    .ok_or_else(|| invalid("packed length overflow"))?;
+                offsets.push(next);
+                i += 1;
+            }
+            if seen.count_ones() as usize != ranks.len() {
+                return Err(invalid("incomplete packed rank coverage"));
+            }
+        }
+        if i != offer.units.len() {
+            return Err(invalid("unexpected trailing packed units"));
+        }
+        Ok(Layout {
+            offer,
+            offsets,
+            pages,
+        })
+    }
+
+    fn reference_required_profiles(layout: &Layout, row: bool) -> Vec<Vec<u8>> {
+        let mut profiles: Vec<_> = layout
+            .units(0, layout.page_count(), row)
+            .unwrap()
+            .iter()
+            .filter(|u| u.representation == Representation::Packet as i32)
+            .map(|u| u.profile.clone())
+            .collect();
+        profiles.sort_unstable();
+        profiles.dedup();
+        profiles
+    }
+
+    fn reference_windows(layout: &Layout, skip: u32, row: bool, max: u64) -> Vec<Span> {
+        let mut windows = Vec::new();
+        let mut i = skip as usize;
+        while i < layout.page_count() {
+            let mut end = i + 1;
+            let offset = layout.page_offset(i);
+            while end < layout.page_count()
+                && end - i < 64
+                && layout.page_offset(end + 1) - offset <= max
+            {
+                end += 1;
+            }
+            windows.push(Span {
+                first: i as u32,
+                pages: (end - i) as u32,
+                row: false,
+                offset,
+                length: layout.page_offset(end) - offset,
+            });
+            i = end;
+        }
+        if row && layout.row_bytes() != 0 {
+            windows.push(Span {
+                first: layout.page_count() as u32,
+                pages: 0,
+                row: true,
+                offset: layout.page_offset(layout.page_count()),
+                length: layout.row_bytes(),
+            });
+        }
+        windows
+    }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn make_profile(id: u8) -> Vec<u8> {
+        let mut p = vec![id.wrapping_mul(37); 32];
+        p[0] = id;
+        p[31] = !id;
+        p
+    }
+
+    #[test]
+    fn optimized_layout_profiles_permits_and_windows_match_reference_oracle() {
+        let mut rng = 0x5E1E_AE00_C0DE_0001u64;
+
+        // 1. Valid layouts across 1, 2, 4, 8, and 64 ranks (MAX_RANKS full_mask = u64::MAX),
+        //    tail == 0 (row-only), rowless, replicas, literal/packet mix, and 0..=20 profiles
+        //    (covering inline 0..=8 and BTreeSet overflow 9+).
+        for &(num_ranks, tail, has_row, num_profiles, use_replicas) in &[
+            (1usize, 0u32, true, 1usize, false),
+            (1, 5, false, 0, false),
+            (2, 16, true, 2, true),
+            (4, 70, true, 1, false),
+            (4, 70, true, 8, true),
+            (4, 70, true, 9, false),
+            (4, 140, false, 16, true),
+            (8, 20, true, 20, true),
+            (64, 3, true, 12, false),
+            (64, 2, false, 4, true),
+        ] {
+            let ranks: Vec<RankSizes> = (0..num_ranks)
+                .map(|r| RankSizes {
+                    planes: vec![4096 * (1 + (r as u64 % 3)); 1 + (r % 4)],
+                    row_bytes: 4096 * (1 + (r as u64 % 2)),
+                })
+                .collect();
+            let first = (splitmix64(&mut rng) % 100) as u64;
+            let profiles: Vec<Vec<u8>> = (0..num_profiles).map(|i| make_profile(i as u8)).collect();
+
+            let mut units = Vec::new();
+            let mut push_group = |kind: Kind, index: u64| {
+                let mut r = 0usize;
+                while r < num_ranks {
+                    let orig = if kind == Kind::Page {
+                        ranks[r].page_record_bytes()
+                    } else {
+                        ranks[r].row_record_bytes()
+                    };
+                    let mut replicas = Vec::new();
+                    if use_replicas && r + 1 < num_ranks {
+                        let next_orig = if kind == Kind::Page {
+                            ranks[r + 1].page_record_bytes()
+                        } else {
+                            ranks[r + 1].row_record_bytes()
+                        };
+                        if next_orig == orig && (splitmix64(&mut rng) & 1) == 0 {
+                            replicas.push((r + 1) as u32);
+                        }
+                    }
+                    let is_packet = num_profiles > 0 && (splitmix64(&mut rng) % 5) != 0;
+                    let (representation, profile, stored_length, raw_xxh3, stored_crc) =
+                        if is_packet {
+                            let p =
+                                profiles[(splitmix64(&mut rng) as usize) % num_profiles].clone();
+                            let len = 1 + (splitmix64(&mut rng) % orig);
+                            (Representation::Packet as i32, p, len, 0, 1234)
+                        } else {
+                            (Representation::Literal as i32, Vec::new(), orig, 5678, 0)
+                        };
+                    units.push(PackedUnit {
+                        kind: kind as i32,
+                        logical_index: index,
+                        stored_rank: r as u32,
+                        replicas: replicas.clone(),
+                        representation,
+                        profile,
+                        original_length: orig,
+                        stored_length,
+                        stored_crc,
+                        original_crc: 0,
+                        raw_xxh3,
+                    });
+                    r += 1 + replicas.len();
+                }
+            };
+            for page in first..first + u64::from(tail) {
+                push_group(Kind::Page, page);
+            }
+            if has_row {
+                push_group(Kind::Row, 0);
+            }
+            let offer = PackedOffer {
+                first_page: first,
+                units,
+            };
+
+            let got = Layout::new(offer.clone(), &ranks, first, tail).unwrap();
+            let exp = reference_layout_new(offer.clone(), &ranks, first, tail).unwrap();
+            assert_eq!(got, exp);
+
+            for row_flag in [false, true] {
+                assert_eq!(
+                    got.required_profiles(row_flag),
+                    reference_required_profiles(&exp, row_flag)
+                );
+            }
+
+            for &skip in &[0u32, 1, tail / 2, tail.saturating_sub(1), tail, tail + 3] {
+                for row_flag in [false, true] {
+                    for &max in &[0u64, 1, 4096, 32_768, 1 << 20, u64::MAX] {
+                        assert_eq!(
+                            got.windows(skip, row_flag, max),
+                            reference_windows(&exp, skip, row_flag, max)
+                        );
+                    }
+                }
+            }
+
+            // Exercise permits / permits_offer with None, empty, 1, 4, 12 sorted, 12 unsorted,
+            // missing-one, and wrong-revision caps.
+            let mut caps_variants: Vec<Option<CodecCaps>> = vec![
+                None,
+                Some(raw_reader()),
+                Some(CodecCaps {
+                    envelope_revision: REVISION + 1,
+                    receive_profiles: profiles.clone(),
+                }),
+                Some(CodecCaps {
+                    envelope_revision: REVISION,
+                    receive_profiles: profiles.iter().take(1).cloned().collect(),
+                }),
+                Some(CodecCaps {
+                    envelope_revision: REVISION,
+                    receive_profiles: profiles.iter().rev().cloned().collect(),
+                }),
+            ];
+            let mut sorted_extra = profiles.clone();
+            for extra in 100u8..112 {
+                sorted_extra.push(make_profile(extra));
+            }
+            sorted_extra.sort_unstable();
+            caps_variants.push(Some(CodecCaps {
+                envelope_revision: REVISION,
+                receive_profiles: sorted_extra.clone(),
+            }));
+            if !sorted_extra.is_empty() {
+                let mut unsorted_missing = sorted_extra.clone();
+                unsorted_missing.reverse();
+                unsorted_missing.retain(|p| p != profiles.first().unwrap_or(p));
+                caps_variants.push(Some(CodecCaps {
+                    envelope_revision: REVISION,
+                    receive_profiles: unsorted_missing,
+                }));
+            }
+            for caps in &caps_variants {
+                let c = caps.as_ref();
+                assert_eq!(permits_offer(c, &offer), {
+                    reference_permits(
+                        c,
+                        offer
+                            .units
+                            .iter()
+                            .filter(|u| u.representation != Representation::Literal as i32)
+                            .map(|u| &u.profile),
+                    )
+                });
+                assert_eq!(permits(c, &profiles), reference_permits(c, &profiles));
+            }
+        }
+
+        // 2. Error-path parity between Layout::new and reference_layout_new.
+        let base_ranks = vec![
+            RankSizes {
+                planes: vec![4096],
+                row_bytes: 4096,
+            };
+            2
+        ];
+        let base_units = vec![
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                replicas: Vec::new(),
+                representation: Representation::Packet as i32,
+                profile: make_profile(1),
+                original_length: 4096,
+                stored_length: 1024,
+                stored_crc: 1,
+                original_crc: 2,
+                raw_xxh3: 0,
+            },
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: 0,
+                stored_rank: 1,
+                replicas: Vec::new(),
+                representation: Representation::Packet as i32,
+                profile: make_profile(1),
+                original_length: 4096,
+                stored_length: 1024,
+                stored_crc: 1,
+                original_crc: 2,
+                raw_xxh3: 0,
+            },
+        ];
+        let base_offer = PackedOffer {
+            first_page: 0,
+            units: base_units.clone(),
+        };
+        let mut bad_cases: Vec<(PackedOffer, Vec<RankSizes>, u64, u32)> = vec![
+            (base_offer.clone(), Vec::new(), 0, 1),
+            (
+                base_offer.clone(),
+                vec![
+                    RankSizes {
+                        planes: vec![0],
+                        row_bytes: 4096,
+                    };
+                    2
+                ],
+                0,
+                1,
+            ),
+            (
+                base_offer.clone(),
+                vec![
+                    RankSizes {
+                        planes: vec![u64::MAX],
+                        row_bytes: 4096,
+                    };
+                    2
+                ],
+                0,
+                1,
+            ),
+            (
+                base_offer.clone(),
+                vec![
+                    RankSizes {
+                        planes: vec![4096],
+                        row_bytes: 0,
+                    };
+                    2
+                ],
+                0,
+                1,
+            ),
+            (
+                PackedOffer {
+                    first_page: 1,
+                    units: base_units.clone(),
+                },
+                base_ranks.clone(),
+                0,
+                1,
+            ),
+            (
+                PackedOffer {
+                    first_page: 0,
+                    units: vec![base_units[0].clone()],
+                },
+                base_ranks.clone(),
+                0,
+                1,
+            ),
+        ];
+        // Duplicate / out-of-order stored_rank, invalid rank, bad replica order, wrong orig length,
+        // trailing unit, and invalid representation.
+        let mut dup_rank = base_units.clone();
+        dup_rank[1].stored_rank = 0;
+        bad_cases.push((
+            PackedOffer {
+                first_page: 0,
+                units: dup_rank,
+            },
+            base_ranks.clone(),
+            0,
+            1,
+        ));
+        let mut oob_rank = base_units.clone();
+        oob_rank[1].stored_rank = 2;
+        bad_cases.push((
+            PackedOffer {
+                first_page: 0,
+                units: oob_rank,
+            },
+            base_ranks.clone(),
+            0,
+            1,
+        ));
+        let mut bad_rep = vec![base_units[0].clone()];
+        bad_rep[0].stored_rank = 1;
+        bad_rep[0].replicas = vec![0];
+        bad_cases.push((
+            PackedOffer {
+                first_page: 0,
+                units: bad_rep,
+            },
+            base_ranks.clone(),
+            0,
+            1,
+        ));
+        let mut bad_orig = base_units.clone();
+        bad_orig[0].original_length = 8192;
+        bad_cases.push((
+            PackedOffer {
+                first_page: 0,
+                units: bad_orig,
+            },
+            base_ranks.clone(),
+            0,
+            1,
+        ));
+        let mut trailing = base_units.clone();
+        trailing.push(PackedUnit {
+            kind: Kind::Page as i32,
+            logical_index: 99,
+            ..base_units[0].clone()
+        });
+        bad_cases.push((
+            PackedOffer {
+                first_page: 0,
+                units: trailing,
+            },
+            base_ranks.clone(),
+            0,
+            1,
+        ));
+        let mut bad_repr = base_units.clone();
+        bad_repr[0].representation = 99;
+        bad_cases.push((
+            PackedOffer {
+                first_page: 0,
+                units: bad_repr,
+            },
+            base_ranks.clone(),
+            0,
+            1,
+        ));
+        for (offer, ranks, first, tail) in bad_cases {
+            let got = Layout::new(offer.clone(), &ranks, first, tail).unwrap_err();
+            let exp = reference_layout_new(offer, &ranks, first, tail).unwrap_err();
+            assert_eq!(got.to_string(), exp.to_string());
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for shared::packed A/B"]
+    fn bench_packed_layout_profiles_permits_windows_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let num_ranks = 4usize;
+        let tail_pages = 1024u32;
+        let ranks: Vec<RankSizes> = (0..num_ranks)
+            .map(|_| RankSizes {
+                planes: vec![16_384; 80],
+                row_bytes: 65_536,
+            })
+            .collect();
+        let page_orig = ranks[0].page_record_bytes();
+        let row_orig = ranks[0].row_record_bytes();
+
+        let make_offer = |distinct_profiles: usize| -> PackedOffer {
+            let profiles: Vec<Vec<u8>> = (0..distinct_profiles)
+                .map(|i| {
+                    let mut p = vec![0xA0u8; 32];
+                    p[0] = (i as u8).wrapping_mul(17).wrapping_add(1);
+                    p[31] = i as u8;
+                    p
+                })
+                .collect();
+            let mut units = Vec::with_capacity((tail_pages as usize + 1) * num_ranks);
+            for page in 0..u64::from(tail_pages) {
+                for r in 0..num_ranks as u32 {
+                    let prof = &profiles[((page as usize) / 64) % distinct_profiles];
+                    units.push(PackedUnit {
+                        kind: Kind::Page as i32,
+                        logical_index: page,
+                        stored_rank: r,
+                        replicas: Vec::new(),
+                        representation: Representation::Packet as i32,
+                        profile: prof.clone(),
+                        original_length: page_orig,
+                        stored_length: 120_000 + (page % 4096),
+                        stored_crc: 0x1234_5678,
+                        original_crc: 0x8765_4321,
+                        raw_xxh3: 0,
+                    });
+                }
+            }
+            for r in 0..num_ranks as u32 {
+                units.push(PackedUnit {
+                    kind: Kind::Row as i32,
+                    logical_index: 0,
+                    stored_rank: r,
+                    replicas: Vec::new(),
+                    representation: Representation::Packet as i32,
+                    profile: profiles[0].clone(),
+                    original_length: row_orig,
+                    stored_length: 32_768,
+                    stored_crc: 0x1234_5678,
+                    original_crc: 0x8765_4321,
+                    raw_xxh3: 0,
+                });
+            }
+            PackedOffer {
+                first_page: 0,
+                units,
+            }
+        };
+
+        let offer_1p = make_offer(1);
+        let offer_4p = make_offer(4);
+        let layout_1p = Layout::new(offer_1p.clone(), &ranks, 0, tail_pages).unwrap();
+        let layout_4p = Layout::new(offer_4p.clone(), &ranks, 0, tail_pages).unwrap();
+        let mut caps_16 = CodecCaps {
+            envelope_revision: REVISION,
+            receive_profiles: (0..16)
+                .map(|i| {
+                    let mut p = vec![0xA0u8; 32];
+                    p[0] = (i as u8).wrapping_mul(17).wrapping_add(1);
+                    p[31] = i as u8;
+                    p
+                })
+                .collect(),
+        };
+        caps_16 = canonical_caps(Some(&caps_16)).unwrap().unwrap();
+        let caps_1 = CodecCaps {
+            envelope_revision: REVISION,
+            receive_profiles: vec![offer_1p.units[0].profile.clone()],
+        };
+
+        // 1. Layout::new (4,100 units, 80 planes/rank, 4 ranks)
+        let offers: Vec<PackedOffer> = (0..200).map(|_| offer_1p.clone()).collect();
+        let mut chk_layout = 0u64;
+        let t0 = Instant::now();
+        for offer in offers {
+            let l = Layout::new(black_box(offer), black_box(&ranks), 0, tail_pages).unwrap();
+            chk_layout = chk_layout.wrapping_add(l.physical_bytes());
+        }
+        let layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. required_profiles (1-profile & 4-profile, 4,100 units)
+        let mut chk_prof = 0usize;
+        let t1 = Instant::now();
+        for _ in 0..1000 {
+            let p1 = black_box(&layout_1p).required_profiles(true);
+            let p4 = black_box(&layout_4p).required_profiles(true);
+            chk_prof = chk_prof.wrapping_add(p1.len() + p4.len() * 17 + usize::from(p4[0][0]));
+        }
+        let prof_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        // 3. permits_offer (16-profile caps + 1-profile caps on 4,100 units)
+        let mut chk_perm = 0usize;
+        let t2 = Instant::now();
+        for _ in 0..2000 {
+            chk_perm += usize::from(permits_offer(
+                Some(black_box(&caps_16)),
+                black_box(&offer_4p),
+            ));
+            chk_perm += usize::from(permits_offer(
+                Some(black_box(&caps_1)),
+                black_box(&offer_1p),
+            ));
+        }
+        let perm_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        // 4. Layout::windows (1,024 pages + row)
+        let mut chk_win = 0u64;
+        let t3 = Instant::now();
+        for _ in 0..20_000 {
+            let w = black_box(&layout_1p).windows(0, true, 8 << 20);
+            chk_win = chk_win.wrapping_add(w.len() as u64 + w.last().unwrap().length);
+        }
+        let win_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "PACKED_BENCH layout_ms={layout_ms:.3} prof_ms={prof_ms:.3} perm_ms={perm_ms:.3} win_ms={win_ms:.3} chk=({chk_layout},{chk_prof},{chk_perm},{chk_win})"
+        );
     }
 }
