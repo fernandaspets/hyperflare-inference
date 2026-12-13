@@ -453,6 +453,28 @@ const PENDING_ADMISSION_LOW_FREE_PAGES_DIVISOR: usize = 4;
 /// still seeing past C1024/C2048 cold-arrival bursts.
 const PENDING_ADMISSION_SCAN_WINDOW: usize = 128;
 
+/// Maximum invalid or unsupported queued entries skipped behind `first_eligible`
+/// in a single contested admission scan, keeping worst-case per-pass traversal
+/// strictly O(1) even on queues dominated by invalid requests while still
+/// seeing past invalid bursts larger than [`PENDING_ADMISSION_SCAN_WINDOW`].
+const PENDING_ADMISSION_INVALID_PROBE_LIMIT: usize = 512;
+
+/// Permanent admission-planning failures safe to cache in `pending_invalid_plans`.
+///
+/// Only `AdmissionError::Invalid` (request/parameter/scored-catalog validation)
+/// and `ExecutionError::State` (returned by `PrefixHistory::append` on invalid
+/// conditioning-event ordering/bounds) are permanently unplannable for an
+/// immutable queued prompt; transient variants (`Capacity`, `Unavailable`,
+/// `Context`, `Conflict`) are never cached.
+#[inline]
+fn is_permanent_plan_rejection(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Admission(AdmissionError::Invalid(_))
+            | Error::Execution(crate::ExecutionError::State(_))
+    )
+}
+
 enum HostAdmission {
     Admitted(RequestHandle, Option<crate::offload::LookupOutcome>),
     DeferredStoreInbound,
@@ -3696,10 +3718,13 @@ impl<'a> Worker<'a> {
     ///
     /// Validation and unsupported-logprobs errors at `idx > first_eligible` are
     /// skipped during priority scans without consuming
-    /// [`PENDING_ADMISSION_SCAN_WINDOW`], so later invalid requests never jump
-    /// ahead of older eligible admissions and bursts of invalid requests cannot
-    /// starve valid warm continuations behind them; invalid entries surface in
-    /// arrival order once they become `first_eligible` or on a forced FIFO turn.
+    /// [`PENDING_ADMISSION_SCAN_WINDOW`] (up to
+    /// [`PENDING_ADMISSION_INVALID_PROBE_LIMIT`] skipped invalid entries per pass
+    /// so worst-case scan work remains O(1) even on queues dominated by invalid
+    /// requests), so later invalid requests never jump ahead of older eligible
+    /// admissions and moderate invalid bursts cannot starve valid warm
+    /// continuations behind them; invalid entries surface in arrival order once
+    /// they become `first_eligible` or on a forced FIFO turn.
     fn select_pending_admission(
         &mut self,
         resources: (crate::cache::Fence, usize, usize, usize),
@@ -3783,6 +3808,7 @@ impl<'a> Worker<'a> {
         let has_scored_prefill_catalog = self.scheduler.has_scored_prefill_catalog();
         let mut best: Option<(usize, (u8, u64, usize))> = None;
         let mut scanned = 0usize;
+        let mut invalid_probes = 0usize;
 
         for idx in first_eligible..self.pending.len() {
             let incoming = &self.pending[idx];
@@ -3804,6 +3830,10 @@ impl<'a> Worker<'a> {
                 if idx == first_eligible {
                     return Some((idx, false, None));
                 }
+                invalid_probes += 1;
+                if invalid_probes >= PENDING_ADMISSION_INVALID_PROBE_LIMIT {
+                    break;
+                }
                 continue;
             }
             if idx > first_eligible
@@ -3811,6 +3841,10 @@ impl<'a> Worker<'a> {
                     owner.strong_count() > 0 && std::sync::Weak::as_ptr(owner) == expected_ptr
                 })
             {
+                invalid_probes += 1;
+                if invalid_probes >= PENDING_ADMISSION_INVALID_PROBE_LIMIT {
+                    break;
+                }
                 continue;
             }
             let prompt_tokens = incoming.prompt.tokens.len() as u64;
@@ -3858,9 +3892,13 @@ impl<'a> Worker<'a> {
                                 let _ = self.pending_invalid_plans.remove(&key);
                                 return Some((idx, false, None));
                             }
-                            if !matches!(err, Error::Admission(AdmissionError::Capacity(_))) {
+                            if is_permanent_plan_rejection(&err) {
                                 self.pending_invalid_plans
                                     .insert(key, Arc::downgrade(&incoming.failure));
+                            }
+                            invalid_probes += 1;
+                            if invalid_probes >= PENDING_ADMISSION_INVALID_PROBE_LIMIT {
+                                break;
                             }
                             continue;
                         }
@@ -3894,9 +3932,13 @@ impl<'a> Worker<'a> {
                             // Oldest eligible entry fails in FIFO order.
                             return Some((idx, false, None));
                         }
-                        if !matches!(err, Error::Admission(AdmissionError::Capacity(_))) {
+                        if is_permanent_plan_rejection(&err) {
                             self.pending_invalid_plans
                                 .insert(key, Arc::downgrade(&incoming.failure));
+                        }
+                        invalid_probes += 1;
+                        if invalid_probes >= PENDING_ADMISSION_INVALID_PROBE_LIMIT {
+                            break;
                         }
                         continue;
                     }
