@@ -24,6 +24,10 @@ const TYPE_BOOLEAN: u8 = 1 << 3;
 const TYPE_OBJECT: u8 = 1 << 4;
 const TYPE_ARRAY: u8 = 1 << 5;
 const TYPE_STRING: u8 = 1 << 6;
+/// Sentinel bit recorded for non-standard/unknown JSON Schema `"type"` names.
+/// Never consulted for scalar coercion in `scalar_parameter_value_with_mask`,
+/// but marks the schema as explicitly constrained (`mask != 0`) so an unknown
+/// type string is not misclassified as an unconstrained `{}` schema.
 const TYPE_OTHER: u8 = 1 << 7;
 
 #[inline]
@@ -84,6 +88,13 @@ fn find_lt(bytes: &[u8], mut pos: usize) -> Option<usize> {
 
 /// Fast ASCII prefilter rejecting `'<'` sites that cannot begin `<parameter=...`,
 /// `</parameter>`, `</function>`, or any incomplete streaming prefix thereof.
+///
+/// Grammar lockstep invariant: this prefilter hard-codes the leading ASCII bytes
+/// accepted by `parameter_start`, `parameter_end`, `possible_parameter_start`,
+/// `possible_parameter_end`, and `</function>`. Any new tag spelling added to
+/// those parsers must extend both `lt_can_be_tag_or_prefix` and
+/// `lt_can_be_complete_tag` in lockstep, or `scan_value_end` and
+/// `parse_tool_candidate` will silently skip the new tag.
 #[inline]
 fn lt_can_be_tag_or_prefix(bytes: &[u8], at: usize) -> bool {
     let Some(&next) = bytes.get(at + 1) else {
@@ -106,6 +117,10 @@ fn lt_can_be_tag_or_prefix(bytes: &[u8], at: usize) -> bool {
 
 /// Fast ASCII prefilter rejecting `'<'` sites that cannot begin a complete
 /// `<parameter=...>`, `</parameter>`, or `</function>` closing tag.
+///
+/// Grammar lockstep invariant: must stay in lockstep with `parameter_start`,
+/// `parameter_end`, `</function>`, and `lt_can_be_tag_or_prefix` whenever the
+/// tag grammar changes.
 #[inline]
 fn lt_can_be_complete_tag(bytes: &[u8], at: usize) -> bool {
     let Some(&next) = bytes.get(at + 1) else {
@@ -309,24 +324,7 @@ fn parse_tool_candidate(
             rest = next;
             continue;
         }
-        let mut found = None;
-        let tail_bytes = tail.as_bytes();
-        let mut pos = 0usize;
-        while let Some(at) = find_lt(tail_bytes, pos) {
-            if lt_can_be_complete_tag(tail_bytes, at) {
-                let suffix = &tail[at..];
-                if let Some(rest) = parameter_end(suffix) {
-                    found = Some((at, suffix.len() - rest.len()));
-                    break;
-                }
-                if parameter_start(suffix).is_some() || suffix.starts_with("</function>") {
-                    found = Some((at, 0));
-                    break;
-                }
-            }
-            pos = at + 1;
-        }
-        let Some((end, consumed)) = found else {
+        let Some((end, consumed)) = find_complete_tag_end(tail) else {
             return Ok(Candidate::IncompleteValue);
         };
         let (value, tail) = (&tail[..end], &tail[end + consumed..]);
@@ -347,6 +345,26 @@ fn parse_tool_candidate(
         name.into(),
         arguments.to_json_string()?,
     )]))
+}
+
+/// Finds the byte offset and consumed delimiter length of the first complete
+/// `</parameter>`, `<parameter=...>`, or `</function>` boundary in `tail`.
+fn find_complete_tag_end(tail: &str) -> Option<(usize, usize)> {
+    let tail_bytes = tail.as_bytes();
+    let mut pos = 0usize;
+    while let Some(at) = find_lt(tail_bytes, pos) {
+        if lt_can_be_complete_tag(tail_bytes, at) {
+            let suffix = &tail[at..];
+            if let Some(rest) = parameter_end(suffix) {
+                return Some((at, suffix.len() - rest.len()));
+            }
+            if parameter_start(suffix).is_some() || suffix.starts_with("</function>") {
+                return Some((at, 0));
+            }
+        }
+        pos = at + 1;
+    }
+    None
 }
 
 fn parameter_start(text: &str) -> Option<(&str, &str)> {
@@ -453,6 +471,12 @@ fn declared_schema_type_mask(schema: &Value, depth: usize) -> (u8, bool) {
             mask |= TYPE_ARRAY;
         }
     }
+    // `explicit` is true whenever any declared type (including `TYPE_OTHER` for
+    // unknown/custom type strings) or structural keyword was seen on this node.
+    // `TYPE_OTHER` intentionally does not trigger coercion in
+    // `scalar_parameter_value_with_mask`, but keeping `mask != 0` ensures an
+    // unknown type string counts as explicitly constrained rather than
+    // unconstrained (matching legacy `declared_schema_types` behavior).
     let explicit = mask != 0;
     let mut union_unconstrained = false;
     for branches in [any_of, one_of].into_iter().flatten() {
@@ -652,78 +676,30 @@ fn integer_value(raw: &str) -> Option<Value> {
         .or_else(|| raw.parse::<u64>().ok().map(Value::from))
 }
 
-fn json_type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-/// Collects the JSON types permitted by `schema` into `kinds`.
+/// Collects the standard JSON types permitted by `schema` into `kinds`, derived
+/// directly from [`parameter_type_mask`] so [`declared_schema_type_mask`] is the
+/// single source of truth for schema type resolution.
 ///
 /// Returns `true` when `schema` is a present, unconstrained JSON Schema (such
 /// as `{}` or `true`) that accepts any JSON value. When `schema` is `None`
 /// (undeclared parameter or tool), pushes `"string"` and returns `false`.
+#[cfg(test)]
 pub(super) fn parameter_types<'a>(schema: Option<&'a Value>, kinds: &mut Vec<&'a str>) -> bool {
-    let Some(schema) = schema else {
-        kinds.push("string");
-        return false;
-    };
-    declared_schema_types(schema, kinds, 0)
-}
-
-fn declared_schema_types<'a>(schema: &'a Value, kinds: &mut Vec<&'a str>, depth: usize) -> bool {
-    if depth >= 128 {
-        return true;
-    }
-    if let Some(allowed) = schema.as_bool() {
-        return allowed;
-    }
-    if !schema.is_object() {
-        return false;
-    }
-    let start = kinds.len();
-    match schema.get("type") {
-        Some(Value::String(kind)) => kinds.push(kind),
-        Some(Value::Array(types)) => kinds.extend(types.iter().filter_map(Value::as_str)),
-        _ => {}
-    }
-    if let Some(constant) = schema.get("const") {
-        kinds.push(json_type_name(constant));
-    }
-    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-        kinds.extend(values.iter().map(|value| json_type_name(value)));
-    }
-    if kinds.len() == start {
-        if schema.get("properties").is_some() || schema.get("additionalProperties").is_some() {
-            kinds.push("object");
-        }
-        if schema.get("items").is_some() || schema.get("prefixItems").is_some() {
-            kinds.push("array");
+    let (mask, unconstrained) = parameter_type_mask(schema);
+    for (bit, name) in [
+        (TYPE_NULL, "null"),
+        (TYPE_INTEGER, "integer"),
+        (TYPE_NUMBER, "number"),
+        (TYPE_BOOLEAN, "boolean"),
+        (TYPE_OBJECT, "object"),
+        (TYPE_ARRAY, "array"),
+        (TYPE_STRING, "string"),
+    ] {
+        if (mask & bit) != 0 {
+            kinds.push(name);
         }
     }
-    let explicit = kinds.len() > start;
-    let mut union_unconstrained = false;
-    for key in ["anyOf", "oneOf"] {
-        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
-            for branch in branches {
-                if declared_schema_types(branch, kinds, depth + 1) {
-                    union_unconstrained = true;
-                }
-            }
-        }
-    }
-    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
-        for branch in branches {
-            let _ = declared_schema_types(branch, kinds, depth + 1);
-        }
-    }
-    (!explicit && union_unconstrained) || kinds.len() == start
+    unconstrained
 }
 
 #[cfg(test)]
@@ -1878,8 +1854,88 @@ mod tests {
         assert_eq!(args["city"].as_str().unwrap(), repeated);
     }
 
+    /// Differential oracle frozen verbatim from the pre-`#411` implementation in
+    /// `helios/src/output/chatml.rs` at commit `708be5b6` (merge-base `deb67c12`
+    /// prior to `853627a6`). Keep unmodified so regressions in the SWAR scanner,
+    /// `lt_can_be_*` prefilters, `declared_schema_type_mask`, or `coerce_nested`
+    /// early-return fast paths are caught against the original semantics.
     #[test]
     fn differential_parity_against_legacy_scanner_and_coercion() {
+        fn legacy_json_type_name(value: &Value) -> &'static str {
+            match value {
+                Value::Null => "null",
+                Value::Bool(_) => "boolean",
+                Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+            }
+        }
+
+        fn legacy_declared_schema_types<'a>(
+            schema: &'a Value,
+            kinds: &mut Vec<&'a str>,
+            depth: usize,
+        ) -> bool {
+            if depth >= 128 {
+                return true;
+            }
+            if let Some(allowed) = schema.as_bool() {
+                return allowed;
+            }
+            if !schema.is_object() {
+                return false;
+            }
+            let start = kinds.len();
+            match schema.get("type") {
+                Some(Value::String(kind)) => kinds.push(kind),
+                Some(Value::Array(types)) => kinds.extend(types.iter().filter_map(Value::as_str)),
+                _ => {}
+            }
+            if let Some(constant) = schema.get("const") {
+                kinds.push(legacy_json_type_name(constant));
+            }
+            if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+                kinds.extend(values.iter().map(|value| legacy_json_type_name(value)));
+            }
+            if kinds.len() == start {
+                if schema.get("properties").is_some()
+                    || schema.get("additionalProperties").is_some()
+                {
+                    kinds.push("object");
+                }
+                if schema.get("items").is_some() || schema.get("prefixItems").is_some() {
+                    kinds.push("array");
+                }
+            }
+            let explicit = kinds.len() > start;
+            let mut union_unconstrained = false;
+            for key in ["anyOf", "oneOf"] {
+                if let Some(branches) = schema.get(key).and_then(Value::as_array) {
+                    for branch in branches {
+                        if legacy_declared_schema_types(branch, kinds, depth + 1) {
+                            union_unconstrained = true;
+                        }
+                    }
+                }
+            }
+            if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+                for branch in branches {
+                    let _ = legacy_declared_schema_types(branch, kinds, depth + 1);
+                }
+            }
+            (!explicit && union_unconstrained) || kinds.len() == start
+        }
+
+        fn legacy_parameter_types<'a>(schema: Option<&'a Value>, kinds: &mut Vec<&'a str>) -> bool {
+            let Some(schema) = schema else {
+                kinds.push("string");
+                return false;
+            };
+            legacy_declared_schema_types(schema, kinds, 0)
+        }
+
         fn legacy_parameter_start(text: &str) -> Option<(&str, &str)> {
             text.strip_prefix('<')?
                 .trim_start()
@@ -1955,10 +2011,23 @@ mod tests {
             Err(tail.len())
         }
 
+        fn legacy_find_complete_tag_end(tail: &str) -> Option<(usize, usize)> {
+            for (at, _) in tail.match_indices('<') {
+                let suffix = &tail[at..];
+                if let Some(rest) = legacy_parameter_end(suffix) {
+                    return Some((at, suffix.len() - rest.len()));
+                }
+                if legacy_parameter_start(suffix).is_some() || suffix.starts_with("</function>") {
+                    return Some((at, 0));
+                }
+            }
+            None
+        }
+
         fn legacy_scalar_parameter_value(raw: &str, schema: Option<&Value>) -> Value {
             let parsed = serde_json::from_str::<Value>(raw);
             let mut kinds = Vec::new();
-            if parameter_types(schema, &mut kinds) {
+            if legacy_parameter_types(schema, &mut kinds) {
                 return parsed.unwrap_or_else(|_| Value::String(raw.into()));
             }
             let mut value = None;
@@ -2036,7 +2105,7 @@ mod tests {
                 }
                 Value::String(text) => {
                     let mut kinds = Vec::new();
-                    let unconstrained = parameter_types(Some(schema), &mut kinds);
+                    let unconstrained = legacy_parameter_types(Some(schema), &mut kinds);
                     if !unconstrained && !kinds.contains(&"string") {
                         *value = legacy_scalar_parameter_value(text, Some(schema));
                         if value.is_object() || value.is_array() {
@@ -2056,8 +2125,10 @@ mod tests {
             value
         }
 
-        // 1. Exhaustive scan_value_end & tag-parser parity across ASCII/UTF-8 whitespace,
-        //    SWAR 8-byte alignment offsets (0..17), HTML/generics `<`, and partial prefixes.
+        // 1. Exhaustive scan_value_end, find_complete_tag_end (lt_can_be_complete_tag
+        //    gate in parse_tool_candidate), and tag-parser parity across ASCII/UTF-8
+        //    whitespace, SWAR 8-byte alignment offsets (0..17), HTML/generics `<`,
+        //    and partial prefixes.
         let fragments = [
             "plain text without tags",
             "a < b && Vec<u8> && <div><span><p><pre></p></div>",
@@ -2095,8 +2166,73 @@ mod tests {
                         legacy_scan_value_end(prefix),
                         "scan_value_end mismatch on {prefix:?}"
                     );
+                    assert_eq!(
+                        find_complete_tag_end(prefix),
+                        legacy_find_complete_tag_end(prefix),
+                        "find_complete_tag_end mismatch on {prefix:?}"
+                    );
                 }
             }
+        }
+
+        // End-to-end parse_tool_candidate parity on complete and incomplete envelopes
+        // exercising `lt_can_be_complete_tag` across ASCII/UTF-8 whitespace and HTML `<`.
+        let parse_tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string"},
+                        "n": {"type": "integer"}
+                    }
+                }
+            }
+        })];
+        for (body, expected_code, expected_n) in [
+            (
+                "<function=edit><parameter=code>a < b && <p>x</p> && </foo><\u{00A0}/\u{00A0}parameter><parameter=n>7</parameter></function>",
+                "a < b && <p>x</p> && </foo>",
+                Some(7),
+            ),
+            (
+                "<function=edit><parameter=code>Vec<u8> <parameterized>x<\u{3000}parameter\u{3000}=\u{3000}n>9</function>",
+                "Vec<u8> <parameterized>x",
+                Some(9),
+            ),
+            (
+                "<function=edit><parameter=code>trailing < and </ and <p and </f</function>",
+                "trailing < and </ and <p and </f",
+                None,
+            ),
+        ] {
+            let Candidate::Complete(calls) =
+                parse_tool_candidate(body, &parse_tools, false, false).unwrap()
+            else {
+                panic!("expected complete tool call for {body:?}");
+            };
+            let args: Value = serde_json::from_str(&calls[0].1).unwrap();
+            assert_eq!(args["code"], expected_code);
+            if let Some(n) = expected_n {
+                assert_eq!(args["n"], n);
+            }
+        }
+        // Unterminated trailing prefixes must report IncompleteValue via `lt_can_be_complete_tag`.
+        for incomplete in [
+            "<function=edit><parameter=code>abc<",
+            "<function=edit><parameter=code>abc</",
+            "<function=edit><parameter=code>abc<p",
+            "<function=edit><parameter=code>abc</param",
+            "<function=edit><parameter=code>abc<\u{00A0}/",
+        ] {
+            assert!(
+                matches!(
+                    parse_tool_candidate(incomplete, &parse_tools, false, false).unwrap(),
+                    Candidate::IncompleteValue
+                ),
+                "expected IncompleteValue for {incomplete:?}"
+            );
         }
 
         // 2. Exhaustive scalar_parameter_value & parameter_value parity across tricky
@@ -2114,7 +2250,12 @@ mod tests {
             Some(json!({"type": "boolean"})),
             Some(json!({"type": "null"})),
             Some(json!({"type": "object"})),
+            Some(json!({"type": "object", "additionalProperties": false})),
+            Some(json!({"type": "object", "additionalProperties": true})),
             Some(json!({"type": "array"})),
+            Some(json!({"type": "array", "items": false})),
+            Some(json!({"type": "array", "items": true})),
+            Some(json!({"type": "array", "items": {"type": "integer"}})),
             Some(json!({"type": "custom_unknown"})),
             Some(json!({"type": []})),
             Some(json!({"type": ["string", "null"]})),
@@ -2189,6 +2330,26 @@ mod tests {
         ];
 
         for schema in &schemas {
+            // Assert `parameter_types` (derived from `declared_schema_type_mask`) matches
+            // the frozen legacy `legacy_parameter_types` oracle on every schema shape.
+            let mut got_kinds = Vec::new();
+            let got_unconstrained = parameter_types(schema.as_ref(), &mut got_kinds);
+            let mut want_kinds = Vec::new();
+            let want_unconstrained = legacy_parameter_types(schema.as_ref(), &mut want_kinds);
+            assert_eq!(
+                got_unconstrained, want_unconstrained,
+                "unconstrained mismatch for schema={schema:?}"
+            );
+            for kind in [
+                "null", "integer", "number", "boolean", "object", "array", "string",
+            ] {
+                assert_eq!(
+                    got_kinds.contains(&kind),
+                    want_kinds.contains(&kind),
+                    "type-set mismatch for kind={kind} schema={schema:?}"
+                );
+            }
+
             for &raw in &raws {
                 let s_ref = schema.as_ref();
                 let got_scalar = scalar_parameter_value(raw, s_ref);
@@ -2217,10 +2378,44 @@ mod tests {
                 );
             }
         }
+
+        // 3. Explicit differential coverage for `coerce_nested`'s early-return fast paths
+        //    (object without `properties`/`additionalProperties`, `additionalProperties: false`,
+        //    array without `prefixItems`/`items`, `items: false`, plus nested containers).
+        let early_return_schemas = [
+            json!({"type": "object"}),
+            json!({"type": "object", "additionalProperties": false}),
+            json!({"type": "object", "additionalProperties": true}),
+            json!({"type": "array"}),
+            json!({"type": "array", "items": false}),
+            json!({"type": "array", "items": true}),
+            json!({"type": "array", "prefixItems": [false, {"type": "integer"}], "items": false}),
+            json!({"type": "object", "properties": {"a": {"type": "object"}, "b": {"type": "array"}}}),
+        ];
+        let container_inputs = [
+            json!({"a": "123", "b": ["1", "true", {"c": "42"}]}),
+            json!(["1", "2", "true", {"k": "9"}]),
+            json!({"a": {"inner": "42"}, "b": ["7", "false"]}),
+        ];
+        for schema in &early_return_schemas {
+            for input in &container_inputs {
+                let mut got = input.clone();
+                let mut want = input.clone();
+                coerce_nested(&mut got, schema, 0);
+                legacy_coerce_nested(&mut want, schema, 0);
+                assert_eq!(
+                    got, want,
+                    "coerce_nested mismatch for input={input:?} schema={schema:?}"
+                );
+                assert_eq!(got.to_string(), want.to_string());
+            }
+        }
     }
 
+    /// Host-specific, non-gating CPU microbenchmark for ChatML scanning, streaming,
+    /// tool parsing, and schema coercion. Numbers vary by CPU and are not gated by CI.
     #[test]
-    #[ignore = "CPU A/B benchmark; run with --release --ignored --nocapture --test-threads=1"]
+    #[ignore = "host-specific non-gating CPU A/B benchmark; run with --release --ignored --nocapture --test-threads=1"]
     fn bench_chatml_tool_parse_and_coercion_ab() {
         use std::time::Instant;
 
