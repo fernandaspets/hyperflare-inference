@@ -720,7 +720,7 @@ impl ImageProcessor {
         let (rgb, alpha) = if decoder.has_alpha() {
             let retain_alpha = matches!(self.profile, Profile::Moonvit | Profile::PaddedGrid);
             let (rgb, alpha) = strip_rgba_to_rgb(&decoded, retain_alpha);
-            (rgb, (!alpha.is_empty()).then_some(alpha))
+            (rgb, retain_alpha.then_some(alpha))
         } else {
             (decoded, None)
         };
@@ -942,10 +942,19 @@ fn convert_png_pixels(
     source_gray: bool,
     collect_alpha: bool,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
+    if frame_len > decoded.len() {
+        return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
+            "PNG frame length exceeds decoded buffer",
+        ))));
+    }
     if bit_depth != png::BitDepth::Sixteen {
         match color_type {
             png::ColorType::Rgb => {
-                let expected_bytes = expected_pixels * 3;
+                let expected_bytes = expected_pixels.checked_mul(3).ok_or_else(|| {
+                    Error::frontend(FrontendError::ImageDecode(Failure::new(
+                        "PNG decoded extent overflow",
+                    )))
+                })?;
                 let rgb = if frame_len == expected_bytes && decoded.len() >= expected_bytes {
                     decoded.truncate(expected_bytes);
                     if decoded.capacity() > expected_bytes {
@@ -954,7 +963,14 @@ fn convert_png_pixels(
                     decoded
                 } else {
                     let valid = (frame_len / 3) * 3;
-                    decoded[..valid].to_vec()
+                    decoded
+                        .get(..valid)
+                        .ok_or_else(|| {
+                            Error::frontend(FrontendError::ImageDecode(Failure::new(
+                                "PNG frame length exceeds decoded buffer",
+                            )))
+                        })?
+                        .to_vec()
                 };
                 Ok((rgb, Vec::new()))
             }
@@ -1335,6 +1351,127 @@ mod tests {
                 assert_eq!(got.pixels.capacity(), got.pixels.len());
             }
         }
+
+        // Direct pointer-identity proof that 8-bit RGB exact-extent conversion reuses the Vec zero-copy.
+        let rgb8_buf = vec![0x5au8; px * 3];
+        let orig_ptr = rgb8_buf.as_ptr();
+        let (reused, empty_alpha) = convert_png_pixels(
+            rgb8_buf,
+            px * 3,
+            px,
+            png::ColorType::Rgb,
+            png::BitDepth::Eight,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(reused.as_ptr(), orig_ptr, "8-bit RGB path must take ownership zero-copy");
+        assert!(empty_alpha.is_empty());
+
+        // Direct bounds-guard and Indexed-refusal checks without panicking.
+        assert!(
+            convert_png_pixels(
+                vec![0u8; 6],
+                9,
+                3,
+                png::ColorType::Rgb,
+                png::BitDepth::Eight,
+                false,
+                false
+            )
+            .is_err()
+        );
+        for depth in [png::BitDepth::Eight, png::BitDepth::Sixteen] {
+            let err = convert_png_pixels(
+                vec![0u8; 8],
+                8,
+                2,
+                png::ColorType::Indexed,
+                depth,
+                false,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("PNG palette was not expanded"), "{err}");
+        }
+
+        // tRNS fixtures: 8-bit & 16-bit RGB/Grayscale with tRNS key plus Indexed palette + tRNS,
+        // exercising `drop_trns_alpha = true` (`collect_alpha = false`) on 16-bit RGB/Grayscale
+        // and palette expansion under both DeepSeek and MoonViT alpha policies.
+        let encode_trns_png = |depth: png::BitDepth,
+                               color: png::ColorType,
+                               palette: Option<&[u8]>,
+                               trns: &[u8],
+                               data: &[u8]| {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 4, 2);
+                encoder.set_depth(depth);
+                encoder.set_color(color);
+                if let Some(p) = palette {
+                    encoder.set_palette(p);
+                }
+                encoder.set_trns(trns);
+                let mut writer = encoder.write_header().unwrap();
+                writer.write_image_data(data).unwrap();
+            }
+            bytes
+        };
+
+        // 16-bit RGB with tRNS key: MoonViT must drop synthesized tRNS alpha (Pillow 16-bit parity).
+        let rgb16_data: Vec<u8> = (0..8 * 6).map(|i| ((i * 29) & 0xff) as u8).collect();
+        let rgb16_trns = encode_trns_png(
+            png::BitDepth::Sixteen,
+            png::ColorType::Rgb,
+            None,
+            &[0, 1, 0, 2, 0, 3],
+            &rgb16_data,
+        );
+        for proc_ref in [&deepseek, &moonvit] {
+            let got = proc_ref.decode_png(&rgb16_trns).unwrap();
+            assert_eq!(got.alpha, None, "16-bit RGB tRNS must not retain synthesized alpha");
+            assert_eq!(got.pixels().len(), 8 * 3);
+        }
+
+        // 16-bit Grayscale with tRNS key: source_gray clamping + dropped tRNS alpha.
+        let gray16_data: Vec<u8> = [0u16, 10, 200, 255, 256, 300, 1000, 65535]
+            .into_iter()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let gray16_trns = encode_trns_png(
+            png::BitDepth::Sixteen,
+            png::ColorType::Grayscale,
+            None,
+            &[0, 10],
+            &gray16_data,
+        );
+        let expected_gray16: Vec<u8> = [0u8, 10, 200, 255, 255, 255, 255, 255]
+            .into_iter()
+            .flat_map(|g| [g, g, g])
+            .collect();
+        for proc_ref in [&deepseek, &moonvit] {
+            let got = proc_ref.decode_png(&gray16_trns).unwrap();
+            assert_eq!(got.alpha, None, "16-bit Grayscale tRNS must not retain synthesized alpha");
+            assert_eq!(got.pixels(), expected_gray16.as_slice());
+        }
+
+        // 8-bit Indexed palette with tRNS: MoonViT retains palette alpha, DeepSeek drops it.
+        let palette = [10u8, 20, 30, 40, 50, 60];
+        let pal_indices = [0u8, 1, 0, 1, 1, 0, 1, 0];
+        let pal_trns = encode_trns_png(
+            png::BitDepth::Eight,
+            png::ColorType::Indexed,
+            Some(&palette),
+            &[0, 200],
+            &pal_indices,
+        );
+        let ds_pal = deepseek.decode_png(&pal_trns).unwrap();
+        assert_eq!(ds_pal.alpha, None);
+        assert_eq!(&ds_pal.pixels()[..6], &[10, 20, 30, 40, 50, 60]);
+        let mv_pal = moonvit.decode_png(&pal_trns).unwrap();
+        assert_eq!(mv_pal.alpha.as_deref(), Some(&[0, 200, 0, 200, 200, 0, 200, 0][..]));
+        assert_eq!(mv_pal.pixels(), ds_pal.pixels());
     }
 
     #[test]
