@@ -1515,27 +1515,10 @@ impl NativeModel {
                     let storage = options.embedding_table_storage.unwrap_or_default();
                     // Open direct-I/O handles only for containers that actually carry embedding
                     // planes rather than every weight companion in the deployment.
-                    let mut mapped_files = std::collections::BTreeMap::new();
-                    let mut direct_files = Vec::new();
-                    for (index, _) in &mut engram {
-                        for table in &mut index.tables {
-                            for plane in table.planes.iter_mut() {
-                                for segment in &mut plane.segments {
-                                    let target = match mapped_files.entry(segment.file) {
-                                        std::collections::btree_map::Entry::Occupied(entry) => {
-                                            *entry.get()
-                                        }
-                                        std::collections::btree_map::Entry::Vacant(slot) => {
-                                            let next = direct_files.len();
-                                            direct_files.push(files.direct_file(segment.file)?);
-                                            *slot.insert(next)
-                                        }
-                                    };
-                                    segment.file = target;
-                                }
-                            }
-                        }
-                    }
+                    let direct_files = crate::engram::compact_file_indices(
+                        engram.iter_mut().map(|(index, _)| index),
+                        |file_idx| files.direct_file(file_idx),
+                    )?;
                     let has_prefetch_mailbox = engram
                         .iter()
                         .flat_map(|(index, _)| &index.tables)

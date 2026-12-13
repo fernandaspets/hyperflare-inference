@@ -55,6 +55,7 @@ pub(crate) struct Stats {
     disk_complete_ns: AtomicU64,
     prefetch_rows_loaded: AtomicU64,
     prefetch_errors: AtomicU64,
+    coalesced_wait_timeouts: AtomicU64,
 }
 
 impl Stats {
@@ -193,6 +194,12 @@ impl Stats {
                 "Disk errors ignored by advisory warming; real gathers still report storage failures.",
                 (|s: &Self| &s.prefetch_errors) as Field,
             ),
+            (
+                "coalesced_wait_timeouts_total",
+                "counter",
+                "Coalesced shared-cache misses whose sibling wait timed out and fell back to an independent disk read.",
+                (|s: &Self| &s.coalesced_wait_timeouts) as Field,
+            ),
         ] {
             let total = stores.clone().fold(0u64, |acc, stats| {
                 acc.saturating_add(field(stats).load(Ordering::Relaxed))
@@ -210,6 +217,42 @@ pub enum Storage {
     #[default]
     Disk,
     Ram,
+}
+
+/// Compacts container file indices across every delivery group's Engram planes
+/// into dense `0..N` indices, opening each unique referenced container once via
+/// `open_file`. Mapping every group that references the same container to the
+/// same compacted file ID lets subsequent `Planes` equality deduplication
+/// (`plan_group_row_cache_budgets`, `ResidentPlanes`) share one row cache and
+/// one set of resident/mapped planes across ranks.
+#[cfg_attr(not(any(feature = "runtime-core", test)), allow(dead_code))]
+pub(crate) fn compact_file_indices<'a, T, E, F>(
+    indices: impl IntoIterator<Item = &'a mut Index>,
+    mut open_file: F,
+) -> std::result::Result<Vec<T>, E>
+where
+    F: FnMut(usize) -> std::result::Result<T, E>,
+{
+    let mut mapped_files = std::collections::BTreeMap::new();
+    let mut opened = Vec::new();
+    for index in indices {
+        for table in &mut index.tables {
+            for plane in table.planes.iter_mut() {
+                for segment in &mut plane.segments {
+                    let target = match mapped_files.entry(segment.file) {
+                        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            let next = opened.len();
+                            opened.push(open_file(segment.file)?);
+                            *slot.insert(next)
+                        }
+                    };
+                    segment.file = target;
+                }
+            }
+        }
+    }
+    Ok(opened)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2134,6 +2177,7 @@ mod tests {
                 s.disk_complete_ns.store(rank * 31, Ordering::Relaxed);
                 s.prefetch_rows_loaded.store(rank * 37, Ordering::Relaxed);
                 s.prefetch_errors.store(rank * 2, Ordering::Relaxed);
+                s.coalesced_wait_timeouts.store(rank * 4, Ordering::Relaxed);
                 s
             })
             .collect();
@@ -2168,6 +2212,7 @@ mod tests {
             ),
             ("flare_engram_prefetch_rows_loaded_total", "counter", 370),
             ("flare_engram_prefetch_errors_total", "counter", 20),
+            ("flare_engram_coalesced_wait_timeouts_total", "counter", 40),
         ];
         assert_eq!(aggregated.lines().count(), expected_metrics.len() * 3);
         let mut prev_pos = 0usize;
@@ -2685,26 +2730,16 @@ mod tests {
         };
 
         // Four DP4-EP4 delivery groups referencing the same shared Engram container file #7
-        // remap through the exact `BTreeMap` file-compaction pass used by `model.rs`.
+        // remap through the production `compact_file_indices` helper called by `model.rs`.
         let mut groups: Vec<(Index, usize)> = (0..4).map(|_| (make_index(7), 128)).collect();
-        let mut mapped_files = std::collections::BTreeMap::new();
-        let mut next_id = 0usize;
-        for (index, _) in &mut groups {
-            for table in &mut index.tables {
-                for plane in table.planes.iter_mut() {
-                    for segment in &mut plane.segments {
-                        let target = *mapped_files.entry(segment.file).or_insert_with(|| {
-                            let id = next_id;
-                            next_id += 1;
-                            id
-                        });
-                        segment.file = target;
-                    }
-                }
-            }
-        }
-        // All four ranks' remapped `Planes` must be byte-identical so deduplication engages.
-        assert_eq!(next_id, 1);
+        let opened = compact_file_indices(
+            groups.iter_mut().map(|(index, _)| index),
+            |orig_file| Ok::<usize, std::convert::Infallible>(orig_file),
+        )
+        .unwrap();
+        // All four ranks' remapped `Planes` must be byte-identical so deduplication engages,
+        // and container #7 must be opened exactly once.
+        assert_eq!(opened, vec![7]);
         for rank in 1..4 {
             assert_eq!(groups[rank].0.tables[0].planes, groups[0].0.tables[0].planes);
         }
