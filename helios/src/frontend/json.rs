@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 #[cfg(test)]
@@ -12,21 +13,16 @@ use minijinja::value::{Kwargs, ViaDeserialize};
 use minijinja::{Error, ErrorKind, Value};
 use serde_json::Value as Json;
 
-struct Formatting {
-    ascii: bool,
-    indent: Option<String>,
-    item_separator: String,
-    key_separator: String,
-    sort_keys: bool,
+pub(super) struct Formatting<'a> {
+    pub(super) ascii: bool,
+    pub(super) indent: Option<Cow<'a, str>>,
+    pub(super) item_separator: &'a str,
+    pub(super) key_separator: &'a str,
+    pub(super) sort_keys: bool,
 }
 
-pub(super) fn format_json(
-    value: &Json,
-    kwargs: &serde_json::Map<String, Json>,
-) -> Result<String, String> {
-    format_json_hinted(value, kwargs, &[]).map(|(text, _)| text)
-}
-
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn format_json_hinted(
     value: &Json,
     kwargs: &serde_json::Map<String, Json>,
@@ -34,8 +30,8 @@ pub(super) fn format_json_hinted(
 ) -> Result<(String, Vec<usize>), String> {
     let indent = match kwargs.get("indent") {
         None | Some(Json::Null) => None,
-        Some(Json::String(s)) => Some(s.clone()),
-        Some(v) => Some(
+        Some(Json::String(s)) => Some(Cow::Borrowed(s.as_str())),
+        Some(v) => Some(Cow::Owned(
             " ".repeat(
                 usize::try_from(
                     v.as_i64()
@@ -44,16 +40,13 @@ pub(super) fn format_json_hinted(
                 )
                 .map_err(|_| "indent is too large")?,
             ),
-        ),
+        )),
     };
     let (item_separator, key_separator) = match kwargs.get("separators") {
-        None => (
-            if indent.is_some() { "," } else { ", " }.into(),
-            ": ".into(),
-        ),
+        None => (if indent.is_some() { "," } else { ", " }, ": "),
         Some(Json::Array(v)) if v.len() == 2 => (
-            v[0].as_str().ok_or("invalid separators")?.into(),
-            v[1].as_str().ok_or("invalid separators")?.into(),
+            v[0].as_str().ok_or("invalid separators")?,
+            v[1].as_str().ok_or("invalid separators")?,
         ),
         _ => return Err("invalid separators".into()),
     };
@@ -118,9 +111,9 @@ pub(super) fn tojson(
     };
     let formatting = Formatting {
         ascii: kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false),
-        indent,
-        item_separator,
-        key_separator,
+        indent: indent.map(Cow::Owned),
+        item_separator: item_separator.as_str(),
+        key_separator: key_separator.as_str(),
         sort_keys: kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false),
     };
     kwargs.assert_all_used()?;
@@ -129,8 +122,115 @@ pub(super) fn tojson(
     Ok(output)
 }
 
-impl Formatting {
-    fn newline(&self, depth: usize, output: &mut String) {
+/// Appends a JSON-quoted string directly to `output` without allocating a
+/// temporary `serde_json::to_string` buffer.
+pub(super) fn write_json_string(value: &str, ascii: bool, output: &mut String) {
+    output.push('"');
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    if !ascii {
+        for (i, &b) in bytes.iter().enumerate() {
+            let esc = match b {
+                b'"' => Some("\\\""),
+                b'\\' => Some("\\\\"),
+                0x08 => Some("\\b"),
+                0x0c => Some("\\f"),
+                b'\n' => Some("\\n"),
+                b'\r' => Some("\\r"),
+                b'\t' => Some("\\t"),
+                0x00..=0x1f => None,
+                _ => continue,
+            };
+            if start < i {
+                output.push_str(&value[start..i]);
+            }
+            if let Some(s) = esc {
+                output.push_str(s);
+            } else {
+                let _ = write!(output, "\\u{b:04x}");
+            }
+            start = i + 1;
+        }
+        if start < bytes.len() {
+            output.push_str(&value[start..]);
+        }
+    } else {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\' {
+                i += 1;
+                continue;
+            }
+            if start < i {
+                output.push_str(&value[start..i]);
+            }
+            if b < 0x80 {
+                match b {
+                    b'"' => output.push_str("\\\""),
+                    b'\\' => output.push_str("\\\\"),
+                    0x08 => output.push_str("\\b"),
+                    0x0c => output.push_str("\\f"),
+                    b'\n' => output.push_str("\\n"),
+                    b'\r' => output.push_str("\\r"),
+                    b'\t' => output.push_str("\\t"),
+                    _ => {
+                        let _ = write!(output, "\\u{b:04x}");
+                    }
+                }
+                i += 1;
+            } else {
+                let ch = value[i..].chars().next().unwrap();
+                for unit in ch.encode_utf16(&mut [0; 2]) {
+                    let _ = write!(output, "\\u{unit:04x}");
+                }
+                i += ch.len_utf8();
+            }
+            start = i;
+        }
+        if start < bytes.len() {
+            output.push_str(&value[start..]);
+        }
+    }
+    output.push('"');
+}
+
+/// Byte length that [`write_json_string`] writes for `value`, including both
+/// surrounding quotes.
+pub(super) fn escaped_json_string_len(value: &str, ascii: bool) -> usize {
+    let mut len = 2usize; // opening and closing quotes
+    let bytes = value.as_bytes();
+    if !ascii {
+        for &b in bytes {
+            len += match b {
+                b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+                0x00..=0x1f => 6,
+                _ => 1,
+            };
+        }
+    } else {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                len += match b {
+                    b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+                    0x00..=0x1f | 0x7f => 6,
+                    _ => 1,
+                };
+                i += 1;
+            } else {
+                let ch = value[i..].chars().next().unwrap();
+                len += ch.len_utf16() * 6;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    len
+}
+
+impl Formatting<'_> {
+    pub(super) fn newline(&self, depth: usize, output: &mut String) {
         if let Some(indent) = &self.indent {
             output.push('\n');
             for _ in 0..depth {
@@ -139,24 +239,72 @@ impl Formatting {
         }
     }
 
-    fn string(&self, value: &str, output: &mut String) {
-        let quoted = serde_json::to_string(value).expect("strings serialize to JSON");
-        if !self.ascii {
-            output.push_str(&quoted);
-            return;
-        }
-        for character in quoted.chars() {
-            if character <= '\u{7e}' {
-                output.push(character);
-            } else {
-                for unit in character.encode_utf16(&mut [0; 2]) {
-                    write!(output, "\\u{unit:04x}").expect("writing to a string succeeds");
-                }
-            }
-        }
+    #[inline]
+    pub(super) fn string(&self, value: &str, output: &mut String) {
+        write_json_string(value, self.ascii, output);
     }
 
-    fn write(
+    pub(super) fn write_json_array(
+        &self,
+        values: &[Json],
+        depth: usize,
+        output: &mut String,
+        hints: &[(&str, Vec<usize>)],
+        positions: &mut Vec<usize>,
+    ) {
+        output.push('[');
+        for (index, value) in values.iter().enumerate() {
+            if index != 0 {
+                output.push_str(self.item_separator);
+            }
+            self.newline(depth + 1, output);
+            self.write(value, depth + 1, output, hints, positions);
+        }
+        if !values.is_empty() {
+            self.newline(depth, output);
+        }
+        output.push(']');
+    }
+
+    pub(super) fn write_json_object(
+        &self,
+        values: &serde_json::Map<String, Json>,
+        depth: usize,
+        output: &mut String,
+        hints: &[(&str, Vec<usize>)],
+        positions: &mut Vec<usize>,
+    ) {
+        output.push('{');
+        if self.sort_keys {
+            let mut entries: Vec<_> = values.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            for (index, (key, value)) in entries.into_iter().enumerate() {
+                if index != 0 {
+                    output.push_str(self.item_separator);
+                }
+                self.newline(depth + 1, output);
+                self.string(key, output);
+                output.push_str(self.key_separator);
+                self.write(value, depth + 1, output, hints, positions);
+            }
+        } else {
+            for (index, (key, value)) in values.iter().enumerate() {
+                if index != 0 {
+                    output.push_str(self.item_separator);
+                }
+                self.newline(depth + 1, output);
+                self.string(key, output);
+                output.push_str(self.key_separator);
+                self.write(value, depth + 1, output, hints, positions);
+            }
+        }
+        if !values.is_empty() {
+            self.newline(depth, output);
+        }
+        output.push('}');
+    }
+
+    pub(super) fn write(
         &self,
         value: &Json,
         depth: usize,
@@ -169,7 +317,7 @@ impl Formatting {
             Json::Bool(true) => output.push_str("true"),
             Json::Bool(false) => output.push_str("false"),
             Json::Number(number) if number.is_f64() => {
-                output.push_str(&python_float(number.as_f64().unwrap()))
+                write_python_float(number.as_f64().unwrap(), output)
             }
             Json::Number(number) => {
                 write!(output, "{number}").expect("writing to a string succeeds")
@@ -177,59 +325,30 @@ impl Formatting {
             Json::String(value) => {
                 let start = output.len();
                 self.string(value, output);
-                for (_, ends) in hints
-                    .iter()
-                    .filter(|(text, _)| std::ptr::eq(*text, value.as_str()))
-                {
-                    for &end in ends {
-                        let mut prefix = String::new();
-                        self.string(&value[..end], &mut prefix);
-                        positions.push(start + prefix.len() - 1);
+                if !hints.is_empty() {
+                    for (_, ends) in hints
+                        .iter()
+                        .filter(|(text, _)| std::ptr::eq(*text, value.as_str()))
+                    {
+                        for &end in ends {
+                            positions.push(
+                                start + escaped_json_string_len(&value[..end], self.ascii) - 1,
+                            );
+                        }
                     }
                 }
             }
-            Json::Array(values) => {
-                output.push('[');
-                for (index, value) in values.iter().enumerate() {
-                    if index != 0 {
-                        output.push_str(&self.item_separator);
-                    }
-                    self.newline(depth + 1, output);
-                    self.write(value, depth + 1, output, hints, positions);
-                }
-                if !values.is_empty() {
-                    self.newline(depth, output);
-                }
-                output.push(']');
-            }
-            Json::Object(values) => {
-                output.push('{');
-                let mut entries: Vec<_> = values.iter().collect();
-                if self.sort_keys {
-                    entries.sort_by(|left, right| left.0.cmp(right.0));
-                }
-                for (index, (key, value)) in entries.into_iter().enumerate() {
-                    if index != 0 {
-                        output.push_str(&self.item_separator);
-                    }
-                    self.newline(depth + 1, output);
-                    self.string(key, output);
-                    output.push_str(&self.key_separator);
-                    self.write(value, depth + 1, output, hints, positions);
-                }
-                if !values.is_empty() {
-                    self.newline(depth, output);
-                }
-                output.push('}');
-            }
+            Json::Array(values) => self.write_json_array(values, depth, output, hints, positions),
+            Json::Object(values) => self.write_json_object(values, depth, output, hints, positions),
         }
     }
 }
 
-pub(super) fn python_float(value: f64) -> String {
+pub(super) fn write_python_float(value: f64, output: &mut String) {
     let negative = value.is_sign_negative();
     if value == 0.0 {
-        return if negative { "-0.0" } else { "0.0" }.into();
+        output.push_str(if negative { "-0.0" } else { "0.0" });
+        return;
     }
     let mut buffer = ryu::Buffer::new();
     let text = buffer.format_finite(value.abs());
@@ -237,31 +356,58 @@ pub(super) fn python_float(value: f64) -> String {
         .split_once('e')
         .map_or((text, 0), |(m, e)| (m, e.parse::<i32>().unwrap()));
     let decimal = mantissa.find('.').unwrap_or(mantissa.len()) as i32;
-    let mut digits: String = mantissa.chars().filter(|&c| c != '.').collect();
-    let leading = digits.len() - digits.trim_start_matches('0').len();
-    let exponent = exponent + decimal - leading as i32 - 1;
-    digits.drain(..leading);
-    while digits.ends_with('0') {
-        digits.pop();
-    }
-    let sign = if negative { "-" } else { "" };
-    if !(-4..16).contains(&exponent) {
-        let fraction = if digits.len() > 1 {
-            format!(".{}", &digits[1..])
-        } else {
-            String::new()
-        };
-        format!("{sign}{}{fraction}e{exponent:+03}", &digits[..1])
-    } else if exponent < 0 {
-        format!("{sign}0.{}{digits}", "0".repeat((-exponent - 1) as usize))
-    } else {
-        let point = (exponent + 1) as usize;
-        if point >= digits.len() {
-            format!("{sign}{digits}{}.0", "0".repeat(point - digits.len()))
-        } else {
-            format!("{sign}{}.{}", &digits[..point], &digits[point..])
+    let mut digits = [0u8; 32];
+    let mut len = 0usize;
+    for &b in mantissa.as_bytes() {
+        if b != b'.' {
+            digits[len] = b;
+            len += 1;
         }
     }
+    let leading = digits[..len].iter().take_while(|&&b| b == b'0').count();
+    let exponent = exponent + decimal - leading as i32 - 1;
+    let mut end = len;
+    while end > leading && digits[end - 1] == b'0' {
+        end -= 1;
+    }
+    let sig = std::str::from_utf8(&digits[leading..end]).expect("ryu emits ASCII digits");
+    if negative {
+        output.push('-');
+    }
+    if !(-4..16).contains(&exponent) {
+        output.push_str(&sig[..1]);
+        if sig.len() > 1 {
+            output.push('.');
+            output.push_str(&sig[1..]);
+        }
+        let _ = write!(output, "e{exponent:+03}");
+    } else if exponent < 0 {
+        output.push_str("0.");
+        for _ in 0..(-exponent - 1) as usize {
+            output.push('0');
+        }
+        output.push_str(sig);
+    } else {
+        let point = (exponent + 1) as usize;
+        if point >= sig.len() {
+            output.push_str(sig);
+            for _ in 0..(point - sig.len()) {
+                output.push('0');
+            }
+            output.push_str(".0");
+        } else {
+            output.push_str(&sig[..point]);
+            output.push('.');
+            output.push_str(&sig[point..]);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn python_float(value: f64) -> String {
+    let mut out = String::with_capacity(24);
+    write_python_float(value, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -319,5 +465,46 @@ mod tests {
                 .unwrap(),
             "[\n  1,\n  {\n    \"x\": 2\n  }\n]"
         );
+    }
+
+    #[test]
+    fn write_json_string_and_len_match_serde_json_across_all_ascii_and_unicode() {
+        let mut all_ascii = String::new();
+        for b in 0u8..=0x7f {
+            all_ascii.push(b as char);
+        }
+        let samples = [
+            "",
+            "plain ascii 123",
+            "\"quotes\" \\slashes\\ \n\r\t\u{08}\u{0c}\u{00}\u{1f}\u{7f}",
+            &all_ascii,
+            "<é>😀 日本語 \u{7f} \"a\\b\" \u{10ffff}",
+        ];
+        for sample in samples {
+            for ascii in [false, true] {
+                let mut got = String::new();
+                write_json_string(sample, ascii, &mut got);
+                let mut expected = serde_json::to_string(sample).unwrap();
+                if ascii {
+                    let mut escaped = String::new();
+                    for ch in expected.chars() {
+                        if ch <= '\u{7e}' {
+                            escaped.push(ch);
+                        } else {
+                            for unit in ch.encode_utf16(&mut [0; 2]) {
+                                write!(escaped, "\\u{unit:04x}").unwrap();
+                            }
+                        }
+                    }
+                    expected = escaped;
+                }
+                assert_eq!(got, expected, "sample={sample:?} ascii={ascii}");
+                assert_eq!(
+                    escaped_json_string_len(sample, ascii),
+                    expected.len(),
+                    "len mismatch sample={sample:?} ascii={ascii}"
+                );
+            }
+        }
     }
 }
