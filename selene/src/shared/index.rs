@@ -130,6 +130,8 @@ pub enum Eviction<L> {
     Compacted(PrefixKey),
 }
 
+type EvictionOrderEntry = (u64, PrefixKey);
+
 pub struct Index<L> {
     page_tokens: u64,
     nodes: HashMap<PrefixKey, Node<L>>,
@@ -137,17 +139,17 @@ pub struct Index<L> {
     /// scans directly without per-bucket heap allocation or sorting.
     buckets: HashMap<[u8; 16], Vec<PrefixKey>>,
     clock: u64,
-    order: BTreeSet<(u64, PrefixKey)>,
+    order: BTreeSet<EvictionOrderEntry>,
     /// Subset of `order` containing nodes with `ready && pins == 0 && children.is_empty()`.
     ///
     /// Disjoint from `ready_unpinned_single_child`; together the two sets hold at most one
     /// `(u64, PrefixKey)` entry (32-byte payload; measured ~60–90 bytes/entry in isolated
     /// release Linux `VmRSS` runs depending on B-tree fill factor, i.e., ~6–9 MiB per 100k
     /// eligible nodes) per ready, unpinned node with at most one child.
-    ready_unpinned_leaves: BTreeSet<(u64, PrefixKey)>,
+    ready_unpinned_leaves: BTreeSet<EvictionOrderEntry>,
     /// Subset of `order` containing nodes with `ready && pins == 0 && children.len() == 1`
     /// (the only non-leaf nodes `has_row_below` can ever compact when `need_row == true`).
-    ready_unpinned_single_child: BTreeSet<(u64, PrefixKey)>,
+    ready_unpinned_single_child: BTreeSet<EvictionOrderEntry>,
     pub max_age: Duration,
     swept: Option<Instant>,
     notices: Option<NodeNotices>,
@@ -2208,13 +2210,11 @@ mod tests {
     }
 
     #[test]
-    fn eviction_index_entry_size_and_capacity_at_100k_entries() {
+    fn eviction_index_entry_size_and_100k_population() {
         const COUNT: usize = 100_000;
-        let payload_bytes = COUNT * std::mem::size_of::<(u64, PrefixKey)>();
-        assert_eq!(std::mem::size_of::<(u64, PrefixKey)>(), 32);
-        assert_eq!(payload_bytes, 3_200_000);
+        assert_eq!(std::mem::size_of::<EvictionOrderEntry>(), 32);
 
-        let mut set: BTreeSet<(u64, PrefixKey)> = BTreeSet::new();
+        let mut set: BTreeSet<EvictionOrderEntry> = BTreeSet::new();
         for i in 0..COUNT as u64 {
             let mut digest = [0u8; 16];
             digest[..8].copy_from_slice(&i.to_le_bytes());
@@ -2233,11 +2233,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "measures process-wide Linux VmRSS; run isolated with --release -- --ignored --test-threads=1 --nocapture"]
+    #[ignore = "measures process-wide Linux VmRSS; run isolated with --release -- shared::index::tests::eviction_index_isolated_linux_rss_at_100k_entries --exact --ignored --test-threads=1 --nocapture"]
     fn eviction_index_isolated_linux_rss_at_100k_entries() {
         const COUNT: usize = 100_000;
-        let payload_bytes = COUNT * std::mem::size_of::<(u64, PrefixKey)>();
-        assert_eq!(std::mem::size_of::<(u64, PrefixKey)>(), 32);
+        let payload_bytes = COUNT * std::mem::size_of::<EvictionOrderEntry>();
+        assert_eq!(std::mem::size_of::<EvictionOrderEntry>(), 32);
 
         let read_rss_bytes = || -> usize {
             let status = std::fs::read_to_string("/proc/self/status")
@@ -2258,7 +2258,7 @@ mod tests {
         };
 
         let before = read_rss_bytes();
-        let mut set: BTreeSet<(u64, PrefixKey)> = BTreeSet::new();
+        let mut set: BTreeSet<EvictionOrderEntry> = BTreeSet::new();
         for i in 0..COUNT as u64 {
             let mut digest = [0u8; 16];
             digest[..8].copy_from_slice(&i.to_le_bytes());
