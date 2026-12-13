@@ -9,7 +9,7 @@
 
 use super::codec::{
     Checksum, Encoding, MATRIX_BYTES, MATRIX_ELEMS, PAGE_SCALE_TMP, Plan, byte_shuffle_decode,
-    crc32_chunks_par, crc32_par, page_split_decode, unpack_restore_f32_128,
+    crc32_chunks_par, page_split_decode, unpack_restore_f32_128,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -574,7 +574,9 @@ impl GpuPlan {
                 }
             }
 
-            // 2. Reconstruct 128x128 float32 matrices via existing SIMD/scalar CPU inverse predictor.
+            // 2. Reconstruct 128x128 float32 matrices via existing SIMD/scalar CPU inverse predictor,
+            //    computing per-matrix CRC-32 hashers while each 64 KiB matrix is hot in L1/L2 cache.
+            let mut mat_crcs: Vec<crc32fast::Hasher> = Vec::new();
             if self.num_mats > 0 {
                 let widths = &ans_buf[..self.num_mats * MATRIX_ELEMS];
                 let low_all = &pkt[hdr.low_offset..hdr.low_offset + hdr.low_bytes];
@@ -590,25 +592,33 @@ impl GpuPlan {
                         cursor = off + MATRIX_BYTES;
                         rest = after;
                     }
-                    p.install(|| {
-                        mat_slices.into_par_iter().try_for_each(|(m, mat_dst)| {
-                            let mat_lanes = [
-                                hdr.lane_u32s[m * 4],
-                                hdr.lane_u32s[m * 4 + 1],
-                                hdr.lane_u32s[m * 4 + 2],
-                                hdr.lane_u32s[m * 4 + 3],
-                            ];
-                            let lb: usize = mat_lanes.iter().map(|&w| usize::from(w) * 4).sum();
-                            let lstart = hdr.lane_offs[m * 4] as usize;
-                            unpack_restore_f32_128(
-                                mat_dst,
-                                &widths[m * MATRIX_ELEMS..(m + 1) * MATRIX_ELEMS],
-                                &low_all[lstart..lstart + lb],
-                                &mat_lanes,
-                            )
-                        })
+                    mat_crcs = p.install(|| {
+                        mat_slices
+                            .into_par_iter()
+                            .map(|(m, mat_dst)| -> Result<crc32fast::Hasher> {
+                                let mat_lanes = [
+                                    hdr.lane_u32s[m * 4],
+                                    hdr.lane_u32s[m * 4 + 1],
+                                    hdr.lane_u32s[m * 4 + 2],
+                                    hdr.lane_u32s[m * 4 + 3],
+                                ];
+                                let lb: usize =
+                                    mat_lanes.iter().map(|&w| usize::from(w) * 4).sum();
+                                let lstart = hdr.lane_offs[m * 4] as usize;
+                                unpack_restore_f32_128(
+                                    mat_dst,
+                                    &widths[m * MATRIX_ELEMS..(m + 1) * MATRIX_ELEMS],
+                                    &low_all[lstart..lstart + lb],
+                                    &mat_lanes,
+                                )?;
+                                let mut h = crc32fast::Hasher::new();
+                                h.update(mat_dst);
+                                Ok(h)
+                            })
+                            .collect::<Result<Vec<_>>>()
                     })?;
                 } else {
+                    mat_crcs.reserve(self.num_mats);
                     for (m, &mat_off) in self.matrix_offsets.iter().enumerate() {
                         let off = mat_off as usize;
                         let mat_lanes = [
@@ -619,72 +629,196 @@ impl GpuPlan {
                         ];
                         let lb: usize = mat_lanes.iter().map(|&w| usize::from(w) * 4).sum();
                         let lstart = hdr.lane_offs[m * 4] as usize;
+                        let mat_dst = &mut out[off..off + MATRIX_BYTES];
                         unpack_restore_f32_128(
-                            &mut out[off..off + MATRIX_BYTES],
+                            mat_dst,
                             &widths[m * MATRIX_ELEMS..(m + 1) * MATRIX_ELEMS],
                             &low_all[lstart..lstart + lb],
                             &mat_lanes,
                         )?;
+                        let mut h = crc32fast::Hasher::new();
+                        h.update(mat_dst);
+                        mat_crcs.push(h);
                     }
                 }
             }
 
-            // 3. Uncoalesce & invert non-matrix transforms (parallelized across transforms when `pool` is provided).
-            if !self.transforms.is_empty() {
-                if scratch.trans_buf.len() < self.original_bytes {
-                    scratch.trans_buf.resize(self.original_bytes, 0);
-                }
-                let trans_buf = &mut scratch.trans_buf[..self.original_bytes];
-                for c in &self.coalesce {
-                    trans_buf[c.trans_offset..c.trans_offset + c.length]
-                        .copy_from_slice(&ans_buf[c.ans_offset..c.ans_offset + c.length]);
-                }
-                let apply_op = |op: &TransformOp, dst: &mut [u8], tmp: &mut [u8; PAGE_SCALE_TMP]| -> Result<()> {
-                    let src = &trans_buf[op.offset..op.offset + op.length];
-                    match op.encoding {
-                        Encoding::Bytes => {
-                            dst.copy_from_slice(src);
-                            Ok(())
-                        }
-                        Encoding::Bfloat16 => {
-                            byte_shuffle_decode(dst, src, 2);
-                            Ok(())
-                        }
-                        enc => {
-                            let spec = enc.page_spec().unwrap();
-                            page_split_decode(dst, src, spec.kind, tmp)
-                        }
-                    }
-                };
-                if let Some(p) =
-                    pool.filter(|p| p.current_num_threads() > 1 && self.transforms.len() > 1)
-                {
-                    let mut op_slices: Vec<(&TransformOp, &mut [u8])> =
-                        Vec::with_capacity(self.transforms.len());
-                    let mut cursor = 0usize;
-                    let mut rest = &mut *out;
-                    for op in &self.transforms {
-                        let (_, tail) = rest.split_at_mut(op.offset - cursor);
-                        let (dst, after) = tail.split_at_mut(op.length);
-                        op_slices.push((op, dst));
-                        cursor = op.offset + op.length;
-                        rest = after;
-                    }
-                    p.install(|| {
-                        op_slices.into_par_iter().try_for_each_init(
-                            || [0u8; PAGE_SCALE_TMP],
-                            |tmp, (op, dst)| apply_op(op, dst, tmp),
-                        )
-                    })?;
+            // 3. Uncoalesce & invert non-matrix transforms while fusing L1-hot CRC-32 verification
+            //    so `out` does not require a separate trailing multi-MB `crc32_par` memory pass.
+            let computed_original_crc = if self.num_mats == 0 {
+                if self.transforms.is_empty() {
+                    crc32fast::Hasher::new().finalize()
                 } else {
-                    let mut tmp = [0u8; PAGE_SCALE_TMP];
-                    for op in &self.transforms {
-                        apply_op(op, &mut out[op.offset..op.offset + op.length], &mut tmp)?;
+                    if scratch.trans_buf.len() < self.original_bytes {
+                        scratch.trans_buf.resize(self.original_bytes, 0);
+                    }
+                    let trans_buf = &mut scratch.trans_buf[..self.original_bytes];
+                    for c in &self.coalesce {
+                        trans_buf[c.trans_offset..c.trans_offset + c.length]
+                            .copy_from_slice(&ans_buf[c.ans_offset..c.ans_offset + c.length]);
+                    }
+                    let apply_op =
+                        |op: &TransformOp, dst: &mut [u8], tmp: &mut [u8; PAGE_SCALE_TMP]| -> Result<()> {
+                            let src = &trans_buf[op.offset..op.offset + op.length];
+                            match op.encoding {
+                                Encoding::Bytes => {
+                                    dst.copy_from_slice(src);
+                                    Ok(())
+                                }
+                                Encoding::Bfloat16 => {
+                                    byte_shuffle_decode(dst, src, 2);
+                                    Ok(())
+                                }
+                                enc => {
+                                    let spec = enc.page_spec().unwrap();
+                                    page_split_decode(dst, src, spec.kind, tmp)
+                                }
+                            }
+                        };
+                    if let Some(p) =
+                        pool.filter(|p| p.current_num_threads() > 1 && self.transforms.len() > 1)
+                    {
+                        let mut op_slices: Vec<(&TransformOp, &mut [u8])> =
+                            Vec::with_capacity(self.transforms.len());
+                        let mut cursor = 0usize;
+                        let mut rest = &mut *out;
+                        for op in &self.transforms {
+                            let (_, tail) = rest.split_at_mut(op.offset - cursor);
+                            let (dst, after) = tail.split_at_mut(op.length);
+                            op_slices.push((op, dst));
+                            cursor = op.offset + op.length;
+                            rest = after;
+                        }
+                        debug_assert_eq!(cursor, self.original_bytes);
+                        p.install(|| {
+                            op_slices
+                                .into_par_iter()
+                                .try_fold(
+                                    || ([0u8; PAGE_SCALE_TMP], crc32fast::Hasher::new()),
+                                    |(mut tmp, mut h), (op, dst)| -> Result<_> {
+                                        apply_op(op, dst, &mut tmp)?;
+                                        h.update(dst);
+                                        Ok((tmp, h))
+                                    },
+                                )
+                                .map(|res| res.map(|(_, h)| h))
+                                .try_reduce(crc32fast::Hasher::new, |mut a, b| {
+                                    a.combine(&b);
+                                    Ok(a)
+                                })
+                        })?
+                        .finalize()
+                    } else {
+                        let mut tmp = [0u8; PAGE_SCALE_TMP];
+                        let mut orig_h = crc32fast::Hasher::new();
+                        for op in &self.transforms {
+                            let dst = &mut out[op.offset..op.offset + op.length];
+                            apply_op(op, dst, &mut tmp)?;
+                            orig_h.update(dst);
+                        }
+                        orig_h.finalize()
                     }
                 }
-            }
+            } else {
+                let mut trans_crcs: Vec<crc32fast::Hasher> = Vec::new();
+                if !self.transforms.is_empty() {
+                    if scratch.trans_buf.len() < self.original_bytes {
+                        scratch.trans_buf.resize(self.original_bytes, 0);
+                    }
+                    let trans_buf = &mut scratch.trans_buf[..self.original_bytes];
+                    for c in &self.coalesce {
+                        trans_buf[c.trans_offset..c.trans_offset + c.length]
+                            .copy_from_slice(&ans_buf[c.ans_offset..c.ans_offset + c.length]);
+                    }
+                    let apply_op =
+                        |op: &TransformOp, dst: &mut [u8], tmp: &mut [u8; PAGE_SCALE_TMP]| -> Result<()> {
+                            let src = &trans_buf[op.offset..op.offset + op.length];
+                            match op.encoding {
+                                Encoding::Bytes => {
+                                    dst.copy_from_slice(src);
+                                    Ok(())
+                                }
+                                Encoding::Bfloat16 => {
+                                    byte_shuffle_decode(dst, src, 2);
+                                    Ok(())
+                                }
+                                enc => {
+                                    let spec = enc.page_spec().unwrap();
+                                    page_split_decode(dst, src, spec.kind, tmp)
+                                }
+                            }
+                        };
+                    if let Some(p) =
+                        pool.filter(|p| p.current_num_threads() > 1 && self.transforms.len() > 1)
+                    {
+                        let mut op_slices: Vec<(&TransformOp, &mut [u8])> =
+                            Vec::with_capacity(self.transforms.len());
+                        let mut cursor = 0usize;
+                        let mut rest = &mut *out;
+                        for op in &self.transforms {
+                            let (_, tail) = rest.split_at_mut(op.offset - cursor);
+                            let (dst, after) = tail.split_at_mut(op.length);
+                            op_slices.push((op, dst));
+                            cursor = op.offset + op.length;
+                            rest = after;
+                        }
+                        trans_crcs = p.install(|| {
+                            op_slices
+                                .into_par_iter()
+                                .map_init(
+                                    || [0u8; PAGE_SCALE_TMP],
+                                    |tmp, (op, dst)| -> Result<crc32fast::Hasher> {
+                                        apply_op(op, dst, tmp)?;
+                                        let mut h = crc32fast::Hasher::new();
+                                        h.update(dst);
+                                        Ok(h)
+                                    },
+                                )
+                                .collect::<Result<Vec<_>>>()
+                        })?;
+                    } else {
+                        let mut tmp = [0u8; PAGE_SCALE_TMP];
+                        trans_crcs.reserve(self.transforms.len());
+                        for op in &self.transforms {
+                            let dst = &mut out[op.offset..op.offset + op.length];
+                            apply_op(op, dst, &mut tmp)?;
+                            let mut h = crc32fast::Hasher::new();
+                            h.update(dst);
+                            trans_crcs.push(h);
+                        }
+                    }
+                }
+                // Merge sorted `matrix_offsets` and `transforms` CRC hashers in ascending byte
+                // order; together they form an exact contiguous partition of `0..original_bytes`.
+                let mut combined = crc32fast::Hasher::new();
+                let (mut mi, mut ti, mut cursor) = (0usize, 0usize, 0usize);
+                while mi < self.matrix_offsets.len() || ti < self.transforms.len() {
+                    let take_mat = match (
+                        self.matrix_offsets.get(mi).map(|&o| o as usize),
+                        self.transforms.get(ti).map(|op| op.offset),
+                    ) {
+                        (Some(mo), Some(to)) => mo < to,
+                        (Some(_), None) => true,
+                        (None, Some(_)) => false,
+                        (None, None) => break,
+                    };
+                    if take_mat {
+                        debug_assert_eq!(self.matrix_offsets[mi] as usize, cursor);
+                        combined.combine(&mat_crcs[mi]);
+                        cursor += MATRIX_BYTES;
+                        mi += 1;
+                    } else {
+                        debug_assert_eq!(self.transforms[ti].offset, cursor);
+                        combined.combine(&trans_crcs[ti]);
+                        cursor += self.transforms[ti].length;
+                        ti += 1;
+                    }
+                }
+                debug_assert_eq!(cursor, self.original_bytes);
+                combined.finalize()
+            };
 
-            if crc32_par(out, pool) != original_crc {
+            if computed_original_crc != original_crc {
                 return Err(Error::new(ErrorKind::InvalidData, Checksum::Original));
             }
             Ok(())
@@ -831,12 +965,17 @@ pub(crate) fn rans32_decode_chunk(src: &[u8], dst: &mut [u8]) -> Result<()> {
             RANS_LUT_SCRATCH.with(|lut_cell| {
                 let mut lut_ref = lut_cell.borrow_mut();
                 let lut: &mut [u32; RANS_PROB_SCALE as usize] = &mut lut_ref;
-                for s in 0..256 {
+                // Pre-bias each LUT slot with `slot - cdf[s]` in bits 20..32 so the inner loop
+                // computes `f * (x >> 12) + bias` directly without subtracting `cdf[s]` per byte.
+                for s in 0..256usize {
                     let f = freq[s];
                     if f > 0 {
                         let c = cdf[s] as usize;
-                        let entry = (s as u32) | (f << 8) | ((c as u32) << 20);
-                        lut[c..c + f as usize].fill(entry);
+                        let mut entry = (s as u32) | (f << 8);
+                        for slot_dst in &mut lut[c..c + f as usize] {
+                            *slot_dst = entry;
+                            entry += 1 << 20;
+                        }
                     }
                 }
 
@@ -847,12 +986,11 @@ pub(crate) fn rans32_decode_chunk(src: &[u8], dst: &mut [u8]) -> Result<()> {
                     lut: &[u32; RANS_PROB_SCALE as usize],
                 ) -> Result<u8> {
                     let mut x = *state;
-                    let slot = (x & 4095) as usize;
-                    let entry = lut[slot];
-                    let sym = (entry & 0xff) as u8;
+                    let entry = lut[(x & 4095) as usize];
+                    let sym = entry as u8;
                     let f = (entry >> 8) & 0xfff;
-                    let c = entry >> 20;
-                    x = f * (x >> RANS_PROB_BITS) + (slot as u32 - c);
+                    let bias = entry >> 20;
+                    x = f * (x >> RANS_PROB_BITS) + bias;
                     if x < RANS_L {
                         let Some((word, tail)) = lane.split_first_chunk::<2>() else {
                             return Err(invalid("truncated GKV1 rANS lane stream"));
@@ -864,7 +1002,103 @@ pub(crate) fn rans32_decode_chunk(src: &[u8], dst: &mut [u8]) -> Result<()> {
                     Ok(sym)
                 }
 
-                let mut iter = dst.chunks_exact_mut(RANS_LANES);
+                // Tiled 4-lane register-resident fast path: keep 4 states and 4 lane cursors in
+                // CPU registers across 32 groups (1 KiB L1-resident tile) and hoist lane length
+                // checks once per tile so refills execute branchlessly with zero bounds checks.
+                const TILE_GROUPS: usize = 32;
+                const TILE_BYTES: usize = TILE_GROUPS * RANS_LANES;
+                const TILE_MAX_REFILL: usize = TILE_GROUPS * 2;
+                const _: () = assert!(
+                    TILE_MAX_REFILL.is_power_of_two()
+                        && TILE_MAX_REFILL >= 2
+                        && RANS_LANES.is_multiple_of(4)
+                );
+
+                let mut tile_iter = dst.chunks_exact_mut(TILE_BYTES);
+                for tile in tile_iter.by_ref() {
+                    for g4 in 0..(RANS_LANES / 4) {
+                        let l0 = g4 * 4;
+                        let lane0 = lanes[l0];
+                        let lane1 = lanes[l0 + 1];
+                        let lane2 = lanes[l0 + 2];
+                        let lane3 = lanes[l0 + 3];
+                        if lane0.len() >= TILE_MAX_REFILL
+                            && lane1.len() >= TILE_MAX_REFILL
+                            && lane2.len() >= TILE_MAX_REFILL
+                            && lane3.len() >= TILE_MAX_REFILL
+                        {
+                            let b0: &[u8; TILE_MAX_REFILL] =
+                                lane0[..TILE_MAX_REFILL].try_into().unwrap();
+                            let b1: &[u8; TILE_MAX_REFILL] =
+                                lane1[..TILE_MAX_REFILL].try_into().unwrap();
+                            let b2: &[u8; TILE_MAX_REFILL] =
+                                lane2[..TILE_MAX_REFILL].try_into().unwrap();
+                            let b3: &[u8; TILE_MAX_REFILL] =
+                                lane3[..TILE_MAX_REFILL].try_into().unwrap();
+                            let mut s0 = states[l0];
+                            let mut s1 = states[l0 + 1];
+                            let mut s2 = states[l0 + 2];
+                            let mut s3 = states[l0 + 3];
+                            let (mut i0, mut i1, mut i2, mut i3) = (0usize, 0usize, 0usize, 0usize);
+                            for group in tile.chunks_exact_mut(RANS_LANES) {
+                                let e0 = lut[(s0 & 4095) as usize];
+                                let e1 = lut[(s1 & 4095) as usize];
+                                let e2 = lut[(s2 & 4095) as usize];
+                                let e3 = lut[(s3 & 4095) as usize];
+
+                                s0 = ((e0 >> 8) & 0xfff) * (s0 >> RANS_PROB_BITS) + (e0 >> 20);
+                                s1 = ((e1 >> 8) & 0xfff) * (s1 >> RANS_PROB_BITS) + (e1 >> 20);
+                                s2 = ((e2 >> 8) & 0xfff) * (s2 >> RANS_PROB_BITS) + (e2 >> 20);
+                                s3 = ((e3 >> 8) & 0xfff) * (s3 >> RANS_PROB_BITS) + (e3 >> 20);
+
+                                let n0 = s0 < RANS_L;
+                                let p0 = i0 & (TILE_MAX_REFILL - 2);
+                                let w0 = u32::from(u16::from_le_bytes([b0[p0], b0[p0 | 1]]));
+                                s0 = if n0 { (s0 << 16) | w0 } else { s0 };
+                                i0 += usize::from(n0) * 2;
+
+                                let n1 = s1 < RANS_L;
+                                let p1 = i1 & (TILE_MAX_REFILL - 2);
+                                let w1 = u32::from(u16::from_le_bytes([b1[p1], b1[p1 | 1]]));
+                                s1 = if n1 { (s1 << 16) | w1 } else { s1 };
+                                i1 += usize::from(n1) * 2;
+
+                                let n2 = s2 < RANS_L;
+                                let p2 = i2 & (TILE_MAX_REFILL - 2);
+                                let w2 = u32::from(u16::from_le_bytes([b2[p2], b2[p2 | 1]]));
+                                s2 = if n2 { (s2 << 16) | w2 } else { s2 };
+                                i2 += usize::from(n2) * 2;
+
+                                let n3 = s3 < RANS_L;
+                                let p3 = i3 & (TILE_MAX_REFILL - 2);
+                                let w3 = u32::from(u16::from_le_bytes([b3[p3], b3[p3 | 1]]));
+                                s3 = if n3 { (s3 << 16) | w3 } else { s3 };
+                                i3 += usize::from(n3) * 2;
+
+                                let dst4 = &mut group[l0..l0 + 4];
+                                dst4[0] = e0 as u8;
+                                dst4[1] = e1 as u8;
+                                dst4[2] = e2 as u8;
+                                dst4[3] = e3 as u8;
+                            }
+                            states[l0] = s0;
+                            states[l0 + 1] = s1;
+                            states[l0 + 2] = s2;
+                            states[l0 + 3] = s3;
+                            lanes[l0] = &lane0[i0..];
+                            lanes[l0 + 1] = &lane1[i1..];
+                            lanes[l0 + 2] = &lane2[i2..];
+                            lanes[l0 + 3] = &lane3[i3..];
+                        } else {
+                            for group in tile.chunks_exact_mut(RANS_LANES) {
+                                for l in l0..l0 + 4 {
+                                    group[l] = step_lane(&mut states[l], &mut lanes[l], lut)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut iter = tile_iter.into_remainder().chunks_exact_mut(RANS_LANES);
                 for group in iter.by_ref() {
                     for l in 0..RANS_LANES {
                         group[l] = step_lane(&mut states[l], &mut lanes[l], lut)?;
@@ -889,7 +1123,7 @@ pub(crate) fn rans32_decode_chunk(src: &[u8], dst: &mut [u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::codec::Field;
+    use crate::shared::codec::{Field, crc32_par};
 
     #[test]
     fn gpu_plan_builds_coalesced_chunks_for_all_encodings() {
@@ -1119,5 +1353,548 @@ mod tests {
         assert_eq!(split.chunk_pkt_offs, expected.chunk_pkt_offs);
         assert_eq!(split.chunk_words, expected.chunk_words);
         assert_eq!(split.low_offset, expected.low_offset);
+    }
+
+    /// Reference 32-way interleaved 12-bit rANS encoder matching `rans32_decode_chunk`
+    /// bit-for-bit (supports both sparse mode 2 and dense mode 3 tables).
+    fn encode_rans32_chunk_for_test(data: &[u8]) -> Vec<u8> {
+        let mut counts = [0u64; 256];
+        for &b in data {
+            counts[usize::from(b)] += 1;
+        }
+        let mut active_syms = Vec::new();
+        for (s, &c) in counts.iter().enumerate() {
+            if c > 0 {
+                active_syms.push(s);
+            }
+        }
+        assert!(active_syms.len() >= 2, "test encoder requires >= 2 distinct symbols");
+
+        // Scale counts to sum exactly to RANS_PROB_SCALE (4096), every active symbol >= 1.
+        let total = data.len() as u64;
+        let mut freq = [0u32; 256];
+        let mut sum = 0u32;
+        for &s in &active_syms {
+            let f = ((counts[s] * u64::from(RANS_PROB_SCALE) + total / 2) / total).max(1) as u32;
+            freq[s] = f;
+            sum += f;
+        }
+        while sum != RANS_PROB_SCALE {
+            if sum < RANS_PROB_SCALE {
+                let best = *active_syms.iter().max_by_key(|&&s| counts[s]).unwrap();
+                freq[best] += 1;
+                sum += 1;
+            } else {
+                let best = *active_syms
+                    .iter()
+                    .filter(|&&s| freq[s] > 1)
+                    .max_by_key(|&&s| freq[s])
+                    .unwrap();
+                freq[best] -= 1;
+                sum -= 1;
+            }
+        }
+        let mut cdf = [0u32; 256];
+        let mut acc = 0u32;
+        for s in 0..256 {
+            cdf[s] = acc;
+            acc += freq[s];
+        }
+        assert_eq!(acc, RANS_PROB_SCALE);
+
+        // Encode symbols in reverse order per lane.
+        let mut states = [RANS_L; RANS_LANES];
+        let mut lane_words: [Vec<u16>; RANS_LANES] = std::array::from_fn(|_| Vec::new());
+        for (idx, &sym) in data.iter().enumerate().rev() {
+            let l = idx % RANS_LANES;
+            let s = usize::from(sym);
+            let f = freq[s];
+            let c = cdf[s];
+            let mut x = states[l];
+            let max_x = ((RANS_L >> RANS_PROB_BITS) << 16) * f;
+            while x >= max_x {
+                lane_words[l].push((x & 0xffff) as u16);
+                x >>= 16;
+            }
+            states[l] = ((x / f) << RANS_PROB_BITS) + (x % f) + c;
+        }
+
+        let mut out = Vec::new();
+        let k = active_syms.len();
+        if k <= 150 {
+            // Mode 2: sparse table.
+            out.push(2u8);
+            out.push((k - 1) as u8);
+            for &s in &active_syms {
+                out.push(s as u8);
+            }
+            let fbytes = (k * 12).div_ceil(8);
+            let mut fp = vec![0u8; fbytes];
+            for (i, &s) in active_syms.iter().enumerate() {
+                let f = freq[s];
+                let bi = (i >> 1) * 3;
+                if (i & 1) == 0 {
+                    fp[bi] = (f & 0xff) as u8;
+                    fp[bi + 1] |= ((f >> 8) & 0x0f) as u8;
+                } else {
+                    fp[bi + 1] |= ((f & 0x0f) << 4) as u8;
+                    fp[bi + 2] = (f >> 4) as u8;
+                }
+            }
+            out.extend_from_slice(&fp);
+        } else {
+            // Mode 3: dense 256-entry 12-bit table.
+            out.push(3u8);
+            let mut fp = vec![0u8; 384];
+            for s in (0..256).step_by(2) {
+                let bi = (s >> 1) * 3;
+                let a = freq[s];
+                let b = freq[s + 1];
+                fp[bi] = (a & 0xff) as u8;
+                fp[bi + 1] = (((a >> 8) & 0x0f) | ((b & 0x0f) << 4)) as u8;
+                fp[bi + 2] = (b >> 4) as u8;
+            }
+            out.extend_from_slice(&fp);
+        }
+        for &st in &states {
+            out.extend_from_slice(&st.to_le_bytes());
+        }
+        for words in &lane_words {
+            out.extend_from_slice(&(words.len() as u16).to_le_bytes());
+        }
+        for words in &lane_words {
+            for &w in words.iter().rev() {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn build_gkv1_page_packet_for_test(gplan: &GpuPlan, raw: &[u8]) -> (Vec<u8>, u32, u32) {
+        assert_eq!(gplan.num_mats(), 0);
+        // Forward-transform raw -> trans_buf -> ans_buf, then encode each chunk with rANS32.
+        let mut trans_buf = vec![0u8; gplan.original_bytes()];
+        let mut tmp = vec![0u8; PAGE_SCALE_TMP];
+        for op in gplan.transforms() {
+            let src = &raw[op.offset..op.offset + op.length];
+            let dst = &mut trans_buf[op.offset..op.offset + op.length];
+            match op.encoding {
+                Encoding::Bytes => dst.copy_from_slice(src),
+                Encoding::Bfloat16 => {
+                    // 2-byte forward byte shuffle matching kv_byte_shuffle decode.
+                    let half = src.len() / 2;
+                    for i in 0..half {
+                        dst[i] = src[i * 2];
+                        dst[half + i] = src[i * 2 + 1];
+                    }
+                }
+                enc => {
+                    let spec = enc.page_spec().unwrap();
+                    let nval = spec.rows * spec.cols;
+                    let ns = spec.block - nval;
+                    let nblocks = op.length / spec.block;
+                    for b in 0..nblocks {
+                        let bs = &src[b * spec.block..(b + 1) * spec.block];
+                        let bd = &mut dst[b * spec.block..(b + 1) * spec.block];
+                        if spec.planar == 0 {
+                            for r in 0..spec.rows {
+                                bd[r * spec.cols..(r + 1) * spec.cols]
+                                    .copy_from_slice(&bs[r * spec.stride..r * spec.stride + spec.cols]);
+                                if ns > 0 {
+                                    let row_s = ns / spec.rows;
+                                    bd[nval + r * row_s..nval + (r + 1) * row_s].copy_from_slice(
+                                        &bs[r * spec.stride + spec.cols..(r + 1) * spec.stride],
+                                    );
+                                }
+                            }
+                        } else {
+                            // Planar (Index132): values first, then scale_w-byte shuffled scales.
+                            bd[..nval].copy_from_slice(&bs[..nval]);
+                            let sw = spec.scale_w as usize;
+                            let lane_len = ns / sw;
+                            for i in 0..lane_len {
+                                for l in 0..sw {
+                                    bd[nval + l * lane_len + i] = bs[nval + i * sw + l];
+                                }
+                            }
+                        }
+                        let _ = &mut tmp;
+                    }
+                }
+            }
+        }
+        let mut ans_buf = vec![0u8; gplan.ans_total_bytes()];
+        for c in gplan.coalesce() {
+            ans_buf[c.ans_offset..c.ans_offset + c.length]
+                .copy_from_slice(&trans_buf[c.trans_offset..c.trans_offset + c.length]);
+        }
+        let nc = gplan.num_chunks();
+        let mut encoded_chunks: Vec<(u32, Vec<u8>)> = Vec::with_capacity(nc);
+        for (&off, &sz) in gplan.chunk_offsets().iter().zip(gplan.chunk_sizes()) {
+            let slice = &ans_buf[off..off + sz];
+            if slice.iter().all(|&b| b == slice[0]) {
+                encoded_chunks.push((2u32, vec![1u8, slice[0]]));
+            } else {
+                let enc = encode_rans32_chunk_for_test(slice);
+                if enc.len() < sz {
+                    encoded_chunks.push((enc.len() as u32, enc));
+                } else {
+                    encoded_chunks.push((RAW_FLAG | (sz as u32), slice.to_vec()));
+                }
+            }
+        }
+        let mut pkt = Vec::with_capacity(gplan.max_packet());
+        pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        pkt.extend_from_slice(&VERSION.to_le_bytes());
+        pkt.extend_from_slice(&(gplan.original_bytes() as u32).to_le_bytes());
+        pkt.extend_from_slice(&(nc as u32).to_le_bytes());
+        pkt.extend_from_slice(&0u32.to_le_bytes());
+        pkt.extend_from_slice(&0u32.to_le_bytes());
+        for (word, _) in &encoded_chunks {
+            pkt.extend_from_slice(&word.to_le_bytes());
+        }
+        for (_, bytes) in &encoded_chunks {
+            pkt.extend_from_slice(bytes);
+        }
+        let sc = crc32_par(&pkt, None);
+        let oc = crc32_par(raw, None);
+        (pkt, sc, oc)
+    }
+
+    #[test]
+    fn tiled_rans32_and_fused_cpu_crc_match_reference_across_sizes_and_errors() {
+        // 1. Exhaustive size sweep across sub-tile, exact-tile, multi-tile + remainder,
+        //    and both sparse (mode 2) and dense (mode 3) rANS32 tables.
+        let mut st = 0x517c_c1b7_2722_0a95u64;
+        for &len in &[2usize, 31, 32, 33, 63, 1023, 1024, 1025, 2048, 2079, 4096, ANS_CHUNK] {
+            for dense in [false, true] {
+                let mut raw = vec![0u8; len];
+                for (i, b) in raw.iter_mut().enumerate() {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let r = (st >> 56) as u8;
+                    *b = if dense && len >= 256 {
+                        if i < 200 {
+                            i as u8
+                        } else if r < 140 {
+                            r & 31
+                        } else {
+                            r % 200
+                        }
+                    } else if i == 0 {
+                        1
+                    } else if i == 1 {
+                        2
+                    } else if r < 150 {
+                        r & 3
+                    } else {
+                        r & 31
+                    };
+                }
+                let enc = encode_rans32_chunk_for_test(&raw);
+                if dense && len >= 256 {
+                    assert_eq!(enc[0], 3);
+                } else {
+                    assert_eq!(enc[0], 2);
+                }
+                let mut out = vec![0xa5; len];
+                rans32_decode_chunk(&enc, &mut out).unwrap();
+                assert_eq!(out, raw, "rans32 mismatch len={len} dense={dense}");
+
+                // Truncating encoded bytes or flipping final state must be rejected.
+                let truncated = &enc[..enc.len() - 1];
+                assert!(rans32_decode_chunk(truncated, &mut out).is_err());
+                let mut bad_state = enc.clone();
+                let last = bad_state.len() - 1;
+                bad_state[last] ^= 0xff;
+                if len >= 64 {
+                    assert!(rans32_decode_chunk(&bad_state, &mut out).is_err());
+                }
+            }
+        }
+
+        // 2. Full decode_checked_cpu parity for non-matrix multi-field pages (1t & 4t, 1-chunk & multi-chunk)
+        //    plus Checksum::Stored vs Checksum::Original error precedence.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let lat_sz = Encoding::Latent576.page_spec().unwrap().block;
+        let idx_sz = Encoding::Index132.page_spec().unwrap().block;
+        let total_page = 16 + lat_sz + 12 + idx_sz + 8 + 4096 + 4;
+        let page_plan = Plan::new(
+            total_page,
+            &[
+                Field {
+                    offset: 16,
+                    length: lat_sz,
+                    encoding: Encoding::Latent576,
+                },
+                Field {
+                    offset: 16 + lat_sz + 12,
+                    length: idx_sz,
+                    encoding: Encoding::Index132,
+                },
+                Field {
+                    offset: 16 + lat_sz + 12 + idx_sz + 8,
+                    length: 4096,
+                    encoding: Encoding::Bfloat16,
+                },
+            ],
+        )
+        .unwrap();
+        let page_gplan = GpuPlan::from_plan(&page_plan).unwrap();
+        let page_raw: Vec<u8> = (0..total_page)
+            .map(|i| ((i / 7 + (i % 19) * 3) & 0x3f) as u8)
+            .collect();
+        let (pkt, sc, oc) = build_gkv1_page_packet_for_test(&page_gplan, &page_raw);
+        let frags: Vec<&[u8]> = pkt.chunks(pkt.len().div_ceil(7)).collect();
+        for spans in [&[&pkt[..]][..], &frags[..]] {
+            for p in [None, Some(&pool)] {
+                let mut out = vec![0x5a; total_page];
+                page_gplan.decode_checked_cpu(spans, &mut out, sc, oc, p).unwrap();
+                assert_eq!(out, page_raw);
+
+                let e_stored = page_gplan
+                    .decode_checked_cpu(spans, &mut out, sc ^ 1, oc ^ 1, p)
+                    .unwrap_err();
+                assert_eq!(
+                    e_stored.get_ref().and_then(|e| e.downcast_ref::<Checksum>()),
+                    Some(&Checksum::Stored)
+                );
+                let e_orig = page_gplan
+                    .decode_checked_cpu(spans, &mut out, sc, oc ^ 1, p)
+                    .unwrap_err();
+                assert_eq!(
+                    e_orig.get_ref().and_then(|e| e.downcast_ref::<Checksum>()),
+                    Some(&Checksum::Original)
+                );
+            }
+        }
+
+        // 3. Mixed interleaved matrix + non-matrix layout (exercises two-pointer matrix/transform
+        //    CRC merge on both 1t and 4t pools with zero-width matrices + non-zero surrounding fields).
+        let mix_total = 64 + MATRIX_BYTES + 2048 + MATRIX_BYTES + 32;
+        let mix_plan = Plan::new(
+            mix_total,
+            &[
+                Field {
+                    offset: 64,
+                    length: MATRIX_BYTES,
+                    encoding: Encoding::Float32Matrix128,
+                },
+                Field {
+                    offset: 64 + MATRIX_BYTES,
+                    length: 2048,
+                    encoding: Encoding::Bfloat16,
+                },
+                Field {
+                    offset: 64 + MATRIX_BYTES + 2048,
+                    length: MATRIX_BYTES,
+                    encoding: Encoding::Float32Matrix128,
+                },
+            ],
+        )
+        .unwrap();
+        let mix_gplan = GpuPlan::from_plan(&mix_plan).unwrap();
+        assert_eq!(mix_gplan.num_mats(), 2);
+        let mut mix_raw = vec![0u8; mix_total];
+        for (i, b) in mix_raw[..64].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(1);
+        }
+        let bf_off = 64 + MATRIX_BYTES;
+        for (i, b) in mix_raw[bf_off..bf_off + 2048].iter_mut().enumerate() {
+            *b = ((i * 7 + 3) & 0xff) as u8;
+        }
+        let tail_off = mix_total - 32;
+        for (i, b) in mix_raw[tail_off..].iter_mut().enumerate() {
+            *b = (0xe0u8).wrapping_sub(i as u8);
+        }
+        // Build valid GKV1/v2 packet: zero matrices have all-zero widths (RLE 0) and 0 low bytes.
+        let mut trans_buf = vec![0u8; mix_total];
+        for op in mix_gplan.transforms() {
+            let src = &mix_raw[op.offset..op.offset + op.length];
+            let dst = &mut trans_buf[op.offset..op.offset + op.length];
+            match op.encoding {
+                Encoding::Bytes => dst.copy_from_slice(src),
+                Encoding::Bfloat16 => {
+                    let half = src.len() / 2;
+                    for i in 0..half {
+                        dst[i] = src[i * 2];
+                        dst[half + i] = src[i * 2 + 1];
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut ans_buf = vec![0u8; mix_gplan.ans_total_bytes()];
+        for c in mix_gplan.coalesce() {
+            ans_buf[c.ans_offset..c.ans_offset + c.length]
+                .copy_from_slice(&trans_buf[c.trans_offset..c.trans_offset + c.length]);
+        }
+        let nc = mix_gplan.num_chunks();
+        let mut mix_pkt = Vec::new();
+        mix_pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        mix_pkt.extend_from_slice(&VERSION.to_le_bytes());
+        mix_pkt.extend_from_slice(&(mix_total as u32).to_le_bytes());
+        mix_pkt.extend_from_slice(&(nc as u32).to_le_bytes());
+        mix_pkt.extend_from_slice(&(mix_gplan.num_mats() as u32).to_le_bytes());
+        mix_pkt.extend_from_slice(&0u32.to_le_bytes()); // low_bytes = 0
+        for &sz in mix_gplan.chunk_sizes() {
+            mix_pkt.extend_from_slice(&(RAW_FLAG | (sz as u32)).to_le_bytes());
+        }
+        // 2 matrices x 4 u16 lane counts = all zeros.
+        mix_pkt.extend_from_slice(&[0u8; 16]);
+        for (&off, &sz) in mix_gplan.chunk_offsets().iter().zip(mix_gplan.chunk_sizes()) {
+            mix_pkt.extend_from_slice(&ans_buf[off..off + sz]);
+        }
+        let msc = crc32_par(&mix_pkt, None);
+        let moc = crc32_par(&mix_raw, None);
+        for p in [None, Some(&pool)] {
+            let mut out = vec![0x55; mix_total];
+            mix_gplan
+                .decode_checked_cpu(&[&mix_pkt], &mut out, msc, moc, p)
+                .unwrap();
+            assert_eq!(out, mix_raw);
+            let err_oc = mix_gplan
+                .decode_checked_cpu(&[&mix_pkt], &mut out, msc, moc ^ 1, p)
+                .unwrap_err();
+            assert_eq!(
+                err_oc.get_ref().and_then(|e| e.downcast_ref::<Checksum>()),
+                Some(&Checksum::Original)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_gpu_codec_rans32_and_decode_checked_cpu() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. Standalone 64 KiB rANS32 chunk benchmarks (sparse mode 2 and dense mode 3).
+        let mut sparse_raw = vec![0u8; ANS_CHUNK];
+        let mut dense_raw = vec![0u8; ANS_CHUNK];
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..ANS_CHUNK {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            // Skewed 32-symbol distribution -> mode 2 sparse table (~4.2 bits/byte).
+            let r = (st >> 56) as u8;
+            sparse_raw[i] = if r < 140 {
+                124 + (r & 3)
+            } else {
+                112 + (r & 31)
+            };
+            // Skewed 220-symbol distribution -> mode 3 dense table (~5.8 bits/byte).
+            dense_raw[i] = if r < 160 {
+                0x38 + (r & 15)
+            } else {
+                ((st >> 40) as u8) % 220
+            };
+        }
+        let sparse_enc = encode_rans32_chunk_for_test(&sparse_raw);
+        let dense_enc = encode_rans32_chunk_for_test(&dense_raw);
+        assert_eq!(sparse_enc[0], 2);
+        assert_eq!(dense_enc[0], 3);
+
+        let mut chunk_out = vec![0u8; ANS_CHUNK];
+        rans32_decode_chunk(&sparse_enc, &mut chunk_out).unwrap();
+        assert_eq!(chunk_out, sparse_raw);
+        rans32_decode_chunk(&dense_enc, &mut chunk_out).unwrap();
+        assert_eq!(chunk_out, dense_raw);
+
+        let chunk_iters = 500usize;
+        let t0 = Instant::now();
+        for _ in 0..chunk_iters {
+            rans32_decode_chunk(black_box(&sparse_enc), &mut chunk_out).unwrap();
+        }
+        let rans_sparse_us = t0.elapsed().as_secs_f64() * 1e6;
+        let chk_sparse = crc32_par(&chunk_out, None);
+
+        let t0 = Instant::now();
+        for _ in 0..chunk_iters {
+            rans32_decode_chunk(black_box(&dense_enc), &mut chunk_out).unwrap();
+        }
+        let rans_dense_us = t0.elapsed().as_secs_f64() * 1e6;
+        let chk_dense = crc32_par(&chunk_out, None);
+
+        // 2. Full 40-layer DeepSeek Latent576 + Index132 (3.29 MiB) GKV1/v2 decode_checked_cpu (1t and 4t).
+        let lat_sz = Encoding::Latent576.page_spec().unwrap().block;
+        let idx_sz = Encoding::Index132.page_spec().unwrap().block;
+        let mut fields = Vec::with_capacity(80);
+        let mut off = 0usize;
+        for _ in 0..40 {
+            fields.push(Field {
+                offset: off,
+                length: lat_sz,
+                encoding: Encoding::Latent576,
+            });
+            off += lat_sz;
+            fields.push(Field {
+                offset: off,
+                length: idx_sz,
+                encoding: Encoding::Index132,
+            });
+            off += idx_sz;
+        }
+        let plan = Plan::new(off, &fields).unwrap();
+        let gplan = GpuPlan::from_plan(&plan).unwrap();
+        let mut page_raw = vec![0u8; off];
+        let mut ps = 0x1234_5678_9abc_def0u64;
+        for (i, b) in page_raw.iter_mut().enumerate() {
+            if (i & 3) == 0 {
+                ps = ps.wrapping_mul(6364136223846793005).wrapping_add(1);
+            }
+            let r = (ps >> ((i & 3) * 16)) as u8;
+            let lane = i % 576;
+            *b = if lane >= 512 {
+                124u8.wrapping_add(r & 7)
+            } else if r < 180 {
+                0x38u8.wrapping_add(r & 15)
+            } else {
+                0x20u8.wrapping_add(r & 63)
+            };
+        }
+        let (page_pkt, page_sc, page_oc) = build_gkv1_page_packet_for_test(&gplan, &page_raw);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut page_out = vec![0u8; off];
+        gplan
+            .decode_checked_cpu(&[&page_pkt], &mut page_out, page_sc, page_oc, Some(&pool))
+            .unwrap();
+        assert_eq!(page_out, page_raw);
+
+        let dec_1t_iters = 12usize;
+        let t0 = Instant::now();
+        for _ in 0..dec_1t_iters {
+            gplan
+                .decode_checked_cpu(black_box(&[&page_pkt[..]]), &mut page_out, page_sc, page_oc, None)
+                .unwrap();
+        }
+        let dec_1t_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        let dec_4t_iters = 30usize;
+        let t0 = Instant::now();
+        for _ in 0..dec_4t_iters {
+            gplan
+                .decode_checked_cpu(
+                    black_box(&[&page_pkt[..]]),
+                    &mut page_out,
+                    page_sc,
+                    page_oc,
+                    Some(&pool),
+                )
+                .unwrap();
+        }
+        let dec_4t_us = t0.elapsed().as_secs_f64() * 1e6;
+        let chk_page = crc32_par(&page_out, None);
+
+        println!(
+            "BENCH rans_sparse_us={rans_sparse_us:.2} rans_dense_us={rans_dense_us:.2} dec_1t_us={dec_1t_us:.2} dec_4t_us={dec_4t_us:.2} pkt_bytes={} chk_sparse={chk_sparse:08x} chk_dense={chk_dense:08x} chk_page={chk_page:08x}",
+            page_pkt.len()
+        );
     }
 }
