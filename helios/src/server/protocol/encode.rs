@@ -644,6 +644,11 @@ impl Encoder {
         frontend: &crate::frontend::Frontend,
         echo_offset: usize,
     ) -> Result<Frame> {
+        if !matches!(self.protocol, Protocol::Chat | Protocol::Completions)
+            || self.chunk_prefix.is_empty()
+        {
+            return Err("streaming logprobs chunks require Chat or Completions protocol".into());
+        }
         let top_hint = if options.ids.is_empty() {
             options.top
         } else {
@@ -2377,6 +2382,158 @@ mod fast_encode_tests {
         eprintln!(
             "BENCH responses_stream: legacy={legacy_resp_stream_ns:.1} ns/tok fast={fast_resp_stream_ns:.1} ns/tok speedup={:.2}x",
             legacy_resp_stream_ns / fast_resp_stream_ns
+        );
+    }
+
+    #[test]
+    fn raw_logprobs_chunk_matches_dom_frame_byte_for_byte_and_rejects_messages() {
+        use crate::execution::TokenLogprobs;
+        use crate::server::inference::LogprobOptions;
+        use crate::server::token_spans::ReturnedLogprob;
+        use std::sync::Arc;
+
+        let frontend = Arc::new(crate::server::stops::string_tests::frontend());
+        let entries = vec![
+            ReturnedLogprob {
+                value: TokenLogprobs {
+                    token: 0,
+                    logprob: -0.0,
+                    top: vec![(0, -0.0), (1, f32::MIN_POSITIVE), (2, f32::NEG_INFINITY), (3, 1e20)],
+                },
+                start: 0,
+                text_offset: 0,
+                silent: false,
+            },
+            ReturnedLogprob {
+                value: TokenLogprobs {
+                    token: 2,
+                    logprob: -1.25,
+                    top: vec![(2, -1.25), (3, -2.5), (1, -3.75)],
+                },
+                start: 1,
+                text_offset: 1,
+                silent: false,
+            },
+        ];
+
+        for protocol in [Protocol::Chat, Protocol::Completions] {
+            for token_ids in [false, true] {
+                for (top, ids) in [(0usize, vec![]), (1, vec![]), (4, vec![]), (0, vec![0, 2])] {
+                    for (include_usage, continuous_usage) in
+                        [(false, false), (true, false), (true, true)]
+                    {
+                        for echo_offset in [0usize, 7] {
+                            let options = LogprobOptions {
+                                top,
+                                token_ids,
+                                ids: ids.clone(),
+                            };
+                            let mut enc = new_encoder(
+                                protocol,
+                                "lp-byte-exact",
+                                "deepseek-v4.1",
+                                1,
+                                vec![PromptUsage {
+                                    tokens: 16,
+                                    image_tokens: 0,
+                                }],
+                                vec![],
+                                include_usage,
+                                continuous_usage,
+                            );
+                            enc.set_logprobs(Some(options.clone()), frontend.clone());
+                            enc.set_stream_mode(true);
+                            if echo_offset > 0 {
+                                enc.set_prompt_logprobs(
+                                    Some(1),
+                                    frontend.clone(),
+                                    protocol == Protocol::Completions,
+                                    vec![echo_offset],
+                                );
+                            }
+
+                            // Reference DOM path: pre-PR chunk + chat/legacy(format(..)).
+                            let mut formatted: Vec<_> = entries
+                                .iter()
+                                .map(|entry| {
+                                    let mut f = crate::server::logprobs::format(
+                                        entry, &options, &frontend,
+                                    )
+                                    .unwrap();
+                                    f.offset += echo_offset;
+                                    f
+                                })
+                                .collect();
+                            let dom_logprobs = if protocol == Protocol::Completions {
+                                crate::server::logprobs::legacy(&formatted)
+                            } else {
+                                crate::server::logprobs::chat(&formatted)
+                            };
+                            formatted.clear();
+                            let mut dom_data = enc
+                                .chunk(
+                                    0,
+                                    if protocol == Protocol::Completions {
+                                        json!("")
+                                    } else {
+                                        json!({})
+                                    },
+                                    Value::Null,
+                                )
+                                .data()
+                                .clone();
+                            dom_data["choices"][0]["logprobs"] = dom_logprobs;
+                            let dom_frame = Frame::json(dom_data);
+
+                            let raw_frames = enc
+                                .apply(0, vec![Event::TokenLogprobs(entries.clone())])
+                                .unwrap();
+                            assert_frames_byte_exact(
+                                &format!(
+                                    "logprobs proto={protocol:?} token_ids={token_ids} top={top} ids={ids:?} usage=({include_usage},{continuous_usage}) echo={echo_offset}"
+                                ),
+                                vec![dom_frame],
+                                raw_frames,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Direct Encoder caller with Protocol::Messages must fail closed rather than emit malformed JSON.
+        let mut msg_enc = new_encoder(
+            Protocol::Messages,
+            "lp-msg-guard",
+            "deepseek-v4.1",
+            1,
+            vec![PromptUsage {
+                tokens: 8,
+                image_tokens: 0,
+            }],
+            vec![],
+            false,
+            false,
+        );
+        msg_enc.set_stream_mode(true);
+        let options = LogprobOptions {
+            top: 1,
+            token_ids: false,
+            ids: vec![],
+        };
+        msg_enc.set_logprobs(Some(options.clone()), frontend.clone());
+        let err = msg_enc
+            .apply(0, vec![Event::TokenLogprobs(entries.clone())])
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("streaming logprobs chunks require Chat or Completions protocol"),
+            "unexpected Messages logprobs error: {err}"
+        );
+        assert!(
+            msg_enc
+                .raw_logprobs_chunk(0, &entries, &options, &frontend, 0)
+                .is_err()
         );
     }
 }
