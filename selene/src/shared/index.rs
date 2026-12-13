@@ -3294,10 +3294,7 @@ mod tests {
         assert_eq!(tree.ready_unpinned_leaves.tail_len, COUNT);
     }
 
-    /// Reference `HashMap` + `3× BTreeSet` implementation modeling the current
-    /// `Index` semantics (`max_age`, `last_used`, `touch`/`touch_ancestors`,
-    /// `published_ancestors`, `expired`) for differential parity verification
-    /// and release A/B benchmarking.
+    /// Node entry stored inside [`ReferenceIndex`].
     #[derive(Clone)]
     struct RefNode<L> {
         key: PrefixKey,
@@ -3316,6 +3313,10 @@ mod tests {
         last_used: SystemTime,
     }
 
+    /// Reference `HashMap` + `3× BTreeSet` implementation modeling the current
+    /// `Index` semantics (`max_age`, `last_used`, `touch`/`touch_ancestors`,
+    /// `published_ancestors`, `expired`) for differential parity verification
+    /// and release A/B benchmarking.
     struct ReferenceIndex<L> {
         page_tokens: u64,
         nodes: HashMap<PrefixKey, RefNode<L>>,
@@ -4120,6 +4121,8 @@ mod tests {
         let mut saw_published_ancestors = false;
         let mut saw_covered_true = false;
         let mut saw_expired_nonempty = false;
+        let mut saw_insert_ancestor_refresh = false;
+        let mut saw_touch_ancestor_refresh = false;
         opt.max_age = Duration::from_secs(60);
         ref_idx.set_max_age(Duration::from_secs(60));
         let fresh_ts = SystemTime::now() + Duration::from_secs(3600);
@@ -4148,13 +4151,29 @@ mod tests {
                         let row = (next(&mut rng) % 4) != 0;
                         let ready = (next(&mut rng) % 5) != 0;
                         let loc = step % 5;
+                        let had_expired_ancestor = {
+                            let mut found = false;
+                            let mut anc = parent;
+                            while let Some(ak) = anc {
+                                if let Some(n) = opt.node(&ak) {
+                                    if n.last_used == expired_ts {
+                                        found = true;
+                                        break;
+                                    }
+                                    anc = n.parent;
+                                } else {
+                                    break;
+                                }
+                            }
+                            found
+                        };
                         let r1 = opt.insert(key, parent, bucket, tail_pages, row, ready, loc);
                         let r2 = ref_idx.insert(key, parent, bucket, tail_pages, row, ready, loc);
                         assert_eq!(r1.is_ok(), r2.is_ok(), "insert parity at step {step}");
                         if r1.is_ok() {
-                            // Pin deterministic freshness/expiry timestamps on both sides —
-                            // including every ancestor refreshed by `insert` — so `expired()`
-                            // checks never race wall-clock execution time.
+                            // Pin deterministic freshness/expiry timestamps on the newly inserted
+                            // key only; leave ancestors untouched so `Index::insert`'s own
+                            // `touch_ancestors_slot` refresh stays under differential test.
                             let ts = if (next(&mut rng) % 4) == 0 {
                                 expired_ts
                             } else {
@@ -4164,15 +4183,24 @@ mod tests {
                             ref_idx.nodes.get_mut(&key).unwrap().last_used = ts;
                             let mut anc = parent;
                             while let Some(ak) = anc {
-                                if let Some(n) = opt.node_mut(&ak) {
-                                    n.last_used = fresh_ts;
-                                    anc = n.parent;
-                                } else {
-                                    break;
-                                }
-                                if let Some(rn) = ref_idx.nodes.get_mut(&ak) {
-                                    rn.last_used = fresh_ts;
-                                }
+                                let opt_n = opt.node(&ak).expect("insert ancestor present in opt");
+                                let ref_n = ref_idx
+                                    .nodes
+                                    .get(&ak)
+                                    .expect("insert ancestor present in ref");
+                                assert_eq!(
+                                    opt_n.last_used != expired_ts,
+                                    ref_n.last_used != expired_ts,
+                                    "insert ancestor freshness parity mismatch at step {step}"
+                                );
+                                assert_ne!(
+                                    opt_n.last_used, expired_ts,
+                                    "insert must refresh ancestor last_used at step {step}"
+                                );
+                                anc = opt_n.parent;
+                            }
+                            if had_expired_ancestor {
+                                saw_insert_ancestor_refresh = true;
                             }
                             // Offer descending intermediate ancestors between `key` and `parent`.
                             if (next(&mut rng) % 2) == 0 {
@@ -4215,22 +4243,56 @@ mod tests {
                     }
                 }
                 6 if !known_keys.is_empty() => {
-                    // Monotonic access/touch; pin deterministic `last_used` across `k`
-                    // and its ancestors on both sides so `expired()` stays wall-clock-free.
+                    // Monotonic access/touch; periodically age a strict parent to `expired_ts`
+                    // on both sides before `touch(&k)` (simulating idle time prior to a child
+                    // hit) so `Index::touch`'s own `touch_ancestors_slot` refresh is actively
+                    // exercised under differential test without overwriting post-touch timestamps.
                     let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
+                    if (next(&mut rng) % 2) == 0
+                        && let Some(parent_k) = opt.node(&k).and_then(|n| n.parent)
+                    {
+                        opt.node_mut(&parent_k).unwrap().last_used = expired_ts;
+                        ref_idx.nodes.get_mut(&parent_k).unwrap().last_used = expired_ts;
+                    }
+                    let had_expired_strict_ancestor = opt.node(&k).is_some_and(|n| {
+                        let mut anc = n.parent;
+                        while let Some(ak) = anc {
+                            if let Some(an) = opt.node(&ak) {
+                                if an.last_used == expired_ts {
+                                    return true;
+                                }
+                                anc = an.parent;
+                            } else {
+                                break;
+                            }
+                        }
+                        false
+                    });
                     opt.touch(&k);
                     ref_idx.touch(&k);
                     let mut anc = Some(k);
                     while let Some(ak) = anc {
-                        if let Some(n) = opt.node_mut(&ak) {
-                            n.last_used = fresh_ts;
-                            anc = n.parent;
-                        } else {
+                        let Some(opt_n) = opt.node(&ak) else {
+                            assert!(!ref_idx.nodes.contains_key(&ak));
                             break;
-                        }
-                        if let Some(rn) = ref_idx.nodes.get_mut(&ak) {
-                            rn.last_used = fresh_ts;
-                        }
+                        };
+                        let ref_n = ref_idx
+                            .nodes
+                            .get(&ak)
+                            .expect("touch ancestor present in ref");
+                        assert_eq!(
+                            opt_n.last_used != expired_ts,
+                            ref_n.last_used != expired_ts,
+                            "touch ancestor freshness parity mismatch at step {step}"
+                        );
+                        assert_ne!(
+                            opt_n.last_used, expired_ts,
+                            "touch must refresh node and ancestor last_used at step {step}"
+                        );
+                        anc = opt_n.parent;
+                    }
+                    if had_expired_strict_ancestor {
+                        saw_touch_ancestor_refresh = true;
                     }
                 }
                 7 if !known_keys.is_empty() => {
@@ -4478,14 +4540,26 @@ mod tests {
         }
 
         opt.assert_eviction_invariants();
+        assert!(saw_ooo_order, "expected out-of-order order entries");
+        assert!(saw_ooo_leaves, "expected out-of-order leaf entries");
         assert!(
-            saw_ooo_order
-                && saw_ooo_leaves
-                && saw_ooo_singles
-                && saw_dup_tick
-                && saw_published_ancestors
-                && saw_covered_true
-                && saw_expired_nonempty
+            saw_ooo_singles,
+            "expected out-of-order single-child entries"
+        );
+        assert!(saw_dup_tick, "expected duplicate tick coverage");
+        assert!(
+            saw_published_ancestors,
+            "expected published_ancestors coverage"
+        );
+        assert!(saw_covered_true, "expected covered_endpoint true coverage");
+        assert!(saw_expired_nonempty, "expected non-empty expired() sweep");
+        assert!(
+            saw_insert_ancestor_refresh,
+            "expected insert to refresh an expired ancestor"
+        );
+        assert!(
+            saw_touch_ancestor_refresh,
+            "expected touch to refresh an expired strict ancestor"
         );
     }
 
