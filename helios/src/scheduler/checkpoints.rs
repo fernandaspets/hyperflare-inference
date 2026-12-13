@@ -651,6 +651,63 @@ impl LiveRequest {
     }
 }
 
+/// Interpolates a constant-rate fallback predictor for an unmeasured ordinary prefill
+/// `capacity` strictly below a measured catalog anchor `c_hi` from already-measured
+/// catalog anchors (sorted ascending by capacity) and an optional positive `decode_floor`
+/// at capacity `0`.
+///
+/// Requires two bounding points — bracketing `(c_lo, c_hi)`, `(0, decode_floor)` with
+/// `c_hi`, or two upper anchors `(c_hi, c_hi2)` clamped below by the proportional floor —
+/// and never extrapolates above the largest measured catalog capacity, so single-point
+/// catalogs without a decode floor never invent zero-intercept estimates that underprice
+/// a larger measured graph and unmeasured larger capacities stay unknown until executed.
+fn interpolate_catalog_peer_predictor(
+    anchors: &[(usize, u64)],
+    capacity: usize,
+    decode_floor: Option<u64>,
+) -> Option<cost::PrefillPredictor> {
+    if capacity == 0 || anchors.is_empty() {
+        return None;
+    }
+    debug_assert!(anchors.windows(2).all(|w| w[0].0 < w[1].0));
+    let pos = anchors.partition_point(|&(c, _)| c < capacity);
+    let (c_hi, t_hi) = anchors.get(pos).copied()?;
+    let nanos = if c_hi == capacity {
+        t_hi.max(1)
+    } else if let Some((c_lo, t_lo)) = pos.checked_sub(1).and_then(|i| anchors.get(i).copied()) {
+        if t_hi <= t_lo {
+            t_hi.max(1)
+        } else {
+            let span = (c_hi - c_lo) as u128;
+            let offset = (capacity - c_lo) as u128;
+            let interp = u128::from(t_lo) + (u128::from(t_hi - t_lo) * offset) / span;
+            (interp.min(u128::from(u64::MAX)) as u64).max(1)
+        }
+    } else if let Some(floor) = decode_floor {
+        let t_lo = floor.min(t_hi);
+        if t_hi <= t_lo {
+            t_hi.max(1)
+        } else {
+            let interp =
+                u128::from(t_lo) + (u128::from(t_hi - t_lo) * capacity as u128) / c_hi as u128;
+            (interp.min(u128::from(u64::MAX)) as u64).max(1)
+        }
+    } else {
+        let (c_hi2, t_hi2) = anchors.get(pos + 1).copied()?;
+        if t_hi2 <= t_hi {
+            t_hi.max(1)
+        } else {
+            let span = (c_hi2 - c_hi) as u128;
+            let back = (c_hi - capacity) as u128;
+            let drop = (u128::from(t_hi2 - t_hi) * back) / span;
+            let line = u128::from(t_hi).saturating_sub(drop);
+            let prop_floor = (u128::from(t_hi) * capacity as u128) / c_hi as u128;
+            (line.max(prop_floor).min(u128::from(u64::MAX)) as u64).max(1)
+        }
+    };
+    Some(cost::PrefillPredictor::constant(capacity, nanos))
+}
+
 impl RequestScheduler {
     pub fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
         let mut slot = self.checkpoint_selections.borrow_mut();
@@ -711,7 +768,7 @@ impl RequestScheduler {
             GraphKind::Prefill
         };
         let has_terminal_catalog = !prompt_logprobs && !self.terminal_prefill_catalog.is_empty();
-        catalog
+        let mut entries: Vec<PrefillCatalogCost> = catalog
             .iter()
             .map(|&capacity| {
                 // Prefill dispatch retains measured costs after expiry; aging alone
@@ -759,7 +816,67 @@ impl RequestScheduler {
                     terminal,
                 }
             })
-            .collect()
+            .collect();
+        // When an ordinary prefill catalog is partially warmed (e.g., a cold burst of
+        // >2,048-token prompts has measured `prefill3072`/`4096` plus `terminal_prefill512`
+        // or a decode floor, while intermediate solo capacities such as `1024`/`2048` and
+        // packed prefill remain unmeasured), fill unmeasured smaller catalog slots by
+        // bounded two-point interpolation across measured catalog peers + decode floor so
+        // interior `Message` checkpoint planning does not deadlock in `unknown_cost`.
+        // Unmeasured capacities above the largest measured anchor stay `None`, and
+        // `ScoredPrefill` stays strictly isolated.
+        if !prompt_logprobs
+            && entries
+                .iter()
+                .any(|e| e.non_terminal.is_none() || (e.has_terminal && e.terminal.is_none()))
+        {
+            let decode_floor = self.costs.min_decode_floor_ns();
+            let mut nt_anchors = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                if let Some(pred) = entry.non_terminal {
+                    let ns = pred.predict(entry.capacity, 0);
+                    if ns > 0 {
+                        nt_anchors.push((entry.capacity, ns));
+                    }
+                }
+            }
+            if !nt_anchors.is_empty() {
+                let mut term_anchors = Vec::new();
+                if has_terminal_catalog {
+                    term_anchors.reserve(entries.len());
+                    for entry in &entries {
+                        if let Some(pred) = entry.terminal.or(entry.non_terminal) {
+                            let ns = pred.predict(entry.capacity, 0);
+                            if ns > 0 {
+                                term_anchors.push((entry.capacity, ns));
+                            }
+                        }
+                    }
+                }
+                for entry in &mut entries {
+                    if entry.non_terminal.is_none() {
+                        entry.non_terminal = interpolate_catalog_peer_predictor(
+                            &nt_anchors,
+                            entry.capacity,
+                            decode_floor,
+                        );
+                    }
+                    if entry.has_terminal {
+                        if entry.terminal.is_none() {
+                            entry.terminal = interpolate_catalog_peer_predictor(
+                                &term_anchors,
+                                entry.capacity,
+                                decode_floor,
+                            )
+                            .or(entry.non_terminal);
+                        }
+                    } else {
+                        entry.terminal = entry.non_terminal;
+                    }
+                }
+            }
+        }
+        entries
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2866,12 +2983,13 @@ mod tests {
 
     #[test]
     fn resolved_catalog_costs_walk_every_interval_as_the_lookups_did() {
-        let profiles: [(&str, &[(usize, u64)]); 6] = [
+        let profiles: [(&str, &[(usize, u64)]); 7] = [
             ("smallest cheapest", &[(128, 90_000), (256, 250_000), (512, 410_000)]),
             ("middle cheapest", &[(128, 120_000), (256, 200_000), (512, 450_000)]),
             ("ties take the largest", &[(128, 128_000), (256, 256_000), (512, 512_000)]),
             ("largest cheapest", &[(128, 200_000), (256, 300_000), (512, 400_000)]),
             ("one capacity unknown", &[(128, 90_000), (256, 0), (512, 410_000)]),
+            ("largest capacity unknown", &[(128, 90_000), (256, 200_000), (512, 0)]),
             ("sums overflow", &[(128, u64::MAX / 16), (256, u64::MAX / 8), (512, u64::MAX / 4)]),
         ];
         // A span longer than the 128 and 256 strides, two adjacent spans, and a window
@@ -2923,28 +3041,32 @@ mod tests {
                 let request = scheduler.request(handle).unwrap();
                 assert_eq!(request.prefill_kind(), kind);
                 let catalog = scheduler.prefill_catalog_costs(request);
+                let interpolated_mid = !scored && name == "one capacity unknown";
+                if interpolated_mid {
+                    assert_eq!(
+                        catalog[1].non_terminal.unwrap().predict(256, 0),
+                        196_666,
+                        "bracketed ordinary Prefill(256) must interpolate between 128 and 512"
+                    );
+                }
                 STRIDE_RUNS.set(0);
                 let mut unknown = 0;
                 for &(start, end) in &intervals {
-                    let walked = RequestScheduler::interval_prefill_ns(
-                        request,
-                        &catalog,
-                        0,
-                        start,
-                        end,
-                    );
-                    assert_eq!(
-                        walked,
-                        reference_interval_prefill_ns(&scheduler, request, start, end),
-                        "{name}, scored {scored}: {start}..{end}"
-                    );
+                    let walked =
+                        RequestScheduler::interval_prefill_ns(request, &catalog, 0, start, end);
+                    let expected = if interpolated_mid {
+                        reference_catalog_interval_prefill_ns(request, &catalog, 0, start, end)
+                    } else {
+                        reference_interval_prefill_ns(&scheduler, request, start, end)
+                    };
+                    assert_eq!(walked, expected, "{name}, scored {scored}: {start}..{end}");
                     unknown += usize::from(walked.is_none());
                 }
-                // The shortcut ran wherever every cost is known; unknown or overflowing
-                // sums came back as None on both walks.
-                let known = !costs.iter().any(|&(_, nanos)| nanos == 0);
+                // The shortcut ran wherever every resolved catalog cost is known; unknown
+                // or overflowing sums came back as None on both walks.
+                let known = catalog.iter().all(|entry| entry.non_terminal.is_some());
                 assert_eq!(STRIDE_RUNS.get() > 0, known, "{name}, scored {scored}");
-                let expect_unknown = name == "one capacity unknown" || name == "sums overflow";
+                let expect_unknown = !known || name == "sums overflow";
                 if expect_unknown {
                     assert!(unknown > 100, "{name}, scored {scored}: {unknown} unknown");
                 }
@@ -9967,6 +10089,218 @@ mod tests {
         black_box((scope_chk, credit_chk, gate_chk));
         println!(
             "CHECKPOINTS_BENCH scope_ms={scope_ms:.3} credit_ms={credit_ms:.3} gate_ms={gate_ms:.3} chk=({scope_chk},{credit_chk},{gate_chk})"
+        );
+    }
+
+    #[test]
+    fn cold_burst_interpolates_intermediate_prefill_capacities_without_packed_prefill() {
+        let make_cold_wide_scheduler = || {
+            let template = super::super::tests::scheduler(2, 128, 32);
+            let mut scheduler = RequestScheduler::new(
+                [7; 32],
+                SchedulerLimits {
+                    max_sequence_tokens: 16_384,
+                    prefill_chunk_size: 4096,
+                    pages: 4096,
+                    ..template.limits
+                },
+                template.capabilities.clone(),
+            )
+            .unwrap();
+            let prefill_caps = [256usize, 512, 1024, 2048, 3072, 4096];
+            let term_caps = [512usize, 1024, 2048, 3072, 4096];
+            scheduler.prefill_graphs(&prefill_caps).unwrap();
+            scheduler.terminal_prefill_graphs(&term_caps).unwrap();
+            let mut graphs = super::super::tests::duration_graphs(2);
+            let base_pf = graphs
+                .iter()
+                .find(|g| g.kind == GraphKind::Prefill)
+                .cloned()
+                .unwrap();
+            graphs.retain(|g| !g.kind.is_prefill());
+            for &cap in &prefill_caps {
+                let mut g = base_pf.clone();
+                g.name = format!("prefill{cap}");
+                g.kind = GraphKind::Prefill;
+                g.batch_capacity = 1;
+                g.token_capacity = cap;
+                g.packed_token_capacity = 0;
+                graphs.push(g);
+            }
+            for &cap in &term_caps {
+                let mut g = base_pf.clone();
+                g.name = format!("terminal_prefill{cap}");
+                g.kind = GraphKind::TerminalPrefill;
+                g.batch_capacity = 1;
+                g.token_capacity = cap;
+                g.packed_token_capacity = 0;
+                graphs.push(g);
+            }
+            // Register an unmeasured packed terminal prefill graph to prove interpolation
+            // works even while packed prefill has not yet had an unshadowed observation.
+            let mut packed = base_pf;
+            packed.name = "packed-terminal-prefill-b4-w128-p512".to_owned();
+            packed.kind = GraphKind::TerminalPrefill;
+            packed.batch_capacity = 4;
+            packed.token_capacity = 128;
+            packed.packed_token_capacity = 512;
+            graphs.push(packed);
+            scheduler.graph_durations(&graphs).unwrap();
+            // Snapshot(1) already measured (e.g. carried over across catalog swap).
+            measure(&mut scheduler, GraphKind::Snapshot, 1, 120_000);
+            scheduler
+        };
+
+        let make_spec = || {
+            let mut spec = super::super::tests::spec(2700, 16);
+            spec.preserve_message_anchor = false;
+            spec.message_boundaries = vec![918, 1131, 1304, 2698];
+            spec
+        };
+
+        // Case A: Only `prefill3072` measured (single point, no `512` and no decode floor).
+        // Must NOT invent unanchored zero-intercept estimates for 1024/2048.
+        let mut s_single = make_cold_wide_scheduler();
+        measure(&mut s_single, GraphKind::Prefill, 3072, 200_000_000);
+        let h_single = s_single.admit(make_spec()).unwrap();
+        let (_, unknown_single, _) =
+            s_single.checkpoint_selection(s_single.request(h_single).unwrap());
+        assert!(
+            unknown_single,
+            "single measured prefill capacity without lower peer or decode floor must stay unknown"
+        );
+
+        // Case B: `prefill3072` (200 ms) + `terminal_prefill512` (35 ms) measured; `1024`,
+        // `2048`, and packed prefill remain unmeasured (0 ns). Bracketed interpolation must
+        // price `1024` (68 ms) and `2048` (134 ms), drop the 2-token `raw_anchor` tail to
+        // `2700`, and unlock the shared `918` `Message` checkpoint with `unknown == false`.
+        let mut s_bracket = make_cold_wide_scheduler();
+        measure(&mut s_bracket, GraphKind::Prefill, 3072, 200_000_000);
+        measure(&mut s_bracket, GraphKind::TerminalPrefill, 512, 35_000_000);
+        let costs_b = s_bracket.prefill_catalog_costs_for(false);
+        let pred_cap = |costs: &[PrefillCatalogCost], cap: usize| {
+            costs
+                .iter()
+                .find(|c| c.capacity == cap)
+                .and_then(|c| c.non_terminal)
+                .map(|p| p.predict(cap, 0))
+        };
+        assert_eq!(pred_cap(&costs_b, 256), Some(18_500_000));
+        assert_eq!(pred_cap(&costs_b, 512), Some(35_000_000));
+        assert_eq!(pred_cap(&costs_b, 1024), Some(68_000_000));
+        assert_eq!(pred_cap(&costs_b, 2048), Some(134_000_000));
+        assert_eq!(pred_cap(&costs_b, 3072), Some(200_000_000));
+        assert_eq!(pred_cap(&costs_b, 4096), None);
+
+        let h_bracket = s_bracket.admit(make_spec()).unwrap();
+        let (sel_b, unknown_b, _) =
+            s_bracket.checkpoint_selection(s_bracket.request(h_bracket).unwrap());
+        assert!(
+            !unknown_b,
+            "bracketed solo prefill peers (512 + 3072) must eliminate unknown_cost on 2700-tok prompt"
+        );
+        assert!(
+            sel_b
+                .cuts
+                .iter()
+                .any(|c| c.endpoint == 918 && c.role == RetentionRole::Message),
+            "shared 918 Message boundary must be scheduled without packed prefill: {:?}",
+            sel_b.cuts
+        );
+        assert!(
+            sel_b
+                .cuts
+                .iter()
+                .any(|c| c.endpoint == 2700 && c.role == RetentionRole::Anchor),
+            "non-reasoning 2-token trailing anchor must still budget-drop to prompt end: {:?}",
+            sel_b.cuts
+        );
+
+        // Once authoritative solo `Prefill(1024)` is observed, it must immediately supersede
+        // the interpolated estimate.
+        measure(&mut s_bracket, GraphKind::Prefill, 1024, 77_000_000);
+        let costs_b_after = s_bracket.prefill_catalog_costs_for(false);
+        assert_eq!(pred_cap(&costs_b_after, 1024), Some(77_000_000));
+
+        // Case C: `prefill3072` (200 ms) + `Decode(1)` floor (6.6 ms) measured; `512`,
+        // `1024`, `2048`, and packed prefill all unmeasured. Decode-floor interpolation must
+        // price `256..2048` with positive intercept and unlock `918` `Message` capture.
+        let mut s_floor = make_cold_wide_scheduler();
+        measure(&mut s_floor, GraphKind::Prefill, 3072, 200_000_000);
+        measure(&mut s_floor, GraphKind::Decode, 1, 6_600_000);
+        let costs_f = s_floor.prefill_catalog_costs_for(false);
+        assert_eq!(pred_cap(&costs_f, 1024), Some(71_066_666));
+        assert_eq!(pred_cap(&costs_f, 2048), Some(135_533_333));
+        assert_eq!(pred_cap(&costs_f, 4096), None);
+        let h_floor = s_floor.admit(make_spec()).unwrap();
+        let (sel_f, unknown_f, _) = s_floor.checkpoint_selection(s_floor.request(h_floor).unwrap());
+        assert!(
+            !unknown_f,
+            "prefill3072 + decode floor must eliminate unknown_cost on 2700-tok prompt"
+        );
+        assert!(
+            sel_f
+                .cuts
+                .iter()
+                .any(|c| c.endpoint == 918 && c.role == RetentionRole::Message),
+            "shared 918 Message boundary must be scheduled via decode-floor interpolation: {:?}",
+            sel_f.cuts
+        );
+    }
+
+    #[test]
+    fn catalog_peer_interpolation_preserves_bounds_scored_isolation_and_monotonicity() {
+        // Non-monotonic peers (`t_hi <= t_lo`) clamp safely to `t_hi.max(1)`.
+        assert_eq!(
+            interpolate_catalog_peer_predictor(&[(512, 100_000), (2048, 80_000)], 1024, None)
+                .map(|p| p.predict(1024, 0)),
+            Some(80_000)
+        );
+        // Decode floor above `t_hi` clamps safely to `t_hi.max(1)`.
+        assert_eq!(
+            interpolate_catalog_peer_predictor(&[(2048, 50_000)], 1024, Some(90_000))
+                .map(|p| p.predict(1024, 0)),
+            Some(50_000)
+        );
+        // No upward extrapolation above largest measured anchor even with two anchors + floor.
+        assert!(
+            interpolate_catalog_peer_predictor(
+                &[(512, 35_000_000), (3072, 200_000_000)],
+                4096,
+                Some(6_600_000),
+            )
+            .is_none()
+        );
+        // Near-`u64::MAX` anchors interpolate in `u128` without overflow.
+        assert_eq!(
+            interpolate_catalog_peer_predictor(
+                &[(512, u64::MAX - 10), (1536, u64::MAX)],
+                1024,
+                None
+            )
+            .map(|p| p.predict(1024, 0)),
+            Some(u64::MAX - 5)
+        );
+        // Zero capacity / empty anchors always return `None`.
+        assert!(interpolate_catalog_peer_predictor(&[(512, 10_000)], 0, Some(1_000)).is_none());
+        assert!(interpolate_catalog_peer_predictor(&[], 512, Some(1_000)).is_none());
+
+        // `ScoredPrefill` must remain isolated from ordinary prefill interpolation.
+        let mut scheduler = walk_scheduler(true);
+        measure(&mut scheduler, GraphKind::Prefill, 128, 90_000);
+        measure(&mut scheduler, GraphKind::Prefill, 512, 410_000);
+        measure(&mut scheduler, GraphKind::ScoredPrefill, 128, 100_000);
+        measure(&mut scheduler, GraphKind::ScoredPrefill, 256, 0);
+        measure(&mut scheduler, GraphKind::ScoredPrefill, 512, 500_000);
+        let scored_costs = scheduler.prefill_catalog_costs_for(true);
+        assert!(
+            scored_costs
+                .iter()
+                .find(|c| c.capacity == 256)
+                .unwrap()
+                .non_terminal
+                .is_none(),
+            "ScoredPrefill must not interpolate unmeasured intermediate capacities"
         );
     }
 }

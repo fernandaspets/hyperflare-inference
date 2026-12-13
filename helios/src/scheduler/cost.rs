@@ -1479,6 +1479,13 @@ impl ActionCosts {
         Some(PrefillPredictor::constant(capacity, nanos))
     }
 
+    /// Minimum positive measured `Decode` / `Speculative` duration across the active catalog,
+    /// maintained incrementally in O(1) for lower-bound interpolation of unmeasured prefill shapes.
+    #[inline]
+    pub fn min_decode_floor_ns(&self) -> Option<u64> {
+        self.min_decode_floor_ns
+    }
+
     /// Copies positive measured rank-local maintenance durations (`Snapshot`, `Restore`, `Init`)
     /// from `source` into entries of `self` that are still unmeasured (`0`), so catalog swaps
     /// (for example Narrow <-> Wide DP-EP transitions) do not lose shared maintenance timings.
@@ -4327,6 +4334,7 @@ mod tests {
         costs.set_measured(&step_s1, 0);
         costs.set_measured(&step_d1, 0);
         assert_eq!(costs.min_decode_floor_ns, None);
+        assert_eq!(costs.min_decode_floor_ns(), None);
         assert_eq!(costs.min_decode_floor_ns, costs.recompute_min_decode_floor());
     }
 }
