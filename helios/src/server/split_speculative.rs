@@ -3024,10 +3024,22 @@ where
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static PACKED_GRAMMAR_POOL_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn packed_grammar_pool_lookup_count() -> usize {
+    PACKED_GRAMMAR_POOL_LOOKUPS.with(std::cell::Cell::get)
+}
+
 /// Lazily initialized bounded `rayon::ThreadPool` for midpoint packed-grammar mask generation,
 /// eliminating per-wave OS `pthread_create`/`pthread_join` overhead on constrained C16..C2048
 /// waves without spawning any threads on unmasked workloads or single-core hosts.
 fn packed_grammar_pool() -> Option<&'static rayon::ThreadPool> {
+    #[cfg(test)]
+    PACKED_GRAMMAR_POOL_LOOKUPS.with(|count| count.set(count.get() + 1));
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::thread::available_parallelism()
@@ -8014,11 +8026,7 @@ mod tests {
             invoked,
             "job_count >= PARALLEL_PACKED_GRAMMAR_MIN_LANES must consult packed_grammar_pool()"
         );
-        let host_threads = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1);
-        if host_threads >= 2 {
-            let (pool, workers) = selected.expect("multi-core host must select parallel pool");
+        if let Some((pool, workers)) = selected {
             assert_eq!(
                 workers,
                 packed_grammar_worker_count(
@@ -8027,7 +8035,220 @@ mod tests {
                 )
             );
             assert!(workers >= 2);
+        } else {
+            // `None` is only legal when the host exposes < 2 threads or OS thread-pool creation
+            // failed (for example under RLIMIT_NPROC or cgroup pids limits).
+            let effective_workers = packed_grammar_pool()
+                .map(|pool| {
+                    packed_grammar_worker_count(
+                        PARALLEL_PACKED_GRAMMAR_MIN_LANES,
+                        pool.current_num_threads(),
+                    )
+                })
+                .unwrap_or(1);
+            assert!(
+                effective_workers < 2,
+                "pool selection may return None only when fewer than two workers are available"
+            );
         }
+    }
+
+    #[test]
+    fn packed_grammar_scratch_real_dispatch_is_lazy_below_parallel_min_lanes() {
+        use crate::execution::GraphKind;
+        use crate::model::{Admission, AdmissionGrammar, CoreParameters, PromptData};
+        use crate::scheduler::{RequestHandle, ScheduledLane};
+        use serde_json::json;
+
+        let tok = crate::grammar::GrammarCompiler::new(
+            &tokenizers::Tokenizer::from_bytes(
+                json!({
+                    "version": "1.0",
+                    "model": {
+                        "type": "BPE",
+                        "vocab": { "a": 0, "b": 1, "{": 2, "}": 3, "<eos>": 4 },
+                        "merges": []
+                    },
+                    "added_tokens": [
+                        { "id": 4, "content": "<eos>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+                    ],
+                    "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false }
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap(),
+            32,
+            &[4],
+            &[],
+        )
+        .unwrap();
+
+        let max_lanes = PARALLEL_PACKED_GRAMMAR_MIN_LANES;
+        let layout = PackedGrammarLayout {
+            batch_capacity: max_lanes,
+            width: 8,
+            draft_depth: 7,
+            mask_words: 1,
+        };
+        let admissions: Vec<Option<Admission>> = (0..max_lanes)
+            .map(|slot| {
+                Some(Admission {
+                    handle: RequestHandle {
+                        slot: slot as u32,
+                        generation: 1,
+                    },
+                    sampling: Default::default(),
+                    core_parameters: CoreParameters::default(),
+                    max_new_tokens: 8,
+                    prompt: vec![0],
+                    data: PromptData::default(),
+                    grammar: AdmissionGrammar::Masked(vec![0b0001]),
+                    ignore_eos: false,
+                    prompt_logprobs: false,
+                })
+            })
+            .collect();
+        let drafts: Vec<Vec<i32>> = vec![vec![0i32, 1, 4, 4, 4, 4, 4]; max_lanes];
+        let make_step = |lane_count: usize| ScheduledStep {
+            kind: GraphKind::Speculative,
+            batch_capacity: max_lanes,
+            token_capacity: 8,
+            draft_tokens: 7,
+            packed_token_capacity: max_lanes * 8,
+            mixed: None,
+            lanes: (0..lane_count)
+                .map(|slot| ScheduledLane {
+                    request: RequestHandle {
+                        slot: slot as u32,
+                        generation: 1,
+                    },
+                    start_position: 1,
+                    tokens: 3,
+                })
+                .collect(),
+            requires_feedback: true,
+        };
+
+        let mut pool_scratch = PackedGrammarScratch::default();
+        let mut scoped_scratch = PackedGrammarScratch::default();
+
+        // Exercise both real dispatch paths (`use_pool = true` and `use_pool = false`)
+        // across `1..PARALLEL_PACKED_GRAMMAR_MIN_LANES` constrained lanes: neither path
+        // may consult `packed_grammar_pool()`.
+        for lane_count in 1..PARALLEL_PACKED_GRAMMAR_MIN_LANES {
+            let step = make_step(lane_count);
+            let mut grammars_pool: Vec<_> = (0..lane_count)
+                .map(|_| tok.compile_lark("start: \"a\" \"b\"").unwrap())
+                .collect();
+            let before_pool = packed_grammar_pool_lookup_count();
+            pool_scratch
+                .build_active_with_optional_drafts(
+                    layout,
+                    &step,
+                    Some(&drafts),
+                    &admissions,
+                    grammars_pool.iter_mut().enumerate().map(|(s, g)| (s, Some(g))),
+                )
+                .unwrap();
+            assert_eq!(
+                packed_grammar_pool_lookup_count() - before_pool,
+                0,
+                "use_pool=true with {lane_count} constrained lanes must not look up packed_grammar_pool()"
+            );
+
+            let mut grammars_scoped: Vec<_> = (0..lane_count)
+                .map(|_| tok.compile_lark("start: \"a\" \"b\"").unwrap())
+                .collect();
+            let before_scoped = packed_grammar_pool_lookup_count();
+            scoped_scratch
+                .build_active_with_scoped_threads(
+                    layout,
+                    &step,
+                    &drafts,
+                    &admissions,
+                    grammars_scoped
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(s, g)| (s, Some(g))),
+                )
+                .unwrap();
+            assert_eq!(
+                packed_grammar_pool_lookup_count() - before_scoped,
+                0,
+                "use_pool=false with {lane_count} constrained lanes must not look up packed_grammar_pool()"
+            );
+
+            let pool_rows: Vec<(usize, Vec<i32>)> = pool_scratch
+                .borrow_rows()
+                .into_iter()
+                .map(|r| (r.row, r.mask.to_vec()))
+                .collect();
+            let scoped_rows: Vec<(usize, Vec<i32>)> = scoped_scratch
+                .borrow_rows()
+                .into_iter()
+                .map(|r| (r.row, r.mask.to_vec()))
+                .collect();
+            assert_eq!(pool_rows, scoped_rows);
+            assert_eq!(pool_rows.len(), lane_count);
+        }
+
+        // At `PARALLEL_PACKED_GRAMMAR_MIN_LANES`, both real paths must consult
+        // `packed_grammar_pool()` exactly once and produce identical masks.
+        let step_min = make_step(PARALLEL_PACKED_GRAMMAR_MIN_LANES);
+        let mut grammars_pool: Vec<_> = (0..PARALLEL_PACKED_GRAMMAR_MIN_LANES)
+            .map(|_| tok.compile_lark("start: \"a\" \"b\"").unwrap())
+            .collect();
+        let before_pool = packed_grammar_pool_lookup_count();
+        pool_scratch
+            .build_active_with_optional_drafts(
+                layout,
+                &step_min,
+                Some(&drafts),
+                &admissions,
+                grammars_pool.iter_mut().enumerate().map(|(s, g)| (s, Some(g))),
+            )
+            .unwrap();
+        assert_eq!(
+            packed_grammar_pool_lookup_count() - before_pool,
+            1,
+            "use_pool=true at PARALLEL_PACKED_GRAMMAR_MIN_LANES must look up packed_grammar_pool() once"
+        );
+
+        let mut grammars_scoped: Vec<_> = (0..PARALLEL_PACKED_GRAMMAR_MIN_LANES)
+            .map(|_| tok.compile_lark("start: \"a\" \"b\"").unwrap())
+            .collect();
+        let before_scoped = packed_grammar_pool_lookup_count();
+        scoped_scratch
+            .build_active_with_scoped_threads(
+                layout,
+                &step_min,
+                &drafts,
+                &admissions,
+                grammars_scoped
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(s, g)| (s, Some(g))),
+            )
+            .unwrap();
+        assert_eq!(
+            packed_grammar_pool_lookup_count() - before_scoped,
+            1,
+            "use_pool=false at PARALLEL_PACKED_GRAMMAR_MIN_LANES must look up packed_grammar_pool() once"
+        );
+
+        let pool_rows: Vec<(usize, Vec<i32>)> = pool_scratch
+            .borrow_rows()
+            .into_iter()
+            .map(|r| (r.row, r.mask.to_vec()))
+            .collect();
+        let scoped_rows: Vec<(usize, Vec<i32>)> = scoped_scratch
+            .borrow_rows()
+            .into_iter()
+            .map(|r| (r.row, r.mask.to_vec()))
+            .collect();
+        assert_eq!(pool_rows, scoped_rows);
+        assert_eq!(pool_rows.len(), PARALLEL_PACKED_GRAMMAR_MIN_LANES);
     }
 
     #[test]

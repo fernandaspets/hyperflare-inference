@@ -5916,6 +5916,42 @@ fn hetero_verifier_for_demand_capped(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+#[derive(Default)]
+struct HeteroSplitPrestageShadowProbe {
+    unmasked_1lane_binding: AtomicUsize,
+    constrained_2lane_draft_independent_binding: AtomicUsize,
+    other_shadow_entries: AtomicUsize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static HETERO_SPLIT_PRESTAGE_SHADOW_PROBE: std::cell::RefCell<Option<Arc<HeteroSplitPrestageShadowProbe>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct HeteroSplitPrestageShadowProbeGuard;
+
+#[cfg(test)]
+impl HeteroSplitPrestageShadowProbeGuard {
+    fn install(probe: Arc<HeteroSplitPrestageShadowProbe>) -> Self {
+        HETERO_SPLIT_PRESTAGE_SHADOW_PROBE.with(|cell| {
+            *cell.borrow_mut() = Some(probe);
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for HeteroSplitPrestageShadowProbeGuard {
+    fn drop(&mut self) {
+        HETERO_SPLIT_PRESTAGE_SHADOW_PROBE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
 fn execute_hetero_split_wave<B: RankBackend>(
     rank: usize,
     worker: &mut Worker<'_>,
@@ -6142,6 +6178,28 @@ fn execute_hetero_split_wave<B: RankBackend>(
                                 .scheduler
                                 .submitted_step(verify_fence)?
                                 .requires_feedback;
+                            #[cfg(test)]
+                            HETERO_SPLIT_PRESTAGE_SHADOW_PROBE.with(|cell| {
+                                if let Some(probe) = cell.borrow().as_ref() {
+                                    if agreed.binds_packed_grammar_mask
+                                        && plan.lanes.len() == 1
+                                        && !has_any_constrained_lane
+                                    {
+                                        probe
+                                            .unmasked_1lane_binding
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    } else if agreed.binds_packed_grammar_mask
+                                        && plan.lanes.len() == 2
+                                        && has_any_constrained_lane
+                                    {
+                                        probe
+                                            .constrained_2lane_draft_independent_binding
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        probe.other_shadow_entries.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            });
                             Ok((
                                 verify_plan,
                                 verify_fence,
@@ -23807,6 +23865,328 @@ pub(super) mod tests {
         assert!(
             fabric.multi_token_grammar_verifies.load(Ordering::Relaxed) >= 3,
             "packed grammar verification must execute throughout deferred HeteroSplit waves"
+        );
+    }
+
+    #[test]
+    fn dp4_ep4_hetero_split_prestage_shadow_covers_binding_draft_independent_and_unmasked_waves() {
+        let build_fixture = || {
+            let (mut config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+            manifest.graphs.retain(|g| !g.is_narrow());
+            // Keep one binding verifier per batch size (matching the widest verify budget) so
+            // every HeteroSplit wave deterministically takes `predict_hetero_prestage_for_grammar`'s
+            // single-verifier pre-stage path without timing-dependent multi-rung warmup races.
+            let mut max_packed_by_batch: HashMap<(usize, usize, usize), usize> = HashMap::new();
+            for g in &manifest.graphs {
+                if g.kind == GraphKind::Speculative
+                    && g.confidence_width == 0
+                    && g.name.contains("packed-verify")
+                {
+                    let key = (g.batch_capacity, g.token_capacity, g.draft_tokens);
+                    let entry = max_packed_by_batch.entry(key).or_insert(0);
+                    *entry = (*entry).max(g.packed_token_capacity);
+                }
+            }
+            manifest.graphs.retain(|g| {
+                if g.kind == GraphKind::Speculative
+                    && g.confidence_width == 0
+                    && g.name.contains("packed-verify")
+                {
+                    let key = (g.batch_capacity, g.token_capacity, g.draft_tokens);
+                    return max_packed_by_batch.get(&key) == Some(&g.packed_token_capacity);
+                }
+                true
+            });
+            for g in manifest.graphs.iter().filter(|g| {
+                g.kind == GraphKind::Speculative
+                    && g.confidence_width == 0
+                    && g.name.contains("packed-verify")
+            }) {
+                assert!(
+                    g.input_bindings
+                        .iter()
+                        .any(|b| b.buffer_name == "packed_grammar_mask"),
+                    "retained verifier {} must bind packed_grammar_mask",
+                    g.name
+                );
+            }
+            config
+                .contract
+                .graphs
+                .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+            for (i, g) in manifest.graphs.iter_mut().enumerate() {
+                g.handle = i + 1;
+            }
+            config.limits.max_sequence_tokens = 4096;
+            config.limits.pages = 1024;
+            config.parallelism = ParallelismContract::DpEp {
+                world_size: 4,
+                ep_hetero_recv_tokens: 8192,
+                ep_max_local_tokens: 0,
+                dp_ep_narrow_max_fleet_concurrency: 0,
+            };
+            (Arc::new(config), manifest, Arc::new(frontend))
+        };
+
+        let mut grammar_target: Vec<u32> = b"{\"k\":1}".iter().map(|&b| u32::from(b)).collect();
+        grammar_target.push(256);
+
+        let tok = byte_tokenizer();
+        let schema = json!({
+            "type": "object",
+            "properties": { "k": { "type": "integer" } },
+            "required": ["k"],
+            "additionalProperties": false
+        });
+
+        let run_phase = |preload: &dyn Fn(
+            &[mpsc::SyncSender<Vec<Incoming>>],
+            &Arc<super::super::super::metrics::Metrics>,
+            &GrammarCompiler,
+        ) -> (
+            Vec<super::super::Generation>,
+            Vec<super::super::Generation>,
+            Vec<super::super::Generation>,
+        )| {
+            let (config, manifest, frontend) = build_fixture();
+            let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+            let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+            let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+                config.limits.pages * 4,
+                config.contract.cache.page_tokens,
+                config.decode_weight_bytes,
+                config.completion_token_capacity,
+            ));
+            let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+            let stop = Arc::new(AtomicBool::new(false));
+            let fabric = MockEpFabric::new(4, 8192).with_forbidden_probe(b'X' as u32);
+            fabric.set_confidence_override(Some(0.95));
+            let fabric = Arc::new(fabric);
+            let probe = Arc::new(HeteroSplitPrestageShadowProbe::default());
+            let compiler =
+                GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
+
+            let mut senders = Vec::with_capacity(4);
+            let mut receivers = Vec::with_capacity(4);
+            for _ in 0..4usize {
+                let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+                senders.push(tx);
+                receivers.push(rx);
+            }
+
+            // Pre-load every rank's channel before spawning worker threads so wave 1 sees the
+            // exact intended fleet batch on all 4 ranks with zero startup race.
+            let (r0_streams, unmasked_streams, constrained_streams) =
+                preload(&senders, &metrics, &compiler);
+
+            let mut threads = Vec::with_capacity(4);
+            for (rank, rx) in receivers.into_iter().enumerate() {
+                let r_cfg = config.clone();
+                let r_fe = frontend.clone();
+                let r_stop = stop.clone();
+                let r_metrics = metrics.clone();
+                let r_fleet = fleet_metrics.clone();
+                let r_coord = coordinator.clone();
+                let r_manifest = manifest.clone();
+                let r_fabric = fabric.clone();
+                let r_target = grammar_target.clone();
+                let r_probe = probe.clone();
+                threads.push(thread::spawn(move || {
+                    let _probe_guard = HeteroSplitPrestageShadowProbeGuard::install(r_probe);
+                    let scheduler =
+                        configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                    let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
+                    let mut worker =
+                        new_dp_ep_worker(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 64);
+                    worker.inputs = Some(inputs);
+                    let mut backend =
+                        MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, r_target);
+                    let result = run_dp_ep_rank(rank, &mut worker, &mut backend, &r_coord, &r_fleet);
+                    if let Err(err) = &result {
+                        r_coord.abort(err.clone());
+                    }
+                    result
+                }));
+            }
+            coordinator.wake_all();
+
+            let mut r0_results = Vec::with_capacity(r0_streams.len());
+            for s in r0_streams {
+                r0_results.push(drain_generation(s));
+            }
+            let mut constrained_results = Vec::with_capacity(constrained_streams.len());
+            for s in constrained_streams {
+                constrained_results.push(drain_generation(s));
+            }
+            let mut unmasked_results = Vec::with_capacity(unmasked_streams.len());
+            for s in unmasked_streams {
+                unmasked_results.push(drain_generation(s));
+            }
+
+            stop.store(true, Ordering::Release);
+            drop(senders);
+            coordinator.wake_all();
+            for h in threads {
+                h.join().unwrap().unwrap();
+            }
+
+            (
+                metrics,
+                fabric,
+                probe,
+                r0_results,
+                unmasked_results,
+                constrained_results,
+            )
+        };
+
+        // Phase A: 1-lane unconstrained HeteroSplit waves (`has_any_constrained_lane == false`,
+        // `!has_draft_dependent_lane`) on binding `packed-verify1x8-drafts7-tokens8`. Rank 0 has
+        // 6 back-to-back 200-token prefills (`200 + 200 > 256` keeps one prefill per wave), so
+        // wave 1 prefills all 4 ranks and waves 2..=6 produce 5 HeteroSplit waves on ranks 1..3
+        // (`3 ranks * 5 waves = 15` binding 1-lane unconstrained pre-stage shadow hits).
+        let (metrics_a, fabric_a, probe_a, r0_a, unmasked_a, _) = run_phase(&|senders, metrics, _| {
+            let mut unmasked = Vec::with_capacity(3);
+            for r in 1..4usize {
+                let prompt_u: Vec<u32> = (0..12).map(|k| 30 + (r as u32) * 13 + k).collect();
+                let (inc_u, s_u) =
+                    make_dual_incoming(plain_prompt(prompt_u, 64, None), metrics.clone());
+                senders[r].send(vec![inc_u]).unwrap();
+                unmasked.push(s_u);
+            }
+            let mut r0_batch = Vec::with_capacity(6);
+            let mut r0_streams = Vec::with_capacity(6);
+            for i in 0..6u32 {
+                let prompt: Vec<u32> = (0..200).map(|k| 100 + ((i * 29 + k) % 140)).collect();
+                let (inc, s) = make_dual_incoming(plain_prompt(prompt, 1, None), metrics.clone());
+                r0_batch.push(inc);
+                r0_streams.push(s);
+            }
+            senders[0].send(r0_batch).unwrap();
+            (r0_streams, unmasked, Vec::new())
+        });
+        for (toks, _, reason, _) in r0_a {
+            assert_eq!(reason, "length");
+            assert_eq!(toks.len(), 1);
+        }
+        for (toks, _, reason, _) in unmasked_a {
+            assert_eq!(reason, "length");
+            assert_eq!(toks.len(), 64);
+        }
+        let unmasked_1lane_hits = probe_a.unmasked_1lane_binding.load(Ordering::Relaxed);
+        assert!(
+            unmasked_1lane_hits >= 12,
+            "Phase A must execute >= 12 binding 1-lane unconstrained HeteroSplit pre-stage shadow hits (got {unmasked_1lane_hits})"
+        );
+        assert_eq!(
+            probe_a
+                .constrained_2lane_draft_independent_binding
+                .load(Ordering::Relaxed),
+            0,
+            "Phase A has no constrained lanes"
+        );
+        assert_eq!(
+            probe_a.other_shadow_entries.load(Ordering::Relaxed),
+            0,
+            "Phase A should only hit 1-lane binding unmasked pre-stage shadow entries"
+        );
+        assert_eq!(
+            metrics_a.hetero_split_prestage_stats().0,
+            unmasked_1lane_hits as u64,
+            "Phase A metrics pre-stage counter must match exact 1-lane binding shadow entries"
+        );
+        assert_eq!(
+            fabric_a.read_grammar_drafts_count.load(Ordering::Relaxed),
+            0,
+            "Phase A unmasked HeteroSplit pre-stage waves must skip packed_grammar_drafts readback"
+        );
+        assert_eq!(metrics_a.split_masked_midpoint_deferrals(), 0);
+        assert!(
+            fabric_a
+                .launches()
+                .iter()
+                .any(|(_, name, _, _, _)| name == "packed-verify1x8-drafts7-tokens8"),
+            "Phase A must launch binding packed-verify1x8-drafts7-tokens8 verifier"
+        );
+
+        // Phase B: 2-lane binding draft-independent constrained HeteroSplit waves (`remaining == 1`,
+        // `has_any_constrained_lane == true`, `!has_draft_dependent_lane`) on binding
+        // `packed-verify2x8-drafts7-tokens16`. Ranks 1..3 each pre-load `[unmasked(max_new=32),
+        // json_schema(max_new=2)]` (`12 + 12 = 24 <= 256` packs both into wave 1's prefill), while
+        // rank 0 pre-loads 4 back-to-back 200-token prefills. Wave 1 emits token 0 (`{`) for each
+        // constrained request leaving `remaining == 1`; wave 2 runs a 2-lane HeteroSplit pre-stage
+        // shadow wave on every rank 1..3 (3 binding 2-lane draft-independent pre-stage hits) and
+        // completes each constrained request with exact position-0 masked token `"` and zero
+        // `packed_grammar_drafts` readbacks.
+        let (metrics_b, fabric_b, probe_b, r0_b, unmasked_b, constrained_b) =
+            run_phase(&|senders, metrics, compiler| {
+                let mut unmasked = Vec::with_capacity(3);
+                let mut constrained = Vec::with_capacity(3);
+                for r in 1..4usize {
+                    let prompt_u: Vec<u32> = (0..12).map(|k| 30 + (r as u32) * 13 + k).collect();
+                    let prompt_m: Vec<u32> = (0..12).map(|k| 50 + (r as u32) * 7 + k).collect();
+                    let matcher = compiler.compile_json_schema(&schema).unwrap();
+                    let (inc_u, s_u) =
+                        make_dual_incoming(plain_prompt(prompt_u, 32, None), metrics.clone());
+                    let (inc_m, s_m) = make_dual_incoming(
+                        plain_prompt(prompt_m, 2, Some(matcher)),
+                        metrics.clone(),
+                    );
+                    senders[r].send(vec![inc_u, inc_m]).unwrap();
+                    unmasked.push(s_u);
+                    constrained.push(s_m);
+                }
+                let mut r0_batch = Vec::with_capacity(4);
+                let mut r0_streams = Vec::with_capacity(4);
+                for i in 0..4u32 {
+                    let prompt: Vec<u32> = (0..200).map(|k| 120 + ((i * 41 + k) % 130)).collect();
+                    let (inc, s) =
+                        make_dual_incoming(plain_prompt(prompt, 1, None), metrics.clone());
+                    r0_batch.push(inc);
+                    r0_streams.push(s);
+                }
+                senders[0].send(r0_batch).unwrap();
+                (r0_streams, unmasked, constrained)
+            });
+        for (toks, _, reason, _) in r0_b {
+            assert_eq!(reason, "length");
+            assert_eq!(toks.len(), 1);
+        }
+        for (toks, _, reason, _) in constrained_b {
+            assert_eq!(reason, "length");
+            assert_eq!(
+                toks,
+                vec![b'{' as u32, b'"' as u32],
+                "position-0 grammar masking must be enforced on pre-staged draft-independent HeteroSplit waves"
+            );
+        }
+        for (toks, _, reason, _) in unmasked_b {
+            assert_eq!(reason, "length");
+            assert_eq!(toks.len(), 32);
+        }
+        let constrained_2lane_hits = probe_b
+            .constrained_2lane_draft_independent_binding
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            constrained_2lane_hits, 3,
+            "Phase B must execute exactly 3 binding 2-lane draft-independent constrained HeteroSplit pre-stage shadow hits (1 per decode rank 1..3, got {constrained_2lane_hits})"
+        );
+        assert_eq!(
+            fabric_b.read_grammar_drafts_count.load(Ordering::Relaxed),
+            0,
+            "Phase B draft-independent HeteroSplit pre-stage waves must skip packed_grammar_drafts readback"
+        );
+        assert_eq!(metrics_b.split_masked_midpoint_deferrals(), 0);
+        assert!(
+            metrics_b.hetero_split_prestage_stats().0 >= constrained_2lane_hits as u64,
+            "Phase B metrics pre-stage counter must include all 3 binding 2-lane constrained shadow hits"
+        );
+        assert!(
+            fabric_b
+                .launches()
+                .iter()
+                .any(|(_, name, _, _, _)| name == "packed-verify2x8-drafts7-tokens16"),
+            "Phase B must launch binding packed-verify2x8-drafts7-tokens16 verifier"
         );
     }
 
