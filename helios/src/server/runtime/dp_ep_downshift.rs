@@ -50,7 +50,10 @@ pub(super) struct DownshiftShadowMeta {
     pub(super) carried: Carried,
     pub(super) checkpoint_accounting: crate::scheduler::CheckpointAccounting,
     pub(super) initial_prompt_tokens: usize,
-    pub(super) has_reasoning: bool,
+    pub(super) held_logprobs: std::collections::VecDeque<Option<crate::execution::TokenLogprobs>>,
+    /// Exact `OutputConfig` option passed to `output::Decoder::new` on the owner
+    /// (`Some(cfg)` when a reasoning decoder is live, `None` when none is active).
+    pub(super) reasoning_config: Option<Option<crate::output::OutputConfig>>,
     pub(super) reasoning_open: Option<bool>,
 }
 
@@ -186,12 +189,18 @@ pub(super) fn execute_wide_to_narrow_downshift(
                 .carried
                 .prompt_tokens
                 .unwrap_or(incoming.prompt.tokens.len());
+            debug_assert_eq!(
+                parked.reasoning.is_some(),
+                parked.reasoning_config.is_some(),
+                "downshift parked reasoning decoder and recorded config must stay in sync"
+            );
             let meta = DownshiftShadowMeta {
                 last_token: parked.last_token,
                 carried: parked.carried,
                 checkpoint_accounting: parked.checkpoint_accounting.clone(),
                 initial_prompt_tokens,
-                has_reasoning: parked.reasoning.is_some(),
+                held_logprobs: parked.held_logprobs.clone(),
+                reasoning_config: parked.reasoning_config.clone(),
                 reasoning_open: parked
                     .reasoning
                     .as_ref()
@@ -771,7 +780,8 @@ mod tests {
             carried: Carried::default(),
             checkpoint_accounting: Default::default(),
             initial_prompt_tokens: 3,
-            has_reasoning: false,
+            held_logprobs: std::collections::VecDeque::new(),
+            reasoning_config: None,
             reasoning_open: None,
         };
         let mut parked_text = worker
@@ -797,7 +807,8 @@ mod tests {
             carried: Carried::default(),
             checkpoint_accounting: Default::default(),
             initial_prompt_tokens: 2,
-            has_reasoning: false,
+            held_logprobs: std::collections::VecDeque::new(),
+            reasoning_config: None,
             reasoning_open: None,
         };
         let mut parked_tok = worker
@@ -1347,5 +1358,296 @@ mod tests {
             }
         });
         assert!(shared_closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn narrow_owned_prefill_work_excludes_only_downshift_readmitted_not_general_readmissions() {
+        use crate::{
+            execution::dp_ep::NarrowCancelMasks,
+            scheduler::PolicyConfig,
+        };
+        use std::sync::{atomic::AtomicBool, mpsc};
+
+        let (config, manifest, frontend) = dual_catalog_fixture(4);
+        let (scheduler, _) = super::super::dp_ep_runtime::configure_dual_rank_scheduler(
+            &config,
+            &manifest,
+            PolicyConfig::default(),
+        )
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(4);
+        let mut worker = super::super::dp_ep_runtime::new_dp_ep_worker(
+            &config, &frontend, &stop, &metrics, scheduler, rx, 8,
+        );
+
+        // 1. Put one request through the real `park_wide_slots_for_narrow_downshift` path so it
+        //    becomes a live-downshift continuation (`downshift_readmitted == true`).
+        let (inc_downshift, _s_downshift) = make_dual_incoming(
+            plain_prompt((0..40).map(|k| 10 + k as u32).collect(), 16, None),
+            metrics.clone(),
+        );
+        worker.pending.push_back(inc_downshift);
+        assert!(matches!(
+            worker.admit().unwrap(),
+            std::ops::ControlFlow::Continue(true)
+        ));
+        let mut parked_downshift = worker.park_wide_slots_for_narrow_downshift().unwrap();
+        assert_eq!(parked_downshift.len(), 1);
+        let (_, downshift_inc, downshift_parked) = parked_downshift.pop().unwrap();
+        assert!(downshift_inc.readmitted);
+        assert!(downshift_parked.downshift_readmitted);
+
+        // 2. Switch scheduler to Narrow and admit three owned slots with uncached prompt tokens:
+        //    - `downshift`: live-downshift continuation (`readmitted = true, downshift_readmitted = true`)
+        //    - `general_readmit`: pre-existing preemption/grammar/requeue readmission (`readmitted = true, downshift_readmitted = false`)
+        //    - `fresh`: brand-new request (`readmitted = false, downshift_readmitted = false`)
+        super::super::dp_ep_runtime::sync_scheduler_mode(&mut worker, ExecutionMode::Narrow)
+            .unwrap();
+        let (mut inc_general_readmit, _s_gen) = make_dual_incoming(
+            plain_prompt((0..40).map(|k| 60 + k as u32).collect(), 16, None),
+            metrics.clone(),
+        );
+        inc_general_readmit.readmitted = true;
+        let (inc_fresh, _s_fresh) = make_dual_incoming(
+            plain_prompt((0..40).map(|k| 110 + k as u32).collect(), 16, None),
+            metrics.clone(),
+        );
+
+        worker.parked.push_back((downshift_inc, downshift_parked));
+        worker.pending.push_back(inc_general_readmit);
+        worker.pending.push_back(inc_fresh);
+        assert!(matches!(
+            worker.admit().unwrap(),
+            std::ops::ControlFlow::Continue(true)
+        ));
+        assert_eq!(worker.active_count(), 3);
+
+        // Identify slots by `active_downshift_readmitted` vs `incoming.readmitted`.
+        let downshift_slot = (0..worker.active.len())
+            .find(|&s| worker.active[s].is_some() && worker.active_downshift_readmitted[s])
+            .expect("downshift continuation active slot");
+        let general_readmit_slot = (0..worker.active.len())
+            .find(|&s| {
+                worker.active[s]
+                    .as_ref()
+                    .is_some_and(|a| a.incoming.readmitted && !worker.active_downshift_readmitted[s])
+            })
+            .expect("general readmitted active slot");
+        let fresh_slot = (0..worker.active.len())
+            .find(|&s| {
+                worker.active[s]
+                    .as_ref()
+                    .is_some_and(|a| !a.incoming.readmitted)
+            })
+            .expect("fresh active slot");
+
+        let work = worker
+            .narrow_owned_prefill_work(&NarrowCancelMasks::default())
+            .unwrap();
+        assert_eq!(
+            work.len(),
+            2,
+            "narrow_owned_prefill_work must include both fresh (slot {fresh_slot}) and general readmitted (slot {general_readmit_slot}) while excluding only live-downshift slot {downshift_slot}, got {work:?}"
+        );
+
+        // 3. Re-queuing the downshift continuation through a non-downshift park resets
+        //    `downshift_readmitted` to false so a subsequent Narrow readmission is no longer
+        //    excluded.
+        let downshift_handle = worker.active[downshift_slot].as_ref().unwrap().request;
+        worker.scheduler.cancel(downshift_handle).unwrap();
+        worker.requeue(downshift_handle, false);
+        assert_eq!(worker.parked.len(), 1);
+        assert!(worker.parked[0].0.readmitted);
+        assert!(
+            !worker.parked[0].1.downshift_readmitted,
+            "non-downshift requeue must reset downshift_readmitted to false"
+        );
+        assert!(matches!(
+            worker.admit().unwrap(),
+            std::ops::ControlFlow::Continue(true)
+        ));
+        let work_after_requeue = worker
+            .narrow_owned_prefill_work(&NarrowCancelMasks::default())
+            .unwrap();
+        assert_eq!(
+            work_after_requeue.len(),
+            3,
+            "after non-downshift requeue + readmission, all 3 owned Narrow prefill slots must be reported"
+        );
+    }
+
+    #[test]
+    fn downshift_shadow_reconstruction_preserves_held_logprobs_and_reasoning_config_after_cut_cleared()
+    {
+        use crate::{
+            execution::TokenLogprobs,
+            model::contract::{ReasoningParser, ReasoningParserKind},
+            output::{
+                OutputConfig,
+                tagged::{OutputConfig as TaggedConfig, OutputStart},
+            },
+            scheduler::PolicyConfig,
+        };
+        use std::sync::{atomic::AtomicBool, mpsc};
+
+        let (mut config, manifest, frontend) = dual_catalog_fixture(4);
+        config.max_top_logprobs = 4;
+        let (scheduler, _) = super::super::dp_ep_runtime::configure_dual_rank_scheduler(
+            &config,
+            &manifest,
+            PolicyConfig::default(),
+        )
+        .unwrap();
+        let stop = AtomicBool::new(false);
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            0,
+            config.completion_token_capacity,
+        ));
+        let (_tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(4);
+        let mut worker = super::super::dp_ep_runtime::new_dp_ep_worker(
+            &config, &frontend, &stop, &metrics, scheduler, rx, 4,
+        );
+
+        let mut think_syntax = config.contract.frontend.clone();
+        think_syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: Vec::new(),
+        });
+        // Owner decoder config: starts in Reasoning (`reasoning_open() == true`).
+        let cut_output_cfg = OutputConfig {
+            syntax: think_syntax.clone(),
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Reasoning,
+                tools: Vec::new(),
+            },
+            control_tokens: Vec::new(),
+        };
+        // Distinct fallback `grammar_reasoning` config: starts in Content (`reasoning_open() == false`).
+        let grammar_output_cfg = OutputConfig {
+            syntax: think_syntax,
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: Vec::new(),
+            },
+            control_tokens: Vec::new(),
+        };
+
+        let mut prompt = plain_prompt(vec![88, 89, 90], 16, None);
+        prompt.logprobs = true;
+        prompt.reasoning_cut = Some(ReasoningCut {
+            close: vec![42],
+            after: 8,
+            output: Some(cut_output_cfg),
+        });
+        prompt.grammar_reasoning = Some(grammar_output_cfg);
+        let (inc, _stream) = make_dual_incoming(prompt, metrics.clone());
+        worker.pending.push_back(inc);
+        assert!(matches!(
+            worker.admit().unwrap(),
+            std::ops::ControlFlow::Continue(true)
+        ));
+        let slot = (0..worker.active.len())
+            .find(|&s| worker.active[s].is_some())
+            .expect("admitted active slot");
+
+        // Attach non-empty `held_logprobs` frames (both `Some` and `None`) and simulate a
+        // grammar transition clearing `incoming.prompt.reasoning_cut = None` while retaining
+        // the owner's reasoning decoder (`drop_reasoning == false`, `runtime.rs:6414`).
+        let expected_logprobs: std::collections::VecDeque<Option<TokenLogprobs>> = vec![
+            Some(TokenLogprobs {
+                token: 65,
+                logprob: -0.25,
+                top: vec![(65, -0.25), (66, -1.75)],
+            }),
+            None,
+            Some(TokenLogprobs {
+                token: 67,
+                logprob: -0.5,
+                top: vec![(67, -0.5)],
+            }),
+        ]
+        .into();
+        {
+            let active = worker.active[slot].as_mut().unwrap();
+            active.held_logprobs = expected_logprobs.clone();
+            let decoder = active.reasoning.as_mut().expect("owner reasoning decoder");
+            let _ = decoder.push(b'A' as u32).unwrap();
+            assert!(
+                decoder.reasoning_open(),
+                "owner reasoning decoder built from cut.output must stay open on ordinary text"
+            );
+            active.incoming.prompt.reasoning_cut = None;
+        }
+
+        // Park via the production live-downshift helper and construct `DownshiftShadowMeta`
+        // identically to `execute_wide_to_narrow_downshift`.
+        let mut parked_slots = worker.park_wide_slots_for_narrow_downshift().unwrap();
+        assert_eq!(parked_slots.len(), 1);
+        let (_, owner_incoming, owner_parked) = parked_slots.pop().unwrap();
+        assert!(owner_incoming.prompt.reasoning_cut.is_none());
+        assert!(owner_parked.reasoning.is_some());
+        assert!(owner_parked.reasoning_config.is_some());
+        assert_eq!(owner_parked.held_logprobs, expected_logprobs);
+
+        let mut shadow_incoming = owner_incoming.clone_shadow_replica();
+        shadow_incoming.prompt.tokens.push(b'A' as u32);
+        let meta = super::DownshiftShadowMeta {
+            last_token: Some(b'A' as u32),
+            carried: owner_parked.carried,
+            checkpoint_accounting: owner_parked.checkpoint_accounting.clone(),
+            initial_prompt_tokens: 3,
+            held_logprobs: owner_parked.held_logprobs.clone(),
+            reasoning_config: owner_parked.reasoning_config.clone(),
+            reasoning_open: owner_parked
+                .reasoning
+                .as_ref()
+                .map(crate::server::output::Decoder::reasoning_open),
+        };
+        assert_eq!(meta.reasoning_open, Some(true));
+
+        let shadow_parked = worker
+            .reconstruct_shadow_parked_for_downshift(&shadow_incoming, &meta)
+            .expect("recorded reasoning_config must reconstruct matching shadow decoder even after reasoning_cut is cleared");
+        assert_eq!(
+            shadow_parked.held_logprobs, expected_logprobs,
+            "shadow Parked must preserve owner's held_logprobs queue bit-identically"
+        );
+        assert!(
+            shadow_parked
+                .reasoning
+                .as_ref()
+                .is_some_and(crate::server::output::Decoder::reasoning_open),
+            "shadow reasoning decoder must match owner's reasoning_open == true"
+        );
+        assert!(shadow_parked.downshift_readmitted);
+
+        // Negative control: reconstructing from the cleared `incoming.prompt` fallback
+        // (`grammar_reasoning`, `OutputStart::Content`) instead of the recorded config trips
+        // the `reasoning_open` parity abort — proving the recorded config is load-bearing.
+        let mut stale_fallback_meta = meta;
+        stale_fallback_meta.reasoning_config = Some(shadow_incoming.prompt.grammar_reasoning.clone());
+        let err = worker
+            .reconstruct_shadow_parked_for_downshift(&shadow_incoming, &stale_fallback_meta)
+            .err()
+            .expect("stale grammar_reasoning fallback must trip reasoning_open parity check");
+        assert!(
+            err.to_string()
+                .contains("DP-EP downshift shadow reasoning state mismatch"),
+            "unexpected error: {err}"
+        );
     }
 }
