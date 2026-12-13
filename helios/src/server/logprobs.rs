@@ -337,8 +337,19 @@ pub(super) fn write_chat_json(
     options: &super::inference::LogprobOptions,
     frontend: &Frontend,
 ) -> Result<()> {
-    let per_entry = 64 + options.top.min(32) * 56;
-    out.reserve(16 + entries.len() * per_entry);
+    let top_hint: usize = if options.ids.is_empty() {
+        entries
+            .iter()
+            .map(|e| e.value.top.len().min(options.top))
+            .sum()
+    } else {
+        entries.iter().map(|e| e.value.top.len()).sum()
+    };
+    out.reserve(
+        16usize
+            .saturating_add(entries.len().saturating_mul(64))
+            .saturating_add(top_hint.saturating_mul(56)),
+    );
     out.push_str(r#"{"content":["#);
     for (idx, entry) in entries.iter().enumerate() {
         if idx != 0 {
@@ -377,8 +388,19 @@ pub(super) fn write_legacy_json(
     echo_offset: usize,
 ) -> Result<()> {
     const INLINE_TOP: usize = 8;
-    let per_entry = 48 + options.top.min(32) * 24;
-    out.reserve(64 + entries.len() * per_entry);
+    let top_hint: usize = if options.ids.is_empty() {
+        entries
+            .iter()
+            .map(|e| e.value.top.len().min(options.top))
+            .sum()
+    } else {
+        entries.iter().map(|e| e.value.top.len()).sum()
+    };
+    out.reserve(
+        64usize
+            .saturating_add(entries.len().saturating_mul(48))
+            .saturating_add(top_hint.saturating_mul(24)),
+    );
     out.push_str(r#"{"tokens":["#);
     for (idx, entry) in entries.iter().enumerate() {
         if idx != 0 {
@@ -1831,27 +1853,46 @@ mod prompt_tests {
 
         for top in [1usize, 5, 8, 9, 15] {
             for token_ids in [false, true] {
-                let options = LogprobOptions {
-                    top,
-                    token_ids,
-                    ids: vec![],
-                };
-                let formatted = super::format(&entry, &options, &frontend).unwrap();
-                let expected = super::legacy(std::slice::from_ref(&formatted));
-                let mut raw = String::new();
-                super::write_legacy_json(
-                    &mut raw,
-                    std::slice::from_ref(&entry),
-                    &options,
-                    &frontend,
-                    0,
-                )
-                .unwrap();
-                let actual: Value = serde_json::from_str(&raw).unwrap();
-                assert_eq!(
-                    actual, expected,
-                    "write_legacy_json mismatch for top={top} token_ids={token_ids}"
-                );
+                for ids in [vec![], vec![0u32, 1, 2]] {
+                    let options = LogprobOptions {
+                        top,
+                        token_ids,
+                        ids,
+                    };
+                    let formatted = super::format(&entry, &options, &frontend).unwrap();
+                    let expected_chat = super::chat(std::slice::from_ref(&formatted));
+                    let mut raw_chat = String::new();
+                    super::write_chat_json(
+                        &mut raw_chat,
+                        std::slice::from_ref(&entry),
+                        &options,
+                        &frontend,
+                    )
+                    .unwrap();
+                    let actual_chat: Value = serde_json::from_str(&raw_chat).unwrap();
+                    assert_eq!(
+                        actual_chat, expected_chat,
+                        "write_chat_json mismatch for top={top} token_ids={token_ids} ids={:?}",
+                        options.ids
+                    );
+
+                    let expected = super::legacy(std::slice::from_ref(&formatted));
+                    let mut raw = String::new();
+                    super::write_legacy_json(
+                        &mut raw,
+                        std::slice::from_ref(&entry),
+                        &options,
+                        &frontend,
+                        0,
+                    )
+                    .unwrap();
+                    let actual: Value = serde_json::from_str(&raw).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "write_legacy_json mismatch for top={top} token_ids={token_ids} ids={:?}",
+                        options.ids
+                    );
+                }
             }
         }
     }
@@ -1860,7 +1901,9 @@ mod prompt_tests {
     fn prompt_and_append_legacy_match_reference_across_sparse_echo_and_token_ids() {
         use crate::execution::{PromptLogprobs, TokenLogprobs};
 
-        fn reference_prompt(
+        // Frozen pre-optimization `prompt()` implementation for exact behavioral parity,
+        // including `None`-slot lookup-error swallowing and `Some`-slot error propagation.
+        fn frozen_base_prompt(
             tokens: &[u32],
             values: &[Option<PromptLogprobs>],
             top: usize,
@@ -1868,12 +1911,15 @@ mod prompt_tests {
             frontend: &crate::frontend::Frontend,
             offset: &mut usize,
             echo: bool,
-        ) -> (Vec<Value>, Value) {
+        ) -> crate::Result<(Vec<Value>, Value)> {
+            if tokens.len() != values.len() {
+                return Err("prompt logprob token count mismatch".into());
+            }
             let mut dictionaries = Vec::with_capacity(tokens.len());
             let (mut texts, mut probabilities, mut alternatives, mut offsets) =
                 (vec![], vec![], vec![], vec![]);
-            let text = |id| -> String {
-                String::from_utf8_lossy(frontend.token_bytes(id).unwrap()).into_owned()
+            let text = |id| -> crate::Result<String> {
+                Ok(String::from_utf8_lossy(frontend.token_bytes(id)?).into_owned())
             };
             let displayed = |id, decoded: &str| {
                 if token_ids {
@@ -1882,9 +1928,13 @@ mod prompt_tests {
                     decoded.to_owned()
                 }
             };
-            let number = |lp: f32| if lp.is_finite() { lp } else { -9999.0 };
+            let number = |lp: f32| if lp.is_finite() { lp } else { -9999. };
             for (&token, value) in tokens.iter().zip(values) {
-                let decoded = text(token);
+                let decoded = if value.is_none() {
+                    text(token).unwrap_or_default()
+                } else {
+                    text(token)?
+                };
                 let shown = displayed(token, &decoded);
                 if echo {
                     texts.push(json!(shown));
@@ -1892,34 +1942,34 @@ mod prompt_tests {
                     *offset += shown.chars().count();
                 }
                 let Some(value) = value else {
-                    dictionaries.push(Value::Null);
                     if echo {
                         probabilities.push(Value::Null);
                         alternatives.push(Value::Null);
                     }
+                    dictionaries.push(Value::Null);
                     continue;
                 };
                 let mut dictionary = serde_json::Map::new();
                 let mut legacy = serde_json::Map::new();
-                let mut rank = 1usize;
+                let mut rank = 1;
                 for (index, &(id, lp)) in value.value.top.iter().take(top).enumerate() {
                     if index > 0 && lp < value.value.top[index - 1].1 {
                         rank = index + 1;
                     }
-                    let alt_decoded = text(id);
+                    let decoded = text(id)?;
                     dictionary.insert(
                         id.to_string(),
-                        json!({"logprob": number(lp), "rank": rank, "decoded_token": alt_decoded}),
+                        json!({"logprob":number(lp),"rank":rank,"decoded_token":decoded}),
                     );
                     if echo {
                         legacy
-                            .entry(displayed(id, &alt_decoded))
+                            .entry(displayed(id, &decoded))
                             .or_insert_with(|| json!(number(lp)));
                     }
                 }
                 dictionary.insert(
                     token.to_string(),
-                    json!({"logprob": number(value.value.logprob), "rank": value.rank, "decoded_token": decoded}),
+                    json!({"logprob":number(value.value.logprob),"rank":value.rank,"decoded_token":decoded}),
                 );
                 dictionaries.push(Value::Object(dictionary));
                 if echo {
@@ -1930,19 +1980,22 @@ mod prompt_tests {
                     alternatives.push(Value::Object(legacy));
                 }
             }
-            (
+            Ok((
                 dictionaries,
-                json!({"tokens": texts, "token_logprobs": probabilities, "top_logprobs": alternatives, "text_offset": offsets}),
-            )
+                json!({"tokens":texts,"token_logprobs":probabilities,
+                    "top_logprobs":alternatives,"text_offset":offsets}),
+            ))
         }
 
         let pieces = ["hello", " 東京", "\"quoted\"", "world"];
         let frontend = crate::server::output::tests::frontend(&pieces);
 
-        // Cover: None, token at top[0], None, token in middle with distinct top lp + duplicate,
-        // token absent from top, and non-finite logprob clamping.
-        let tokens = [0u32, 1, 2, 3, 1, 2];
+        // Cover: known None, unknown-token-id None (swallowed lookup error), token at top[0],
+        // None, token in middle with distinct top lp + duplicate, token absent from top, and
+        // non-finite logprob clamping.
+        let tokens = [0u32, 999_999, 1, 2, 3, 1, 2];
         let values = [
+            None,
             None,
             Some(PromptLogprobs {
                 value: TokenLogprobs {
@@ -1983,7 +2036,8 @@ mod prompt_tests {
             for token_ids in [false, true] {
                 let mut off_ref = 0usize;
                 let (dicts_ref, leg_ref) =
-                    reference_prompt(&tokens, &values, 4, token_ids, &frontend, &mut off_ref, echo);
+                    frozen_base_prompt(&tokens, &values, 4, token_ids, &frontend, &mut off_ref, echo)
+                        .unwrap();
                 let mut off_all = 0usize;
                 let (dicts_all, leg_all) =
                     super::prompt(&tokens, &values, 4, token_ids, &frontend, &mut off_all, echo)
@@ -2001,10 +2055,47 @@ mod prompt_tests {
                     "prompt legacy mismatch for echo={echo} token_ids={token_ids}"
                 );
 
+                // Unknown token ID in a `Some` slot must still fail with an error in both base and head.
+                let bad_tokens = [999_999u32];
+                let bad_values = [Some(PromptLogprobs {
+                    value: TokenLogprobs {
+                        token: 999_999,
+                        logprob: -0.5,
+                        top: vec![],
+                    },
+                    rank: 1,
+                })];
+                let mut off_bad_ref = 0usize;
+                let mut off_bad_head = 0usize;
+                assert!(
+                    frozen_base_prompt(
+                        &bad_tokens,
+                        &bad_values,
+                        4,
+                        token_ids,
+                        &frontend,
+                        &mut off_bad_ref,
+                        echo
+                    )
+                    .is_err()
+                );
+                assert!(
+                    super::prompt(
+                        &bad_tokens,
+                        &bad_values,
+                        4,
+                        token_ids,
+                        &frontend,
+                        &mut off_bad_head,
+                        echo
+                    )
+                    .is_err()
+                );
+
                 let mut off_split = 0usize;
                 let (mut dicts_a, mut leg_a) = super::prompt(
-                    &tokens[..3],
-                    &values[..3],
+                    &tokens[..4],
+                    &values[..4],
                     4,
                     token_ids,
                     &frontend,
@@ -2013,8 +2104,8 @@ mod prompt_tests {
                 )
                 .unwrap();
                 let (dicts_b, leg_b) = super::prompt(
-                    &tokens[3..],
-                    &values[3..],
+                    &tokens[4..],
+                    &values[4..],
                     4,
                     token_ids,
                     &frontend,
