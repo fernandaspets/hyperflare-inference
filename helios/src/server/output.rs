@@ -21,6 +21,8 @@ const MAX_SYNTHESIZED_TOOL_CALL_ID_LEN: usize = 40;
 const SYNTHESIZED_TOOL_CALL_ID_LEN: usize = 37;
 const _: () = assert!(SYNTHESIZED_TOOL_CALL_ID_LEN <= MAX_SYNTHESIZED_TOOL_CALL_ID_LEN);
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
 /// Derives a deterministic, fixed-length ASCII tool-call identifier (`call_`
 /// followed by 32 lowercase hexadecimal digits) from a scope identifier and
 /// call index.
@@ -29,8 +31,6 @@ const _: () = assert!(SYNTHESIZED_TOOL_CALL_ID_LEN <= MAX_SYNTHESIZED_TOOL_CALL_
 /// injective and bounds the identifier at 37 characters regardless of request
 /// counter magnitude or call index.
 fn synthesize_tool_call_id(scope_id: &str, index: usize) -> String {
-    use std::fmt::Write as _;
-
     let mut hasher = Sha256::new();
     hasher.update(b"flare-tool-call-id-v1\0");
     hasher.update((scope_id.len() as u64).to_le_bytes());
@@ -38,14 +38,163 @@ fn synthesize_tool_call_id(scope_id: &str, index: usize) -> String {
     hasher.update((index as u64).to_le_bytes());
     let digest = hasher.finalize();
 
-    let mut id = String::with_capacity(SYNTHESIZED_TOOL_CALL_ID_LEN);
-    id.push_str("call_");
-    for byte in &digest[..16] {
-        let _ = write!(&mut id, "{byte:02x}");
+    let mut buf = [0u8; SYNTHESIZED_TOOL_CALL_ID_LEN];
+    buf[..5].copy_from_slice(b"call_");
+    for (i, &byte) in digest[..16].iter().enumerate() {
+        buf[5 + i * 2] = HEX_LOWER[(byte >> 4) as usize];
+        buf[5 + i * 2 + 1] = HEX_LOWER[(byte & 0x0f) as usize];
     }
+    let id = String::from_utf8(buf.to_vec()).expect("ASCII hexadecimal tool call ID");
     debug_assert_eq!(id.len(), SYNTHESIZED_TOOL_CALL_ID_LEN);
     debug_assert!(id.len() <= MAX_SYNTHESIZED_TOOL_CALL_ID_LEN);
     id
+}
+
+#[derive(Debug)]
+enum JsonObjectError {
+    InvalidJson(serde_json::Error),
+    NotObject,
+}
+
+/// Validates any JSON value through `serde_json`'s full scalar, string-escape,
+/// number-range, and recursion-depth checks without materializing a DOM tree.
+struct ValidJsonValue;
+
+impl<'de> serde::Deserialize<'de> for ValidJsonValue {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct ValueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = ValidJsonValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ValidJsonValue)
+            }
+            fn visit_i64<E>(self, _v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ValidJsonValue)
+            }
+            fn visit_u64<E>(self, _v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ValidJsonValue)
+            }
+            fn visit_f64<E>(self, _v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ValidJsonValue)
+            }
+            fn visit_str<E>(self, _v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ValidJsonValue)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ValidJsonValue)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidJsonValue>()?.is_some() {}
+                Ok(ValidJsonValue)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<ValidJsonKey, ValidJsonValue>()?.is_some() {}
+                Ok(ValidJsonValue)
+            }
+        }
+
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+struct ValidJsonKey;
+
+impl<'de> serde::Deserialize<'de> for ValidJsonKey {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = ValidJsonKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string key")
+            }
+
+            fn visit_str<E>(self, _v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ValidJsonKey)
+            }
+        }
+
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+/// Validates that `input` is a single complete JSON document whose top-level
+/// value is an object, preserving `serde_json::from_str::<Value>` syntax-vs-type
+/// error precedence without allocating DOM nodes.
+fn validate_json_object(input: &str) -> std::result::Result<(), JsonObjectError> {
+    enum TopKind {
+        Object,
+        NonObject,
+    }
+
+    struct TopVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for TopVisitor {
+        type Value = TopKind;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("any valid JSON value")
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> std::result::Result<Self::Value, E> {
+            Ok(TopKind::NonObject)
+        }
+        fn visit_i64<E>(self, _v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(TopKind::NonObject)
+        }
+        fn visit_u64<E>(self, _v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(TopKind::NonObject)
+        }
+        fn visit_f64<E>(self, _v: f64) -> std::result::Result<Self::Value, E> {
+            Ok(TopKind::NonObject)
+        }
+        fn visit_str<E>(self, _v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(TopKind::NonObject)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(TopKind::NonObject)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<ValidJsonValue>()?.is_some() {}
+            Ok(TopKind::NonObject)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map.next_entry::<ValidJsonKey, ValidJsonValue>()?.is_some() {}
+            Ok(TopKind::Object)
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    let kind = serde::Deserializer::deserialize_any(&mut deserializer, TopVisitor)
+        .map_err(JsonObjectError::InvalidJson)?;
+    deserializer.end().map_err(JsonObjectError::InvalidJson)?;
+    match kind {
+        TopKind::Object => Ok(()),
+        TopKind::NonObject => Err(JsonObjectError::NotObject),
+    }
 }
 
 struct Call {
@@ -137,15 +286,18 @@ impl Accumulator {
             .get_mut(index)
             .filter(|call| !call.ended)
             .ok_or("tool end requires an open call")?;
-        let value: Value = serde_json::from_str(&call.arguments).map_err(|error| {
-            crate::ExecutionError::State(crate::Failure::caused_by(
-                format!("tool arguments are not valid JSON: {error}"),
-                error,
-            ))
+        validate_json_object(&call.arguments).map_err(|error| -> crate::Error {
+            match error {
+                JsonObjectError::InvalidJson(error) => {
+                    crate::ExecutionError::State(crate::Failure::caused_by(
+                        format!("tool arguments are not valid JSON: {error}"),
+                        error,
+                    ))
+                    .into()
+                }
+                JsonObjectError::NotObject => "tool arguments must encode a JSON object".into(),
+            }
         })?;
-        if !value.is_object() {
-            return Err("tool arguments must encode a JSON object".into());
-        }
         call.ended = true;
         Ok(())
     }
@@ -1970,11 +2122,12 @@ impl ResponseOutput {
                 if *ended {
                     return Err("tool already ended".into());
                 }
-                let value: Value = serde_json::from_str(arguments)
-                    .map_err(|e| format!("invalid tool arguments: {e}"))?;
-                if !value.is_object() {
-                    return Err("tool arguments must encode a JSON object".into());
-                }
+                validate_json_object(arguments).map_err(|error| match error {
+                    JsonObjectError::InvalidJson(e) => format!("invalid tool arguments: {e}").into(),
+                    JsonObjectError::NotObject => {
+                        crate::Error::from("tool arguments must encode a JSON object")
+                    }
+                })?;
                 *ended = true;
                 self.close(&mut changes)?;
             }
@@ -2368,6 +2521,129 @@ mod logprob_retention_tests {
 
         eprintln!(
             "BENCH decoder_output (100k ByteLevel tokens): plain_push={plain_ns:.1} ns/tok (ev={n0}) | dsml_push={dsml_ns:.1} ns/tok (ev={n1}) | push_protocol={proto_ns:.1} ns/tok (ev={n2}) | logprob_attr_top5={lp_ns:.1} ns/tok (ev={n3})"
+        );
+    }
+
+    #[test]
+    fn validate_json_object_matches_dom_value_validation_on_all_edge_cases() {
+        let deep_valid = format!("{}{}", "{\"a\":".repeat(64), "1".to_owned() + &"}".repeat(64));
+        let deep_overflow = format!(
+            "{}{}",
+            "{\"a\":".repeat(140),
+            "1".to_owned() + &"}".repeat(140)
+        );
+        let cases: Vec<String> = vec![
+            "{}".into(),
+            r#"{"a":1,"b":-2,"c":3.5,"d":true,"e":false,"f":null,"g":[1,"x",{"k":"v\n\t\"\\\u0041\uD83D\uDE80"}]}"#.into(),
+            "  \n\t { \"k\" : [ ] } \r\n ".into(),
+            r#"{"dup":1,"dup":2}"#.into(),
+            r#"{"big_u64":18446744073709551615,"big_i64":-9223372036854775808}"#.into(),
+            // Non-object valid JSON values.
+            "null".into(),
+            "true".into(),
+            "false".into(),
+            "0".into(),
+            "-42".into(),
+            "3.14".into(),
+            r#""hello""#.into(),
+            "[]".into(),
+            r#"[1,{"a":2},true,null]"#.into(),
+            // Syntax errors inside objects and non-objects, trailing tokens, bad escapes, overflow.
+            "".into(),
+            "{".into(),
+            r#"{"a":1,}"#.into(),
+            r#"{a:1}"#.into(),
+            r#"{"a":01}"#.into(),
+            r#"{"a":1} trailing"#.into(),
+            r#"[1, broken]"#.into(),
+            r#"[1, 2] trailing"#.into(),
+            r#"42 trailing"#.into(),
+            r#"{"bad_surrogate":"\uD800"}"#.into(),
+            r#"{"overflow":1e99999}"#.into(),
+            r#"[1e99999]"#.into(),
+            deep_valid,
+            deep_overflow,
+        ];
+
+        for input in &cases {
+            let dom_res: std::result::Result<(), (bool, String)> =
+                match serde_json::from_str::<Value>(input) {
+                    Ok(v) if v.is_object() => Ok(()),
+                    Ok(_) => Err((false, "not_object".into())),
+                    Err(e) => Err((true, e.to_string())),
+                };
+            let fast_res: std::result::Result<(), (bool, String)> =
+                match validate_json_object(input) {
+                    Ok(()) => Ok(()),
+                    Err(JsonObjectError::NotObject) => Err((false, "not_object".into())),
+                    Err(JsonObjectError::InvalidJson(e)) => Err((true, e.to_string())),
+                };
+            assert_eq!(fast_res, dom_res, "validation mismatch on input={input:?}");
+        }
+    }
+
+    #[test]
+    fn synthesize_tool_call_id_matches_sha256_hex_format() {
+        let id = synthesize_tool_call_id("chatcmpl-test-scope", 3);
+        let mut hasher = Sha256::new();
+        hasher.update(b"flare-tool-call-id-v1\0");
+        hasher.update(("chatcmpl-test-scope".len() as u64).to_le_bytes());
+        hasher.update(b"chatcmpl-test-scope");
+        hasher.update((3u64).to_le_bytes());
+        let digest = hasher.finalize();
+        let expected = format!(
+            "call_{}",
+            digest[..16]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(id, expected);
+        assert_eq!(id.len(), SYNTHESIZED_TOOL_CALL_ID_LEN);
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_tool_argument_validation_zero_dom() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Representative ~8 KiB agentic multi-edit tool payload (files, diffs, nested metadata).
+        let mut payload = String::from(r#"{"path":"crates/ember-cli/src/serve/dp_ep_wave.rs","edits":["#);
+        for i in 0..48 {
+            if i > 0 {
+                payload.push(',');
+            }
+            payload.push_str(&format!(
+                r#"{{"line":{},"old":"let value_{i} = compute_slot(lane, token_id);","new":"let value_{i} = compute_slot_fast(lane, token_id, &scratch);","tags":["perf","zero-alloc","lane-{i}"]}}"#,
+                i * 17 + 10
+            ));
+        }
+        payload.push_str(r#"],"dry_run":false,"context":{"attempt":2,"notes":"line1\nline2\t\"quoted\""}}"#);
+
+        const ITERS: usize = 5_000;
+        let t0 = Instant::now();
+        let mut dom_ok = 0usize;
+        for _ in 0..ITERS {
+            let v: Value = serde_json::from_str(black_box(&payload)).unwrap();
+            dom_ok += usize::from(v.is_object());
+        }
+        let dom_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        let t1 = Instant::now();
+        let mut fast_ok = 0usize;
+        for _ in 0..ITERS {
+            validate_json_object(black_box(&payload)).unwrap();
+            fast_ok += 1;
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+        assert_eq!(dom_ok, ITERS);
+        assert_eq!(fast_ok, ITERS);
+
+        eprintln!(
+            "BENCH tool_arg_validate ({} B payload, {ITERS} iters): dom={dom_ns:.1} ns/call fast={fast_ns:.1} ns/call speedup={:.2}x",
+            payload.len(),
+            dom_ns / fast_ns
         );
     }
 }
