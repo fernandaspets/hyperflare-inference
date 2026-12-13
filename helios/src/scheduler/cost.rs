@@ -662,6 +662,14 @@ fn hash_key(key: &Key) -> u64 {
     h ^ (h >> 33)
 }
 
+/// Outcome of inserting a unique key into [`KeyIndex`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyInsert {
+    Inserted,
+    Duplicate,
+    Full,
+}
+
 /// Immutable tagged open-addressed power-of-two table mapping `Key -> entry index`.
 /// Each non-zero bucket packs `(hash_tag_u32 << 32) | (entry_idx + 1)` with load <= 50%
 /// so negative probes terminate in L1 without touching `entries`.
@@ -688,37 +696,42 @@ impl KeyIndex {
         key: Key,
         entry_idx: usize,
         entries: &[(Key, Estimate)],
-    ) -> bool {
-        debug_assert!(!self.buckets.is_empty());
+    ) -> KeyInsert {
+        let len = self.buckets.len();
+        if len == 0 {
+            return KeyInsert::Full;
+        }
         debug_assert!(entry_idx < u32::MAX as usize);
         let h = hash_key(&key);
         let tag = h & 0xffff_ffff_0000_0000;
         let mut slot = (h as usize) & self.mask;
-        loop {
+        for _ in 0..len {
             let word = self.buckets[slot];
             if word == 0 {
                 self.buckets[slot] = tag | ((entry_idx as u64) + 1);
-                return true;
+                return KeyInsert::Inserted;
             }
             if (word & 0xffff_ffff_0000_0000) == tag {
                 let existing = (word as u32 - 1) as usize;
                 if entries[existing].0 == key {
-                    return false;
+                    return KeyInsert::Duplicate;
                 }
             }
             slot = (slot + 1) & self.mask;
         }
+        KeyInsert::Full
     }
 
     #[inline]
     fn get(&self, key: &Key, entries: &[(Key, Estimate)]) -> Option<usize> {
-        if self.buckets.is_empty() {
+        let len = self.buckets.len();
+        if len == 0 {
             return None;
         }
         let h = hash_key(key);
         let tag = h & 0xffff_ffff_0000_0000;
         let mut slot = (h as usize) & self.mask;
-        loop {
+        for _ in 0..len {
             let word = self.buckets[slot];
             if word == 0 {
                 return None;
@@ -731,6 +744,7 @@ impl KeyIndex {
             }
             slot = (slot + 1) & self.mask;
         }
+        None
     }
 }
 
@@ -1151,8 +1165,10 @@ impl ActionCosts {
                 packed: graph.packed_token_capacity,
             };
             let entry_idx = entries.len();
-            if !index.insert_unique(key, entry_idx, &entries) {
-                return Err("prepared graphs require unique shapes".into());
+            match index.insert_unique(key, entry_idx, &entries) {
+                KeyInsert::Inserted => {}
+                KeyInsert::Duplicate => return Err("prepared graphs require unique shapes".into()),
+                KeyInsert::Full => return Err("cost model key index capacity exhausted".into()),
             }
             let entry_u32 = entry_idx as u32;
             let prefill_slot = if key.kind.is_prefill() && key.batch == 1 {
@@ -1229,8 +1245,14 @@ impl ActionCosts {
         packed_prefill_peers.sort_unstable_by_key(|p| (p.peer_cap, p.entry_idx));
 
         let replays = vec![ReplayTimes::default(); entries.len()];
-        let packed_round_stride = token_capacity + 1;
-        let packed_round_durations = vec![None; (max_batch + 1) * packed_round_stride];
+        let packed_round_stride = token_capacity
+            .checked_add(1)
+            .ok_or("cost model token capacity overflow")?;
+        let packed_round_cells = max_batch
+            .checked_add(1)
+            .and_then(|rows| rows.checked_mul(packed_round_stride))
+            .ok_or("cost model packed round table dimensions overflow")?;
+        let packed_round_durations = vec![None; packed_round_cells];
         let mut costs = Self {
             entries,
             replays,
@@ -1420,7 +1442,6 @@ impl ActionCosts {
         }
 
         let decode_floor = self.min_decode_floor_ns;
-        debug_assert_eq!(decode_floor, self.recompute_min_decode_floor());
         let nanos = if let Some((c_hi, _, t_hi)) = hi {
             match lo {
                 Some((c_lo, _, t_lo)) => {
@@ -1815,7 +1836,6 @@ impl ActionCosts {
         }
 
         let decode_floor = self.min_decode_floor_ns;
-        debug_assert_eq!(decode_floor, self.recompute_min_decode_floor());
         if let Some((c_hi, _, t_hi)) = hi {
             let (c_lo, t_lo) = match lo {
                 Some((c, _, t)) => (c, t),
@@ -4135,5 +4155,178 @@ mod tests {
             interp_ms,
             observe_ms
         );
+    }
+
+    #[test]
+    fn key_index_probes_are_bounded_even_when_table_is_saturated() {
+        use super::{Estimate, Key, KeyIndex, KeyInsert, NO_PREFILL_MODEL};
+
+        let mut empty = KeyIndex::default();
+        let probe_key = Key {
+            drafts: 0,
+            kind: GraphKind::Decode,
+            batch: 1,
+            tokens: 1,
+            prefill: 0,
+            packed: 0,
+        };
+        assert_eq!(empty.insert_unique(probe_key, 0, &[]), KeyInsert::Full);
+        assert_eq!(empty.get(&probe_key, &[]), None);
+
+        let mut index = KeyIndex::with_expected_len(4);
+        assert_eq!(index.buckets.len(), 8);
+        let mut entries = Vec::with_capacity(8);
+        for batch in 1..=8usize {
+            let key = Key {
+                drafts: 0,
+                kind: GraphKind::Decode,
+                batch,
+                tokens: batch,
+                prefill: 0,
+                packed: 0,
+            };
+            let idx = entries.len();
+            assert_eq!(index.insert_unique(key, idx, &entries), KeyInsert::Inserted);
+            entries.push((
+                key,
+                Estimate {
+                    nanos: 0,
+                    observed_at_ns: 0,
+                    last_attempt_ns: 0,
+                    prefill_slot: NO_PREFILL_MODEL,
+                    needs_refresh: false,
+                },
+            ));
+        }
+        // Every bucket is now occupied: duplicate detection, full rejection, and miss lookup
+        // must all terminate cleanly within `buckets.len()` probes.
+        assert_eq!(
+            index.insert_unique(entries[0].0, 8, &entries),
+            KeyInsert::Duplicate
+        );
+        let missing = Key {
+            drafts: 0,
+            kind: GraphKind::Decode,
+            batch: 99,
+            tokens: 99,
+            prefill: 0,
+            packed: 0,
+        };
+        assert_eq!(index.insert_unique(missing, 8, &entries), KeyInsert::Full);
+        assert_eq!(index.get(&missing, &entries), None);
+        for (i, (k, _)) in entries.iter().enumerate() {
+            assert_eq!(index.get(k, &entries), Some(i));
+        }
+    }
+
+    #[test]
+    fn prepared_rejects_packed_round_table_dimension_overflow() {
+        let make_graph = |name: &str, kind: GraphKind, batch: usize, tokens: usize, drafts: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: tokens,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            }
+        };
+
+        let g_rows = make_graph("spec_overflow", GraphKind::Speculative, usize::MAX / 2, 4, 3, 4);
+        let err = ActionCosts::prepared(&[g_rows], 4)
+            .err()
+            .expect("expected packed round table dimension overflow");
+        assert!(
+            err.to_string().contains("overflow"),
+            "unexpected error: {err}"
+        );
+
+        let g_tok = make_graph("tok_overflow", GraphKind::Prefill, 1, 1024, 0, 0);
+        let err_tok = ActionCosts::prepared(&[g_tok], usize::MAX)
+            .err()
+            .expect("expected token capacity overflow");
+        assert!(
+            err_tok.to_string().contains("overflow"),
+            "unexpected error: {err_tok}"
+        );
+    }
+
+    #[test]
+    fn cached_min_decode_floor_matches_full_recompute_across_observations() {
+        let make_graph = |name: &str, kind: GraphKind, batch: usize, tokens: usize, drafts: usize, packed: usize| {
+            GraphDescriptor {
+                name: name.into(),
+                kind,
+                sampling_mode: SamplingMode::General,
+                confidence_width: drafts,
+                draft_tokens: drafts,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: tokens,
+                packed_token_capacity: packed,
+                prefill_capacity: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            }
+        };
+        let step_for = |g: &GraphDescriptor| ScheduledStep {
+            draft_tokens: g.draft_tokens,
+            kind: g.kind,
+            batch_capacity: g.batch_capacity,
+            token_capacity: g.token_capacity,
+            packed_token_capacity: g.packed_token_capacity,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        };
+
+        let g_d1 = make_graph("dec1", GraphKind::Decode, 1, 1, 0, 0);
+        let g_d4 = make_graph("dec4", GraphKind::Decode, 4, 4, 0, 0);
+        let g_s1 = make_graph("spec1", GraphKind::Speculative, 1, 6, 5, 6);
+        let g_p = make_graph("prefill1024", GraphKind::Prefill, 1, 1024, 0, 0);
+        let step_d1 = step_for(&g_d1);
+        let step_d4 = step_for(&g_d4);
+        let step_s1 = step_for(&g_s1);
+        let mut costs = ActionCosts::prepared(&[g_d1, g_d4, g_s1, g_p], 8).unwrap();
+        assert_eq!(costs.min_decode_floor_ns, costs.recompute_min_decode_floor());
+        assert_eq!(costs.min_decode_floor_ns, None);
+
+        // Observe descending then rising medians so both fast-min and full-recompute paths fire,
+        // and verify `set_measured(..., 0)` clearing a floor entry also keeps the cache exact.
+        for (step, ns) in [
+            (&step_d4, 5_000_000u64),
+            (&step_d1, 3_000_000),
+            (&step_s1, 2_000_000),
+            (&step_s1, 8_000_000),
+            (&step_s1, 8_000_000),
+            (&step_s1, 8_000_000),
+            (&step_d1, 9_000_000),
+            (&step_d1, 9_000_000),
+            (&step_d1, 9_000_000),
+            (&step_d4, 1_500_000),
+            (&step_d4, 1_500_000),
+            (&step_d4, 1_500_000),
+        ] {
+            costs.observe(step, make_test_timing(ns));
+            assert_eq!(
+                costs.min_decode_floor_ns,
+                costs.recompute_min_decode_floor(),
+                "min_decode_floor_ns drifted after observing {ns} ns"
+            );
+        }
+        costs.set_measured(&step_d4, 0);
+        assert_eq!(costs.min_decode_floor_ns, costs.recompute_min_decode_floor());
+        costs.set_measured(&step_s1, 0);
+        costs.set_measured(&step_d1, 0);
+        assert_eq!(costs.min_decode_floor_ns, None);
+        assert_eq!(costs.min_decode_floor_ns, costs.recompute_min_decode_floor());
     }
 }
