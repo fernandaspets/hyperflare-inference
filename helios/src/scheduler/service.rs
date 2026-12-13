@@ -119,16 +119,53 @@ struct FixedSpecMinEntry {
     nanos: u64,
 }
 
-/// Reusable per-call scratch vectors held inside `ServiceRateCache` to avoid
-/// heap allocations and unconditional 24 KiB stack zeroing in
+/// Maximum per-shape speculative token length handled by the O(N + W) counting
+/// histogram in `apply_fixed_width_speculative_delivery_references` before
+/// falling back to the sorted-lengths path.
+const DELIVERY_HIST_MAX_TOKENS: usize = 64;
+
+/// Reusable per-call scratch buffers held inside `ServiceRateCache` to avoid
+/// heap allocations and per-shape stack zeroing in
 /// `apply_fixed_width_speculative_delivery_references`.
-#[derive(Default)]
 struct DeliveryRefScratch {
     lanes: Vec<(usize, usize, bool)>,
     eligible: Vec<(usize, usize)>,
     sorted_lengths: Vec<usize>,
     prefix: Vec<usize>,
     best: Vec<(f64, f64)>,
+    hist: [usize; DELIVERY_HIST_MAX_TOKENS + 1],
+    served_by_len: [usize; DELIVERY_HIST_MAX_TOKENS + 1],
+}
+
+impl Default for DeliveryRefScratch {
+    fn default() -> Self {
+        Self {
+            lanes: Vec::new(),
+            eligible: Vec::new(),
+            sorted_lengths: Vec::new(),
+            prefix: Vec::new(),
+            best: Vec::new(),
+            hist: [0; DELIVERY_HIST_MAX_TOKENS + 1],
+            served_by_len: [0; DELIVERY_HIST_MAX_TOKENS + 1],
+        }
+    }
+}
+
+impl DeliveryRefScratch {
+    fn clear_and_shrink(&mut self) {
+        self.lanes.clear();
+        self.lanes.shrink_to_fit();
+        self.eligible.clear();
+        self.eligible.shrink_to_fit();
+        self.sorted_lengths.clear();
+        self.sorted_lengths.shrink_to_fit();
+        self.prefix.clear();
+        self.prefix.shrink_to_fit();
+        self.best.clear();
+        self.best.shrink_to_fit();
+        self.hist.fill(0);
+        self.served_by_len.fill(0);
+    }
 }
 
 pub(super) struct ServiceRateCache {
@@ -175,16 +212,26 @@ impl ServiceRateCache {
         self.entries.fill(None);
         self.spec_table_gen = None;
         self.spec_min_by_width.clear();
+        self.spec_min_by_width.shrink_to_fit();
         self.spec_min_by_width_grammar.clear();
+        self.spec_min_by_width_grammar.shrink_to_fit();
         self.spec_grammar_built = false;
         self.spec_fixed_shapes_gen = None;
         self.spec_fixed_shapes.clear();
+        self.spec_fixed_shapes.shrink_to_fit();
         self.spec_fixed_min_gen = None;
         self.spec_fixed_min.clear();
+        self.spec_fixed_min.shrink_to_fit();
         self.spec_fixed_min_grammar.clear();
+        self.spec_fixed_min_grammar.shrink_to_fit();
         self.spec_fixed_min_grammar_built = false;
+        self.delivery_scratch.clear_and_shrink();
     }
 
+    /// Rebuilds the flat packed-shape descriptor cache when `(catalog_gen, decode_cost_gen)`
+    /// advances. `ActionCosts::note_cost_update` bumps `decode_cost_gen` on each changed
+    /// measured speculative/decode duration, so rebuilds amortize across all delivery-reference
+    /// calls within a wave and between cost updates.
     fn ensure_spec_fixed_shapes(&mut self, scheduler: &RequestScheduler) {
         let gen_key = (scheduler.catalog_gen, scheduler.costs.decode_cost_gen());
         if self.spec_fixed_shapes_gen == Some(gen_key) {
@@ -247,81 +294,74 @@ impl ServiceRateCache {
         });
     }
 
+    fn populate_spec_fixed_min(
+        table: &mut Vec<FixedSpecMinEntry>,
+        scheduler: &RequestScheduler,
+        grammar_constrained: bool,
+    ) {
+        table.clear();
+        for &(batch, ref widths) in &scheduler.speculative_catalog {
+            for &width in widths {
+                if width == 0 {
+                    continue;
+                }
+                let tok_cap = if grammar_constrained {
+                    let batch_gw = scheduler.packed_grammar_width_for_batch_width(batch, width);
+                    width.min(batch_gw.max(1))
+                } else {
+                    width
+                };
+                for shape in scheduler.costs.packed_round_shapes() {
+                    if shape.nanos == 0 || shape.batch != batch || shape.width != width {
+                        continue;
+                    }
+                    let max_tokens = shape.width.min(shape.drafts.saturating_add(1));
+                    let proposal = if grammar_constrained {
+                        let shape_gw = scheduler.packed_grammar_width_for_shape(
+                            shape.batch,
+                            shape.drafts,
+                            shape.width,
+                            shape.tokens,
+                        );
+                        max_tokens.min(shape_gw.max(1))
+                    } else {
+                        max_tokens
+                    };
+                    let valid_max_base_cap = if proposal <= shape.tokens {
+                        usize::MAX
+                    } else {
+                        shape.tokens
+                    };
+                    Self::insert_pruned_fixed_min(table, tok_cap, valid_max_base_cap, shape.nanos);
+                }
+            }
+        }
+    }
+
+    /// Rebuilds the dominance-pruned unconstrained fixed-width decode table when
+    /// `(catalog_gen, decode_cost_gen)` advances. Because `ActionCosts::note_cost_update`
+    /// bumps `decode_cost_gen` on each changed measured speculative/decode duration, table
+    /// construction amortizes across all cache misses within a wave or between cost updates.
     fn ensure_spec_fixed_min(&mut self, scheduler: &RequestScheduler) {
         let gen_key = (scheduler.catalog_gen, scheduler.costs.decode_cost_gen());
         if self.spec_fixed_min_gen == Some(gen_key) {
             return;
         }
         self.spec_fixed_min_gen = Some(gen_key);
-        self.spec_fixed_min.clear();
         self.spec_fixed_min_grammar.clear();
         self.spec_fixed_min_grammar_built = false;
-        for &(batch, ref widths) in &scheduler.speculative_catalog {
-            for &width in widths {
-                if width == 0 {
-                    continue;
-                }
-                for shape in scheduler.costs.packed_round_shapes() {
-                    if shape.nanos == 0 || shape.batch != batch || shape.width != width {
-                        continue;
-                    }
-                    let max_tokens = shape.width.min(shape.drafts.saturating_add(1));
-                    let valid_max_base_cap = if max_tokens <= shape.tokens {
-                        usize::MAX
-                    } else {
-                        shape.tokens
-                    };
-                    Self::insert_pruned_fixed_min(
-                        &mut self.spec_fixed_min,
-                        width,
-                        valid_max_base_cap,
-                        shape.nanos,
-                    );
-                }
-            }
-        }
+        Self::populate_spec_fixed_min(&mut self.spec_fixed_min, scheduler, false);
     }
 
+    /// Lazily builds the grammar-constrained counterpart to `spec_fixed_min` for the current
+    /// `(catalog_gen, decode_cost_gen)` generation.
     fn ensure_spec_fixed_min_grammar(&mut self, scheduler: &RequestScheduler) {
         self.ensure_spec_fixed_min(scheduler);
         if self.spec_fixed_min_grammar_built {
             return;
         }
         self.spec_fixed_min_grammar_built = true;
-        self.spec_fixed_min_grammar.clear();
-        for &(batch, ref widths) in &scheduler.speculative_catalog {
-            for &width in widths {
-                if width == 0 {
-                    continue;
-                }
-                let batch_gw = scheduler.packed_grammar_width_for_batch_width(batch, width);
-                let tok_cap = width.min(batch_gw.max(1));
-                for shape in scheduler.costs.packed_round_shapes() {
-                    if shape.nanos == 0 || shape.batch != batch || shape.width != width {
-                        continue;
-                    }
-                    let max_tokens = shape.width.min(shape.drafts.saturating_add(1));
-                    let shape_gw = scheduler.packed_grammar_width_for_shape(
-                        shape.batch,
-                        shape.drafts,
-                        shape.width,
-                        shape.tokens,
-                    );
-                    let shape_proposal = max_tokens.min(shape_gw.max(1));
-                    let valid_max_base_cap = if shape_proposal <= shape.tokens {
-                        usize::MAX
-                    } else {
-                        shape.tokens
-                    };
-                    Self::insert_pruned_fixed_min(
-                        &mut self.spec_fixed_min_grammar,
-                        tok_cap,
-                        valid_max_base_cap,
-                        shape.nanos,
-                    );
-                }
-            }
-        }
+        Self::populate_spec_fixed_min(&mut self.spec_fixed_min_grammar, scheduler, true);
     }
 
     fn ensure_spec_min_by_width(&mut self, scheduler: &RequestScheduler) {
@@ -578,11 +618,9 @@ impl RequestScheduler {
     /// heterogeneous waves (with automatic sorted fallback above 64), and recycled
     /// scratch buffers inside `ServiceRateCache`.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn apply_fixed_width_speculative_delivery_references(
         &self,
         mask: LaneMask,
-        streams: usize,
         rates: &[Option<f64>],
         mut uniform_best: (f64, f64),
         count: f64,
@@ -591,7 +629,7 @@ impl RequestScheduler {
         best_decode: &mut (f64, f64, u64),
         references: &mut [Option<DeliveryReference>],
     ) {
-        const HIST_MAX_TOKENS: usize = 64;
+        let streams = mask.count_ones() as usize;
         let lanes = self.slots.len();
         let update_best = |entry: &mut (f64, f64), nanos: u64, served: usize| {
             if nanos == 0 || served == 0 {
@@ -700,12 +738,13 @@ impl RequestScheduler {
                 }
 
                 // Heterogeneous path: scan pre-extracted lane tuples once.
-                let use_hist = shape.max_tokens <= HIST_MAX_TOKENS;
-                let mut hist = [0usize; HIST_MAX_TOKENS + 1];
-                delivery_scratch.eligible.clear();
-                if !use_hist {
+                let use_hist = shape.max_tokens <= DELIVERY_HIST_MAX_TOKENS;
+                if use_hist {
+                    delivery_scratch.hist[..=shape.max_tokens].fill(0);
+                } else {
                     delivery_scratch.sorted_lengths.clear();
                 }
+                delivery_scratch.eligible.clear();
                 let mut total_tokens = 0usize;
                 for &(slot, base_cap, gram) in &delivery_scratch.lanes {
                     let length = if gram {
@@ -716,7 +755,7 @@ impl RequestScheduler {
                     if shape.drafts + 1 >= length && shape.tokens >= length {
                         delivery_scratch.eligible.push((slot, length));
                         if use_hist {
-                            hist[length] += 1;
+                            delivery_scratch.hist[length] += 1;
                         } else {
                             delivery_scratch.sorted_lengths.push(length);
                         }
@@ -752,7 +791,7 @@ impl RequestScheduler {
                     delivery_scratch.prefix.clear();
                     delivery_scratch.prefix.push(0);
                     let (mut max_served, mut used, mut cutoff_len) = (0usize, 0usize, 0usize);
-                    'hist: for (len, &cnt) in hist[..=max_t].iter().enumerate() {
+                    'hist: for (len, &cnt) in delivery_scratch.hist[..=max_t].iter().enumerate() {
                         if cnt == 0 {
                             continue;
                         }
@@ -768,13 +807,13 @@ impl RequestScheduler {
                         }
                     }
                     consider_decode(ns, max_served);
-                    let mut served_by_len = [0usize; HIST_MAX_TOKENS + 1];
                     let prefix = &delivery_scratch.prefix;
-                    for (len, &cnt) in hist[..=max_t].iter().enumerate() {
+                    for (len, &cnt) in delivery_scratch.hist[..=max_t].iter().enumerate() {
                         if cnt == 0 {
                             continue;
                         }
-                        served_by_len[len] = if shape.batch <= 1 || max_served == 0 {
+                        delivery_scratch.served_by_len[len] = if shape.batch <= 1 || max_served == 0
+                        {
                             1
                         } else if len <= cutoff_len {
                             max_served
@@ -786,11 +825,8 @@ impl RequestScheduler {
                         };
                     }
                     for &(slot, lane_len) in &delivery_scratch.eligible {
-                        update_best(
-                            &mut delivery_scratch.best[slot],
-                            ns,
-                            served_by_len[lane_len],
-                        );
+                        let served = delivery_scratch.served_by_len[lane_len];
+                        update_best(&mut delivery_scratch.best[slot], ns, served);
                     }
                 } else {
                     if !has_per_slot_best {
@@ -990,7 +1026,6 @@ impl RequestScheduler {
             if matches!(kind, GraphKind::Speculative) && self.speculative_fixed_width.is_some() {
                 self.apply_fixed_width_speculative_delivery_references(
                     mask,
-                    streams,
                     rates,
                     uniform_best,
                     count,
@@ -1320,47 +1355,33 @@ impl RequestScheduler {
                     .saturating_sub(self.pending_ceiling(request));
                 let base_cap = context.min(output);
                 if base_cap > 0 {
-                    if request.grammar_constrained {
-                        self.service_rate_cache
-                            .borrow_mut()
-                            .ensure_spec_fixed_min_grammar(self);
-                        let cache = self.service_rate_cache.borrow();
-                        for &entry in &cache.spec_fixed_min_grammar {
-                            if base_cap > entry.valid_max_base_cap {
-                                continue;
-                            }
-                            let tokens = base_cap.min(entry.tok_cap);
-                            if tokens > 0 {
-                                let curve_ref = curve.get_or_insert_with(|| {
-                                    self.powered_curve_stack(request, false)
-                                });
-                                let expected =
-                                    super::rounds::forecast_tokens(curve_ref.as_slice(), tokens);
-                                let per_ms = 1e6 / entry.nanos as f64;
-                                token_rate = token_rate.max(expected * per_ms);
-                                delivery_rate = delivery_rate.max(per_ms);
-                            }
+                    {
+                        let mut cache_mut = self.service_rate_cache.borrow_mut();
+                        if request.grammar_constrained {
+                            cache_mut.ensure_spec_fixed_min_grammar(self);
+                        } else {
+                            cache_mut.ensure_spec_fixed_min(self);
                         }
+                    }
+                    let cache = self.service_rate_cache.borrow();
+                    let table = if request.grammar_constrained {
+                        &cache.spec_fixed_min_grammar
                     } else {
-                        self.service_rate_cache
-                            .borrow_mut()
-                            .ensure_spec_fixed_min(self);
-                        let cache = self.service_rate_cache.borrow();
-                        for &entry in &cache.spec_fixed_min {
-                            if base_cap > entry.valid_max_base_cap {
-                                continue;
-                            }
-                            let tokens = base_cap.min(entry.tok_cap);
-                            if tokens > 0 {
-                                let curve_ref = curve.get_or_insert_with(|| {
-                                    self.powered_curve_stack(request, false)
-                                });
-                                let expected =
-                                    super::rounds::forecast_tokens(curve_ref.as_slice(), tokens);
-                                let per_ms = 1e6 / entry.nanos as f64;
-                                token_rate = token_rate.max(expected * per_ms);
-                                delivery_rate = delivery_rate.max(per_ms);
-                            }
+                        &cache.spec_fixed_min
+                    };
+                    for &entry in table {
+                        if base_cap > entry.valid_max_base_cap {
+                            continue;
+                        }
+                        let tokens = base_cap.min(entry.tok_cap);
+                        if tokens > 0 {
+                            let curve_ref = curve
+                                .get_or_insert_with(|| self.powered_curve_stack(request, false));
+                            let expected =
+                                super::rounds::forecast_tokens(curve_ref.as_slice(), tokens);
+                            let per_ms = 1e6 / entry.nanos as f64;
+                            token_rate = token_rate.max(expected * per_ms);
+                            delivery_rate = delivery_rate.max(per_ms);
                         }
                     }
                 }
@@ -3716,6 +3737,57 @@ mod tests {
     }
 
     #[test]
+    fn service_rate_cache_clear_resets_tables_and_delivery_scratch_best() {
+        let mut s = build_packed_spec_scheduler(16);
+        let mut rates = vec![None; s.slots.len()];
+        for i in 0..16 {
+            let rem = ((i % 6) + 1) as u32;
+            let h = s.admit(super::super::tests::spec(64, 10 + rem)).unwrap();
+            let r = s.request_mut(h).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 10;
+            r.grammar_constrained = i % 3 == 0;
+            let r = s.request(h).unwrap();
+            rates[h.slot as usize] = s.service_rates(r).1;
+        }
+        // Populate both `spec_fixed_*` tables and `delivery_scratch.best` via heterogeneous scan.
+        let _ = s.delivery_references_and_decode_batch(&rates);
+        {
+            let cache = s.service_rate_cache.borrow();
+            assert!(!cache.spec_fixed_shapes.is_empty());
+            assert!(!cache.spec_fixed_min.is_empty());
+            assert!(!cache.spec_fixed_min_grammar.is_empty());
+            assert!(!cache.delivery_scratch.best.is_empty());
+        }
+        s.service_rate_cache.borrow_mut().clear();
+        {
+            let cache = s.service_rate_cache.borrow();
+            assert!(cache.spec_fixed_shapes.is_empty());
+            assert!(cache.spec_fixed_min.is_empty());
+            assert!(cache.spec_fixed_min_grammar.is_empty());
+            assert!(cache.delivery_scratch.best.is_empty());
+            assert!(cache.delivery_scratch.lanes.is_empty());
+            assert!(cache.delivery_scratch.eligible.is_empty());
+            assert!(cache.delivery_scratch.sorted_lengths.is_empty());
+            assert!(cache.delivery_scratch.prefix.is_empty());
+            assert!(cache.delivery_scratch.hist.iter().all(|&c| c == 0));
+            assert!(cache.delivery_scratch.served_by_len.iter().all(|&c| c == 0));
+        }
+        // Post-clear recalculation must remain bit-exact against reference.
+        let (got_refs, got_ms) = s.delivery_references_and_decode_batch(&rates);
+        let (ref_refs, ref_ms) = legacy_delivery_references_and_decode_batch(&s, &rates);
+        assert_eq!(got_ms.to_bits(), ref_ms.to_bits());
+        for (g, r) in got_refs.iter().zip(ref_refs.iter()) {
+            assert_eq!(
+                g.map(|x| (x.excluded_wait_ms.to_bits(), x.served_share.to_bits())),
+                r.map(|x| (x.excluded_wait_ms.to_bits(), x.served_share.to_bits())),
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "CPU release microbenchmark for fixed-spec service accounting A/B"]
     fn bench_service_accounting_c64_c256_c512() {
         use std::hint::black_box;
@@ -3753,6 +3825,16 @@ mod tests {
             };
 
             // 1. Uniform steady-state `delivery_references_and_decode_batch`.
+            let (check_u_refs, check_u_ms) = s.delivery_references_and_decode_batch(&rates);
+            let (ref_u_refs, ref_u_ms) = legacy_delivery_references_and_decode_batch(&s, &rates);
+            assert_eq!(check_u_ms.to_bits(), ref_u_ms.to_bits());
+            assert_eq!(check_u_refs.len(), ref_u_refs.len());
+            for (g, r) in check_u_refs.iter().zip(ref_u_refs.iter()) {
+                assert_eq!(
+                    g.map(|x| (x.excluded_wait_ms.to_bits(), x.served_share.to_bits())),
+                    r.map(|x| (x.excluded_wait_ms.to_bits(), x.served_share.to_bits())),
+                );
+            }
             let t0 = Instant::now();
             let mut acc_u = 0u64;
             for _ in 0..iters {
@@ -3803,6 +3885,16 @@ mod tests {
                 let rem = ((idx % 10) + 1) as u32;
                 r.generated_tokens = 10;
                 r.max_new_tokens = 10 + rem;
+            }
+            let (check_h_refs, check_h_ms) = s.delivery_references_and_decode_batch(&rates);
+            let (ref_h_refs, ref_h_ms) = legacy_delivery_references_and_decode_batch(&s, &rates);
+            assert_eq!(check_h_ms.to_bits(), ref_h_ms.to_bits());
+            assert_eq!(check_h_refs.len(), ref_h_refs.len());
+            for (g, r) in check_h_refs.iter().zip(ref_h_refs.iter()) {
+                assert_eq!(
+                    g.map(|x| (x.excluded_wait_ms.to_bits(), x.served_share.to_bits())),
+                    r.map(|x| (x.excluded_wait_ms.to_bits(), x.served_share.to_bits())),
+                );
             }
             let t2 = Instant::now();
             let mut acc_h = 0u64;
