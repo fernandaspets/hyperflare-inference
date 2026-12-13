@@ -9,6 +9,7 @@ use crate::{
     Result,
     server::{inference::*, observation::ObservationOptions},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -16,11 +17,57 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{key} must be a string").into())
 }
-fn array<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
-    v.get(key)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .ok_or_else(|| format!("{key} must be an array").into())
+fn take_value(v: &mut Value, key: &str) -> Value {
+    v.as_object_mut()
+        .and_then(|o| o.remove(key))
+        .unwrap_or(Value::Null)
+}
+fn take_field(v: &mut Value, key: &str) -> Result<String> {
+    match v.as_object_mut().and_then(|o| o.remove(key)) {
+        Some(Value::String(s)) => Ok(s),
+        _ => Err(format!("{key} must be a string").into()),
+    }
+}
+fn take_array(v: &mut Value, key: &str) -> Result<Vec<Value>> {
+    match v.as_object_mut().and_then(|o| o.remove(key)) {
+        Some(Value::Array(items)) => Ok(items),
+        _ => Err(format!("{key} must be an array").into()),
+    }
+}
+fn take_optional_id(v: &mut Value, key: &str) -> Result<Option<String>> {
+    match v.as_object_mut().and_then(|o| o.remove(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(format!("{key} must be a string").into()),
+    }
+}
+fn take_optional_str(v: &mut Value, key: &str) -> Option<String> {
+    if matches!(v.get(key), Some(Value::String(_))) {
+        match v.as_object_mut().and_then(|o| o.remove(key)) {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+fn parse_role(value: Option<&Value>) -> Option<Role> {
+    match value.and_then(Value::as_str)? {
+        "system" => Some(Role::System),
+        "developer" => Some(Role::Developer),
+        "user" => Some(Role::User),
+        "assistant" => Some(Role::Assistant),
+        "tool" => Some(Role::Tool),
+        _ => None,
+    }
+}
+fn parse_u32_tokens(items: &[Value]) -> Option<Vec<u32>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let id = item.as_u64().and_then(|n| u32::try_from(n).ok())?;
+        out.push(id);
+    }
+    Some(out)
 }
 fn optional_id(v: &Value, key: &str) -> Result<Option<String>> {
     v.get(key)
@@ -73,210 +120,251 @@ fn core_parameter_map(value: &Value) -> Result<crate::model::CoreParameters> {
     }
     Ok(result)
 }
-fn strings(v: Option<&Value>) -> Result<Vec<String>> {
+fn take_strings(v: Option<Value>) -> Result<Vec<String>> {
     match v {
         None | Some(Value::Null) => Ok(vec![]),
-        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        Some(Value::String(s)) => Ok(vec![s]),
         Some(Value::Array(a)) => a
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| "stop strings must be strings".into())
+            .into_iter()
+            .map(|v| match v {
+                Value::String(s) => Ok(s),
+                _ => Err("stop strings must be strings".into()),
             })
             .collect(),
         _ => Err("stops must be a string or an array of strings".into()),
     }
 }
-fn arguments(v: &Value) -> Result<Value> {
-    let value = if let Some(text) = v.as_str() {
-        serde_json::from_str(text).map_err(|e| format!("invalid tool arguments JSON: {e}"))?
-    } else {
-        v.clone()
+fn take_arguments(v: Value) -> Result<(Value, Option<String>)> {
+    let (value, source) = match v {
+        Value::String(text) => {
+            let parsed: Value = serde_json::from_str(&text)
+                .map_err(|e| format!("invalid tool arguments JSON: {e}"))?;
+            (parsed, Some(text))
+        }
+        other => (other, None),
     };
     if !value.is_object() {
         return Err("tool arguments must be a JSON object".into());
     }
-    Ok(value)
+    Ok((value, source))
 }
-fn qualified(name: &str, namespace: Option<&str>) -> String {
-    namespace.map_or_else(|| name.to_owned(), |ns| format!("{ns}__{name}"))
+fn qualified(name: String, namespace: Option<&str>) -> String {
+    match namespace {
+        Some(ns) => format!("{ns}__{name}"),
+        None => name,
+    }
 }
-fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
-    if value.is_null() {
-        return Ok(vec![]);
+fn take_plain_part(mut part: Value, protocol: Protocol) -> Result<Part> {
+    match field(&part, "type")? {
+        "text" | "input_text" | "output_text" => Ok(Part::Text(take_field(&mut part, "text")?)),
+        "image_url" => {
+            let mut image_url = take_value(&mut part, "image_url");
+            Ok(Part::Image(take_field(&mut image_url, "url")?))
+        }
+        "input_image" => Ok(Part::Image(take_field(&mut part, "image_url")?)),
+        "image" if protocol == Protocol::Messages => {
+            let source = &part["source"];
+            if field(source, "type")? != "base64" {
+                return Err(unsupported("images require base64 PNG, JPEG, WebP, or GIF"));
+            }
+            let media = field(source, "media_type")?;
+            if !["image/png", "image/jpeg", "image/webp", "image/gif"].contains(&media) {
+                return Err(unsupported("images require PNG, JPEG, WebP, or GIF"));
+            }
+            Ok(Part::Image(format!(
+                "data:{media};base64,{}",
+                field(source, "data")?
+            )))
+        }
+        kind => Err(unsupported(if protocol == Protocol::Chat {
+            "Unexpected item type in content.".into()
+        } else {
+            format!("unsupported content type {kind}")
+        })),
     }
-    if let Some(text) = value.as_str() {
-        return Ok(vec![Part::Text(text.into())]);
-    }
-    value
-        .as_array()
-        .ok_or(if protocol == Protocol::Chat {
+}
+fn take_plain_parts(value: Value, protocol: Protocol) -> Result<Vec<Part>> {
+    match value {
+        Value::Null => Ok(vec![]),
+        Value::String(text) => Ok(vec![Part::Text(text)]),
+        Value::Array(items) => items
+            .into_iter()
+            .map(|part| take_plain_part(part, protocol))
+            .collect(),
+        _ => Err(if protocol == Protocol::Chat {
             "Unexpected content type."
         } else {
             "content must be text or an array"
-        })?
-        .iter()
-        .map(|part| match field(part, "type")? {
-            "text" | "input_text" | "output_text" => Ok(Part::Text(field(part, "text")?.into())),
-            "image_url" => Ok(Part::Image(field(&part["image_url"], "url")?.into())),
-            "input_image" => Ok(Part::Image(field(part, "image_url")?.into())),
-            "image" if protocol == Protocol::Messages => {
-                let source = &part["source"];
-                if field(source, "type")? != "base64" {
-                    return Err(unsupported("images require base64 PNG, JPEG, WebP, or GIF"));
-                }
-                let media = field(source, "media_type")?;
-                if !["image/png", "image/jpeg", "image/webp", "image/gif"].contains(&media) {
-                    return Err(unsupported("images require PNG, JPEG, WebP, or GIF"));
-                }
-                Ok(Part::Image(format!(
-                    "data:{media};base64,{}",
-                    field(source, "data")?
-                )))
-            }
-            kind => Err(unsupported(if protocol == Protocol::Chat {
-                "Unexpected item type in content.".into()
-            } else {
-                format!("unsupported content type {kind}")
-            })),
-        })
-        .collect()
+        }
+        .into()),
+    }
 }
 /// Reads tool-message `tool_error` parts, tml-renderers' OpenAI form of a
-/// failed result, as the text of a failed result.
-fn tool_error_parts(content: &Value) -> Result<(Value, bool)> {
-    let Some(parts) = content.as_array() else {
-        return Ok((content.clone(), false));
+/// failed result, as the text of a failed result without cloning non-error content.
+fn take_tool_parts(content: Value) -> Result<(Vec<Part>, bool)> {
+    let Value::Array(items) = content else {
+        return Ok((take_plain_parts(content, Protocol::Chat)?, false));
     };
-    if !parts.iter().any(|part| part["type"] == "tool_error") {
-        return Ok((content.clone(), false));
+    if !items.iter().any(|part| part["type"] == "tool_error") {
+        return Ok((
+            items
+                .into_iter()
+                .map(|part| take_plain_part(part, Protocol::Chat))
+                .collect::<Result<Vec<_>>>()?,
+            false,
+        ));
     }
-    if parts.iter().any(|part| part["type"] == "text") {
+    if items.iter().any(|part| part["type"] == "text") {
         return Err("tool message content cannot mix text and tool_error parts".into());
     }
-    let parts = parts
-        .iter()
-        .map(|part| {
-            if part["type"] != "tool_error" {
-                return Ok(part.clone());
+    let parts = items
+        .into_iter()
+        .map(|mut part| {
+            if part["type"] == "tool_error" {
+                Ok(Part::Text(take_field(&mut part, "text")?))
+            } else {
+                take_plain_part(part, Protocol::Chat)
             }
-            Ok(json!({"type":"text","text":field(part, "text")?}))
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok((Value::Array(parts), true))
+    Ok((parts, true))
 }
-fn thinking(text: &str, signature: Option<&str>) -> Result<Part> {
+fn take_thinking(text: String, signature: Option<&str>) -> Result<Part> {
     if let Some(signature) = signature.filter(|s| s.starts_with("flare-thinking-v1:")) {
-        if signature != super::encode::thinking_signature(text) {
+        if signature != super::encode::thinking_signature(&text) {
             return Err("thinking marker does not match text".into());
         }
     }
-    Ok(Part::Reasoning(text.into()))
+    Ok(Part::Reasoning(text))
 }
-fn chat_messages(body: &Value) -> Result<Vec<Message>> {
-    array(body, "messages")?
-        .iter()
-        .map(|v| {
-            let role = serde_json::from_value(v["role"].clone())
-                .map_err(|_| "unsupported message role")?;
-            let mut parts = vec![];
-            let reasoning_field = if role == Role::Assistant {
-                ["reasoning_content", "thinking", "reasoning"]
-                    .into_iter()
-                    .find_map(|key| v.get(key).filter(|v| !v.is_null()).map(|value| (key, value)))
-            } else {
-                v.get("reasoning_content")
-                    .filter(|v| !v.is_null())
-                    .map(|value| ("reasoning_content", value))
+fn chat_messages(body: &mut Value) -> Result<Vec<Message>> {
+    let raw_messages = take_array(body, "messages")?;
+    let mut messages = Vec::with_capacity(raw_messages.len());
+    for mut v in raw_messages {
+        let role = parse_role(v.get("role")).ok_or("unsupported message role")?;
+        let mut parts = vec![];
+        let reasoning_key = if role == Role::Assistant {
+            ["reasoning_content", "thinking", "reasoning"]
+                .into_iter()
+                .find(|key| present(&v, key))
+        } else if present(&v, "reasoning_content") {
+            Some("reasoning_content")
+        } else {
+            None
+        };
+        if let Some(key) = reasoning_key {
+            let text = match v.as_object_mut().and_then(|o| o.remove(key)) {
+                Some(Value::String(s)) => s,
+                _ => return Err(format!("{key} must be text").into()),
             };
-            if let Some((key, text)) = reasoning_field {
-                parts.push(Part::Reasoning(
-                    text.as_str()
-                        .ok_or_else(|| format!("{key} must be text"))?
-                        .into(),
-                ));
-            }
-            if role == Role::Tool {
-                let (content, failed) = tool_error_parts(&v["content"])?;
-                parts.push(Part::ToolResult {
-                    id: optional_id(v, "tool_call_id")?,
-                    name: optional_id(v, "name")?,
-                    content: plain_parts(&content, Protocol::Chat)?,
-                    is_error: flag(v, "is_error", false)? || failed,
-                });
-            } else {
-                parts.extend(plain_parts(&v["content"], Protocol::Chat)?);
-                if present(v, "tool_calls") {
-                    for call in array(v, "tool_calls")? {
-                        parts.push(Part::ToolCall {
-                            id: optional_id(call, "id")?,
-                            name: field(&call["function"], "name")?.into(),
-                            arguments: arguments(&call["function"]["arguments"])?,
-                            arguments_source: call["function"]["arguments"].as_str().map(str::to_owned),
-                        });
-                    }
+            parts.push(Part::Reasoning(text));
+        }
+        if role == Role::Tool {
+            let content_val = take_value(&mut v, "content");
+            let (content, failed) = take_tool_parts(content_val)?;
+            parts.push(Part::ToolResult {
+                id: take_optional_id(&mut v, "tool_call_id")?,
+                name: take_optional_id(&mut v, "name")?,
+                content,
+                is_error: flag(&v, "is_error", false)? || failed,
+            });
+        } else {
+            let content_val = take_value(&mut v, "content");
+            parts.extend(take_plain_parts(content_val, Protocol::Chat)?);
+            if present(&v, "tool_calls") {
+                for mut call in take_array(&mut v, "tool_calls")? {
+                    let id = take_optional_id(&mut call, "id")?;
+                    let mut func = take_value(&mut call, "function");
+                    let name = take_field(&mut func, "name")?;
+                    let (arguments, arguments_source) =
+                        take_arguments(take_value(&mut func, "arguments"))?;
+                    parts.push(Part::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                        arguments_source,
+                    });
                 }
             }
-            Ok(Message {
-                role,
-                parts,
-                phase: v.get("phase").and_then(Value::as_str).map(str::to_owned),
-            })
-        })
-        .collect()
+        }
+        messages.push(Message {
+            role,
+            parts,
+            phase: take_optional_str(&mut v, "phase"),
+        });
+    }
+    Ok(messages)
 }
-fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<Vec<Message>> {
+fn anthropic_messages(body: &mut Value, hints: &mut Vec<(usize, usize)>) -> Result<Vec<Message>> {
     let mut messages = vec![];
     if present(body, "system") {
+        let system = take_value(body, "system");
         messages.push(Message {
             role: Role::System,
-            parts: plain_parts(&body["system"], Protocol::Messages)?,
+            parts: take_plain_parts(system, Protocol::Messages)?,
             phase: None,
         });
     }
-    for v in array(body, "messages")? {
-        let role = match field(v, "role")? {
+    let raw_messages = take_array(body, "messages")?;
+    messages.reserve(raw_messages.len());
+    for mut v in raw_messages {
+        let role = match field(&v, "role")? {
             "user" => Role::User,
             "assistant" => Role::Assistant,
             "system" => Role::System,
             _ => return Err("Messages roles must be user, assistant, or system".into()),
         };
         let mut parts = vec![];
-        if let Some(blocks) = v["content"].as_array() {
-            for block in blocks {
-                parts.extend(match field(block, "type")? {
-                    "thinking" => vec![thinking(
-                        field(block, "thinking")?,
-                        block.get("signature").and_then(Value::as_str),
-                    )?],
-                    "tool_use" => vec![Part::ToolCall {
-                        id: Some(field(block, "id")?.into()),
-                        name: field(block, "name")?.into(),
-                        arguments: arguments(&block["input"])?,
-                        arguments_source: block["input"].as_str().map(str::to_owned),
-                    }],
-                    "tool_result" => vec![Part::ToolResult {
-                        id: Some(field(block, "tool_use_id")?.into()),
-                        name: None,
-                        content: plain_parts(&block["content"], Protocol::Messages)?,
-                        is_error: flag(block, "is_error", false)?,
-                    }],
-                    _ => plain_parts(&json!([block]), Protocol::Messages)?,
-                });
-                if role == Role::User
+        let content_val = take_value(&mut v, "content");
+        if let Value::Array(blocks) = content_val {
+            parts.reserve(blocks.len());
+            for mut block in blocks {
+                let record_hint = role == Role::User
                     && hints.len() < 4
-                    && present(block, "cache_control")
+                    && present(&block, "cache_control")
                     && matches!(
-                        block["type"].as_str(),
+                        block.get("type").and_then(Value::as_str),
                         Some("text" | "image" | "tool_result")
-                    )
-                {
+                    );
+                let part = match field(&block, "type")? {
+                    "thinking" => {
+                        let sig = take_optional_str(&mut block, "signature");
+                        let text = take_field(&mut block, "thinking")?;
+                        take_thinking(text, sig.as_deref())?
+                    }
+                    "tool_use" => {
+                        let id = take_field(&mut block, "id")?;
+                        let name = take_field(&mut block, "name")?;
+                        let (arguments, arguments_source) =
+                            take_arguments(take_value(&mut block, "input"))?;
+                        Part::ToolCall {
+                            id: Some(id),
+                            name,
+                            arguments,
+                            arguments_source,
+                        }
+                    }
+                    "tool_result" => {
+                        let id = take_field(&mut block, "tool_use_id")?;
+                        let is_error = flag(&block, "is_error", false)?;
+                        let content =
+                            take_plain_parts(take_value(&mut block, "content"), Protocol::Messages)?;
+                        Part::ToolResult {
+                            id: Some(id),
+                            name: None,
+                            content,
+                            is_error,
+                        }
+                    }
+                    _ => take_plain_part(block, Protocol::Messages)?,
+                };
+                parts.push(part);
+                if record_hint {
                     hints.push((messages.len(), parts.len()));
                 }
             }
         } else {
-            parts = plain_parts(&v["content"], Protocol::Messages)?;
+            parts = take_plain_parts(content_val, Protocol::Messages)?;
         }
         if role == Role::System {
             if parts.iter().any(|part| !matches!(part, Part::Text(_))) {
@@ -295,63 +383,86 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
-fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<String>, Vec<Message>)> {
+fn responses_messages(
+    body: &mut Value,
+    allow_empty_input: bool,
+) -> Result<(Option<String>, Vec<Message>)> {
     let instructions = if present(body, "instructions") {
-        Some(field(body, "instructions")?.to_owned())
+        Some(take_field(body, "instructions")?)
     } else {
         None
     };
     let mut messages: Vec<Message> = vec![];
-    let items = if let Some(text) = body["input"].as_str() {
-        vec![json!({"role":"user","content":text})]
-    } else if allow_empty_input && !present(body, "input") {
-        vec![]
-    } else {
-        array(body, "input")?.to_vec()
+    let items = match body.as_object_mut().and_then(|o| o.remove("input")) {
+        Some(Value::String(text)) => {
+            messages.push(Message {
+                role: Role::User,
+                parts: vec![Part::Text(text)],
+                phase: None,
+            });
+            return Ok((instructions, messages));
+        }
+        None | Some(Value::Null) if allow_empty_input => vec![],
+        Some(Value::Array(items)) => items,
+        _ => return Err("input must be an array".into()),
     };
-    for item in items {
+    messages.reserve(items.len());
+    for mut item in items {
         let kind = item
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("message");
         let (role, parts) = match kind {
             "message" => (
-                serde_json::from_value(item["role"].clone()).map_err(|_| "invalid input role")?,
-                plain_parts(&item["content"], Protocol::Responses)?,
+                parse_role(item.get("role")).ok_or("invalid input role")?,
+                take_plain_parts(take_value(&mut item, "content"), Protocol::Responses)?,
             ),
-            "function_call" => (
-                Role::Assistant,
-                vec![Part::ToolCall {
-                    id: Some(field(&item, "call_id")?.into()),
-                    name: qualified(
-                        field(&item, "name")?,
-                        item.get("namespace").and_then(Value::as_str),
-                    ),
-                    arguments: arguments(&item["arguments"])?,
-                    arguments_source: item["arguments"].as_str().map(str::to_owned),
-                }],
-            ),
-            "custom_tool_call" => (
-                Role::Assistant,
-                vec![Part::ToolCall {
-                    id: Some(field(&item, "call_id")?.into()),
-                    name: qualified(
-                        field(&item, "name")?,
-                        item.get("namespace").and_then(Value::as_str),
-                    ),
-                    arguments: json!({"input":field(&item,"input")?}),
-                    arguments_source: None,
-                }],
-            ),
-            "function_call_output" | "custom_tool_call_output" => (
-                Role::Tool,
-                vec![Part::ToolResult {
-                    id: Some(field(&item, "call_id")?.into()),
-                    name: None,
-                    content: plain_parts(&item["output"], Protocol::Responses)?,
-                    is_error: flag(&item, "is_error", false)?,
-                }],
-            ),
+            "function_call" => {
+                let id = take_field(&mut item, "call_id")?;
+                let namespace = take_optional_str(&mut item, "namespace");
+                let name = qualified(take_field(&mut item, "name")?, namespace.as_deref());
+                let (arguments, arguments_source) =
+                    take_arguments(take_value(&mut item, "arguments"))?;
+                (
+                    Role::Assistant,
+                    vec![Part::ToolCall {
+                        id: Some(id),
+                        name,
+                        arguments,
+                        arguments_source,
+                    }],
+                )
+            }
+            "custom_tool_call" => {
+                let id = take_field(&mut item, "call_id")?;
+                let namespace = take_optional_str(&mut item, "namespace");
+                let name = qualified(take_field(&mut item, "name")?, namespace.as_deref());
+                let input = take_field(&mut item, "input")?;
+                (
+                    Role::Assistant,
+                    vec![Part::ToolCall {
+                        id: Some(id),
+                        name,
+                        arguments: json!({"input": input}),
+                        arguments_source: None,
+                    }],
+                )
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                let id = take_field(&mut item, "call_id")?;
+                let is_error = flag(&item, "is_error", false)?;
+                let content =
+                    take_plain_parts(take_value(&mut item, "output"), Protocol::Responses)?;
+                (
+                    Role::Tool,
+                    vec![Part::ToolResult {
+                        id: Some(id),
+                        name: None,
+                        content,
+                        is_error,
+                    }],
+                )
+            }
             "agent_message" => {
                 if present(&item, "author") {
                     field(&item, "author")?;
@@ -377,21 +488,31 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
                 }
                 (
                     Role::User,
-                    plain_parts(&item["content"], Protocol::Responses)?,
+                    take_plain_parts(take_value(&mut item, "content"), Protocol::Responses)?,
                 )
             }
             "reasoning" => {
-                let source = item
+                let use_content = item
                     .get("content")
                     .and_then(Value::as_array)
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| item.get("summary").and_then(Value::as_array));
+                    .is_some_and(|v| !v.is_empty());
+                let source = if use_content {
+                    match item.as_object_mut().and_then(|o| o.remove("content")) {
+                        Some(Value::Array(v)) => Some(v),
+                        _ => None,
+                    }
+                } else {
+                    match item.as_object_mut().and_then(|o| o.remove("summary")) {
+                        Some(Value::Array(v)) => Some(v),
+                        _ => None,
+                    }
+                };
                 let mut parts = vec![];
                 if let Some(source) = source {
-                    for part in source {
-                        let text = field(part, "text")?;
+                    for mut part in source {
+                        let text = take_field(&mut part, "text")?;
                         if !text.is_empty() {
-                            parts.push(Part::Reasoning(text.into()));
+                            parts.push(Part::Reasoning(text));
                         }
                     }
                 }
@@ -415,31 +536,35 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
             messages.push(Message {
                 role,
                 parts,
-                phase: item.get("phase").and_then(Value::as_str).map(str::to_owned),
+                phase: take_optional_str(&mut item, "phase"),
             });
         }
     }
     Ok((instructions, messages))
 }
-fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> {
-    if protocol == Protocol::Messages && present(v, "type") && v["type"] != "custom" {
+fn take_tool(mut v: Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> {
+    if protocol == Protocol::Messages && present(&v, "type") && v["type"] != "custom" {
         return Err(unsupported(
             "only client tools are supported; hosted tool types cannot execute locally",
         ));
     }
     let custom = protocol == Protocol::Responses && v["type"] == "custom";
-    let definition = if protocol == Protocol::Chat {
-        &v["function"]
-    } else {
-        v
-    };
-    let strict = flag(definition, "strict", false)?;
+    let is_function = v["type"] == "function";
+    let strict = flag(
+        if protocol == Protocol::Chat {
+            &v["function"]
+        } else {
+            &v
+        },
+        "strict",
+        false,
+    )?;
     if strict && (custom || protocol == Protocol::Messages) {
         return Err(unsupported(
             "strict tool schemas are supported only on Chat Completions and Responses function tools",
         ));
     }
-    let grammar = if custom && present(v, "format") && v["format"]["type"] != "text" {
+    let grammar = if custom && present(&v, "format") && v["format"]["type"] != "text" {
         if v["format"]["type"] != "grammar"
             || !["lark", "regex"].contains(&field(&v["format"], "syntax")?)
         {
@@ -447,44 +572,49 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
                 "custom tool format must be text, Lark, or regex",
             ));
         }
+        let mut fmt = take_value(&mut v, "format");
         Some(ToolGrammar {
-            syntax: field(&v["format"], "syntax")?.into(),
-            source: field(&v["format"], "definition")?.into(),
+            syntax: take_field(&mut fmt, "syntax")?,
+            source: take_field(&mut fmt, "definition")?,
         })
     } else {
         None
     };
-    if protocol != Protocol::Messages && !custom && v["type"] != "function" {
+    if protocol != Protocol::Messages && !custom && !is_function {
         return Err(unsupported(
             "only client function and text custom tools are supported",
         ));
     }
+    let mut definition = if protocol == Protocol::Chat {
+        take_value(&mut v, "function")
+    } else {
+        v
+    };
+    let param_key = if protocol == Protocol::Messages {
+        "input_schema"
+    } else {
+        "parameters"
+    };
+    let name = take_field(&mut definition, "name")?;
+    let description = take_optional_str(&mut definition, "description").unwrap_or_default();
     let declared = definition
-        .get(if protocol == Protocol::Messages {
-            "input_schema"
-        } else {
-            "parameters"
-        })
+        .as_object_mut()
+        .and_then(|o| o.remove(param_key))
         .filter(|v| !v.is_null());
+    let declared_parameters = custom || declared.is_some();
     let parameters = if custom {
         json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"]})
     } else {
-        declared
-            .cloned()
-            .unwrap_or_else(|| json!({"type":"object","properties":{}}))
+        declared.unwrap_or_else(|| json!({"type":"object","properties":{}}))
     };
     Ok(Tool {
-        name: field(definition, "name")?.into(),
+        name,
         namespace: namespace.map(str::to_owned),
         namespace_description: None,
-        description: definition
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .into(),
+        description,
         parameters,
         raw_parameters: None,
-        declared_parameters: custom || declared.is_some(),
+        declared_parameters,
         strict,
         custom,
         grammar,
@@ -543,9 +673,11 @@ fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Val
     }
 }
 
-fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)> {
+fn options(body: &mut Value, protocol: Protocol) -> Result<(Options, Option<Value>)> {
     let mut options = Options::default();
-    options.sampling = serde_json::from_value(body.clone())
+    // Deserialize directly from `&Value` so `IgnoredAny` skips large fields such as
+    // `messages`, `tools`, `input`, and `prompt` in O(1) without cloning the request DOM.
+    options.sampling = Sampling::deserialize(&*body)
         .map_err(|e| format!("invalid sampling options: {e}"))?;
     if let Some(budget) = body.get("thinking_token_budget").filter(|v| !v.is_null()) {
         if protocol == Protocol::Completions {
@@ -570,17 +702,18 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
                 .ok_or("output limit must be a nonnegative integer")
         })
         .transpose()?;
-    options.stops = strings(body.get(if protocol == Protocol::Messages {
+    let stop_key = if protocol == Protocol::Messages {
         "stop_sequences"
     } else {
         "stop"
-    }))?;
+    };
+    options.stops = take_strings(body.as_object_mut().and_then(|o| o.remove(stop_key)))?;
     if present(body, "stop_token_sequences") {
-        options.token_stops = serde_json::from_value(body["stop_token_sequences"].clone())
+        options.token_stops = Vec::<Vec<u32>>::deserialize(&body["stop_token_sequences"])
             .map_err(|_| "invalid stop_token_sequences")?;
     }
     if present(body, "stop_token_ids") {
-        let ids: Vec<u32> = serde_json::from_value(body["stop_token_ids"].clone())
+        let ids: Vec<u32> = Vec::<u32>::deserialize(&body["stop_token_ids"])
             .map_err(|_| "invalid stop_token_ids")?;
         options
             .token_stops
@@ -595,32 +728,57 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             (false, None)
         }
     } else {
-        let format = match protocol {
-            Protocol::Messages => &body["output_config"]["format"],
-            _ => &body["response_format"],
+        let format_present = match protocol {
+            Protocol::Messages => !body["output_config"]["format"].is_null(),
+            _ => !body["response_format"].is_null(),
         };
-        if !format.is_null() {
-            options.constraint = match field(format, "type")? {
-                "text" => None,
-                "json_object" => Some(Constraint::JsonObject),
-                "json_schema" => Some(Constraint::Json(
-                    if protocol == Protocol::Chat {
-                        &format["json_schema"]["schema"]
-                    } else {
-                        &format["schema"]
-                    }
-                    .clone(),
-                )),
-                _ => return Err(unsupported("unsupported output format")),
+        if format_present {
+            let format_type = {
+                let format = match protocol {
+                    Protocol::Messages => &body["output_config"]["format"],
+                    _ => &body["response_format"],
+                };
+                match field(format, "type")? {
+                    "text" => 0u8,
+                    "json_object" => 1u8,
+                    "json_schema" => 2u8,
+                    _ => return Err(unsupported("unsupported output format")),
+                }
+            };
+            options.constraint = match format_type {
+                0 => None,
+                1 => Some(Constraint::JsonObject),
+                _ => {
+                    let schema = match protocol {
+                        Protocol::Chat => body
+                            .get_mut("response_format")
+                            .and_then(|f| f.get_mut("json_schema"))
+                            .and_then(|js| js.as_object_mut())
+                            .and_then(|o| o.remove("schema"))
+                            .unwrap_or(Value::Null),
+                        Protocol::Messages => body
+                            .get_mut("output_config")
+                            .and_then(|c| c.get_mut("format"))
+                            .and_then(|f| f.as_object_mut())
+                            .and_then(|o| o.remove("schema"))
+                            .unwrap_or(Value::Null),
+                        _ => body
+                            .get_mut("response_format")
+                            .and_then(|f| f.as_object_mut())
+                            .and_then(|o| o.remove("schema"))
+                            .unwrap_or(Value::Null),
+                    };
+                    Some(Constraint::Json(schema))
+                }
             };
         }
-        (!format.is_null(), None)
+        (format_present, None)
     };
     if present(body, "grammar") {
         if has_format {
             return Err("grammar and output format are mutually exclusive".into());
         }
-        options.constraint = Some(Constraint::Lark(field(body, "grammar")?.into()));
+        options.constraint = Some(Constraint::Lark(take_field(body, "grammar")?));
     }
     let chat_nested_effort = protocol == Protocol::Chat
         && !present(body, "reasoning_effort")
@@ -719,54 +877,56 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         if key == "reasoning_effort" && withheld_chat_effort {
             continue;
         }
-        if let Some(value) = body.get(key) {
-            options.template.insert(key.into(), value.clone());
+        if let Some(value) = body.as_object_mut().and_then(|o| o.remove(key)) {
+            options.template.insert(key.into(), value);
         }
     }
     if present(body, "core_parameters") {
         options.core_parameters = core_parameter_map(&body["core_parameters"])?;
     }
     if present(body, "chat_template_kwargs") {
-        options.template.extend(
-            body["chat_template_kwargs"]
-                .as_object()
-                .ok_or("chat_template_kwargs must be an object")?
-                .clone(),
-        );
+        let kwargs = match body
+            .as_object_mut()
+            .and_then(|o| o.remove("chat_template_kwargs"))
+        {
+            Some(Value::Object(map)) => map,
+            _ => return Err("chat_template_kwargs must be an object".into()),
+        };
+        options.template.extend(kwargs);
     }
     Ok((options, text_format))
 }
-fn raw_prompts(value: &Value) -> Result<Vec<RawPrompt>> {
-    if let Some(text) = value.as_str() {
-        return Ok(vec![RawPrompt::Text(text.into())]);
-    }
-    let items = value
-        .as_array()
-        .filter(|v| !v.is_empty())
-        .ok_or("prompt must be text or a nonempty prompt/token array")?;
-    if items[0].is_number() {
-        return Ok(vec![RawPrompt::Tokens(
-            serde_json::from_value(value.clone()).map_err(|_| "prompt token IDs must be uint32")?,
-        )]);
-    }
-    if !items.iter().all(|v| v.is_string()) && !items.iter().all(|v| v.is_array()) {
-        return Err("prompt batch must contain either only strings or only token arrays".into());
-    }
-    items
-        .iter()
-        .map(|v| {
-            if let Some(text) = v.as_str() {
-                Ok(RawPrompt::Text(text.into()))
-            } else {
-                let ids: Vec<u32> = serde_json::from_value(v.clone())
-                    .map_err(|_| "prompt batch must contain only text or token arrays")?;
-                if ids.is_empty() {
-                    return Err("token prompts cannot be empty".into());
-                }
-                Ok(RawPrompt::Tokens(ids))
+fn raw_prompts(value: Value) -> Result<Vec<RawPrompt>> {
+    match value {
+        Value::String(text) => Ok(vec![RawPrompt::Text(text)]),
+        Value::Array(items) if !items.is_empty() => {
+            if items[0].is_number() {
+                let ids = parse_u32_tokens(&items).ok_or("prompt token IDs must be uint32")?;
+                return Ok(vec![RawPrompt::Tokens(ids)]);
             }
-        })
-        .collect()
+            if !items.iter().all(|v| v.is_string()) && !items.iter().all(|v| v.is_array()) {
+                return Err(
+                    "prompt batch must contain either only strings or only token arrays".into(),
+                );
+            }
+            items
+                .into_iter()
+                .map(|v| match v {
+                    Value::String(text) => Ok(RawPrompt::Text(text)),
+                    Value::Array(arr) => {
+                        let ids = parse_u32_tokens(&arr)
+                            .ok_or("prompt batch must contain only text or token arrays")?;
+                        if ids.is_empty() {
+                            return Err("token prompts cannot be empty".into());
+                        }
+                        Ok(RawPrompt::Tokens(ids))
+                    }
+                    _ => Err("prompt batch must contain only text or token arrays".into()),
+                })
+                .collect()
+        }
+        _ => Err("prompt must be text or a nonempty prompt/token array".into()),
+    }
 }
 fn generation_logprobs(protocol: Protocol, body: &Value) -> Result<Option<LogprobOptions>> {
     let integer = |key: &str| -> Result<usize> {
@@ -838,7 +998,7 @@ fn generation_logprobs(protocol: Protocol, body: &Value) -> Result<Option<Logpro
     }))
 }
 
-pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Decoded> {
+pub(crate) fn decode(protocol: Protocol, mut body: Value, count: bool) -> Result<Decoded> {
     body.as_object().ok_or("request must be a JSON object")?;
     reject(
         &body,
@@ -849,7 +1009,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     if protocol == Protocol::Responses {
         reject(&body, &["conversation", "background", "store"])?;
         generate = flag(&body, "generate", true)?;
-        previous_response_id = optional_id(&body, "previous_response_id")?;
+        previous_response_id = take_optional_id(&mut body, "previous_response_id")?;
         if previous_response_id.as_deref() == Some("") {
             return Err("previous_response_id must be a nonempty string".into());
         }
@@ -957,37 +1117,36 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     let mut tools = vec![];
     if present(&body, "tools") {
         let mut namespaces = std::collections::HashSet::new();
-        for v in array(&body, "tools")? {
+        let raw_tools = take_array(&mut body, "tools")?;
+        tools.reserve(raw_tools.len());
+        for mut v in raw_tools {
             if protocol == Protocol::Responses && v["type"] == "namespace" {
-                let namespace = field(v, "name")?;
-                if !namespaces.insert(namespace) {
+                let namespace = take_field(&mut v, "name")?;
+                if !namespaces.insert(namespace.clone()) {
                     return Err(format!("duplicate tool namespace {namespace:?}").into());
                 }
-                let namespace_description = v
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                for nested in array(v, "tools")? {
-                    let mut t = tool(nested, protocol, Some(namespace))?;
+                let namespace_description =
+                    take_optional_str(&mut v, "description").filter(|s| !s.is_empty());
+                for nested in take_array(&mut v, "tools")? {
+                    let mut t = take_tool(nested, protocol, Some(&namespace))?;
                     t.namespace_description = namespace_description.clone();
                     tools.push(t);
                 }
             } else {
-                tools.push(tool(v, protocol, None)?);
+                tools.push(take_tool(v, protocol, None)?);
             }
         }
     }
-    let (mut options, text_format) = options(&body, protocol)?;
+    let (mut options, text_format) = options(&mut body, protocol)?;
     if protocol == Protocol::Messages && !count && options.output_limit.is_none() {
         return Err("max_tokens is required".into());
     }
     let mut checkpoint_hints = Vec::new();
     let mut instructions = None;
     let input = match protocol {
-        Protocol::Chat => Input::Conversation(chat_messages(&body)?),
+        Protocol::Chat => Input::Conversation(chat_messages(&mut body)?),
         Protocol::Messages => {
-            let messages = anthropic_messages(&body, &mut checkpoint_hints)?;
+            let messages = anthropic_messages(&mut body, &mut checkpoint_hints)?;
             if messages.last().is_some_and(|m| m.role == Role::Assistant) {
                 options
                     .template
@@ -998,7 +1157,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         }
         Protocol::Responses => {
             let (inst, mut messages) =
-                responses_messages(&body, previous_response_id.is_some())?;
+                responses_messages(&mut body, previous_response_id.is_some())?;
             if previous_response_id.is_none()
                 && let Some(ref text) = inst
             {
@@ -1014,7 +1173,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             instructions = inst;
             Input::Conversation(messages)
         }
-        Protocol::Completions => Input::Raw(raw_prompts(&body["prompt"])?),
+        Protocol::Completions => Input::Raw(raw_prompts(take_value(&mut body, "prompt"))?),
     };
     options.logprobs = logprobs;
     options.prompt_logprobs = prompt_logprobs;
@@ -1044,12 +1203,18 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             "token observation extensions require /v1/chat/completions",
         ));
     }
+    let stream = flag(&body, "stream", false)?;
+    let echo = flag(&body, "echo", false)?;
+    let metadata = body
+        .as_object_mut()
+        .and_then(|o| o.remove("metadata"))
+        .unwrap_or_else(|| json!({}));
     Ok(Decoded {
         request,
-        stream: flag(&body, "stream", false)?,
-        echo: flag(&body, "echo", false)?,
+        stream,
+        echo,
         observation,
-        metadata: body.get("metadata").cloned().unwrap_or_else(|| json!({})),
+        metadata,
         text_format,
         previous_response_id,
         generate,
@@ -1170,7 +1335,8 @@ mod tests {
         Ok(decoded.request.options.stops)
     }
     fn normalize_tool_arguments(message: &mut Value) -> Result<()> {
-        let decoded = chat_messages(&json!({"messages":[message]}))?;
+        let mut payload = json!({"messages":[message.clone()]});
+        let decoded = chat_messages(&mut payload)?;
         *message = template_messages(&decoded, ToolChoice::Auto, &[], true)?.remove(0);
         Ok(())
     }
@@ -3113,6 +3279,636 @@ mod native_prompt_tests {
                 "expected invalid request error, got {err:?}"
             );
             assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn zero_clone_decode_preserves_role_token_sampling_and_edge_case_parity() {
+        // 1. parse_role parity with serde_json::from_value::<Role>.
+        for val in [
+            json!("system"),
+            json!("developer"),
+            json!("user"),
+            json!("assistant"),
+            json!("tool"),
+            json!("USER"),
+            json!("function"),
+            json!(""),
+            json!(null),
+            json!(1),
+            json!([]),
+        ] {
+            let expected: Option<Role> = serde_json::from_value(val.clone()).ok();
+            assert_eq!(parse_role(Some(&val)), expected, "role mismatch for {val}");
+        }
+        assert_eq!(parse_role(None), None);
+
+        // 2. parse_u32_tokens parity with serde_json::from_value::<Vec<u32>>.
+        for val in [
+            json!([0, 1, 4294967295u64]),
+            json!([1, -1]),
+            json!([1, 4294967296u64]),
+            json!([1, 1.0]),
+            json!([1, "1"]),
+            json!([null]),
+        ] {
+            let expected: Option<Vec<u32>> = serde_json::from_value(val.clone()).ok();
+            assert_eq!(
+                parse_u32_tokens(val.as_array().unwrap()),
+                expected,
+                "token mismatch for {val}"
+            );
+        }
+
+        // 3. Sampling errors, null template keys, null metadata, output_config schema + effort.
+        let bad_sampling = decode(
+            Protocol::Chat,
+            json!({"messages":[{"role":"user","content":"hi"}],"temperature":"hot"}),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            bad_sampling.to_string().contains("invalid sampling options"),
+            "{bad_sampling}"
+        );
+
+        let chat = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role":"user","content":"hi"},
+                    {"role":"assistant","reasoning_content":"think","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"x\":1}"}}]},
+                    {"role":"tool","tool_call_id":"c1","content":[{"type":"tool_error","text":"boom"}]}
+                ],
+                "tools": [{"type":"function","function":{"name":"f","description":"desc","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}}],
+                "response_format": {"type":"json_schema","json_schema":{"name":"s","schema":{"type":"object"}}},
+                "documents": null,
+                "metadata": null,
+                "chat_template_kwargs": {"custom_flag": true}
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(chat.metadata, Value::Null);
+        assert_eq!(chat.request.options.template.get("documents"), Some(&Value::Null));
+        assert_eq!(
+            chat.request.options.template.get("custom_flag"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            chat.request.options.constraint,
+            Some(Constraint::Json(json!({"type":"object"})))
+        );
+        assert_eq!(chat.request.tools[0].name, "f");
+        assert_eq!(chat.request.tools[0].description, "desc");
+        assert!(chat.request.tools[0].declared_parameters);
+
+        // Messages: output_config holds BOTH format.schema and effort simultaneously.
+        let msg = decode(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 32,
+                "messages": [{"role":"user","content":[{"type":"text","text":"go","cache_control":{"type":"ephemeral"}}]}],
+                "output_config": {
+                    "format": {"type":"json_schema","schema":{"type":"object","properties":{"a":{"type":"string"}}}},
+                    "effort": "low"
+                }
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(msg.request.options.effort, Some(Effort::Low));
+        assert_eq!(
+            msg.request.options.constraint,
+            Some(Constraint::Json(
+                json!({"type":"object","properties":{"a":{"type":"string"}}})
+            ))
+        );
+        assert_eq!(msg.request.checkpoint_hints, vec![(0, 1)]);
+        assert_eq!(msg.metadata, json!({}));
+
+        // Responses: plain string input + instructions.
+        let resp = decode(
+            Protocol::Responses,
+            json!({"instructions":"be concise","input":"hello"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(resp.instructions.as_deref(), Some("be concise"));
+        assert_eq!(
+            resp.request.input,
+            Input::Conversation(vec![
+                Message {
+                    role: Role::System,
+                    parts: vec![Part::Text("be concise".into())],
+                    phase: None,
+                },
+                Message {
+                    role: Role::User,
+                    parts: vec![Part::Text("hello".into())],
+                    phase: None,
+                },
+            ])
+        );
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run explicitly with -- --ignored --nocapture"]
+    fn bench_protocol_decode_zero_clone() {
+        // Verbatim pre-change helpers for apples-to-apples A/B timing against zero-clone decode.
+        fn old_array<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
+            v.get(key)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .ok_or_else(|| format!("{key} must be an array").into())
+        }
+        fn old_strings(v: Option<&Value>) -> Result<Vec<String>> {
+            match v {
+                None | Some(Value::Null) => Ok(vec![]),
+                Some(Value::String(s)) => Ok(vec![s.clone()]),
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| "stop strings must be strings".into())
+                    })
+                    .collect(),
+                _ => Err("stops must be a string or an array of strings".into()),
+            }
+        }
+        fn old_arguments(v: &Value) -> Result<Value> {
+            let value = if let Some(text) = v.as_str() {
+                serde_json::from_str(text).map_err(|e| format!("invalid tool arguments JSON: {e}"))?
+            } else {
+                v.clone()
+            };
+            if !value.is_object() {
+                return Err("tool arguments must be a JSON object".into());
+            }
+            Ok(value)
+        }
+        fn old_plain_parts(value: &Value, _protocol: Protocol) -> Result<Vec<Part>> {
+            if value.is_null() {
+                return Ok(vec![]);
+            }
+            if let Some(text) = value.as_str() {
+                return Ok(vec![Part::Text(text.into())]);
+            }
+            value
+                .as_array()
+                .ok_or("content must be text or an array")?
+                .iter()
+                .map(|part| match field(part, "type")? {
+                    "text" | "input_text" | "output_text" => {
+                        Ok(Part::Text(field(part, "text")?.into()))
+                    }
+                    "image_url" => Ok(Part::Image(field(&part["image_url"], "url")?.into())),
+                    "input_image" => Ok(Part::Image(field(part, "image_url")?.into())),
+                    kind => Err(unsupported(format!("unsupported content type {kind}"))),
+                })
+                .collect()
+        }
+        fn old_tool_error_parts(content: &Value) -> Result<(Value, bool)> {
+            let Some(parts) = content.as_array() else {
+                return Ok((content.clone(), false));
+            };
+            if !parts.iter().any(|part| part["type"] == "tool_error") {
+                return Ok((content.clone(), false));
+            }
+            let parts = parts
+                .iter()
+                .map(|part| {
+                    if part["type"] != "tool_error" {
+                        return Ok(part.clone());
+                    }
+                    Ok(json!({"type":"text","text":field(part, "text")?}))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((Value::Array(parts), true))
+        }
+        fn old_decode(protocol: Protocol, body: Value) -> Result<Decoded> {
+            body.as_object().ok_or("request must be a JSON object")?;
+            let mut tools = vec![];
+            if present(&body, "tools") {
+                for v in old_array(&body, "tools")? {
+                    let definition = if protocol == Protocol::Chat {
+                        &v["function"]
+                    } else {
+                        v
+                    };
+                    let param_key = if protocol == Protocol::Messages {
+                        "input_schema"
+                    } else {
+                        "parameters"
+                    };
+                    let declared = definition.get(param_key).filter(|v| !v.is_null());
+                    tools.push(Tool {
+                        name: field(definition, "name")?.into(),
+                        namespace: None,
+                        namespace_description: None,
+                        description: definition
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .into(),
+                        parameters: declared
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type":"object","properties":{}})),
+                        raw_parameters: None,
+                        declared_parameters: declared.is_some(),
+                        strict: flag(definition, "strict", false)?,
+                        custom: false,
+                        grammar: None,
+                    });
+                }
+            }
+            let mut opts = Options::default();
+            opts.sampling = serde_json::from_value(body.clone())
+                .map_err(|e| format!("invalid sampling options: {e}"))?;
+            opts.output_limit = body.get("max_tokens").and_then(Value::as_u64);
+            opts.stops = old_strings(body.get(if protocol == Protocol::Messages {
+                "stop_sequences"
+            } else {
+                "stop"
+            }))?;
+            let mut hints = Vec::new();
+            let input = match protocol {
+                Protocol::Chat => {
+                    let msgs = old_array(&body, "messages")?
+                        .iter()
+                        .map(|v| {
+                            let role: Role = serde_json::from_value(v["role"].clone())
+                                .map_err(|_| "unsupported message role")?;
+                            let mut parts = vec![];
+                            if let Some(text) = v.get("reasoning_content").and_then(Value::as_str) {
+                                parts.push(Part::Reasoning(text.into()));
+                            }
+                            if role == Role::Tool {
+                                let (content, failed) = old_tool_error_parts(&v["content"])?;
+                                parts.push(Part::ToolResult {
+                                    id: optional_id(v, "tool_call_id")?,
+                                    name: optional_id(v, "name")?,
+                                    content: old_plain_parts(&content, Protocol::Chat)?,
+                                    is_error: flag(v, "is_error", false)? || failed,
+                                });
+                            } else {
+                                parts.extend(old_plain_parts(&v["content"], Protocol::Chat)?);
+                                if present(v, "tool_calls") {
+                                    for call in old_array(v, "tool_calls")? {
+                                        parts.push(Part::ToolCall {
+                                            id: optional_id(call, "id")?,
+                                            name: field(&call["function"], "name")?.into(),
+                                            arguments: old_arguments(
+                                                &call["function"]["arguments"],
+                                            )?,
+                                            arguments_source: call["function"]["arguments"]
+                                                .as_str()
+                                                .map(str::to_owned),
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(Message {
+                                role,
+                                parts,
+                                phase: v.get("phase").and_then(Value::as_str).map(str::to_owned),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Input::Conversation(msgs)
+                }
+                Protocol::Messages => {
+                    let mut msgs = vec![];
+                    if present(&body, "system") {
+                        msgs.push(Message {
+                            role: Role::System,
+                            parts: old_plain_parts(&body["system"], Protocol::Messages)?,
+                            phase: None,
+                        });
+                    }
+                    for v in old_array(&body, "messages")? {
+                        let role = match field(v, "role")? {
+                            "user" => Role::User,
+                            "assistant" => Role::Assistant,
+                            _ => Role::System,
+                        };
+                        let mut parts = vec![];
+                        if let Some(blocks) = v["content"].as_array() {
+                            for block in blocks {
+                                parts.extend(match field(block, "type")? {
+                                    "thinking" => vec![Part::Reasoning(
+                                        field(block, "thinking")?.into(),
+                                    )],
+                                    "tool_use" => vec![Part::ToolCall {
+                                        id: Some(field(block, "id")?.into()),
+                                        name: field(block, "name")?.into(),
+                                        arguments: old_arguments(&block["input"])?,
+                                        arguments_source: block["input"]
+                                            .as_str()
+                                            .map(str::to_owned),
+                                    }],
+                                    "tool_result" => vec![Part::ToolResult {
+                                        id: Some(field(block, "tool_use_id")?.into()),
+                                        name: None,
+                                        content: old_plain_parts(
+                                            &block["content"],
+                                            Protocol::Messages,
+                                        )?,
+                                        is_error: flag(block, "is_error", false)?,
+                                    }],
+                                    _ => old_plain_parts(&json!([block]), Protocol::Messages)?,
+                                });
+                                if role == Role::User
+                                    && hints.len() < 4
+                                    && present(block, "cache_control")
+                                    && matches!(
+                                        block["type"].as_str(),
+                                        Some("text" | "image" | "tool_result")
+                                    )
+                                {
+                                    hints.push((msgs.len(), parts.len()));
+                                }
+                            }
+                        } else {
+                            parts = old_plain_parts(&v["content"], Protocol::Messages)?;
+                        }
+                        msgs.push(Message {
+                            role,
+                            parts,
+                            phase: None,
+                        });
+                    }
+                    Input::Conversation(msgs)
+                }
+                Protocol::Responses => {
+                    let mut msgs: Vec<Message> = vec![];
+                    let items = old_array(&body, "input")?.to_vec();
+                    for item in items {
+                        let kind = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("message");
+                        let (role, parts) = match kind {
+                            "message" => (
+                                serde_json::from_value(item["role"].clone())
+                                    .map_err(|_| "invalid input role")?,
+                                old_plain_parts(&item["content"], Protocol::Responses)?,
+                            ),
+                            "function_call" => (
+                                Role::Assistant,
+                                vec![Part::ToolCall {
+                                    id: Some(field(&item, "call_id")?.into()),
+                                    name: field(&item, "name")?.into(),
+                                    arguments: old_arguments(&item["arguments"])?,
+                                    arguments_source: item["arguments"]
+                                        .as_str()
+                                        .map(str::to_owned),
+                                }],
+                            ),
+                            "function_call_output" => (
+                                Role::Tool,
+                                vec![Part::ToolResult {
+                                    id: Some(field(&item, "call_id")?.into()),
+                                    name: None,
+                                    content: old_plain_parts(&item["output"], Protocol::Responses)?,
+                                    is_error: flag(&item, "is_error", false)?,
+                                }],
+                            ),
+                            _ => (Role::Assistant, vec![]),
+                        };
+                        if role == Role::Assistant
+                            && msgs.last().is_some_and(|m| m.role == Role::Assistant)
+                        {
+                            msgs.last_mut().unwrap().parts.extend(parts);
+                        } else {
+                            msgs.push(Message {
+                                role,
+                                parts,
+                                phase: None,
+                            });
+                        }
+                    }
+                    Input::Conversation(msgs)
+                }
+                Protocol::Completions => {
+                    let ids: Vec<u32> = serde_json::from_value(body["prompt"].clone())
+                        .map_err(|_| "prompt token IDs must be uint32")?;
+                    Input::Raw(vec![RawPrompt::Tokens(ids)])
+                }
+            };
+            let request = Request {
+                input,
+                checkpoint_hints: hints,
+                options: opts,
+                tools,
+                tool_choice: ToolChoice::Auto,
+                parallel_tool_calls: true,
+                choices: 1,
+            };
+            request.validate()?;
+            Ok(Decoded {
+                request,
+                stream: flag(&body, "stream", false)?,
+                echo: flag(&body, "echo", false)?,
+                observation: ObservationOptions::parse(body.as_object().unwrap())?,
+                metadata: body.get("metadata").cloned().unwrap_or_else(|| json!({})),
+                text_format: None,
+                previous_response_id: None,
+                generate: true,
+                instructions: None,
+            })
+        }
+
+        // Build realistic 64-turn agentic payloads (~200 KiB each) + 64k-token Completions payload.
+        let chat_tools: Vec<Value> = (0..12)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{i}"),
+                        "description": format!("Execute workspace operation #{i} with structured inputs."),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Absolute path to file"},
+                                "query": {"type": "string", "description": "Search pattern"},
+                                "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                                "options": {
+                                    "type": "object",
+                                    "properties": {
+                                        "recursive": {"type": "boolean"},
+                                        "include_hidden": {"type": "boolean"}
+                                    }
+                                }
+                            },
+                            "required": ["path", "query"]
+                        }
+                    }
+                })
+            })
+            .collect();
+        let msg_tools: Vec<Value> = (0..12)
+            .map(|i| {
+                json!({
+                    "name": format!("tool_{i}"),
+                    "description": format!("Execute workspace operation #{i} with structured inputs."),
+                    "input_schema": chat_tools[i]["function"]["parameters"].clone()
+                })
+            })
+            .collect();
+        let resp_tools: Vec<Value> = (0..12)
+            .map(|i| {
+                json!({
+                    "type": "function",
+                    "name": format!("tool_{i}"),
+                    "description": format!("Execute workspace operation #{i} with structured inputs."),
+                    "parameters": chat_tools[i]["function"]["parameters"].clone()
+                })
+            })
+            .collect();
+
+        let chunk = "fn process_batch(rows: &[u64]) -> u64 { rows.iter().copied().sum() }\n".repeat(32);
+        let mut chat_msgs = vec![json!({"role": "system", "content": format!("System instructions:\n{}", chunk)})];
+        let mut anth_msgs = vec![];
+        let mut resp_items = vec![json!({"type": "message", "role": "system", "content": format!("System instructions:\n{}", chunk)})];
+        for turn in 0..32 {
+            let user_text = format!("Turn {turn} user request with code context:\n{chunk}");
+            let reason_text = format!("Step {turn} reasoning trace analyzing symbols and invariants.\n{}", "checking cache bounds; ".repeat(24));
+            let tool_out = format!("Tool output {turn}:\n{chunk}");
+            let call_id = format!("call_{turn}");
+            chat_msgs.push(json!({"role": "user", "content": user_text}));
+            chat_msgs.push(json!({
+                "role": "assistant",
+                "reasoning_content": reason_text,
+                "content": format!("Running tool_{} for turn {turn}.", turn % 12),
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{}", turn % 12),
+                        "arguments": format!("{{\"path\":\"/src/mod_{turn}.rs\",\"query\":\"fn_{turn}\",\"limit\":50}}")
+                    }
+                }]
+            }));
+            chat_msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": tool_out
+            }));
+
+            anth_msgs.push(json!({"role": "user", "content": [{"type": "text", "text": user_text}]}));
+            anth_msgs.push(json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": reason_text},
+                    {"type": "tool_use", "id": call_id, "name": format!("tool_{}", turn % 12), "input": {"path": format!("/src/mod_{turn}.rs"), "query": format!("fn_{turn}"), "limit": 50}}
+                ]
+            }));
+            anth_msgs.push(json!({
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": call_id, "content": tool_out}]
+            }));
+
+            resp_items.push(json!({"type": "message", "role": "user", "content": user_text}));
+            resp_items.push(json!({
+                "type": "function_call",
+                "call_id": call_id,
+                "name": format!("tool_{}", turn % 12),
+                "arguments": format!("{{\"path\":\"/src/mod_{turn}.rs\",\"query\":\"fn_{turn}\",\"limit\":50}}")
+            }));
+            resp_items.push(json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": tool_out
+            }));
+        }
+        chat_msgs.push(json!({"role": "user", "content": "Summarize all findings."}));
+        anth_msgs.push(json!({"role": "user", "content": [{"type": "text", "text": "Summarize all findings.", "cache_control": {"type": "ephemeral"}}]}));
+        resp_items.push(json!({"type": "message", "role": "user", "content": "Summarize all findings."}));
+
+        let chat_body = json!({
+            "model": "deepseek-v4.1-flash",
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": chat_tools,
+            "messages": chat_msgs,
+            "metadata": {"session": "bench"}
+        });
+        let msg_body = json!({
+            "model": "deepseek-v4.1-flash",
+            "temperature": 0.6,
+            "max_tokens": 1024,
+            "stream": true,
+            "system": format!("System instructions:\n{}", chunk),
+            "tools": msg_tools,
+            "messages": anth_msgs
+        });
+        let resp_body = json!({
+            "model": "deepseek-v4.1-flash",
+            "temperature": 0.6,
+            "max_output_tokens": 1024,
+            "stream": true,
+            "tools": resp_tools,
+            "input": resp_items
+        });
+        let comp_body = json!({
+            "model": "deepseek-v4.1-flash",
+            "temperature": 0.6,
+            "max_tokens": 128,
+            "prompt": (0..65_536u32).collect::<Vec<_>>()
+        });
+
+        for (label, protocol, template, iters) in [
+            ("chat_64turn_12tools", Protocol::Chat, chat_body, 150usize),
+            ("messages_64turn_12tools", Protocol::Messages, msg_body, 150usize),
+            ("responses_64turn_12tools", Protocol::Responses, resp_body, 150usize),
+            ("completions_64k_tokens", Protocol::Completions, comp_body, 30usize),
+        ] {
+            let bytes = serde_json::to_vec(&template).unwrap().len();
+            // Parity check before timing.
+            let old_res = old_decode(protocol, template.clone()).unwrap();
+            let new_res = decode(protocol, template.clone(), false).unwrap();
+            assert_eq!(old_res.request.input, new_res.request.input, "{label} input");
+            assert_eq!(old_res.request.tools, new_res.request.tools, "{label} tools");
+            assert_eq!(
+                old_res.request.options.sampling,
+                new_res.request.options.sampling,
+                "{label} sampling"
+            );
+            assert_eq!(
+                old_res.request.checkpoint_hints,
+                new_res.request.checkpoint_hints,
+                "{label} hints"
+            );
+            assert_eq!(old_res.metadata, new_res.metadata, "{label} metadata");
+
+            // Pre-build independent owned DOMs outside the timed window.
+            let old_inputs: Vec<Value> = (0..iters).map(|_| template.clone()).collect();
+            let new_inputs: Vec<Value> = (0..iters).map(|_| template.clone()).collect();
+
+            let t0 = std::time::Instant::now();
+            let mut sink = 0usize;
+            for b in old_inputs {
+                let d = old_decode(protocol, b).unwrap();
+                sink ^= d.request.tools.len();
+            }
+            let base_us = t0.elapsed().as_nanos() as f64 / (iters as f64 * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            for b in new_inputs {
+                let d = decode(protocol, b, false).unwrap();
+                sink ^= d.request.tools.len();
+            }
+            let new_us = t1.elapsed().as_nanos() as f64 / (iters as f64 * 1000.0);
+            std::hint::black_box(sink);
+            println!(
+                "BENCH {label} (json={bytes} B): base={base_us:.1} us/req new={new_us:.1} us/req speedup={:.2}x",
+                base_us / new_us
+            );
         }
     }
 }
