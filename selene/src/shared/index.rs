@@ -27,8 +27,16 @@ use crate::geometry::invalid;
 /// Sentinel slot index representing no linked slot in the arena.
 const NONE_SLOT: u32 = u32::MAX;
 
-/// Fast zero-`unsafe` multiplicative hasher for internal `Index` maps/sets keyed
-/// by already-cryptographic `PrefixKey`, `[u8; 16]` bucket digests, or `u32` slot ids.
+/// Fast zero-`unsafe` deterministic multiplicative hasher for internal `Index`
+/// maps/sets keyed by already-cryptographic `PrefixKey`, `[u8; 16]` bucket
+/// digests, or `u32` slot ids.
+///
+/// Security precondition: unlike `std`'s randomly seeded SipHash, this hasher
+/// is deterministic and non-cryptographic (no hash-flood resistance on its own).
+/// It relies on `PrefixKey.digest` and bucket digests originating from
+/// Blake2b-128 prefix hashes; do NOT reuse `FastMap`/`FastSet` for
+/// attacker-controlled non-cryptographic keys without switching to a randomly
+/// seeded hasher.
 ///
 /// Mixes every written byte and integer width so composite keys (`PrefixKey` writes
 /// `consumed_tokens: u64` followed by `digest: [u8; 16]`) never drop fields.
@@ -957,6 +965,11 @@ impl<L> Index<L> {
     }
 
     /// One `Ready` notice for every node that is ready now.
+    ///
+    /// Notices are yielded in unspecified order (currently slot-vector order;
+    /// previously `HashMap` order). Callers must remain order-independent; use
+    /// [`Index::ordered`] when deterministic ascending `(accessed, PrefixKey)`
+    /// order is required.
     pub fn ready_notices(&self) -> Vec<NodeNotice> {
         self.nodes()
             .filter(|node| node.ready)
@@ -1227,6 +1240,10 @@ impl<L> Index<L> {
         ordered.into_iter().map(|(_, key)| key)
     }
 
+    /// Iterate all indexed nodes in unspecified order (currently slot-vector
+    /// order; previously `HashMap` order). Callers must not depend on iteration
+    /// order; use [`Index::ordered`] for deterministic ascending
+    /// `(accessed, PrefixKey)` order.
     pub fn nodes(&self) -> impl Iterator<Item = &Node<L>> {
         self.slots
             .iter()
@@ -1686,6 +1703,10 @@ impl<L> Index<L> {
     /// links reach a node whose parent is at or below `resident`, so the chain's
     /// pages, after skipping those the GPU already holds, are exactly the pages
     /// between the resident checkpoint and the endpoint.
+    ///
+    /// Purity precondition: `History::key_at` must be a pure accessor with no
+    /// observable side effects, as [`Self::lookup_below_with`] skips calling
+    /// `key_at` for compacted (`!node.row`) bucket entries.
     pub fn lookup_below(
         &mut self,
         history: &dyn History,
@@ -1698,6 +1719,11 @@ impl<L> Index<L> {
 
     /// Like `lookup_below`, with separate availability checks for the endpoint's
     /// row and its ancestors' pages. `row` is true only for the endpoint.
+    ///
+    /// Purity precondition: `History::key_at` must remain a pure side-effect-free
+    /// accessor; compacted (`!node.row`) bucket entries are skipped before
+    /// invoking `history.key_at` while preserving exact return and `usable`
+    /// callback parity.
     pub(crate) fn lookup_below_with(
         &mut self,
         history: &dyn History,
@@ -3274,6 +3300,7 @@ mod tests {
     struct RefNode<L> {
         key: PrefixKey,
         parent: Option<PrefixKey>,
+        published_ancestors: Vec<PrefixKey>,
         chain_depth: usize,
         bucket: [u8; 16],
         tail_pages: usize,
@@ -3284,6 +3311,7 @@ mod tests {
         ready_children: u32,
         pins: u32,
         accessed: u64,
+        last_used: SystemTime,
     }
 
     struct ReferenceIndex<L> {
@@ -3295,6 +3323,8 @@ mod tests {
         ready_unpinned_leaves: BTreeSet<(u64, PrefixKey)>,
         ready_unpinned_single_child: BTreeSet<(u64, PrefixKey)>,
         notices: Option<NodeNotices>,
+        max_age: Duration,
+        swept: Option<Instant>,
     }
 
     impl<L: Copy> ReferenceIndex<L> {
@@ -3308,7 +3338,14 @@ mod tests {
                 ready_unpinned_leaves: BTreeSet::new(),
                 ready_unpinned_single_child: BTreeSet::new(),
                 notices: None,
+                max_age: Duration::ZERO,
+                swept: None,
             }
+        }
+
+        fn set_max_age(&mut self, max_age: Duration) {
+            self.max_age = max_age;
+            self.swept = None;
         }
 
         fn observe(&mut self, sink: NodeNotices) {
@@ -3442,6 +3479,7 @@ mod tests {
                 RefNode {
                     key,
                     parent,
+                    published_ancestors: Vec::new(),
                     chain_depth,
                     bucket,
                     tail_pages,
@@ -3452,12 +3490,14 @@ mod tests {
                     ready_children: 0,
                     pins: 0,
                     accessed,
+                    last_used: SystemTime::now(),
                 },
             );
             if let Some(p) = parent {
                 self.sync_children(p);
             }
             self.insert_evict(ready, 0, 0, accessed, key);
+            self.touch_ancestors(&key);
             if ready {
                 self.notify(NodeEvent::Ready, &self.nodes[&key]);
             }
@@ -3495,6 +3535,26 @@ mod tests {
             self.clock += 1;
             let tick = self.clock;
             self.access_at(key, tick);
+        }
+
+        fn touch_ancestors(&mut self, key: &PrefixKey) {
+            if self.max_age.is_zero() {
+                return;
+            }
+            let now = SystemTime::now();
+            let mut cur = Some(*key);
+            while let Some(k) = cur {
+                let Some(node) = self.nodes.get_mut(&k) else {
+                    break;
+                };
+                node.last_used = now;
+                cur = node.parent;
+            }
+        }
+
+        fn touch(&mut self, key: &PrefixKey) {
+            self.access(key);
+            self.touch_ancestors(key);
         }
 
         fn set_ready(&mut self, key: &PrefixKey, ready: bool) -> Result<()> {
@@ -3865,7 +3925,7 @@ mod tests {
                 }
             }
             if let Some((key, found)) = matched {
-                self.access(&key);
+                self.touch(&key);
                 return Some(found);
             }
             None
@@ -3873,6 +3933,143 @@ mod tests {
 
         fn ordered_keys(&self) -> Vec<(u64, PrefixKey)> {
             self.order.iter().copied().collect()
+        }
+
+        fn complete(&self, key: &PrefixKey) -> bool {
+            let Some(mut cur) = self.nodes.get(key) else {
+                return false;
+            };
+            if !cur.row {
+                return false;
+            }
+            let mut pages = 0usize;
+            loop {
+                if !cur.ready {
+                    return false;
+                }
+                pages += cur.tail_pages;
+                match cur.parent {
+                    None => return pages as u64 == key.consumed_tokens / self.page_tokens,
+                    Some(pk) => {
+                        let Some(next) = self.nodes.get(&pk) else {
+                            return false;
+                        };
+                        cur = next;
+                    }
+                }
+            }
+        }
+
+        fn covered_endpoint(
+            &self,
+            key: PrefixKey,
+            parent: Option<PrefixKey>,
+            role: crate::CaptureRole,
+            children: u32,
+            readable: impl Fn(&RefNode<L>) -> bool,
+        ) -> bool {
+            if role != crate::CaptureRole::Endpoint || children > 1 {
+                return false;
+            }
+            let target_page = key.consumed_tokens / self.page_tokens;
+            let mut cur = parent;
+            while let Some(pk) = cur {
+                let Some(node) = self.nodes.get(&pk) else {
+                    break;
+                };
+                if node.key.consumed_tokens / self.page_tokens != target_page {
+                    break;
+                }
+                if node.row && readable(node) {
+                    return true;
+                }
+                cur = node.parent;
+            }
+            false
+        }
+
+        fn row_redundant(&self, key: &PrefixKey, ready_only: bool) -> bool {
+            self.nodes.get(key).is_some_and(|node| {
+                node.parent.is_some()
+                    && if ready_only {
+                        node.ready_children == 1
+                    } else {
+                        node.children.len() == 1
+                    }
+            })
+        }
+
+        fn set_published_ancestors(
+            &mut self,
+            key: &PrefixKey,
+            parent: Option<PrefixKey>,
+            ancestors: &[PrefixKey],
+        ) {
+            let Some(node) = self.nodes.get_mut(key) else {
+                return;
+            };
+            let kept = &mut node.published_ancestors;
+            kept.clear();
+            let mut below = key.consumed_tokens;
+            for &ancestor in ancestors {
+                if parent.is_some_and(|p| ancestor.consumed_tokens <= p.consumed_tokens) {
+                    break;
+                }
+                if ancestor.consumed_tokens < below {
+                    kept.push(ancestor);
+                    below = ancestor.consumed_tokens;
+                }
+            }
+        }
+
+        fn ancestor_keys(&self, key: &PrefixKey) -> Vec<PrefixKey> {
+            let mut keys = Vec::new();
+            let limit = crate::shared::MAX_CHAIN_NODES as usize;
+            let mut cur = Some(*key);
+            while let Some(k) = cur {
+                let Some(node) = self.nodes.get(&k) else {
+                    break;
+                };
+                let candidates = node.published_ancestors.iter().chain(&node.parent);
+                keys.extend(candidates.take(limit - keys.len()).copied());
+                if keys.len() == limit {
+                    break;
+                }
+                cur = node.parent;
+            }
+            keys
+        }
+
+        fn thinning_order(&self, queued: &mut HashSet<PrefixKey>) -> Vec<PrefixKey> {
+            let mut ordered: Vec<_> = std::mem::take(queued)
+                .into_iter()
+                .filter_map(|key| self.nodes.get(&key).map(|node| (node.accessed, key)))
+                .collect();
+            ordered.sort_unstable();
+            ordered.into_iter().map(|(_, key)| key).collect()
+        }
+
+        fn expired(&mut self, eligible: impl Fn(&RefNode<L>) -> bool) -> Vec<PrefixKey> {
+            if self.max_age.is_zero()
+                || self
+                    .swept
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+            {
+                return Vec::new();
+            }
+            self.swept = Some(Instant::now());
+            let now = SystemTime::now();
+            self.order
+                .iter()
+                .filter_map(|(_, k)| self.nodes.get(k))
+                .filter(|node| {
+                    node.children.is_empty()
+                        && now.duration_since(node.last_used).unwrap_or_default() >= self.max_age
+                        && eligible(node)
+                })
+                .take(64)
+                .map(|node| node.key)
+                .collect()
         }
     }
 
@@ -3918,6 +4115,13 @@ mod tests {
         let mut saw_ooo_leaves = false;
         let mut saw_ooo_singles = false;
         let mut saw_dup_tick = false;
+        let mut saw_published_ancestors = false;
+        let mut saw_covered_true = false;
+        let mut saw_expired_nonempty = false;
+        opt.max_age = Duration::from_secs(60);
+        ref_idx.set_max_age(Duration::from_secs(60));
+        let fresh_ts = SystemTime::now() + Duration::from_secs(3600);
+        let expired_ts = SystemTime::UNIX_EPOCH;
 
         for step in 0..4_000u64 {
             let op = next(&mut rng) % 14;
@@ -3946,6 +4150,33 @@ mod tests {
                         let r2 = ref_idx.insert(key, parent, bucket, tail_pages, row, ready, loc);
                         assert_eq!(r1.is_ok(), r2.is_ok(), "insert parity at step {step}");
                         if r1.is_ok() {
+                            // Pin deterministic freshness/expiry timestamps on both sides so
+                            // `expired()` checks never race wall-clock execution time.
+                            let ts = if (next(&mut rng) % 4) == 0 {
+                                expired_ts
+                            } else {
+                                fresh_ts
+                            };
+                            opt.node_mut(&key).unwrap().last_used = ts;
+                            ref_idx.nodes.get_mut(&key).unwrap().last_used = ts;
+                            // Offer descending intermediate ancestors between `key` and `parent`.
+                            if (next(&mut rng) % 2) == 0 {
+                                let parent_tok = parent.map_or(0, |p| p.consumed_tokens);
+                                let mut offered = Vec::new();
+                                for &cand_tok in tok_grid.iter().rev() {
+                                    if cand_tok < tok && cand_tok > parent_tok {
+                                        offered.push(h.key_at(cand_tok).unwrap());
+                                        if offered.len() == 3 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !offered.is_empty() {
+                                    opt.set_published_ancestors(&key, parent, &offered);
+                                    ref_idx.set_published_ancestors(&key, parent, &offered);
+                                    saw_published_ancestors = true;
+                                }
+                            }
                             known_keys.push(key);
                         }
                     }
@@ -3972,7 +4203,7 @@ mod tests {
                     // Monotonic access/touch
                     let k = known_keys[(next(&mut rng) as usize) % known_keys.len()];
                     opt.touch(&k);
-                    ref_idx.access(&k);
+                    ref_idx.touch(&k);
                 }
                 7 if !known_keys.is_empty() => {
                     // Deliberately exercise out-of-order and duplicate ticks in `access_at`
@@ -4107,11 +4338,92 @@ mod tests {
                 let ev1: Vec<NodeNotice> = opt_notices.lock().unwrap().drain(..).collect();
                 let ev2: Vec<NodeNotice> = ref_notices.lock().unwrap().drain(..).collect();
                 assert_eq!(ev1, ev2, "NodeNotices mismatch at step {step}");
+
+                // Directly verify parity of `complete`, `row_redundant`, `ancestor_keys`,
+                // `covered_endpoint`, `thinning_order`, and `expired`.
+                if !known_keys.is_empty() {
+                    let mut q1 = HashSet::new();
+                    let mut q2 = HashSet::new();
+                    for sample_i in 0..8usize {
+                        let k = known_keys[((step as usize) + sample_i * 7) % known_keys.len()];
+                        assert_eq!(
+                            opt.complete(&k),
+                            ref_idx.complete(&k),
+                            "complete mismatch at step {step}"
+                        );
+                        assert_eq!(
+                            opt.row_redundant(&k, false),
+                            ref_idx.row_redundant(&k, false),
+                            "row_redundant(false) mismatch at step {step}"
+                        );
+                        assert_eq!(
+                            opt.row_redundant(&k, true),
+                            ref_idx.row_redundant(&k, true),
+                            "row_redundant(true) mismatch at step {step}"
+                        );
+                        assert_eq!(
+                            opt.ancestor_keys(&k),
+                            ref_idx.ancestor_keys(&k),
+                            "ancestor_keys mismatch at step {step}"
+                        );
+                        // Probe `covered_endpoint` with a synthetic child sharing `k`'s page.
+                        let probe_key = PrefixKey {
+                            consumed_tokens: k.consumed_tokens + 1,
+                            digest: k.digest,
+                        };
+                        for (role, children) in [
+                            (crate::CaptureRole::Endpoint, 0u32),
+                            (crate::CaptureRole::Endpoint, 1),
+                            (crate::CaptureRole::Endpoint, 2),
+                            (crate::CaptureRole::Anchor, 0),
+                        ] {
+                            let c1 =
+                                opt.covered_endpoint(probe_key, Some(k), role, children, |n| {
+                                    n.ready
+                                });
+                            let c2 =
+                                ref_idx.covered_endpoint(probe_key, Some(k), role, children, |n| {
+                                    n.ready
+                                });
+                            assert_eq!(c1, c2, "covered_endpoint mismatch at step {step}");
+                            if c1 {
+                                saw_covered_true = true;
+                            }
+                        }
+                        q1.insert(k);
+                        q2.insert(k);
+                    }
+                    let thin1: Vec<PrefixKey> = opt.thinning_order(&mut q1).collect();
+                    let thin2: Vec<PrefixKey> = ref_idx.thinning_order(&mut q2);
+                    assert_eq!(thin1, thin2, "thinning_order mismatch at step {step}");
+                    assert!(q1.is_empty() && q2.is_empty());
+
+                    // Reset sweep throttle to exercise `expired()` parity directly, then confirm
+                    // the 60s sweep window throttles an immediate repeat call identically.
+                    opt.swept = None;
+                    ref_idx.swept = None;
+                    let exp1 = opt.expired(|n| n.location % 2 == 0);
+                    let exp2 = ref_idx.expired(|n| n.location % 2 == 0);
+                    assert_eq!(exp1, exp2, "expired() mismatch at step {step}");
+                    if !exp1.is_empty() {
+                        saw_expired_nonempty = true;
+                    }
+                    assert!(opt.expired(|_| true).is_empty());
+                    assert!(ref_idx.expired(|_| true).is_empty());
+                }
             }
         }
 
         opt.assert_eviction_invariants();
-        assert!(saw_ooo_order && saw_ooo_leaves && saw_ooo_singles && saw_dup_tick);
+        assert!(
+            saw_ooo_order
+                && saw_ooo_leaves
+                && saw_ooo_singles
+                && saw_dup_tick
+                && saw_published_ancestors
+                && saw_covered_true
+                && saw_expired_nonempty
+        );
     }
 
     #[test]
