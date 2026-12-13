@@ -299,28 +299,51 @@ pub(super) fn write_python_float(value: f64, output: &mut String) {
     let (mantissa, exponent) = text
         .split_once('e')
         .map_or((text, 0), |(m, e)| (m, e.parse::<i32>().unwrap()));
+    write_python_mantissa(negative, mantissa, exponent, output);
+}
+
+fn write_python_mantissa(negative: bool, mantissa: &str, exponent: i32, output: &mut String) {
+    const STACK_DIGITS: usize = 32;
     let decimal = mantissa.find('.').unwrap_or(mantissa.len()) as i32;
-    let mut digits = [0u8; 32];
-    let mut len = 0usize;
-    for &b in mantissa.as_bytes() {
-        if b != b'.' {
-            debug_assert!(
-                len < digits.len(),
-                "ryu format64 mantissa exceeds 32-byte buffer"
-            );
-            if let Some(slot) = digits.get_mut(len) {
-                *slot = b;
+    if mantissa.len() <= STACK_DIGITS {
+        let mut digits = [0u8; STACK_DIGITS];
+        let mut len = 0usize;
+        for &b in mantissa.as_bytes() {
+            if b != b'.' {
+                digits[len] = b;
                 len += 1;
             }
         }
+        format_python_digits(negative, &digits[..len], decimal, exponent, output);
+    } else {
+        let mut digits = Vec::with_capacity(mantissa.len());
+        for &b in mantissa.as_bytes() {
+            if b != b'.' {
+                digits.push(b);
+            }
+        }
+        format_python_digits(negative, &digits, decimal, exponent, output);
     }
-    let leading = digits[..len].iter().take_while(|&&b| b == b'0').count();
-    let exponent = exponent + decimal - leading as i32 - 1;
-    let mut end = len;
+}
+
+fn format_python_digits(
+    negative: bool,
+    digits: &[u8],
+    decimal: i32,
+    exponent: i32,
+    output: &mut String,
+) {
+    let leading = digits.iter().take_while(|&&b| b == b'0').count();
+    let mut end = digits.len();
     while end > leading && digits[end - 1] == b'0' {
         end -= 1;
     }
-    let sig = std::str::from_utf8(&digits[leading..end]).expect("ryu emits ASCII digits");
+    if leading == end {
+        output.push_str(if negative { "-0.0" } else { "0.0" });
+        return;
+    }
+    let exponent = exponent + decimal - leading as i32 - 1;
+    let sig = std::str::from_utf8(&digits[leading..end]).expect("mantissa emits ASCII digits");
     if negative {
         output.push('-');
     }
@@ -378,6 +401,26 @@ mod tests {
         ] {
             assert_eq!(python_float(value), expected);
         }
+
+        // Mantissas longer than the 32-byte stack fast path fall back to heap storage
+        // without dropping trailing digits in debug or release builds.
+        let mut long_out = String::new();
+        let long_mantissa = "1.23456789012345678901234567890123456789";
+        write_python_mantissa(false, long_mantissa, 0, &mut long_out);
+        assert_eq!(long_out, long_mantissa);
+
+        let mut sci_out = String::new();
+        write_python_mantissa(true, long_mantissa, 25, &mut sci_out);
+        assert_eq!(sci_out, format!("-{long_mantissa}e+25"));
+
+        let mut zero_out = String::new();
+        write_python_mantissa(
+            true,
+            "0.000000000000000000000000000000000000",
+            0,
+            &mut zero_out,
+        );
+        assert_eq!(zero_out, "-0.0");
     }
 
     #[test]
