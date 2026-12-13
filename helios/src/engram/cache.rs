@@ -17,10 +17,26 @@ struct Entry {
     accessed: u64,
 }
 
+enum Victim {
+    /// Target `id` is already resident in `slot` (update in place).
+    Resident(usize),
+    /// Empty way chosen via power-of-two-choices placement.
+    Empty(usize),
+    /// Both candidate sets are full; `slot` is the lowest `(frequency, accessed)` unpinned way.
+    Evict {
+        slot: usize,
+        frequency: u8,
+        accessed: u64,
+    },
+    /// Every way across both candidate sets is currently pinned.
+    AllPinned,
+}
+
 pub(super) struct RowCache {
     entries: Vec<Entry>,
     payload: Vec<u8>,
     row_bytes: usize,
+    sets: usize,
     clock: u64,
     frequency: Frequency,
 }
@@ -132,6 +148,7 @@ impl RowCache {
             entries,
             payload,
             row_bytes,
+            sets,
             clock: 0,
             frequency: Frequency {
                 counters,
@@ -157,12 +174,14 @@ impl RowCache {
         &self,
         hash: u64,
     ) -> (std::ops::Range<usize>, Option<std::ops::Range<usize>>) {
-        let sets = self.entries.len() / WAYS;
+        let sets = self.sets;
         let primary_set = hash as usize % sets;
         let primary_start = primary_set * WAYS;
         let secondary = (sets > 1).then(|| {
             let step = ((hash >> 32) as usize % (sets - 1)) + 1;
-            let secondary_start = ((primary_set + step) % sets) * WAYS;
+            let sum = primary_set + step;
+            let secondary_set = if sum >= sets { sum - sets } else { sum };
+            let secondary_start = secondary_set * WAYS;
             secondary_start..secondary_start + WAYS
         });
         (primary_start..primary_start + WAYS, secondary)
@@ -241,14 +260,16 @@ impl RowCache {
         debug_assert!(id >= 0);
         debug_assert_eq!(weights.len() + scales.len(), self.row_bytes);
         let hash = row_hash(id);
-        let slot = self.victim(id, hash);
+        let slot = match self.victim(id, hash) {
+            Victim::Resident(slot) | Victim::Empty(slot) | Victim::Evict { slot, .. } => slot,
+            Victim::AllPinned => {
+                return Insertion {
+                    added: false,
+                    evicted: false,
+                };
+            }
+        };
         let previous = self.entries[slot];
-        if previous.id >= 0 && previous.id != id && self.is_pinned(previous) {
-            return Insertion {
-                added: false,
-                evicted: false,
-            };
-        }
         let now = self.tick();
         self.entries[slot] = Entry {
             id,
@@ -261,23 +282,19 @@ impl RowCache {
         }
     }
 
-    fn victim(&self, id: i64, hash: u64) -> usize {
+    fn victim(&self, id: i64, hash: u64) -> Victim {
         let (primary, secondary) = self.candidate_sets_from_hash(hash);
-        // 1. Update in place if already resident in either candidate set.
-        if let Some(slot) = primary.clone().find(|&slot| self.entries[slot].id == id) {
-            return slot;
-        }
-        if let Some(ref sec) = secondary
-            && let Some(slot) = sec.clone().find(|&slot| self.entries[slot].id == id)
-        {
-            return slot;
-        }
-        // 2. Power-of-two-choices placement: pick an empty way in the less-occupied
-        //    candidate set (breaking ties toward primary to maximize first-probe hits).
+        // 1 & 2. Single pass per set: update in place if already resident, while tracking
+        //        the first empty way and occupancy for power-of-two-choices placement
+        //        (breaking ties toward primary to maximize first-probe hits).
         let mut free_primary = None;
         let mut occ_primary = 0usize;
-        for slot in primary.clone() {
-            if self.entries[slot].id < 0 {
+        for (way, entry) in self.entries[primary.clone()].iter().enumerate() {
+            let slot = primary.start + way;
+            if entry.id == id {
+                return Victim::Resident(slot);
+            }
+            if entry.id < 0 {
                 free_primary.get_or_insert(slot);
             } else {
                 occ_primary += 1;
@@ -287,8 +304,12 @@ impl RowCache {
         let mut occ_secondary = usize::MAX;
         if let Some(ref sec) = secondary {
             occ_secondary = 0;
-            for slot in sec.clone() {
-                if self.entries[slot].id < 0 {
+            for (way, entry) in self.entries[sec.clone()].iter().enumerate() {
+                let slot = sec.start + way;
+                if entry.id == id {
+                    return Victim::Resident(slot);
+                }
+                if entry.id < 0 {
                     free_secondary.get_or_insert(slot);
                 } else {
                     occ_secondary += 1;
@@ -296,54 +317,60 @@ impl RowCache {
             }
         }
         match (free_primary, free_secondary) {
-            (Some(s1), Some(s2)) => return if occ_secondary < occ_primary { s2 } else { s1 },
-            (Some(s1), None) => return s1,
-            (None, Some(s2)) => return s2,
+            (Some(s1), Some(s2)) => {
+                return Victim::Empty(if occ_secondary < occ_primary { s2 } else { s1 });
+            }
+            (Some(s1), None) => return Victim::Empty(s1),
+            (None, Some(s2)) => return Victim::Empty(s2),
             (None, None) => {}
         }
-        // 3. Both candidate sets are full: pick the lowest (pinned, frequency, clock) victim.
-        let key_of = |slot: usize| {
-            let entry = self.entries[slot];
-            (
-                self.is_pinned(entry),
-                self.frequency.estimate(entry.id),
-                entry.accessed & CLOCK_MASK,
-            )
-        };
-        let mut best_slot = primary.start;
-        let mut best_key = key_of(best_slot);
-        for slot in (primary.start + 1)..primary.end {
-            let key = key_of(slot);
-            if key < best_key {
-                best_key = key;
-                best_slot = slot;
-            }
-        }
-        if let Some(sec) = secondary {
-            for slot in sec {
-                let key = key_of(slot);
-                if key < best_key {
-                    best_key = key;
-                    best_slot = slot;
+        // 3. Both candidate sets are full: pick the lowest `(frequency, accessed)` unpinned way.
+        //    Pinned entries are never evicted by `admit` or `insert_advisory`, so skip their
+        //    frequency-sketch hash completely.
+        let mut best: Option<(usize, u8, u64)> = None;
+        let mut consider_set = |range: std::ops::Range<usize>| {
+            for (way, &entry) in self.entries[range.clone()].iter().enumerate() {
+                if self.is_pinned(entry) {
+                    continue;
+                }
+                let freq = self.frequency.estimate(entry.id);
+                let accessed = entry.accessed & CLOCK_MASK;
+                let better = match best {
+                    None => true,
+                    Some((_, best_freq, best_accessed)) => {
+                        (freq, accessed) < (best_freq, best_accessed)
+                    }
+                };
+                if better {
+                    best = Some((range.start + way, freq, accessed));
                 }
             }
+        };
+        consider_set(primary);
+        if let Some(sec) = secondary {
+            consider_set(sec);
         }
-        best_slot
+        match best {
+            Some((slot, frequency, accessed)) => Victim::Evict {
+                slot,
+                frequency,
+                accessed,
+            },
+            None => Victim::AllPinned,
+        }
     }
 
     fn admit(&self, id: i64, hash: u64, accessed: u64) -> Option<usize> {
-        let slot = self.victim(id, hash);
-        let previous = self.entries[slot];
-        if previous.id < 0 || previous.id == id {
-            return Some(slot);
+        match self.victim(id, hash) {
+            Victim::Resident(slot) | Victim::Empty(slot) => Some(slot),
+            Victim::AllPinned => None,
+            Victim::Evict {
+                slot,
+                frequency,
+                accessed: victim_accessed,
+            } => ((self.frequency.estimate_hash(hash), accessed) >= (frequency, victim_accessed))
+                .then_some(slot),
         }
-        (!self.is_pinned(previous)
-            && (self.frequency.estimate_hash(hash), accessed)
-                >= (
-                    self.frequency.estimate(previous.id),
-                    previous.accessed & CLOCK_MASK,
-                ))
-            .then_some(slot)
     }
 
     #[inline]
@@ -739,5 +766,410 @@ mod tests {
         // Still zero duplicates after in-place update of a secondary-set entry.
         let occurrences = cache.entries.iter().filter(|e| e.id == sec_id).count();
         assert_eq!(occurrences, 1);
+    }
+
+    /// Verbatim pre-change reference `RowCache` for differential parity and A/B benchmarking.
+    struct ReferenceRowCache {
+        entries: Vec<Entry>,
+        payload: Vec<u8>,
+        row_bytes: usize,
+        clock: u64,
+        frequency: Frequency,
+    }
+
+    impl ReferenceRowCache {
+        fn new(budget: usize, rows: usize, row_bytes: usize) -> Result<Self> {
+            let history_bytes = (budget / 64).clamp(16, 1 << 20).next_power_of_two();
+            let payload_budget = budget
+                .checked_sub(history_bytes)
+                .ok_or("embedding row cache budget cannot hold usage counters")?;
+            let set_bytes = row_bytes
+                .checked_add(size_of::<Entry>())
+                .and_then(|n| n.checked_mul(WAYS))
+                .ok_or("embedding row cache size overflow")?;
+            let sets = (payload_budget / set_bytes).min(rows.div_ceil(WAYS));
+            if sets == 0 {
+                return Err("embedding row cache budget cannot hold one four-row set".into());
+            }
+            let capacity = sets * WAYS;
+            Ok(Self {
+                entries: vec![
+                    Entry {
+                        id: -1,
+                        accessed: 0,
+                    };
+                    capacity
+                ],
+                payload: vec![0u8; capacity * row_bytes],
+                row_bytes,
+                clock: 0,
+                frequency: Frequency {
+                    counters: vec![0u8; history_bytes],
+                    samples: 0,
+                },
+            })
+        }
+
+        fn candidate_sets_from_hash(
+            &self,
+            hash: u64,
+        ) -> (std::ops::Range<usize>, Option<std::ops::Range<usize>>) {
+            let sets = self.entries.len() / WAYS;
+            let primary_set = hash as usize % sets;
+            let primary_start = primary_set * WAYS;
+            let secondary = (sets > 1).then(|| {
+                let step = ((hash >> 32) as usize % (sets - 1)) + 1;
+                let secondary_start = ((primary_set + step) % sets) * WAYS;
+                secondary_start..secondary_start + WAYS
+            });
+            (primary_start..primary_start + WAYS, secondary)
+        }
+
+        fn find_slot_with_hash(&self, id: i64, hash: u64) -> Option<usize> {
+            let (primary, secondary) = self.candidate_sets_from_hash(hash);
+            if let Some(slot) = primary.clone().find(|&slot| self.entries[slot].id == id) {
+                return Some(slot);
+            }
+            secondary.and_then(|set| set.clone().find(|&slot| self.entries[slot].id == id))
+        }
+
+        fn tick(&mut self) -> u64 {
+            self.clock = self.clock.saturating_add(1) & CLOCK_MASK;
+            self.clock
+        }
+
+        fn is_pinned(&self, entry: Entry) -> bool {
+            entry.id >= 0
+                && (entry.accessed & PINNED) != 0
+                && self.clock.saturating_sub(entry.accessed & CLOCK_MASK)
+                    < self.entries.len() as u64
+        }
+
+        fn get(&mut self, id: i64) -> Option<&[u8]> {
+            let hash = row_hash(id);
+            self.frequency.observe_hash(hash);
+            let slot = self.find_slot_with_hash(id, hash)?;
+            let now = self.tick();
+            self.entries[slot].accessed = now;
+            Some(&self.payload[slot * self.row_bytes..(slot + 1) * self.row_bytes])
+        }
+
+        fn pin_if_present(&mut self, id: i64) -> bool {
+            let hash = row_hash(id);
+            let Some(slot) = self.find_slot_with_hash(id, hash) else {
+                return false;
+            };
+            let now = self.tick();
+            self.entries[slot].accessed = now | PINNED;
+            true
+        }
+
+        fn victim(&self, id: i64, hash: u64) -> usize {
+            let (primary, secondary) = self.candidate_sets_from_hash(hash);
+            if let Some(slot) = primary.clone().find(|&slot| self.entries[slot].id == id) {
+                return slot;
+            }
+            if let Some(ref sec) = secondary
+                && let Some(slot) = sec.clone().find(|&slot| self.entries[slot].id == id)
+            {
+                return slot;
+            }
+            let mut free_primary = None;
+            let mut occ_primary = 0usize;
+            for slot in primary.clone() {
+                if self.entries[slot].id < 0 {
+                    free_primary.get_or_insert(slot);
+                } else {
+                    occ_primary += 1;
+                }
+            }
+            let mut free_secondary = None;
+            let mut occ_secondary = usize::MAX;
+            if let Some(ref sec) = secondary {
+                occ_secondary = 0;
+                for slot in sec.clone() {
+                    if self.entries[slot].id < 0 {
+                        free_secondary.get_or_insert(slot);
+                    } else {
+                        occ_secondary += 1;
+                    }
+                }
+            }
+            match (free_primary, free_secondary) {
+                (Some(s1), Some(s2)) => return if occ_secondary < occ_primary { s2 } else { s1 },
+                (Some(s1), None) => return s1,
+                (None, Some(s2)) => return s2,
+                (None, None) => {}
+            }
+            let key_of = |slot: usize| {
+                let entry = self.entries[slot];
+                (
+                    self.is_pinned(entry),
+                    self.frequency.estimate(entry.id),
+                    entry.accessed & CLOCK_MASK,
+                )
+            };
+            let mut best_slot = primary.start;
+            let mut best_key = key_of(best_slot);
+            for slot in (primary.start + 1)..primary.end {
+                let key = key_of(slot);
+                if key < best_key {
+                    best_key = key;
+                    best_slot = slot;
+                }
+            }
+            if let Some(sec) = secondary {
+                for slot in sec {
+                    let key = key_of(slot);
+                    if key < best_key {
+                        best_key = key;
+                        best_slot = slot;
+                    }
+                }
+            }
+            best_slot
+        }
+
+        fn admit(&self, id: i64, hash: u64, accessed: u64) -> Option<usize> {
+            let slot = self.victim(id, hash);
+            let previous = self.entries[slot];
+            if previous.id < 0 || previous.id == id {
+                return Some(slot);
+            }
+            (!self.is_pinned(previous)
+                && (self.frequency.estimate_hash(hash), accessed)
+                    >= (
+                        self.frequency.estimate(previous.id),
+                        previous.accessed & CLOCK_MASK,
+                    ))
+                .then_some(slot)
+        }
+
+        fn fill(&mut self, slot: usize, weights: &[u8], scales: &[u8]) {
+            let row = &mut self.payload[slot * self.row_bytes..(slot + 1) * self.row_bytes];
+            row[..weights.len()].copy_from_slice(weights);
+            row[weights.len()..].copy_from_slice(scales);
+        }
+
+        fn insert(&mut self, id: i64, weights: &[u8], scales: &[u8]) -> Insertion {
+            let hash = row_hash(id);
+            let now = self.tick();
+            let Some(slot) = self.admit(id, hash, now) else {
+                return Insertion {
+                    added: false,
+                    evicted: false,
+                };
+            };
+            let previous = self.entries[slot].id;
+            self.entries[slot] = Entry { id, accessed: now };
+            self.fill(slot, weights, scales);
+            Insertion {
+                added: previous == -1,
+                evicted: previous >= 0 && previous != id,
+            }
+        }
+
+        fn insert_advisory(&mut self, id: i64, weights: &[u8], scales: &[u8]) -> Insertion {
+            let hash = row_hash(id);
+            let slot = self.victim(id, hash);
+            let previous = self.entries[slot];
+            if previous.id >= 0 && previous.id != id && self.is_pinned(previous) {
+                return Insertion {
+                    added: false,
+                    evicted: false,
+                };
+            }
+            let now = self.tick();
+            self.entries[slot] = Entry {
+                id,
+                accessed: now | PINNED,
+            };
+            self.fill(slot, weights, scales);
+            Insertion {
+                added: previous.id == -1,
+                evicted: previous.id >= 0 && previous.id != id,
+            }
+        }
+    }
+
+    #[test]
+    fn row_cache_differential_parity_matches_reference_under_mixed_ops() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let row_bytes = 32usize;
+        let set_bytes = (row_bytes + size_of::<Entry>()) * WAYS;
+        for sets in [1usize, 2, 13, 64, 97] {
+            let budget = 2048 + sets * set_bytes;
+            let rows = sets * WAYS;
+            let mut opt = RowCache::new(budget, rows, row_bytes).unwrap();
+            let mut ref_cache = ReferenceRowCache::new(budget, rows, row_bytes).unwrap();
+            assert_eq!(opt.capacity(), sets * WAYS);
+            assert_eq!(ref_cache.entries.len(), sets * WAYS);
+
+            let key_space = (sets * WAYS * 3) as i64;
+            let mut w = [0u8; 24];
+            let mut s = [0u8; 8];
+            for step in 0..5_000usize {
+                let id = (next_u64() as i64).rem_euclid(key_space);
+                match next_u64() % 10 {
+                    0..=4 => {
+                        assert_eq!(
+                            opt.get(id),
+                            ref_cache.get(id),
+                            "get mismatch at sets={sets} step={step} id={id}"
+                        );
+                    }
+                    5..=7 => {
+                        w.fill((id as u8).wrapping_add(step as u8));
+                        s.fill((step as u8).wrapping_mul(3));
+                        let a = opt.insert(id, &w, &s);
+                        let b = ref_cache.insert(id, &w, &s);
+                        assert_eq!(
+                            (a.added, a.evicted),
+                            (b.added, b.evicted),
+                            "insert mismatch at sets={sets} step={step} id={id}"
+                        );
+                    }
+                    8 => {
+                        w.fill((id as u8) ^ 0x5A);
+                        s.fill(0xA5);
+                        let a = opt.insert_advisory(id, &w, &s);
+                        let b = ref_cache.insert_advisory(id, &w, &s);
+                        assert_eq!(
+                            (a.added, a.evicted),
+                            (b.added, b.evicted),
+                            "insert_advisory mismatch at sets={sets} step={step} id={id}"
+                        );
+                    }
+                    _ => {
+                        assert_eq!(
+                            opt.pin_if_present(id),
+                            ref_cache.pin_if_present(id),
+                            "pin_if_present mismatch at sets={sets} step={step} id={id}"
+                        );
+                    }
+                }
+            }
+
+            assert_eq!(opt.clock, ref_cache.clock);
+            assert_eq!(opt.frequency.samples, ref_cache.frequency.samples);
+            assert_eq!(opt.frequency.counters, ref_cache.frequency.counters);
+            assert_eq!(opt.payload, ref_cache.payload);
+            for (slot, (a, b)) in opt.entries.iter().zip(ref_cache.entries.iter()).enumerate() {
+                assert_eq!(
+                    (a.id, a.accessed),
+                    (b.id, b.accessed),
+                    "entry mismatch at sets={sets} slot={slot}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for RowCache lookup, victim, and admit A/B"]
+    fn bench_row_cache_lookup_and_admit_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let row_bytes = 264usize;
+        let w = [0x3Cu8; 256];
+        let s = [0xC3u8; 8];
+        let set_bytes = (row_bytes + size_of::<Entry>()) * WAYS;
+
+        for (label, sets, advisory_pin_wave) in [
+            ("non_pow2_4093sets_warm_hit", 4093usize, false),
+            ("pow2_4096sets_warm_hit", 4096usize, false),
+            ("non_pow2_1021sets_churn_evict", 1021usize, false),
+            ("non_pow2_1021sets_active_advisory_pins", 1021usize, true),
+        ] {
+            let budget = (1 << 20) + sets * set_bytes + 65_536;
+            let rows = sets * WAYS;
+            let mut opt = RowCache::new(budget, rows, row_bytes).unwrap();
+            let mut ref_cache = ReferenceRowCache::new(budget, rows, row_bytes).unwrap();
+            assert_eq!(opt.capacity(), sets * WAYS);
+
+            let cap = opt.capacity() as i64;
+            let mut state = 0xA5A5_1234_5678_9ABCu64 ^ (sets as u64);
+            let mut next_u64 = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+
+            for id in 0..cap {
+                opt.insert(id, &w, &s);
+                ref_cache.insert(id, &w, &s);
+            }
+
+            let is_hit_only = label.ends_with("warm_hit");
+            let ops: Vec<i64> = (0..100_000)
+                .map(|_| {
+                    if is_hit_only {
+                        (next_u64() as i64).rem_euclid(cap)
+                    } else {
+                        (next_u64() as i64).rem_euclid(cap * 4)
+                    }
+                })
+                .collect();
+
+            let mut run_ref = || {
+                let t0 = Instant::now();
+                let mut acc = 0usize;
+                for (step, &id) in ops.iter().enumerate() {
+                    if advisory_pin_wave && step % 2 == 0 {
+                        let ins = ref_cache.insert_advisory(black_box(id), &w, &s);
+                        acc += usize::from(ins.evicted);
+                    } else if let Some(bytes) = ref_cache.get(black_box(id)) {
+                        acc ^= bytes[0] as usize;
+                    } else if !is_hit_only {
+                        let ins = ref_cache.insert(black_box(id), &w, &s);
+                        acc += usize::from(ins.evicted);
+                    }
+                }
+                black_box(acc);
+                t0.elapsed().as_nanos()
+            };
+            let mut run_opt = || {
+                let t0 = Instant::now();
+                let mut acc = 0usize;
+                for (step, &id) in ops.iter().enumerate() {
+                    if advisory_pin_wave && step % 2 == 0 {
+                        let ins = opt.insert_advisory(black_box(id), &w, &s);
+                        acc += usize::from(ins.evicted);
+                    } else if let Some(bytes) = opt.get(black_box(id)) {
+                        acc ^= bytes[0] as usize;
+                    } else if !is_hit_only {
+                        let ins = opt.insert(black_box(id), &w, &s);
+                        acc += usize::from(ins.evicted);
+                    }
+                }
+                black_box(acc);
+                t0.elapsed().as_nanos()
+            };
+
+            let _ = run_ref();
+            let _ = run_opt();
+            let mut ref_runs = [0u128; 3];
+            let mut opt_runs = [0u128; 3];
+            for i in 0..3 {
+                ref_runs[i] = run_ref();
+                opt_runs[i] = run_opt();
+            }
+            ref_runs.sort_unstable();
+            opt_runs.sort_unstable();
+            let ref_ns = ref_runs[1] as f64 / ops.len() as f64;
+            let opt_ns = opt_runs[1] as f64 / ops.len() as f64;
+            eprintln!(
+                "BENCH_ROWCACHE {label}: ref_med={ref_ns:.2}ns/op opt_med={opt_ns:.2}ns/op speedup={:.2}x (ref_runs={ref_runs:?} opt_runs={opt_runs:?})",
+                ref_ns / opt_ns
+            );
+        }
     }
 }
