@@ -6,6 +6,284 @@
 
 use crate::{Result, frontend::Frontend};
 use serde_json::{Value, json};
+use std::borrow::Cow;
+
+#[inline]
+pub(in crate::server) fn push_u64(out: &mut String, mut n: u64) {
+    if n < 10 {
+        out.push((b'0' + n as u8) as char);
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for &b in &buf[i..] {
+        out.push(b as char);
+    }
+}
+
+/// Appends a JSON-quoted string matching `serde_json::ser::CompactFormatter` byte for byte.
+#[inline]
+pub(in crate::server) fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escaped = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        if let Some(esc) = escaped {
+            out.push_str(esc);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.push_str("\\u00");
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+#[inline]
+fn push_u8_ascii(out: &mut String, b: u8) {
+    if b >= 100 {
+        out.push((b'0' + b / 100) as char);
+        out.push((b'0' + (b / 10) % 10) as char);
+        out.push((b'0' + b % 10) as char);
+    } else if b >= 10 {
+        out.push((b'0' + b / 10) as char);
+        out.push((b'0' + b % 10) as char);
+    } else {
+        out.push((b'0' + b) as char);
+    }
+}
+
+/// Appends `value` formatted identically to `serde_json::json!(value)` (`Number::from_f64(f64::from(value))`,
+/// or `null` for non-finite values) using a stack buffer with zero heap allocation.
+#[inline]
+fn push_f32_json(out: &mut String, value: f32) {
+    struct StackBuf {
+        buf: [u8; 32],
+        len: usize,
+    }
+    impl std::io::Write for StackBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let space = self.buf.len().saturating_sub(self.len);
+            let n = data.len().min(space);
+            self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
+            self.len += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let d = f64::from(value);
+    if !d.is_finite() {
+        out.push_str("null");
+        return;
+    }
+    let mut sb = StackBuf {
+        buf: [0u8; 32],
+        len: 0,
+    };
+    if serde_json::to_writer(&mut sb, &d).is_ok()
+        && let Ok(s) = std::str::from_utf8(&sb.buf[..sb.len])
+    {
+        out.push_str(s);
+    } else {
+        out.push_str("null");
+    }
+}
+
+#[inline]
+fn push_token_label_json(out: &mut String, id: u32, bytes: &[u8], token_ids: bool) {
+    if token_ids {
+        out.push_str("\"token_id:");
+        push_u64(out, u64::from(id));
+        out.push('"');
+    } else if let Ok(s) = std::str::from_utf8(bytes) {
+        push_json_string(out, s);
+    } else {
+        let lossy = String::from_utf8_lossy(bytes);
+        push_json_string(out, &lossy);
+    }
+}
+
+#[inline]
+fn push_bytes_array_json(out: &mut String, bytes: &[u8]) {
+    out.push('[');
+    for (i, &b) in bytes.iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        push_u8_ascii(out, b);
+    }
+    out.push(']');
+}
+
+#[inline]
+fn push_token_fields_json(
+    out: &mut String,
+    id: u32,
+    logprob: f32,
+    options: &super::inference::LogprobOptions,
+    frontend: &Frontend,
+) -> Result<()> {
+    let bytes = frontend.token_bytes(id)?;
+    out.push_str(r#""token":"#);
+    push_token_label_json(out, id, bytes, options.token_ids);
+    out.push_str(r#","logprob":"#);
+    push_f32_json(out, logprob);
+    out.push_str(r#","bytes":"#);
+    push_bytes_array_json(out, bytes);
+    Ok(())
+}
+
+/// Serializes the Chat Completions `logprobs` object (`{"content":[...]}`) directly into `out`
+/// without constructing intermediate `serde_json::Value` DOM trees.
+pub(super) fn write_chat_json(
+    out: &mut String,
+    entries: &[super::token_spans::ReturnedLogprob],
+    options: &super::inference::LogprobOptions,
+    frontend: &Frontend,
+) -> Result<()> {
+    out.push_str(r#"{"content":["#);
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx != 0 {
+            out.push(',');
+        }
+        out.push('{');
+        push_token_fields_json(out, entry.value.token, entry.value.logprob, options, frontend)?;
+        out.push_str(r#","top_logprobs":["#);
+        let top = if options.ids.is_empty() {
+            options.top
+        } else {
+            entry.value.top.len()
+        };
+        for (ti, &(id, lp)) in entry.value.top.iter().take(top).enumerate() {
+            if ti != 0 {
+                out.push(',');
+            }
+            out.push('{');
+            push_token_fields_json(out, id, lp, options, frontend)?;
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+    Ok(())
+}
+
+/// Serializes the legacy Completions `logprobs` object directly into `out` without building
+/// intermediate `serde_json::Value` DOM trees, preserving first-wins deduplication on
+/// `top_logprobs` keys.
+pub(super) fn write_legacy_json(
+    out: &mut String,
+    entries: &[super::token_spans::ReturnedLogprob],
+    options: &super::inference::LogprobOptions,
+    frontend: &Frontend,
+    echo_offset: usize,
+) -> Result<()> {
+    out.push_str(r#"{"tokens":["#);
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx != 0 {
+            out.push(',');
+        }
+        let bytes = frontend.token_bytes(entry.value.token)?;
+        push_token_label_json(out, entry.value.token, bytes, options.token_ids);
+    }
+    out.push_str(r#"],"token_logprobs":["#);
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx != 0 {
+            out.push(',');
+        }
+        push_f32_json(out, entry.value.logprob);
+    }
+    out.push_str(r#"],"top_logprobs":["#);
+    let mut seen_ids: Vec<u32> = Vec::new();
+    let mut seen_labels: Vec<Cow<'_, str>> = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx != 0 {
+            out.push(',');
+        }
+        out.push('{');
+        let top = if options.ids.is_empty() {
+            options.top
+        } else {
+            entry.value.top.len()
+        };
+        let mut wrote = 0usize;
+        if options.token_ids {
+            seen_ids.clear();
+            for &(id, lp) in entry.value.top.iter().take(top) {
+                let _ = frontend.token_bytes(id)?;
+                if seen_ids.contains(&id) {
+                    continue;
+                }
+                seen_ids.push(id);
+                if wrote != 0 {
+                    out.push(',');
+                }
+                out.push_str("\"token_id:");
+                push_u64(out, u64::from(id));
+                out.push_str("\":");
+                push_f32_json(out, lp);
+                wrote += 1;
+            }
+        } else {
+            seen_labels.clear();
+            for &(id, lp) in entry.value.top.iter().take(top) {
+                let bytes = frontend.token_bytes(id)?;
+                let label = String::from_utf8_lossy(bytes);
+                if seen_labels.iter().any(|prev| prev.as_ref() == label.as_ref()) {
+                    continue;
+                }
+                if wrote != 0 {
+                    out.push(',');
+                }
+                push_json_string(out, label.as_ref());
+                out.push(':');
+                push_f32_json(out, lp);
+                seen_labels.push(label);
+                wrote += 1;
+            }
+        }
+        out.push('}');
+    }
+    out.push_str(r#"],"text_offset":["#);
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx != 0 {
+            out.push(',');
+        }
+        push_u64(out, (entry.text_offset + echo_offset) as u64);
+    }
+    out.push_str("]}");
+    Ok(())
+}
 
 #[derive(Clone)]
 pub(super) struct Formatted {
@@ -693,5 +971,252 @@ mod prompt_tests {
         assert_eq!(frames[0].data()["choices"][0]["logprobs"]["token_logprobs"], json!([null, -3.]));
         assert!(encoder.prompt_logprobs(0, 0, &[0], &[None]).is_err());
         assert!(encoder.response()["choices"][0]["prompt_logprobs"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn streaming_raw_logprobs_json_matches_dom_for_chat_and_completions() {
+        use crate::execution::TokenLogprobs;
+        use crate::output::Event;
+        use crate::server::inference::{LogprobOptions, ToolChoice};
+        use crate::server::protocol::{Encoder, PromptUsage, Protocol};
+        use crate::server::token_spans::ReturnedLogprob;
+        use std::sync::Arc;
+
+        // 1. Verify f32 JSON formatting parity across finite, subnormal, -0.0, and non-finite inputs.
+        for v in [
+            0.0f32,
+            -0.0,
+            -0.1,
+            -0.25,
+            -2.0,
+            -1e-30,
+            f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+        ] {
+            let mut raw = String::new();
+            super::push_f32_json(&mut raw, v);
+            assert_eq!(
+                raw,
+                serde_json::to_string(&json!(v)).unwrap(),
+                "f32 formatting mismatch for {v:?}"
+            );
+        }
+
+        // 2. Verify Chat and Completions raw streaming chunks match DOM format+chat/legacy+chunk
+        //    across ASCII, JSON-escaped chars, multi-byte UTF-8, invalid UTF-8 (including
+        //    duplicate U+FFFD dedupe in legacy top_logprobs), token_ids, echo_offset, and usage.
+        let frontend = Arc::new(crate::server::stops::string_tests::frontend());
+        let entries = vec![
+            ReturnedLogprob {
+                value: TokenLogprobs {
+                    token: 0,
+                    logprob: -0.1,
+                    top: vec![(0, -0.1), (2, -1.25), (3, -2.5), (2, -9.0)],
+                },
+                start: 0,
+                text_offset: 0,
+                silent: false,
+            },
+            ReturnedLogprob {
+                value: TokenLogprobs {
+                    token: 2,
+                    logprob: f32::NEG_INFINITY,
+                    top: vec![(2, -0.5), (8, -0.75), (1, -3.0)],
+                },
+                start: 4,
+                text_offset: 3,
+                silent: false,
+            },
+        ];
+
+        for protocol in [Protocol::Chat, Protocol::Completions] {
+            for token_ids in [false, true] {
+                for include_usage in [false, true] {
+                    for echo_offset in [0usize, 7] {
+                        let options = LogprobOptions {
+                            top: 4,
+                            token_ids,
+                            ids: vec![],
+                        };
+                        // Reference DOM serialization.
+                        let formatted: Vec<super::Formatted> = entries
+                            .iter()
+                            .map(|e| {
+                                let mut f = super::format(e, &options, &frontend).unwrap();
+                                f.offset += echo_offset;
+                                f
+                            })
+                            .collect();
+                        let expected_logprobs = if protocol == Protocol::Completions {
+                            super::legacy(&formatted)
+                        } else {
+                            super::chat(&formatted)
+                        };
+
+                        let mut raw_obj = String::new();
+                        if protocol == Protocol::Completions {
+                            super::write_legacy_json(
+                                &mut raw_obj,
+                                &entries,
+                                &options,
+                                &frontend,
+                                echo_offset,
+                            )
+                            .unwrap();
+                        } else {
+                            super::write_chat_json(&mut raw_obj, &entries, &options, &frontend)
+                                .unwrap();
+                        }
+                        let parsed_raw: Value = serde_json::from_str(&raw_obj).unwrap();
+                        assert_eq!(
+                            parsed_raw, expected_logprobs,
+                            "raw logprobs mismatch proto={protocol:?} token_ids={token_ids} echo={echo_offset}"
+                        );
+
+                        // End-to-end Encoder streaming frame parity + non-streaming response parity.
+                        let mut enc = Encoder::new(
+                            protocol,
+                            "lp-id".into(),
+                            "deepseek-v4.1".into(),
+                            1700000000,
+                            1,
+                            vec![PromptUsage {
+                                tokens: 12,
+                                image_tokens: 0,
+                            }],
+                            vec![],
+                            ToolChoice::Auto,
+                            true,
+                            include_usage,
+                            json!({}),
+                        );
+                        enc.set_logprobs(Some(options.clone()), frontend.clone());
+                        enc.set_stream_mode(true);
+                        if echo_offset > 0 {
+                            enc.set_prompt_logprobs(
+                                Some(1),
+                                frontend.clone(),
+                                protocol == Protocol::Completions,
+                                vec![echo_offset],
+                            );
+                        }
+                        let frames = enc
+                            .apply(0, vec![Event::TokenLogprobs(entries.clone())])
+                            .unwrap();
+                        assert_eq!(frames.len(), 1);
+                        assert!(!frames[0].has_stream_text());
+                        let frame_json: Value =
+                            serde_json::from_str(&frames[0].clone().into_json_text()).unwrap();
+                        assert_eq!(frame_json["choices"][0]["logprobs"], expected_logprobs);
+                        if include_usage {
+                            assert!(frame_json["usage"].is_null());
+                        } else {
+                            assert!(frame_json.get("usage").is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_streaming_logprobs_100k_tokens() {
+        use crate::execution::TokenLogprobs;
+        use crate::server::inference::LogprobOptions;
+        use crate::server::token_spans::ReturnedLogprob;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let pieces: Vec<String> = (0..32).map(|i| format!(" tok_{i}_value")).collect();
+        let piece_refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let frontend = crate::server::output::tests::frontend(&piece_refs);
+        const N: usize = 50_000;
+
+        for top_k in [5usize, 20] {
+            let options = LogprobOptions {
+                top: top_k,
+                token_ids: false,
+                ids: vec![],
+            };
+            let samples: Vec<ReturnedLogprob> = (0..8u32)
+                .map(|i| ReturnedLogprob {
+                    value: TokenLogprobs {
+                        token: i,
+                        logprob: -0.15 - i as f32 * 0.05,
+                        top: (0..top_k as u32)
+                            .map(|k| ((i + k) & 31, -0.15 - k as f32 * 0.25))
+                            .collect(),
+                    },
+                    start: i as usize * 8,
+                    text_offset: i as usize * 8,
+                    silent: false,
+                })
+                .collect();
+
+            // Chat DOM vs Raw
+            let t_cdom = Instant::now();
+            let mut b_cdom = 0usize;
+            for i in 0..N {
+                let f = super::format(&samples[i & 7], &options, &frontend).unwrap();
+                let v = super::chat(std::slice::from_ref(&f));
+                let s = serde_json::to_string(&v).unwrap();
+                b_cdom += black_box(s.len());
+            }
+            let cdom_ns = t_cdom.elapsed().as_nanos() as f64 / N as f64;
+
+            let t_craw = Instant::now();
+            let mut b_craw = 0usize;
+            for i in 0..N {
+                let mut buf = String::with_capacity(96 + top_k * 64);
+                super::write_chat_json(
+                    &mut buf,
+                    std::slice::from_ref(&samples[i & 7]),
+                    &options,
+                    &frontend,
+                )
+                .unwrap();
+                b_craw += black_box(buf.len());
+            }
+            let craw_ns = t_craw.elapsed().as_nanos() as f64 / N as f64;
+
+            // Completions (legacy) DOM vs Raw
+            let t_ldom = Instant::now();
+            let mut b_ldom = 0usize;
+            for i in 0..N {
+                let f = super::format(&samples[i & 7], &options, &frontend).unwrap();
+                let v = super::legacy(std::slice::from_ref(&f));
+                let s = serde_json::to_string(&v).unwrap();
+                b_ldom += black_box(s.len());
+            }
+            let ldom_ns = t_ldom.elapsed().as_nanos() as f64 / N as f64;
+
+            let t_lraw = Instant::now();
+            let mut b_lraw = 0usize;
+            for i in 0..N {
+                let mut buf = String::with_capacity(96 + top_k * 64);
+                super::write_legacy_json(
+                    &mut buf,
+                    std::slice::from_ref(&samples[i & 7]),
+                    &options,
+                    &frontend,
+                    0,
+                )
+                .unwrap();
+                b_lraw += black_box(buf.len());
+            }
+            let lraw_ns = t_lraw.elapsed().as_nanos() as f64 / N as f64;
+
+            assert_eq!(b_cdom, b_craw);
+            assert_eq!(b_ldom, b_lraw);
+            eprintln!(
+                "BENCH streaming_logprobs top={top_k} (50k tokens): chat dom={cdom_ns:.1} -> raw={craw_ns:.1} ns/tok ({:.2}x) | legacy dom={ldom_ns:.1} -> raw={lraw_ns:.1} ns/tok ({:.2}x)",
+                cdom_ns / craw_ns,
+                ldom_ns / lraw_ns
+            );
+        }
     }
 }
