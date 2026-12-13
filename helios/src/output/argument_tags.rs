@@ -8,9 +8,10 @@
 
 use crate::{
     Result,
-    output::tagged::{Candidate, RawArguments, ToolDialect, parameter_value, strict_nonstring_raw},
+    output::tagged::{Candidate, ToolDialect, parameter_value, strict_nonstring_raw},
 };
 use serde_json::Value;
+use std::collections::HashSet;
 
 #[cfg(test)]
 use crate::output::tagged::{OutputConfig, TaggedOutput};
@@ -20,16 +21,191 @@ use crate::output::tagged::{OutputConfig, TaggedOutput};
 pub(crate) const ARGUMENT_MARKERS: [&str; 4] =
     ["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"];
 
+#[inline]
+fn find_json_escape_byte(bytes: &[u8]) -> Option<usize> {
+    let m_quote = u64::from_ne_bytes([b'"'; 8]);
+    let m_slash = u64::from_ne_bytes([b'\\'; 8]);
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        let xq = word ^ m_quote;
+        let xs = word ^ m_slash;
+        let hq = xq.wrapping_sub(0x0101_0101_0101_0101) & !xq;
+        let hs = xs.wrapping_sub(0x0101_0101_0101_0101) & !xs;
+        let hctrl = !((word | 0x8080_8080_8080_8080).wrapping_sub(0x2020_2020_2020_2020)) & !word;
+        let hits = (hq | hs | hctrl) & 0x8080_8080_8080_8080;
+        if hits != 0 {
+            let lane = if cfg!(target_endian = "little") {
+                (hits.trailing_zeros() >> 3) as usize
+            } else {
+                (hits.leading_zeros() >> 3) as usize
+            };
+            return Some(i + lane);
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn push_json_quoted(out: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(text.len() + 2 + (text.len() >> 5));
+    out.push('"');
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = find_json_escape_byte(&bytes[start..]) {
+        let idx = start + rel;
+        if idx > start {
+            out.push_str(&text[start..idx]);
+        }
+        match bytes[idx] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b => {
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                out.push_str(std::str::from_utf8(&esc).unwrap());
+            }
+        }
+        start = idx + 1;
+    }
+    if start < text.len() {
+        out.push_str(&text[start..]);
+    }
+    out.push('"');
+}
+
+#[inline]
+fn trim_start_fast(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            c if c < 0x80 => return &s[i..],
+            _ => return s[i..].trim_start(),
+        }
+    }
+    ""
+}
+
+#[inline]
+fn trim_fast(s: &str) -> &str {
+    let s = trim_start_fast(s);
+    let b = s.as_bytes();
+    let mut end = b.len();
+    while end > 0 {
+        match b[end - 1] {
+            b' ' | b'\t' | b'\n' | b'\r' => end -= 1,
+            c if c < 0x80 => return &s[..end],
+            _ => return s[..end].trim_end(),
+        }
+    }
+    ""
+}
+
+#[inline]
+fn is_canonical_json_int(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.is_empty() || b.len() > 19 {
+        return false;
+    }
+    if b == b"0" {
+        return true;
+    }
+    let digits = if b[0] == b'-' { &b[1..] } else { b };
+    !digits.is_empty()
+        && matches!(digits[0], b'1'..=b'9')
+        && digits[1..].iter().all(u8::is_ascii_digit)
+}
+
+#[inline]
+fn emit_parameter_value(value: &str, schema: Option<&Value>, out: &mut String) -> Result<()> {
+    let Some(schema_val) = schema else {
+        push_json_quoted(out, value);
+        return Ok(());
+    };
+    if let Some(ty) = schema_val.get("type").and_then(Value::as_str) {
+        match ty {
+            "string" => {
+                push_json_quoted(out, value);
+                return Ok(());
+            }
+            "integer" => {
+                let t = value.trim_matches([' ', '\t', '\n', '\r']);
+                if is_canonical_json_int(t) {
+                    out.push_str(t);
+                    return Ok(());
+                }
+            }
+            "boolean" => {
+                let t = value.trim_matches([' ', '\t', '\n', '\r']);
+                if t == "true" || t == "false" {
+                    out.push_str(t);
+                    return Ok(());
+                }
+            }
+            "null" => {
+                let t = value.trim_matches([' ', '\t', '\n', '\r']);
+                if t == "null" {
+                    out.push_str("null");
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+    let parsed = parameter_value(value, schema)?;
+    let mut buf = std::mem::take(out).into_bytes();
+    serde_json::to_writer(&mut buf, &parsed).map_err(|error| {
+        crate::FrontendError::Input(crate::Failure::caused_by(error.to_string(), error))
+    })?;
+    *out = String::from_utf8(buf).expect("serde_json writes valid UTF-8");
+    Ok(())
+}
+
 pub struct ArgumentTags;
 impl ArgumentTags {
     fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Candidate> {
-        let body = body.trim();
+        let body = trim_fast(body);
         let split = body.find("<arg_key>").unwrap_or(body.len());
-        let name = body[..split].trim();
+        let name = trim_fast(&body[..split]);
         if name.is_empty() {
             return Err("tool function name is empty".into());
         }
-        if eos && name.chars().any(|c| c == '<' || c == '>' || c.is_whitespace()) {
+        if eos
+            && name
+                .chars()
+                .any(|c| c == '<' || c == '>' || c.is_whitespace())
+        {
             return Err("incomplete GLM tool call".into());
         }
         let mut rest = &body[split..];
@@ -37,11 +213,12 @@ impl ArgumentTags {
             .iter()
             .filter_map(|tool| tool.get("function"))
             .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
-        let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
+        let strict =
+            function.is_some_and(|f| f.get("strict").and_then(Value::as_bool) == Some(true));
         if eos && strict {
             return Err("incomplete strict GLM tool call".into());
         }
-        if eos && rest.trim().is_empty() {
+        if eos && trim_start_fast(rest).is_empty() {
             return Err("incomplete GLM tool call".into());
         }
         let parameters = function.and_then(|function| function.get("parameters"));
@@ -51,51 +228,91 @@ impl ArgumentTags {
         let additional_properties = parameters
             .and_then(|parameters| parameters.get("additionalProperties"))
             .filter(|v| v.is_object() || v.as_bool() == Some(true));
-        let mut arguments = RawArguments::new();
-        while !rest.trim().is_empty() {
-            let key = rest
-                .trim_start()
+
+        let mut out = String::with_capacity(rest.len().saturating_add(16));
+        out.push('{');
+        const INLINE_KEYS: usize = 16;
+        let mut inline_keys = [""; INLINE_KEYS];
+        let mut key_count = 0usize;
+        let mut extra_keys: Option<HashSet<&str>> = None;
+
+        loop {
+            rest = trim_start_fast(rest);
+            if rest.is_empty() {
+                break;
+            }
+            let after_key_open = rest
                 .strip_prefix("<arg_key>")
                 .ok_or("GLM tool call requires an argument key")?;
-            let (key, tail) = key
-                .split_once("</arg_key>")
+            let key_end = after_key_open
+                .find("</arg_key>")
                 .ok_or("unterminated GLM argument key")?;
-            if key.is_empty() || arguments.contains_key(key) {
+            let key = &after_key_open[..key_end];
+            let tail = &after_key_open[key_end + "</arg_key>".len()..];
+            if key.is_empty() {
                 return Err("GLM argument names must be nonempty and unique".into());
             }
-            let value = tail
-                .trim_start()
+            let dup = if key_count < INLINE_KEYS {
+                inline_keys[..key_count].contains(&key)
+            } else {
+                let set = extra_keys.get_or_insert_with(|| {
+                    let mut set = HashSet::with_capacity(INLINE_KEYS * 2);
+                    for &k in &inline_keys {
+                        set.insert(k);
+                    }
+                    set
+                });
+                !set.insert(key)
+            };
+            if dup {
+                return Err("GLM argument names must be nonempty and unique".into());
+            }
+            if key_count < INLINE_KEYS {
+                inline_keys[key_count] = key;
+            }
+            let value = trim_start_fast(tail)
                 .strip_prefix("<arg_value>")
                 .ok_or("GLM argument requires a value tag")?;
             let schema = properties
                 .and_then(|p| p.get(key))
                 .or(additional_properties);
-            let Ok(container) =
-                super::tagged::container_parameter(value, schema.filter(|_| strict))
-            else {
+            let strict_schema = schema.filter(|_| strict);
+            let Ok(container) = super::tagged::container_parameter(value, strict_schema) else {
                 return Ok(Candidate::InJsonString);
             };
             if let Some((parsed, remaining)) = container
                 && let Some(next) = remaining.strip_prefix("</arg_value>")
             {
-                arguments.insert(key.to_owned(), parsed);
+                if key_count > 0 {
+                    out.push(',');
+                }
+                push_json_quoted(&mut out, key);
+                out.push(':');
+                out.push_str(parsed.get());
+                key_count += 1;
                 rest = next;
                 continue;
             }
-            let Some((value, tail)) = value.split_once("</arg_value>") else {
+            let Some(val_end) = value.find("</arg_value>") else {
                 return Ok(Candidate::IncompleteValue);
             };
-            if let Some(raw_json) = strict_nonstring_raw(value, schema.filter(|_| strict)) {
-                arguments.insert(key.to_owned(), raw_json);
-            } else {
-                arguments.insert_value(key.to_owned(), &parameter_value(value, schema)?)?;
+            let raw_val = &value[..val_end];
+            let after_val = &value[val_end + "</arg_value>".len()..];
+            if key_count > 0 {
+                out.push(',');
             }
-            rest = tail;
+            push_json_quoted(&mut out, key);
+            out.push(':');
+            if let Some(raw_json) = strict_nonstring_raw(raw_val, strict_schema) {
+                out.push_str(raw_json.get());
+            } else {
+                emit_parameter_value(raw_val, schema, &mut out)?;
+            }
+            key_count += 1;
+            rest = after_val;
         }
-        Ok(Candidate::Complete(vec![(
-            name.to_owned(),
-            arguments.to_json_string()?,
-        )]))
+        out.push('}');
+        Ok(Candidate::Complete(vec![(name.to_owned(), out)]))
     }
 }
 impl ToolDialect for ArgumentTags {
@@ -132,7 +349,7 @@ impl ToolDialect for ArgumentTags {
     fn starts_call(text: &str) -> Option<bool> {
         // Calls continue with the function name and an argument key or closing tag;
         // quoted tags followed by prose remain text.
-        let text = text.strip_prefix(Self::OPEN).unwrap_or(text).trim_start();
+        let text = trim_start_fast(text.strip_prefix(Self::OPEN).unwrap_or(text));
         if text.is_empty() {
             return None;
         }
@@ -140,16 +357,10 @@ impl ToolDialect for ArgumentTags {
         if end == 0 {
             return Some(false);
         }
-        let next = text[end..].trim_start();
-        if ["<arg_key>", "</tool_call>"]
-            .iter()
-            .any(|tag| next.starts_with(tag))
-        {
+        let next = trim_start_fast(&text[end..]);
+        if next.starts_with("<arg_key>") || next.starts_with("</tool_call>") {
             Some(true)
-        } else if ["<arg_key>", "</tool_call>"]
-            .iter()
-            .any(|tag| tag.starts_with(next))
-        {
+        } else if "<arg_key>".starts_with(next) || "</tool_call>".starts_with(next) {
             None
         } else {
             Some(false)
@@ -931,5 +1142,210 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args["text"].as_str().unwrap(), repeated);
+    }
+
+    /// Verbatim pre-optimization `ArgumentTags::parse_body` oracle for differential parity.
+    fn legacy_parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Candidate> {
+        let body = body.trim();
+        let split = body.find("<arg_key>").unwrap_or(body.len());
+        let name = body[..split].trim();
+        if name.is_empty() {
+            return Err("tool function name is empty".into());
+        }
+        if eos
+            && name
+                .chars()
+                .any(|c| c == '<' || c == '>' || c.is_whitespace())
+        {
+            return Err("incomplete GLM tool call".into());
+        }
+        let mut rest = &body[split..];
+        let function = tools
+            .iter()
+            .filter_map(|tool| tool.get("function"))
+            .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
+        let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
+        if eos && strict {
+            return Err("incomplete strict GLM tool call".into());
+        }
+        if eos && rest.trim().is_empty() {
+            return Err("incomplete GLM tool call".into());
+        }
+        let parameters = function.and_then(|function| function.get("parameters"));
+        let properties = parameters
+            .and_then(|parameters| parameters.get("properties"))
+            .and_then(Value::as_object);
+        let additional_properties = parameters
+            .and_then(|parameters| parameters.get("additionalProperties"))
+            .filter(|v| v.is_object() || v.as_bool() == Some(true));
+        let mut arguments = super::super::tagged::RawArguments::new();
+        while !rest.trim().is_empty() {
+            let key = rest
+                .trim_start()
+                .strip_prefix("<arg_key>")
+                .ok_or("GLM tool call requires an argument key")?;
+            let (key, tail) = key
+                .split_once("</arg_key>")
+                .ok_or("unterminated GLM argument key")?;
+            if key.is_empty() || arguments.contains_key(key) {
+                return Err("GLM argument names must be nonempty and unique".into());
+            }
+            let value = tail
+                .trim_start()
+                .strip_prefix("<arg_value>")
+                .ok_or("GLM argument requires a value tag")?;
+            let schema = properties
+                .and_then(|p| p.get(key))
+                .or(additional_properties);
+            let Ok(container) =
+                super::super::tagged::container_parameter(value, schema.filter(|_| strict))
+            else {
+                return Ok(Candidate::InJsonString);
+            };
+            if let Some((parsed, remaining)) = container
+                && let Some(next) = remaining.strip_prefix("</arg_value>")
+            {
+                arguments.insert(key.to_owned(), parsed);
+                rest = next;
+                continue;
+            }
+            let Some((value, tail)) = value.split_once("</arg_value>") else {
+                return Ok(Candidate::IncompleteValue);
+            };
+            if let Some(raw_json) = strict_nonstring_raw(value, schema.filter(|_| strict)) {
+                arguments.insert(key.to_owned(), raw_json);
+            } else {
+                arguments.insert_value(key.to_owned(), &parameter_value(value, schema)?)?;
+            }
+            rest = tail;
+        }
+        Ok(Candidate::Complete(vec![(
+            name.to_owned(),
+            arguments.to_json_string()?,
+        )]))
+    }
+
+    #[test]
+    fn streaming_argument_tags_matches_legacy_oracle_bit_for_bit() {
+        let tools = vec![
+            json!({"function": {"name": "edit", "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "line": {"type": "integer"},
+                "ok": {"type": "boolean"},
+                "nil": {"type": "null"},
+                "ratio": {"type": "number"},
+                "arr": {"type": "array"}
+            }}}}),
+            json!({"function": {"name": "strict_edit", "strict": true, "parameters": {"type": "object", "properties": {
+                "big": {"type": "integer"},
+                "obj": {"type": "object"},
+                "text": {"type": "string"}
+            }}}}),
+        ];
+
+        let mut wide_call = String::from("edit");
+        for i in 0..24 {
+            wide_call.push_str(&format!(
+                "<arg_key>k{i}</arg_key><arg_value>val_{i}_\"q\"\n\tcafé</arg_value>"
+            ));
+        }
+        let mut wide_dup = wide_call.clone();
+        wide_dup.push_str("<arg_key>k5</arg_key><arg_value>dup</arg_value>");
+
+        let cases = vec![
+            "edit".to_owned(),
+            "edit<arg_key>path</arg_key><arg_value>a/b.rs</arg_value><arg_key>line</arg_key><arg_value> 42 </arg_value><arg_key>ok</arg_key><arg_value>true</arg_value><arg_key>nil</arg_key><arg_value>null</arg_value><arg_key>ratio</arg_key><arg_value>-0</arg_value><arg_key>arr</arg_key><arg_value>[1,2]</arg_value>".to_owned(),
+            "edit<arg_key>line</arg_key><arg_value>-0</arg_value><arg_key>ok</arg_key><arg_value>not_bool</arg_value><arg_key>undecl</arg_key><arg_value>123</arg_value>".to_owned(),
+            "strict_edit<arg_key>big</arg_key><arg_value>99999999999999999999999</arg_value><arg_key>obj</arg_key><arg_value>{\"x\":\"</arg_value>\"}</arg_value><arg_key>text</arg_key><arg_value>raw \"text\"</arg_value>".to_owned(),
+            "strict_edit<arg_key>obj</arg_key><arg_value>{\"x\":\"open".to_owned(),
+            "edit<arg_key>path</arg_key><arg_value>unclosed".to_owned(),
+            "edit<arg_key>path</arg_key><arg_value>a</arg_value><arg_key>path</arg_key><arg_value>b</arg_value>".to_owned(),
+            "edit<arg_key></arg_key><arg_value>a</arg_value>".to_owned(),
+            wide_call,
+            wide_dup,
+        ];
+
+        for body in &cases {
+            for eos in [false, true] {
+                let got = ArgumentTags::parse_body(body, &tools, eos);
+                let expected = legacy_parse_body(body, &tools, eos);
+                match (&got, &expected) {
+                    (Ok(Candidate::Complete(g)), Ok(Candidate::Complete(e))) => {
+                        assert_eq!(g, e, "mismatch eos={eos} body={body:?}")
+                    }
+                    (Ok(Candidate::IncompleteValue), Ok(Candidate::IncompleteValue)) => {}
+                    (Ok(Candidate::InJsonString), Ok(Candidate::InJsonString)) => {}
+                    (Err(_), Err(_)) => {}
+                    _ => panic!(
+                        "outcome mismatch eos={eos} body={body:?}: got={:?} expected={:?}",
+                        got.as_ref().map(|_| "ok"),
+                        expected.as_ref().map(|_| "ok")
+                    ),
+                }
+            }
+            let close = "</arg_value>";
+            let legacy_scan = match body.find(close) {
+                Some(at) => Ok(at + close.len()),
+                None => Err(body.len() - super::super::tagged::partial_marker(body, &[close])),
+            };
+            assert_eq!(ArgumentTags::scan_value_end(body), legacy_scan);
+        }
+    }
+
+    #[test]
+    #[ignore = "A/B microbenchmark: run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_argument_tags_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let tools = vec![
+            json!({"function": {"name": "write_file", "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+                "line": {"type": "integer"},
+                "overwrite": {"type": "boolean"}
+            }}}}),
+        ];
+        let code_body = "fn step(x: usize) -> usize { x.wrapping_mul(31) ^ 0x55aa }\n".repeat(400);
+        let large_call = format!(
+            "write_file<arg_key>path</arg_key><arg_value>crates/ember-cli/src/serve/pages.rs</arg_value><arg_key>line</arg_key><arg_value>128</arg_value><arg_key>overwrite</arg_key><arg_value>true</arg_value><arg_key>content</arg_key><arg_value>{code_body}</arg_value>"
+        );
+        let mut wide_call = String::from("write_file");
+        for i in 0..24 {
+            wide_call.push_str(&format!(
+                "<arg_key>field_{i}</arg_key><arg_value>value_payload_{i}_abcdef0123456789</arg_value>"
+            ));
+        }
+        let scan_tail = format!("{}</arg_value>rest", "x".repeat(32_768));
+
+        let mut checksum = 0usize;
+        let t0 = Instant::now();
+        for _ in 0..500 {
+            let res = ArgumentTags::parse_body(black_box(&large_call), &tools, false).unwrap();
+            if let Candidate::Complete(v) = res {
+                checksum = checksum.wrapping_add(v[0].1.len());
+            }
+        }
+        let large_us = t0.elapsed().as_secs_f64() * 1e6 / 500.0;
+
+        let t1 = Instant::now();
+        for _ in 0..5_000 {
+            let res = ArgumentTags::parse_body(black_box(&wide_call), &tools, false).unwrap();
+            if let Candidate::Complete(v) = res {
+                checksum = checksum.wrapping_add(v[0].1.len());
+            }
+        }
+        let wide_us = t1.elapsed().as_secs_f64() * 1e6 / 5_000.0;
+
+        let t2 = Instant::now();
+        for _ in 0..5_000 {
+            let at = ArgumentTags::scan_value_end(black_box(&scan_tail)).unwrap();
+            checksum = checksum.wrapping_add(at);
+        }
+        let scan_us = t2.elapsed().as_secs_f64() * 1e6 / 5_000.0;
+
+        println!(
+            "BENCH argument_tags large_24k={large_us:.3}us wide_24k={wide_us:.3}us scan_32k={scan_us:.3}us chk={checksum}"
+        );
     }
 }
