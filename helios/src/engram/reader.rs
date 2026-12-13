@@ -34,7 +34,10 @@ const DEPTH: usize = 128;
 const LOAD_CHUNK: usize = 4 << 20;
 const LOAD_READERS: usize = 4;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
-const MAX_GATHER_THREADS: usize = 16;
+/// Minimum total byte volume before offloading resident scale gathers to `GatherPool`.
+/// 8-byte scale rows take ~0.7 ns/row single-threaded, so waves under 64 KiB (8,192 rows)
+/// finish faster inline than a pool wakeup barrier.
+const PARALLEL_RESIDENT_SCALE_MIN_BYTES: usize = 64 << 10;
 const GATHER_POOL_SLOTS: usize = 16;
 const GATHER_POOL_MIN_PARALLEL_ROWS: usize = 512;
 const GATHER_POOL_MIN_CHUNK_ROWS: usize = 256;
@@ -2118,7 +2121,13 @@ impl DiskReader {
         })
     }
 
-    pub fn gather(&mut self, planes: &Planes, ids: &[i64], output: &mut [u8]) -> Result<()> {
+    pub fn gather(
+        &mut self,
+        pool: &GatherPool,
+        planes: &Planes,
+        ids: &[i64],
+        output: &mut [u8],
+    ) -> Result<()> {
         let mut timing = DiskTimings {
             stats: &self.stats,
             plan: 0,
@@ -2132,8 +2141,15 @@ impl DiskReader {
         for (ordinal, plane) in planes.iter().enumerate() {
             if ordinal == 1 {
                 if let Some(scales) = &self.resident_scales {
-                    gather_resident(scales, plane.row_bytes, ids, &mut output[base..]);
-                    base += ids.len() * plane.row_bytes;
+                    let scale_bytes = ids.len() * plane.row_bytes;
+                    gather_resident_scales(
+                        pool,
+                        scales,
+                        plane.row_bytes,
+                        ids,
+                        &mut output[base..base + scale_bytes],
+                    );
+                    base += scale_bytes;
                     continue;
                 }
             }
@@ -2251,15 +2267,25 @@ fn prefetch_read(ptr: *const u8) {
     let _ = ptr;
 }
 
-fn gather_thread_count(work_items: usize) -> usize {
-    if work_items < PARALLEL_GATHER_MIN_ROWS {
-        return 1;
+/// Locate the exclusive end of the contiguous run in `requests[begin..]` whose row ID
+/// equals `id` (requires `requests` sorted by row ID and `requests[begin].0 == id`).
+///
+/// Most gather waves have short duplicate runs (1–4 copies per row ID), so probing up to
+/// `LINEAR_PROBE` sequential L1-resident entries first avoids `O(log N)` cache-missing
+/// binary search steps per unique row ID while falling back to `partition_point` for long runs.
+#[inline]
+fn sorted_run_end(requests: &[(i64, usize)], begin: usize, id: i64) -> usize {
+    const LINEAR_PROBE: usize = 4;
+    let len = requests.len();
+    let linear_limit = (begin + LINEAR_PROBE).min(len);
+    let mut end = begin + 1;
+    while end < linear_limit && requests[end].0 == id {
+        end += 1;
     }
-    std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, MAX_GATHER_THREADS)
-        .min(work_items.div_ceil(PARALLEL_GATHER_MIN_ROWS / 2))
+    if end < linear_limit || end == len || requests[end].0 != id {
+        return end;
+    }
+    end + requests[end..].partition_point(|&(next, _)| next == id)
 }
 
 struct CachedReader {
@@ -2282,13 +2308,14 @@ fn copy_cached_hits_slice(
     weights: usize,
     scales: usize,
 ) {
+    let row_bytes = weights + scales;
     for (index, &(source, begin, end)) in hits.iter().enumerate() {
         if let Some(&(next_source, _, _)) = hits.get(index + PREFETCH_DISTANCE) {
-            prefetch_read(next_source as *const u8);
+            prefetch_row_lines(next_source as *const u8, row_bytes);
         }
         // SAFETY: `source` addresses one immutable cached row of `weights + scales`
         // bytes while no thread mutates `RowCache`.
-        let row = unsafe { std::slice::from_raw_parts(source as *const u8, weights + scales) };
+        let row = unsafe { std::slice::from_raw_parts(source as *const u8, row_bytes) };
         for &(_, target) in &requests[begin..end] {
             // SAFETY: Request groups partition `requests` by unique row ID, so each
             // `target` output row is written by at most one thread.
@@ -2311,6 +2338,7 @@ fn copy_cached_hits_slice(
 }
 
 fn copy_cached_hits(
+    pool: &GatherPool,
     hits: &[(usize, usize, usize)],
     requests: &[(i64, usize)],
     output: &mut [u8],
@@ -2320,21 +2348,19 @@ fn copy_cached_hits(
 ) {
     let scale_base = total_rows * weights;
     let output_base = output.as_mut_ptr() as usize;
-    let threads = gather_thread_count(hits.len());
-    if threads <= 1 {
+    if hits.len() < PARALLEL_GATHER_MIN_ROWS {
         copy_cached_hits_slice(hits, requests, output_base, scale_base, weights, scales);
         return;
     }
-    let chunk = hits.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let mut parts = hits.chunks(chunk);
-        let first = parts.next().unwrap_or(&[]);
-        for part in parts {
-            scope.spawn(move || {
-                copy_cached_hits_slice(part, requests, output_base, scale_base, weights, scales);
-            });
-        }
-        copy_cached_hits_slice(first, requests, output_base, scale_base, weights, scales);
+    pool.parallel_for(hits.len(), GATHER_POOL_MIN_CHUNK_ROWS, |start, end| {
+        copy_cached_hits_slice(
+            &hits[start..end],
+            requests,
+            output_base,
+            scale_base,
+            weights,
+            scales,
+        );
     });
 }
 
@@ -2413,6 +2439,7 @@ impl CachedReader {
     /// must insert the fetched misses after the caller signals the consumer.
     fn gather_into_output(
         &mut self,
+        pool: &GatherPool,
         planes: &Planes,
         ids: &[i64],
         output: &mut [u8],
@@ -2442,7 +2469,7 @@ impl CachedReader {
         let mut hits = 0;
         while begin < self.requests.len() {
             let id = self.requests[begin].0;
-            let end = begin + self.requests[begin..].partition_point(|&(next, _)| next == id);
+            let end = sorted_run_end(&self.requests, begin, id);
             if let Some(payload) = self.cache.get(id) {
                 hits += 1;
                 self.hit_groups
@@ -2454,6 +2481,7 @@ impl CachedReader {
             begin = end;
         }
         copy_cached_hits(
+            pool,
             &self.hit_groups,
             &self.requests,
             output,
@@ -2471,6 +2499,7 @@ impl CachedReader {
         }
         let count = self.miss_ids.len();
         if let Err(error) = self.disk.gather(
+            pool,
             planes,
             &self.miss_ids,
             &mut self.miss_output[..count * (weights + scales)],
@@ -2527,7 +2556,7 @@ impl CachedReader {
             .fetch_add(evicted, Ordering::Relaxed);
     }
 
-    fn warm(&mut self, planes: &Planes, ids: &[i64]) -> Result<usize> {
+    fn warm(&mut self, pool: &GatherPool, planes: &Planes, ids: &[i64]) -> Result<usize> {
         self.clear_pending_commit();
         let weights = planes.weights.row_bytes;
         let scales = planes.scale_row_bytes();
@@ -2559,6 +2588,7 @@ impl CachedReader {
             }
             let count = self.miss_ids.len();
             if let Err(error) = self.disk.gather(
+                pool,
                 planes,
                 &self.miss_ids,
                 &mut self.miss_output[..count * (weights + scales)],
@@ -2714,36 +2744,37 @@ fn gather_scales_slice(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut 
     gather_resident_slice(data, row_bytes, ids, output);
 }
 
-fn gather_bytes(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
-    let threads = gather_thread_count(ids.len());
-    if threads <= 1 {
-        gather_scales_slice(data, row_bytes, ids, output);
+fn gather_resident_scales(
+    pool: &GatherPool,
+    data: &Resident,
+    row_bytes: usize,
+    ids: &[i64],
+    output: &mut [u8],
+) {
+    let bytes = data.bytes();
+    assert_eq!(output.len(), ids.len() * row_bytes);
+    if output.len() < PARALLEL_RESIDENT_SCALE_MIN_BYTES {
+        gather_scales_slice(bytes, row_bytes, ids, output);
         return;
     }
-    let chunk_rows = ids.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let mut id_chunks = ids.chunks(chunk_rows);
-        let mut out_chunks = output.chunks_mut(chunk_rows * row_bytes);
-        let first_ids = id_chunks.next().unwrap_or(&[]);
-        let first_out = out_chunks.next().unwrap_or(&mut []);
-        for (id_chunk, out_chunk) in id_chunks.zip(out_chunks) {
-            scope.spawn(move || gather_scales_slice(data, row_bytes, id_chunk, out_chunk));
-        }
-        gather_scales_slice(data, row_bytes, first_ids, first_out);
+    let out_addr = output.as_mut_ptr() as usize;
+    pool.parallel_for(ids.len(), GATHER_POOL_MIN_CHUNK_ROWS, |start, end| {
+        let count = end - start;
+        let id_chunk = &ids[start..end];
+        // SAFETY: Chunks `[start..end)` partition `0..ids.len()` disjointly within `output`.
+        let out_chunk = unsafe {
+            std::slice::from_raw_parts_mut(
+                (out_addr + start * row_bytes) as *mut u8,
+                count * row_bytes,
+            )
+        };
+        gather_scales_slice(bytes, row_bytes, id_chunk, out_chunk);
     });
-}
-
-fn gather_resident(data: &Resident, row_bytes: usize, ids: &[i64], output: &mut [u8]) {
-    gather_bytes(data.bytes(), row_bytes, ids, output);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn gather_mapped_segments_slice_avx2(
-    plane: &MappedPlane,
-    ids: &[i64],
-    output: &mut [u8],
-) {
+unsafe fn gather_mapped_segments_slice_avx2(plane: &MappedPlane, ids: &[i64], output: &mut [u8]) {
     let row_bytes = plane.row_bytes;
     let out_base = output.as_mut_ptr();
     for (row, &id) in ids.iter().enumerate() {
@@ -3185,8 +3216,12 @@ impl Reader {
         }
         let begin = Instant::now();
         let result = match &mut self.data {
-            Data::Disk(reader) => reader.gather(planes, ids, output).map(|()| false),
-            Data::Cached(reader) => reader.gather_into_output(planes, ids, output),
+            Data::Disk(reader) => reader
+                .gather(&self.gather_pool, planes, ids, output)
+                .map(|()| false),
+            Data::Cached(reader) => {
+                reader.gather_into_output(&self.gather_pool, planes, ids, output)
+            }
             Data::Ram(weights, scales) => {
                 if planes.scales.is_some() != scales.is_some() {
                     return Err("Engram scale plane differs from resident storage".into());
@@ -3249,7 +3284,7 @@ impl Reader {
         let Data::Cached(reader) = &mut self.data else {
             return Ok(0);
         };
-        match reader.warm(planes, ids) {
+        match reader.warm(&self.gather_pool, planes, ids) {
             Ok(loaded) => Ok(loaded),
             Err(error) => {
                 self.stats.prefetch_errors.fetch_add(1, Ordering::Relaxed);
@@ -5229,6 +5264,414 @@ CapEff:\t0000000000004000
             assert_eq!(
                 cpus, baseline,
                 "shared gather worker must restore process-baseline CPUs instead of inheriting caller pin"
+            );
+        }
+    }
+
+    #[test]
+    fn sorted_run_end_matches_partition_point_across_run_lengths() {
+        let mut requests = Vec::new();
+        let mut row = 0usize;
+        for (idx, run_len) in [1usize, 1, 2, 3, 7, 8, 9, 10, 16, 1, 64, 512, 1, 8, 9]
+            .into_iter()
+            .enumerate()
+        {
+            let id = idx as i64 * 17;
+            for _ in 0..run_len {
+                requests.push((id, row));
+                row += 1;
+            }
+        }
+        let mut begin = 0usize;
+        while begin < requests.len() {
+            let id = requests[begin].0;
+            let expected = begin + requests[begin..].partition_point(|&(next, _)| next == id);
+            let actual = sorted_run_end(&requests, begin, id);
+            assert_eq!(actual, expected, "mismatch at begin={begin} id={id}");
+            begin = actual;
+        }
+    }
+
+    #[test]
+    fn cached_gather_and_resident_scales_parity_across_pool_thresholds() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-pool-parity-{}.bin",
+            std::process::id()
+        ));
+        let total_rows = 4096usize;
+        let w_bytes = 256usize;
+        let s_bytes = 8usize;
+        let row_bytes = w_bytes + s_bytes;
+        let weights_data: Vec<u8> = (0..total_rows * w_bytes)
+            .map(|i| (i.wrapping_mul(37).wrapping_add(i / 97)) as u8)
+            .collect();
+        let scales_data: Vec<u8> = (0..total_rows * s_bytes)
+            .map(|i| (i.wrapping_mul(53).wrapping_add(i / 41)) as u8)
+            .collect();
+        std::fs::write(&path, &scales_data).unwrap();
+        let scale_file = open_file(&path).unwrap();
+        let scale_plane = Plane::single(0, 0, scales_data.len(), s_bytes);
+        let resident_scales = Resident::load(&scale_file, &scale_plane).unwrap();
+
+        let pool = GatherPool::for_current_process();
+        // Size cache at 25% load (`total_rows * 4` slots) so every row lands without collision eviction.
+        let mut cache = RowCache::new(64 << 20, total_rows * 4, row_bytes).unwrap();
+        for row in 0..total_rows {
+            let w = &weights_data[row * w_bytes..(row + 1) * w_bytes];
+            let s = &scales_data[row * s_bytes..(row + 1) * s_bytes];
+            let ins = cache.insert(row as i64, w, s);
+            assert!(ins.added && !ins.evicted);
+        }
+
+        for &batch_rows in &[128usize, 512, 1024, 2048, 3072, 10_000] {
+            let ids: Vec<i64> = (0..batch_rows)
+                .map(|i| {
+                    if i % 31 == 0 {
+                        -1
+                    } else if i % 19 == 0 {
+                        7
+                    } else {
+                        ((i * 53 + 11) % total_rows) as i64
+                    }
+                })
+                .collect();
+
+            let scale_base = batch_rows * w_bytes;
+            let mut expected = vec![0u8; batch_rows * row_bytes];
+            for (pos, &id) in ids.iter().enumerate() {
+                if id >= 0 {
+                    let r = id as usize;
+                    expected[pos * w_bytes..(pos + 1) * w_bytes]
+                        .copy_from_slice(&weights_data[r * w_bytes..(r + 1) * w_bytes]);
+                    expected[scale_base + pos * s_bytes..scale_base + (pos + 1) * s_bytes]
+                        .copy_from_slice(&scales_data[r * s_bytes..(r + 1) * s_bytes]);
+                }
+            }
+
+            // 1. Pooled `copy_cached_hits` driven by `sorted_run_end` + `RowCache::get`.
+            let mut actual = vec![0x5Au8; batch_rows * row_bytes];
+            let mut requests = Vec::with_capacity(batch_rows);
+            for (pos, &id) in ids.iter().enumerate() {
+                if id < 0 {
+                    actual[pos * w_bytes..(pos + 1) * w_bytes].fill(0);
+                    actual[scale_base + pos * s_bytes..scale_base + (pos + 1) * s_bytes].fill(0);
+                } else {
+                    requests.push((id, pos));
+                }
+            }
+            requests.sort_unstable_by_key(|&(id, _)| id);
+            let mut hit_groups = Vec::with_capacity(requests.len());
+            let mut begin = 0usize;
+            while begin < requests.len() {
+                let id = requests[begin].0;
+                let end = sorted_run_end(&requests, begin, id);
+                let payload = cache.get(id).expect("pre-populated row must hit");
+                hit_groups.push((payload.as_ptr() as usize, begin, end));
+                begin = end;
+            }
+            copy_cached_hits(
+                &pool,
+                &hit_groups,
+                &requests,
+                &mut actual,
+                w_bytes,
+                s_bytes,
+                batch_rows,
+            );
+            assert_eq!(
+                actual, expected,
+                "copy_cached_hits mismatch at {batch_rows}"
+            );
+
+            // 2. Pooled `gather_resident_scales` matches scalar `gather_scales_slice`.
+            let mut actual_scales = vec![0x3Cu8; batch_rows * s_bytes];
+            gather_resident_scales(&pool, &resident_scales, s_bytes, &ids, &mut actual_scales);
+            assert_eq!(
+                actual_scales,
+                &expected[scale_base..],
+                "gather_resident_scales mismatch at {batch_rows}"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for GatherPool copy_cached_hits, resident scales, and sorted_run_end A/B"]
+    fn bench_cached_hit_gather_and_run_grouping_ab() {
+        use std::hint::black_box;
+
+        fn legacy_thread_count(work_items: usize) -> usize {
+            if work_items < PARALLEL_GATHER_MIN_ROWS {
+                return 1;
+            }
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .clamp(1, 16)
+                .min(work_items.div_ceil(PARALLEL_GATHER_MIN_ROWS / 2))
+        }
+
+        fn legacy_copy_cached_hits(
+            hits: &[(usize, usize, usize)],
+            requests: &[(i64, usize)],
+            output: &mut [u8],
+            weights: usize,
+            scales: usize,
+            total_rows: usize,
+        ) {
+            let scale_base = total_rows * weights;
+            let output_base = output.as_mut_ptr() as usize;
+            let threads = legacy_thread_count(hits.len());
+            if threads <= 1 {
+                copy_cached_hits_slice(hits, requests, output_base, scale_base, weights, scales);
+                return;
+            }
+            let chunk = hits.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                let mut parts = hits.chunks(chunk);
+                let first = parts.next().unwrap_or(&[]);
+                for part in parts {
+                    scope.spawn(move || {
+                        copy_cached_hits_slice(
+                            part,
+                            requests,
+                            output_base,
+                            scale_base,
+                            weights,
+                            scales,
+                        );
+                    });
+                }
+                copy_cached_hits_slice(first, requests, output_base, scale_base, weights, scales);
+            });
+        }
+
+        fn legacy_gather_scales(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
+            let threads = legacy_thread_count(ids.len());
+            if threads <= 1 {
+                gather_scales_slice(data, row_bytes, ids, output);
+                return;
+            }
+            let chunk_rows = ids.len().div_ceil(threads);
+            std::thread::scope(|scope| {
+                let mut id_chunks = ids.chunks(chunk_rows);
+                let mut out_chunks = output.chunks_mut(chunk_rows * row_bytes);
+                let first_ids = id_chunks.next().unwrap_or(&[]);
+                let first_out = out_chunks.next().unwrap_or(&mut []);
+                for (id_chunk, out_chunk) in id_chunks.zip(out_chunks) {
+                    scope.spawn(move || gather_scales_slice(data, row_bytes, id_chunk, out_chunk));
+                }
+                gather_scales_slice(data, row_bytes, first_ids, first_out);
+            });
+        }
+
+        // Part A: sorted_run_end vs partition_point across 4096-row sorted request arrays.
+        for (label, unique_keys) in [
+            ("run_group_unique_heavy_3072u", 3072usize),
+            ("run_group_mixed_1024u", 1024usize),
+            ("run_group_dup_heavy_64u", 64usize),
+        ] {
+            let mut requests: Vec<(i64, usize)> = (0..4096usize)
+                .map(|r| (((r * 197 + 13) % unique_keys) as i64, r))
+                .collect();
+            requests.sort_unstable_by_key(|&(id, _)| id);
+
+            let iters = 2_000usize;
+            let mut ref_runs = [0u128; 3];
+            let mut opt_runs = [0u128; 3];
+            for run in 0..3 {
+                let t0 = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    let mut begin = 0usize;
+                    while begin < requests.len() {
+                        let id = requests[begin].0;
+                        let end =
+                            begin + requests[begin..].partition_point(|&(next, _)| next == id);
+                        acc = acc.wrapping_add(end);
+                        begin = end;
+                    }
+                }
+                black_box(acc);
+                ref_runs[run] = t0.elapsed().as_nanos();
+
+                let t1 = Instant::now();
+                let mut acc2 = 0usize;
+                for _ in 0..iters {
+                    let mut begin = 0usize;
+                    while begin < requests.len() {
+                        let id = requests[begin].0;
+                        let end = sorted_run_end(&requests, begin, id);
+                        acc2 = acc2.wrapping_add(end);
+                        begin = end;
+                    }
+                }
+                black_box(acc2);
+                opt_runs[run] = t1.elapsed().as_nanos();
+                assert_eq!(acc, acc2);
+            }
+            ref_runs.sort_unstable();
+            opt_runs.sort_unstable();
+            let ref_us = ref_runs[1] as f64 / (iters as f64 * 1_000.0);
+            let opt_us = opt_runs[1] as f64 / (iters as f64 * 1_000.0);
+            eprintln!(
+                "BENCH_ENGRAM {label}: ref_med={ref_us:.2}us opt_med={opt_us:.2}us speedup={:.2}x",
+                ref_us / opt_us
+            );
+        }
+
+        // Part B: copy_cached_hits (GatherPool vs std::thread::scope) across wave sizes.
+        let pool = GatherPool::for_current_process();
+        // Warm pool threads so steady-state dispatch latency is measured.
+        pool.parallel_for(4096, GATHER_POOL_MIN_CHUNK_ROWS, |_, _| {});
+        let weights = 256usize;
+        let scales = 8usize;
+        let row_bytes = weights + scales;
+        let cache_rows = 8192usize;
+        let cache_payload: Vec<u8> = (0..cache_rows * row_bytes)
+            .map(|i| (i * 17) as u8)
+            .collect();
+
+        for &batch_rows in &[512usize, 1024, 2048, 4096] {
+            let mut requests: Vec<(i64, usize)> = (0..batch_rows)
+                .map(|r| (((r * 131 + 7) % cache_rows) as i64, r))
+                .collect();
+            requests.sort_unstable_by_key(|&(id, _)| id);
+            let mut hits = Vec::with_capacity(batch_rows);
+            let mut begin = 0usize;
+            while begin < requests.len() {
+                let id = requests[begin].0;
+                let end = sorted_run_end(&requests, begin, id);
+                let ptr = cache_payload[id as usize * row_bytes..].as_ptr() as usize;
+                hits.push((ptr, begin, end));
+                begin = end;
+            }
+            let mut out_ref = vec![0u8; batch_rows * row_bytes];
+            let mut out_opt = vec![0u8; batch_rows * row_bytes];
+            legacy_copy_cached_hits(&hits, &requests, &mut out_ref, weights, scales, batch_rows);
+            copy_cached_hits(
+                &pool,
+                &hits,
+                &requests,
+                &mut out_opt,
+                weights,
+                scales,
+                batch_rows,
+            );
+            assert_eq!(out_ref, out_opt);
+
+            let iters = (400 * 1024 / batch_rows).max(100);
+            for _ in 0..8 {
+                legacy_copy_cached_hits(
+                    black_box(&hits),
+                    black_box(&requests),
+                    black_box(&mut out_ref),
+                    weights,
+                    scales,
+                    batch_rows,
+                );
+                copy_cached_hits(
+                    &pool,
+                    black_box(&hits),
+                    black_box(&requests),
+                    black_box(&mut out_opt),
+                    weights,
+                    scales,
+                    batch_rows,
+                );
+            }
+            let mut ref_runs = [0u128; 3];
+            let mut opt_runs = [0u128; 3];
+            for run in 0..3 {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    legacy_copy_cached_hits(
+                        black_box(&hits),
+                        black_box(&requests),
+                        black_box(&mut out_ref),
+                        black_box(weights),
+                        black_box(scales),
+                        black_box(batch_rows),
+                    );
+                }
+                ref_runs[run] = t0.elapsed().as_nanos();
+
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    copy_cached_hits(
+                        &pool,
+                        black_box(&hits),
+                        black_box(&requests),
+                        black_box(&mut out_opt),
+                        black_box(weights),
+                        black_box(scales),
+                        black_box(batch_rows),
+                    );
+                }
+                opt_runs[run] = t1.elapsed().as_nanos();
+            }
+            ref_runs.sort_unstable();
+            opt_runs.sort_unstable();
+            let ref_us = ref_runs[1] as f64 / (iters as f64 * 1_000.0);
+            let opt_us = opt_runs[1] as f64 / (iters as f64 * 1_000.0);
+            eprintln!(
+                "BENCH_ENGRAM copy_cached_hits_n{batch_rows}: ref_med={ref_us:.2}us opt_med={opt_us:.2}us speedup={:.2}x",
+                ref_us / opt_us
+            );
+        }
+
+        // Part C: resident scale gather (byte-gated GatherPool vs std::thread::scope).
+        let scale_table: Vec<u8> = (0..cache_rows * scales).map(|i| (i * 29) as u8).collect();
+        for &batch_rows in &[512usize, 2048, 4096, 16_384] {
+            let ids: Vec<i64> = (0..batch_rows)
+                .map(|r| ((r * 131 + 7) % cache_rows) as i64)
+                .collect();
+            let mut out_ref = vec![0u8; batch_rows * scales];
+            let mut out_opt = vec![0u8; batch_rows * scales];
+            let iters = (400 * 1024 / batch_rows).max(50);
+            let mut ref_runs = [0u128; 3];
+            let mut opt_runs = [0u128; 3];
+            for run in 0..3 {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    legacy_gather_scales(
+                        black_box(&scale_table),
+                        scales,
+                        black_box(&ids),
+                        black_box(&mut out_ref),
+                    );
+                }
+                ref_runs[run] = t0.elapsed().as_nanos();
+
+                let out_addr = out_opt.as_mut_ptr() as usize;
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    if out_opt.len() < PARALLEL_RESIDENT_SCALE_MIN_BYTES {
+                        gather_scales_slice(&scale_table, scales, &ids, &mut out_opt);
+                    } else {
+                        pool.parallel_for(ids.len(), GATHER_POOL_MIN_CHUNK_ROWS, |start, end| {
+                            let count = end - start;
+                            let id_chunk = &ids[start..end];
+                            let out_chunk = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (out_addr + start * scales) as *mut u8,
+                                    count * scales,
+                                )
+                            };
+                            gather_scales_slice(&scale_table, scales, id_chunk, out_chunk);
+                        });
+                    }
+                }
+                opt_runs[run] = t1.elapsed().as_nanos();
+            }
+            assert_eq!(out_ref, out_opt);
+            ref_runs.sort_unstable();
+            opt_runs.sort_unstable();
+            let ref_us = ref_runs[1] as f64 / (iters as f64 * 1_000.0);
+            let opt_us = opt_runs[1] as f64 / (iters as f64 * 1_000.0);
+            eprintln!(
+                "BENCH_ENGRAM resident_scales_n{batch_rows}: ref_med={ref_us:.2}us opt_med={opt_us:.2}us speedup={:.2}x",
+                ref_us / opt_us
             );
         }
     }
