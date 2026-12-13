@@ -3004,6 +3004,26 @@ fn packed_grammar_worker_count(job_count: usize, available_threads: usize) -> us
         .max(1)
 }
 
+/// Resolves `(pool, workers)` only when `job_count >= PARALLEL_PACKED_GRAMMAR_MIN_LANES`,
+/// preserving lazy rayon pool initialization so narrow (`1..=3` constrained lane) waves stay
+/// strictly serial without spawning OS worker threads.
+#[inline]
+fn try_packed_grammar_pool_for_jobs<'a, F>(
+    job_count: usize,
+    get_pool: F,
+) -> Option<(&'a rayon::ThreadPool, usize)>
+where
+    F: FnOnce() -> Option<&'a rayon::ThreadPool>,
+{
+    if job_count < PARALLEL_PACKED_GRAMMAR_MIN_LANES {
+        return None;
+    }
+    get_pool().and_then(|pool| {
+        let workers = packed_grammar_worker_count(job_count, pool.current_num_threads());
+        (workers >= 2).then_some((pool, workers))
+    })
+}
+
 /// Lazily initialized bounded `rayon::ThreadPool` for midpoint packed-grammar mask generation,
 /// eliminating per-wave OS `pthread_create`/`pthread_join` overhead on constrained C16..C2048
 /// waves without spawning any threads on unmasked workloads or single-core hosts.
@@ -3273,10 +3293,7 @@ impl PackedGrammarScratch {
         }
 
         if use_pool {
-            let parallel_pool = packed_grammar_pool().and_then(|pool| {
-                let workers = packed_grammar_worker_count(jobs.len(), pool.current_num_threads());
-                (workers >= 2).then_some((pool, workers))
-            });
+            let parallel_pool = try_packed_grammar_pool_for_jobs(jobs.len(), packed_grammar_pool);
 
             if let Some((pool, workers)) = parallel_pool {
                 let chunk = jobs.len().div_ceil(workers);
@@ -3307,15 +3324,19 @@ impl PackedGrammarScratch {
                 }
             }
         } else {
-            let available_threads = packed_grammar_pool().map_or_else(
-                || {
-                    std::thread::available_parallelism()
-                        .map(std::num::NonZeroUsize::get)
-                        .unwrap_or(1)
-                },
-                |pool| pool.current_num_threads(),
-            );
-            let workers = packed_grammar_worker_count(jobs.len(), available_threads);
+            let workers = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
+                let available_threads = packed_grammar_pool().map_or_else(
+                    || {
+                        std::thread::available_parallelism()
+                            .map(std::num::NonZeroUsize::get)
+                            .unwrap_or(1)
+                    },
+                    |pool| pool.current_num_threads(),
+                );
+                packed_grammar_worker_count(jobs.len(), available_threads)
+            } else {
+                1
+            };
             if workers >= 2 {
                 let chunk = jobs.len().div_ceil(workers);
                 std::thread::scope(|scope| {
@@ -7949,10 +7970,64 @@ mod tests {
         assert_eq!(catalog.max_packed_grammar_width_for_family(true), 8);
         assert_eq!(catalog.packed_grammar_shapes(), vec![(4, 7, 8, 16, 8)]);
 
-        // Enabling a Wide binding on the same `(4, 7, 8, 16)` tuple updates Wide independently.
+        // Enabling a Wide binding on the same `(4, 7, 8, 16)` tuple updates Wide independently
+        // and registers the Wide `(4, 7, 8, 16, 8)` entry in the unfiltered dual-family catalog.
         catalog.ladders[0].verifiers[0].binds_packed_grammar_mask = true;
         assert_eq!(catalog.max_packed_grammar_width_for_family(false), 8);
         assert_eq!(catalog.max_packed_grammar_width_for_family(true), 8);
+        assert_eq!(
+            catalog.packed_grammar_shapes(),
+            vec![(4, 7, 8, 16, 8), (4, 7, 8, 16, 8)]
+        );
+
+        // Disabling Narrow keeps Wide registered independently in `packed_grammar_shapes()`.
+        catalog.ladders[1].verifiers[0].binds_packed_grammar_mask = false;
+        assert_eq!(catalog.max_packed_grammar_width_for_family(false), 8);
+        assert_eq!(catalog.max_packed_grammar_width_for_family(true), 0);
+        assert_eq!(catalog.packed_grammar_shapes(), vec![(4, 7, 8, 16, 8)]);
+    }
+
+    #[test]
+    fn packed_grammar_pool_lookup_is_lazy_below_parallel_min_lanes() {
+        for job_count in 0..PARALLEL_PACKED_GRAMMAR_MIN_LANES {
+            let mut invoked = false;
+            let selected = try_packed_grammar_pool_for_jobs(job_count, || {
+                invoked = true;
+                packed_grammar_pool()
+            });
+            assert!(
+                selected.is_none(),
+                "job_count={job_count} below PARALLEL_PACKED_GRAMMAR_MIN_LANES must stay serial"
+            );
+            assert!(
+                !invoked,
+                "job_count={job_count} must not eagerly initialize packed_grammar_pool()"
+            );
+        }
+
+        let mut invoked = false;
+        let selected = try_packed_grammar_pool_for_jobs(PARALLEL_PACKED_GRAMMAR_MIN_LANES, || {
+            invoked = true;
+            packed_grammar_pool()
+        });
+        assert!(
+            invoked,
+            "job_count >= PARALLEL_PACKED_GRAMMAR_MIN_LANES must consult packed_grammar_pool()"
+        );
+        let host_threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        if host_threads >= 2 {
+            let (pool, workers) = selected.expect("multi-core host must select parallel pool");
+            assert_eq!(
+                workers,
+                packed_grammar_worker_count(
+                    PARALLEL_PACKED_GRAMMAR_MIN_LANES,
+                    pool.current_num_threads()
+                )
+            );
+            assert!(workers >= 2);
+        }
     }
 
     #[test]
