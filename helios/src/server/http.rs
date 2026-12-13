@@ -78,45 +78,56 @@ fn rejection_details(state: &HttpState, failure: Error) -> (StatusCode, String) 
     };
     (status(&failure), message)
 }
-fn decode_json_body(
-    bytes: &[u8],
+fn decode_json_body<'a>(
+    bytes: &'a [u8],
     encoding: &str,
     limit: usize,
-) -> std::result::Result<(Value, Vec<u8>), (StatusCode, String)> {
-    let invalid = |e: std::io::Error| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("invalid compressed request: {e}"),
-        )
-    };
-    let reader: Box<dyn Read + '_> = match encoding {
-        "" | "identity" => Box::new(bytes),
-        "gzip" => Box::new(flate2::read::MultiGzDecoder::new(bytes)),
-        "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes)),
-        "br" => Box::new(brotli::Decompressor::new(bytes, 4096)),
-        "zstd" => {
-            let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
-            reader.window_log_max(25).map_err(invalid)?;
-            Box::new(reader)
-        }
-        _ => {
+) -> std::result::Result<(Value, std::borrow::Cow<'a, [u8]>), (StatusCode, String)> {
+    let decoded: std::borrow::Cow<'a, [u8]> = if matches!(encoding, "" | "identity") {
+        if bytes.len() > limit {
             return Err((
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "unsupported Content-Encoding".into(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decoded request exceeds body limit".into(),
             ));
         }
+        std::borrow::Cow::Borrowed(bytes)
+    } else {
+        let invalid = |e: std::io::Error| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid compressed request: {e}"),
+            )
+        };
+        let reader: Box<dyn Read + '_> = match encoding {
+            "gzip" => Box::new(flate2::read::MultiGzDecoder::new(bytes)),
+            "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes)),
+            "br" => Box::new(brotli::Decompressor::new(bytes, 4096)),
+            "zstd" => {
+                let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
+                reader.window_log_max(25).map_err(invalid)?;
+                Box::new(reader)
+            }
+            _ => {
+                return Err((
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "unsupported Content-Encoding".into(),
+                ));
+            }
+        };
+        let initial_cap = bytes.len().saturating_mul(2).min(limit).min(64 * 1024);
+        let mut decoded = Vec::with_capacity(initial_cap);
+        reader
+            .take(limit as u64 + 1)
+            .read_to_end(&mut decoded)
+            .map_err(invalid)?;
+        if decoded.len() > limit {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decoded request exceeds body limit".into(),
+            ));
+        }
+        std::borrow::Cow::Owned(decoded)
     };
-    let mut decoded = Vec::new();
-    reader
-        .take(limit as u64 + 1)
-        .read_to_end(&mut decoded)
-        .map_err(invalid)?;
-    if decoded.len() > limit {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "decoded request exceeds body limit".into(),
-        ));
-    }
     let body = serde_json::from_slice(&decoded).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -274,64 +285,71 @@ const PROTECTED_CAP_DEN: usize = 4;
 /// falling back to independent rendering.
 const SINGLE_FLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-enum SingleFlightState<V> {
-    Pending,
-    Ready(Arc<V>),
-    Failed,
-}
+/// Broadcast state for a `sys_key` single-flight render:
+/// `None` = still rendering, `Some(Some(prefix))` = published, `Some(None)` = failed/dropped.
+type SingleFlightValue<V> = Option<Option<Arc<V>>>;
 
 struct SingleFlightCell<V> {
-    state: Mutex<SingleFlightState<V>>,
-    cv: std::sync::Condvar,
+    tx: tokio::sync::watch::Sender<SingleFlightValue<V>>,
+}
+
+struct SingleFlightWaiter<V> {
+    rx: tokio::sync::watch::Receiver<SingleFlightValue<V>>,
+}
+
+impl<V> SingleFlightWaiter<V> {
+    async fn wait(mut self, timeout: Duration) -> Option<Arc<V>> {
+        let waited = tokio::time::timeout(timeout, self.rx.wait_for(Option::is_some)).await;
+        match waited {
+            Ok(Ok(guard)) => guard.as_ref().and_then(|res| res.as_ref().cloned()),
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
 }
 
 impl<V> SingleFlightCell<V> {
     fn new() -> Self {
-        Self {
-            state: Mutex::new(SingleFlightState::Pending),
-            cv: std::sync::Condvar::new(),
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        Self { tx }
+    }
+
+    fn subscribe(&self) -> SingleFlightWaiter<V> {
+        SingleFlightWaiter {
+            rx: self.tx.subscribe(),
         }
     }
 
-    fn wait(&self, timeout: Duration) -> Option<Arc<V>> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = Instant::now() + timeout;
-        while matches!(*guard, SingleFlightState::Pending) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return None;
-            }
-            let (next, res) = self
-                .cv
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next;
-            if res.timed_out() {
-                break;
-            }
-        }
-        match &*guard {
-            SingleFlightState::Ready(v) => Some(v.clone()),
-            SingleFlightState::Pending | SingleFlightState::Failed => None,
-        }
+    fn has_waiters(&self) -> bool {
+        self.tx.receiver_count() > 0
     }
 
     fn complete(&self, value: Option<Arc<V>>) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(*guard, SingleFlightState::Pending) {
-            *guard = match value {
-                Some(v) => SingleFlightState::Ready(v),
-                None => SingleFlightState::Failed,
-            };
-            self.cv.notify_all();
-        }
+        self.tx.send_if_modified(|state| {
+            if state.is_none() {
+                *state = Some(value);
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 
+enum PrefixLookup<'a, V> {
+    Hit(u64, Arc<V>),
+    Pioneer(PrefixFlightGuard<'a, V>),
+    Wait {
+        sys_key: u64,
+        waiter: SingleFlightWaiter<V>,
+    },
+    Direct,
+}
+
 /// RAII pioneer lease for a cold `sys_key` render. Publishes the rendered
-/// prefix into the cache and wakes all coalesced sibling waiters; if dropped
-/// without publishing (error or panic), removes the inflight entry and wakes
-/// waiters so no sibling stalls.
+/// prefix into the cache (promoting `sys_key` once to `TIER_PROTECTED` when
+/// siblings coalesced behind this pioneer) and wakes all coalesced sibling
+/// waiters; if dropped without publishing (error or panic), removes the
+/// inflight entry and wakes waiters so no sibling stalls.
 struct PrefixFlightGuard<'a, V> {
     cache: &'a Mutex<RenderedPrefixCache<V>>,
     sys_key: u64,
@@ -349,7 +367,18 @@ impl<V> PrefixFlightGuard<'_, V> {
     ) {
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.publish_keys_sized(keys, prefix.clone(), bytes, matched_key);
+            let sys_tier = if self.cell.has_waiters() {
+                TIER_PROTECTED
+            } else {
+                TIER_PROBATIONARY
+            };
+            cache.publish_keys_sized_with_sys_tier(
+                keys,
+                prefix.clone(),
+                bytes,
+                matched_key,
+                sys_tier,
+            );
             cache.clear_inflight_if_same(self.sys_key, &self.cell);
         }
         self.cell.complete(Some(prefix));
@@ -463,8 +492,9 @@ impl<V> RenderedPrefixCache<V> {
 
     /// Sets `key`'s tier and refreshes its recency stamp, returning a clone of its prefix.
     fn set_tier_and_touch(&mut self, key: u64, new_tier: u8) -> Option<Arc<V>> {
-        let new_stamp = self.next_stamp();
         let entry = self.entries.get_mut(&key)?;
+        self.tick = self.tick.wrapping_add(1);
+        let new_stamp = self.tick;
         let old_tier = entry.tier;
         let old_stamp = entry.last_used;
         self.lru_order.remove(&(old_tier, old_stamp));
@@ -486,8 +516,9 @@ impl<V> RenderedPrefixCache<V> {
     /// Refreshes `key`'s recency stamp within its existing tier without promoting
     /// a soon-to-be-superseded parent turn key into the protected tier.
     fn touch_keep_tier(&mut self, key: u64) -> Option<Arc<V>> {
-        let new_stamp = self.next_stamp();
         let entry = self.entries.get_mut(&key)?;
+        self.tick = self.tick.wrapping_add(1);
+        let new_stamp = self.tick;
         let tier = entry.tier;
         let old_stamp = entry.last_used;
         self.lru_order.remove(&(tier, old_stamp));
@@ -528,18 +559,20 @@ impl<V> RenderedPrefixCache<V> {
 
     fn lookup_deepest_with_key(&mut self, keys: &[u64]) -> Option<(u64, Arc<V>)> {
         for (idx, &key) in keys.iter().enumerate().rev() {
-            if !self.entries.contains_key(&key) {
-                continue;
-            }
             let prefix = if idx == 0 {
                 // Direct reuse of `keys[0]` (shared `sys_key` across sessions, or
                 // single-key lookup): promote and keep protected.
-                self.set_tier_and_touch(key, TIER_PROTECTED)?
+                let Some(prefix) = self.set_tier_and_touch(key, TIER_PROTECTED) else {
+                    continue;
+                };
+                prefix
             } else {
                 // Deeper multi-turn hit: keep the matched parent in its current tier
                 // (it will be superseded and demoted once the new turn publishes) while
                 // keeping the shared root `sys_key` (`keys[0]`) warm and protected.
-                let prefix = self.touch_keep_tier(key)?;
+                let Some(prefix) = self.touch_keep_tier(key) else {
+                    continue;
+                };
                 let _ = self.set_tier_and_touch(keys[0], TIER_PROTECTED);
                 prefix
             };
@@ -554,48 +587,34 @@ impl<V> RenderedPrefixCache<V> {
         self.lookup_deepest_with_key(keys).map(|(_, p)| p)
     }
 
-    /// Look up the deepest cached prefix or coalesce concurrent cold arrivals
-    /// sharing `keys[0]` behind one pioneer render (`PrefixFlightGuard`).
-    /// Returns `(matched_key_and_prefix, optional_pioneer_guard)`.
-    fn begin_lookup<'a>(
+    /// Non-blocking prefix lookup or cold-arrival `sys_key` single-flight
+    /// registration. Coalesced followers receive an async [`SingleFlightWaiter`]
+    /// so the caller can release `frontend_slots` and its blocking worker thread
+    /// before awaiting the pioneer.
+    fn try_begin_lookup<'a>(
         cache_mutex: &'a Mutex<Self>,
         keys: &[u64],
-    ) -> (Option<(u64, Arc<V>)>, Option<PrefixFlightGuard<'a, V>>) {
-        let waiter = {
-            let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = cache.lookup_deepest_with_key(keys) {
-                return (Some(hit), None);
-            }
-            if keys.len() <= 1 {
-                return (None, None);
-            }
-            let sys_key = keys[0];
-            if let Some(existing) = cache.inflight.get(&sys_key) {
-                (sys_key, existing.clone())
-            } else {
-                let cell = Arc::new(SingleFlightCell::new());
-                cache.inflight.insert(sys_key, cell.clone());
-                return (
-                    None,
-                    Some(PrefixFlightGuard {
-                        cache: cache_mutex,
-                        sys_key,
-                        cell,
-                        finished: false,
-                    }),
-                );
-            }
-        };
-        let (sys_key, cell) = waiter;
-        let waited = cell.wait(SINGLE_FLIGHT_WAIT_TIMEOUT);
-        if let Some(prefix) = waited {
-            let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.set_tier_and_touch(sys_key, TIER_PROTECTED).is_some() {
-                cache.demote_protected_if_needed();
-            }
-            (Some((sys_key, prefix)), None)
+    ) -> PrefixLookup<'a, V> {
+        let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((key, prefix)) = cache.lookup_deepest_with_key(keys) {
+            return PrefixLookup::Hit(key, prefix);
+        }
+        if keys.len() <= 1 {
+            return PrefixLookup::Direct;
+        }
+        let sys_key = keys[0];
+        if let Some(existing) = cache.inflight.get(&sys_key) {
+            let waiter = existing.subscribe();
+            PrefixLookup::Wait { sys_key, waiter }
         } else {
-            (None, None)
+            let cell = Arc::new(SingleFlightCell::new());
+            cache.inflight.insert(sys_key, cell.clone());
+            PrefixLookup::Pioneer(PrefixFlightGuard {
+                cache: cache_mutex,
+                sys_key,
+                cell,
+                finished: false,
+            })
         }
     }
 
@@ -614,6 +633,17 @@ impl<V> RenderedPrefixCache<V> {
         bytes: usize,
         matched_key: Option<u64>,
     ) {
+        self.publish_keys_sized_with_sys_tier(keys, prefix, bytes, matched_key, TIER_PROBATIONARY);
+    }
+
+    fn publish_keys_sized_with_sys_tier(
+        &mut self,
+        keys: &[u64],
+        prefix: Arc<V>,
+        bytes: usize,
+        matched_key: Option<u64>,
+        sys_tier: u8,
+    ) {
         let sys_key = (keys.len() > 1).then(|| keys[0]);
         let is_continuation = matched_key.is_some() && matched_key != sys_key;
         if let Some(&full_key) = keys.last() {
@@ -630,10 +660,14 @@ impl<V> RenderedPrefixCache<V> {
             };
             self.insert_sized_with_tier(full_key, prefix.clone(), bytes, tier);
         }
-        if let Some(sk) = sys_key
-            && !self.entries.contains_key(&sk)
-        {
-            self.insert_sized_with_tier(sk, prefix, bytes, TIER_PROBATIONARY);
+        if let Some(sk) = sys_key {
+            if !self.entries.contains_key(&sk) {
+                self.insert_sized_with_tier(sk, prefix, bytes, sys_tier);
+            } else if sys_tier == TIER_PROTECTED
+                && self.set_tier_and_touch(sk, TIER_PROTECTED).is_some()
+            {
+                self.demote_protected_if_needed();
+            }
         }
     }
 
@@ -761,6 +795,56 @@ impl RenderedPrefixCache<crate::frontend::RenderedPrefix> {
     }
 }
 
+fn hash_json_value(hasher: &mut twox_hash::XxHash3_64, value: &Value) {
+    use std::hash::Hasher;
+    match value {
+        Value::Null => hasher.write_u8(0),
+        Value::Bool(b) => {
+            hasher.write_u8(1);
+            hasher.write_u8(u8::from(*b));
+        }
+        Value::Number(n) => {
+            hasher.write_u8(2);
+            if let Some(u) = n.as_u64() {
+                hasher.write_u8(0);
+                hasher.write_u64(u);
+            } else if let Some(i) = n.as_i64() {
+                hasher.write_u8(1);
+                hasher.write_i64(i);
+            } else if let Some(f) = n.as_f64() {
+                hasher.write_u8(2);
+                hasher.write_u64(f.to_bits());
+            } else {
+                hasher.write_u8(3);
+                let s = n.to_string();
+                hasher.write_usize(s.len());
+                hasher.write(s.as_bytes());
+            }
+        }
+        Value::String(s) => {
+            hasher.write_u8(3);
+            hasher.write_usize(s.len());
+            hasher.write(s.as_bytes());
+        }
+        Value::Array(items) => {
+            hasher.write_u8(4);
+            hasher.write_usize(items.len());
+            for item in items {
+                hash_json_value(hasher, item);
+            }
+        }
+        Value::Object(map) => {
+            hasher.write_u8(5);
+            hasher.write_usize(map.len());
+            for (k, v) in map {
+                hasher.write_usize(k.len());
+                hasher.write(k.as_bytes());
+                hash_json_value(hasher, v);
+            }
+        }
+    }
+}
+
 fn hash_opt_str(hasher: &mut twox_hash::XxHash3_64, value: Option<&str>) {
     use std::hash::Hasher;
     match value {
@@ -807,9 +891,7 @@ fn hash_part(hasher: &mut twox_hash::XxHash3_64, part: &inference::Part) {
                 hasher.write(src.as_bytes());
             } else {
                 hasher.write_u8(0);
-                let s = arguments.to_string();
-                hasher.write_usize(s.len());
-                hasher.write(s.as_bytes());
+                hash_json_value(hasher, arguments);
             }
         }
         inference::Part::ToolResult {
@@ -856,9 +938,7 @@ fn conversation_prefix_keys(request: &inference::Request) -> Option<Vec<u64>> {
             hasher.write(raw.as_bytes());
         } else {
             hasher.write_u8(0);
-            let params = tool.parameters.to_string();
-            hasher.write_usize(params.len());
-            hasher.write(params.as_bytes());
+            hash_json_value(&mut hasher, &tool.parameters);
         }
         if let Some(grammar) = &tool.grammar {
             hasher.write_u8(1);
@@ -905,9 +985,7 @@ fn conversation_prefix_keys(request: &inference::Request) -> Option<Vec<u64>> {
         Some(inference::Constraint::JsonObject) => hasher.write_u8(1),
         Some(inference::Constraint::Json(v)) => {
             hasher.write_u8(2);
-            let s = v.to_string();
-            hasher.write_usize(s.len());
-            hasher.write(s.as_bytes());
+            hash_json_value(&mut hasher, v);
         }
         Some(inference::Constraint::Lark(s)) => {
             hasher.write_u8(3);
@@ -919,9 +997,7 @@ fn conversation_prefix_keys(request: &inference::Request) -> Option<Vec<u64>> {
     for (k, v) in &request.options.template {
         hasher.write_usize(k.len());
         hasher.write(k.as_bytes());
-        let vs = v.to_string();
-        hasher.write_usize(vs.len());
-        hasher.write(vs.as_bytes());
+        hash_json_value(&mut hasher, v);
     }
     let n = messages.len();
     let tail_start = n.saturating_sub(4);
@@ -960,11 +1036,111 @@ fn finalize_cached_response(
     )))
 }
 
+struct PreparedBatch {
+    decoded: protocol::Decoded,
+    prepared: Vec<request::PreparedInference>,
+    extra: Option<OwnedSemaphorePermit>,
+    tool_grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
+    strict_validators: std::collections::HashMap<String, crate::grammar::TextGrammar>,
+    canonical_conversation: Vec<inference::Message>,
+    capture_state: bool,
+    captured_prefix: Option<Arc<crate::frontend::RenderedPrefix>>,
+}
+
+struct PendingFollower {
+    decoded: protocol::Decoded,
+    size: usize,
+    extra: Option<OwnedSemaphorePermit>,
+    tool_grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
+    strict_validators: std::collections::HashMap<String, crate::grammar::TextGrammar>,
+    canonical_conversation: Vec<inference::Message>,
+    capture_state: bool,
+    warmup_only: bool,
+    http_prefix_keys: Vec<u64>,
+    sys_key: u64,
+    waiter: SingleFlightWaiter<crate::frontend::RenderedPrefix>,
+}
+
+enum Phase1Preparation {
+    Ready(PreparedBatch),
+    WaitForPrefix(PendingFollower),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_preparation(
+    prepare_state: &HttpState,
+    decoded: protocol::Decoded,
+    size: usize,
+    extra: Option<OwnedSemaphorePermit>,
+    tool_grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
+    strict_validators: std::collections::HashMap<String, crate::grammar::TextGrammar>,
+    canonical_conversation: Vec<inference::Message>,
+    capture_state: bool,
+    count: bool,
+    warmup_only: bool,
+    http_prefix_keys: Option<Vec<u64>>,
+    previous_prefix: Option<Arc<crate::frontend::RenderedPrefix>>,
+    matched_prefix_key: Option<u64>,
+    mut flight_guard: Option<PrefixFlightGuard<'_, crate::frontend::RenderedPrefix>>,
+) -> std::result::Result<PreparedBatch, PreparationError> {
+    let capture_prefix = capture_state || http_prefix_keys.is_some();
+    let mut prepared = Vec::with_capacity(size);
+    for index in 0..size {
+        prepared.push(
+            request::prepare_validated_inference_with_prefix(
+                &prepare_state.frontend,
+                prepare_state.images.as_deref(),
+                &prepare_state.grammar,
+                prepare_state.model.config(),
+                &decoded.request,
+                index,
+                count || warmup_only,
+                prepare_state.model.input_store(),
+                if index == 0 {
+                    previous_prefix.as_deref()
+                } else {
+                    None
+                },
+                capture_prefix && index == 0,
+            )
+            .map_err(preparation_error)?,
+        );
+    }
+    let captured_prefix = prepared
+        .first_mut()
+        .and_then(|p| p.prefix.take())
+        .map(Arc::new);
+    if let (Some(keys), Some(prefix)) = (http_prefix_keys.as_deref(), captured_prefix.as_ref()) {
+        if let Some(guard) = flight_guard.take() {
+            guard.publish(keys, prefix.clone(), matched_prefix_key);
+        } else {
+            prepare_state
+                .prefix_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publish_keys(keys, prefix.clone(), matched_prefix_key);
+        }
+    }
+    // Any remaining `flight_guard` (when `captured_prefix` is `None`) drops here,
+    // clearing `inflight` and waking coalesced siblings cleanly.
+    drop(flight_guard);
+    Ok(PreparedBatch {
+        decoded,
+        prepared,
+        extra,
+        tool_grammars,
+        strict_validators,
+        canonical_conversation,
+        capture_state,
+        captured_prefix,
+    })
+}
+
 pub(super) async fn start_generation(
     state: Arc<HttpState>,
     protocol: Protocol,
     mode: StartMode,
-    bytes: Vec<u8>,
+    bytes: impl AsRef<[u8]> + Send + 'static,
     encoding: String,
     ingress: Arc<OwnedSemaphorePermit>,
     ws_local_cache: Option<Arc<CachedResponse>>,
@@ -987,11 +1163,16 @@ pub(super) async fn start_generation(
     };
     let prepare_state = state.clone();
     let preparation_ingress = ingress.clone();
-    let preparation = tokio::task::spawn_blocking(move || {
+    let phase1 = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let mut decoded =
-            decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        let mut decoded = decode_request(
+            protocol,
+            bytes.as_ref(),
+            &encoding,
+            prepare_state.max_body_bytes,
+            count,
+        )?;
         if is_websocket {
             decoded.stream = true;
         }
@@ -1097,69 +1278,113 @@ pub(super) async fn start_generation(
         if previous_prefix.is_none()
             && let Some(keys) = http_prefix_keys.as_deref()
         {
-            let (hit, guard) =
-                RenderedPrefixCache::begin_lookup(&prepare_state.prefix_cache, keys);
-            if let Some((key, prefix)) = hit {
-                matched_prefix_key = Some(key);
-                previous_prefix = Some(prefix);
-            }
-            flight_guard = guard;
-        }
-        let capture_prefix = capture_state || http_prefix_keys.is_some();
-        let mut prepared = Vec::with_capacity(size);
-        for index in 0..size {
-            prepared.push(
-                request::prepare_validated_inference_with_prefix(
-                    &prepare_state.frontend,
-                    prepare_state.images.as_deref(),
-                    &prepare_state.grammar,
-                    prepare_state.model.config(),
-                    &decoded.request,
-                    index,
-                    count || warmup_only,
-                    prepare_state.model.input_store(),
-                    if index == 0 {
-                        previous_prefix.as_deref()
-                    } else {
-                        None
-                    },
-                    capture_prefix && index == 0,
-                )
-                .map_err(preparation_error)?,
-            );
-        }
-        let captured_prefix = prepared
-            .first_mut()
-            .and_then(|p| p.prefix.take())
-            .map(Arc::new);
-        if let (Some(keys), Some(prefix)) = (http_prefix_keys.as_deref(), captured_prefix.as_ref())
-        {
-            if let Some(guard) = flight_guard.take() {
-                guard.publish(keys, prefix.clone(), matched_prefix_key);
-            } else {
-                prepare_state
-                    .prefix_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .publish_keys(keys, prefix.clone(), matched_prefix_key);
+            match RenderedPrefixCache::try_begin_lookup(&prepare_state.prefix_cache, keys) {
+                PrefixLookup::Hit(key, prefix) => {
+                    matched_prefix_key = Some(key);
+                    previous_prefix = Some(prefix);
+                }
+                PrefixLookup::Pioneer(guard) => {
+                    flight_guard = Some(guard);
+                }
+                PrefixLookup::Direct => {}
+                PrefixLookup::Wait { sys_key, waiter } => {
+                    // Release `_permit` (`frontend_slots`) and this blocking worker
+                    // thread immediately so warm continuations and sibling `sys_key`
+                    // pioneers keep running while we await the pioneer asynchronously.
+                    return Ok(Phase1Preparation::WaitForPrefix(PendingFollower {
+                        decoded,
+                        size,
+                        extra,
+                        tool_grammars,
+                        strict_validators,
+                        canonical_conversation,
+                        capture_state,
+                        warmup_only,
+                        http_prefix_keys: http_prefix_keys
+                            .expect("prefix keys present when waiting"),
+                        sys_key,
+                        waiter,
+                    }));
+                }
             }
         }
-        // Any remaining `flight_guard` (when `captured_prefix` is `None`) drops
-        // here, clearing `inflight` and waking coalesced siblings cleanly.
-        drop(flight_guard);
-        Ok((
+        finish_preparation(
+            &prepare_state,
             decoded,
-            prepared,
+            size,
             extra,
             tool_grammars,
             strict_validators,
             canonical_conversation,
             capture_state,
-            captured_prefix,
-        ))
+            count,
+            warmup_only,
+            http_prefix_keys,
+            previous_prefix,
+            matched_prefix_key,
+            flight_guard,
+        )
+        .map(Phase1Preparation::Ready)
     })
     .await;
-    let (
+    let preparation = match phase1 {
+        Ok(Ok(Phase1Preparation::Ready(batch))) => Ok(Ok(batch)),
+        Ok(Ok(Phase1Preparation::WaitForPrefix(pending))) => {
+            let waited_prefix = pending.waiter.wait(SINGLE_FLIGHT_WAIT_TIMEOUT).await;
+            let permit2 = match state.frontend_slots.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return StartGenerationResult::Error {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        body: protocol.error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "native frontend is shutting down",
+                        ),
+                        request_id: None,
+                    };
+                }
+            };
+            let prepare_state2 = state.clone();
+            let preparation_ingress2 = ingress.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit2;
+                let _ingress = preparation_ingress2;
+                let (previous_prefix, matched_prefix_key) = if let Some(prefix) = waited_prefix {
+                    (Some(prefix), Some(pending.sys_key))
+                } else {
+                    let hit = prepare_state2
+                        .prefix_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .lookup_deepest_with_key(&pending.http_prefix_keys);
+                    match hit {
+                        Some((key, prefix)) => (Some(prefix), Some(key)),
+                        None => (None, None),
+                    }
+                };
+                finish_preparation(
+                    &prepare_state2,
+                    pending.decoded,
+                    pending.size,
+                    pending.extra,
+                    pending.tool_grammars,
+                    pending.strict_validators,
+                    pending.canonical_conversation,
+                    pending.capture_state,
+                    count,
+                    pending.warmup_only,
+                    Some(pending.http_prefix_keys),
+                    previous_prefix,
+                    matched_prefix_key,
+                    None,
+                )
+            })
+            .await
+        }
+        Ok(Err(err)) => Ok(Err(err)),
+        Err(e) => Err(e),
+    };
+    let PreparedBatch {
         decoded,
         prepared,
         extra,
@@ -1168,7 +1393,7 @@ pub(super) async fn start_generation(
         mut canonical_conversation,
         capture_state,
         captured_prefix,
-    ) = match preparation {
+    } = match preparation {
         Ok(Ok(v)) => v,
         Ok(Err(err)) => {
             let (status, body) = err.into_http_parts(&state, protocol);
@@ -1654,7 +1879,7 @@ pub(super) async fn generate(
     )
     .await
     {
-        Ok(Ok(bytes)) => bytes.to_vec(),
+        Ok(Ok(bytes)) => bytes,
         Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
         Err(_) => {
             return error(
@@ -2149,38 +2374,51 @@ mod tests {
         assert_eq!(byte_cache.total_bytes, 200);
     }
 
-    #[test]
-    fn rendered_prefix_cache_single_flight_coalesces_cold_arrival_storm() {
+    #[tokio::test]
+    async fn rendered_prefix_cache_single_flight_coalesces_cold_arrival_storm() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Barrier;
 
         const WORKERS: usize = 64;
         const SYS_KEY: u64 = 0x5150_0001;
         let cache = Arc::new(Mutex::new(RenderedPrefixCache::<u32>::with_limits(
             256, 1_000_000,
         )));
-        let barrier = Arc::new(Barrier::new(WORKERS));
+        let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
         let pioneers = Arc::new(AtomicUsize::new(0));
         let coalesced_hits = Arc::new(AtomicUsize::new(0));
 
-        std::thread::scope(|scope| {
-            for i in 0..WORKERS {
-                let cache = Arc::clone(&cache);
-                let barrier = Arc::clone(&barrier);
-                let pioneers = Arc::clone(&pioneers);
-                let coalesced_hits = Arc::clone(&coalesced_hits);
-                scope.spawn(move || {
-                    let keys = [SYS_KEY, 10_000 + i as u64];
-                    barrier.wait();
-                    let (hit, guard) = RenderedPrefixCache::begin_lookup(&cache, &keys);
-                    if let Some(guard) = guard {
-                        pioneers.fetch_add(1, Ordering::SeqCst);
-                        // Hold briefly so all 63 siblings collide on `SYS_KEY`.
-                        std::thread::sleep(Duration::from_millis(20));
-                        guard.publish_sized(&keys, Arc::new(42u32), 100, None);
-                    } else {
-                        let (matched_key, got) =
-                            hit.expect("coalesced sibling must receive pioneer prefix");
+        let mut tasks = Vec::with_capacity(WORKERS);
+        for i in 0..WORKERS {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            let pioneers = Arc::clone(&pioneers);
+            let coalesced_hits = Arc::clone(&coalesced_hits);
+            tasks.push(tokio::spawn(async move {
+                let keys = [SYS_KEY, 10_000 + i as u64];
+                barrier.wait().await;
+                enum Role {
+                    Hit(u64, Arc<u32>),
+                    Wait(u64, SingleFlightWaiter<u32>),
+                    PioneerDone,
+                }
+                let role = {
+                    match RenderedPrefixCache::try_begin_lookup(&cache, &keys) {
+                        PrefixLookup::Hit(k, v) => Role::Hit(k, v),
+                        PrefixLookup::Wait { sys_key, waiter } => Role::Wait(sys_key, waiter),
+                        PrefixLookup::Pioneer(guard) => {
+                            pioneers.fetch_add(1, Ordering::SeqCst);
+                            // Yield asynchronously while holding the pioneer guard so all
+                            // 63 siblings coalesce onto `SYS_KEY`.
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            guard.publish_sized(&keys, Arc::new(42u32), 100, None);
+                            Role::PioneerDone
+                        }
+                        PrefixLookup::Direct => panic!("2-key lookup must not return Direct"),
+                    }
+                };
+                match role {
+                    Role::PioneerDone => {}
+                    Role::Hit(matched_key, got) => {
                         assert_eq!(matched_key, SYS_KEY);
                         assert_eq!(*got, 42u32);
                         coalesced_hits.fetch_add(1, Ordering::SeqCst);
@@ -2191,9 +2429,27 @@ mod tests {
                             Some(matched_key),
                         );
                     }
-                });
-            }
-        });
+                    Role::Wait(sys_key, waiter) => {
+                        let got = waiter
+                            .wait(SINGLE_FLIGHT_WAIT_TIMEOUT)
+                            .await
+                            .expect("coalesced sibling must receive pioneer prefix");
+                        assert_eq!(sys_key, SYS_KEY);
+                        assert_eq!(*got, 42u32);
+                        coalesced_hits.fetch_add(1, Ordering::SeqCst);
+                        cache.lock().unwrap().publish_keys_sized(
+                            &keys,
+                            Arc::new(100 + i as u32),
+                            100,
+                            Some(sys_key),
+                        );
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
 
         assert_eq!(
             pioneers.load(Ordering::SeqCst),
@@ -2207,38 +2463,251 @@ mod tests {
         assert_eq!(guard.entries.len(), guard.lru_order.len());
     }
 
-    #[test]
-    fn rendered_prefix_cache_single_flight_wakes_waiters_on_pioneer_drop() {
+    #[tokio::test]
+    async fn rendered_prefix_cache_single_flight_wakes_waiters_on_pioneer_drop() {
         const SYS_KEY: u64 = 0x5150_0002;
         let cache = Arc::new(Mutex::new(RenderedPrefixCache::<u32>::with_limits(
             64, 1_000_000,
         )));
 
-        let (hit0, guard0) = RenderedPrefixCache::begin_lookup(&cache, &[SYS_KEY, 1]);
-        assert!(hit0.is_none());
-        let guard0 = guard0.expect("first caller claims pioneer guard");
-
-        let cache_w = Arc::clone(&cache);
-        let waiter = std::thread::spawn(move || {
-            let (hit, guard) = RenderedPrefixCache::begin_lookup(&cache_w, &[SYS_KEY, 2]);
-            (hit, guard.is_some())
-        });
-        std::thread::sleep(Duration::from_millis(15));
+        let guard0 = match RenderedPrefixCache::try_begin_lookup(&cache, &[SYS_KEY, 1]) {
+            PrefixLookup::Pioneer(g) => g,
+            _ => panic!("first caller must claim pioneer guard"),
+        };
+        let waiter = match RenderedPrefixCache::try_begin_lookup(&cache, &[SYS_KEY, 2]) {
+            PrefixLookup::Wait { sys_key, waiter } => {
+                assert_eq!(sys_key, SYS_KEY);
+                waiter
+            }
+            _ => panic!("second caller must coalesce as waiter"),
+        };
+        let wait_task = tokio::spawn(async move { waiter.wait(SINGLE_FLIGHT_WAIT_TIMEOUT).await });
+        tokio::task::yield_now().await;
         // Simulate error/panic: drop pioneer guard without publishing.
         drop(guard0);
 
-        let (waiter_hit, waiter_was_pioneer) = waiter.join().unwrap();
+        let waiter_hit = wait_task.await.unwrap();
         assert!(waiter_hit.is_none());
-        assert!(!waiter_was_pioneer);
         assert!(cache.lock().unwrap().inflight.is_empty());
 
         // Subsequent arrival cleanly acquires leadership and publishes.
-        let (hit1, guard1) = RenderedPrefixCache::begin_lookup(&cache, &[SYS_KEY, 3]);
-        assert!(hit1.is_none());
-        guard1
-            .expect("new arrival can claim pioneer after failed pioneer")
-            .publish_sized(&[SYS_KEY, 3], Arc::new(99u32), 100, None);
-        assert_eq!(*cache.lock().unwrap().lookup_deepest(&[SYS_KEY, 4]).unwrap(), 99);
+        match RenderedPrefixCache::try_begin_lookup(&cache, &[SYS_KEY, 3]) {
+            PrefixLookup::Pioneer(guard1) => {
+                guard1.publish_sized(&[SYS_KEY, 3], Arc::new(99u32), 100, None);
+            }
+            _ => panic!("new arrival must claim pioneer after failed pioneer"),
+        }
+        assert_eq!(
+            *cache.lock().unwrap().lookup_deepest(&[SYS_KEY, 4]).unwrap(),
+            99
+        );
+    }
+
+    #[tokio::test]
+    async fn async_single_flight_does_not_starve_frontend_slots_for_warm_or_sibling_sys_keys() {
+        const SYS_A: u64 = 0xA000_0001;
+        const SYS_B: u64 = 0xB000_0001;
+        const WARM_KEY: u64 = 0xC000_0001;
+        const FOLLOWERS: usize = 16;
+
+        let frontend_slots = Arc::new(tokio::sync::Semaphore::new(2));
+        let cache = Arc::new(Mutex::new(RenderedPrefixCache::<u32>::with_limits(
+            128, 1_000_000,
+        )));
+        cache
+            .lock()
+            .unwrap()
+            .publish_keys_sized(&[WARM_KEY, WARM_KEY + 1], Arc::new(777), 100, None);
+
+        let (pioneer_started_tx, pioneer_started_rx) = tokio::sync::oneshot::channel();
+        let (pioneer_release_tx, pioneer_release_rx) = tokio::sync::oneshot::channel();
+
+        // Pioneer for SYS_A holds 1 of 2 `frontend_slots` permits until released.
+        let pioneer_slots = Arc::clone(&frontend_slots);
+        let pioneer_cache = Arc::clone(&cache);
+        let pioneer_task = tokio::spawn(async move {
+            let _permit = pioneer_slots.acquire_owned().await.unwrap();
+            let guard = match RenderedPrefixCache::try_begin_lookup(&pioneer_cache, &[SYS_A, 1]) {
+                PrefixLookup::Pioneer(g) => g,
+                _ => panic!("first SYS_A request must become pioneer"),
+            };
+            let _ = pioneer_started_tx.send(());
+            let _ = pioneer_release_rx.await;
+            guard.publish_sized(&[SYS_A, 1], Arc::new(111), 100, None);
+        });
+        pioneer_started_rx.await.unwrap();
+
+        // Launch 16 coalesced followers of SYS_A; each acquires a permit for Phase 1
+        // lookup, receives `Wait`, and immediately drops its permit before awaiting.
+        let followers_waiting = Arc::new(tokio::sync::Barrier::new(FOLLOWERS + 1));
+        let mut follower_tasks = Vec::with_capacity(FOLLOWERS);
+        for i in 0..FOLLOWERS {
+            let slots = Arc::clone(&frontend_slots);
+            let cache = Arc::clone(&cache);
+            let waiting = Arc::clone(&followers_waiting);
+            follower_tasks.push(tokio::spawn(async move {
+                let permit = slots.clone().acquire_owned().await.unwrap();
+                let waiter = match RenderedPrefixCache::try_begin_lookup(
+                    &cache,
+                    &[SYS_A, 100 + i as u64],
+                ) {
+                    PrefixLookup::Wait { waiter, .. } => waiter,
+                    _ => panic!("follower {i} must coalesce while SYS_A pioneer runs"),
+                };
+                // Drop Phase 1 permit before awaiting pioneer!
+                drop(permit);
+                waiting.wait().await;
+                let got = waiter
+                    .wait(SINGLE_FLIGHT_WAIT_TIMEOUT)
+                    .await
+                    .expect("follower must receive SYS_A prefix");
+                assert_eq!(*got, 111);
+                let _permit2 = slots.acquire_owned().await.unwrap();
+                *got
+            }));
+        }
+        followers_waiting.wait().await;
+
+        // While SYS_A pioneer is STILL running and all 16 followers are waiting,
+        // the 2nd `frontend_slots` permit MUST be completely free!
+        assert_eq!(
+            frontend_slots.available_permits(),
+            1,
+            "coalesced followers must not hold frontend_slots while awaiting pioneer"
+        );
+
+        // Warm continuation AND independent sibling SYS_B pioneer both progress
+        // immediately on the free permit without waiting on SYS_A.
+        let warm_permit = tokio::time::timeout(
+            Duration::from_millis(250),
+            frontend_slots.clone().acquire_owned(),
+        )
+        .await
+        .expect("warm continuation must not be starved by SYS_A followers")
+        .unwrap();
+        match RenderedPrefixCache::try_begin_lookup(&cache, &[WARM_KEY, WARM_KEY + 1, WARM_KEY + 2])
+        {
+            PrefixLookup::Hit(k, v) => {
+                assert_eq!(k, WARM_KEY + 1);
+                assert_eq!(*v, 777);
+            }
+            _ => panic!("warm continuation must hit cache directly"),
+        }
+        drop(warm_permit);
+
+        let sibling_permit = tokio::time::timeout(
+            Duration::from_millis(250),
+            frontend_slots.clone().acquire_owned(),
+        )
+        .await
+        .expect("sibling SYS_B pioneer must not be starved by SYS_A followers")
+        .unwrap();
+        match RenderedPrefixCache::try_begin_lookup(&cache, &[SYS_B, 1]) {
+            PrefixLookup::Pioneer(g) => g.publish_sized(&[SYS_B, 1], Arc::new(222), 100, None),
+            _ => panic!("sibling SYS_B must proceed independently"),
+        }
+        drop(sibling_permit);
+
+        // Release SYS_A pioneer; all 16 followers complete and SYS_A is promoted once.
+        let _ = pioneer_release_tx.send(());
+        pioneer_task.await.unwrap();
+        for task in follower_tasks {
+            assert_eq!(task.await.unwrap(), 111);
+        }
+        let locked = cache.lock().unwrap();
+        assert!(locked.inflight.is_empty());
+        assert_eq!(locked.entries.get(&SYS_A).unwrap().tier, TIER_PROTECTED);
+        assert_eq!(locked.entries.get(&SYS_B).unwrap().tier, TIER_PROBATIONARY);
+    }
+
+    #[tokio::test]
+    async fn async_single_flight_cancelled_follower_does_not_promote_sys_key() {
+        const SYS_KEY: u64 = 0x5150_0009;
+        let cache = Arc::new(Mutex::new(RenderedPrefixCache::<u32>::with_limits(
+            64, 1_000_000,
+        )));
+        let guard = match RenderedPrefixCache::try_begin_lookup(&cache, &[SYS_KEY, 1]) {
+            PrefixLookup::Pioneer(g) => g,
+            _ => panic!("expected pioneer"),
+        };
+        let waiter = match RenderedPrefixCache::try_begin_lookup(&cache, &[SYS_KEY, 2]) {
+            PrefixLookup::Wait { waiter, .. } => waiter,
+            _ => panic!("expected waiter"),
+        };
+        assert!(guard.cell.has_waiters());
+        // Simulate client disconnect cancelling the follower future before pioneer finishes.
+        drop(waiter);
+        assert!(
+            !guard.cell.has_waiters(),
+            "dropping cancelled follower waiter must decrement receiver_count immediately"
+        );
+        guard.publish_sized(&[SYS_KEY, 1], Arc::new(55), 100, None);
+        let locked = cache.lock().unwrap();
+        assert_eq!(
+            locked.entries.get(&SYS_KEY).unwrap().tier,
+            TIER_PROBATIONARY,
+            "cancelled follower must not spuriously promote sys_key to protected"
+        );
+    }
+
+    #[test]
+    fn decode_json_body_borrows_uncompressed_and_enforces_exact_limits() {
+        let raw = br#"{"messages":[{"role":"user","content":"zero-copy"}]}"#;
+        for encoding in ["", "identity"] {
+            let (val, decoded) = decode_json_body(raw, encoding, raw.len()).unwrap();
+            assert_eq!(val["messages"][0]["content"], "zero-copy");
+            assert!(
+                matches!(decoded, std::borrow::Cow::Borrowed(_)),
+                "encoding {encoding:?} must borrow input slice without copying"
+            );
+            assert!(std::ptr::eq(decoded.as_ptr(), raw.as_ptr()));
+            assert_eq!(
+                decode_json_body(raw, encoding, raw.len() - 1).unwrap_err().0,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+        }
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(raw).unwrap();
+        let compressed = gzip.finish().unwrap();
+        let (val, decoded) = decode_json_body(&compressed, "gzip", raw.len()).unwrap();
+        assert_eq!(val["messages"][0]["content"], "zero-copy");
+        assert!(matches!(decoded, std::borrow::Cow::Owned(_)));
+    }
+
+    #[test]
+    fn hash_json_value_distinguishes_types_numbers_and_nested_structure() {
+        use std::hash::Hasher;
+        let hash_of = |v: &Value| {
+            let mut h = twox_hash::XxHash3_64::with_seed(0x9e37_79b9_7f4a_7c15);
+            hash_json_value(&mut h, v);
+            h.finish()
+        };
+        let samples = [
+            json!(null),
+            json!("null"),
+            json!(true),
+            json!(false),
+            json!("true"),
+            json!(1u64),
+            json!(-1i64),
+            json!(1.0f64),
+            json!(-1.0f64),
+            json!(0.0f64),
+            json!(-0.0f64),
+            json!("1"),
+            json!([1, 2]),
+            json!({"a": 1, "b": 2}),
+            json!({"a": "1,b:2"}),
+            json!({"a": [1], "b": []}),
+            json!({"a": [], "b": [1]}),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (i, sample) in samples.iter().enumerate() {
+            assert!(
+                seen.insert(hash_of(sample)),
+                "sample {i} ({sample:?}) collided in hash_json_value"
+            );
+        }
     }
 
     #[test]
