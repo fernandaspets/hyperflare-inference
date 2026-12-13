@@ -4473,3 +4473,175 @@ fn scheduler_stats_tracks_active_prefill_and_decode_lanes() {
     let st_done = s.stats();
     assert_eq!((st_done.active_requests, st_done.active_decode_lanes, st_done.active_prefill_lanes), (0, 0, 0));
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn may_publish_checkpoint_at_stays_permissive_after_swap_catalog_copies_snapshot_into_cold_wide() {
+    let build_scheduler = || {
+        let template = scheduler(2, 128, 32);
+        let mut s = RequestScheduler::new(
+            [9; 32],
+            SchedulerLimits {
+                max_sequence_tokens: 16_384,
+                prefill_chunk_size: 4096,
+                pages: 4096,
+                ..template.limits
+            },
+            template.capabilities.clone(),
+        )
+        .unwrap();
+        let prefill_caps = [256usize, 512, 1024, 2048, 3072, 4096];
+        let term_caps = [512usize, 1024, 2048, 3072, 4096];
+        s.prefill_graphs(&prefill_caps).unwrap();
+        s.terminal_prefill_graphs(&term_caps).unwrap();
+        let mut graphs = duration_graphs(2);
+        let base_pf = graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Prefill)
+            .cloned()
+            .unwrap();
+        graphs.retain(|g| !g.kind.is_prefill());
+        for &cap in &prefill_caps {
+            let mut g = base_pf.clone();
+            g.name = format!("prefill{cap}");
+            g.kind = GraphKind::Prefill;
+            g.batch_capacity = 1;
+            g.token_capacity = cap;
+            g.packed_token_capacity = 0;
+            graphs.push(g);
+        }
+        for &cap in &term_caps {
+            let mut g = base_pf.clone();
+            g.name = format!("terminal_prefill{cap}");
+            g.kind = GraphKind::TerminalPrefill;
+            g.batch_capacity = 1;
+            g.token_capacity = cap;
+            g.packed_token_capacity = 0;
+            graphs.push(g);
+        }
+        for g in &mut graphs {
+            g.estimated_duration_ns = 0;
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s.configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.05,
+            ..Default::default()
+        })
+        .unwrap();
+        s
+    };
+
+    let measure = |s: &mut RequestScheduler, kind: GraphKind, cap: usize, ns: u64| {
+        let step = ScheduledStep {
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            mixed: None,
+            requires_feedback: false,
+            lanes: Vec::new(),
+        };
+        s.costs.set_measured(&step, ns);
+    };
+
+    // 1. Warm Narrow catalog with Snapshot(1) + small Prefill(512), then swap into a cold Wide
+    //    catalog whose prefill capacities are all unmeasured. `swap_catalog` copies Snapshot(1)
+    //    into Wide, which previously caused `may_publish_checkpoint_at` to return `false` while
+    //    Wide prefill costs were still unknown.
+    let mut s = build_scheduler();
+    measure(&mut s, GraphKind::Snapshot, 1, 300_000);
+    measure(&mut s, GraphKind::Prefill, 512, 35_000_000);
+    let mut wide_catalog = build_scheduler().into_catalog();
+    s.swap_catalog(&mut wide_catalog).unwrap();
+    assert_eq!(
+        s.costs.measured_duration(GraphKind::Snapshot, 1),
+        Some(300_000)
+    );
+    assert_eq!(s.costs.measured_duration(GraphKind::Prefill, 512), None);
+    assert_eq!(s.costs.measured_duration(GraphKind::Prefill, 3072), None);
+
+    let mut req_spec = spec(2700, 32);
+    req_spec.message_boundaries = vec![918, 2698];
+    req_spec.preserve_message_anchor = false;
+    let h = s.admit(req_spec).unwrap();
+
+    let (cut_cold, unknown_cold) = s.estimated_checkpoint_cut_with_unknown(s.request(h).unwrap());
+    assert!(unknown_cold, "cold Wide catalog must report unknown=true");
+    assert!(
+        cut_cold.is_some_and(|cut| cut > 918),
+        "cold anchor cut should exceed 918, got {cut_cold:?}"
+    );
+    assert!(
+        s.may_publish_checkpoint_at(h, 918),
+        "copied Snapshot(1) on cold Wide must not reject in-flight prefix coalescing while unknown=true"
+    );
+    // Cached `PlanningScope` lookup must preserve `unknown=true` and keep returning `true`.
+    {
+        let _scope = s.checkpoint_planning_scope();
+        assert!(s.may_publish_checkpoint_at(h, 918));
+        assert!(s.may_publish_checkpoint_at(h, 918));
+    }
+
+    // 2. Single-catalog partial warm: Snapshot(1) and Prefill(512) measured (e.g. tiny prior
+    //    prompt), while Prefill(3072) is still unmeasured -> stays permissive (`unknown=true`).
+    measure(&mut s, GraphKind::Prefill, 512, 35_000_000);
+    let (_, unknown_small) = s.estimated_checkpoint_cut_with_unknown(s.request(h).unwrap());
+    assert!(unknown_small);
+    assert!(s.may_publish_checkpoint_at(h, 918));
+
+    // 3. Partial warm where `initial_prefill_ns` is known (`Prefill(3072)`) and Snapshot(1) is
+    //    known, but intermediate capacities needed to split at 918 remain unmeasured (`unknown=true`).
+    measure(&mut s, GraphKind::Prefill, 512, 0);
+    measure(&mut s, GraphKind::Prefill, 3072, 200_000_000);
+    let (_, unknown_mid) = s.estimated_checkpoint_cut_with_unknown(s.request(h).unwrap());
+    assert!(unknown_mid);
+    assert!(s.may_publish_checkpoint_at(h, 918));
+
+    // 4. Warm budget-skipped control: all prefill capacities measured (`unknown=false`), Snapshot(1)
+    //    exceeds the 5% work budget so 918 is genuinely omitted -> must return `false` to avoid
+    //    blocking coalesced followers on a skipped boundary.
+    for &(cap, ns) in &[
+        (256usize, 20_000_000u64),
+        (512, 35_000_000),
+        (1024, 70_000_000),
+        (2048, 135_000_000),
+        (3072, 200_000_000),
+        (4096, 260_000_000),
+    ] {
+        measure(&mut s, GraphKind::Prefill, cap, ns);
+    }
+    measure(&mut s, GraphKind::Snapshot, 1, 50_000_000);
+    let (cut_budget, unknown_budget) =
+        s.estimated_checkpoint_cut_with_unknown(s.request(h).unwrap());
+    assert!(
+        !unknown_budget,
+        "fully measured catalog must report unknown=false"
+    );
+    assert!(cut_budget.is_some_and(|cut| cut > 918));
+    assert!(
+        !s.may_publish_checkpoint_at(h, 918),
+        "warm budget-skipped interior boundary must still return false"
+    );
+    {
+        let _scope = s.checkpoint_planning_scope();
+        assert!(!s.may_publish_checkpoint_at(h, 918));
+        assert!(!s.may_publish_checkpoint_at(h, 918));
+    }
+
+    // 5. Warm affordable control: normal Snapshot(1) puts 918 inside work budget -> returns `true`.
+    measure(&mut s, GraphKind::Snapshot, 1, 300_000);
+    let (cut_ok, unknown_ok) = s.estimated_checkpoint_cut_with_unknown(s.request(h).unwrap());
+    assert_eq!((cut_ok, unknown_ok), (Some(918), false));
+    assert!(s.may_publish_checkpoint_at(h, 918));
+
+    // 6. Scheduled-past guard: once Prefill schedules past 918, even a cold catalog must return
+    //    `false` so followers immediately promote a new leader.
+    for &cap in &[256usize, 512, 1024, 2048, 3072, 4096] {
+        measure(&mut s, GraphKind::Prefill, cap, 0);
+    }
+    let req = s.request_mut(h).unwrap();
+    req.phase = RequestPhase::Prefill;
+    req.scheduled_consumed = 2698;
+    assert!(!s.may_publish_checkpoint_at(h, 918));
+}
