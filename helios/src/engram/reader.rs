@@ -5487,16 +5487,32 @@ CapEff:\t0000000000004000
             .collect();
         let wide_needed = wide_ids.len() * wide_s_bytes; // 81,920 B >= PARALLEL_RESIDENT_SCALE_MIN_BYTES
         for offset in [0usize, 1usize] {
-            let mut wide_padded = vec![0x7Eu8; offset + wide_needed + 77];
+            let mut raw = vec![0x7Eu8; 32 + offset + wide_needed + 77];
+            let base_align = (32 - (raw.as_ptr() as usize % 32)) % 32;
+            let start = base_align + offset;
+            let end = start + wide_needed + 77;
+            if offset == 0 {
+                assert_eq!(
+                    raw[start..end].as_ptr() as usize % 32,
+                    0,
+                    "offset=0 wide test slice must be 32-byte aligned to exercise AVX2 _mm256_stream_si256"
+                );
+            } else {
+                assert_ne!(
+                    raw[start..end].as_ptr() as usize % 32,
+                    0,
+                    "offset=1 wide test slice must be unaligned to exercise scalar fallback"
+                );
+            }
             gather_resident_scales(
                 &pool,
                 &wide_resident,
                 wide_s_bytes,
                 &wide_ids,
-                &mut wide_padded[offset..],
+                &mut raw[start..end],
             );
             for (pos, &id) in wide_ids.iter().enumerate() {
-                let dst = &wide_padded[offset + pos * wide_s_bytes..offset + (pos + 1) * wide_s_bytes];
+                let dst = &raw[start + pos * wide_s_bytes..start + (pos + 1) * wide_s_bytes];
                 if id < 0 {
                     assert!(dst.iter().all(|&b| b == 0));
                 } else {
@@ -5504,7 +5520,8 @@ CapEff:\t0000000000004000
                     assert_eq!(dst, &wide_data[r * wide_s_bytes..(r + 1) * wide_s_bytes]);
                 }
             }
-            assert!(wide_padded[offset + wide_needed..].iter().all(|&b| b == 0x7E));
+            assert!(raw[start + wide_needed..end].iter().all(|&b| b == 0x7E));
+            assert!(raw[..start].iter().all(|&b| b == 0x7E));
         }
         std::fs::remove_file(&wide_path).unwrap();
     }
