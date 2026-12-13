@@ -125,11 +125,13 @@ pub fn prepare_image_inputs(
 /// without cloning on text-only `None` / `Deepseek` / `DeepseekRowMajor` prompts while
 /// preserving exact validation and output parity with [`prepare_image_inputs`].
 ///
-/// Destructive contract: on `Ok(_)`, `rendered.token_ids` is consumed and left empty
-/// (moved zero-copy into [`PreparedInput::tokens`] on text-only fast paths, and released
-/// immediately after finalize succeeds on image paths so large multimodal prompts do not
-/// retain two copies of the token vector); on `Err(_)`, `rendered.token_ids` is preserved
-/// intact.
+/// Destructive contract: on the `None`, `Deepseek`, and `DeepseekRowMajor` paths,
+/// `Ok(_)` consumes and empties `rendered.token_ids` (moved zero-copy into
+/// [`PreparedInput::tokens`] on text-only fast paths, and released immediately after
+/// finalize succeeds on image paths so large multimodal prompts do not retain two copies
+/// of the token vector), while `Err(_)` preserves `rendered.token_ids` intact. Other
+/// image layouts delegate directly to [`prepare_image_inputs`] and leave
+/// `rendered.token_ids` populated on both `Ok(_)` and `Err(_)`.
 pub(crate) fn prepare_image_inputs_owned(
     config: &ModelConfig,
     frontend: &Frontend,
