@@ -4,9 +4,432 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{AdmissionError, Error, Result};
+
+/// Maximum distinct compiled `StringAc` / `TokenAc` automata kept resident in the
+/// shared process-wide LRU cache. Sized so high-concurrency C256–C2048 workloads
+/// sharing stop lists reuse a single `Arc` instead of rebuilding and retaining
+/// `O(C)` copies (~56 KiB each at the 4,096-byte stop budget).
+const STOP_AC_CACHE_CAP: usize = 64;
+/// Hard retained-byte ceiling for the shared `StringAc` cache (~4 MiB, enough for
+/// 64 worst-case 4 KiB stop automata).
+const STRING_AC_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Hard retained-byte ceiling for the shared `TokenAc` cache (~2 MiB).
+const TOKEN_AC_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const AC_NONE_SLOT: u32 = u32::MAX;
+
+#[inline]
+const fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn stop_cache_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| RandomState::new().hash_one(0x9E37_79B9_7F4A_7C15u64))
+}
+
+#[inline]
+fn hash_bytes_seeded(mut state: u64, bytes: &[u8]) -> u64 {
+    state = mix64(state ^ (bytes.len() as u64));
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk"));
+        state = mix64(state ^ word);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        state = mix64(state ^ u64::from_ne_bytes(tail));
+    }
+    state
+}
+
+#[inline]
+fn hash_string_stops(strings: &[String]) -> u64 {
+    let mut h = mix64(stop_cache_seed() ^ (strings.len() as u64));
+    for s in strings {
+        h = hash_bytes_seeded(h, s.as_bytes());
+    }
+    h
+}
+
+#[inline]
+fn hash_token_stops(sequences: &[Vec<u32>]) -> u64 {
+    let mut h = mix64(stop_cache_seed() ^ 0x517C_C1B7_2722_0A95u64 ^ (sequences.len() as u64));
+    for seq in sequences {
+        h = mix64(h ^ (seq.len() as u64));
+        let mut chunks = seq.chunks_exact(2);
+        for pair in &mut chunks {
+            let word = (u64::from(pair[0])) | (u64::from(pair[1]) << 32);
+            h = mix64(h ^ word);
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            h = mix64(h ^ (u64::from(last) | (1u64 << 63)));
+        }
+    }
+    h
+}
+
+/// Identity hasher for pre-mixed, per-process randomly seeded `u64` digests.
+/// Private to `SharedAcCache` buckets where every key is already `mix64`-finalized.
+#[derive(Default)]
+struct PreHashedU64Hasher(u64);
+
+impl Hasher for PreHashedU64Hasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = mix64(self.0 ^ u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PreHashedU64BuildHasher;
+
+impl BuildHasher for PreHashedU64BuildHasher {
+    type Hasher = PreHashedU64Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> PreHashedU64Hasher {
+        PreHashedU64Hasher(0)
+    }
+}
+
+enum AcBucket {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl AcBucket {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(s) => std::slice::from_ref(s),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    fn push(&mut self, slot: u32) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, slot]),
+            Self::Many(v) => v.push(slot),
+        }
+    }
+
+    /// Removes `slot`; returns `true` if the bucket is now empty.
+    fn remove(&mut self, slot: u32) -> bool {
+        match self {
+            Self::One(first) => *first == slot,
+            Self::Many(v) => {
+                if let Some(pos) = v.iter().position(|&s| s == slot) {
+                    v.swap_remove(pos);
+                }
+                if v.len() == 1 {
+                    *self = Self::One(v[0]);
+                    false
+                } else {
+                    v.is_empty()
+                }
+            }
+        }
+    }
+}
+
+struct AcCacheSlot<K, V> {
+    hash: u64,
+    key: K,
+    val: Arc<V>,
+    bytes: usize,
+    prev: u32,
+    next: u32,
+}
+
+/// Bounded O(1) slot-arena + intrusive doubly-linked LRU cache for immutable
+/// stop automata. Keys are indexed by a per-process seeded 64-bit hash and
+/// verified by exact slice equality so lookups perform zero heap allocations.
+struct SharedAcCache<K, V> {
+    slots: Vec<Option<AcCacheSlot<K, V>>>,
+    free: Vec<u32>,
+    buckets: HashMap<u64, AcBucket, PreHashedU64BuildHasher>,
+    head: u32,
+    tail: u32,
+    len: usize,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<K, V> SharedAcCache<K, V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        assert!(max_entries > 0, "SharedAcCache capacity must be non-zero");
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            buckets: HashMap::with_hasher(PreHashedU64BuildHasher),
+            head: AC_NONE_SLOT,
+            tail: AC_NONE_SLOT,
+            len: 0,
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    #[inline]
+    fn unlink(&mut self, slot: u32) {
+        let (prev, next) = {
+            let s = self.slots[slot as usize].as_ref().expect("live ac slot");
+            (s.prev, s.next)
+        };
+        if prev != AC_NONE_SLOT {
+            self.slots[prev as usize].as_mut().expect("prev ac slot").next = next;
+        } else {
+            self.head = next;
+        }
+        if next != AC_NONE_SLOT {
+            self.slots[next as usize].as_mut().expect("next ac slot").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let s = self.slots[slot as usize].as_mut().expect("live ac slot");
+        s.prev = AC_NONE_SLOT;
+        s.next = AC_NONE_SLOT;
+    }
+
+    #[inline]
+    fn push_front(&mut self, slot: u32) {
+        let old_head = self.head;
+        {
+            let s = self.slots[slot as usize].as_mut().expect("live ac slot");
+            s.prev = AC_NONE_SLOT;
+            s.next = old_head;
+        }
+        if old_head != AC_NONE_SLOT {
+            self.slots[old_head as usize].as_mut().expect("head ac slot").prev = slot;
+        } else {
+            self.tail = slot;
+        }
+        self.head = slot;
+    }
+
+    fn find_slot<Q>(&self, hash: u64, eq: impl Fn(&K) -> bool, _q: &Q) -> Option<u32> {
+        let bucket = self.buckets.get(&hash)?;
+        for &slot in bucket.as_slice() {
+            if let Some(entry) = self.slots[slot as usize].as_ref()
+                && eq(&entry.key)
+            {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn get<Q>(&mut self, hash: u64, eq: impl Fn(&K) -> bool, q: &Q) -> Option<Arc<V>> {
+        let slot = self.find_slot(hash, eq, q)?;
+        if self.head != slot {
+            self.unlink(slot);
+            self.push_front(slot);
+        }
+        Some(Arc::clone(
+            &self.slots[slot as usize].as_ref().expect("live ac slot").val,
+        ))
+    }
+
+    fn evict_tail(&mut self) -> Option<Arc<V>> {
+        let slot = self.tail;
+        if slot == AC_NONE_SLOT {
+            return None;
+        }
+        self.unlink(slot);
+        let removed = self.slots[slot as usize].take().expect("tail ac slot");
+        if let std::collections::hash_map::Entry::Occupied(mut occ) =
+            self.buckets.entry(removed.hash)
+        {
+            if occ.get_mut().remove(slot) {
+                occ.remove();
+            }
+        }
+        self.len -= 1;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        self.free.push(slot);
+        Some(removed.val)
+    }
+
+    /// Inserts `(hash, key, val, bytes)` or returns an existing deduplicated `Arc<V>`
+    /// if a concurrent builder already populated the same key. Returns `(canonical_val, evicted)`
+    /// so the caller can drop evicted automata outside the mutex.
+    fn insert_or_dedup<Q>(
+        &mut self,
+        hash: u64,
+        key: K,
+        val: Arc<V>,
+        bytes: usize,
+        eq: impl Fn(&K) -> bool,
+        q: &Q,
+    ) -> (Arc<V>, Vec<Arc<V>>) {
+        if let Some(existing) = self.get(hash, eq, q) {
+            return (existing, Vec::new());
+        }
+        if bytes > self.max_bytes {
+            return (val, Vec::new());
+        }
+        let mut evicted = Vec::new();
+        while self.len > 0
+            && (self.len >= self.max_entries || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            if let Some(v) = self.evict_tail() {
+                evicted.push(v);
+            } else {
+                break;
+            }
+        }
+        let slot = if let Some(reuse) = self.free.pop() {
+            reuse
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(None);
+            idx
+        };
+        let canonical = Arc::clone(&val);
+        self.slots[slot as usize] = Some(AcCacheSlot {
+            hash,
+            key,
+            val,
+            bytes,
+            prev: AC_NONE_SLOT,
+            next: AC_NONE_SLOT,
+        });
+        self.push_front(slot);
+        match self.buckets.entry(hash) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => occ.get_mut().push(slot),
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert(AcBucket::One(slot));
+            }
+        }
+        self.len += 1;
+        self.total_bytes += bytes;
+        (canonical, evicted)
+    }
+}
+
+type StringAcKey = Box<[Box<str>]>;
+type TokenAcKey = Box<[Box<[u32]>]>;
+
+fn string_ac_cache() -> &'static Mutex<SharedAcCache<StringAcKey, StringAc>> {
+    static CACHE: OnceLock<Mutex<SharedAcCache<StringAcKey, StringAc>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(SharedAcCache::new(
+            STOP_AC_CACHE_CAP,
+            STRING_AC_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
+fn token_ac_cache() -> &'static Mutex<SharedAcCache<TokenAcKey, TokenAc>> {
+    static CACHE: OnceLock<Mutex<SharedAcCache<TokenAcKey, TokenAc>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(SharedAcCache::new(
+            STOP_AC_CACHE_CAP,
+            TOKEN_AC_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
+#[inline]
+fn string_key_matches(key: &StringAcKey, query: &[String]) -> bool {
+    key.len() == query.len()
+        && key
+            .iter()
+            .zip(query.iter())
+            .all(|(cached, req)| cached.as_ref() == req.as_str())
+}
+
+#[inline]
+fn token_key_matches(key: &TokenAcKey, query: &[Vec<u32>]) -> bool {
+    key.len() == query.len()
+        && key
+            .iter()
+            .zip(query.iter())
+            .all(|(cached, req)| cached.as_ref() == req.as_slice())
+}
+
+fn get_or_build_string_ac(strings: &[String]) -> Arc<StringAc> {
+    let hash = hash_string_stops(strings);
+    {
+        let mut cache = string_ac_cache()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(hit) = cache.get(hash, |k| string_key_matches(k, strings), &strings) {
+            return hit;
+        }
+    }
+    // Build outside the mutex so concurrent cold misses never serialize.
+    let built = Arc::new(StringAc::build(strings));
+    let key: StringAcKey = strings.iter().map(|s| s.as_str().into()).collect();
+    let key_bytes: usize = key.iter().map(|s| s.len() + std::mem::size_of::<Box<str>>()).sum();
+    let bytes = built.approx_bytes() + key_bytes;
+    let (canonical, evicted) = {
+        let mut cache = string_ac_cache()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache.insert_or_dedup(hash, key, built, bytes, |k| string_key_matches(k, strings), &strings)
+    };
+    drop(evicted);
+    canonical
+}
+
+fn get_or_build_token_ac(sequences: &[Vec<u32>]) -> Arc<TokenAc> {
+    let hash = hash_token_stops(sequences);
+    {
+        let mut cache = token_ac_cache()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(hit) = cache.get(hash, |k| token_key_matches(k, sequences), &sequences) {
+            return hit;
+        }
+    }
+    let built = Arc::new(TokenAc::build(sequences));
+    let key: TokenAcKey = sequences.iter().map(|s| s.as_slice().into()).collect();
+    let key_bytes: usize = key
+        .iter()
+        .map(|s| s.len() * std::mem::size_of::<u32>() + std::mem::size_of::<Box<[u32]>>())
+        .sum();
+    let bytes = built.approx_bytes() + key_bytes;
+    let (canonical, evicted) = {
+        let mut cache = token_ac_cache()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        cache.insert_or_dedup(
+            hash,
+            key,
+            built,
+            bytes,
+            |k| token_key_matches(k, sequences),
+            &sequences,
+        )
+    };
+    drop(evicted);
+    canonical
+}
 
 /// Compact Aho-Corasick automaton over `u32` token sequences (`<= 16` sequences,
 /// `<= 64` tokens each -> `<= 1,025` states).
@@ -166,6 +589,13 @@ impl TokenAc {
     }
 
     #[inline]
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.nodes.capacity() * std::mem::size_of::<TokenAcNode>()
+            + self.edges.capacity() * std::mem::size_of::<(u32, u16)>()
+    }
+
+    #[inline]
     fn find_edge(&self, state: usize, token: u32) -> Option<u16> {
         let node = &self.nodes[state];
         let start = node.edge_start as usize;
@@ -199,8 +629,9 @@ pub(super) struct TokenStops {
     /// First token ID of every multi-token stop sequence (`seq.len() >= 2`) so unbuffered
     /// non-prefix tokens bypass `held` push/drain and automaton transitions.
     multi_starts: Vec<u32>,
-    /// Compact Aho-Corasick automaton built only when multi-token stop sequences exist.
-    ac: Option<TokenAc>,
+    /// Compact Aho-Corasick automaton built only when multi-token stop sequences exist,
+    /// shared via a bounded process-wide LRU cache across concurrent requests.
+    ac: Option<Arc<TokenAc>>,
     state: u16,
     held: Vec<u32>,
 }
@@ -236,7 +667,7 @@ impl TokenStops {
         let ac = if multi_starts.is_empty() {
             None
         } else {
-            Some(TokenAc::build(&sequences))
+            Some(get_or_build_token_ac(&sequences))
         };
         let held_cap = if multi_starts.is_empty() { 0 } else { 64 };
         Ok(Self {
@@ -685,6 +1116,13 @@ impl StringAc {
     }
 
     #[inline]
+    fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.nodes.capacity() * std::mem::size_of::<StringAcNode>()
+            + self.extra_edges.capacity() * std::mem::size_of::<(u8, u16)>()
+    }
+
+    #[inline]
     fn root_step(&self, byte: u8) -> u16 {
         let count = self.start_count as usize;
         for i in 0..count {
@@ -723,7 +1161,7 @@ impl StringAc {
 
 struct StringStops {
     strings: Vec<String>,
-    ac: Option<StringAc>,
+    ac: Option<Arc<StringAc>>,
     state: u16,
     /// Exact number of trailing bytes currently withheld across `push_len` / `push` calls.
     held_len: usize,
@@ -738,7 +1176,7 @@ impl StringStops {
         let ac = if strings.is_empty() {
             None
         } else {
-            Some(StringAc::build(&strings))
+            Some(get_or_build_string_ac(&strings))
         };
         Ok(Self {
             strings,
@@ -766,6 +1204,10 @@ impl StringStops {
 
         let bytes = text.as_bytes();
         let old_held_len = self.held_len;
+        assert!(
+            out.is_none() || self.held.len() == old_held_len,
+            "StringStops::push cannot be mixed with push_len while trailing bytes are withheld"
+        );
         let mut state = self.state;
         let mut pos = 0usize;
 
@@ -2233,5 +2675,188 @@ pub(super) mod string_tests {
             leg_long_ns / opt_long_ns,
             leg_tok_ns / opt_tok_ns,
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be mixed with push_len")]
+    fn string_stops_mixing_push_len_and_push_while_withheld_asserts_invariant() {
+        let mut s = StringStops::new(vec!["ABXY".to_owned(), "BC".to_owned()]).unwrap();
+        assert_eq!(s.push_len("AB"), (0, false));
+        let _ = s.push("C");
+    }
+
+    #[test]
+    fn shared_ac_cache_deduplicates_c1024_stops_and_enforces_lru_and_byte_bounds() {
+        // 1,024 concurrent-style requests sharing max-budget 4,096-byte stop strings
+        // must all share a single Arc<StringAc> allocation (~56 KiB total, not ~57 MiB).
+        let shared_long = vec![
+            format!("\n{}", "a".repeat(1023)),
+            format!("`{}", "b".repeat(1023)),
+            format!("<{}", "c".repeat(1023)),
+            format!("|{}", "d".repeat(1023)),
+        ];
+        let first = StringStops::new(shared_long.clone()).unwrap();
+        let first_ac = first.ac.as_ref().expect("StringAc built");
+        let per_ac_bytes = first_ac.approx_bytes();
+        assert!(
+            per_ac_bytes < 96 * 1024,
+            "single 4 KiB StringAc should stay compact (~56 KiB), got {per_ac_bytes}"
+        );
+        for _ in 0..1024usize {
+            let s = StringStops::new(shared_long.clone()).unwrap();
+            assert!(
+                Arc::ptr_eq(first_ac, s.ac.as_ref().unwrap()),
+                "shared stop lists must reuse the same Arc<StringAc>"
+            );
+        }
+
+        // Distinct partitions of the same concatenated bytes must never alias.
+        let split_a = StringStops::new(vec!["ab".to_owned(), "c".to_owned()]).unwrap();
+        let split_b = StringStops::new(vec!["a".to_owned(), "bc".to_owned()]).unwrap();
+        assert!(!Arc::ptr_eq(
+            split_a.ac.as_ref().unwrap(),
+            split_b.ac.as_ref().unwrap()
+        ));
+
+        // TokenStops multi-token sequences share a single Arc<TokenAc> too.
+        let seqs = vec![vec![10u32, 20, 30], vec![40, 50, 60]];
+        let t0 = TokenStops::new(seqs.clone(), 128).unwrap();
+        let t1 = TokenStops::new(seqs, 128).unwrap();
+        assert!(Arc::ptr_eq(
+            t0.ac.as_ref().unwrap(),
+            t1.ac.as_ref().unwrap()
+        ));
+
+        // Isolated SharedAcCache LRU eviction + byte-cap + hash-collision verification.
+        let mut cache: SharedAcCache<StringAcKey, StringAc> =
+            SharedAcCache::new(4, 1024 * 1024);
+        let mk = |tag: &str| {
+            let v = vec![format!("stop_{tag}")];
+            let ac = Arc::new(StringAc::build(&v));
+            let key: StringAcKey = v.iter().map(|s| s.as_str().into()).collect();
+            (v, key, ac)
+        };
+        let (v0, k0, ac0) = mk("0");
+        let (v1, k1, ac1) = mk("1");
+        let (v2, k2, ac2) = mk("2");
+        let (v3, k3, ac3) = mk("3");
+        let (v4, k4, ac4) = mk("4");
+
+        // Force hash collision between v0 and v1 in the same bucket.
+        let (c0, ev) = cache.insert_or_dedup(77, k0, Arc::clone(&ac0), 100, |k| string_key_matches(k, &v0), &v0);
+        assert!(ev.is_empty() && Arc::ptr_eq(&c0, &ac0));
+        let (c1, ev) = cache.insert_or_dedup(77, k1, Arc::clone(&ac1), 100, |k| string_key_matches(k, &v1), &v1);
+        assert!(ev.is_empty() && Arc::ptr_eq(&c1, &ac1));
+        assert!(Arc::ptr_eq(&cache.get(77, |k| string_key_matches(k, &v0), &v0).unwrap(), &ac0));
+        assert!(Arc::ptr_eq(&cache.get(77, |k| string_key_matches(k, &v1), &v1).unwrap(), &ac1));
+
+        // Concurrent-insert dedup returns existing Arc instead of replacing.
+        let dup_k0: StringAcKey = v0.iter().map(|s| s.as_str().into()).collect();
+        let dup_ac0 = Arc::new(StringAc::build(&v0));
+        let (dedup, ev) = cache.insert_or_dedup(77, dup_k0, dup_ac0, 100, |k| string_key_matches(k, &v0), &v0);
+        assert!(ev.is_empty() && Arc::ptr_eq(&dedup, &ac0));
+
+        // Fill to capacity (4), touch v1 so v0 becomes LRU? Wait: dedup touched v0,
+        // so order is MRU [v0, v1] -> insert v2, v3 -> order [v3, v2, v0, v1].
+        let _ = cache.insert_or_dedup(2, k2, Arc::clone(&ac2), 100, |k| string_key_matches(k, &v2), &v2);
+        let _ = cache.insert_or_dedup(3, k3, Arc::clone(&ac3), 100, |k| string_key_matches(k, &v3), &v3);
+        // Inserting v4 must evict LRU tail v1.
+        let (_, ev) = cache.insert_or_dedup(4, k4, Arc::clone(&ac4), 100, |k| string_key_matches(k, &v4), &v4);
+        assert_eq!(ev.len(), 1);
+        assert!(Arc::ptr_eq(&ev[0], &ac1));
+        assert!(cache.get(77, |k| string_key_matches(k, &v1), &v1).is_none());
+        assert!(cache.get(77, |k| string_key_matches(k, &v0), &v0).is_some());
+        assert_eq!(cache.len, 4);
+        assert_eq!(cache.total_bytes, 400);
+    }
+
+    #[test]
+    fn shared_ac_cache_concurrent_cold_storm_deduplicates_onto_single_arc() {
+        use std::sync::Barrier;
+        let unique_stops = vec![
+            format!("storm_stop_a_{}", std::process::id()),
+            format!("storm_stop_b_{}", std::process::id()),
+        ];
+        let n_threads = 16usize;
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let handles: Vec<_> = (0..n_threads)
+            .map(|_| {
+                let stops = unique_stops.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    let s = StringStops::new(stops).unwrap();
+                    Arc::clone(s.ac.as_ref().unwrap())
+                })
+            })
+            .collect();
+        let arcs: Vec<Arc<StringAc>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for a in &arcs[1..] {
+            assert!(Arc::ptr_eq(&arcs[0], a));
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release A/B benchmark (--release -- --ignored --nocapture --test-threads=1)"]
+    fn bench_stops_setup_c1024_shared_cache_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let agent_stops = vec![
+            "<|EOT|>".to_owned(),
+            "\nUser:".to_owned(),
+            "```".to_owned(),
+            "<|endoftext|>".to_owned(),
+        ];
+        let long_stops = vec![
+            format!("\n{}", "a".repeat(1023)),
+            format!("`{}", "b".repeat(1023)),
+            format!("<{}", "c".repeat(1023)),
+            format!("|{}", "d".repeat(1023)),
+        ];
+        let token_seqs: Vec<Vec<u32>> = (0..16u32)
+            .map(|s| {
+                let mut v = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150];
+                v.push(200 + s);
+                v
+            })
+            .collect();
+
+        // Warm once for shared steady-state C1024 request creation.
+        let _ = StringStops::new(agent_stops.clone()).unwrap();
+        let _ = StringStops::new(long_stops.clone()).unwrap();
+        let _ = TokenStops::new(token_seqs.clone(), 129_280).unwrap();
+
+        let mut checksum: u64 = 0;
+
+        let n_agent = 100_000usize;
+        let t0 = Instant::now();
+        for _ in 0..n_agent {
+            let s = StringStops::new(agent_stops.clone()).unwrap();
+            checksum = checksum.wrapping_add(s.strings.len() as u64);
+        }
+        let agent_setup_ns = t0.elapsed().as_nanos() as f64 / n_agent as f64;
+
+        let n_long = 10_000usize;
+        let t1 = Instant::now();
+        for _ in 0..n_long {
+            let s = StringStops::new(long_stops.clone()).unwrap();
+            checksum = checksum.wrapping_add(s.strings.len() as u64);
+        }
+        let long_setup_ns = t1.elapsed().as_nanos() as f64 / n_long as f64;
+
+        let n_tok = 20_000usize;
+        let t2 = Instant::now();
+        for _ in 0..n_tok {
+            let t = TokenStops::new(token_seqs.clone(), 129_280).unwrap();
+            checksum = checksum.wrapping_add(t.multi_starts.len() as u64);
+        }
+        let tok_setup_ns = t2.elapsed().as_nanos() as f64 / n_tok as f64;
+
+        println!(
+            "BENCH_STOPS_SETUP checksum={checksum} agent4_new_ns={agent_setup_ns:.2} \
+             long4x1k_new_ns={long_setup_ns:.2} token16x16_new_ns={tok_setup_ns:.2}"
+        );
+        black_box(checksum);
     }
 }
