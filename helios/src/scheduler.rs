@@ -762,7 +762,7 @@ impl AdmissionPlan {
         self.lookup.checkpoint.is_some()
     }
     /// Cached GPU prefix lookup captured for this admission plan.
-    #[cfg(all(feature = "server", test, debug_assertions))]
+    #[cfg(all(feature = "server", test))]
     pub(crate) fn lookup(&self) -> &Lookup {
         &self.lookup
     }
@@ -2570,16 +2570,37 @@ impl RequestScheduler {
         spec: &RequestSpec,
         core_parameters: &crate::model::CoreParameters,
     ) -> Result<AdmissionPlan> {
+        self.plan_admission_slices(
+            &spec.prompt,
+            &spec.message_boundaries,
+            &spec.conditioning,
+            spec.max_new_tokens,
+            spec.prompt_logprobs,
+            core_parameters,
+        )
+    }
+
+    /// Borrowed-slice variant of [`Self::plan_admission_with_core_parameters`] so
+    /// runtime admission scans and refresh fallbacks avoid cloning prompt tokens,
+    /// message boundaries, and conditioning slices.
+    pub(crate) fn plan_admission_slices(
+        &self,
+        prompt: &[u32],
+        message_boundaries: &[usize],
+        conditioning: &[ConditioningEvent],
+        max_new_tokens: u32,
+        prompt_logprobs: bool,
+        core_parameters: &crate::model::CoreParameters,
+    ) -> Result<AdmissionPlan> {
         let parameters = &self.capabilities.core_parameters;
-        if spec.prompt.is_empty()
-            || spec.message_boundaries.first() == Some(&0)
-            || spec.message_boundaries.last().is_some_and(|n| *n > spec.prompt.len())
-            || spec.message_boundaries.windows(2).any(|pair| pair[0] >= pair[1])
-            || (spec.max_new_tokens == 0 && !spec.prompt_logprobs)
-            || spec
-                .prompt
+        if prompt.is_empty()
+            || message_boundaries.first() == Some(&0)
+            || message_boundaries.last().is_some_and(|n| *n > prompt.len())
+            || message_boundaries.windows(2).any(|pair| pair[0] >= pair[1])
+            || (max_new_tokens == 0 && !prompt_logprobs)
+            || prompt
                 .len()
-                .checked_add(spec.max_new_tokens as usize)
+                .checked_add(max_new_tokens as usize)
                 .is_none_or(|count| count > self.limits.max_sequence_tokens)
             || crate::model::contract::validate_resolved_core_parameters(
                 parameters,
@@ -2593,6 +2614,12 @@ impl RequestScheduler {
             ));
         }
         self.free_slot()?;
+        if prompt_logprobs && self.scored_prefill_catalog.is_empty() {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Invalid,
+                "prompt logprobs are not available in this model core",
+            ));
+        }
         let parameter_values = parameters.iter().map(|parameter| {
             (
                 parameter.name.as_str(),
@@ -2600,19 +2627,23 @@ impl RequestScheduler {
             )
         });
         let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
-        history.append(&spec.prompt, &spec.conditioning)?;
-        if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
-            return Err(crate::Error::admission(crate::AdmissionError::Invalid,
-                "prompt logprobs are not available in this model core"));
-        }
-        let lookup = if spec.prompt_logprobs {
+        history.append(prompt, conditioning)?;
+        let lookup = if prompt_logprobs {
             Lookup::default()
-        } else { self.cache.lookup(&history)? };
+        } else {
+            self.cache.lookup(&history)?
+        };
         Ok(AdmissionPlan {
             history,
             lookup,
             core_parameters: core_parameters.clone(),
         })
+    }
+
+    /// Whether this model core carries a scored prefill catalog for `prompt_logprobs`.
+    #[cfg(feature = "server")]
+    pub(crate) fn has_scored_prefill_catalog(&self) -> bool {
+        !self.scored_prefill_catalog.is_empty()
     }
 
     /// Recheck GPU residency in place without cloning the queued history or core parameters.
