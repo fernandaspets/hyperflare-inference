@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#![cfg(feature = "server")]
+
 use super::tests::{scheduler, spec};
 use super::*;
 
