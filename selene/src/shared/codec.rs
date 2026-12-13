@@ -64,21 +64,23 @@ pub(crate) fn crc32_par(bytes: &[u8], pool: Option<&rayon::ThreadPool>) -> u32 {
     else {
         return crc32(bytes);
     };
-    let parts: Vec<crc32fast::Hasher> = pool.install(|| {
+    let chunk_len = bytes
+        .len()
+        .div_ceil(pool.current_num_threads())
+        .clamp(256 << 10, PAR_CRC_CHUNK);
+    pool.install(|| {
         bytes
-            .par_chunks(PAR_CRC_CHUNK)
-            .map(|chunk| {
-                let mut h = crc32fast::Hasher::new();
+            .par_chunks(chunk_len)
+            .fold(crc32fast::Hasher::new, |mut h, chunk| {
                 h.update(chunk);
                 h
             })
-            .collect()
-    });
-    let mut combined = crc32fast::Hasher::new();
-    for part in parts {
-        combined.combine(&part);
-    }
-    combined.finalize()
+            .reduce(crc32fast::Hasher::new, |mut a, b| {
+                a.combine(&b);
+                a
+            })
+    })
+    .finalize()
 }
 
 pub(crate) fn crc32_chunks_par(chunks: &[&[u8]], pool: Option<&rayon::ThreadPool>) -> u32 {
@@ -89,21 +91,19 @@ pub(crate) fn crc32_chunks_par(chunks: &[&[u8]], pool: Option<&rayon::ThreadPool
     let Some(pool) = pool.filter(|p| p.current_num_threads() > 1 && total >= PAR_CRC_MIN) else {
         return crc32_chunks(chunks);
     };
-    let parts: Vec<crc32fast::Hasher> = pool.install(|| {
+    pool.install(|| {
         chunks
             .par_iter()
-            .map(|chunk| {
-                let mut h = crc32fast::Hasher::new();
+            .fold(crc32fast::Hasher::new, |mut h, chunk| {
                 h.update(chunk);
                 h
             })
-            .collect()
-    });
-    let mut combined = crc32fast::Hasher::new();
-    for part in parts {
-        combined.combine(&part);
-    }
-    combined.finalize()
+            .reduce(crc32fast::Hasher::new, |mut a, b| {
+                a.combine(&b);
+                a
+            })
+    })
+    .finalize()
 }
 
 // Public Zstandard parameters tuned for 16 KiB per-block Huffman adaptation and L1-resident hashing.
@@ -717,13 +717,14 @@ impl Plan {
         source: &[u8],
         out: &mut [u8],
         pool: Option<&rayon::ThreadPool>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, u32, u32)> {
         if source.len() != self.original_bytes {
             return Err(invalid("codec input size mismatch"));
         }
         if out.len() < self.max_packet() {
             return Err(invalid("codec packet buffer too small"));
         }
+        let metadata = self.metadata();
         for (chunk, word) in out[..HEADER].chunks_exact_mut(4).zip([
             MAGIC,
             VERSION,
@@ -732,47 +733,80 @@ impl Plan {
         ]) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
-        let (directory, payload) = out.split_at_mut(self.metadata());
+        let (directory, payload) = out.split_at_mut(metadata);
         let entries = &mut directory[HEADER..];
-        let payload_base = payload.as_mut_ptr() as usize;
-        let run_one = |(frame, entry): (&Frame, &mut [u8])| -> Result<()> {
-            // Frames partition 0..original_bytes in ascending offset order, so each frame
-            // owns the disjoint slice [frame.offset .. frame.offset + frame.raw_bytes].
-            let slot = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (payload_base + frame.offset) as *mut u8,
-                    frame.raw_bytes,
-                )
-            };
-            let word = with_worker(|state| encode_frame(state, frame, source, slot))?;
-            entry.copy_from_slice(&word.to_le_bytes());
-            Ok(())
-        };
-        if let Some(pool) =
+        let (pos, orig_hasher, payload_hasher) = if let Some(pool) =
             pool.filter(|p| p.current_num_threads() > 1 && self.frames.len() > 1)
         {
-            pool.install(|| {
+            // Frames partition 0..original_bytes contiguously in ascending offset order, so
+            // `split_at_mut` hands each Rayon task its exact disjoint output slot safely.
+            let mut slots: Vec<&mut [u8]> = Vec::with_capacity(self.frames.len());
+            let mut rest = &mut payload[..self.original_bytes];
+            for frame in &self.frames {
+                let (slot, tail) = rest.split_at_mut(frame.raw_bytes);
+                slots.push(slot);
+                rest = tail;
+            }
+            let (orig_h, payload_h) = pool.install(|| {
                 self.frames
                     .par_iter()
                     .zip(entries.par_chunks_exact_mut(ENTRY))
-                    .try_for_each(run_one)
+                    .zip(slots.into_par_iter())
+                    .try_fold(
+                        || (crc32fast::Hasher::new(), crc32fast::Hasher::new()),
+                        |(mut orig_h, mut payload_h), ((frame, entry), slot)| -> Result<_> {
+                            let word = with_worker(|state| encode_frame(state, frame, source, slot))?;
+                            entry.copy_from_slice(&word.to_le_bytes());
+                            let len = (word & !RAW_FLAG) as usize;
+                            orig_h.update(&source[frame.offset..frame.offset + frame.raw_bytes]);
+                            payload_h.update(&slot[..len]);
+                            Ok((orig_h, payload_h))
+                        },
+                    )
+                    .try_reduce(
+                        || (crc32fast::Hasher::new(), crc32fast::Hasher::new()),
+                        |(mut oa, mut pa), (ob, pb)| {
+                            oa.combine(&ob);
+                            pa.combine(&pb);
+                            Ok((oa, pa))
+                        },
+                    )
             })?;
-        } else {
-            self.frames
-                .iter()
-                .zip(entries.chunks_exact_mut(ENTRY))
-                .try_for_each(run_one)?;
-        }
-        let mut pos = 0usize;
-        for (frame, entry) in self.frames.iter().zip(entries.chunks_exact(ENTRY)) {
-            let word = u32::from_le_bytes(entry.try_into().unwrap());
-            let len = (word & !RAW_FLAG) as usize;
-            if frame.offset != pos {
-                payload.copy_within(frame.offset..frame.offset + len, pos);
+            let mut pos = 0usize;
+            for (frame, entry) in self.frames.iter().zip(entries.chunks_exact(ENTRY)) {
+                let word = u32::from_le_bytes(entry.try_into().unwrap());
+                let len = (word & !RAW_FLAG) as usize;
+                if frame.offset != pos {
+                    payload.copy_within(frame.offset..frame.offset + len, pos);
+                }
+                pos += len;
             }
-            pos += len;
-        }
-        Ok(self.metadata() + pos)
+            (pos, orig_h, payload_h)
+        } else {
+            // Single-threaded fast path: each encoded frame is <= `frame.raw_bytes`, so
+            // `pos <= frame.offset` holds inductively and frames can be written directly into
+            // their final compacted offset without a post-encode `copy_within` pass.
+            let mut pos = 0usize;
+            let mut orig_h = crc32fast::Hasher::new();
+            let mut payload_h = crc32fast::Hasher::new();
+            with_worker(|state| -> Result<()> {
+                for (frame, entry) in self.frames.iter().zip(entries.chunks_exact_mut(ENTRY)) {
+                    let slot = &mut payload[pos..pos + frame.raw_bytes];
+                    let word = encode_frame(state, frame, source, slot)?;
+                    entry.copy_from_slice(&word.to_le_bytes());
+                    let len = (word & !RAW_FLAG) as usize;
+                    orig_h.update(&source[frame.offset..frame.offset + frame.raw_bytes]);
+                    payload_h.update(&slot[..len]);
+                    pos += len;
+                }
+                Ok(())
+            })?;
+            (pos, orig_h, payload_h)
+        };
+        let mut stored_h = crc32fast::Hasher::new();
+        stored_h.update(directory);
+        stored_h.combine(&payload_hasher);
+        Ok((metadata + pos, orig_hasher.finalize(), stored_h.finalize()))
     }
 
     fn decode_chunks(
@@ -780,35 +814,54 @@ impl Plan {
         chunks: &[&[u8]],
         dst: &mut [u8],
         pool: Option<&rayon::ThreadPool>,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         if dst.len() != self.original_bytes {
             return Err(invalid("codec destination size mismatch"));
         }
         let input = Source::new(chunks)?;
-        let ranges = self.entries(&input.range(0..self.metadata())?, input.len)?;
-        let dst_base = dst.as_mut_ptr() as usize;
-        let run_one = |(frame, (is_raw, range)): (&Frame, (bool, std::ops::Range<usize>))| -> Result<()> {
-            let bytes = input.range(range)?;
-            // Frames partition 0..original_bytes into disjoint destination slices.
-            let target = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (dst_base + frame.offset) as *mut u8,
-                    frame.raw_bytes,
-                )
-            };
-            with_worker(|state| decode_frame(state, frame, is_raw, &bytes, target))
-        };
+        let ranges = self.entries(&input.range(0..self.metadata())?, input.len())?;
         if let Some(pool) =
             pool.filter(|p| p.current_num_threads() > 1 && self.frames.len() > 1)
         {
-            pool.install(|| {
+            let mut targets: Vec<&mut [u8]> = Vec::with_capacity(self.frames.len());
+            let mut rest = &mut *dst;
+            for frame in &self.frames {
+                let (target, tail) = rest.split_at_mut(frame.raw_bytes);
+                targets.push(target);
+                rest = tail;
+            }
+            let orig_h = pool.install(|| {
                 self.frames
                     .par_iter()
-                    .zip(ranges)
-                    .try_for_each(run_one)
-            })
+                    .zip(ranges.par_iter())
+                    .zip(targets.into_par_iter())
+                    .try_fold(
+                        crc32fast::Hasher::new,
+                        |mut orig_h, ((frame, &(is_raw, ref range)), target)| -> Result<_> {
+                            let bytes = input.range(range.clone())?;
+                            with_worker(|state| decode_frame(state, frame, is_raw, &bytes, target))?;
+                            orig_h.update(target);
+                            Ok(orig_h)
+                        },
+                    )
+                    .try_reduce(crc32fast::Hasher::new, |mut a, b| {
+                        a.combine(&b);
+                        Ok(a)
+                    })
+            })?;
+            Ok(orig_h.finalize())
         } else {
-            self.frames.iter().zip(ranges).try_for_each(run_one)
+            let mut orig_h = crc32fast::Hasher::new();
+            with_worker(|state| -> Result<()> {
+                for (frame, (is_raw, range)) in self.frames.iter().zip(ranges) {
+                    let bytes = input.range(range)?;
+                    let target = &mut dst[frame.offset..frame.offset + frame.raw_bytes];
+                    decode_frame(state, frame, is_raw, &bytes, target)?;
+                    orig_h.update(target);
+                }
+                Ok(())
+            })?;
+            Ok(orig_h.finalize())
         }
     }
 
@@ -828,13 +881,13 @@ impl Plan {
         if out.len() < self.max_packet() {
             return Err(invalid("codec capture buffer too small"));
         }
-        let used = self.encode_in(source, out, pool)?;
+        let (used, original_crc, stored_crc) = self.encode_in(source, out, pool)?;
         unit.original_length = source.len() as u64;
         if used < source.len() {
             unit.representation = super::wire::packed_unit::Representation::Packet as i32;
             unit.profile = profile.to_vec();
-            unit.stored_crc = crc32_par(&out[..used], pool);
-            unit.original_crc = crc32_par(source, pool);
+            unit.stored_crc = stored_crc;
+            unit.original_crc = original_crc;
             unit.stored_length = used as u64;
             unit.raw_xxh3 = 0;
             Ok((unit, used))
@@ -862,55 +915,111 @@ impl Plan {
         if crc32_chunks_par(chunks, pool) != stored_crc {
             return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
         }
-        self.decode_chunks(chunks, dst, pool)?;
-        if crc32_par(dst, pool) != original_crc {
+        let decoded_crc = self.decode_chunks(chunks, dst, pool)?;
+        if decoded_crc != original_crc {
             return Err(Error::new(ErrorKind::InvalidData, Checksum::Original));
         }
         Ok(())
     }
 }
 
-struct Source<'a> {
-    chunks: &'a [&'a [u8]],
-    ends: Vec<usize>,
-    len: usize,
+const SOURCE_INLINE_CHUNKS: usize = 16;
+
+enum Source<'a> {
+    Single(&'a [u8]),
+    Multi {
+        chunks: &'a [&'a [u8]],
+        ends_inline: [usize; SOURCE_INLINE_CHUNKS],
+        ends_heap: Vec<usize>,
+        len: usize,
+    },
 }
 
 impl<'a> Source<'a> {
     fn new(chunks: &'a [&'a [u8]]) -> Result<Self> {
+        if chunks.len() == 1 {
+            return Ok(Self::Single(chunks[0]));
+        }
         let mut len = 0usize;
-        let ends = chunks
-            .iter()
-            .map(|s| {
+        if chunks.len() <= SOURCE_INLINE_CHUNKS {
+            let mut ends_inline = [0usize; SOURCE_INLINE_CHUNKS];
+            for (dst, s) in ends_inline.iter_mut().zip(chunks) {
                 len = len
                     .checked_add(s.len())
                     .ok_or_else(|| invalid("packet length overflow"))?;
-                Ok(len)
+                *dst = len;
+            }
+            Ok(Self::Multi {
+                chunks,
+                ends_inline,
+                ends_heap: Vec::new(),
+                len,
             })
-            .collect::<Result<_>>()?;
-        Ok(Self { chunks, ends, len })
+        } else {
+            let mut ends_heap = Vec::with_capacity(chunks.len());
+            for s in chunks {
+                len = len
+                    .checked_add(s.len())
+                    .ok_or_else(|| invalid("packet length overflow"))?;
+                ends_heap.push(len);
+            }
+            Ok(Self::Multi {
+                chunks,
+                ends_inline: [0; SOURCE_INLINE_CHUNKS],
+                ends_heap,
+                len,
+            })
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(s) => s.len(),
+            Self::Multi { len, .. } => *len,
+        }
     }
 
     fn range(&self, range: std::ops::Range<usize>) -> Result<std::borrow::Cow<'a, [u8]>> {
-        if range.end > self.len || range.is_empty() {
-            return Err(invalid("short codec packet"));
-        }
-        let i = self.ends.partition_point(|&end| end <= range.start);
-        let start = range.start - (self.ends[i] - self.chunks[i].len());
-        let first = &self.chunks[i][start..];
-        if first.len() >= range.len() {
-            return Ok((&first[..range.len()]).into());
-        }
-        let mut frame = Vec::with_capacity(range.len());
-        frame.extend_from_slice(first);
-        for chunk in &self.chunks[i + 1..] {
-            let n = chunk.len().min(range.len() - frame.len());
-            frame.extend_from_slice(&chunk[..n]);
-            if frame.len() == range.len() {
-                break;
+        match self {
+            Self::Single(s) => {
+                if range.end > s.len() || range.is_empty() {
+                    return Err(invalid("short codec packet"));
+                }
+                Ok(std::borrow::Cow::Borrowed(&s[range]))
+            }
+            Self::Multi {
+                chunks,
+                ends_inline,
+                ends_heap,
+                len,
+            } => {
+                if range.end > *len || range.is_empty() {
+                    return Err(invalid("short codec packet"));
+                }
+                let ends: &[usize] = if ends_heap.is_empty() {
+                    &ends_inline[..chunks.len()]
+                } else {
+                    ends_heap
+                };
+                let i = ends.partition_point(|&end| end <= range.start);
+                let start = range.start - (ends[i] - chunks[i].len());
+                let first = &chunks[i][start..];
+                if first.len() >= range.len() {
+                    return Ok(std::borrow::Cow::Borrowed(&first[..range.len()]));
+                }
+                let mut frame = Vec::with_capacity(range.len());
+                frame.extend_from_slice(first);
+                for chunk in &chunks[i + 1..] {
+                    let n = chunk.len().min(range.len() - frame.len());
+                    frame.extend_from_slice(&chunk[..n]);
+                    if frame.len() == range.len() {
+                        break;
+                    }
+                }
+                Ok(std::borrow::Cow::Owned(frame))
             }
         }
-        Ok(frame.into())
     }
 }
 
@@ -1315,6 +1424,424 @@ mod tests {
         assert!(
             plan.decode_checked(&[&pkt], &mut dst, crc32(&pkt), unit.original_crc, None)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn fused_crc_inplace_encode_and_zero_alloc_source_match_reference() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+
+        // 1. crc32_par / crc32_chunks_par parity across empty, boundary, >1 MiB, and multi-chunk spans.
+        for len in [0usize, 1, 19, 65_536, PAR_CRC_MIN - 1, PAR_CRC_MIN, PAR_CRC_MIN + 1, 3_287_040]
+        {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8)
+                .collect();
+            let expected = crc32(&data);
+            assert_eq!(crc32_par(&data, None), expected, "1t crc32_par len={len}");
+            assert_eq!(crc32_par(&data, Some(&pool)), expected, "4t crc32_par len={len}");
+            if len > 0 {
+                for n_chunks in [1usize, 2, 7, 16, 23] {
+                    let step = len.div_ceil(n_chunks).max(1);
+                    let spans: Vec<&[u8]> = data.chunks(step).collect();
+                    assert_eq!(crc32_chunks_par(&spans, None), expected);
+                    assert_eq!(crc32_chunks_par(&spans, Some(&pool)), expected);
+                }
+            }
+        }
+        assert_eq!(crc32_chunks_par(&[], Some(&pool)), crc32(&[]));
+
+        // 2. Source Single, inline Multi (<=16 chunks, incl. empty chunks), and heap Multi (>16 chunks).
+        let blob: Vec<u8> = (0..1024).map(|i| (i * 37 + 11) as u8).collect();
+        let single_chunks = [&blob[..]];
+        let single = Source::new(&single_chunks).unwrap();
+        assert!(matches!(single, Source::Single(_)));
+        assert_eq!(single.range(13..777).unwrap().as_ref(), &blob[13..777]);
+        assert!(single.range(0..0).is_err());
+        assert!(single.range(0..1025).is_err());
+
+        let mut with_empties: Vec<&[u8]> = vec![&[]];
+        with_empties.extend(blob.chunks(128));
+        with_empties.push(&[]);
+        assert!(with_empties.len() <= SOURCE_INLINE_CHUNKS);
+        let inline_src = Source::new(&with_empties).unwrap();
+        for (a, b) in [(0, 1), (0, 128), (127, 129), (100, 950), (0, 1024)] {
+            assert_eq!(inline_src.range(a..b).unwrap().as_ref(), &blob[a..b]);
+        }
+
+        let many: Vec<&[u8]> = blob.chunks(31).collect();
+        assert!(many.len() > SOURCE_INLINE_CHUNKS);
+        let heap_src = Source::new(&many).unwrap();
+        for (a, b) in [(0, 31), (30, 63), (17, 999), (0, 1024)] {
+            assert_eq!(heap_src.range(a..b).unwrap().as_ref(), &blob[a..b]);
+        }
+        assert!(Source::new(&[]).unwrap().range(0..1).is_err());
+
+        // 3. Bit-exact encode_capture / decode_checked parity between 1-thread (in-place) and
+        //    4-thread (parallel + compact), covering mixed fields, padding gaps, literal fallback,
+        //    multi-chunk decode, and Checksum::Stored vs Checksum::Original error precedence.
+        let lat_sz = Encoding::Latent576.page_spec().unwrap().block;
+        let idx_sz = Encoding::Index132.page_spec().unwrap().block;
+        let total_len = 8 + lat_sz + 12 + idx_sz + 4 + MATRIX_BYTES + 16;
+        let plan = Plan::new(
+            total_len,
+            &[
+                Field {
+                    offset: 8,
+                    length: lat_sz,
+                    encoding: Encoding::Latent576,
+                },
+                Field {
+                    offset: 8 + lat_sz + 12,
+                    length: idx_sz,
+                    encoding: Encoding::Index132,
+                },
+                Field {
+                    offset: 8 + lat_sz + 12 + idx_sz + 4,
+                    length: MATRIX_BYTES,
+                    encoding: Encoding::Float32Matrix128,
+                },
+            ],
+        )
+        .unwrap();
+
+        let compressible: Vec<u8> = (0..total_len)
+            .map(|i| (((i / 5) ^ (i / 29)) & 0x1f) as u8)
+            .collect();
+        let profile = [0x3cu8; 32];
+        let mut out_1t = vec![0xee; plan.max_packet()];
+        let mut out_4t = vec![0xdd; plan.max_packet()];
+        let (u1, n1) = plan
+            .encode_capture(Default::default(), &profile, &compressible, &mut out_1t, None)
+            .unwrap();
+        let (u4, n4) = plan
+            .encode_capture(
+                Default::default(),
+                &profile,
+                &compressible,
+                &mut out_4t,
+                Some(&pool),
+            )
+            .unwrap();
+        assert_eq!(
+            u1.representation,
+            super::super::wire::packed_unit::Representation::Packet as i32
+        );
+        assert_eq!(n1, n4);
+        assert_eq!(u1, u4);
+        assert_eq!(&out_1t[..n1], &out_4t[..n4]);
+        assert_eq!(u1.stored_crc, crc32(&out_1t[..n1]));
+        assert_eq!(u1.original_crc, crc32(&compressible));
+
+        // Decode with single-chunk, inline multi-chunk (<=16), and heap multi-chunk (>16).
+        let pkt = &out_1t[..n1];
+        for n_chunks in [1usize, 8, 25] {
+            let step = pkt.len().div_ceil(n_chunks);
+            let spans: Vec<&[u8]> = pkt.chunks(step).collect();
+            for p in [None, Some(&pool)] {
+                let mut dst = vec![0xa5; total_len];
+                plan.decode_checked(&spans, &mut dst, u1.stored_crc, u1.original_crc, p)
+                    .unwrap();
+                assert_eq!(dst, compressible);
+
+                // Wrong stored_crc must yield Checksum::Stored even if original_crc is also wrong.
+                let err_stored = plan
+                    .decode_checked(&spans, &mut dst, u1.stored_crc ^ 1, u1.original_crc ^ 1, p)
+                    .unwrap_err();
+                assert_eq!(
+                    err_stored.get_ref().and_then(|e| e.downcast_ref::<Checksum>()),
+                    Some(&Checksum::Stored)
+                );
+
+                // Matching stored_crc with wrong original_crc must yield Checksum::Original.
+                let err_orig = plan
+                    .decode_checked(&spans, &mut dst, u1.stored_crc, u1.original_crc ^ 1, p)
+                    .unwrap_err();
+                assert_eq!(
+                    err_orig.get_ref().and_then(|e| e.downcast_ref::<Checksum>()),
+                    Some(&Checksum::Original)
+                );
+            }
+        }
+
+        // Incompressible pseudo-random payload must fall back identically to Literal on 1t and 4t.
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let random: Vec<u8> = (0..131_072)
+            .map(|_| {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                (s.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
+            })
+            .collect();
+        let raw_plan = Plan::new(random.len(), &[]).unwrap();
+        let mut lit_1t = vec![0; raw_plan.max_packet()];
+        let mut lit_4t = vec![0; raw_plan.max_packet()];
+        let (lu1, ln1) = raw_plan
+            .encode_capture(Default::default(), &profile, &random, &mut lit_1t, None)
+            .unwrap();
+        let (lu4, ln4) = raw_plan
+            .encode_capture(Default::default(), &profile, &random, &mut lit_4t, Some(&pool))
+            .unwrap();
+        assert_eq!(
+            lu1.representation,
+            super::super::wire::packed_unit::Representation::Literal as i32
+        );
+        assert_eq!(lu1, lu4);
+        assert_eq!(ln1, random.len());
+        assert_eq!(ln1, ln4);
+        assert_eq!(&lit_1t[..ln1], random.as_slice());
+        assert_eq!(&lit_4t[..ln4], random.as_slice());
+        assert_eq!(lu1.raw_xxh3, super::super::record::checksum(&random));
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_codec_encode_capture_and_decode_checked() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Build a 40-layer DeepSeek-shaped KV page: 40 x (Latent576 73,728 B + Index132 8,448 B) = 3,287,040 B.
+        let lat_sz = Encoding::Latent576.page_spec().unwrap().block;
+        let idx_sz = Encoding::Index132.page_spec().unwrap().block;
+        let mut fields = Vec::with_capacity(80);
+        let mut off = 0usize;
+        for _ in 0..40 {
+            fields.push(Field {
+                offset: off,
+                length: lat_sz,
+                encoding: Encoding::Latent576,
+            });
+            off += lat_sz;
+            fields.push(Field {
+                offset: off,
+                length: idx_sz,
+                encoding: Encoding::Index132,
+            });
+            off += idx_sz;
+        }
+        let page_plan = Plan::new(off, &fields).unwrap();
+        let mut page_raw = vec![0u8; off];
+        let mut st = 0x1234_5678u64;
+        for (i, b) in page_raw.iter_mut().enumerate() {
+            // Structured low-entropy-per-lane KV pattern (~45-55% compression ratio).
+            if (i & 7) == 0 {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            }
+            let lane = i % 576;
+            *b = if lane >= 512 {
+                // Exponent scales cluster tightly around 124..131.
+                124u8.wrapping_add(((st >> ((i & 7) * 8)) as u8) & 7)
+            } else {
+                // Quantized FP8 values with realistic exponent/mantissa clustering.
+                let q = ((st >> ((i & 3) * 8)) as u8) & 0x1f;
+                0x38u8.wrapping_add(q ^ ((lane & 3) as u8))
+            };
+        }
+
+        // Build an 8 MiB Float32Matrix128 recurrent-state row (128 matrices).
+        let mat_len = MATRIX_BYTES * 128;
+        let mat_plan = Plan::new(
+            mat_len,
+            &[Field {
+                offset: 0,
+                length: mat_len,
+                encoding: Encoding::Float32Matrix128,
+            }],
+        )
+        .unwrap();
+        let mut mat_raw = vec![0u8; mat_len];
+        let mut ms = 0xdead_beef_cafe_1234u64;
+        for (m, chunk) in mat_raw.chunks_exact_mut(4).enumerate() {
+            ms = ms.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let exp = 120u32 + (((ms >> 56) as u32) & 7);
+            let mant = ((ms >> 32) as u32) & 0x0007_ffff;
+            let sign = ((m as u32) & 1) << 31;
+            let bits = sign | (exp << 23) | mant;
+            chunk.copy_from_slice(&bits.to_le_bytes());
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let profile = [0x5au8; 32];
+        let mut page_out = vec![0u8; page_plan.max_packet()];
+        let mut page_dst = vec![0u8; page_raw.len()];
+        let mut mat_out = vec![0u8; mat_plan.max_packet()];
+        let mut mat_dst = vec![0u8; mat_raw.len()];
+
+        // Warm up Zstd contexts & thread pool.
+        let (page_unit, page_used) = page_plan
+            .encode_capture(Default::default(), &profile, &page_raw, &mut page_out, Some(&pool))
+            .unwrap();
+        assert_eq!(
+            page_unit.representation,
+            super::super::wire::packed_unit::Representation::Packet as i32
+        );
+        page_plan
+            .decode_checked(
+                &[&page_out[..page_used]],
+                &mut page_dst,
+                page_unit.stored_crc,
+                page_unit.original_crc,
+                Some(&pool),
+            )
+            .unwrap();
+        assert_eq!(page_dst, page_raw);
+
+        let (mat_unit, mat_used) = mat_plan
+            .encode_capture(Default::default(), &profile, &mat_raw, &mut mat_out, Some(&pool))
+            .unwrap();
+        assert_eq!(
+            mat_unit.representation,
+            super::super::wire::packed_unit::Representation::Packet as i32
+        );
+        mat_plan
+            .decode_checked(
+                &[&mat_out[..mat_used]],
+                &mut mat_dst,
+                mat_unit.stored_crc,
+                mat_unit.original_crc,
+                Some(&pool),
+            )
+            .unwrap();
+        assert_eq!(mat_dst, mat_raw);
+
+        // 1. 1-thread encode_capture on 3.29 MiB 40-layer DeepSeek page (20 iters).
+        let iters_1t = 20usize;
+        let t0 = Instant::now();
+        let mut chk = 0u64;
+        for _ in 0..iters_1t {
+            let (u, used) = page_plan
+                .encode_capture(
+                    Default::default(),
+                    &profile,
+                    black_box(&page_raw),
+                    &mut page_out,
+                    None,
+                )
+                .unwrap();
+            chk ^= (u.stored_crc as u64) | ((u.original_crc as u64) << 32) ^ (used as u64);
+        }
+        let enc_1t_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        // 2. 1-thread decode_checked (contiguous single-chunk) on 3.29 MiB page (40 iters).
+        let page_pkt = page_out[..page_used].to_vec();
+        let iters_dec_1t = 40usize;
+        let t0 = Instant::now();
+        for _ in 0..iters_dec_1t {
+            page_plan
+                .decode_checked(
+                    black_box(&[&page_pkt[..]]),
+                    &mut page_dst,
+                    page_unit.stored_crc,
+                    page_unit.original_crc,
+                    None,
+                )
+                .unwrap();
+            chk ^= u64::from(page_dst[0]) ^ (u64::from(page_dst[page_dst.len() - 1]) << 8);
+        }
+        let dec_1t_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        // 3. 4-thread encode_capture on 3.29 MiB 40-layer DeepSeek page (40 iters).
+        let iters_4t = 40usize;
+        let t0 = Instant::now();
+        for _ in 0..iters_4t {
+            let (u, used) = page_plan
+                .encode_capture(
+                    Default::default(),
+                    &profile,
+                    black_box(&page_raw),
+                    &mut page_out,
+                    Some(&pool),
+                )
+                .unwrap();
+            chk ^= (u.stored_crc as u64) | ((u.original_crc as u64) << 32) ^ (used as u64);
+        }
+        let enc_4t_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        // 4. 4-thread decode_checked (contiguous + 16-chunk fragmented) on 3.29 MiB page (60 iters each).
+        let frag_chunk = page_pkt.len().div_ceil(16);
+        let page_frags: Vec<&[u8]> = page_pkt.chunks(frag_chunk).collect();
+        let iters_dec_4t = 60usize;
+        let t0 = Instant::now();
+        for _ in 0..iters_dec_4t {
+            page_plan
+                .decode_checked(
+                    black_box(&[&page_pkt[..]]),
+                    &mut page_dst,
+                    page_unit.stored_crc,
+                    page_unit.original_crc,
+                    Some(&pool),
+                )
+                .unwrap();
+        }
+        let dec_4t_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        let t0 = Instant::now();
+        for _ in 0..iters_dec_4t {
+            page_plan
+                .decode_checked(
+                    black_box(&page_frags),
+                    &mut page_dst,
+                    page_unit.stored_crc,
+                    page_unit.original_crc,
+                    Some(&pool),
+                )
+                .unwrap();
+        }
+        let dec_4t_frag_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        // 5. 4-thread encode_capture & decode_checked on 8 MiB Float32Matrix128 row (20 iters).
+        let mat_pkt = mat_out[..mat_used].to_vec();
+        let iters_mat = 20usize;
+        let t0 = Instant::now();
+        for _ in 0..iters_mat {
+            let (u, used) = mat_plan
+                .encode_capture(
+                    Default::default(),
+                    &profile,
+                    black_box(&mat_raw),
+                    &mut mat_out,
+                    Some(&pool),
+                )
+                .unwrap();
+            chk ^= (u.stored_crc as u64) ^ (u.original_crc as u64) ^ (used as u64);
+        }
+        let mat_enc_4t_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        let t0 = Instant::now();
+        for _ in 0..iters_mat {
+            mat_plan
+                .decode_checked(
+                    black_box(&[&mat_pkt[..]]),
+                    &mut mat_dst,
+                    mat_unit.stored_crc,
+                    mat_unit.original_crc,
+                    Some(&pool),
+                )
+                .unwrap();
+        }
+        let mat_dec_4t_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        // 6. Standalone 4-thread crc32_par on 3.29 MiB page (200 iters).
+        let t0 = Instant::now();
+        let mut crc_acc = 0u32;
+        for _ in 0..200 {
+            crc_acc ^= crc32_par(black_box(&page_raw), Some(&pool));
+        }
+        let crc_4t_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        println!(
+            "BENCH enc_1t_us={enc_1t_us:.2} dec_1t_us={dec_1t_us:.2} enc_4t_us={enc_4t_us:.2} dec_4t_us={dec_4t_us:.2} dec_4t_frag_us={dec_4t_frag_us:.2} mat_enc_4t_us={mat_enc_4t_us:.2} mat_dec_4t_us={mat_dec_4t_us:.2} crc_4t_us={crc_4t_us:.2} page_used={page_used} mat_used={mat_used} page_scrc={:08x} page_ocrc={:08x} mat_scrc={:08x} mat_ocrc={:08x} chk={chk:016x} crc_acc={crc_acc:08x}",
+            page_unit.stored_crc,
+            page_unit.original_crc,
+            mat_unit.stored_crc,
+            mat_unit.original_crc,
         );
     }
 }
