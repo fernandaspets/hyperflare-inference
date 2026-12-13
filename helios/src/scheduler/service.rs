@@ -212,18 +212,41 @@ impl ServiceRateCache {
     }
 }
 
-/// Precomputed per-pass lookup state shared across slots in [`RequestScheduler::service_participants`].
+/// Precomputed per-pass lookup state shared across slots in [`RequestScheduler::service_participants_into`].
 struct ServiceRatesContext {
+    catalog_gen: u64,
+    decode_cost_gen: u64,
+    prefill_cost_gen: u64,
+    snapshot_cost_gen: u64,
+    adaptive_verification_alpha_bits: u64,
+    checkpoint_extra_work_fraction_bits: u64,
     vmm_pressure_key: Option<VmmPressureKey>,
-    gpu_confidence: bool,
+    forecast_gen: u64,
     has_age_priced: Option<bool>,
 }
 
 impl ServiceRatesContext {
     fn new(scheduler: &RequestScheduler) -> Self {
+        let gpu_confidence = scheduler.gpu_confidence();
         Self {
+            catalog_gen: scheduler.catalog_gen,
+            decode_cost_gen: scheduler.costs.decode_cost_gen(),
+            prefill_cost_gen: scheduler.costs.prefill_cost_gen(),
+            snapshot_cost_gen: scheduler.costs.snapshot_cost_gen(),
+            adaptive_verification_alpha_bits: scheduler
+                .policy
+                .adaptive_verification_alpha
+                .to_bits(),
+            checkpoint_extra_work_fraction_bits: scheduler
+                .policy
+                .checkpoint_extra_work_fraction
+                .to_bits(),
             vmm_pressure_key: None,
-            gpu_confidence: scheduler.gpu_confidence(),
+            forecast_gen: if gpu_confidence {
+                scheduler.forecasts.generation()
+            } else {
+                0
+            },
             has_age_priced: None,
         }
     }
@@ -240,6 +263,52 @@ impl ServiceRatesContext {
         *self
             .has_age_priced
             .get_or_insert_with(|| scheduler.has_active_age_priced_stream())
+    }
+
+    #[inline]
+    fn key_for(&mut self, scheduler: &RequestScheduler, request: &LiveRequest) -> ServiceRateKey {
+        if policy::terminal_cleanup(request) {
+            ServiceRateKey::TerminalCleanup {
+                handle: request.handle,
+                catalog_gen: self.catalog_gen,
+                snapshot_cost_gen: self.snapshot_cost_gen,
+            }
+        } else if request.consumed_tokens < request.prompt_tokens as u64 {
+            ServiceRateKey::Prefill {
+                handle: request.handle,
+                epoch: request.epoch,
+                catalog_gen: self.catalog_gen,
+                prefill_cost_gen: self.prefill_cost_gen,
+                checkpoint_extra_work_fraction_bits: self.checkpoint_extra_work_fraction_bits,
+                vmm_pressure_key: self.vmm_pressure_key(scheduler),
+                consumed_tokens: request.consumed_tokens,
+                scheduled_consumed: request.scheduled_consumed,
+                prefill_limit: request.prefill_limit(),
+                prefix_tokens: request.prefix_tokens,
+                admission_reused_tokens: request.admission_reused_tokens,
+                deferred_prefill: request.deferred_prefill,
+                anchor_guard_present: request.anchor_guard.is_some(),
+                suppressed_trailing_anchor: request.suppressed_trailing_anchor,
+                initial_prefill_ns: request.checkpoints.initial_prefill_ns,
+                extra_spent_ns: request.checkpoints.extra_spent_ns,
+                demand_epoch: request.checkpoints.demand_epoch,
+            }
+        } else {
+            ServiceRateKey::DecodeOrResume {
+                handle: request.handle,
+                epoch: request.epoch,
+                catalog_gen: self.catalog_gen,
+                decode_cost_gen: self.decode_cost_gen,
+                adaptive_verification_alpha_bits: self.adaptive_verification_alpha_bits,
+                consumed_tokens: request.consumed_tokens,
+                scheduled_consumed: request.scheduled_consumed,
+                generated_tokens: request.generated_tokens,
+                max_new_tokens: request.max_new_tokens,
+                grammar_constrained: request.grammar_constrained,
+                acceptance_rounds: request.acceptance.rounds(),
+                forecast_gen: self.forecast_gen,
+            }
+        }
     }
 }
 
@@ -285,6 +354,7 @@ impl ServiceAccounting {
 }
 
 impl RequestScheduler {
+    #[cfg(test)]
     pub(super) fn delivery_references(
         &self,
         rates: &[Option<f64>],
@@ -299,44 +369,214 @@ impl RequestScheduler {
         &self,
         rates: &[Option<f64>],
     ) -> (Vec<Option<DeliveryReference>>, f64) {
-        let lanes = self.slots.len();
-        let count = rates.iter().flatten().count() as f64;
-        let mut references: Vec<_> = rates
-            .iter()
-            .copied()
-            .map(|r| {
-                r.map(|r| DeliveryReference {
-                    excluded_wait_ms: (count - 1.0).max(0.0) / r,
-                    served_share: (1.0 / count).min(1.0),
-                })
-            })
-            .collect();
-        let mut best_decode = (f64::INFINITY, 0.0f64, 0u64);
-        let family = |r: &LiveRequest| match r.phase {
-            RequestPhase::Decode if self.speculative_widths.is_empty() => Some(GraphKind::Decode),
-            RequestPhase::Decode => Some(GraphKind::Speculative),
-            RequestPhase::Resume => Some(GraphKind::Resume),
-            RequestPhase::Snapshot if policy::terminal_cleanup(r) => Some(GraphKind::Snapshot),
-            _ => None,
+        let mut references = vec![None; rates.len()];
+        let batch_ms = self.fill_delivery_references_and_decode_batch(rates, &mut references);
+        (references, batch_ms)
+    }
+
+    /// Stack-backed fixed-width speculative per-slot best-cost scan used when
+    /// `self.speculative_fixed_width.is_some()`. Kept out-of-line so non-fixed-width
+    /// callers never reserve or initialize its stack buffers.
+    #[inline(never)]
+    fn apply_fixed_width_speculative_delivery_references(
+        &self,
+        mask: LaneMask,
+        rates: &[Option<f64>],
+        uniform_best: (f64, f64),
+        count: f64,
+        base_excluded: f64,
+        base_share: f64,
+        best_decode: &mut (f64, f64, u64),
+        references: &mut [Option<DeliveryReference>],
+    ) {
+        let mut best_out = [(f64::INFINITY, 0.0f64); REQUEST_LANES];
+        let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
+        let mut sorted_lengths = [0usize; REQUEST_LANES];
+        let mut prefix = [0usize; REQUEST_LANES + 1];
+        let update_best = |entry: &mut (f64, f64), nanos: u64, served: usize| {
+            if nanos == 0 || served == 0 {
+                return;
+            }
+            let served = served as f64;
+            let cost = nanos as f64 / 1e6 / served;
+            if cost < entry.0 || (cost == entry.0 && served > entry.1) {
+                *entry = (cost, served);
+            }
         };
-        for kind in [
+        let mut consider_decode = |nanos: u64, served: usize| {
+            if nanos == 0 || served == 0 {
+                return;
+            }
+            let served = served as f64;
+            let cost = nanos as f64 / 1e6 / served;
+            if cost < best_decode.0 || (cost == best_decode.0 && served > best_decode.1) {
+                *best_decode = (cost, served, nanos);
+            }
+        };
+        for shape in self.costs.packed_round_shapes() {
+            if shape.nanos == 0 {
+                continue;
+            }
+            let ns = shape.nanos;
+            let grammar_width = self.packed_grammar_width_for_shape(
+                shape.batch,
+                shape.drafts,
+                shape.width,
+                shape.tokens,
+            );
+            let max_tokens = shape.width.min(shape.drafts.saturating_add(1));
+            let mut n = 0usize;
+            let mut total_tokens = 0usize;
+            for slot in policy::bits(mask) {
+                let length = self.speculative_tokens_with_grammar(
+                    self.slots[slot].request.as_ref().unwrap(),
+                    max_tokens,
+                    grammar_width,
+                );
+                if shape.drafts + 1 >= length && shape.tokens >= length {
+                    eligible_lanes[n] = (slot, length);
+                    sorted_lengths[n] = length;
+                    total_tokens += length;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            if total_tokens <= shape.tokens {
+                let served = shape.batch.min(n);
+                consider_decode(ns, served);
+                for &(slot, _) in &eligible_lanes[..n] {
+                    update_best(&mut best_out[slot], ns, served);
+                }
+            } else {
+                let lengths = &mut sorted_lengths[..n];
+                lengths.sort_unstable();
+                prefix[0] = 0;
+                let (mut max_served, mut used) = (0usize, 0usize);
+                for &length in lengths.iter() {
+                    if max_served < shape.batch && used + length <= shape.tokens {
+                        used += length;
+                        max_served += 1;
+                        prefix[max_served] = used;
+                    } else {
+                        break;
+                    }
+                }
+                consider_decode(ns, max_served);
+                let prefix_slice = &prefix[..=max_served];
+                for &(slot, lane_len) in &eligible_lanes[..n] {
+                    let served = fixed_width_served_for_lane(
+                        lengths,
+                        prefix_slice,
+                        max_served,
+                        shape.batch,
+                        shape.tokens,
+                        lane_len,
+                    );
+                    update_best(&mut best_out[slot], ns, served);
+                }
+            }
+        }
+        for slot in policy::bits(mask) {
+            let mut entry = best_out[slot];
+            if uniform_best.0 < entry.0
+                || (uniform_best.0 == entry.0 && uniform_best.1 > entry.1)
+            {
+                entry = uniform_best;
+            }
+            let (per_delivery_ms, served) = entry;
+            references[slot] = if per_delivery_ms.is_finite() {
+                Some(DeliveryReference {
+                    excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
+                    served_share: (served / count).min(1.0),
+                })
+            } else {
+                let r = rates[slot].unwrap();
+                Some(DeliveryReference {
+                    excluded_wait_ms: base_excluded / r,
+                    served_share: base_share,
+                })
+            };
+        }
+    }
+
+    /// Populates `references` (must be pre-filled with `None` and match `rates.len()`) in a
+    /// single pass over `rates`/`self.slots` and returns the incumbent decode cohort's fastest
+    /// round work-time `b_served * T_dec` in stream-ms (`0.0` when no measured decoder is active).
+    ///
+    /// Computes fallback `(count - 1.0) / r` divisions only for slots not covered by a measured
+    /// family reference, avoiding redundant per-slot floating-point divisions and double writes.
+    pub(super) fn fill_delivery_references_and_decode_batch(
+        &self,
+        rates: &[Option<f64>],
+        references: &mut [Option<DeliveryReference>],
+    ) -> f64 {
+        assert_eq!(rates.len(), references.len());
+        debug_assert!(references.iter().all(Option::is_none));
+        let lanes = self.slots.len();
+        let has_spec = !self.speculative_widths.is_empty();
+        let mut count_usize = 0usize;
+        let mut unclassified_mask = LaneMask::EMPTY;
+        let mut has_high_unclassified = false;
+        let mut family_masks = [LaneMask::EMPTY; 4];
+        for (slot, &rate) in rates.iter().enumerate() {
+            if rate.is_some() {
+                count_usize += 1;
+                let family_idx = if slot < lanes
+                    && let Some(request) = self.slots[slot].request.as_ref()
+                {
+                    match request.phase {
+                        RequestPhase::Decode if !has_spec => Some(0),
+                        RequestPhase::Decode => Some(1),
+                        RequestPhase::Resume => Some(2),
+                        RequestPhase::Snapshot if policy::terminal_cleanup(request) => Some(3),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(idx) = family_idx {
+                    family_masks[idx].insert(slot);
+                } else if slot < REQUEST_LANES {
+                    unclassified_mask.insert(slot);
+                } else {
+                    has_high_unclassified = true;
+                }
+            }
+        }
+        if count_usize == 0 {
+            return 0.0;
+        }
+        let count = count_usize as f64;
+        let base_excluded = (count - 1.0).max(0.0);
+        let base_share = (1.0 / count).min(1.0);
+        for slot in policy::bits(unclassified_mask) {
+            let r = rates[slot].unwrap();
+            references[slot] = Some(DeliveryReference {
+                excluded_wait_ms: base_excluded / r,
+                served_share: base_share,
+            });
+        }
+        if has_high_unclassified {
+            for (slot, &rate) in rates.iter().enumerate().skip(REQUEST_LANES) {
+                if let Some(r) = rate {
+                    references[slot] = Some(DeliveryReference {
+                        excluded_wait_ms: base_excluded / r,
+                        served_share: base_share,
+                    });
+                }
+            }
+        }
+        let mut best_decode = (f64::INFINITY, 0.0f64, 0u64);
+        const FAMILIES: [GraphKind; 4] = [
             GraphKind::Decode,
             GraphKind::Speculative,
             GraphKind::Resume,
             GraphKind::Snapshot,
-        ] {
-            let mask: LaneMask = self
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, entry)| {
-                    entry
-                        .request
-                        .as_ref()
-                        .filter(|r| rates[slot].is_some() && family(r) == Some(kind))
-                        .map(|_| slot)
-                })
-                .collect();
+        ];
+        for (fam_idx, kind) in FAMILIES.into_iter().enumerate() {
+            let mask = family_masks[fam_idx];
             let streams = mask.count_ones() as usize;
             if streams == 0 {
                 continue;
@@ -365,87 +605,37 @@ impl RequestScheduler {
                 }
             };
             let mut uniform_best = (f64::INFINITY, 0.0f64);
-            let mut per_slot_best: Option<Vec<(f64, f64)>> = None;
-            if matches!(kind, GraphKind::Speculative) {
-                if self.speculative_fixed_width.is_some() {
-                    let mut best = vec![(f64::INFINITY, 0.0f64); lanes];
-                    let mut eligible_lanes = vec![(0usize, 0usize); streams];
-                    let mut sorted_lengths = vec![0usize; streams];
-                    let mut prefix = Vec::with_capacity(streams + 1);
-                    for shape in self.costs.packed_round_shapes() {
-                        if shape.nanos == 0 {
-                            continue;
-                        }
-                        let ns = shape.nanos;
-                        let grammar_width = self.packed_grammar_width_for_shape(
-                            shape.batch,
-                            shape.drafts,
-                            shape.width,
-                            shape.tokens,
-                        );
-                        let max_tokens = shape.width.min(shape.drafts.saturating_add(1));
-                        let mut n = 0usize;
-                        let mut total_tokens = 0usize;
-                        for slot in policy::bits(mask) {
-                            let length = self.speculative_tokens_with_grammar(
-                                self.slots[slot].request.as_ref().unwrap(),
-                                max_tokens,
-                                grammar_width,
-                            );
-                            if shape.drafts + 1 >= length && shape.tokens >= length {
-                                eligible_lanes[n] = (slot, length);
-                                sorted_lengths[n] = length;
-                                total_tokens += length;
-                                n += 1;
-                            }
-                        }
-                        if n == 0 {
-                            continue;
-                        }
-                        if total_tokens <= shape.tokens {
-                            let served = shape.batch.min(n);
-                            consider_decode(ns, served);
-                            for &(slot, _) in &eligible_lanes[..n] {
-                                update_best(&mut best[slot], ns, served);
-                            }
-                        } else {
-                            let lengths = &mut sorted_lengths[..n];
-                            lengths.sort_unstable();
-                            prefix.clear();
-                            prefix.push(0);
-                            let (mut max_served, mut used) = (0usize, 0usize);
-                            for &length in lengths.iter() {
-                                if max_served < shape.batch && used + length <= shape.tokens {
-                                    used += length;
-                                    max_served += 1;
-                                    prefix.push(used);
-                                } else {
-                                    break;
-                                }
-                            }
-                            consider_decode(ns, max_served);
-                            for &(slot, lane_len) in &eligible_lanes[..n] {
-                                let served = fixed_width_served_for_lane(
-                                    lengths,
-                                    &prefix,
-                                    max_served,
-                                    shape.batch,
-                                    shape.tokens,
-                                    lane_len,
-                                );
-                                update_best(&mut best[slot], ns, served);
-                            }
-                        }
+            if matches!(kind, GraphKind::Decode | GraphKind::Speculative) {
+                for &(batch, width, prefill) in &self.mixed_catalog {
+                    if let Some(ns) = self
+                        .costs
+                        .mixed_duration(batch, width, prefill, 0, 0)
+                        .filter(|ns| *ns > 0)
+                    {
+                        update_best(&mut uniform_best, ns, batch.min(streams));
                     }
-                    per_slot_best = Some(best);
-                } else {
-                    for &(batch, ref widths) in &self.speculative_catalog {
-                        let served = batch.min(streams);
-                        for &width in widths {
-                            if let Some(ns) = self.costs.packed_round_duration(batch, width) {
-                                update_best(&mut uniform_best, ns, served);
-                                consider_decode(ns, served);
-                            }
+                }
+            }
+            if matches!(kind, GraphKind::Speculative) && self.speculative_fixed_width.is_some() {
+                self.apply_fixed_width_speculative_delivery_references(
+                    mask,
+                    rates,
+                    uniform_best,
+                    count,
+                    base_excluded,
+                    base_share,
+                    &mut best_decode,
+                    references,
+                );
+                continue;
+            }
+            if matches!(kind, GraphKind::Speculative) {
+                for &(batch, ref widths) in &self.speculative_catalog {
+                    let served = batch.min(streams);
+                    for &width in widths {
+                        if let Some(ns) = self.costs.packed_round_duration(batch, width) {
+                            update_best(&mut uniform_best, ns, served);
+                            consider_decode(ns, served);
                         }
                     }
                 }
@@ -458,34 +648,7 @@ impl RequestScheduler {
                     }
                 }
             }
-            if matches!(kind, GraphKind::Decode | GraphKind::Speculative) {
-                for &(batch, width, prefill) in &self.mixed_catalog {
-                    if let Some(ns) = self
-                        .costs
-                        .mixed_duration(batch, width, prefill, 0, 0)
-                        .filter(|ns| *ns > 0)
-                    {
-                        update_best(&mut uniform_best, ns, batch.min(streams));
-                    }
-                }
-            }
-            if let Some(best) = per_slot_best {
-                for slot in policy::bits(mask) {
-                    let mut entry = best[slot];
-                    if uniform_best.0 < entry.0
-                        || (uniform_best.0 == entry.0 && uniform_best.1 > entry.1)
-                    {
-                        entry = uniform_best;
-                    }
-                    let (per_delivery_ms, served) = entry;
-                    if per_delivery_ms.is_finite() {
-                        references[slot] = Some(DeliveryReference {
-                            excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
-                            served_share: (served / count).min(1.0),
-                        });
-                    }
-                }
-            } else if uniform_best.0.is_finite() {
+            if uniform_best.0.is_finite() {
                 let (per_delivery_ms, served) = uniform_best;
                 let reference = Some(DeliveryReference {
                     excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
@@ -494,14 +657,21 @@ impl RequestScheduler {
                 for slot in policy::bits(mask) {
                     references[slot] = reference;
                 }
+            } else {
+                for slot in policy::bits(mask) {
+                    let r = rates[slot].unwrap();
+                    references[slot] = Some(DeliveryReference {
+                        excluded_wait_ms: base_excluded / r,
+                        served_share: base_share,
+                    });
+                }
             }
         }
-        let incumbent_decode_batch_ms = if best_decode.0.is_finite() {
+        if best_decode.0.is_finite() {
             best_decode.1 * (best_decode.2 as f64 / 1e6)
         } else {
             0.0
-        };
-        (references, incumbent_decode_batch_ms)
+        }
     }
 
     #[inline]
@@ -622,17 +792,13 @@ impl RequestScheduler {
         rates
     }
 
+    #[cfg(test)]
     fn service_rates_with_context(
         &self,
         request: &LiveRequest,
         ctx: &mut ServiceRatesContext,
     ) -> (Option<f64>, Option<f64>) {
-        let gpu_conf = ctx.gpu_confidence;
-        let key = self.service_rate_key(
-            request,
-            || ctx.vmm_pressure_key(self),
-            || gpu_conf,
-        );
+        let key = ctx.key_for(self, request);
         let slot = request.handle.slot as usize;
         if let Some(hit) = self
             .service_rate_cache
@@ -905,36 +1071,122 @@ impl RequestScheduler {
         service
     }
 
-    pub(super) fn service_participants(&mut self) -> Vec<Option<ServiceParticipant>> {
-        let mut participants = vec![None; self.slots.len()];
-        let mut count = 0;
-        let mut ctx = ServiceRatesContext::new(self);
-        for (slot, entry) in self.slots.iter().enumerate() {
-            let Some(request) = entry
-                .request
-                .as_ref()
-                .filter(|r| !matches!(r.phase, RequestPhase::Inbound | RequestPhase::Finishing))
-            else {
-                continue;
-            };
-            count += 1;
-            let (token_rate, delivery_rate) = self.service_rates_with_context(request, &mut ctx);
-            participants[slot] = Some(ServiceParticipant {
-                handle: request.handle,
-                token_rate,
-                delivery_rate,
-            });
+    /// Cold path for [`RequestScheduler::service_participants_into`]: computes batch-feasible
+    /// delivery references and initializes `service.deliveries` for newly delivery-eligible slots.
+    /// Kept out-of-line so steady-state steps never reserve stack buffers for `delivery_rates` or
+    /// `references`.
+    #[inline(never)]
+    fn init_service_deliveries(
+        &mut self,
+        active_mask: LaneMask,
+        participants: &[Option<ServiceParticipant>],
+    ) {
+        let lanes = self.slots.len();
+        let mut delivery_rates = [None; REQUEST_LANES];
+        for slot in policy::bits(active_mask) {
+            delivery_rates[slot] = participants[slot].and_then(|p| p.delivery_rate);
         }
-        let delivery_rates: Vec<_> = participants
-            .iter()
-            .map(|p| p.and_then(|p| p.delivery_rate))
-            .collect();
-        let references = self.delivery_references(&delivery_rates);
-        for (slot, participant) in participants
-            .iter()
-            .enumerate()
-            .filter_map(|(s, p)| p.map(|p| (s, p)))
+        let mut references = [None; REQUEST_LANES];
+        self.fill_delivery_references_and_decode_batch(
+            &delivery_rates[..lanes],
+            &mut references[..lanes],
+        );
+        for slot in policy::bits(active_mask) {
+            if let Some(reference) = references[slot] {
+                let participant = participants[slot].unwrap();
+                let request = self.slots[participant.handle.slot as usize]
+                    .request
+                    .as_mut()
+                    .unwrap();
+                request
+                    .accounting
+                    .service
+                    .deliveries
+                    .get_or_insert_with(|| ServicePrice::initial(reference.served_share));
+            }
+        }
+    }
+
+    /// Populates `participants` with all active non-inbound/non-finishing slots and updates
+    /// initial service prices, skipping `delivery_references` completely when every
+    /// delivery-eligible participant already has `service.deliveries` initialized.
+    pub(super) fn service_participants_into(
+        &mut self,
+        participants: &mut Vec<Option<ServiceParticipant>>,
+    ) -> LaneMask {
+        let lanes = self.slots.len();
+        if participants.len() != lanes {
+            participants.clear();
+            participants.resize(lanes, None);
+        }
+        debug_assert!(participants.iter().all(Option::is_none));
+        let mut active_mask = LaneMask::EMPTY;
+        let mut miss_mask = LaneMask::EMPTY;
+        let mut count = 0usize;
+        let mut needs_delivery_init = false;
+        let mut ctx = ServiceRatesContext::new(self);
         {
+            let cache = self.service_rate_cache.borrow();
+            for (slot, entry) in self.slots.iter().enumerate() {
+                let Some(request) = entry
+                    .request
+                    .as_ref()
+                    .filter(|r| !matches!(r.phase, RequestPhase::Inbound | RequestPhase::Finishing))
+                else {
+                    continue;
+                };
+                count += 1;
+                active_mask.insert(slot);
+                let key = ctx.key_for(self, request);
+                if let Some((token_rate, delivery_rate)) =
+                    cache.get(slot, &key, &mut || ctx.has_age_priced(self))
+                {
+                    if delivery_rate.is_some() && request.accounting.service.deliveries.is_none() {
+                        needs_delivery_init = true;
+                    }
+                    participants[slot] = Some(ServiceParticipant {
+                        handle: request.handle,
+                        token_rate,
+                        delivery_rate,
+                    });
+                } else {
+                    miss_mask.insert(slot);
+                }
+            }
+        }
+        if !miss_mask.is_empty() {
+            let mut dummy_age = || false;
+            for slot in policy::bits(miss_mask) {
+                let request = self.slots[slot].request.as_ref().unwrap();
+                let key = ctx.key_for(self, request);
+                let ((token_rate, delivery_rate), age_priced_used) =
+                    self.compute_service_rates(request, Some(&mut ctx), &mut dummy_age);
+                self.service_rate_cache.borrow_mut().insert(
+                    slot,
+                    CachedServiceRate {
+                        key,
+                        age_priced_used,
+                        rates: (token_rate, delivery_rate),
+                    },
+                );
+                if delivery_rate.is_some() && request.accounting.service.deliveries.is_none() {
+                    needs_delivery_init = true;
+                }
+                participants[slot] = Some(ServiceParticipant {
+                    handle: request.handle,
+                    token_rate,
+                    delivery_rate,
+                });
+            }
+        }
+        if count == 0 {
+            return LaneMask::EMPTY;
+        }
+        if needs_delivery_init {
+            self.init_service_deliveries(active_mask, participants);
+        }
+        for slot in policy::bits(active_mask) {
+            let participant = participants[slot].unwrap();
             let request = self.slots[participant.handle.slot as usize]
                 .request
                 .as_mut()
@@ -956,32 +1208,41 @@ impl RequestScheduler {
             } else if !prefill {
                 service.prefill_rate = None;
             }
-            if let Some(reference) = references[slot] {
-                service
-                    .deliveries
-                    .get_or_insert_with(|| ServicePrice::initial(reference.served_share));
-            }
         }
-        participants
+        active_mask
     }
 
     pub(super) fn observe_service(
         &mut self,
         fence: Fence,
         participants: &[Option<ServiceParticipant>],
+        participants_mask: LaneMask,
         useful_tokens: &[u64],
         timing: ExecutionTiming,
     ) {
-        for request in self.slots.iter_mut().filter_map(|s| s.request.as_mut()) {
-            request.accounting.service.pending_delivery = None;
+        let prev_pending = self.pending_delivery_mask;
+        self.pending_delivery_mask = LaneMask::EMPTY;
+        for slot in policy::bits(prev_pending) {
+            if let Some(request) = self.slots[slot].request.as_mut() {
+                request.accounting.service.pending_delivery = None;
+            }
         }
+        debug_assert!(self.slots.iter().all(|s| {
+            s.request
+                .as_ref()
+                .is_none_or(|r| r.accounting.service.pending_delivery.is_none())
+        }));
         let Some(ns) = cost::observed_duration_ns(timing) else {
             return;
         };
         let duration_ms = ns as f64 / 1e6;
         let adaptation_ms = self.policy.adaptation_ms;
-        for participant in participants.iter().flatten() {
-            let Some(request) = self.slots[participant.handle.slot as usize]
+        for slot in policy::bits(participants_mask) {
+            let Some(participant) = participants[slot] else {
+                continue;
+            };
+            let target_slot = participant.handle.slot as usize;
+            let Some(request) = self.slots[target_slot]
                 .request
                 .as_mut()
                 .filter(|r| r.handle == participant.handle)
@@ -989,12 +1250,12 @@ impl RequestScheduler {
                 continue;
             };
             let output = request.accounting.pending_publication_fence == Some(fence)
-                && useful_tokens[participant.handle.slot as usize] > 0;
+                && useful_tokens[target_slot] > 0;
             let service = &mut request.accounting.service;
             if let (Some(price), Some(rate)) = (&mut service.tokens, participant.token_rate) {
                 price.observe(
                     duration_ms,
-                    useful_tokens[participant.handle.slot as usize] as f64,
+                    useful_tokens[target_slot] as f64,
                     rate,
                     adaptation_ms,
                 );
@@ -1007,6 +1268,7 @@ impl RequestScheduler {
                         before: *price,
                         duration_ms,
                     });
+                    self.pending_delivery_mask.insert(target_slot);
                 }
                 price.observe(duration_ms, 0.0, 1.0, adaptation_ms);
             } else if output && service.deliveries.is_none() {
@@ -1015,6 +1277,7 @@ impl RequestScheduler {
                     before: ServicePrice::initial(1.0),
                     duration_ms,
                 });
+                self.pending_delivery_mask.insert(target_slot);
             }
         }
     }
@@ -1280,5 +1543,1189 @@ mod tests {
             r.boundary_capture = None;
         }
         assert_exact_parity(&mut s, "after-terminal-cleanup");
+    }
+
+    /// Verbatim pre-optimization 4-pass reference oracle for `delivery_references_and_decode_batch`.
+    fn legacy_delivery_references_and_decode_batch(
+        scheduler: &RequestScheduler,
+        rates: &[Option<f64>],
+    ) -> (Vec<Option<DeliveryReference>>, f64) {
+        let lanes = scheduler.slots.len();
+        let count = rates.iter().flatten().count() as f64;
+        let mut references: Vec<_> = rates
+            .iter()
+            .copied()
+            .map(|r| {
+                r.map(|r| DeliveryReference {
+                    excluded_wait_ms: (count - 1.0).max(0.0) / r,
+                    served_share: (1.0 / count).min(1.0),
+                })
+            })
+            .collect();
+        let mut best_decode = (f64::INFINITY, 0.0f64, 0u64);
+        let family = |r: &LiveRequest| match r.phase {
+            RequestPhase::Decode if scheduler.speculative_widths.is_empty() => {
+                Some(GraphKind::Decode)
+            }
+            RequestPhase::Decode => Some(GraphKind::Speculative),
+            RequestPhase::Resume => Some(GraphKind::Resume),
+            RequestPhase::Snapshot if policy::terminal_cleanup(r) => Some(GraphKind::Snapshot),
+            _ => None,
+        };
+        for kind in [
+            GraphKind::Decode,
+            GraphKind::Speculative,
+            GraphKind::Resume,
+            GraphKind::Snapshot,
+        ] {
+            let mask: LaneMask = scheduler
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| {
+                    entry
+                        .request
+                        .as_ref()
+                        .filter(|r| rates[slot].is_some() && family(r) == Some(kind))
+                        .map(|_| slot)
+                })
+                .collect();
+            let streams = mask.count_ones() as usize;
+            if streams == 0 {
+                continue;
+            }
+            let update_best = |entry: &mut (f64, f64), nanos: u64, served: usize| {
+                if nanos == 0 || served == 0 {
+                    return;
+                }
+                let served = served as f64;
+                let cost = nanos as f64 / 1e6 / served;
+                if cost < entry.0 || (cost == entry.0 && served > entry.1) {
+                    *entry = (cost, served);
+                }
+            };
+            let mut consider_decode = |nanos: u64, served: usize| {
+                if !matches!(kind, GraphKind::Decode | GraphKind::Speculative)
+                    || nanos == 0
+                    || served == 0
+                {
+                    return;
+                }
+                let served = served as f64;
+                let cost = nanos as f64 / 1e6 / served;
+                if cost < best_decode.0 || (cost == best_decode.0 && served > best_decode.1) {
+                    best_decode = (cost, served, nanos);
+                }
+            };
+            let mut uniform_best = (f64::INFINITY, 0.0f64);
+            let mut per_slot_best: Option<Vec<(f64, f64)>> = None;
+            if matches!(kind, GraphKind::Speculative) {
+                if scheduler.speculative_fixed_width.is_some() {
+                    let mut best = vec![(f64::INFINITY, 0.0f64); lanes];
+                    let mut eligible_lanes = vec![(0usize, 0usize); streams];
+                    let mut sorted_lengths = vec![0usize; streams];
+                    let mut prefix = Vec::with_capacity(streams + 1);
+                    for shape in scheduler.costs.packed_round_shapes() {
+                        if shape.nanos == 0 {
+                            continue;
+                        }
+                        let ns = shape.nanos;
+                        let grammar_width = scheduler.packed_grammar_width_for_shape(
+                            shape.batch,
+                            shape.drafts,
+                            shape.width,
+                            shape.tokens,
+                        );
+                        let max_tokens = shape.width.min(shape.drafts.saturating_add(1));
+                        let mut n = 0usize;
+                        let mut total_tokens = 0usize;
+                        for slot in policy::bits(mask) {
+                            let length = scheduler.speculative_tokens_with_grammar(
+                                scheduler.slots[slot].request.as_ref().unwrap(),
+                                max_tokens,
+                                grammar_width,
+                            );
+                            if shape.drafts + 1 >= length && shape.tokens >= length {
+                                eligible_lanes[n] = (slot, length);
+                                sorted_lengths[n] = length;
+                                total_tokens += length;
+                                n += 1;
+                            }
+                        }
+                        if n == 0 {
+                            continue;
+                        }
+                        if total_tokens <= shape.tokens {
+                            let served = shape.batch.min(n);
+                            consider_decode(ns, served);
+                            for &(slot, _) in &eligible_lanes[..n] {
+                                update_best(&mut best[slot], ns, served);
+                            }
+                        } else {
+                            let lengths = &mut sorted_lengths[..n];
+                            lengths.sort_unstable();
+                            prefix.clear();
+                            prefix.push(0);
+                            let (mut max_served, mut used) = (0usize, 0usize);
+                            for &length in lengths.iter() {
+                                if max_served < shape.batch && used + length <= shape.tokens {
+                                    used += length;
+                                    max_served += 1;
+                                    prefix.push(used);
+                                } else {
+                                    break;
+                                }
+                            }
+                            consider_decode(ns, max_served);
+                            for &(slot, lane_len) in &eligible_lanes[..n] {
+                                let served = fixed_width_served_for_lane(
+                                    lengths,
+                                    &prefix,
+                                    max_served,
+                                    shape.batch,
+                                    shape.tokens,
+                                    lane_len,
+                                );
+                                update_best(&mut best[slot], ns, served);
+                            }
+                        }
+                    }
+                    per_slot_best = Some(best);
+                } else {
+                    for &(batch, ref widths) in &scheduler.speculative_catalog {
+                        let served = batch.min(streams);
+                        for &width in widths {
+                            if let Some(ns) = scheduler.costs.packed_round_duration(batch, width) {
+                                update_best(&mut uniform_best, ns, served);
+                                consider_decode(ns, served);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &batch in scheduler.costs.batches(kind) {
+                    if let Some(ns) = scheduler.costs.duration(kind, batch, 1) {
+                        let served = batch.min(streams);
+                        update_best(&mut uniform_best, ns, served);
+                        consider_decode(ns, served);
+                    }
+                }
+            }
+            if matches!(kind, GraphKind::Decode | GraphKind::Speculative) {
+                for &(batch, width, prefill) in &scheduler.mixed_catalog {
+                    if let Some(ns) = scheduler
+                        .costs
+                        .mixed_duration(batch, width, prefill, 0, 0)
+                        .filter(|ns| *ns > 0)
+                    {
+                        update_best(&mut uniform_best, ns, batch.min(streams));
+                    }
+                }
+            }
+            if let Some(best) = per_slot_best {
+                for slot in policy::bits(mask) {
+                    let mut entry = best[slot];
+                    if uniform_best.0 < entry.0
+                        || (uniform_best.0 == entry.0 && uniform_best.1 > entry.1)
+                    {
+                        entry = uniform_best;
+                    }
+                    let (per_delivery_ms, served) = entry;
+                    if per_delivery_ms.is_finite() {
+                        references[slot] = Some(DeliveryReference {
+                            excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
+                            served_share: (served / count).min(1.0),
+                        });
+                    }
+                }
+            } else if uniform_best.0.is_finite() {
+                let (per_delivery_ms, served) = uniform_best;
+                let reference = Some(DeliveryReference {
+                    excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
+                    served_share: (served / count).min(1.0),
+                });
+                for slot in policy::bits(mask) {
+                    references[slot] = reference;
+                }
+            }
+        }
+        let incumbent_decode_batch_ms = if best_decode.0.is_finite() {
+            best_decode.1 * (best_decode.2 as f64 / 1e6)
+        } else {
+            0.0
+        };
+        (references, incumbent_decode_batch_ms)
+    }
+
+    fn build_high_concurrency_service_scheduler(
+        slots: usize,
+        active: usize,
+        fixed_width: bool,
+    ) -> (RequestScheduler, Vec<RequestHandle>, Vec<Option<f64>>) {
+        use crate::execution::{GraphDescriptor, GraphKind, PrefixAllocation, SamplingMode};
+        let spec_shapes: Vec<(usize, usize, usize, usize, usize)> = [
+            (64usize, 5usize, 6usize, 384usize, 3usize),
+            (128, 5, 6, 512, 3),
+            (256, 5, 6, 768, 2),
+            (512, 5, 6, 1536, 2),
+        ]
+        .into_iter()
+        .filter(|&(b, _, _, _, _)| b <= slots)
+        .collect();
+        let caps = SchedulerCapabilities {
+            completion_token_capacity: 6,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: spec_shapes
+                .iter()
+                .map(|&(b, d, w, p, _)| (b, d, w, p, PrefixAllocation::Gpu))
+                .collect(),
+            packed_prefill_query_limits: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        };
+        let mut s = RequestScheduler::new(
+            [41; 32],
+            SchedulerLimits {
+                max_active: slots,
+                request_slots: slots,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 1024,
+                pages: (slots * 16).max(4096) as u32,
+                snapshots: 64,
+            },
+            caps,
+        )
+        .unwrap();
+        let make_g = |name: &str, kind, batch, drafts, width, packed, prefill| GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: drafts,
+            draft_tokens: drafts,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: packed,
+            prefill_capacity: prefill,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        let mut graphs = vec![
+            make_g("init", GraphKind::Init, 1, 0, 1, 0, 0),
+            make_g("pref512", GraphKind::Prefill, 1, 0, 512, 0, 0),
+            make_g("pref1024", GraphKind::Prefill, 1, 0, 1024, 0, 0),
+            make_g("tpref512", GraphKind::TerminalPrefill, 1, 0, 512, 0, 0),
+            make_g("resume", GraphKind::Resume, 32, 0, 1, 0, 0),
+            make_g("decode64", GraphKind::Decode, 64, 0, 1, 0, 0),
+            make_g("mixed", GraphKind::Mixed, 32, 0, 6, 0, 512),
+            make_g("snap", GraphKind::Snapshot, 1, 0, 1, 0, 0),
+        ];
+        for &(b, d, w, p, _) in &spec_shapes {
+            graphs.push(make_g(&format!("spec{b}"), GraphKind::Speculative, b, d, w, p, 0));
+        }
+        s.graph_durations(&graphs).unwrap();
+        s.prefill_graphs(&[512, 1024]).unwrap();
+        s.terminal_prefill_graphs(&[512]).unwrap();
+        s.enable_speculation(&[1, 6]).unwrap();
+        let spec_pairs: Vec<(usize, usize)> = spec_shapes.iter().map(|&(b, _, w, _, _)| (b, w)).collect();
+        s.speculative_graphs(&spec_pairs).unwrap();
+        if fixed_width {
+            s.fixed_speculative_width(Some(6)).unwrap();
+        }
+        s.mixed_graphs(&[(32, 6, 512)]).unwrap();
+        s.set_packed_grammar_shapes(&spec_shapes).unwrap();
+        let step_of = |kind, batch, drafts, width, packed, prefill| ScheduledStep {
+            draft_tokens: drafts,
+            kind,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: packed,
+            mixed: (prefill > 0).then_some(MixedStep {
+                prefill_capacity: prefill,
+                prefill_row: Some(0),
+                speculative: true,
+            }),
+            lanes: vec![],
+            requires_feedback: false,
+        };
+        s.costs
+            .set_measured(&step_of(GraphKind::Prefill, 1, 0, 512, 0, 0), 4_000_000);
+        s.costs
+            .set_measured(&step_of(GraphKind::Prefill, 1, 0, 1024, 0, 0), 7_000_000);
+        s.costs
+            .set_measured(&step_of(GraphKind::Resume, 32, 0, 1, 0, 0), 600_000);
+        s.costs
+            .set_measured(&step_of(GraphKind::Decode, 64, 0, 1, 0, 0), 1_200_000);
+        for &(b, d, w, p, _) in &spec_shapes {
+            let ns = match b {
+                64 => 4_000_000,
+                128 => 5_800_000,
+                256 => 8_500_000,
+                _ => 15_500_000,
+            };
+            s.costs
+                .set_measured(&step_of(GraphKind::Speculative, b, d, w, p, 0), ns);
+        }
+        s.costs
+            .set_measured(&step_of(GraphKind::Mixed, 32, 0, 6, 0, 512), 5_000_000);
+        s.costs
+            .set_measured(&step_of(GraphKind::Snapshot, 1, 0, 1, 0, 0), 350_000);
+
+        let mut handles = Vec::with_capacity(active);
+        let mut rates = vec![None; slots];
+        for i in 0..active {
+            let max_new = match i % 5 {
+                0 => 64,
+                1 => 4,
+                2 => 3,
+                3 => 2,
+                _ => 128,
+            };
+            let h = s.admit(super::super::tests::spec(64, max_new)).unwrap();
+            handles.push(h);
+            let slot = h.slot as usize;
+            let r = s.request_mut(h).unwrap();
+            match i % 16 {
+                14 => {
+                    r.phase = RequestPhase::Resume;
+                    r.consumed_tokens = 64;
+                    r.scheduled_consumed = 64;
+                    r.generated_tokens = 0;
+                    rates[slot] = Some(1.5);
+                }
+                15 => {
+                    r.phase = RequestPhase::Snapshot;
+                    r.consumed_tokens = 66;
+                    r.scheduled_consumed = 66;
+                    r.generated_tokens = 2;
+                    r.boundary_capture = None;
+                    rates[slot] = Some(2.8);
+                }
+                13 => {
+                    r.phase = RequestPhase::Prefill;
+                    r.consumed_tokens = 0;
+                    r.scheduled_consumed = 0;
+                    rates[slot] = None;
+                }
+                _ => {
+                    r.phase = RequestPhase::Decode;
+                    r.consumed_tokens = 65;
+                    r.scheduled_consumed = 65;
+                    r.generated_tokens = 1;
+                    r.grammar_constrained = i % 3 == 0;
+                    rates[slot] = Some(0.25 + (i % 7) as f64 * 0.05);
+                }
+            }
+        }
+        (s, handles, rates)
+    }
+
+    #[test]
+    fn delivery_references_single_pass_matches_legacy_oracle_across_regimes() {
+        for &(slots, active, fixed) in &[
+            (64, 0, false),
+            (64, 16, false),
+            (64, 16, true),
+            (256, 256, false),
+            (256, 256, true),
+            (512, 256, false),
+            (512, 512, false),
+            (512, 512, true),
+        ] {
+            let (s, _, rates) = build_high_concurrency_service_scheduler(slots, active, fixed);
+            let (exp_refs, exp_batch_ms) = legacy_delivery_references_and_decode_batch(&s, &rates);
+            let (got_refs, got_batch_ms) = s.delivery_references_and_decode_batch(&rates);
+            assert_eq!(
+                got_batch_ms.to_bits(),
+                exp_batch_ms.to_bits(),
+                "batch_ms mismatch for slots={slots} active={active} fixed={fixed}"
+            );
+            assert_eq!(got_refs.len(), exp_refs.len());
+            for (slot, (got, exp)) in got_refs.iter().zip(exp_refs.iter()).enumerate() {
+                match (got, exp) {
+                    (Some(g), Some(e)) => {
+                        assert_eq!(
+                            g.excluded_wait_ms.to_bits(),
+                            e.excluded_wait_ms.to_bits(),
+                            "excluded_wait_ms mismatch at slot={slot} slots={slots} active={active} fixed={fixed}"
+                        );
+                        assert_eq!(
+                            g.served_share.to_bits(),
+                            e.served_share.to_bits(),
+                            "served_share mismatch at slot={slot} slots={slots} active={active} fixed={fixed}"
+                        );
+                    }
+                    (None, None) => {}
+                    _ => panic!(
+                        "presence mismatch at slot={slot} slots={slots} active={active} fixed={fixed}: got={got:?} exp={exp:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn service_participants_into_and_observe_service_match_legacy_cold_and_warm() {
+        let legacy_step = |sched: &mut RequestScheduler,
+                           fence: Fence,
+                           useful: &[u64],
+                           timing: ExecutionTiming|
+         -> Vec<Option<ServiceParticipant>> {
+            let mut participants = vec![None; sched.slots.len()];
+            let mut count = 0usize;
+            let mut ctx = ServiceRatesContext::new(sched);
+            for (slot, entry) in sched.slots.iter().enumerate() {
+                let Some(request) = entry
+                    .request
+                    .as_ref()
+                    .filter(|r| !matches!(r.phase, RequestPhase::Inbound | RequestPhase::Finishing))
+                else {
+                    continue;
+                };
+                count += 1;
+                let (token_rate, delivery_rate) = sched.service_rates_with_context(request, &mut ctx);
+                participants[slot] = Some(ServiceParticipant {
+                    handle: request.handle,
+                    token_rate,
+                    delivery_rate,
+                });
+            }
+            let delivery_rates: Vec<_> = participants
+                .iter()
+                .map(|p| p.and_then(|p| p.delivery_rate))
+                .collect();
+            let (references, _) =
+                legacy_delivery_references_and_decode_batch(sched, &delivery_rates);
+            for (slot, participant) in participants
+                .iter()
+                .enumerate()
+                .filter_map(|(s, p)| p.map(|p| (s, p)))
+            {
+                let request = sched.slots[participant.handle.slot as usize]
+                    .request
+                    .as_mut()
+                    .unwrap();
+                let prefill = request.consumed_tokens < request.prompt_tokens as u64;
+                let service = &mut request.accounting.service;
+                if let Some(rate) = participant.token_rate {
+                    let price = service
+                        .tokens
+                        .get_or_insert_with(|| ServicePrice::initial(rate / count as f64));
+                    if prefill {
+                        if let Some(previous) = service.prefill_rate {
+                            price.rebase(previous, rate);
+                        }
+                        service.prefill_rate = Some(rate);
+                    } else if let Some(previous) = service.prefill_rate.take() {
+                        price.rebase_upward(previous, rate);
+                    }
+                } else if !prefill {
+                    service.prefill_rate = None;
+                }
+                if let Some(reference) = references[slot] {
+                    service
+                        .deliveries
+                        .get_or_insert_with(|| ServicePrice::initial(reference.served_share));
+                }
+            }
+            for request in sched.slots.iter_mut().filter_map(|s| s.request.as_mut()) {
+                request.accounting.service.pending_delivery = None;
+            }
+            if let Some(ns) = cost::observed_duration_ns(timing) {
+                let duration_ms = ns as f64 / 1e6;
+                let adaptation_ms = sched.policy.adaptation_ms;
+                for participant in participants.iter().flatten() {
+                    let Some(request) = sched.slots[participant.handle.slot as usize]
+                        .request
+                        .as_mut()
+                        .filter(|r| r.handle == participant.handle)
+                    else {
+                        continue;
+                    };
+                    let output = request.accounting.pending_publication_fence == Some(fence)
+                        && useful[participant.handle.slot as usize] > 0;
+                    let service = &mut request.accounting.service;
+                    if let (Some(price), Some(rate)) = (&mut service.tokens, participant.token_rate)
+                    {
+                        price.observe(
+                            duration_ms,
+                            useful[participant.handle.slot as usize] as f64,
+                            rate,
+                            adaptation_ms,
+                        );
+                    }
+                    if let (Some(price), Some(_)) =
+                        (&mut service.deliveries, participant.delivery_rate)
+                    {
+                        if output {
+                            service.pending_delivery = Some(DeliveryObservation {
+                                fence,
+                                before: *price,
+                                duration_ms,
+                            });
+                        }
+                        price.observe(duration_ms, 0.0, 1.0, adaptation_ms);
+                    } else if output && service.deliveries.is_none() {
+                        service.pending_delivery = Some(DeliveryObservation {
+                            fence,
+                            before: ServicePrice::initial(1.0),
+                            duration_ms,
+                        });
+                    }
+                }
+            }
+            participants
+        };
+
+        let assert_same_state = |label: &str,
+                                 leg: &RequestScheduler,
+                                 opt: &RequestScheduler,
+                                 leg_p: &[Option<ServiceParticipant>],
+                                 opt_p: &[Option<ServiceParticipant>]| {
+            assert_eq!(leg_p.len(), opt_p.len(), "{label}: participants len");
+            for slot in 0..leg_p.len() {
+                match (leg_p[slot], opt_p[slot]) {
+                    (Some(l), Some(o)) => {
+                        assert_eq!(l.handle, o.handle, "{label} slot={slot} handle");
+                        assert_eq!(
+                            l.token_rate.map(f64::to_bits),
+                            o.token_rate.map(f64::to_bits),
+                            "{label} slot={slot} token_rate"
+                        );
+                        assert_eq!(
+                            l.delivery_rate.map(f64::to_bits),
+                            o.delivery_rate.map(f64::to_bits),
+                            "{label} slot={slot} delivery_rate"
+                        );
+                    }
+                    (None, None) => {}
+                    _ => panic!("{label} slot={slot} participant presence mismatch"),
+                }
+                let lr = leg.slots[slot].request.as_ref();
+                let or = opt.slots[slot].request.as_ref();
+                if let (Some(l), Some(o)) = (lr, or) {
+                    let ls = &l.accounting.service;
+                    let os = &o.accounting.service;
+                    assert_eq!(
+                        ls.tokens.map(|p| p.log_price(1.0).to_bits()),
+                        os.tokens.map(|p| p.log_price(1.0).to_bits()),
+                        "{label} slot={slot} tokens price"
+                    );
+                    assert_eq!(
+                        ls.deliveries.map(|p| p.log_price(1.0).to_bits()),
+                        os.deliveries.map(|p| p.log_price(1.0).to_bits()),
+                        "{label} slot={slot} deliveries price"
+                    );
+                    assert_eq!(
+                        ls.prefill_rate.map(f64::to_bits),
+                        os.prefill_rate.map(f64::to_bits),
+                        "{label} slot={slot} prefill_rate"
+                    );
+                    assert_eq!(
+                        ls.pending_delivery.map(|d| (
+                            d.fence,
+                            d.before.log_price(1.0).to_bits(),
+                            d.duration_ms.to_bits()
+                        )),
+                        os.pending_delivery.map(|d| (
+                            d.fence,
+                            d.before.log_price(1.0).to_bits(),
+                            d.duration_ms.to_bits()
+                        )),
+                        "{label} slot={slot} pending_delivery"
+                    );
+                    assert_eq!(
+                        opt.pending_delivery_mask.contains(slot),
+                        os.pending_delivery.is_some(),
+                        "{label} slot={slot} pending_delivery_mask"
+                    );
+                }
+            }
+        };
+
+        for fixed in [false, true] {
+            let (mut leg, handles, _) = build_high_concurrency_service_scheduler(256, 128, fixed);
+            let (mut opt, _, _) = build_high_concurrency_service_scheduler(256, 128, fixed);
+            let mut timing = ExecutionTiming::default();
+            timing.gpu_ns[0] = Some(950_000);
+            let mut useful = [0u64; REQUEST_LANES];
+            for (idx, &h) in handles.iter().enumerate() {
+                if idx % 2 == 0 {
+                    let slot = h.slot as usize;
+                    useful[slot] = 3;
+                    leg.request_mut(h).unwrap().accounting.pending_publication_fence = Some(Fence(1));
+                    opt.request_mut(h).unwrap().accounting.pending_publication_fence = Some(Fence(1));
+                }
+            }
+            let mut pooled = vec![None; opt.slots.len()];
+
+            // Step 1: cold (cache misses + all delivery-eligible slots need delivery init).
+            let leg_p1 = legacy_step(&mut leg, Fence(1), &useful[..256], timing);
+            let mask1 = opt.service_participants_into(&mut pooled);
+            opt.observe_service(Fence(1), &pooled, mask1, &useful[..256], timing);
+            assert_same_state(&format!("cold fixed={fixed}"), &leg, &opt, &leg_p1, &pooled);
+            for slot in policy::bits(mask1) {
+                pooled[slot] = None;
+            }
+
+            // Step 2: warm steady state (cache hits + needs_delivery_init == false, skips refs).
+            for (idx, &h) in handles.iter().enumerate() {
+                let fence = (idx % 3 == 0).then_some(Fence(2));
+                leg.request_mut(h).unwrap().accounting.pending_publication_fence = fence;
+                opt.request_mut(h).unwrap().accounting.pending_publication_fence = fence;
+            }
+            let leg_p2 = legacy_step(&mut leg, Fence(2), &useful[..256], timing);
+            let mask2 = opt.service_participants_into(&mut pooled);
+            opt.observe_service(Fence(2), &pooled, mask2, &useful[..256], timing);
+            assert_same_state(&format!("warm fixed={fixed}"), &leg, &opt, &leg_p2, &pooled);
+            for slot in policy::bits(mask2) {
+                pooled[slot] = None;
+            }
+
+            // Step 3: mixed warm + newly admitted decode request (triggers partial delivery init).
+            for sched in [&mut leg, &mut opt] {
+                let h = sched.admit(super::super::tests::spec(64, 64)).unwrap();
+                let r = sched.request_mut(h).unwrap();
+                r.phase = RequestPhase::Decode;
+                r.consumed_tokens = 65;
+                r.scheduled_consumed = 65;
+                r.generated_tokens = 1;
+                r.accounting.pending_publication_fence = Some(Fence(3));
+                useful[h.slot as usize] = 2;
+            }
+            let leg_p3 = legacy_step(&mut leg, Fence(3), &useful[..256], timing);
+            let mask3 = opt.service_participants_into(&mut pooled);
+            opt.observe_service(Fence(3), &pooled, mask3, &useful[..256], timing);
+            assert_same_state(
+                &format!("mixed-new-slot fixed={fixed}"),
+                &leg,
+                &opt,
+                &leg_p3,
+                &pooled,
+            );
+        }
+    }
+
+    #[test]
+    fn commit_complete_pool_pending_mask_and_depth2_pipeline_parity() {
+        use crate::execution::{
+            CompletionRecord, ExecutionTiming, GraphDescriptor, GraphKind, SamplingMode,
+            TokenVector,
+        };
+
+        // 1. Depth-2 pipelined decode + mid-flight cancel + buffer pool reuse + pending_delivery_mask.
+        let slots = 256;
+        let active = 128;
+        let caps = SchedulerCapabilities {
+            completion_token_capacity: 6,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            packed_prefill_query_limits: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        };
+        let mut s = RequestScheduler::new(
+            [77; 32],
+            SchedulerLimits {
+                max_active: slots,
+                request_slots: slots,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 1024,
+                pages: 4096,
+                snapshots: 64,
+            },
+            caps,
+        )
+        .unwrap();
+        let make_g = |name: &str, kind, batch, drafts, width| GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: drafts,
+            draft_tokens: drafts,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        };
+        s.graph_durations(&[
+            make_g("init", GraphKind::Init, 1, 0, 1),
+            make_g("pref512", GraphKind::Prefill, 1, 0, 512),
+            make_g("pref1024", GraphKind::Prefill, 1, 0, 1024),
+            make_g("dec128", GraphKind::Decode, 128, 0, 1),
+            make_g("spec128", GraphKind::Speculative, 128, 5, 6),
+        ])
+        .unwrap();
+        s.prefill_graphs(&[512, 1024]).unwrap();
+        let dec_step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Decode,
+            batch_capacity: 128,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![],
+            requires_feedback: false,
+        };
+        s.costs.set_measured(&dec_step, 500_000);
+        let mut handles = Vec::with_capacity(active);
+        for _ in 0..active {
+            let h = s.admit(super::super::tests::spec(64, 128)).unwrap();
+            let r = s.request_mut(h).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+            handles.push(h);
+        }
+        // Commit two depth-2 pipelined Decode steps back-to-back.
+        let plan1 = s.plan().unwrap();
+        assert_eq!(plan1.kind, GraphKind::Decode);
+        assert_eq!(plan1.lanes.len(), active);
+        s.commit(&plan1, Fence(1)).unwrap();
+        let plan2 = s.plan().unwrap();
+        assert_eq!(plan2.kind, GraphKind::Decode);
+        assert_eq!(plan2.lanes.len(), active);
+        s.commit(&plan2, Fence(2)).unwrap();
+        assert_eq!(s.submissions.len(), 2);
+
+        // Cancel one lane while both submissions are in flight.
+        let cancelled = handles[7];
+        s.cancel(cancelled).unwrap();
+
+        let make_records = |sched: &RequestScheduler, plan: &ScheduledPlan, fence: u64, tok: i64| {
+            let mut recs = vec![CompletionRecord::default(); sched.limits.request_capacity()];
+            for lane in &plan.lanes {
+                let slot = lane.request.slot as usize;
+                let (consumed, generated) = match sched.request(lane.request) {
+                    Ok(r) => (r.consumed_tokens as i64 + 1, r.generated_tokens as i64 + 1),
+                    Err(_) => (65, 2),
+                };
+                recs[slot] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: fence as i64,
+                    consumed_tokens: consumed,
+                    generated_tokens: generated,
+                    token_id: tok,
+                    status: 1,
+                    error_code: 0,
+                    reserved: 0,
+                    vector: None,
+                };
+            }
+            recs
+        };
+
+        let recs1 = make_records(&s, &plan1, 1, 42);
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(450_000);
+        let gen1 = s.complete(Fence(1), &recs1, timing).unwrap();
+        assert_eq!(gen1.len(), active - 1);
+        assert_eq!(s.submission_participants_pool.len(), 1);
+        assert_eq!(s.submission_expected_tokens_pool.len(), 1);
+        assert_eq!(s.pending_delivery_mask.count_ones() as usize, active - 1);
+        for &h in &handles {
+            if h == cancelled {
+                continue;
+            }
+            let r = s.request(h).unwrap();
+            assert_eq!(r.scheduled_consumed, r.consumed_tokens + 1);
+        }
+
+        // Complete fence 2 -> pools reach capacity 2, all lanes settle to pending == 0.
+        let recs2 = make_records(&s, &plan2, 2, 43);
+        let gen2 = s.complete(Fence(2), &recs2, timing).unwrap();
+        assert_eq!(gen2.len(), active - 1);
+        assert_eq!(s.submission_participants_pool.len(), 2);
+        assert_eq!(s.submission_expected_tokens_pool.len(), 2);
+        for &h in &handles {
+            if h == cancelled {
+                continue;
+            }
+            let r = s.request(h).unwrap();
+            assert_eq!(r.scheduled_consumed, r.consumed_tokens);
+        }
+
+        // 2. Speculative multi-token emission verifies batched history.append bit-exactness
+        //    across a 64-token hash block boundary AND inline host_population updates.
+        let mut s_spec = super::super::tests::scheduler(active, 4096, 64);
+        s_spec.enable_speculation(&[1, 6]).unwrap();
+        s_spec.speculative_graphs(&[(128, 1), (128, 6)]).unwrap();
+        s_spec.fixed_speculative_width(Some(6)).unwrap();
+        let mut spec_handles = Vec::with_capacity(active);
+        for _ in 0..active {
+            let h = s_spec.admit(super::super::tests::spec(64, 128)).unwrap();
+            let r = s_spec.request_mut(h).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+            spec_handles.push(h);
+        }
+        let spec_plan = s_spec.plan().unwrap();
+        assert_eq!(spec_plan.kind, GraphKind::Speculative);
+        assert!(!spec_plan.lanes.is_empty());
+        let h0 = spec_plan.lanes[0].request;
+        let mut expected_history = s_spec.request(h0).unwrap().history.clone();
+        s_spec.commit(&spec_plan, Fence(1)).unwrap();
+
+        let mut spec_recs = vec![CompletionRecord::default(); s_spec.limits.request_capacity()];
+        let emit_tokens = [101i64, 102, 103, 104, 105, 106];
+        for lane in &spec_plan.lanes {
+            let slot = lane.request.slot as usize;
+            let r = s_spec.request(lane.request).unwrap();
+            spec_recs[slot] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: 1,
+                consumed_tokens: r.consumed_tokens as i64 + 6,
+                generated_tokens: r.generated_tokens as i64 + 6,
+                token_id: emit_tokens[5],
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: Some(TokenVector {
+                    emitted_count: 6,
+                    accepted_drafts: 5,
+                    offered_drafts: 5,
+                    verification_width: 6,
+                    tokens: emit_tokens.to_vec(),
+                    ..TokenVector::default()
+                }),
+            };
+        }
+        let prev_forecast_gen = s_spec.forecasts.generation();
+        let gen3 = s_spec.complete(Fence(1), &spec_recs, timing).unwrap();
+        assert_eq!(gen3.len(), spec_plan.lanes.len() * 6);
+        assert!(
+            s_spec.forecasts.generation() > prev_forecast_gen,
+            "inline host_population observation must advance Forecasts"
+        );
+        for &tok in &emit_tokens {
+            expected_history.append(&[tok as u32], &[]).unwrap();
+        }
+        let got_h0 = &s_spec.request(h0).unwrap().history;
+        assert_eq!(got_h0.token_count(), expected_history.token_count());
+        assert_eq!(
+            got_h0.aligned_boundaries(),
+            expected_history.aligned_boundaries()
+        );
+        assert_eq!(
+            got_h0.key_at(64),
+            expected_history.key_at(64),
+            "batched history.append must produce bit-exact block hash boundaries"
+        );
+        assert_eq!(s_spec.submission_participants_pool.len(), 1);
+        assert_eq!(s_spec.submission_expected_tokens_pool.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "CPU release A/B benchmark: scheduler service delivery references, depth-2 pending reconcile, and commit/complete cycle"]
+    fn bench_scheduler_commit_complete_and_service_references_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. delivery_references_and_decode_batch at C512 (fixed-width & adaptive)
+        for &(label, fixed, iters) in &[
+            ("delivery_refs_c512_fixed", true, 500usize),
+            ("delivery_refs_c512_adaptive", false, 4_000usize),
+        ] {
+            let (s, _, rates) = build_high_concurrency_service_scheduler(512, 512, fixed);
+            let mut base_us = Vec::with_capacity(3);
+            let mut opt_us = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                let mut acc = 0.0f64;
+                for _ in 0..iters {
+                    let (refs, ms) =
+                        legacy_delivery_references_and_decode_batch(black_box(&s), black_box(&rates));
+                    acc += ms + refs[0].map_or(0.0, |r| r.served_share);
+                }
+                black_box(acc);
+                base_us.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let t1 = Instant::now();
+                let mut acc = 0.0f64;
+                let mut stack_refs = [None; REQUEST_LANES];
+                for _ in 0..iters {
+                    stack_refs[..s.slots.len()].fill(None);
+                    let ms = s.fill_delivery_references_and_decode_batch(
+                        black_box(&rates),
+                        &mut stack_refs[..s.slots.len()],
+                    );
+                    acc += ms + stack_refs[0].map_or(0.0, |r| r.served_share);
+                }
+                black_box(acc);
+                opt_us.push(t1.elapsed().as_secs_f64() * 1e6 / iters as f64);
+            }
+            base_us.sort_by(f64::total_cmp);
+            opt_us.sort_by(f64::total_cmp);
+            eprintln!(
+                "AB {label}: base={:.3}us opt={:.3}us speedup={:.2}x (base_runs={base_us:.3?} opt_runs={opt_us:.3?})",
+                base_us[1],
+                opt_us[1],
+                base_us[1] / opt_us[1]
+            );
+        }
+
+        // 2. Depth-2 pending_token_ceiling O(N^2) vs O(N) pending_by_slot at C512 (512 slots).
+        let (mut s, handles, _) = build_high_concurrency_service_scheduler(512, 512, false);
+        let lanes: Vec<ScheduledLane> = handles
+            .iter()
+            .map(|&h| ScheduledLane {
+                request: h,
+                start_position: 65,
+                tokens: 6,
+            })
+            .collect();
+        let mut lane_mask = LaneMask::EMPTY;
+        for l in &lanes {
+            lane_mask.insert(l.request.slot as usize);
+        }
+        let step = ScheduledStep {
+            draft_tokens: 5,
+            kind: GraphKind::Speculative,
+            batch_capacity: 512,
+            token_capacity: 6,
+            packed_token_capacity: 1536,
+            mixed: None,
+            lanes: lanes.clone(),
+            requires_feedback: false,
+        };
+        s.submissions.insert(
+            Fence(2),
+            Submission {
+                step: step.clone(),
+                lane_mask,
+                expected_finish_ns: 1_000_000,
+                estimated_duration_ns: 1_000_000,
+                participants: vec![None; 512],
+                participants_mask: LaneMask::EMPTY,
+                expected_tokens: vec![0.0; 512],
+                origin: PlanOrigin::Ordinary,
+                timing: SubmittedTiming {
+                    retained_ns: 1_000_000,
+                    observed_at_ns: Some(0),
+                    freshness: CostFreshness::Fresh,
+                    origin: TimingOrigin::Ordinary,
+                    credit_ns: 0.0,
+                    commit_ns: 0,
+                    selected_at_ns: 0,
+                    refresh_episode: None,
+                },
+                cold_seed_prefill: false,
+            },
+        );
+        let iters = 2_000usize;
+        let mut base_us = Vec::with_capacity(3);
+        let mut opt_us = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let mut sum = 0u64;
+            for _ in 0..iters {
+                for lane in black_box(&lanes) {
+                    sum = sum.wrapping_add(s.pending_token_ceiling(lane.request) as u64);
+                }
+            }
+            black_box(sum);
+            base_us.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+            let t1 = Instant::now();
+            let mut sum = 0u64;
+            for _ in 0..iters {
+                let mut pending_by_slot = [0u64; REQUEST_LANES];
+                for sub in s.submissions.values() {
+                    for sub_lane in &sub.lanes {
+                        let slot = sub_lane.request.slot as usize;
+                        if s.slots[slot]
+                            .request
+                            .as_ref()
+                            .is_some_and(|r| r.handle == sub_lane.request)
+                        {
+                            pending_by_slot[slot] = pending_by_slot[slot]
+                                .saturating_add(sub.lane_advance_ceiling(sub_lane) as u64);
+                        }
+                    }
+                }
+                for lane in black_box(&lanes) {
+                    sum = sum.wrapping_add(pending_by_slot[lane.request.slot as usize]);
+                }
+            }
+            black_box(sum);
+            opt_us.push(t1.elapsed().as_secs_f64() * 1e6 / iters as f64);
+        }
+        base_us.sort_by(f64::total_cmp);
+        opt_us.sort_by(f64::total_cmp);
+        eprintln!(
+            "AB depth2_pending_reconcile_c512: base={:.3}us opt={:.3}us speedup={:.2}x (base_runs={base_us:.3?} opt_runs={opt_us:.3?})",
+            base_us[1],
+            opt_us[1],
+            base_us[1] / opt_us[1]
+        );
+
+        // 3. service_participants + observe_service (C256 on 512-slot scheduler):
+        //    legacy allocating Vec<Option<ServiceParticipant>> + Vec<Option<f64>> + 4-pass refs
+        //    + full-slot pending clear vs pooled zero-alloc participants_into + single-pass refs + bitmask observe.
+        let (mut s_svc, _, _) = build_high_concurrency_service_scheduler(512, 256, false);
+        let mut timing = ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(1_000_000);
+        let useful_tokens = [4u64; REQUEST_LANES];
+        let svc_iters = 1_500usize;
+        let mut base_us = Vec::with_capacity(3);
+        let mut opt_us = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            let mut acc = 0usize;
+            for iter in 0..svc_iters {
+                let fence = Fence(iter as u64 + 1);
+                let mut participants = vec![None; s_svc.slots.len()];
+                let mut count = 0usize;
+                let mut ctx = ServiceRatesContext::new(&s_svc);
+                for (slot, entry) in s_svc.slots.iter().enumerate() {
+                    let Some(request) = entry.request.as_ref().filter(|r| {
+                        !matches!(r.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+                    }) else {
+                        continue;
+                    };
+                    count += 1;
+                    let (token_rate, delivery_rate) =
+                        s_svc.service_rates_with_context(request, &mut ctx);
+                    participants[slot] = Some(ServiceParticipant {
+                        handle: request.handle,
+                        token_rate,
+                        delivery_rate,
+                    });
+                }
+                let delivery_rates: Vec<_> = participants
+                    .iter()
+                    .map(|p| p.and_then(|p| p.delivery_rate))
+                    .collect();
+                let (references, _) =
+                    legacy_delivery_references_and_decode_batch(&s_svc, &delivery_rates);
+                for (slot, participant) in participants
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(s, p)| p.map(|p| (s, p)))
+                {
+                    let request = s_svc.slots[participant.handle.slot as usize]
+                        .request
+                        .as_mut()
+                        .unwrap();
+                    let prefill = request.consumed_tokens < request.prompt_tokens as u64;
+                    let service = &mut request.accounting.service;
+                    if let Some(rate) = participant.token_rate {
+                        let price = service
+                            .tokens
+                            .get_or_insert_with(|| ServicePrice::initial(rate / count as f64));
+                        if prefill {
+                            if let Some(previous) = service.prefill_rate {
+                                price.rebase(previous, rate);
+                            }
+                            service.prefill_rate = Some(rate);
+                        } else if let Some(previous) = service.prefill_rate.take() {
+                            price.rebase_upward(previous, rate);
+                        }
+                    } else if !prefill {
+                        service.prefill_rate = None;
+                    }
+                    if let Some(reference) = references[slot] {
+                        service
+                            .deliveries
+                            .get_or_insert_with(|| ServicePrice::initial(reference.served_share));
+                    }
+                }
+                for request in s_svc.slots.iter_mut().filter_map(|s| s.request.as_mut()) {
+                    request.accounting.service.pending_delivery = None;
+                }
+                if let Some(ns) = cost::observed_duration_ns(timing) {
+                    let duration_ms = ns as f64 / 1e6;
+                    let adaptation_ms = s_svc.policy.adaptation_ms;
+                    for participant in participants.iter().flatten() {
+                        let Some(request) = s_svc.slots[participant.handle.slot as usize]
+                            .request
+                            .as_mut()
+                            .filter(|r| r.handle == participant.handle)
+                        else {
+                            continue;
+                        };
+                        let output = request.accounting.pending_publication_fence == Some(fence)
+                            && useful_tokens[participant.handle.slot as usize] > 0;
+                        let service = &mut request.accounting.service;
+                        if let (Some(price), Some(rate)) =
+                            (&mut service.tokens, participant.token_rate)
+                        {
+                            price.observe(
+                                duration_ms,
+                                useful_tokens[participant.handle.slot as usize] as f64,
+                                rate,
+                                adaptation_ms,
+                            );
+                        }
+                        if let (Some(price), Some(_)) =
+                            (&mut service.deliveries, participant.delivery_rate)
+                        {
+                            if output {
+                                service.pending_delivery = Some(DeliveryObservation {
+                                    fence,
+                                    before: *price,
+                                    duration_ms,
+                                });
+                            }
+                            price.observe(duration_ms, 0.0, 1.0, adaptation_ms);
+                        } else if output && service.deliveries.is_none() {
+                            service.pending_delivery = Some(DeliveryObservation {
+                                fence,
+                                before: ServicePrice::initial(1.0),
+                                duration_ms,
+                            });
+                        }
+                    }
+                }
+                acc = acc.wrapping_add(count + fence.0 as usize);
+            }
+            black_box(acc);
+            base_us.push(t0.elapsed().as_secs_f64() * 1e6 / svc_iters as f64);
+
+            let t1 = Instant::now();
+            let mut acc = 0usize;
+            let mut pooled = vec![None; s_svc.slots.len()];
+            for iter in 0..svc_iters {
+                let fence = Fence(iter as u64 + 1);
+                let mask = s_svc.service_participants_into(&mut pooled);
+                s_svc.observe_service(
+                    fence,
+                    &pooled,
+                    mask,
+                    &useful_tokens[..s_svc.slots.len()],
+                    timing,
+                );
+                for slot in policy::bits(mask) {
+                    pooled[slot] = None;
+                }
+                acc = acc.wrapping_add(mask.count_ones() as usize);
+            }
+            black_box(acc);
+            opt_us.push(t1.elapsed().as_secs_f64() * 1e6 / svc_iters as f64);
+        }
+        base_us.sort_by(f64::total_cmp);
+        opt_us.sort_by(f64::total_cmp);
+        eprintln!(
+            "AB service_participants_observe_c256_of_512: base={:.3}us opt={:.3}us speedup={:.2}x (base_runs={base_us:.3?} opt_runs={opt_us:.3?})",
+            base_us[1],
+            opt_us[1],
+            base_us[1] / opt_us[1]
+        );
     }
 }
