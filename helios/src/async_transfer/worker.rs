@@ -3810,7 +3810,7 @@ mod unit_tests {
                 _reserved: 0,
             });
             let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 500 && Instant::now() < deadline {
+            while (rig.dev_comp(1) < 500 || rig.host_comp(1) < 500) && Instant::now() < deadline {
                 thread::sleep(Duration::from_micros(50));
             }
             assert_eq!(rig.host_comp(1), 500);
@@ -3915,7 +3915,11 @@ mod unit_tests {
                 _reserved: 0,
             });
             let deadline = Instant::now() + Duration::from_secs(2);
-            while rig.dev_comp(1) < 600 && Instant::now() < deadline {
+            while (rig.dev_comp(1) < 600
+                || rig.host_comp(1) < 600
+                || runtime.snapshot().completed_cmds < 3)
+                && Instant::now() < deadline
+            {
                 thread::sleep(Duration::from_micros(50));
             }
             assert_eq!(rig.host_comp(1), 600);
