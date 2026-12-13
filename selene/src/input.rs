@@ -7,8 +7,9 @@
 //! CPU prepared-input records retained beside GPU checkpoint records.
 
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map::RandomState},
     fs,
+    hash::{BuildHasher, Hasher},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -20,6 +21,80 @@ use std::{
 };
 
 use super::record::checksum;
+
+/// Per-process randomly seeded SplitMix64 hasher for 32-byte `InputKey` maps.
+/// Replaces SipHash-1-3 on internal cache indexes while preserving per-process
+/// hash randomization against collision attacks.
+#[derive(Clone, Copy)]
+struct SeededKeyBuildHasher {
+    seed: u64,
+}
+
+impl SeededKeyBuildHasher {
+    fn new() -> Self {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(0x9e37_79b9_7f4a_7c15);
+        Self { seed: h.finish() }
+    }
+}
+
+struct SeededKeyHasher {
+    state: u64,
+}
+
+impl Hasher for SeededKeyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            self.state = self
+                .state
+                .wrapping_add(word)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.state ^= self.state >> 30;
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for &b in rem {
+                tail = (tail << 8) | u64::from(b);
+            }
+            self.state = self
+                .state
+                .wrapping_add(tail)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.state = self
+            .state
+            .wrapping_add(i)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.state ^= self.state >> 30;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+impl BuildHasher for SeededKeyBuildHasher {
+    type Hasher = SeededKeyHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        SeededKeyHasher { state: self.seed }
+    }
+}
+
+const LRU_NONE: u32 = u32::MAX;
 
 pub type InputKey = [u8; 32];
 const HEADER: usize = 88;
@@ -180,12 +255,38 @@ struct Staging {
     limit: u64,
     queued: u64,
     leases: Vec<(Weak<PreparedInputRecord>, u64, bool)>,
+    leased_bytes: u64,
 }
 impl Staging {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            queued: 0,
+            leases: Vec::new(),
+            leased_bytes: 0,
+        }
+    }
+    fn record_lease(&mut self, record: Weak<PreparedInputRecord>, bytes: u64, retained: bool) {
+        self.leases.push((record, bytes, retained));
+        self.leased_bytes = self.leased_bytes.saturating_add(bytes);
+    }
+    fn prune_leases(&mut self) {
+        let mut index = 0;
+        while index < self.leases.len() {
+            let (ref record, _, retained) = self.leases[index];
+            if record.strong_count() <= usize::from(retained) {
+                let (_, bytes, _) = self.leases.swap_remove(index);
+                self.leased_bytes = self.leased_bytes.saturating_sub(bytes);
+            } else {
+                index += 1;
+            }
+        }
+    }
     fn used(&mut self) -> u64 {
-        self.leases
-            .retain(|(record, _, retained)| record.strong_count() > usize::from(*retained));
-        self.queued + self.leases.iter().map(|(_, bytes, _)| bytes).sum::<u64>()
+        if !self.leases.is_empty() {
+            self.prune_leases();
+        }
+        self.queued + self.leased_bytes
     }
 }
 struct Reservation {
@@ -213,7 +314,13 @@ impl Drop for Reservation {
 }
 
 type Waiters = Arc<
-    Mutex<HashMap<(InputKey, bool, u64), Vec<mpsc::SyncSender<Option<Arc<PreparedInputRecord>>>>>>,
+    Mutex<
+        HashMap<
+            (InputKey, bool, u64),
+            Vec<mpsc::SyncSender<Option<Arc<PreparedInputRecord>>>>,
+            SeededKeyBuildHasher,
+        >,
+    >,
 >;
 enum Job {
     Invalidate(InputKey),
@@ -233,6 +340,11 @@ struct Owner {
     /// When zero, `get_blocking` can serve in-memory hits directly without a
     /// channel/worker round-trip while preserving FIFO visibility of all mutations.
     pending_mutations: Arc<AtomicU64>,
+    /// Lock-free hit counters for direct in-memory `try_get_memory_fast` hits,
+    /// folded into `InputStore::stats()` so hot RAM hits never contend on the
+    /// worker's `stats` mutex.
+    fast_payload_hits: AtomicU64,
+    fast_metadata_hits: AtomicU64,
     waiters: Waiters,
     generation: AtomicU64,
     invalidations: Arc<Mutex<Vec<InputKey>>>,
@@ -283,11 +395,7 @@ impl InputStore {
         staging_capacity: u64,
         observer: Option<Arc<dyn super::record::ScanObserver>>,
     ) -> crate::Result<Self> {
-        let staging = Arc::new(Mutex::new(Staging {
-            limit: staging_capacity,
-            queued: 0,
-            leases: Vec::new(),
-        }));
+        let staging = Arc::new(Mutex::new(Staging::new(staging_capacity)));
         let worker_staging = staging.clone();
         let memory_cache = Arc::new(Mutex::new(MemoryCache::new(memory)));
         let worker_memory = memory_cache.clone();
@@ -299,7 +407,9 @@ impl InputStore {
             ..InputStats::default()
         }));
         let shared = stats.clone();
-        let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
+        let waiters: Waiters = Arc::new(Mutex::new(HashMap::with_hasher(
+            SeededKeyBuildHasher::new(),
+        )));
         let pending = waiters.clone();
         let invalidations: Arc<Mutex<Vec<InputKey>>> = Arc::new(Mutex::new(Vec::new()));
         let worker_invalidations = invalidations.clone();
@@ -364,6 +474,8 @@ impl InputStore {
                 memory_limit: memory,
                 memory: memory_cache,
                 pending_mutations,
+                fast_payload_hits: AtomicU64::new(0),
+                fast_metadata_hits: AtomicU64::new(0),
                 waiters,
                 generation: AtomicU64::new(0),
                 invalidations,
@@ -431,13 +543,12 @@ impl InputStore {
             }
             memory.get(key, payload)?
         };
-        let mut s = self.owner.stats.lock().unwrap();
-        s.hits += 1;
-        s.memory_hits += 1;
         if payload {
-            s.payload_hits += 1;
+            self.owner.fast_payload_hits.fetch_add(1, Ordering::Release);
         } else {
-            s.metadata_hits += 1;
+            self.owner
+                .fast_metadata_hits
+                .fetch_add(1, Ordering::Release);
         }
         Some(record)
     }
@@ -530,6 +641,13 @@ impl InputStore {
     }
     pub fn stats(&self) -> InputStats {
         let mut snapshot = *self.owner.stats.lock().unwrap();
+        let fast_payload = self.owner.fast_payload_hits.load(Ordering::Acquire);
+        let fast_metadata = self.owner.fast_metadata_hits.load(Ordering::Acquire);
+        let fast_total = fast_payload + fast_metadata;
+        snapshot.hits += fast_total;
+        snapshot.memory_hits += fast_total;
+        snapshot.payload_hits += fast_payload;
+        snapshot.metadata_hits += fast_metadata;
         {
             let mut staging = self.owner.staging.lock().unwrap();
             snapshot.staging_bytes = staging.used();
@@ -537,39 +655,50 @@ impl InputStore {
         }
         if self.owner.memory_limit != 0 {
             let mut memory = self.owner.memory.lock().unwrap();
-            snapshot.memory_records = memory.entries.len();
+            snapshot.memory_records = memory.len();
             snapshot.memory_bytes = memory.total_bytes();
         }
         snapshot
     }
 }
-struct MemoryEntry {
+struct MemoryNode {
+    key: InputKey,
     record: Arc<PreparedInputRecord>,
     bytes: u64,
-    touched: u64,
+    prev: u32,
+    next: u32,
 }
 struct MemoryCache {
     limit: u64,
-    entries: HashMap<InputKey, MemoryEntry>,
-    /// Strictly ascending `(touched, key)` LRU order so eviction visits oldest
-    /// entries first in O(1) amortized per victim instead of scanning the map.
-    order: BTreeSet<(u64, InputKey)>,
+    index: HashMap<InputKey, u32, SeededKeyBuildHasher>,
+    slots: Vec<Option<MemoryNode>>,
+    free: Vec<u32>,
+    /// Intrusive doubly-linked LRU list (`head` = oldest / LRU, `tail` = newest / MRU).
+    /// Provides O(1) hit promotion, O(1) insertion/removal, and direct slot-indexed
+    /// eviction scans with zero B-tree traversals or secondary hash lookups.
+    head: u32,
+    tail: u32,
     resident_bytes: u64,
     leased: Vec<(Weak<PreparedInputRecord>, u64)>,
     leased_bytes: u64,
-    clock: u64,
 }
 impl MemoryCache {
     fn new(limit: u64) -> Self {
         Self {
             limit,
-            entries: HashMap::new(),
-            order: BTreeSet::new(),
+            index: HashMap::with_hasher(SeededKeyBuildHasher::new()),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
             resident_bytes: 0,
             leased: Vec::new(),
             leased_bytes: 0,
-            clock: 0,
         }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
     }
     fn prune_leased(&mut self) {
         let mut index = 0;
@@ -588,41 +717,78 @@ impl MemoryCache {
         }
         self.resident_bytes + self.leased_bytes
     }
-    fn remove_entry(&mut self, key: &InputKey) -> Option<MemoryEntry> {
-        let entry = self.entries.remove(key)?;
-        let removed = self.order.remove(&(entry.touched, *key));
-        debug_assert!(removed);
-        self.resident_bytes = self.resident_bytes.saturating_sub(entry.bytes);
-        Some(entry)
+    #[inline]
+    fn unlink_slot(&mut self, slot: u32) {
+        let (prev, next) = {
+            let node = self.slots[slot as usize].as_mut().unwrap();
+            let pair = (node.prev, node.next);
+            node.prev = LRU_NONE;
+            node.next = LRU_NONE;
+            pair
+        };
+        if prev != LRU_NONE {
+            self.slots[prev as usize].as_mut().unwrap().next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.slots[next as usize].as_mut().unwrap().prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+    #[inline]
+    fn push_tail_slot(&mut self, slot: u32) {
+        let old_tail = self.tail;
+        {
+            let node = self.slots[slot as usize].as_mut().unwrap();
+            node.prev = old_tail;
+            node.next = LRU_NONE;
+        }
+        if old_tail != LRU_NONE {
+            self.slots[old_tail as usize].as_mut().unwrap().next = slot;
+        } else {
+            self.head = slot;
+        }
+        self.tail = slot;
+    }
+    #[inline]
+    fn move_to_tail(&mut self, slot: u32) {
+        if self.tail == slot {
+            return;
+        }
+        self.unlink_slot(slot);
+        self.push_tail_slot(slot);
+    }
+    fn remove_slot(&mut self, slot: u32) -> MemoryNode {
+        self.unlink_slot(slot);
+        let node = self.slots[slot as usize].take().unwrap();
+        let removed = self.index.remove(&node.key);
+        debug_assert_eq!(removed, Some(slot));
+        self.free.push(slot);
+        self.resident_bytes = self.resident_bytes.saturating_sub(node.bytes);
+        node
     }
     fn invalidate_key(&mut self, key: &InputKey) {
-        if let Some(entry) = self.remove_entry(key) {
-            if Arc::strong_count(&entry.record) > 1 {
-                self.leased
-                    .push((Arc::downgrade(&entry.record), entry.bytes));
-                self.leased_bytes += entry.bytes;
+        if let Some(&slot) = self.index.get(key) {
+            let node = self.remove_slot(slot);
+            if Arc::strong_count(&node.record) > 1 {
+                self.leased.push((Arc::downgrade(&node.record), node.bytes));
+                self.leased_bytes += node.bytes;
             }
         }
     }
     fn get(&mut self, key: InputKey, payload: bool) -> Option<Arc<PreparedInputRecord>> {
-        let (record, old_touched) = {
-            let entry = self.entries.get_mut(&key)?;
-            if payload && entry.record.payload.is_none() {
+        let &slot = self.index.get(&key)?;
+        let record = {
+            let node = self.slots[slot as usize].as_ref().unwrap();
+            if payload && node.record.payload.is_none() {
                 return None;
             }
-            let old_touched = entry.touched;
-            if old_touched != self.clock {
-                self.clock += 1;
-                entry.touched = self.clock;
-                (entry.record.clone(), Some(old_touched))
-            } else {
-                (entry.record.clone(), None)
-            }
+            node.record.clone()
         };
-        if let Some(old_touched) = old_touched {
-            let removed = self.order.remove(&(old_touched, key));
-            debug_assert!(removed);
-            self.order.insert((self.clock, key));
+        if self.tail != slot {
+            self.move_to_tail(slot);
         }
         Some(record)
     }
@@ -631,12 +797,14 @@ impl MemoryCache {
         if self.limit == 0 || record_bytes > self.limit {
             return false;
         }
-        let existing_reclaimable = if let Some(entry) = self.entries.get(&key) {
-            if entry.record.payload.is_some() || record.payload.is_none() {
+        let existing_slot = self.index.get(&key).copied();
+        let existing_reclaimable = if let Some(slot) = existing_slot {
+            let node = self.slots[slot as usize].as_ref().unwrap();
+            if node.record.payload.is_some() || record.payload.is_none() {
                 return false;
             }
-            if Arc::strong_count(&entry.record) == 1 {
-                entry.bytes
+            if Arc::strong_count(&node.record) == 1 {
+                node.bytes
             } else {
                 0
             }
@@ -646,64 +814,283 @@ impl MemoryCache {
         let total = self.total_bytes();
         let headroom = self.limit - record_bytes;
         let target_free = total.saturating_sub(headroom);
-        let mut first_victim: Option<InputKey> = None;
-        let mut extra_victims: Vec<InputKey> = Vec::new();
+        let mut inline_victims = [LRU_NONE; 16];
+        let mut inline_len = 0usize;
+        let mut extra_victims: Vec<u32> = Vec::new();
         if target_free > existing_reclaimable {
             let mut remaining = target_free - existing_reclaimable;
             // Verify unleased entries can satisfy the budget before mutating the cache.
-            for &(_, candidate_key) in &self.order {
-                if candidate_key == key {
-                    continue;
-                }
-                let entry = &self.entries[&candidate_key];
-                if Arc::strong_count(&entry.record) == 1 {
-                    if first_victim.is_none() {
-                        first_victim = Some(candidate_key);
+            let mut cur = self.head;
+            while cur != LRU_NONE {
+                let node = self.slots[cur as usize].as_ref().unwrap();
+                let next = node.next;
+                if Some(cur) != existing_slot && Arc::strong_count(&node.record) == 1 {
+                    if inline_len < inline_victims.len() {
+                        inline_victims[inline_len] = cur;
+                        inline_len += 1;
                     } else {
-                        extra_victims.push(candidate_key);
+                        extra_victims.push(cur);
                     }
-                    remaining = remaining.saturating_sub(entry.bytes);
+                    remaining = remaining.saturating_sub(node.bytes);
                     if remaining == 0 {
                         break;
                     }
                 }
+                cur = next;
             }
             if remaining > 0 {
                 return false;
             }
         }
-        if let Some(entry) = self.remove_entry(&key) {
-            if Arc::strong_count(&entry.record) > 1 {
-                self.leased
-                    .push((Arc::downgrade(&entry.record), entry.bytes));
-                self.leased_bytes += entry.bytes;
+        for &victim_slot in &inline_victims[..inline_len] {
+            self.remove_slot(victim_slot);
+        }
+        for victim_slot in extra_victims {
+            self.remove_slot(victim_slot);
+        }
+        if let Some(slot) = existing_slot {
+            // In-place metadata -> payload upgrade: reuse the existing slot and hash entry.
+            let old_node = self.slots[slot as usize].as_mut().unwrap();
+            let old_bytes = old_node.bytes;
+            let old_record = std::mem::replace(&mut old_node.record, record);
+            old_node.bytes = record_bytes;
+            self.resident_bytes = self.resident_bytes.saturating_sub(old_bytes) + record_bytes;
+            if Arc::strong_count(&old_record) > 1 {
+                self.leased.push((Arc::downgrade(&old_record), old_bytes));
+                self.leased_bytes += old_bytes;
             }
+            self.move_to_tail(slot);
+        } else {
+            let slot = if let Some(free_slot) = self.free.pop() {
+                self.slots[free_slot as usize] = Some(MemoryNode {
+                    key,
+                    record,
+                    bytes: record_bytes,
+                    prev: LRU_NONE,
+                    next: LRU_NONE,
+                });
+                free_slot
+            } else {
+                let new_slot =
+                    u32::try_from(self.slots.len()).expect("memory cache slot count fits in u32");
+                self.slots.push(Some(MemoryNode {
+                    key,
+                    record,
+                    bytes: record_bytes,
+                    prev: LRU_NONE,
+                    next: LRU_NONE,
+                }));
+                new_slot
+            };
+            self.index.insert(key, slot);
+            self.push_tail_slot(slot);
+            self.resident_bytes += record_bytes;
         }
-        if let Some(victim_key) = first_victim {
-            self.remove_entry(&victim_key);
-        }
-        for victim_key in extra_victims {
-            self.remove_entry(&victim_key);
-        }
-        self.clock += 1;
-        let touched = self.clock;
-        self.entries.insert(
-            key,
-            MemoryEntry {
-                record,
-                bytes: record_bytes,
-                touched,
-            },
-        );
-        self.order.insert((touched, key));
-        self.resident_bytes += record_bytes;
         true
     }
+    #[cfg(test)]
+    fn assert_lru_invariants(&self) -> u64 {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        let mut cur = self.head;
+        let mut prev = LRU_NONE;
+        while cur != LRU_NONE {
+            let node = self.slots[cur as usize]
+                .as_ref()
+                .expect("live LRU slot must be occupied");
+            assert_eq!(node.prev, prev, "MemoryCache prev link mismatch");
+            assert_eq!(self.index.get(&node.key), Some(&cur));
+            count += 1;
+            bytes += node.record.bytes();
+            assert_eq!(node.bytes, node.record.bytes());
+            assert!(count <= self.slots.len(), "MemoryCache LRU cycle detected");
+            prev = cur;
+            cur = node.next;
+        }
+        assert_eq!(prev, self.tail, "MemoryCache tail link mismatch");
+        assert_eq!(count, self.index.len(), "MemoryCache LRU len mismatch");
+        assert_eq!(
+            bytes, self.resident_bytes,
+            "MemoryCache resident_bytes mismatch"
+        );
+        bytes
+    }
 }
-struct DiskEntry {
+struct DiskNode {
+    key: InputKey,
     bytes: u64,
-    touched: u64,
     has_payload: bool,
+    prev: u32,
+    next: u32,
+}
+/// O(1) slot-arena + intrusive doubly-linked LRU index for on-disk prepared inputs.
+///
+/// Startup `scan` inserts entries in ascending `InputKey` order (`file_name` hex
+/// sort order) so untouched boot-scanned records sit oldest-first in ascending key
+/// order, matching the prior `BTreeSet<(0, key)>` tie-break order exactly; every
+/// subsequent touch or write moves or appends at `tail`.
+struct DiskIndex {
+    index: HashMap<InputKey, u32, SeededKeyBuildHasher>,
+    slots: Vec<Option<DiskNode>>,
+    free: Vec<u32>,
+    head: u32,
+    tail: u32,
+    resident_bytes: u64,
+}
+impl DiskIndex {
+    fn new() -> Self {
+        Self {
+            index: HashMap::with_hasher(SeededKeyBuildHasher::new()),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+            resident_bytes: 0,
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+    #[inline]
+    fn contains_key(&self, key: &InputKey) -> bool {
+        self.index.contains_key(key)
+    }
+    #[inline]
+    fn get(&self, key: &InputKey) -> Option<(u64, bool)> {
+        let &slot = self.index.get(key)?;
+        let node = self.slots[slot as usize].as_ref().unwrap();
+        Some((node.bytes, node.has_payload))
+    }
+    #[inline]
+    fn oldest_key(&self) -> Option<InputKey> {
+        if self.head == LRU_NONE {
+            None
+        } else {
+            Some(self.slots[self.head as usize].as_ref().unwrap().key)
+        }
+    }
+    #[inline]
+    fn unlink_slot(&mut self, slot: u32) {
+        let (prev, next) = {
+            let node = self.slots[slot as usize].as_mut().unwrap();
+            let pair = (node.prev, node.next);
+            node.prev = LRU_NONE;
+            node.next = LRU_NONE;
+            pair
+        };
+        if prev != LRU_NONE {
+            self.slots[prev as usize].as_mut().unwrap().next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.slots[next as usize].as_mut().unwrap().prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+    #[inline]
+    fn push_tail_slot(&mut self, slot: u32) {
+        let old_tail = self.tail;
+        {
+            let node = self.slots[slot as usize].as_mut().unwrap();
+            node.prev = old_tail;
+            node.next = LRU_NONE;
+        }
+        if old_tail != LRU_NONE {
+            self.slots[old_tail as usize].as_mut().unwrap().next = slot;
+        } else {
+            self.head = slot;
+        }
+        self.tail = slot;
+    }
+    #[inline]
+    fn move_to_tail(&mut self, slot: u32) {
+        if self.tail == slot {
+            return;
+        }
+        self.unlink_slot(slot);
+        self.push_tail_slot(slot);
+    }
+    fn insert(&mut self, key: InputKey, bytes: u64, has_payload: bool) -> Option<u64> {
+        if let Some(&slot) = self.index.get(&key) {
+            let prev_bytes = {
+                let node = self.slots[slot as usize].as_mut().unwrap();
+                let prev = node.bytes;
+                node.bytes = bytes;
+                node.has_payload = has_payload;
+                prev
+            };
+            self.resident_bytes = self.resident_bytes.saturating_sub(prev_bytes) + bytes;
+            self.move_to_tail(slot);
+            return Some(prev_bytes);
+        }
+        let slot = if let Some(free_slot) = self.free.pop() {
+            self.slots[free_slot as usize] = Some(DiskNode {
+                key,
+                bytes,
+                has_payload,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            });
+            free_slot
+        } else {
+            let new_slot =
+                u32::try_from(self.slots.len()).expect("disk index slot count fits in u32");
+            self.slots.push(Some(DiskNode {
+                key,
+                bytes,
+                has_payload,
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            }));
+            new_slot
+        };
+        self.index.insert(key, slot);
+        self.push_tail_slot(slot);
+        self.resident_bytes += bytes;
+        None
+    }
+    fn touch(&mut self, key: &InputKey) {
+        if let Some(&slot) = self.index.get(key) {
+            self.move_to_tail(slot);
+        }
+    }
+    fn remove(&mut self, key: &InputKey) -> Option<u64> {
+        let slot = self.index.remove(key)?;
+        self.unlink_slot(slot);
+        let node = self.slots[slot as usize].take().unwrap();
+        self.free.push(slot);
+        self.resident_bytes = self.resident_bytes.saturating_sub(node.bytes);
+        Some(node.bytes)
+    }
+    #[cfg(test)]
+    fn assert_lru_invariants(&self) -> u64 {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        let mut cur = self.head;
+        let mut prev = LRU_NONE;
+        while cur != LRU_NONE {
+            let node = self.slots[cur as usize]
+                .as_ref()
+                .expect("live DiskIndex slot must be occupied");
+            assert_eq!(node.prev, prev, "DiskIndex prev link mismatch");
+            assert_eq!(self.index.get(&node.key), Some(&cur));
+            count += 1;
+            bytes += node.bytes;
+            assert!(count <= self.slots.len(), "DiskIndex LRU cycle detected");
+            prev = cur;
+            cur = node.next;
+        }
+        assert_eq!(prev, self.tail, "DiskIndex tail link mismatch");
+        assert_eq!(count, self.index.len(), "DiskIndex LRU len mismatch");
+        assert_eq!(
+            bytes, self.resident_bytes,
+            "DiskIndex resident_bytes mismatch"
+        );
+        bytes
+    }
 }
 struct Worker {
     staging: Arc<Mutex<Staging>>,
@@ -712,10 +1099,7 @@ struct Worker {
     budget: Arc<DiskBudget>,
     stats: Arc<Mutex<InputStats>>,
     memory: Arc<Mutex<MemoryCache>>,
-    disk: HashMap<InputKey, DiskEntry>,
-    disk_order: BTreeSet<(u64, InputKey)>,
-    disk_resident_bytes: u64,
-    disk_clock: u64,
+    disk: DiskIndex,
     orphan_bytes: u64,
     disk_writes_blocked: bool,
 }
@@ -736,58 +1120,22 @@ impl Worker {
             budget,
             stats,
             memory,
-            disk: HashMap::new(),
-            disk_order: BTreeSet::new(),
-            disk_resident_bytes: 0,
-            disk_clock: 0,
+            disk: DiskIndex::new(),
             orphan_bytes: 0,
             disk_writes_blocked: false,
         };
         if let Err(error) = w.scan(observer) {
-            w.budget.release_input(w.disk_resident_bytes);
+            w.budget.release_input(w.disk.resident_bytes);
             return Err(error);
         }
         w.refresh();
         Ok(w)
     }
-    fn insert_disk_entry(
-        &mut self,
-        key: InputKey,
-        bytes: u64,
-        touched: u64,
-        has_payload: bool,
-    ) -> Option<DiskEntry> {
-        let previous = self.disk.insert(
-            key,
-            DiskEntry {
-                bytes,
-                touched,
-                has_payload,
-            },
-        );
-        if let Some(prev) = &previous {
-            let removed = self.disk_order.remove(&(prev.touched, key));
-            debug_assert!(removed);
-            self.disk_resident_bytes = self.disk_resident_bytes.saturating_sub(prev.bytes);
-        }
-        self.disk_order.insert((touched, key));
-        self.disk_resident_bytes += bytes;
-        previous
+    fn insert_disk_entry(&mut self, key: InputKey, bytes: u64, has_payload: bool) -> Option<u64> {
+        self.disk.insert(key, bytes, has_payload)
     }
     fn touch_disk_entry(&mut self, key: &InputKey) {
-        let Some(entry) = self.disk.get_mut(key) else {
-            return;
-        };
-        let old_touched = entry.touched;
-        if old_touched != 0 && old_touched == self.disk_clock {
-            return;
-        }
-        self.disk_clock += 1;
-        let touched = self.disk_clock;
-        entry.touched = touched;
-        let removed = self.disk_order.remove(&(old_touched, *key));
-        debug_assert!(removed);
-        self.disk_order.insert((touched, *key));
+        self.disk.touch(key);
     }
     fn scan(
         &mut self,
@@ -860,12 +1208,15 @@ impl Worker {
                 failure("remove incomplete prepared-input record", &path, error)
             })?;
         }
+        let mut prev_scanned_key: Option<InputKey> = None;
         for (path, result) in entries.into_iter().zip(inspected) {
             match result {
                 Ok((key, bytes, has_payload))
                     if self.disk.len() < MAX_DISK_RECORDS && self.budget.reserve_input(bytes) =>
                 {
-                    self.insert_disk_entry(key, bytes, 0, has_payload);
+                    debug_assert!(prev_scanned_key.is_none_or(|prev| prev < key));
+                    prev_scanned_key = Some(key);
+                    self.insert_disk_entry(key, bytes, has_payload);
                 }
                 _ => fs::remove_file(&path)
                     .map_err(|error| failure("remove prepared-input record", &path, error))?,
@@ -1016,14 +1367,14 @@ impl Worker {
             }
         }
         let entry_bytes = {
-            let entry = self.disk.get(&key)?;
-            if payload && !entry.has_payload {
+            let (bytes, has_payload) = self.disk.get(&key)?;
+            if payload && !has_payload {
                 return None;
             }
-            entry.bytes
+            bytes
         };
         self.touch_disk_entry(&key);
-        let path = self.directory.as_ref()?.join(file_name(&key));
+        let path = record_path(self.directory.as_ref()?, &key);
         let opened = match open_and_parse(&path) {
             Ok(opened) => opened,
             Err(_) => {
@@ -1048,11 +1399,10 @@ impl Worker {
                 self.stats.lock().unwrap().disk_hits += 1;
                 let record = Arc::new(record);
                 let retained = self.retain(key, record.clone());
-                self.staging.lock().unwrap().leases.push((
-                    Arc::downgrade(&record),
-                    bytes,
-                    retained,
-                ));
+                self.staging
+                    .lock()
+                    .unwrap()
+                    .record_lease(Arc::downgrade(&record), bytes, retained);
                 drop(reservation);
                 Some(record)
             }
@@ -1076,20 +1426,17 @@ impl Worker {
         let Some(directory) = &self.directory else {
             return false;
         };
-        match fs::remove_file(directory.join(file_name(key))) {
+        match fs::remove_file(record_path(directory, key)) {
             Ok(()) => (),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(_) => return false,
         }
-        let entry = self.disk.remove(key).unwrap();
-        let removed = self.disk_order.remove(&(entry.touched, *key));
-        debug_assert!(removed);
-        self.disk_resident_bytes = self.disk_resident_bytes.saturating_sub(entry.bytes);
-        self.budget.release_input(entry.bytes);
+        let bytes = self.disk.remove(key).unwrap();
+        self.budget.release_input(bytes);
         true
     }
     fn evict_disk(&mut self) -> bool {
-        let Some(&(_, key)) = self.disk_order.first() else {
+        let Some(key) = self.disk.oldest_key() else {
             return false;
         };
         self.remove_disk(&key)
@@ -1112,7 +1459,7 @@ impl Worker {
         if self
             .disk
             .get(&key)
-            .is_some_and(|entry| entry.has_payload || record.payload.is_none())
+            .is_some_and(|(_, has_payload)| has_payload || record.payload.is_none())
         {
             return true;
         }
@@ -1133,15 +1480,13 @@ impl Worker {
                 return false;
             }
         }
-        let path = dir.join(file_name(&key));
+        let path = record_path(&dir, &key);
         match write(&path, key, &record) {
             Ok(()) => {
-                self.disk_clock += 1;
-                let touched = self.disk_clock;
-                if let Some(previous) =
-                    self.insert_disk_entry(key, bytes, touched, record.payload.is_some())
+                if let Some(prev_bytes) =
+                    self.insert_disk_entry(key, bytes, record.payload.is_some())
                 {
-                    self.budget.release_input(previous.bytes);
+                    self.budget.release_input(prev_bytes);
                 }
                 self.stats.lock().unwrap().stored += 1;
             }
@@ -1165,7 +1510,7 @@ impl Worker {
             (0, 0)
         } else {
             let mut memory = self.memory.lock().unwrap();
-            (memory.entries.len(), memory.total_bytes())
+            (memory.len(), memory.total_bytes())
         };
         let mut s = self.stats.lock().unwrap();
         s.memory_records = memory_records;
@@ -1173,7 +1518,7 @@ impl Worker {
         s.disk_records = self.disk.len();
         s.index_bytes = self.disk.len() as u64 * ENTRY_BYTES;
         s.memory_limit = self.limit;
-        s.disk_bytes = self.disk_resident_bytes + self.orphan_bytes;
+        s.disk_bytes = self.disk.resident_bytes + self.orphan_bytes;
     }
 }
 fn is_temporary_name(name: &str) -> bool {
@@ -1194,6 +1539,12 @@ fn file_name_bytes(key: &InputKey) -> [u8; 70] {
     bytes[64..70].copy_from_slice(b".input");
     bytes
 }
+fn record_path(directory: &Path, key: &InputKey) -> PathBuf {
+    let bytes = file_name_bytes(key);
+    let name = std::str::from_utf8(&bytes).expect("ASCII hex file name is valid UTF-8");
+    directory.join(name)
+}
+#[cfg(test)]
 fn file_name(key: &InputKey) -> String {
     let bytes = file_name_bytes(key);
     std::str::from_utf8(&bytes)
@@ -1382,6 +1733,8 @@ fn write(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     struct Directory(PathBuf);
     impl Directory {
@@ -2308,14 +2661,11 @@ mod tests {
                 }
             }
 
-            let fast_keys: BTreeSet<InputKey> = fast.entries.keys().copied().collect();
+            let fast_keys: BTreeSet<InputKey> = fast.index.keys().copied().collect();
             let oracle_keys: BTreeSet<InputKey> = oracle.memory.keys().copied().collect();
             assert_eq!(fast_keys, oracle_keys, "resident key set diverged at step {step}");
-            assert_eq!(fast.order.len(), fast.entries.len());
-            assert_eq!(
-                fast.resident_bytes,
-                fast.entries.values().map(|e| e.record.bytes()).sum::<u64>()
-            );
+            let sum_bytes = fast.assert_lru_invariants();
+            assert_eq!(fast.resident_bytes, sum_bytes);
             assert_eq!(
                 fast.total_bytes(),
                 oracle.memory_bytes(),
@@ -2563,9 +2913,9 @@ mod tests {
         assert!(fast_mem.retain(churn_keys[3072], fast_bulk));
         let fast_mem_dt = t0.elapsed();
         black_box(fast_pins.len());
-        assert_eq!(fast_mem.entries.len(), leg_mem.memory.len());
+        assert_eq!(fast_mem.len(), leg_mem.memory.len());
         assert_eq!(fast_mem.total_bytes(), leg_mem.memory_bytes());
-        let fast_keys: BTreeSet<InputKey> = fast_mem.entries.keys().copied().collect();
+        let fast_keys: BTreeSet<InputKey> = fast_mem.index.keys().copied().collect();
         let leg_keys: BTreeSet<InputKey> = leg_mem.memory.keys().copied().collect();
         assert_eq!(fast_keys, leg_keys);
         println!(
@@ -2576,11 +2926,18 @@ mod tests {
         );
 
         // 4. Disk LRU eviction + refresh accounting at MAX_DISK_RECORDS = 4,096.
+        struct LegacyDiskEntry {
+            bytes: u64,
+            touched: u64,
+            #[allow(dead_code)]
+            has_payload: bool,
+        }
         let disk_keys: Vec<InputKey> = (0u64..(MAX_DISK_RECORDS as u64 + 512))
             .map(|i| indexed_key(0x72, i))
             .collect();
         let t0 = Instant::now();
-        let mut leg_disk: HashMap<InputKey, DiskEntry> = HashMap::with_capacity(MAX_DISK_RECORDS);
+        let mut leg_disk: HashMap<InputKey, LegacyDiskEntry> =
+            HashMap::with_capacity(MAX_DISK_RECORDS);
         let mut leg_sum = 0u64;
         for (i, &k) in disk_keys.iter().enumerate() {
             if leg_disk.len() >= MAX_DISK_RECORDS {
@@ -2589,7 +2946,7 @@ mod tests {
             }
             leg_disk.insert(
                 k,
-                DiskEntry {
+                LegacyDiskEntry {
                     bytes: 65_536,
                     touched: (i + 1) as u64,
                     has_payload: true,
@@ -2600,29 +2957,15 @@ mod tests {
         let leg_disk_dt = t0.elapsed();
 
         let t0 = Instant::now();
-        let mut fast_disk: HashMap<InputKey, DiskEntry> = HashMap::with_capacity(MAX_DISK_RECORDS);
-        let mut fast_order: BTreeSet<(u64, InputKey)> = BTreeSet::new();
-        let mut fast_bytes = 0u64;
+        let mut fast_disk = DiskIndex::new();
         let mut fast_sum = 0u64;
-        for (i, &k) in disk_keys.iter().enumerate() {
+        for &k in &disk_keys {
             if fast_disk.len() >= MAX_DISK_RECORDS {
-                let (touched, victim) = fast_order.pop_first().unwrap();
-                let removed = fast_disk.remove(&victim).unwrap();
-                debug_assert_eq!(removed.touched, touched);
-                fast_bytes -= removed.bytes;
+                let victim = fast_disk.oldest_key().unwrap();
+                fast_disk.remove(&victim).unwrap();
             }
-            let touched = (i + 1) as u64;
-            fast_disk.insert(
-                k,
-                DiskEntry {
-                    bytes: 65_536,
-                    touched,
-                    has_payload: true,
-                },
-            );
-            fast_order.insert((touched, k));
-            fast_bytes += 65_536;
-            fast_sum = fast_sum.wrapping_add(fast_bytes);
+            fast_disk.insert(k, 65_536, true);
+            fast_sum = fast_sum.wrapping_add(fast_disk.resident_bytes);
         }
         let fast_disk_dt = t0.elapsed();
         assert_eq!(fast_sum, leg_sum);
@@ -2706,5 +3049,291 @@ mod tests {
             fast_fn.as_secs_f64() * 1e3,
             leg_fn.as_secs_f64() / fast_fn.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn disk_index_o1_lru_matches_btreeset_oracle_including_scanned_tie_break() {
+        struct OracleDisk {
+            map: HashMap<InputKey, (u64, u64, bool)>,
+            order: BTreeSet<(u64, InputKey)>,
+            bytes: u64,
+            clock: u64,
+        }
+        impl OracleDisk {
+            fn new() -> Self {
+                Self {
+                    map: HashMap::new(),
+                    order: BTreeSet::new(),
+                    bytes: 0,
+                    clock: 0,
+                }
+            }
+            fn insert(
+                &mut self,
+                key: InputKey,
+                bytes: u64,
+                touched: u64,
+                has_payload: bool,
+            ) -> Option<u64> {
+                let prev = self.map.insert(key, (bytes, touched, has_payload));
+                if let Some((pb, pt, _)) = prev {
+                    assert!(self.order.remove(&(pt, key)));
+                    self.bytes -= pb;
+                }
+                self.order.insert((touched, key));
+                self.bytes += bytes;
+                prev.map(|(pb, _, _)| pb)
+            }
+            fn touch(&mut self, key: &InputKey) {
+                let Some(entry) = self.map.get_mut(key) else {
+                    return;
+                };
+                let old_t = entry.1;
+                if old_t != 0 && old_t == self.clock {
+                    return;
+                }
+                self.clock += 1;
+                let t = self.clock;
+                entry.1 = t;
+                assert!(self.order.remove(&(old_t, *key)));
+                self.order.insert((t, *key));
+            }
+            fn remove(&mut self, key: &InputKey) -> Option<u64> {
+                let (b, t, _) = self.map.remove(key)?;
+                assert!(self.order.remove(&(t, *key)));
+                self.bytes -= b;
+                Some(b)
+            }
+            fn oldest(&self) -> Option<InputKey> {
+                self.order.first().map(|&(_, k)| k)
+            }
+        }
+
+        let mut fast = DiskIndex::new();
+        let mut oracle = OracleDisk::new();
+
+        // Phase 1: Boot scan inserts keys in strictly ascending `InputKey` order (`touched = 0`).
+        let mut scanned: Vec<InputKey> = (0u64..128)
+            .map(|i| indexed_key(0x91, i.wrapping_mul(37) ^ 0x5a5a))
+            .collect();
+        scanned.sort_unstable();
+        scanned.dedup();
+        for (i, &k) in scanned.iter().enumerate() {
+            let b = 4096 + (i as u64) * 64;
+            let hp = (i & 1) == 0;
+            assert_eq!(fast.insert(k, b, hp), oracle.insert(k, b, 0, hp));
+        }
+        assert_eq!(fast.oldest_key(), oracle.oldest());
+        fast.assert_lru_invariants();
+
+        // Phase 2: Randomized mix of touches (including touching tail scanned entry),
+        // replacements/upgrades, evictions, and removes across 2,500 steps.
+        let mut rng = 0x3141_5926_5358_9793u64;
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let mut key_pool = scanned;
+        for i in 0u64..128 {
+            key_pool.push(indexed_key(0x92, i));
+        }
+
+        for step in 0..2500usize {
+            let op = next_u64() % 10;
+            let key = key_pool[(next_u64() as usize) % key_pool.len()];
+            match op {
+                0..=3 => {
+                    fast.touch(&key);
+                    oracle.touch(&key);
+                }
+                4..=6 => {
+                    let b = 1024 + (next_u64() % 65_536);
+                    let hp = (next_u64() & 1) != 0;
+                    oracle.clock += 1;
+                    let t = oracle.clock;
+                    assert_eq!(
+                        fast.insert(key, b, hp),
+                        oracle.insert(key, b, t, hp),
+                        "insert prev bytes mismatch at step {step}"
+                    );
+                }
+                7..=8 => {
+                    assert_eq!(
+                        fast.oldest_key(),
+                        oracle.oldest(),
+                        "oldest victim mismatch at step {step}"
+                    );
+                    if let Some(v) = fast.oldest_key() {
+                        assert_eq!(fast.remove(&v), oracle.remove(&v));
+                    }
+                }
+                _ => {
+                    assert_eq!(
+                        fast.remove(&key),
+                        oracle.remove(&key),
+                        "remove mismatch at step {step}"
+                    );
+                }
+            }
+            assert_eq!(fast.len(), oracle.map.len(), "len mismatch at step {step}");
+            assert_eq!(
+                fast.resident_bytes, oracle.bytes,
+                "resident_bytes mismatch at step {step}"
+            );
+            assert_eq!(
+                fast.oldest_key(),
+                oracle.oldest(),
+                "oldest_key diverged at step {step}"
+            );
+            if step % 25 == 0 {
+                fast.assert_lru_invariants();
+            }
+        }
+        fast.assert_lru_invariants();
+    }
+
+    #[test]
+    fn staging_incremental_leased_bytes_matches_live_scan() {
+        let mut staging = Staging::new(1 << 20);
+        staging.queued = 1234;
+        assert_eq!(staging.used(), 1234);
+
+        let r_unretained_1 = sized_record(64, Some(1000), 1);
+        let r_unretained_2 = sized_record(64, Some(2000), 2);
+        let r_retained = sized_record(64, Some(3000), 3);
+        let r_retained_extra_handle = r_retained.clone();
+
+        staging.record_lease(Arc::downgrade(&r_unretained_1), 1100, false);
+        staging.record_lease(Arc::downgrade(&r_unretained_2), 2200, false);
+        staging.record_lease(Arc::downgrade(&r_retained), 3300, true);
+        assert_eq!(staging.used(), 1234 + 1100 + 2200 + 3300);
+
+        // Dropping the extra caller handle drops strong_count from 2 -> 1 == usize::from(true),
+        // so the retained lease is pruned while both unretained leases stay live.
+        drop(r_retained_extra_handle);
+        assert_eq!(staging.used(), 1234 + 1100 + 2200);
+
+        drop(r_unretained_1);
+        assert_eq!(staging.used(), 1234 + 2200);
+
+        drop(r_unretained_2);
+        assert_eq!(staging.used(), 1234);
+        assert!(staging.leases.is_empty());
+        assert_eq!(staging.leased_bytes, 0);
+        drop(r_retained);
+    }
+
+    #[test]
+    #[ignore = "manual release A/B benchmark for O(1) intrusive arena LRU and atomic RAM hit counters"]
+    fn bench_input_store_o1_arena_ab() {
+        use std::hint::black_box;
+
+        // 1. Direct MemoryCache::get LRU promotions across 2,048 resident entries.
+        let sample_small = sized_record(256, Some(512), 1);
+        let small_bytes = sample_small.bytes();
+        let cap_2048 = small_bytes * 2048;
+        let keys_2048: Vec<InputKey> = (0u64..2048).map(|i| indexed_key(0x81, i)).collect();
+        let mut cache = MemoryCache::new(cap_2048);
+        for (i, &k) in keys_2048.iter().enumerate() {
+            assert!(cache.retain(k, sized_record(256, Some(512), (i & 0xff) as u8)));
+        }
+        let get_iters = 500_000usize;
+        for i in 0..4_096 {
+            black_box(cache.get(keys_2048[(i * 73) & 2047], true));
+        }
+        let t0 = Instant::now();
+        let mut get_cksum = 0u64;
+        for i in 0..get_iters {
+            let k = keys_2048[(i.wrapping_mul(131) ^ (i >> 5)) & 2047];
+            if let Some(rec) = cache.get(k, true) {
+                get_cksum = get_cksum.wrapping_add(rec.metadata[0] as u64);
+            }
+        }
+        let get_ns = t0.elapsed().as_nanos() as f64 / get_iters as f64;
+        println!(
+            "BENCH_SELENE_INPUT mem_cache_get_2048cap: {get_ns:.2} ns/op cksum={get_cksum:#018x}"
+        );
+
+        // 2. MemoryCache::retain churn + 4x 512-victim bulk evictions with 16 pinned oldest leases.
+        let churn_keys: Vec<InputKey> = (0u64..6148).map(|i| indexed_key(0x82, i)).collect();
+        let churn_records: Vec<Arc<PreparedInputRecord>> = (0..6144)
+            .map(|i| sized_record(256, Some(512), (i & 0xff) as u8))
+            .collect();
+        let bulk_records: Vec<Arc<PreparedInputRecord>> = (0..4)
+            .map(|i| sized_record(256, Some((small_bytes as usize) * 512 - 512), (i + 1) as u8))
+            .collect();
+        let pins: Vec<Arc<PreparedInputRecord>> = churn_records[..16].to_vec();
+        let t0 = Instant::now();
+        let mut churn_cache = MemoryCache::new(cap_2048);
+        for (&k, rec) in churn_keys[..6144].iter().zip(churn_records) {
+            assert!(churn_cache.retain(k, rec));
+        }
+        for (j, bulk) in bulk_records.into_iter().enumerate() {
+            assert!(churn_cache.retain(churn_keys[6144 + j], bulk));
+        }
+        let churn_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let churn_cksum = churn_cache.total_bytes() ^ ((pins.len() as u64) << 40);
+        println!(
+            "BENCH_SELENE_INPUT mem_cache_retain_churn_2048cap: {churn_ms:.3} ms cksum={churn_cksum:#018x}"
+        );
+        drop(pins);
+
+        // 3. End-to-end InputStore::get_blocking RAM hits at 2,048 resident entries (1t and 16t).
+        let store = InputStore::start(cap_2048 * 2, None, DiskBudget::new(0, 0)).unwrap();
+        for (i, &k) in keys_2048.iter().enumerate() {
+            store.insert(k, sized_record(256, Some(512), (i & 0xff) as u8));
+            if (i + 1) % 4 == 0 {
+                wait(&store, |s| s.queued == 0);
+            }
+        }
+        wait(&store, |s| s.queued == 0 && s.memory_records == 2048);
+
+        let st_iters = 200_000usize;
+        for i in 0..2_048 {
+            black_box(store.get_blocking(keys_2048[i], true));
+        }
+        let t0 = Instant::now();
+        let mut st_cksum = 0u64;
+        for i in 0..st_iters {
+            let k = keys_2048[(i.wrapping_mul(131) ^ (i >> 5)) & 2047];
+            if let Some(rec) = store.get_blocking(k, true) {
+                st_cksum = st_cksum.wrapping_add(rec.metadata[0] as u64);
+            }
+        }
+        let st_ns = t0.elapsed().as_nanos() as f64 / st_iters as f64;
+        println!("BENCH_SELENE_INPUT ram_hit_1t_2048cap: {st_ns:.2} ns/op cksum={st_cksum:#018x}");
+
+        let threads = 16usize;
+        let per_thread = 15_000usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let t0 = Instant::now();
+        let mt_cksum: u64 = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let store = store.clone();
+                let keys = &keys_2048;
+                let barrier = barrier.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    let mut sum = 0u64;
+                    for iter in 0..per_thread {
+                        let k = keys[((tid * 97) + iter.wrapping_mul(131)) & 2047];
+                        if let Some(rec) = store.get_blocking(k, true) {
+                            sum = sum.wrapping_add(rec.metadata[0] as u64);
+                        }
+                    }
+                    sum
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        let mt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let stats = store.stats();
+        assert_eq!(stats.hits, stats.memory_hits + stats.disk_hits);
+        assert_eq!(stats.hits, stats.payload_hits + stats.metadata_hits);
+        println!("BENCH_SELENE_INPUT ram_hit_16t_2048cap: {mt_ms:.3} ms cksum={mt_cksum:#018x}");
     }
 }
