@@ -1525,10 +1525,29 @@ mod guard {
         }
         let p_len = param_prefix.len();
         let p_first = param_prefix[0];
+        // O(1) lookup for registered DSML control tokens (already evaluated above): zero heap
+        // allocation when <= 1 token, and a compact per-token bitmap otherwise to avoid
+        // O(vocab * |dsml_tokens|) linear scans.
+        let dsml_single = (use_sentinel && dsml_tokens.len() == 1).then(|| dsml_tokens[0]);
+        let dsml_bitmap: Option<Vec<u64>> = (use_sentinel && dsml_tokens.len() > 1).then(|| {
+            let mut bits = vec![0u64; trie_vocab.div_ceil(64)];
+            for &tid in dsml_tokens {
+                let idx = tid as usize;
+                if idx < trie_vocab {
+                    bits[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+            bits
+        });
 
         for tid in 0..trie_vocab {
             let tid_u32 = tid as u32;
-            if tid_u32 == rejected_token || (use_sentinel && dsml_tokens.contains(&tid_u32)) {
+            if tid_u32 == rejected_token
+                || dsml_single == Some(tid_u32)
+                || dsml_bitmap
+                    .as_ref()
+                    .is_some_and(|bits| (bits[tid / 64] & (1u64 << (tid % 64))) != 0)
+            {
                 continue;
             }
             let piece_bytes = token_text_bytes(trie, tid_u32);
@@ -1631,9 +1650,10 @@ mod guard {
         /// `TmlGuardDecision::Allow` on the fast path or `MaskSingleStep` / `Terminate` when a
         /// token would complete an empty or duplicate DSML parameter name.
         ///
-        /// On `MaskSingleStep`, all state/buffer mutations from this candidate token are rolled
-        /// back (retaining only the incremented `interventions` count) so the guard remains
-        /// synchronized with the rolled-back generation stream.
+        /// Rollback contract: on `MaskSingleStep`, `check` restores `tail` and `utf8_buf` from
+        /// stack snapshots while each `process_*` handler is responsible for restoring
+        /// `self.state` transactionally (verified by `debug_assert_eq!` in debug builds).
+        /// Only the incremented `interventions` counter is retained.
         pub(crate) fn check(&mut self, token: u32) -> TmlGuardDecision {
             if token as usize >= self.trie_vocab {
                 return TmlGuardDecision::Allow;
@@ -1786,6 +1806,9 @@ mod guard {
                 }
             };
 
+            #[cfg(debug_assertions)]
+            let debug_pre_state = self.state.clone();
+
             let decision = match self.state {
                 GuardState::OutsideCalls => unreachable!(),
                 GuardState::InCalls => {
@@ -1801,6 +1824,11 @@ mod guard {
 
             if matches!(decision, TmlGuardDecision::MaskSingleStep(_)) {
                 // `self.state` is already restored transactionally by each `process_*` handler.
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(
+                    self.state, debug_pre_state,
+                    "MaskSingleStep handler failed to restore GuardState transactionally"
+                );
                 self.tail.clear();
                 self.tail.extend_from_slice(pre_tail);
                 self.utf8_buf.clear();
@@ -1809,6 +1837,7 @@ mod guard {
             decision
         }
 
+        /// Rollback contract: restores `self.state` to `GuardState::InCalls` on `MaskSingleStep`.
         fn process_in_calls(
             &mut self,
             piece: &str,
@@ -1849,6 +1878,8 @@ mod guard {
             decision
         }
 
+        /// Rollback contract: restores `self.state` (and truncates `buf` to `orig_len`) on
+        /// `MaskSingleStep`.
         fn process_in_invoke_header(
             &mut self,
             piece: &str,
@@ -1899,6 +1930,8 @@ mod guard {
             TmlGuardDecision::Allow
         }
 
+        /// Rollback contract: truncates `seen_keys` to `orig_seen_len` and restores `saved_sub`
+        /// (or restores the full `InInvoke` enum on cross-invoke hops) on `MaskSingleStep`.
         fn process_in_invoke(
             &mut self,
             piece: &str,
@@ -5326,6 +5359,609 @@ mod guard_and_escape_bench_tests {
         }
         assert!(matches!(
             g5.check(u32::from(*last_bar.last().unwrap())),
+            TmlGuardDecision::MaskSingleStep(_)
+        ));
+    }
+
+    #[test]
+    fn swar_find_json_escape_byte_matches_scalar_on_random_and_borrow_stress_u64_words() {
+        let scalar = |bytes: &[u8]| -> Option<usize> {
+            bytes
+                .iter()
+                .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
+        };
+
+        // 1. 100,000 deterministic SplitMix64 random raw 8-byte words directly testing the
+        //    SWAR borrow-propagation invariant on arbitrary byte combinations (including high
+        //    bytes 0x80..=0xff).
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..100_000 {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let w = z ^ (z >> 31);
+            let bytes = w.to_le_bytes();
+            assert_eq!(
+                find_json_escape_byte(&bytes),
+                scalar(&bytes),
+                "SWAR mismatch on word {w:#018x} ({bytes:02x?})"
+            );
+        }
+
+        // 2. Targeted borrow-boundary triples placed at every 3-lane window across critical
+        //    fill bytes (0x00, 0x20, 0x21, 0x7f, 0x80, 0xff).
+        let edge_bytes: [u8; 13] = [
+            0x00, 0x01, 0x1f, 0x20, 0x21, b'"', 0x23, 0x5b, b'\\', 0x5d, 0x7f, 0x80, 0xff,
+        ];
+        for fill in [0x20u8, 0x21, 0x7f, 0x80, 0xff] {
+            for pos in 0..=5 {
+                for &a in &edge_bytes {
+                    for &b in &edge_bytes {
+                        for &c in &edge_bytes {
+                            let mut bytes = [fill; 8];
+                            bytes[pos] = a;
+                            bytes[pos + 1] = b;
+                            bytes[pos + 2] = c;
+                            assert_eq!(
+                                find_json_escape_byte(&bytes),
+                                scalar(&bytes),
+                                "borrow-stress mismatch at pos={pos} fill={fill:#04x} bytes={bytes:02x?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mask_builders_match_reference_across_multibyte_utf8_prefixes_and_multi_dsml_tokens() {
+        // Vocabulary with all 256 single bytes, 2 registered DSML control tokens, and rich
+        // 2-byte / multi-byte UTF-8 fragments completing 2-, 3-, and 4-byte UTF-8 scalars
+        // (`é` = c3 a9, `東` = e6 9d b1, `｜` = ef bd 9c, `🚀` = f0 9f 9a 80).
+        let mut words: Vec<Vec<u8>> = (0u8..=255).map(|b| vec![b]).collect();
+        let mut special_think = vec![TokTrie::SPECIAL_TOKEN_MARKER];
+        special_think.extend_from_slice(b"</think>");
+        words.push(special_think); // 256
+        let mut special_dsml_1 = vec![TokTrie::SPECIAL_TOKEN_MARKER];
+        special_dsml_1.extend_from_slice("｜DSML｜".as_bytes());
+        words.push(special_dsml_1); // 257
+        let mut special_dsml_2 = vec![TokTrie::SPECIAL_TOKEN_MARKER];
+        special_dsml_2.extend_from_slice("｜DSML｜".as_bytes());
+        words.push(special_dsml_2); // 258
+
+        let two_byte_and_frag_raw: &[&[u8]] = &[
+            b"\xa9\"",                // completes 2-byte `é"`
+            b"\xa9",                  // completes 2-byte `é`
+            b"\x9d\xb1",              // 2-byte continuation completing 3-byte `東`
+            b"\x9d\xb1\"",            // completes `東"`
+            b"\x9d\xb1x",             // completes `東x`
+            b"\xb1\"",                // 1-byte tail completing `[e6, 9d] -> 東"`
+            b"\xb1",                  // 1-byte tail completing `[e6, 9d] -> 東`
+            b"\x9f\x9a",              // 2-byte middle of 4-byte `🚀`
+            b"\x9f\x9a\x80\"",        // 3-byte tail completing `[f0] -> 🚀"`
+            b"\x9a\x80\"",            // 2-byte tail completing `[f0, 9f] -> 🚀"`
+            b"\x80\"",                // 1-byte tail completing `[f0, 9f, 9a] -> 🚀"`
+            b"\x80",                  // continuation byte
+            b"\xbd\x9c",              // 2-byte tail completing `[ef] -> ｜`
+            b"\xbd\x9cDSML\xef\xbd\x9c", // completes `<[ef] -> <｜DSML｜`
+            b"\x9cDSML\xef\xbd\x9c",  // completes `<[ef, bd] -> <｜DSML｜`
+            b"\xbd\x9c invoke>",      // completes `</[ef] -> </｜ invoke>`
+            b"\xa9 name=\"path\"",    // completes 2-byte `é` + attr
+            b"\x9d\xb1 name=\"\xc3\xa9\"", // completes `東` + attr `é`
+            b"\x9a\x80 name=\"\xf0\x9f\x9a\x80\"", // completes `🚀` + attr `🚀`
+            b" name=\"\xc3\xa9\"",
+            b" name=\"\xe6\x9d\xb1\"",
+            b" name=\"\xf0\x9f\x9a\x80\"",
+            b"<\x1e",
+            b"</\x1e invoke>",
+            b"a\x1eb",
+        ];
+        for &raw in two_byte_and_frag_raw {
+            words.push(raw.to_vec());
+        }
+        let vocab_size = words.len() + 13;
+        let trie = TokTrie::from(&TokRxInfo::new(words.len() as u32, 256), &words);
+        let tok_env: TokEnv = Arc::new(SyntheticTokEnv { trie });
+        let trie_ref = tok_env.tok_trie();
+        let trie_vocab = trie_ref.vocab_size().min(vocab_size);
+
+        let token_bytes = |tid: u32| -> &[u8] {
+            let raw = trie_ref.token(tid);
+            if raw.first() == Some(&TokTrie::SPECIAL_TOKEN_MARKER) {
+                &raw[1..]
+            } else {
+                raw
+            }
+        };
+        let full_mask = || -> Vec<i32> {
+            let mut m = vec![0i32; vocab_size.div_ceil(32)];
+            for tid in 0..trie_vocab {
+                m[tid / 32] |= 1i32 << (tid % 32);
+            }
+            m
+        };
+        let find_name_ref = |s: &str| -> Option<usize> {
+            let bytes = s.as_bytes();
+            let mut from = 0usize;
+            while let Some(rel) = s[from..].find("name=\"") {
+                let pos = from + rel;
+                if pos == 0 || bytes[pos - 1].is_ascii_whitespace() {
+                    return Some(pos + 6);
+                }
+                from = pos + 1;
+            }
+            None
+        };
+        let earliest_str_ref = |haystack: &str, tags: &[&str]| -> Option<(usize, usize)> {
+            let mut best: Option<(usize, usize)> = None;
+            for (idx, &needle) in tags.iter().enumerate() {
+                if let Some(pos) = haystack.find(needle) {
+                    match best {
+                        Some((bpos, _)) if bpos <= pos => {}
+                        _ => best = Some((pos, idx)),
+                    }
+                }
+            }
+            best
+        };
+
+        // Sweep all 1..=3-byte incomplete UTF-8 lead/prefix states plus invalid lead bytes.
+        let pending_states: &[&[u8]] = &[
+            &[],
+            &[0xc3],             // 1-of-2 (`é`)
+            &[0xe6],             // 1-of-3 (`東`)
+            &[0xe6, 0x9d],       // 2-of-3 (`東`)
+            &[0xef],             // 1-of-3 (`｜`)
+            &[0xef, 0xbd],       // 2-of-3 (`｜`)
+            &[0xf0],             // 1-of-4 (`🚀`)
+            &[0xf0, 0x9f],       // 2-of-4 (`🚀`)
+            &[0xf0, 0x9f, 0x9a], // 3-of-4 (`🚀`)
+            &[0x80],             // stray continuation
+            &[0xff],             // invalid lead
+        ];
+        let seen = vec!["é".to_owned(), "東".to_owned(), "🚀".to_owned(), "path".to_owned()];
+
+        // 1. `build_param_name_mask` across every pending UTF-8 prefix state.
+        for &pending in pending_states {
+            for (key_buf, remaining) in [
+                ("", &["path", "mode"][..]),
+                ("", &[][..]),
+                ("pa", &["path"][..]),
+            ] {
+                let actual = guard::test_build_param_name_mask(
+                    &tok_env, vocab_size, key_buf, pending, &seen, remaining, 260,
+                );
+                // Direct reference scan
+                let expected = if pending.is_empty() && !remaining.is_empty() {
+                    let suffixes: Vec<&str> = remaining
+                        .iter()
+                        .filter_map(|k| k.strip_prefix(key_buf))
+                        .collect();
+                    let mut m = vec![0i32; vocab_size.div_ceil(32)];
+                    let mut allowed = 0usize;
+                    for tid in 0..trie_vocab {
+                        if tid as u32 == 260 {
+                            continue;
+                        }
+                        if let Ok(piece) = std::str::from_utf8(token_bytes(tid as u32))
+                            && !piece.is_empty()
+                        {
+                            let ok = if let Some(q) = piece.find('"') {
+                                suffixes.contains(&&piece[..q])
+                            } else {
+                                suffixes.iter().any(|s| !s.is_empty() && s.starts_with(piece))
+                            };
+                            if ok {
+                                m[tid / 32] |= 1i32 << (tid % 32);
+                                allowed += 1;
+                            }
+                        }
+                    }
+                    if allowed > 0 { Some(m) } else { None }
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    let mut m = full_mask();
+                    let mut scratch = Vec::new();
+                    for tid in 0..trie_vocab {
+                        let forbid = if tid as u32 == 260 {
+                            true
+                        } else {
+                            let pb = token_bytes(tid as u32);
+                            scratch.clear();
+                            scratch.extend_from_slice(pending);
+                            scratch.extend_from_slice(pb);
+                            if let Ok(piece) = std::str::from_utf8(&scratch)
+                                && let Some(q) = piece.find('"')
+                            {
+                                let before = &piece[..q];
+                                (key_buf.is_empty() && before.is_empty())
+                                    || seen.iter().any(|k| {
+                                        k.len() == key_buf.len() + before.len()
+                                            && k.starts_with(key_buf)
+                                            && k[key_buf.len()..] == *before
+                                    })
+                            } else {
+                                false
+                            }
+                        };
+                        if forbid {
+                            m[tid / 32] &= !(1i32 << (tid % 32));
+                        }
+                    }
+                    m
+                });
+                let expected = expected.iter().any(|&w| w != 0).then_some(expected);
+                assert_eq!(
+                    actual, expected,
+                    "param_name_mask mismatch key_buf={key_buf:?} pending={pending:02x?} rem={remaining:?}"
+                );
+            }
+        }
+
+        // 2. `build_attr_opening_mask` across every pending UTF-8 prefix state.
+        for &pending in pending_states {
+            for attr_buf in ["", " ", " name=\""] {
+                for (is_closed, remaining) in [(true, &["path", "mode"][..]), (false, &[][..])] {
+                    let actual = guard::test_build_attr_opening_mask(
+                        &tok_env, vocab_size, attr_buf, pending, &seen, remaining, is_closed, 261,
+                    );
+                    let mut expected = full_mask();
+                    let mut scratch = Vec::new();
+                    let enforce = is_closed && !remaining.is_empty();
+                    for tid in 0..trie_vocab {
+                        let forbid = if tid as u32 == 261 {
+                            true
+                        } else {
+                            scratch.clear();
+                            scratch.extend_from_slice(attr_buf.as_bytes());
+                            scratch.extend_from_slice(pending);
+                            scratch.extend_from_slice(token_bytes(tid as u32));
+                            if let Ok(combined) = std::str::from_utf8(&scratch)
+                                && let Some(vs) = find_name_ref(combined)
+                            {
+                                let after = &combined[vs..];
+                                if let Some(q) = after.find('"') {
+                                    let key = &after[..q];
+                                    key.is_empty()
+                                        || seen.iter().any(|k| k == key)
+                                        || (enforce && !remaining.contains(&key))
+                                } else if enforce && !after.is_empty() {
+                                    !remaining.iter().any(|r| r.starts_with(after))
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        if forbid {
+                            expected[tid / 32] &= !(1i32 << (tid % 32));
+                        }
+                    }
+                    let expected = expected.iter().any(|&w| w != 0).then_some(expected);
+                    assert_eq!(
+                        actual, expected,
+                        "attr_opening_mask mismatch attr={attr_buf:?} pending={pending:02x?} closed={is_closed}"
+                    );
+                }
+            }
+        }
+
+        // 3. `build_exhausted_wait_tag_mask` across every pending UTF-8 prefix state AND
+        //    `dsml_tokens` sizes 0 (plain), 1 (single-id fast path), and 3 (O(1) bitmap path).
+        let dsml_sets: &[&[u32]] = &[&[], &[257], &[257, 258, 265]];
+        let pre_tails: &[&[u8]] = &[b"", b"<", b"<\x1e", b"</\x1e invoke><\x1e", b"\xff<"];
+        for &dsml_tokens in dsml_sets {
+            let use_sentinel = !dsml_tokens.is_empty();
+            for spaced in [true, false] {
+                let tags = guard::test_delims_for_exhausted(spaced, use_sentinel);
+                for &pre_tail in pre_tails {
+                    for &pending in pending_states {
+                        let actual = guard::test_build_exhausted_wait_tag_mask(
+                            &tok_env,
+                            vocab_size,
+                            dsml_tokens,
+                            spaced,
+                            pre_tail,
+                            pending,
+                            257,
+                        );
+                        let mut expected = full_mask();
+                        let mut scratch = Vec::new();
+                        for tid in 0..trie_vocab {
+                            let tid_u32 = tid as u32;
+                            let forbid = if tid_u32 == 257 {
+                                true
+                            } else {
+                                scratch.clear();
+                                scratch.extend_from_slice(pre_tail);
+                                if dsml_tokens.contains(&tid_u32) {
+                                    scratch.push(0x1e);
+                                } else {
+                                    let pb = token_bytes(tid_u32);
+                                    scratch.extend_from_slice(pending);
+                                    if use_sentinel && pb.contains(&0x1e) {
+                                        scratch.extend(
+                                            pb.iter().map(|&b| if b == 0x1e { b' ' } else { b }),
+                                        );
+                                    } else {
+                                        scratch.extend_from_slice(pb);
+                                    }
+                                }
+                                let view = String::from_utf8_lossy(&scratch);
+                                matches!(earliest_str_ref(&view, &tags), Some((_, 2)))
+                            };
+                            if forbid {
+                                expected[tid / 32] &= !(1i32 << (tid % 32));
+                            }
+                        }
+                        let expected = expected.iter().any(|&w| w != 0).then_some(expected);
+                        assert_eq!(
+                            actual, expected,
+                            "exhausted_wait_tag_mask mismatch dsml={dsml_tokens:?} spaced={spaced} pre_tail={pre_tail:02x?} pending={pending:02x?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_and_earliest_tag_match_lossy_reference_with_invalid_utf8_adjacent_to_delimiters() {
+        // 1. Direct lossy-vs-raw differential check on `earliest_tag_bytes` with invalid UTF-8
+        //    bytes immediately preceding, interleaving, and following ASCII DSML delimiters.
+        let earliest_lossy = |haystack: &[u8], tags: &[&str]| -> Option<(usize, String)> {
+            let lossy = String::from_utf8_lossy(haystack);
+            let mut best: Option<(usize, usize, &str)> = None;
+            for (idx, &needle) in tags.iter().enumerate() {
+                if let Some(pos) = lossy.find(needle) {
+                    match best {
+                        Some((bpos, _, _)) if bpos <= pos => {}
+                        _ => best = Some((pos, idx, needle)),
+                    }
+                }
+            }
+            best.map(|(pos, idx, needle)| (idx, lossy[pos + needle.len()..].to_owned()))
+        };
+
+        let tag_sets: &[&[&str]] = &[
+            &["</\x1e calls>", "<\x1e invoke"],
+            &["</\x1e calls>", "</\x1e invoke>", "<\x1e parameter", "</\x1e parameter>"],
+            &["</｜DSML｜ calls>", "<｜DSML｜ invoke"],
+            &["</｜DSML｜ calls>", "</｜DSML｜ invoke>", "<｜DSML｜ parameter", "</｜DSML｜ parameter>"],
+        ];
+        let bad_seqs: &[&[u8]] = &[b"\x80", b"\xc0", b"\xe0", b"\xfe", b"\xff", b"\x80\xff\xc1"];
+        for &tags in tag_sets {
+            for &bad_pre in bad_seqs {
+                for &bad_post in bad_seqs {
+                    for &tag in tags {
+                        let mut buf = Vec::new();
+                        buf.extend_from_slice(bad_pre);
+                        buf.extend_from_slice(tag.as_bytes());
+                        buf.extend_from_slice(bad_post);
+                        let raw_res = guard::earliest_tag_bytes(&buf, tags).map(|(pos, idx, needle)| {
+                            (
+                                idx,
+                                String::from_utf8_lossy(&buf[pos + needle.len()..]).into_owned(),
+                            )
+                        });
+                        assert_eq!(
+                            raw_res,
+                            earliest_lossy(&buf, tags),
+                            "lossy-vs-raw delimiter drift on {buf:02x?}"
+                        );
+                    }
+                    // Invalid byte immediately between `<` and the rest of the delimiter must
+                    // prevent a false match in both raw and lossy views.
+                    let mut broken = Vec::new();
+                    broken.push(b'<');
+                    broken.extend_from_slice(bad_pre);
+                    broken.extend_from_slice(&tags[0].as_bytes()[1..]);
+                    broken.extend_from_slice(bad_post);
+                    let raw_res = guard::earliest_tag_bytes(&broken, tags)
+                        .map(|(pos, idx, needle)| (idx, String::from_utf8_lossy(&broken[pos + needle.len()..]).into_owned()));
+                    assert_eq!(raw_res, earliest_lossy(&broken, tags));
+                }
+            }
+        }
+
+        // 2. End-to-end `DsmlParameterGuard::check()` parity across sentinel and plain-text modes
+        //    when invalid UTF-8 bytes sit directly adjacent to `<`, `/`, and `｜DSML｜` delimiters.
+        let tok = crate::grammar::tests::byte_tokenizer_with(&["｜DSML｜"]);
+        let vocab_size = 288usize;
+        let dsml_tid = 258u32;
+        let compiler =
+            crate::grammar::GrammarCompiler::new(&tok, vocab_size, &[256, 257], &[]).unwrap();
+        let (declared, closed) = declared_and_closed();
+
+        for use_sentinel in [false, true] {
+            let control_tokens: Vec<(u32, String)> = if use_sentinel {
+                vec![(dsml_tid, "｜DSML｜".to_owned())]
+            } else {
+                Vec::new()
+            };
+            let mut g = DsmlParameterGuard::new(
+                compiler.tok_env(),
+                vocab_size,
+                declared.clone(),
+                closed.clone(),
+                OutputStart::Content,
+                &control_tokens,
+                true,
+            );
+            let push_str = |g: &mut DsmlParameterGuard, s: &str| {
+                let marker = "｜DSML｜";
+                let mut rest = s;
+                while let Some(pos) = rest.find(marker) {
+                    for &b in rest[..pos].as_bytes() {
+                        assert_eq!(g.check(u32::from(b)), TmlGuardDecision::Allow);
+                    }
+                    if use_sentinel {
+                        assert_eq!(g.check(dsml_tid), TmlGuardDecision::Allow);
+                    } else {
+                        for &b in marker.as_bytes() {
+                            assert_eq!(g.check(u32::from(b)), TmlGuardDecision::Allow);
+                        }
+                    }
+                    rest = &rest[pos + marker.len()..];
+                }
+                for &b in rest.as_bytes() {
+                    assert_eq!(g.check(u32::from(b)), TmlGuardDecision::Allow);
+                }
+            };
+            let push_raw = |g: &mut DsmlParameterGuard, bytes: &[u8]| {
+                for &b in bytes {
+                    assert_eq!(g.check(u32::from(b)), TmlGuardDecision::Allow);
+                }
+            };
+
+            // Invalid UTF-8 bytes immediately adjacent to calls/invoke/param open delimiters.
+            push_raw(&mut g, &[0xff, 0x80]);
+            push_str(&mut g, "<｜DSML｜ calls>");
+            push_raw(&mut g, &[0xc0, 0xfe]);
+            push_str(&mut g, "<｜DSML｜ invoke name=\"edit\">");
+            push_raw(&mut g, &[0x80, 0xff]);
+            push_str(&mut g, "<｜DSML｜ parameter name=\"path\" string=\"true\">a.rs");
+            push_raw(&mut g, &[0xfe, 0x80]);
+            push_str(&mut g, "</｜DSML｜ parameter>");
+            push_raw(&mut g, &[0xff]);
+            push_str(&mut g, "<｜DSML｜ parameter name=\"");
+
+            // Duplicate/closed prefix `'p'` (`"path"` already seen) must be blocked cleanly after
+            // invalid-UTF-8-adjacent tags and roll `key_buf` back to `""`.
+            assert!(matches!(
+                g.check(u32::from(b'p')),
+                TmlGuardDecision::MaskSingleStep(_)
+            ));
+
+            // After rollback, finish a valid parameter (`"old_string"`) and close with invalid
+            // UTF-8 adjacent to closing tags.
+            push_str(&mut g, "old_string\" string=\"true\">ok");
+            push_raw(&mut g, &[0x80, 0xc1]);
+            push_str(&mut g, "</｜DSML｜ parameter>");
+            push_raw(&mut g, &[0xff]);
+            push_str(&mut g, "</｜DSML｜ invoke>");
+            push_raw(&mut g, &[0xfe]);
+            push_str(&mut g, "</｜DSML｜ calls>");
+        }
+    }
+
+    #[test]
+    fn transactional_guard_rollback_preserves_deep_nested_param_body_depth_three_and_four() {
+        // Compact (`spaced = false`) compound token <= `TAIL_LIMIT` (64 B):
+        // `</｜DSML｜invoke>` (19 B) + `<｜DSML｜invoke name="p">` (27 B) + `<｜DSML｜` (11 B) = 57 B.
+        let compound_cross_invoke_exhausted =
+            "</｜DSML｜invoke><｜DSML｜invoke name=\"p\"><｜DSML｜";
+        // `depth = 2` -> `1` -> `0` -> exhausted `WaitTag` (55 B <= 64 B).
+        let compound_close_two_exhausted = "</｜DSML｜parameter></｜DSML｜parameter><｜DSML｜";
+
+        let extra = [
+            compound_cross_invoke_exhausted,
+            compound_close_two_exhausted,
+        ];
+        let id_cross_invoke = 258u32;
+        let id_close_two = 259u32;
+
+        let tok = crate::grammar::tests::byte_tokenizer_with(&extra);
+        let vocab_size = 288usize;
+        let compiler =
+            crate::grammar::GrammarCompiler::new(&tok, vocab_size, &[256, 257], &[]).unwrap();
+        let (mut declared, mut closed) = declared_and_closed();
+        declared.insert("p".to_owned(), Vec::new());
+        declared.insert("r".to_owned(), vec!["path".to_owned()]);
+        closed.insert("p".to_owned());
+        closed.insert("r".to_owned());
+
+        let feed = |g: &mut DsmlParameterGuard, s: &str| {
+            for &b in s.as_bytes() {
+                assert_eq!(
+                    g.check(u32::from(b)),
+                    TmlGuardDecision::Allow,
+                    "unexpected block in {s:?}"
+                );
+            }
+        };
+
+        // 1. Nest to `depth = 3`, trigger cross-invoke `MaskSingleStep`, and verify `depth = 3`
+        //    is restored verbatim (first two closes remain inside `InParamBody`; only the third
+        //    close transitions to exhausted `WaitTag`).
+        let mut g3 = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared.clone(),
+            closed.clone(),
+            OutputStart::Content,
+            &[],
+            false,
+        );
+        feed(
+            &mut g3,
+            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"r\">\
+             <｜DSML｜parameter name=\"path\" string=\"true\">d1\
+             <｜DSML｜parameter>d2\
+             <｜DSML｜parameter>d3",
+        );
+        assert!(matches!(
+            g3.check(id_cross_invoke),
+            TmlGuardDecision::MaskSingleStep(_)
+        ));
+        // Close 1 (3 -> 2) and close 2 (2 -> 1): both stay inside body so `<｜DSML｜` is Allowed.
+        feed(&mut g3, "</｜DSML｜parameter>at_d2<｜DSML｜");
+        feed(&mut g3, "</｜DSML｜parameter>at_d1<｜DSML｜");
+        // Close 3 (1 -> 0): enters exhausted `WaitTag`, so `<｜DSML｜` now triggers `MaskSingleStep`.
+        feed(&mut g3, "</｜DSML｜parameter><｜DSML");
+        let last_bar = "｜".as_bytes();
+        for &b in &last_bar[..last_bar.len() - 1] {
+            assert_eq!(g3.check(u32::from(b)), TmlGuardDecision::Allow);
+        }
+        assert!(matches!(
+            g3.check(u32::from(*last_bar.last().unwrap())),
+            TmlGuardDecision::MaskSingleStep(_)
+        ));
+
+        // 2. Nest to `depth = 4`, roll back cross-invoke `MaskSingleStep` at `depth = 4`, step
+        //    down to `depth = 2`, roll back `id_close_two` (`2 -> 1 -> 0 -> MaskSingleStep`),
+        //    and verify the remaining 2 closes are still required before exhausted `WaitTag`.
+        let mut g4 = DsmlParameterGuard::new(
+            compiler.tok_env(),
+            vocab_size,
+            declared,
+            closed,
+            OutputStart::Content,
+            &[],
+            false,
+        );
+        feed(
+            &mut g4,
+            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"r\">\
+             <｜DSML｜parameter name=\"path\" string=\"true\">d1\
+             <｜DSML｜parameter>d2\
+             <｜DSML｜parameter>d3\
+             <｜DSML｜parameter>d4",
+        );
+        assert!(matches!(
+            g4.check(id_cross_invoke),
+            TmlGuardDecision::MaskSingleStep(_)
+        ));
+        // Still at depth=4: close twice (4 -> 3 -> 2).
+        feed(&mut g4, "</｜DSML｜parameter>at_d3<｜DSML｜");
+        feed(&mut g4, "</｜DSML｜parameter>at_d2<｜DSML｜");
+        // At depth=2: compound close-two + `<｜DSML｜` triggers `MaskSingleStep` and rolls back to 2.
+        assert!(matches!(
+            g4.check(id_close_two),
+            TmlGuardDecision::MaskSingleStep(_)
+        ));
+        feed(&mut g4, "</｜DSML｜parameter>still_d1<｜DSML｜");
+        feed(&mut g4, "</｜DSML｜parameter><｜DSML");
+        for &b in &last_bar[..last_bar.len() - 1] {
+            assert_eq!(g4.check(u32::from(b)), TmlGuardDecision::Allow);
+        }
+        assert!(matches!(
+            g4.check(u32::from(*last_bar.last().unwrap())),
             TmlGuardDecision::MaskSingleStep(_)
         ));
     }
