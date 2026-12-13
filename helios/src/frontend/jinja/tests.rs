@@ -895,3 +895,264 @@ fn prepared_context(marker: &str, serialized: bool) -> Json {
         "tools":tools,"documents":[{"title":marker,"text":marker}],
         "bos_token":"<s>","eos_token":"</s>","add_generation_prompt":true,"preserve_thinking":true})
 }
+
+/// Realistic multi-turn agentic chat template exercising loops, macros,
+/// namespace accumulation, `tojson` on tool definitions and arguments,
+/// `is defined`/`is string`/`is mapping`/`in` tests, `truthy` checks on long
+/// content, reasoning-tag slicing, and `trim`/`strip`.
+const AGENTIC_CHAT_TEMPLATE: &str = r#"{{- bos_token -}}
+{%- macro render_tool(tool) -%}
+<tool_def>{{ tool.function.name }}:{{ tool.function.parameters|tojson }}</tool_def>
+{%- endmacro -%}
+{%- set ns = namespace(last_user=0) -%}
+{%- for msg in messages -%}
+    {%- if msg.role == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- if tools is defined and tools -%}
+<|im_start|>system
+{%- for tool in tools %}
+{{ render_tool(tool) }}
+{%- endfor -%}
+<|im_end|>
+{%- endif -%}
+{%- for msg in messages -%}
+<|im_start|>{{ msg.role }}
+{%- if msg.role == 'assistant' -%}
+    {%- if msg.reasoning_content is defined and msg.reasoning_content and loop.index0 >= ns.last_user -%}
+<think>{{ msg.reasoning_content|trim }}</think>
+    {%- endif -%}
+    {%- if msg.content is string and msg.content -%}
+        {%- if msg.content.startswith('<think>') and '</think>' in msg.content -%}
+            {{- msg.content.split('</think>', 1)[1]|trim -}}
+        {%- else -%}
+            {{- msg.content|trim -}}
+        {%- endif -%}
+    {%- endif -%}
+    {%- if msg.tool_calls is defined and msg.tool_calls -%}
+        {%- for tc in msg.tool_calls -%}
+<tool_call>{{ tc.function.name }}:{{ tc.function.arguments|tojson(ensure_ascii=false) }}</tool_call>
+        {%- endfor -%}
+    {%- endif -%}
+{%- elif msg.content is string -%}
+    {%- if msg.role in ['user', 'system', 'tool'] and msg.content -%}
+        {{- msg.content -}}
+    {%- endif -%}
+{%- elif msg.content is iterable -%}
+    {%- for part in msg.content -%}
+        {%- if part is mapping and part.get('type') == 'text' and part.text -%}
+            {{- part.text -}}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+<|im_end|>
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|im_start|>assistant
+{%- endif -%}"#;
+
+fn agentic_context(turns: usize, tool_count: usize, body_bytes: usize) -> Json {
+    let mut tools = Vec::with_capacity(tool_count);
+    for t in 0..tool_count {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": format!("tool_{t}"),
+                "description": format!("Execute repository analysis step {t} with \"quotes\" and \\paths\\."),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Workspace relative path"},
+                        "limit": {"type": "integer", "default": 64},
+                        "include_hidden": {"type": "boolean", "default": false},
+                        "tags": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+    }
+    let chunk = "The quick brown fox analyzes the compiler trace and verifies every invariant. ";
+    let repeats = (body_bytes / chunk.len()).max(1);
+    let long_body = chunk.repeat(repeats);
+    let mut messages = Vec::with_capacity(1 + turns * 3);
+    messages.push(json!({
+        "role": "system",
+        "content": "You are a precise systems engineering assistant."
+    }));
+    for turn in 0..turns {
+        messages.push(json!({
+            "role": "user",
+            "content": format!("Turn {turn}: {long_body}")
+        }));
+        messages.push(json!({
+            "role": "assistant",
+            "reasoning_content": format!("  Evaluating turn {turn}: {long_body}  "),
+            "content": format!("  Summary for turn {turn}: {long_body}  "),
+            "tool_calls": [{
+                "id": format!("call_{turn}"),
+                "type": "function",
+                "function": {
+                    "name": format!("tool_{}", turn % tool_count.max(1)),
+                    "arguments": {
+                        "path": format!("crates/mod_{turn}/src/lib.rs"),
+                        "limit": 128 + turn,
+                        "include_hidden": turn % 2 == 0,
+                        "tags": ["perf", "cpu", "parity"]
+                    }
+                }
+            }]
+        }));
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": format!("call_{turn}"),
+            "name": format!("tool_{}", turn % tool_count.max(1)),
+            "content": [{"type": "text", "text": format!("Result {turn}: {long_body}")}]
+        }));
+    }
+    json!({
+        "bos_token": "<s>",
+        "tools": tools,
+        "messages": messages,
+        "add_generation_prompt": true
+    })
+}
+
+#[test]
+fn agentic_multi_turn_template_and_string_slices_match_minijinja_and_provenance() {
+    let context = agentic_context(8, 6, 256);
+    compare(AGENTIC_CHAT_TEMPLATE, context.clone());
+
+    // Verify long ASCII and multi-byte UTF-8 string slicing (positive/negative
+    // bounds, step == 1, step == 2, reverse step == -1, empty slices) matches
+    // minijinja exactly and preserves ordinary provenance without checkpoint
+    // hint leakage.
+    let utf8_body = "  héllo 👋 café 世界 0123456789 ".repeat(32);
+    let slice_ctx = json!({
+        "s": utf8_body,
+        "ascii": "abcdefghijklmnopqrstuvwxyz0123456789".repeat(64),
+        "arr": [10, 20, 30, 40, 50, 60],
+        "empty": "",
+        "obj": {"k": "v", "num": 42, "flt": 1.25, "u": 18446744073709551615u64, "nested": [true, false, null]}
+    });
+    for expr in [
+        "s[:]",
+        "s[0:0]",
+        "s[5:2]",
+        "s[3:25]",
+        "s[-40:-5]",
+        "s[::3]",
+        "s[::-1]",
+        "s[50:10:-2]",
+        "ascii[:]",
+        "ascii[10:2000]",
+        "ascii[-500:]",
+        "ascii[500:100]",
+        "ascii[::7]",
+        "ascii[::-3]",
+        "arr[1:5]",
+        "arr[::-2]",
+        "arr[5:1]",
+        "empty[:]",
+        "empty[0:10]",
+        "obj|tojson",
+        "obj|tojson(sort_keys=true, ensure_ascii=true)",
+        "obj|tojson(indent=2)",
+        "obj|tojson(separators=(',', ':'))",
+        "'k' in obj",
+        "'missing' in obj",
+        "30 in arr",
+        "99 not in arr",
+        "s|lower|length",
+        "ascii|upper",
+        "ascii|replace('abc', 'XYZ')",
+        "arr|join(', ')",
+    ] {
+        compare(&format!("{{{{ {expr} }}}}"), slice_ctx.clone());
+    }
+
+    // Verify empty slice of request text does NOT mark ordinary, while non-empty
+    // slice does, and checkpoint hints on whole-string slices are dropped.
+    let hint_ctx = json!({
+        "messages": [{"role": "user", "content": "abcdef<|image|>xyz"}]
+    });
+    let tpl = CompiledTemplate::compile(
+        "{% set c = messages[0].content %}<ctrl>{{ c[2:2] }}|{{ c[6:15] }}|{{ c[:] }}</ctrl>",
+    )
+    .unwrap();
+    let rendered = tpl
+        .render(hint_ctx.as_object().unwrap(), &[(0, 1)])
+        .unwrap();
+    assert_eq!(rendered.text, "<ctrl>|<|image|>|abcdef<|image|>xyz</ctrl>");
+    assert!(
+        rendered.marks.is_empty(),
+        "slices must drop checkpoint hints: {:?}",
+        rendered.marks
+    );
+    assert!(
+        !crate::frontend::overlaps_ordinary(&rendered.ordinary, 0, "<ctrl>|".len()),
+        "empty slice and control prefix must not be ordinary: {:?}",
+        rendered.ordinary
+    );
+    let first_img = rendered.text.find("<|image|>").unwrap();
+    assert!(crate::frontend::overlaps_ordinary(
+        &rendered.ordinary,
+        first_img,
+        first_img + "<|image|>".len()
+    ));
+}
+
+#[test]
+#[ignore = "CPU A/B microbenchmark for Jinja VM multi-turn chat template rendering"]
+fn bench_jinja_vm_multi_turn_and_long_string_slices() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let template = CompiledTemplate::compile(AGENTIC_CHAT_TEMPLATE).unwrap();
+    let slice_template = CompiledTemplate::compile(
+        "{%- for msg in messages -%}{% if msg.content %}{{ msg.content[12:]|trim }}{% endif %}{%- endfor -%}",
+    )
+    .unwrap();
+
+    for &(label, turns, tools, body_bytes, iters) in &[
+        ("agentic_12t_8tools_512B", 12usize, 8usize, 512usize, 400u32),
+        ("agentic_32t_16tools_1KB", 32, 16, 1024, 150),
+        ("agentic_64t_16tools_2KB", 64, 16, 2048, 50),
+    ] {
+        let context = agentic_context(turns, tools, body_bytes);
+        let map = context.as_object().unwrap();
+        for _ in 0..8 {
+            black_box(template.render(map, &[]).unwrap());
+        }
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..iters {
+            let rendered = template.render(map, &[]).unwrap();
+            total_bytes += rendered.text.len();
+            black_box(rendered);
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+        eprintln!(
+            "JINJA_BENCH {label}: {us:.1} us/render (iters={iters} out_bytes={})",
+            total_bytes / iters as usize
+        );
+    }
+
+    // Long-string slice stress case (`s[12:]` across 8 messages of 8 KiB each).
+    let slice_ctx = agentic_context(4, 2, 8192);
+    let slice_map = slice_ctx.as_object().unwrap();
+    for _ in 0..3 {
+        black_box(slice_template.render(slice_map, &[]).unwrap());
+    }
+    let slice_iters = 20u32;
+    let t0 = Instant::now();
+    let mut slice_bytes = 0usize;
+    for _ in 0..slice_iters {
+        let rendered = slice_template.render(slice_map, &[]).unwrap();
+        slice_bytes += rendered.text.len();
+        black_box(rendered);
+    }
+    let slice_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(slice_iters);
+    eprintln!(
+        "JINJA_BENCH long_slice_12msgs_8KB: {slice_us:.1} us/render (iters={slice_iters} out_bytes={})",
+        slice_bytes / slice_iters as usize
+    );
+}

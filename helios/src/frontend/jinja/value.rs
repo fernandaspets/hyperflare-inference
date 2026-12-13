@@ -51,8 +51,40 @@ pub(super) enum Value<'a> {
 }
 
 #[derive(Debug)]
+pub(super) enum LoopItems<'a> {
+    JsonSlice(&'a [Json]),
+    List(Rc<Vec<Value<'a>>>),
+    Owned(Vec<Value<'a>>),
+}
+
+impl<'a> LoopItems<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::JsonSlice(slice) => slice.len(),
+            Self::List(list) => list.len(),
+            Self::Owned(vec) => vec.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<Value<'a>> {
+        match self {
+            Self::JsonSlice(slice) => slice.get(index).map(Value::json),
+            Self::List(list) => list.get(index).cloned(),
+            Self::Owned(vec) => vec.get(index).cloned(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct LoopValue<'a> {
-    pub items: Vec<Value<'a>>,
+    pub items: LoopItems<'a>,
     pub index: Cell<usize>,
 }
 
@@ -192,7 +224,7 @@ impl<'a> Value<'a> {
     /// The text between two byte offsets with the ordinary ranges that cover it. Only `trim` keeps
     /// checkpoint hints (`hints`): one at the end of the string stays at the end of the result.
     /// Every other string operation yields a string without hints.
-    fn substring(&self, start: usize, end: usize, hints: bool) -> Self {
+    pub fn substring(&self, start: usize, end: usize, hints: bool) -> Self {
         // A borrowed slice of the whole string would match its checkpoint hint by address.
         match self {
             Self::Text(text) if hints || end - start != text.len() => {
@@ -263,6 +295,7 @@ impl<'a> Value<'a> {
             _ => 0,
         }
     }
+    #[inline]
     pub fn truthy(&self) -> bool {
         match self {
             Self::Undefined | Self::None => false,
@@ -270,8 +303,13 @@ impl<'a> Value<'a> {
             Self::Int(v) => *v != 0,
             Self::UInt(v) => *v != 0,
             Self::Float(v) => *v != 0.0,
+            Self::Str(s) | Self::Text(s) => !s.is_empty(),
+            Self::String(s) => !s.0.is_empty(),
+            Self::Array(v) => !v.is_empty(),
+            Self::Object(v) => !v.is_empty(),
+            Self::List(v) => !v.is_empty(),
+            Self::Map(v) => !v.is_empty(),
             Self::Loop(_) | Self::Macro(_) | Self::Builtin | Self::Namespace(_) => true,
-            _ => self.len() != 0,
         }
     }
     pub fn mapping(&self) -> bool {
@@ -311,9 +349,8 @@ impl<'a> Value<'a> {
                     "previtem" => i
                         .checked_sub(1)
                         .and_then(|i| v.items.get(i))
-                        .cloned()
                         .unwrap_or_default(),
-                    "nextitem" => v.items.get(i + 1).cloned().unwrap_or_default(),
+                    "nextitem" => v.items.get(i + 1).unwrap_or_default(),
                     _ => Self::Undefined,
                 }
             }
@@ -342,6 +379,37 @@ impl<'a> Value<'a> {
                 .and_then(|s| s.char_indices().nth(index))
                 .map(|(byte, c)| self.substring(byte, byte + c.len_utf8(), false))
                 .unwrap_or_default(),
+        }
+    }
+
+    pub fn into_loop_items(self) -> Result<LoopItems<'a>> {
+        match self {
+            Self::Array(v) => Ok(LoopItems::JsonSlice(v)),
+            Self::List(v) => Ok(LoopItems::List(v)),
+            Self::Undefined | Self::None => Ok(LoopItems::Owned(Vec::new())),
+            other => other.iter().map(LoopItems::Owned),
+        }
+    }
+
+    pub fn contains(&self, needle: &Self) -> Result<bool> {
+        if let Some(text) = self.as_str() {
+            let sub = needle
+                .as_str()
+                .ok_or_else(|| Error::new("string membership requires a string"))?;
+            return Ok(text.contains(sub));
+        }
+        match self {
+            Self::Object(map) => Ok(needle.as_str().is_some_and(|key| map.contains_key(key))),
+            Self::Map(pairs) => Ok(needle.as_str().is_some_and(|key| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| k.as_str() == Some(key))
+                    .is_some_and(|(_, val)| !matches!(val, Self::Undefined))
+            })),
+            Self::Array(slice) => Ok(slice.iter().any(|item| Self::json(item).equals(needle))),
+            Self::List(list) => Ok(list.iter().any(|item| item.equals(needle))),
+            Self::Undefined | Self::None => Ok(false),
+            _ => Err(Error::new("value is not iterable")),
         }
     }
 
@@ -390,7 +458,7 @@ impl<'a> Value<'a> {
             Self::Float(v) if v.is_infinite() => {
                 output.push_str(if v.is_sign_negative() { "-inf" } else { "inf" })
             }
-            Self::Float(v) => output.push_str(&super::super::json::python_float(*v)),
+            Self::Float(v) => super::super::json::write_python_float(*v, output),
             Self::Str(s) | Self::Text(s) => output.push_str(s),
             Self::String(s) => output.push_str(&s.0),
             _ => self.write_repr(output),
@@ -399,31 +467,76 @@ impl<'a> Value<'a> {
 
     fn write_repr(&self, output: &mut String) {
         if let Some(s) = self.as_str() {
-            output.push_str(&serde_json::to_string(s).unwrap());
-        } else if self.mapping() || matches!(self, Self::Namespace(_)) {
-            output.push('{');
-            for (i, (k, v)) in self.pairs().unwrap().into_iter().enumerate() {
-                if i != 0 {
-                    output.push_str(", ");
+            super::super::json::write_json_string(s, false, output);
+            return;
+        }
+        match self {
+            Self::Object(map) => {
+                output.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i != 0 {
+                        output.push_str(", ");
+                    }
+                    super::super::json::write_json_string(k, false, output);
+                    output.push_str(": ");
+                    Self::json(v).write_repr(output);
                 }
-                output.push_str(&serde_json::to_string(&k.text()).unwrap());
-                output.push_str(": ");
-                v.write_repr(output);
+                output.push('}');
             }
-            output.push('}');
-        } else if self.sequence() {
-            output.push('[');
-            for (i, v) in self.iter().unwrap().iter().enumerate() {
-                if i != 0 {
-                    output.push_str(", ");
+            Self::Map(pairs) => {
+                output.push('{');
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i != 0 {
+                        output.push_str(", ");
+                    }
+                    if let Some(ks) = k.as_str() {
+                        super::super::json::write_json_string(ks, false, output);
+                    } else {
+                        super::super::json::write_json_string(&k.text(), false, output);
+                    }
+                    output.push_str(": ");
+                    v.write_repr(output);
                 }
-                v.write_repr(output);
+                output.push('}');
             }
-            output.push(']');
-        } else if matches!(self, Self::Loop(_) | Self::Macro(_)) {
-            output.push_str("<object>");
-        } else {
-            self.write(output);
+            Self::Namespace(ns) => {
+                output.push('{');
+                for (i, (k, v)) in ns.borrow().iter().enumerate() {
+                    if i != 0 {
+                        output.push_str(", ");
+                    }
+                    if let Some(ks) = k.as_str() {
+                        super::super::json::write_json_string(ks, false, output);
+                    } else {
+                        super::super::json::write_json_string(&k.text(), false, output);
+                    }
+                    output.push_str(": ");
+                    v.write_repr(output);
+                }
+                output.push('}');
+            }
+            Self::Array(slice) => {
+                output.push('[');
+                for (i, v) in slice.iter().enumerate() {
+                    if i != 0 {
+                        output.push_str(", ");
+                    }
+                    Self::json(v).write_repr(output);
+                }
+                output.push(']');
+            }
+            Self::List(list) => {
+                output.push('[');
+                for (i, v) in list.iter().enumerate() {
+                    if i != 0 {
+                        output.push_str(", ");
+                    }
+                    v.write_repr(output);
+                }
+                output.push(']');
+            }
+            Self::Loop(_) | Self::Macro(_) => output.push_str("<object>"),
+            _ => self.write(output),
         }
     }
 

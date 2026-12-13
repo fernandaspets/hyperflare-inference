@@ -4,13 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 use serde_json::{Map, Value as Json};
 
 use super::compiler::{Binary, Instruction as I, Unary};
-use super::value::{LoopValue, Notes, Value};
+use super::value::{LoopItems, LoopValue, Notes, Value};
 use super::{CompiledTemplate, Error, Mark, RenderedTemplate, Result};
 
 struct Scope {
@@ -40,6 +42,34 @@ struct Vm<'a> {
     marks: Vec<Mark>,
     depth: usize,
     hint_texts: Vec<&'a str>,
+}
+
+fn estimate_output_capacity(context: &Map<String, Json>) -> usize {
+    const BASE_CAP: usize = 256;
+    const MAX_CAP: usize = 4 * 1024 * 1024;
+    let mut cap = BASE_CAP;
+    if let Some(Json::Array(messages)) = context.get("messages") {
+        cap = cap.saturating_add(messages.len().saturating_mul(64));
+        for message in messages {
+            let Some(obj) = message.as_object() else {
+                continue;
+            };
+            for field in ["content", "reasoning_content"] {
+                match obj.get(field) {
+                    Some(Json::String(s)) => cap = cap.saturating_add(s.len()),
+                    Some(Json::Array(parts)) => {
+                        for part in parts {
+                            if let Some(text) = part.get("text").and_then(Json::as_str) {
+                                cap = cap.saturating_add(text.len());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    cap.min(MAX_CAP)
 }
 
 pub(super) fn render(
@@ -72,13 +102,16 @@ pub(super) fn render(
             hint_texts.push(text);
         }
     }
+    let output_cap = estimate_output_capacity(context);
     let mut vm = Vm {
         template,
         slots: template
             .names
             .iter()
             .map(|s| match context.get(s) {
-                Some(value) if defaults.contains(&s.as_str()) => Value::constant(value),
+                Some(value) if !defaults.is_empty() && defaults.contains(&s.as_str()) => {
+                    Value::constant(value)
+                }
                 Some(value) => Value::json(value),
                 None if s == "strftime_now" => Value::Builtin,
                 None => Value::Undefined,
@@ -92,7 +125,7 @@ pub(super) fn render(
         undo: Vec::new(),
         stack: Vec::with_capacity(16),
         loops: Vec::new(),
-        output: String::new(),
+        output: String::with_capacity(output_cap),
         captures: Vec::new(),
         notes: Notes::default(),
         marks: Vec::new(),
@@ -173,7 +206,10 @@ impl<'a> Vm<'a> {
     }
     fn iteration(&mut self, id: u32) -> Result<()> {
         let value = self.loops.last().unwrap().clone();
-        let item = value.items[value.index.get()].clone();
+        let item = value
+            .items
+            .get(value.index.get())
+            .expect("loop index is within loop items");
         self.store(self.template.loop_symbol, Value::Loop(value));
         self.loop_variables(id, item)
     }
@@ -192,20 +228,13 @@ impl<'a> Vm<'a> {
         }
         Ok(())
     }
+    #[inline]
     fn hinted(&self, value: Value<'a>) -> Value<'a> {
-        if let Value::Str(text) | Value::Text(text) = value
-            && self
-                .hint_texts
-                .iter()
-                .any(|hint| !text.is_empty() && std::ptr::eq(*hint, text))
-        {
-            let notes = Notes { hints: vec![text.len()], ordinary: value.ordinary() };
-            return Value::annotated(text.to_owned(), notes);
-        }
-        value
+        hinted_value(value, &self.hint_texts)
     }
+    #[inline]
     fn emit(&mut self, value: Value<'a>) {
-        self.hinted(value).append(&mut self.output, &mut self.notes);
+        hinted_value(value, &self.hint_texts).append(&mut self.output, &mut self.notes);
     }
     fn capture(&mut self) {
         self.captures.push((
@@ -301,16 +330,20 @@ impl<'a> Vm<'a> {
                         self.stack.push(Value::list(items));
                     }
                     I::Map(n) => {
-                        let values = self.stack.split_off(self.stack.len() - 2 * n as usize);
+                        let start = self.stack.len() - 2 * n as usize;
                         let mut pairs = Vec::with_capacity(n as usize);
-                        let mut values = values.into_iter();
-                        while let Some(key) = values.next() {
-                            let key = if key.as_str().is_some() {
-                                key
-                            } else {
-                                ordinary_result(Value::string(key.text()), || key.has_ordinary())
-                            };
-                            pairs.push((key, values.next().unwrap()));
+                        {
+                            let mut values = self.stack.drain(start..);
+                            while let Some(key) = values.next() {
+                                let key = if key.as_str().is_some() {
+                                    key
+                                } else {
+                                    ordinary_result(Value::string(key.text()), || {
+                                        key.has_ordinary()
+                                    })
+                                };
+                                pairs.push((key, values.next().unwrap()));
+                            }
                         }
                         self.stack.push(Value::Map(Rc::new(pairs)));
                     }
@@ -336,55 +369,156 @@ impl<'a> Vm<'a> {
                         let a = self.pop();
                         self.stack.push(binary(op, a, b)?);
                     }
-                    I::Test(id) | I::Filter(id) | I::Method(id) | I::Call(id) => {
+                    I::Test(id) => {
                         let call = &self.template.calls[id as usize];
                         let count = call.positional + call.keywords.len();
-                        let arguments = self.stack.split_off(self.stack.len() - count);
+                        let args_start = self.stack.len() - count;
+                        let target_idx = args_start - 1;
                         let name = self.template.names[call.name as usize].as_str();
-                        let (args, kw) = arguments.split_at(call.positional);
-                        let kwargs: Vec<_> = call
-                            .keywords
-                            .iter()
-                            .zip(kw)
-                            .map(|(key, v)| {
-                                (self.template.names[*key as usize].as_str(), v.clone())
-                            })
-                            .collect();
-                        let result = match op {
-                            I::Call(_) => {
-                                if let Value::Macro(id) = self.slots[call.name as usize] {
-                                    let direct =
-                                        matches!(self.template.code.get(pc), Some(I::Emit));
-                                    let value = self.macro_call(id, args, &kwargs, direct)?;
-                                    if direct {
-                                        pc += 1;
-                                        continue;
-                                    }
-                                    value
-                                } else {
-                                    function(name, args, &kwargs)?
-                                }
+                        let matched = test(
+                            name,
+                            &self.stack[target_idx],
+                            &self.stack[args_start..args_start + call.positional],
+                        )?;
+                        self.stack.truncate(target_idx);
+                        self.stack.push(Value::Bool(matched));
+                    }
+                    I::Filter(id) | I::Method(id) => {
+                        let call = &self.template.calls[id as usize];
+                        let kw_len = call.keywords.len();
+                        let count = call.positional + kw_len;
+                        let args_start = self.stack.len() - count;
+                        let kw_start = args_start + call.positional;
+                        let target_idx = args_start - 1;
+                        let name = self.template.names[call.name as usize].as_str();
+                        let v = std::mem::take(&mut self.stack[target_idx]);
+                        let track_hints = !self.hint_texts.is_empty();
+                        let is_filter = matches!(op, I::Filter(_));
+                        let raw = if kw_len == 0 {
+                            let args = &self.stack[args_start..kw_start];
+                            if is_filter {
+                                filter(name, v, args, &[], track_hints)?
+                            } else {
+                                method(name, v, args, &[])?
                             }
-                            I::Test(_) => {
-                                let v = self.pop();
-                                Value::Bool(test(name, &v, args)?)
+                        } else if kw_len <= 8 {
+                            let mut kw_buf: [(&str, &Value<'a>); 8] = [("", &Value::Undefined); 8];
+                            for (dst, (key, val)) in kw_buf
+                                .iter_mut()
+                                .zip(call.keywords.iter().zip(&self.stack[kw_start..]))
+                            {
+                                *dst = (self.template.names[*key as usize].as_str(), val);
                             }
-                            I::Filter(_) => {
-                                let v = self.pop();
-                                self.hinted(filter(
-                                    name,
-                                    v,
-                                    args,
-                                    &kwargs,
-                                    !self.hint_texts.is_empty(),
-                                )?)
+                            let args = &self.stack[args_start..kw_start];
+                            let kw = &kw_buf[..kw_len];
+                            if is_filter {
+                                filter(name, v, args, kw, track_hints)?
+                            } else {
+                                method(name, v, args, kw)?
                             }
-                            _ => {
-                                let v = self.pop();
-                                self.hinted(method(name, v, args, &kwargs)?)
+                        } else {
+                            let kw_vec: Vec<(&str, &Value<'a>)> = call
+                                .keywords
+                                .iter()
+                                .zip(&self.stack[kw_start..])
+                                .map(|(key, val)| (self.template.names[*key as usize].as_str(), val))
+                                .collect();
+                            let args = &self.stack[args_start..kw_start];
+                            if is_filter {
+                                filter(name, v, args, &kw_vec, track_hints)?
+                            } else {
+                                method(name, v, args, &kw_vec)?
                             }
                         };
+                        self.stack.truncate(target_idx);
+                        let result = self.hinted(raw);
                         self.stack.push(result);
+                    }
+                    I::Call(id) => {
+                        let call = &self.template.calls[id as usize];
+                        let kw_len = call.keywords.len();
+                        let count = call.positional + kw_len;
+                        let args_start = self.stack.len() - count;
+                        let kw_start = args_start + call.positional;
+                        if let Value::Macro(macro_id) = self.slots[call.name as usize] {
+                            let direct = matches!(self.template.code.get(pc), Some(I::Emit));
+                            let value = if count == 0 {
+                                self.macro_call(macro_id, &[], &[], direct)?
+                            } else if call.positional <= 8 && kw_len <= 8 {
+                                let mut args_buf = [const { Value::Undefined }; 8];
+                                let mut kw_buf = [const { ("", Value::Undefined) }; 8];
+                                {
+                                    let mut drained = self.stack.drain(args_start..);
+                                    for slot in args_buf.iter_mut().take(call.positional) {
+                                        *slot = drained.next().unwrap();
+                                    }
+                                    for (dst, key) in kw_buf.iter_mut().zip(&call.keywords) {
+                                        *dst = (
+                                            self.template.names[*key as usize].as_str(),
+                                            drained.next().unwrap(),
+                                        );
+                                    }
+                                }
+                                self.macro_call(
+                                    macro_id,
+                                    &args_buf[..call.positional],
+                                    &kw_buf[..kw_len],
+                                    direct,
+                                )?
+                            } else {
+                                let mut args_vec = Vec::with_capacity(call.positional);
+                                let mut kw_vec = Vec::with_capacity(kw_len);
+                                {
+                                    let mut drained = self.stack.drain(args_start..);
+                                    for _ in 0..call.positional {
+                                        args_vec.push(drained.next().unwrap());
+                                    }
+                                    for key in &call.keywords {
+                                        kw_vec.push((
+                                            self.template.names[*key as usize].as_str(),
+                                            drained.next().unwrap(),
+                                        ));
+                                    }
+                                }
+                                self.macro_call(macro_id, &args_vec, &kw_vec, direct)?
+                            };
+                            if direct {
+                                pc += 1;
+                                continue;
+                            }
+                            self.stack.push(value);
+                        } else {
+                            let name = self.template.names[call.name as usize].as_str();
+                            let result = if kw_len == 0 {
+                                function(name, &self.stack[args_start..kw_start], &[])?
+                            } else if kw_len <= 8 {
+                                let mut kw_buf: [(&str, &Value<'a>); 8] =
+                                    [("", &Value::Undefined); 8];
+                                for (dst, (key, val)) in kw_buf
+                                    .iter_mut()
+                                    .zip(call.keywords.iter().zip(&self.stack[kw_start..]))
+                                {
+                                    *dst = (self.template.names[*key as usize].as_str(), val);
+                                }
+                                function(
+                                    name,
+                                    &self.stack[args_start..kw_start],
+                                    &kw_buf[..kw_len],
+                                )?
+                            } else {
+                                let kw_vec: Vec<(&str, &Value<'a>)> = call
+                                    .keywords
+                                    .iter()
+                                    .zip(&self.stack[kw_start..])
+                                    .map(|(key, val)| {
+                                        (self.template.names[*key as usize].as_str(), val)
+                                    })
+                                    .collect();
+                                function(name, &self.stack[args_start..kw_start], &kw_vec)?
+                            };
+                            self.stack.truncate(args_start);
+                            self.stack.push(result);
+                        }
                     }
                     I::Emit => {
                         let v = self.pop();
@@ -399,10 +533,10 @@ impl<'a> Vm<'a> {
                         let size = values.iter().map(|v| v.as_str().map_or(0, str::len)).sum();
                         if matches!(op, I::EmitJoined(..)) {
                             self.output.reserve(size);
-                            for index in start..self.stack.len() {
-                                self.emit(self.stack[index].clone());
+                            for v in self.stack.drain(start..) {
+                                hinted_value(v, &self.hint_texts)
+                                    .append(&mut self.output, &mut self.notes);
                             }
-                            self.stack.truncate(start);
                         } else {
                             let mut text = String::with_capacity(size);
                             let mut notes = Notes::default();
@@ -436,11 +570,12 @@ impl<'a> Vm<'a> {
                         }
                     }
                     I::For(id) => {
-                        let mut items = self.pop().iter()?;
-                        if let Some(filter) = self.template.loops[id as usize].filter {
+                        let iterable = self.pop();
+                        let items = if let Some(filter) = self.template.loops[id as usize].filter {
+                            let raw = iterable.iter()?;
                             self.enter();
                             let mut selected = Vec::new();
-                            for item in items {
+                            for item in raw {
                                 self.loop_variables(id, item.clone())?;
                                 self.run(filter)?;
                                 if self.pop().truthy() {
@@ -448,8 +583,10 @@ impl<'a> Vm<'a> {
                                 }
                             }
                             self.leave();
-                            items = selected;
-                        }
+                            LoopItems::Owned(selected)
+                        } else {
+                            iterable.into_loop_items()?
+                        };
                         let empty = items.is_empty();
                         self.loops.push(Rc::new(LoopValue {
                             items,
@@ -467,8 +604,19 @@ impl<'a> Vm<'a> {
                         let next = lp.index.get() + 1;
                         lp.index.set(next);
                         if next < lp.items.len() {
-                            self.leave();
-                            self.enter();
+                            let top = self.scopes.last().unwrap();
+                            if self.closures.len() == top.closures {
+                                let undo_base = top.undo;
+                                for (slot, value, stamp) in self.undo.drain(undo_base..).rev() {
+                                    self.slots[slot as usize] = value;
+                                    self.stamps[slot as usize] = stamp;
+                                }
+                                self.serial += 1;
+                                self.scope = self.serial;
+                            } else {
+                                self.leave();
+                                self.enter();
+                            }
                             self.iteration(id)?;
                             pc = self.template.loops[id as usize].body as usize;
                         } else {
@@ -576,34 +724,39 @@ impl<'a> Vm<'a> {
     }
 }
 
+#[inline]
+fn hinted_value<'a>(value: Value<'a>, hint_texts: &[&'a str]) -> Value<'a> {
+    if !hint_texts.is_empty()
+        && let Value::Str(text) | Value::Text(text) = value
+        && !text.is_empty()
+        && hint_texts.iter().any(|hint| std::ptr::eq(*hint, text))
+    {
+        let notes = Notes { hints: vec![text.len()], ordinary: value.ordinary() };
+        return Value::annotated(text.to_owned(), notes);
+    }
+    value
+}
+
 fn binary<'a>(op: Binary, a: Value<'a>, b: Value<'a>) -> Result<Value<'a>> {
     use Binary as B;
     match op {
         B::Eq => return Ok(Value::Bool(a.equals(&b))),
         B::Ne => return Ok(Value::Bool(!a.equals(&b))),
         B::In | B::NotIn => {
-            let found = if let Some(text) = b.as_str() {
-                text.contains(
-                    a.as_str()
-                        .ok_or_else(|| Error::new("string membership requires a string"))?,
-                )
-            } else if b.mapping() {
-                a.as_str()
-                    .is_some_and(|key| !matches!(b.attr(key), Value::Undefined))
-            } else {
-                b.iter()?.iter().any(|v| v.equals(&a))
-            };
+            let found = b.contains(&a)?;
             return Ok(Value::Bool(found != matches!(op, B::NotIn)));
         }
         B::Concat => {
-            let mut text = String::new();
+            let cap = a.as_str().map_or(0, str::len) + b.as_str().map_or(0, str::len);
+            let mut text = String::with_capacity(cap);
             let mut notes = Notes::default();
             a.append(&mut text, &mut notes);
             b.append(&mut text, &mut notes);
             return Ok(Value::annotated(text, notes));
         }
         B::Add if a.as_str().is_some() && b.as_str().is_some() => {
-            let mut text = String::new();
+            let cap = a.as_str().unwrap().len() + b.as_str().unwrap().len();
+            let mut text = String::with_capacity(cap);
             let mut notes = Notes::default();
             a.append(&mut text, &mut notes);
             b.append(&mut text, &mut notes);
@@ -683,7 +836,6 @@ fn slice<'a>(
     end: Value<'a>,
     step: Value<'a>,
 ) -> Result<Value<'a>> {
-    let n = value.len() as i64;
     let integer = |v: &Value<'_>, default| match v {
         Value::None => Ok(default),
         Value::Int(v) => Ok(*v),
@@ -693,7 +845,7 @@ fn slice<'a>(
     if step == 0 {
         return Err(Error::new("slice step cannot be zero"));
     }
-    let bound = |v: &Value<'_>, default| -> Result<i64> {
+    let bound = |v: &Value<'_>, default: i64, n: i64| -> Result<i64> {
         if matches!(v, Value::None) {
             return Ok(default);
         }
@@ -707,25 +859,99 @@ fn slice<'a>(
             v.clamp(0, n)
         })
     };
-    let mut i = bound(&begin, if step < 0 { n - 1 } else { 0 })?;
-    let end = bound(&end, if step < 0 { -1 } else { n })?;
-    let mut items = Vec::new();
-    while if step < 0 { i > end } else { i < end } {
-        items.push(value.index(&Value::Int(i)));
-        i = i
-            .checked_add(step)
-            .ok_or_else(|| Error::new("slice index overflow"))?;
-    }
-    if value.as_str().is_some() {
-        let mut s = String::new();
-        let mut notes = Notes::default();
-        for v in items {
-            v.append(&mut s, &mut notes);
+
+    if let Some(s) = value.as_str() {
+        if step == 1 {
+            if s.is_ascii() {
+                let n = s.len() as i64;
+                let start = bound(&begin, 0, n)? as usize;
+                let stop = bound(&end, n, n)? as usize;
+                return Ok(if start >= stop {
+                    Value::Str("")
+                } else {
+                    value.substring(start, stop, false)
+                });
+            }
+            let n = s.chars().count() as i64;
+            let start = bound(&begin, 0, n)? as usize;
+            let stop = bound(&end, n, n)? as usize;
+            if start >= stop {
+                return Ok(Value::Str(""));
+            }
+            let mut byte_start = s.len();
+            let mut byte_end = s.len();
+            for (idx, (byte, _)) in s.char_indices().enumerate() {
+                if idx == start {
+                    byte_start = byte;
+                }
+                if idx == stop {
+                    byte_end = byte;
+                    break;
+                }
+            }
+            return Ok(value.substring(byte_start, byte_end, false));
         }
-        Ok(Value::annotated(s, notes))
-    } else {
-        Ok(Value::list(items))
+        let mut offsets: Vec<usize> = s.char_indices().map(|(byte, _)| byte).collect();
+        offsets.push(s.len());
+        let n = (offsets.len() - 1) as i64;
+        let mut i = bound(&begin, if step < 0 { n - 1 } else { 0 }, n)?;
+        let stop = bound(&end, if step < 0 { -1 } else { n }, n)?;
+        let mut out = String::new();
+        let mut notes = Notes::default();
+        while if step < 0 { i > stop } else { i < stop } {
+            let idx = i as usize;
+            value
+                .substring(offsets[idx], offsets[idx + 1], false)
+                .append(&mut out, &mut notes);
+            i = i
+                .checked_add(step)
+                .ok_or_else(|| Error::new("slice index overflow"))?;
+        }
+        return Ok(Value::annotated(out, notes));
     }
+
+    let n = value.len() as i64;
+    let mut i = bound(&begin, if step < 0 { n - 1 } else { 0 }, n)?;
+    let stop = bound(&end, if step < 0 { -1 } else { n }, n)?;
+    let count = if step < 0 {
+        if i > stop {
+            ((i - stop - 1) / (-step) + 1) as usize
+        } else {
+            0
+        }
+    } else if i < stop {
+        ((stop - i - 1) / step + 1) as usize
+    } else {
+        0
+    };
+    let mut items = Vec::with_capacity(count);
+    match &value {
+        Value::Array(slice) => {
+            while if step < 0 { i > stop } else { i < stop } {
+                items.push(slice.get(i as usize).map(Value::json).unwrap_or_default());
+                i = i
+                    .checked_add(step)
+                    .ok_or_else(|| Error::new("slice index overflow"))?;
+            }
+        }
+        Value::List(list) => {
+            while if step < 0 { i > stop } else { i < stop } {
+                items.push(list.get(i as usize).cloned().unwrap_or_default());
+                i = i
+                    .checked_add(step)
+                    .ok_or_else(|| Error::new("slice index overflow"))?;
+            }
+        }
+        _ => {
+            while if step < 0 { i > stop } else { i < stop } {
+                items.push(value.index(&Value::Int(i)));
+                i = i
+                    .checked_add(step)
+                    .ok_or_else(|| Error::new("slice index overflow"))?;
+            }
+        }
+    }
+    Ok(Value::list(items))
 }
 
 #[cfg(not(windows))]
@@ -768,12 +994,12 @@ fn json_object_members(source: &str) -> Result<Vec<(String, serde_json::Value, S
 fn any_ordinary<'a>(
     first: Option<&Value<'a>>,
     args: &[Value<'a>],
-    kw: &[(&str, Value<'a>)],
+    kw: &[(&str, &Value<'a>)],
 ) -> bool {
     first
         .into_iter()
         .chain(args)
-        .chain(kw.iter().map(|(_, v)| v))
+        .chain(kw.iter().map(|(_, v)| *v))
         .any(Value::has_ordinary)
 }
 
@@ -794,7 +1020,7 @@ fn ordinary_result<'a>(result: Value<'a>, ordinary: impl FnOnce() -> bool) -> Va
 /// Builtins that are `exact` produce characters that come unchanged from their operands, and keep
 /// the operands' ordinary ranges, so they need no marking. Add a builtin to an `exact` list only
 /// when that holds for every call; any other builtin marks its whole result ordinary.
-fn function<'a>(name: &str, args: &[Value<'a>], kw: &[(&str, Value<'a>)]) -> Result<Value<'a>> {
+fn function<'a>(name: &str, args: &[Value<'a>], kw: &[(&str, &Value<'a>)]) -> Result<Value<'a>> {
     let exact = matches!(name, "namespace" | "dict");
     let result = function_value(name, args, kw)?;
     Ok(ordinary_result(result, || !exact && any_ordinary(None, args, kw)))
@@ -803,7 +1029,7 @@ fn function<'a>(name: &str, args: &[Value<'a>], kw: &[(&str, Value<'a>)]) -> Res
 fn function_value<'a>(
     name: &str,
     args: &[Value<'a>],
-    kw: &[(&str, Value<'a>)],
+    kw: &[(&str, &Value<'a>)],
 ) -> Result<Value<'a>> {
     match name {
         "json_object_members" => {
@@ -836,11 +1062,11 @@ fn function_value<'a>(
             let mut pairs = if let Some(v) = args.first() {
                 v.pairs()?
             } else {
-                Vec::new()
+                Vec::with_capacity(kw.len())
             };
             pairs.extend(
                 kw.iter()
-                    .map(|(k, v)| (Value::string((*k).into()), v.clone())),
+                    .map(|&(k, v)| (Value::string(k.into()), v.clone())),
             );
             Ok(Value::Namespace(Rc::new(RefCell::new(pairs))))
         }
@@ -848,23 +1074,33 @@ fn function_value<'a>(
             if args.is_empty() || args.len() > 3 {
                 return Err(Error::new("range expects one to three arguments"));
             }
-            let ints = args
-                .iter()
-                .map(|v| {
-                    v.integer()
-                        .ok_or_else(|| Error::new("range expects integers"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let (mut i, end, step) = match ints.as_slice() {
-                [end] => (0, *end, 1),
-                [start, end] => (*start, *end, 1),
-                [start, end, step] => (*start, *end, *step),
+            let mut ints = [0i64; 3];
+            for (dst, v) in ints.iter_mut().zip(args) {
+                *dst = v
+                    .integer()
+                    .ok_or_else(|| Error::new("range expects integers"))?;
+            }
+            let (mut i, end, step) = match args.len() {
+                1 => (0, ints[0], 1),
+                2 => (ints[0], ints[1], 1),
+                3 => (ints[0], ints[1], ints[2]),
                 _ => unreachable!(),
             };
             if step == 0 {
                 return Err(Error::new("range step cannot be zero"));
             }
-            let mut items = Vec::new();
+            let count = if step < 0 {
+                if i > end {
+                    ((i as i128 - end as i128 - 1) / (-(step as i128)) + 1) as usize
+                } else {
+                    0
+                }
+            } else if i < end {
+                ((end as i128 - i as i128 - 1) / (step as i128) + 1) as usize
+            } else {
+                0
+            };
+            let mut items = Vec::with_capacity(count);
             while if step < 0 { i > end } else { i < end } {
                 items.push(Value::Int(i));
                 i = i
@@ -878,7 +1114,7 @@ fn function_value<'a>(
         )),
         "dict" => Ok(Value::Map(Rc::new(
             kw.iter()
-                .map(|(k, v)| (Value::string((*k).into()), v.clone()))
+                .map(|&(k, v)| (Value::string(k.into()), v.clone()))
                 .collect(),
         ))),
         _ => Err(Error::new(format!("unknown function {name}"))),
@@ -919,11 +1155,173 @@ fn folded(text: &str, case_sensitive: bool) -> String {
     }
 }
 
+#[inline]
+fn value_as_cow<'b>(v: &'b Value<'_>) -> Cow<'b, str> {
+    match v.as_str() {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(v.text()),
+    }
+}
+
+fn write_jinja_json_value(
+    formatting: &super::super::json::Formatting<'_>,
+    value: &Value<'_>,
+    depth: usize,
+    output: &mut String,
+    track_hints: bool,
+    positions: &mut Vec<usize>,
+) -> Result<()> {
+    match value {
+        Value::None | Value::Undefined => output.push_str("null"),
+        Value::Bool(true) => output.push_str("true"),
+        Value::Bool(false) => output.push_str("false"),
+        Value::Int(v) => {
+            let _ = write!(output, "{v}");
+        }
+        Value::UInt(v) => {
+            let _ = write!(output, "{v}");
+        }
+        Value::Float(v) => {
+            if v.is_finite() {
+                super::super::json::write_python_float(*v, output);
+            } else {
+                output.push_str("null");
+            }
+        }
+        Value::Str(s) | Value::Text(s) => formatting.string(s, output),
+        Value::String(s) => {
+            let start = output.len();
+            formatting.string(&s.0, output);
+            if track_hints && !s.1.hints.is_empty() {
+                for &end in &s.1.hints {
+                    positions.push(
+                        start
+                            + super::super::json::escaped_json_string_len(
+                                &s.0[..end],
+                                formatting.ascii,
+                            )
+                            - 1,
+                    );
+                }
+            }
+        }
+        Value::Array(values) => {
+            formatting.write_json_array(values, depth, output, &[], positions);
+        }
+        Value::Object(values) => {
+            formatting.write_json_object(values, depth, output, &[], positions);
+        }
+        Value::List(values) => {
+            output.push('[');
+            for (index, item) in values.iter().enumerate() {
+                if index != 0 {
+                    output.push_str(formatting.item_separator);
+                }
+                formatting.newline(depth + 1, output);
+                write_jinja_json_value(
+                    formatting,
+                    item,
+                    depth + 1,
+                    output,
+                    track_hints,
+                    positions,
+                )?;
+            }
+            if !values.is_empty() {
+                formatting.newline(depth, output);
+            }
+            output.push(']');
+        }
+        Value::Map(_) | Value::Namespace(_) => {
+            let json = value.to_json()?;
+            if track_hints {
+                let mut hints = Vec::new();
+                value.json_hints(&json, &mut hints);
+                formatting.write(&json, depth, output, &hints, positions);
+            } else {
+                formatting.write(&json, depth, output, &[], positions);
+            }
+        }
+        _ => return Err(Error::new("cannot serialize template object")),
+    }
+    Ok(())
+}
+
+fn format_tojson<'a>(
+    v: &Value<'a>,
+    kw: &[(&str, &Value<'a>)],
+    track_hints: bool,
+) -> Result<(String, Vec<usize>)> {
+    let mut indent_val: Option<&Value<'a>> = None;
+    let mut separators_val: Option<&Value<'a>> = None;
+    let mut ascii = false;
+    let mut sort_keys = false;
+    for &(key, val) in kw {
+        match key {
+            "indent" => indent_val = Some(val),
+            "separators" => separators_val = Some(val),
+            "ensure_ascii" => ascii = matches!(val, Value::Bool(true)),
+            "sort_keys" => sort_keys = matches!(val, Value::Bool(true)),
+            _ => return Err(Error::new(format!("unknown keyword argument {key}"))),
+        }
+    }
+    let indent = match indent_val {
+        None | Some(Value::None | Value::Undefined) => None,
+        Some(val) if val.as_str().is_some() => Some(Cow::Borrowed(val.as_str().unwrap())),
+        Some(Value::Int(n)) => Some(Cow::Owned(
+            " ".repeat(
+                usize::try_from((*n).max(0)).map_err(|_| Error::new("indent is too large"))?,
+            ),
+        )),
+        Some(Value::UInt(n)) => {
+            let n = i64::try_from(*n)
+                .map_err(|_| Error::new("indent must be an integer or string"))?;
+            Some(Cow::Owned(
+                " ".repeat(
+                    usize::try_from(n.max(0)).map_err(|_| Error::new("indent is too large"))?,
+                ),
+            ))
+        }
+        Some(_) => return Err(Error::new("indent must be an integer or string")),
+    };
+    let (item_separator, key_separator) = match separators_val {
+        None => (if indent.is_some() { "," } else { ", " }, ": "),
+        Some(Value::Array(pair)) if pair.len() == 2 => (
+            pair[0]
+                .as_str()
+                .ok_or_else(|| Error::new("invalid separators"))?,
+            pair[1]
+                .as_str()
+                .ok_or_else(|| Error::new("invalid separators"))?,
+        ),
+        Some(Value::List(pair)) if pair.len() == 2 => (
+            pair[0]
+                .as_str()
+                .ok_or_else(|| Error::new("invalid separators"))?,
+            pair[1]
+                .as_str()
+                .ok_or_else(|| Error::new("invalid separators"))?,
+        ),
+        _ => return Err(Error::new("invalid separators")),
+    };
+    let formatting = super::super::json::Formatting {
+        ascii,
+        indent,
+        item_separator,
+        key_separator,
+        sort_keys,
+    };
+    let mut output = String::new();
+    let mut positions = Vec::new();
+    write_jinja_json_value(&formatting, v, 0, &mut output, track_hints, &mut positions)?;
+    Ok((output, positions))
+}
+
 fn filter<'a>(
     name: &str,
     v: Value<'a>,
     args: &[Value<'a>],
-    kw: &[(&str, Value<'a>)],
+    kw: &[(&str, &Value<'a>)],
     track_hints: bool,
 ) -> Result<Value<'a>> {
     let exact = matches!(
@@ -940,16 +1338,19 @@ fn filter<'a>(
             | "items"
             | "dictsort"
     ) || matches!(name, "trim" | "string") && v.as_str().is_some();
-    let operand = v.clone();
+    let check_ordinary = !exact && !matches!(name, "length" | "count" | "int");
+    let operand_ordinary = check_ordinary && v.has_ordinary();
     let result = filter_value(name, v, args, kw, track_hints)?;
-    Ok(ordinary_result(result, || !exact && any_ordinary(Some(&operand), args, kw)))
+    Ok(ordinary_result(result, || {
+        check_ordinary && (operand_ordinary || any_ordinary(None, args, kw))
+    }))
 }
 
 fn filter_value<'a>(
     name: &str,
     v: Value<'a>,
     args: &[Value<'a>],
-    kw: &[(&str, Value<'a>)],
+    kw: &[(&str, &Value<'a>)],
     track_hints: bool,
 ) -> Result<Value<'a>> {
     match name {
@@ -985,7 +1386,7 @@ fn filter_value<'a>(
             }
         }
         "capitalize" => {
-            let text = v.text().to_lowercase();
+            let text = value_as_cow(&v).to_lowercase();
             let mut chars = text.chars();
             Ok(Value::string(
                 chars
@@ -994,37 +1395,47 @@ fn filter_value<'a>(
                     .unwrap_or_default(),
             ))
         }
-        "lower" => Ok(Value::string(v.text().to_lowercase())),
-        "upper" => Ok(Value::string(v.text().to_uppercase())),
+        "lower" => Ok(Value::string(value_as_cow(&v).to_lowercase())),
+        "upper" => Ok(Value::string(value_as_cow(&v).to_uppercase())),
         "replace" => {
-            let from = args
-                .first()
-                .ok_or_else(|| Error::new("replace requires two arguments"))?
-                .text();
-            let to = args
-                .get(1)
-                .ok_or_else(|| Error::new("replace requires two arguments"))?
-                .text();
+            let from = value_as_cow(
+                args.first()
+                    .ok_or_else(|| Error::new("replace requires two arguments"))?,
+            );
+            let to = value_as_cow(
+                args.get(1)
+                    .ok_or_else(|| Error::new("replace requires two arguments"))?,
+            );
             let count = args.get(2).and_then(Value::integer).map(|n| n.max(0) as usize);
-            let text = v.text();
+            let text = value_as_cow(&v);
             let output = match count {
-                Some(count) => text.replacen(&from, &to, count),
-                None => text.replace(&from, &to),
+                Some(count) => text.replacen(from.as_ref(), to.as_ref(), count),
+                None => text.replace(from.as_ref(), to.as_ref()),
             };
             if v.hints().is_empty() || from.is_empty() {
                 return Ok(Value::string(output));
             }
-            let replacements: Vec<_> = text.match_indices(&from).take(count.unwrap_or(usize::MAX)).map(|(at, _)| at).collect();
-            let hints = v.hints().iter().filter_map(|&end| {
-                let mut position = end;
-                for &at in &replacements {
-                    if at < end && end < at + from.len() { return None; }
-                    if at + from.len() <= end {
-                        position = position + to.len() - from.len();
+            let replacements: Vec<_> = text
+                .match_indices(from.as_ref())
+                .take(count.unwrap_or(usize::MAX))
+                .map(|(at, _)| at)
+                .collect();
+            let hints = v
+                .hints()
+                .iter()
+                .filter_map(|&end| {
+                    let mut position = end;
+                    for &at in &replacements {
+                        if at < end && end < at + from.len() {
+                            return None;
+                        }
+                        if at + from.len() <= end {
+                            position = position + to.len() - from.len();
+                        }
                     }
-                }
-                Some(position)
-            }).collect();
+                    Some(position)
+                })
+                .collect();
             Ok(Value::annotated(output, Notes::hints(hints)))
         }
         "items" => Ok(Value::list(
@@ -1034,21 +1445,12 @@ fn filter_value<'a>(
                 .collect(),
         )),
         "tojson" => {
-            let kwargs = kw
-                .iter()
-                .map(|(k, v)| Ok(((*k).to_owned(), v.to_json()?)))
-                .collect::<Result<Map<_, _>>>()?;
-            let json = v.to_json()?;
-            if !track_hints {
-                return Ok(Value::string(
-                    super::super::json::format_json(&json, &kwargs).map_err(Error::new)?,
-                ));
+            let (text, positions) = format_tojson(&v, kw, track_hints)?;
+            if !track_hints || positions.is_empty() {
+                Ok(Value::string(text))
+            } else {
+                Ok(Value::annotated(text, Notes::hints(positions)))
             }
-            let mut hints = Vec::new();
-            v.json_hints(&json, &mut hints);
-            let (text, positions) = super::super::json::format_json_hinted(&json, &kwargs, &hints)
-                .map_err(Error::new)?;
-            Ok(Value::annotated(text, Notes::hints(positions)))
         }
         "fromjson" => Ok(Value::owned(
             serde_json::from_str(
@@ -1061,7 +1463,7 @@ fn filter_value<'a>(
             if !args.is_empty() {
                 return Err(Error::new("unique accepts only keyword arguments"));
             }
-            let option = |name: &str| kw.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
+            let option = |name: &str| kw.iter().find(|&&(k, _)| k == name).map(|&(_, v)| v);
             let case_sensitive = option("case_sensitive").is_some_and(|v| v.truthy());
             let attr = option("attribute").and_then(Value::as_str);
             let mut seen = Vec::<Value>::new();
@@ -1083,18 +1485,18 @@ fn filter_value<'a>(
             let mut items = v.iter()?;
             let attr = kw
                 .iter()
-                .find(|(k, _)| *k == "attribute")
-                .and_then(|(_, v)| v.as_str());
+                .find(|&&(k, _)| k == "attribute")
+                .and_then(|&(_, v)| v.as_str());
             let reverse = kw
                 .iter()
-                .find(|(k, _)| *k == "reverse")
-                .map(|(_, v)| v.truthy())
+                .find(|&&(k, _)| k == "reverse")
+                .map(|&(_, v)| v.truthy())
                 .or_else(|| args.first().map(Value::truthy))
                 .unwrap_or(false);
             let case_sensitive = kw
                 .iter()
-                .find(|(k, _)| *k == "case_sensitive")
-                .is_some_and(|(_, v)| v.truthy());
+                .find(|&&(k, _)| k == "case_sensitive")
+                .is_some_and(|&(_, v)| v.truthy());
             items.sort_by(|a, b| {
                 let a = attr.map_or_else(|| a.clone(), |k| a.attr(k));
                 let b = attr.map_or_else(|| b.clone(), |k| b.attr(k));
@@ -1111,7 +1513,7 @@ fn filter_value<'a>(
             if !args.is_empty() {
                 return Err(Error::new("dictsort accepts only keyword arguments"));
             }
-            let option = |name: &str| kw.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone());
+            let option = |name: &str| kw.iter().find(|&&(k, _)| k == name).map(|&(_, v)| v);
             let case_sensitive = option("case_sensitive").is_some_and(|v| v.truthy());
             let by_value = match option("by") {
                 None => false,
@@ -1143,14 +1545,47 @@ fn filter_value<'a>(
             ))
         }
         "join" => {
-            let sep = args.first().cloned().unwrap_or(Value::Str(""));
+            let sep = args.first().unwrap_or(&Value::Str(""));
+            let sep_len = sep.as_str().map_or(0, str::len);
             let mut text = String::new();
             let mut notes = Notes::default();
-            for (i, v) in v.iter()?.iter().enumerate() {
-                if i != 0 {
-                    sep.append(&mut text, &mut notes);
+            match &v {
+                Value::Array(slice) => {
+                    let cap: usize = slice
+                        .iter()
+                        .map(|item| item.as_str().map_or(4, str::len))
+                        .sum::<usize>()
+                        + slice.len().saturating_sub(1) * sep_len;
+                    text.reserve(cap);
+                    for (i, item) in slice.iter().enumerate() {
+                        if i != 0 {
+                            sep.append(&mut text, &mut notes);
+                        }
+                        Value::json(item).append(&mut text, &mut notes);
+                    }
                 }
-                v.append(&mut text, &mut notes);
+                Value::List(list) => {
+                    let cap: usize = list
+                        .iter()
+                        .map(|item| item.as_str().map_or(4, str::len))
+                        .sum::<usize>()
+                        + list.len().saturating_sub(1) * sep_len;
+                    text.reserve(cap);
+                    for (i, item) in list.iter().enumerate() {
+                        if i != 0 {
+                            sep.append(&mut text, &mut notes);
+                        }
+                        item.append(&mut text, &mut notes);
+                    }
+                }
+                _ => {
+                    for (i, item) in v.iter()?.iter().enumerate() {
+                        if i != 0 {
+                            sep.append(&mut text, &mut notes);
+                        }
+                        item.append(&mut text, &mut notes);
+                    }
+                }
             }
             // Checkpoint hints follow only text that is emitted or trimmed whole.
             notes.hints.clear();
@@ -1172,22 +1607,25 @@ fn method<'a>(
     name: &str,
     v: Value<'a>,
     args: &[Value<'a>],
-    kw: &[(&str, Value<'a>)],
+    kw: &[(&str, &Value<'a>)],
 ) -> Result<Value<'a>> {
     let exact = matches!(
         name,
         "get" | "items" | "keys" | "values" | "strip" | "lstrip" | "rstrip" | "split" | "rsplit"
     );
-    let operand = v.clone();
+    let check_ordinary = !exact && !matches!(name, "startswith" | "endswith");
+    let operand_ordinary = check_ordinary && v.has_ordinary();
     let result = method_value(name, v, args, kw)?;
-    Ok(ordinary_result(result, || !exact && any_ordinary(Some(&operand), args, kw)))
+    Ok(ordinary_result(result, || {
+        check_ordinary && (operand_ordinary || any_ordinary(None, args, kw))
+    }))
 }
 
 fn method_value<'a>(
     name: &str,
     v: Value<'a>,
     args: &[Value<'a>],
-    kw: &[(&str, Value<'a>)],
+    kw: &[(&str, &Value<'a>)],
 ) -> Result<Value<'a>> {
     if v.mapping() {
         return match name {
