@@ -6,11 +6,9 @@
 
 //! Zero-clone eviction catalog and delta overlay for read-only multi-victim snapshot quoting.
 
-use std::collections::{HashMap, HashSet};
-
 use super::{
-    Checkpoint, CheckpointId, Fence, PageId, PrefixCheckpointCache, RetentionRank, RetentionRole,
-    SnapshotId,
+    Checkpoint, CheckpointId, FastU64Map, FastU64Set, Fence, PageId, PrefixCheckpointCache,
+    RetentionRank, RetentionRole, SnapshotId,
 };
 
 /// Pre-extracted metadata for one immediately-evictable checkpoint in an immutable
@@ -93,7 +91,7 @@ pub(crate) struct EvictableCatalog {
     /// (identical to `eviction_key` order because leaves have `role_preserving == false`).
     page_leaf_indices: Vec<u32>,
     /// Base entries invalidated by committed evictions in a multi-lane commit batch.
-    invalidated: HashSet<CheckpointId>,
+    invalidated: FastU64Set<CheckpointId>,
     /// Live nodes whose eligibility/priority changed after committed evictions in a commit batch.
     extra_candidates: Vec<CheckpointId>,
 }
@@ -139,7 +137,7 @@ impl EvictableCatalog {
             by_eviction_key,
             by_page_pressure_key,
             page_leaf_indices,
-            invalidated: HashSet::new(),
+            invalidated: FastU64Set::default(),
             extra_candidates: Vec::new(),
         }
     }
@@ -191,10 +189,10 @@ pub(crate) struct OverlayEviction<'a> {
 #[derive(Clone)]
 pub(crate) struct EvictionOverlay<'a> {
     base: &'a PrefixCheckpointCache,
-    evicted: HashSet<CheckpointId>,
-    patches: HashMap<CheckpointId, SimNodePatch>,
-    children_patches: HashMap<CheckpointId, Vec<CheckpointId>>,
-    demoted: HashSet<CheckpointId>,
+    evicted: FastU64Set<CheckpointId>,
+    patches: FastU64Map<CheckpointId, SimNodePatch>,
+    children_patches: FastU64Map<CheckpointId, Vec<CheckpointId>>,
+    demoted: FastU64Set<CheckpointId>,
     dirty_candidates: Vec<CheckpointId>,
     ready_checkpoints: usize,
     ready_tail_pages: usize,
@@ -206,10 +204,10 @@ impl<'a> EvictionOverlay<'a> {
     pub(crate) fn new(base: &'a PrefixCheckpointCache) -> Self {
         Self {
             base,
-            evicted: HashSet::new(),
-            patches: HashMap::new(),
-            children_patches: HashMap::new(),
-            demoted: HashSet::new(),
+            evicted: FastU64Set::default(),
+            patches: FastU64Map::default(),
+            children_patches: FastU64Map::default(),
+            demoted: FastU64Set::default(),
             dirty_candidates: Vec::new(),
             ready_checkpoints: base.ready_checkpoints,
             ready_tail_pages: base.ready_tail_pages,
@@ -643,20 +641,28 @@ impl<'a> EvictionOverlay<'a> {
             self.evicted_checkpoints = self.evicted_checkpoints.saturating_add(1);
             self.demote_expired_reused(page_horizon, node_horizon);
             if let Some(parent) = eff_parent {
-                let kids = self.children_patches.entry(parent).or_insert_with(|| {
-                    self.base
-                        .children
-                        .get(&parent)
-                        .cloned()
-                        .unwrap_or_default()
-                });
-                if let Some(pos) = kids.iter().position(|child| *child == id) {
-                    kids.swap_remove(pos);
-                }
-                let new_only = if kids.len() == 1 {
-                    Some(kids[0])
-                } else {
+                let parent_base = &self.base.nodes[&parent];
+                let new_only = if self.eff_child_count(parent_base) <= 1 {
+                    self.children_patches.remove(&parent);
                     None
+                } else {
+                    let kids = self.children_patches.entry(parent).or_insert_with(|| {
+                        self.base
+                            .children
+                            .get(&parent)
+                            .cloned()
+                            .unwrap_or_else(|| parent_base.only_child.into_iter().collect())
+                    });
+                    if let Some(pos) = kids.iter().position(|child| *child == id) {
+                        kids.swap_remove(pos);
+                    }
+                    if kids.len() == 1 {
+                        let only = kids[0];
+                        self.children_patches.remove(&parent);
+                        Some(only)
+                    } else {
+                        None
+                    }
                 };
                 let p = self.patch_mut(parent);
                 p.child_count -= 1;
@@ -700,19 +706,32 @@ impl<'a> EvictionOverlay<'a> {
         }
         self.push_dirty(heir);
         if let Some(parent) = eff_parent {
-            let kids = self.children_patches.entry(parent).or_insert_with(|| {
-                self.base
-                    .children
-                    .get(&parent)
-                    .cloned()
-                    .unwrap_or_default()
-            });
-            if let Some(slot) = kids.iter_mut().find(|child| **child == id) {
-                *slot = heir;
-            }
-            let p = self.patch_mut(parent);
-            if p.only_child == Some(id) {
-                p.only_child = Some(heir);
+            let parent_base = &self.base.nodes[&parent];
+            if self.eff_child_count(parent_base) <= 1 {
+                if let Some(kids) = self.children_patches.get_mut(&parent)
+                    && let Some(slot) = kids.iter_mut().find(|child| **child == id)
+                {
+                    *slot = heir;
+                }
+                let p = self.patch_mut(parent);
+                if p.only_child == Some(id) {
+                    p.only_child = Some(heir);
+                }
+            } else {
+                let kids = self.children_patches.entry(parent).or_insert_with(|| {
+                    self.base
+                        .children
+                        .get(&parent)
+                        .cloned()
+                        .unwrap_or_else(|| parent_base.only_child.into_iter().collect())
+                });
+                if let Some(slot) = kids.iter_mut().find(|child| **child == id) {
+                    *slot = heir;
+                }
+                let p = self.patch_mut(parent);
+                if p.only_child == Some(id) {
+                    p.only_child = Some(heir);
+                }
             }
             self.push_dirty(parent);
         }

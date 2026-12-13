@@ -4091,3 +4091,370 @@ fn bench_reclaimable_if_pinned_vs_reference_fixpoint() {
         );
     }
 }
+
+#[test]
+fn owned_id_set_dense_sparse_fallback_and_publish_rollback_are_atomic() {
+    // Verify sparse fallback on synthetic capacities above `DENSE_OWNED_BITSET_LIMIT`
+    // without allocating giant bitsets, and exact bitset behavior on dense pools.
+    for &(page_cap, snap_cap, expect_sparse_pages) in &[
+        (16u32, 8u32, false),
+        (DENSE_OWNED_BITSET_LIMIT, 64, false),
+        (DENSE_OWNED_BITSET_LIMIT + 1, DENSE_OWNED_BITSET_LIMIT + 1, true),
+        (u32::MAX, u32::MAX, true),
+    ] {
+        let mut cache = PrefixCheckpointCache::new([7; 32], page_cap, snap_cap, 64).unwrap();
+        assert_eq!(
+            matches!(cache.owned_pages, OwnedIdSet::Sparse(_)),
+            expect_sparse_pages,
+            "page_cap={page_cap}"
+        );
+        let h = history(3, 0);
+        // 1. Intra-proposal duplicate page must roll back earlier marked page 0.
+        assert!(cache.publish(&h, &proposal(None, 128, &[0, 0], 0, 0)).is_err());
+        assert_eq!(cache.stats().owned_pages, 0);
+        assert!(!cache.owned_pages.contains(&PageId(0)));
+
+        // 2. Out-of-capacity second page must roll back page 0.
+        if page_cap < u32::MAX {
+            assert!(
+                cache
+                    .publish(&h, &proposal(None, 128, &[0, page_cap], 0, 0))
+                    .is_err()
+            );
+            assert_eq!(cache.stats().owned_pages, 0);
+            assert!(!cache.owned_pages.contains(&PageId(0)));
+        }
+
+        // 3. Out-of-capacity snapshot after valid tail pages must roll back all tail pages.
+        if snap_cap < u32::MAX {
+            assert!(
+                cache
+                    .publish(&h, &proposal(None, 128, &[0, 1], snap_cap, 0))
+                    .is_err()
+            );
+            assert_eq!(cache.stats().owned_pages, 0);
+            assert!(!cache.owned_pages.contains(&PageId(0)));
+            assert!(!cache.owned_pages.contains(&PageId(1)));
+        }
+
+        // 4. Valid publication succeeds and owns [0, 1] + snapshot 0.
+        let id = created(&mut cache, &h, &proposal(None, 128, &[0, 1], 0, 0));
+        assert_eq!(cache.stats().owned_pages, 2);
+        assert_eq!(cache.stats().owned_snapshots, 1);
+
+        // 5. Already-owned snapshot with fresh pages must roll back [2, 3].
+        let h2 = history(2, 10_000);
+        assert!(cache.publish(&h2, &proposal(None, 128, &[2, 3], 0, 0)).is_err());
+        assert_eq!(cache.stats().owned_pages, 2);
+        assert!(!cache.owned_pages.contains(&PageId(2)));
+        assert!(!cache.owned_pages.contains(&PageId(3)));
+
+        // 6. Existing prefix hit with fresh pages [4, 5] & fresh snap 1 rolls back [4, 5].
+        let res = cache
+            .publish(&h, &proposal(None, 128, &[4, 5], 1, 0))
+            .unwrap();
+        assert_eq!(res, PublishResult::Existing { id, ready: true });
+        assert_eq!(cache.stats().owned_pages, 2);
+        assert_eq!(cache.stats().owned_snapshots, 1);
+        assert!(!cache.owned_pages.contains(&PageId(4)));
+        assert!(!cache.owned_pages.contains(&PageId(5)));
+
+        // 7. Exhausted `next_id` rolls back speculative page marks.
+        cache.next_id = u64::MAX;
+        assert!(cache.publish(&h2, &proposal(None, 128, &[6, 7], 2, 0)).is_err());
+        assert_eq!(cache.stats().owned_pages, 2);
+        assert!(!cache.owned_pages.contains(&PageId(6)));
+        assert!(!cache.owned_pages.contains(&PageId(7)));
+    }
+}
+
+#[test]
+fn inline_single_child_deep_chain_and_overlay_branch_transitions_match_invariants() {
+    // 1. Deep linear chain (depth 24 > 16-entry inline page_chain buffer): `children` map
+    //    must stay completely empty while every `only_child`, `page_chain`, `pin`, `unpin`,
+    //    and `mark_used` call succeeds with zero drift.
+    let mut cache = PrefixCheckpointCache::new([7; 32], 256, 128, 64).unwrap();
+    let mut h = PrefixHistory::new([7; 32]);
+    let mut parent = None;
+    let mut chain_ids = Vec::new();
+    for step in 0..24u32 {
+        let seg: Vec<u32> = (0..64).map(|k| step * 1_000 + k).collect();
+        h.append(&seg, &[]).unwrap();
+        let consumed = (step as u64 + 1) * 64;
+        let id = created(
+            &mut cache,
+            &h,
+            &proposal(parent, consumed, &[step], step, 0),
+        );
+        chain_ids.push(id);
+        parent = Some(id);
+    }
+    assert!(
+        cache.children.is_empty(),
+        "pure linear chain must keep branched children map empty"
+    );
+    let deep_leaf = *chain_ids.last().unwrap();
+    let expected_pages: Vec<PageId> = (0..24u32).map(PageId).collect();
+    assert_eq!(cache.page_chain(deep_leaf).unwrap(), expected_pages);
+    cache.pin(deep_leaf).unwrap();
+    cache.touch_hit(deep_leaf, 10).unwrap();
+    cache.touch_hit(deep_leaf, 10).unwrap(); // idempotent hit at same evicted_checkpoints
+    cache.mark_used(deep_leaf, Fence(3)).unwrap();
+    cache.unpin(deep_leaf).unwrap();
+    let _ = cache.stats();
+
+    // 2. Branch transitions 1 -> 2 -> 3 -> 2 -> 1 -> 0 on root + compaction + EvictionOverlay parity.
+    let root = chain_ids[0];
+    let mut b2 = history(1, 0);
+    b2.append(&[500_000; 64], &[]).unwrap();
+    let c2 = created(&mut cache, &b2, &proposal(Some(root), 128, &[100], 100, 0));
+    assert_eq!(cache.children.get(&root).map(Vec::len), Some(2));
+    assert_eq!(cache.nodes[&root].only_child, None);
+
+    let mut b3 = history(1, 0);
+    b3.append(&[600_000; 64], &[]).unwrap();
+    let c3 = created(&mut cache, &b3, &proposal(Some(root), 128, &[101], 101, 0));
+    assert_eq!(cache.children.get(&root).map(Vec::len), Some(3));
+    let _ = cache.stats();
+
+    // Compact an interior node on chain 1 (`chain_ids[1]` -> `chain_ids[2]` under branched `root`).
+    cache.advance_completed(Fence(10)).unwrap();
+    let compacted_under_branch = cache.evict_checkpoint(chain_ids[1]).unwrap();
+    assert_eq!(compacted_under_branch.heir, Some(chain_ids[2]));
+    assert!(cache.children[&root].contains(&chain_ids[2]));
+    assert!(!cache.children[&root].contains(&chain_ids[1]));
+    let _ = cache.stats();
+
+    // Exercise EvictionOverlay across both branched (root) and inline single-child chains.
+    let mut sim_cache = cache.clone();
+    sim_cache.advance_completed(Fence(10)).unwrap();
+    let mut overlay = EvictionOverlay::new(&sim_cache);
+    let catalog = EvictableCatalog::build(&sim_cache);
+    let mut ref_cache = sim_cache.clone();
+    for _ in 0..8 {
+        let ov_victim = overlay.select_victim(
+            Some(&catalog),
+            None,
+            None,
+            PageReleaseMode::None,
+            |_| false,
+        );
+        let ref_victim = ref_cache.eviction_candidate(None, true).map(|id| (id, 0));
+        assert_eq!(ov_victim, ref_victim);
+        let Some((vid, _)) = ov_victim else { break };
+        let ov_ev = overlay.evict_immediate(vid).unwrap();
+        let ref_ev = ref_cache.evict_checkpoint(vid).unwrap();
+        let ov_pages: Vec<PageId> = ov_ev
+            .freed_page_slices
+            .iter()
+            .flat_map(|s| s.iter().copied())
+            .collect();
+        assert_eq!(ov_ev.snapshot, ref_ev.snapshot);
+        assert_eq!(sorted(ov_pages), sorted(ref_ev.pages));
+    }
+
+    // Retire c3 then c2 -> `root` drops 3 -> 2 -> 1 (back to inline `only_child`, removed from `children`).
+    cache.evict_checkpoint(c3).unwrap();
+    assert_eq!(cache.children.get(&root).map(Vec::len), Some(2));
+    cache.evict_checkpoint(c2).unwrap();
+    assert!(!cache.children.contains_key(&root));
+    assert_eq!(cache.nodes[&root].only_child, Some(chain_ids[2]));
+    let _ = cache.stats();
+
+    // `evict_all_unpinned` drains the entire unpinned cache while preserving a pinned sub-branch.
+    cache.pin(chain_ids[10]).unwrap();
+    let report = cache.evict_all_unpinned();
+    assert!(report.snapshots_scheduled > 0);
+    assert!(cache.checkpoint(chain_ids[10]).is_ok());
+    let _ = cache.stats();
+    cache.unpin(chain_ids[10]).unwrap();
+    let final_report = cache.evict_all_unpinned();
+    assert!(final_report.snapshots_scheduled > 0);
+    assert_eq!(cache.stats().published_checkpoints, 0);
+    assert!(cache.children.is_empty());
+}
+
+#[test]
+#[ignore]
+fn bench_prefix_cache_c1024_lifecycle_and_overlay() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    // C1024/C2048 per-rank geometry: 369,548 KV pages, 8,192 snapshots, 128 tok/page,
+    // 1 shared 17,792-tok system anchor + 2,048 2-turn multi-turn conversations (~4,097 checkpoints).
+    const PAGE_CAP: u32 = 369_548;
+    const SNAP_CAP: u32 = 8_192;
+    const PAGE_TOKENS: usize = 128;
+    const SYS_TOKENS: usize = 17_792; // 139 pages
+    const SESSIONS: usize = 2_048;
+
+    let mut sys_hist = PrefixHistory::new([7; 32]);
+    let sys_tokens: Vec<u32> = (1..=SYS_TOKENS as u32).collect();
+    sys_hist.append(&sys_tokens, &[]).unwrap();
+
+    // Pre-build session histories outside timing so benchmark measures PrefixCheckpointCache only.
+    let mut session_turn1: Vec<PrefixHistory> = Vec::with_capacity(SESSIONS);
+    let mut session_turn2: Vec<PrefixHistory> = Vec::with_capacity(SESSIONS);
+    for s in 0..SESSIONS {
+        let mut h = sys_hist.clone();
+        let t1: Vec<u32> = (0..256u32)
+            .map(|j| 1_000_000 + (s as u32) * 4_096 + j)
+            .collect();
+        h.append(&t1, &[]).unwrap();
+        session_turn1.push(h.clone());
+        let t2: Vec<u32> = (0..256u32)
+            .map(|j| 1_000_000 + (s as u32) * 4_096 + 1_024 + j)
+            .collect();
+        h.append(&t2, &[]).unwrap();
+        session_turn2.push(h);
+    }
+    let mut cold_miss = PrefixHistory::new([7; 32]);
+    cold_miss
+        .append(&(9_000_000..9_017_792u32).collect::<Vec<_>>(), &[])
+        .unwrap();
+
+    // 1. Populate 4,097-checkpoint cache and measure publish throughput.
+    let t_pub = Instant::now();
+    let mut cache = PrefixCheckpointCache::new([7; 32], PAGE_CAP, SNAP_CAP, PAGE_TOKENS).unwrap();
+    let mut next_page = 0u32;
+    let mut next_snap = 0u32;
+    let sys_pages: Vec<PageId> = (0..139u32)
+        .map(|_| {
+            let p = PageId(next_page);
+            next_page += 1;
+            p
+        })
+        .collect();
+    let sys_id = cache
+        .publish_with_retention(
+            &sys_hist,
+            &Publication {
+                parent: None,
+                consumed_tokens: SYS_TOKENS as u64,
+                tail_pages: sys_pages,
+                snapshot: StateSnapshot {
+                    id: SnapshotId(next_snap),
+                    consumed_tokens: SYS_TOKENS as u64,
+                },
+                ready_after: Fence(0),
+            },
+            RetentionRole::Anchor,
+            1,
+        )
+        .unwrap()
+        .id();
+    next_snap += 1;
+
+    let mut leaf_ids = Vec::with_capacity(SESSIONS);
+    for s in 0..SESSIONS {
+        let p1_pages = vec![PageId(next_page), PageId(next_page + 1)];
+        next_page += 2;
+        let t1_id = cache
+            .publish_with_retention(
+                &session_turn1[s],
+                &Publication {
+                    parent: Some(sys_id),
+                    consumed_tokens: (SYS_TOKENS + 256) as u64,
+                    tail_pages: p1_pages,
+                    snapshot: StateSnapshot {
+                        id: SnapshotId(next_snap),
+                        consumed_tokens: (SYS_TOKENS + 256) as u64,
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Message,
+                (s as u64) * 2 + 2,
+            )
+            .unwrap()
+            .id();
+        next_snap += 1;
+
+        let p2_pages = vec![PageId(next_page), PageId(next_page + 1)];
+        next_page += 2;
+        let t2_id = cache
+            .publish_with_retention(
+                &session_turn2[s],
+                &Publication {
+                    parent: Some(t1_id),
+                    consumed_tokens: (SYS_TOKENS + 512) as u64,
+                    tail_pages: p2_pages,
+                    snapshot: StateSnapshot {
+                        id: SnapshotId(next_snap),
+                        consumed_tokens: (SYS_TOKENS + 512) as u64,
+                    },
+                    ready_after: Fence(0),
+                },
+                RetentionRole::Endpoint,
+                (s as u64) * 2 + 3,
+            )
+            .unwrap()
+            .id();
+        next_snap += 1;
+        leaf_ids.push(t2_id);
+    }
+    let publish_ms = t_pub.elapsed().as_secs_f64() * 1e3;
+
+    // 2. Mixed warm-hit + cold-miss lookup throughput (4,096 lookups).
+    let t_lkp = Instant::now();
+    for i in 0..4_096usize {
+        let h = if i % 6 == 0 {
+            &cold_miss
+        } else {
+            &session_turn2[i % SESSIONS]
+        };
+        black_box(cache.lookup(black_box(h)).unwrap().consumed_tokens);
+    }
+    let lookup_us = t_lkp.elapsed().as_secs_f64() * 1e6 / 4_096.0;
+
+    // 3. Pin + touch_hit + mark_used + unpin wave cycles (4,096 cycles).
+    let t_wave = Instant::now();
+    for i in 0..4_096usize {
+        let id = leaf_ids[i % SESSIONS];
+        let epoch = cache.new_use_epoch().unwrap();
+        cache.pin(id).unwrap();
+        cache.touch_hit(id, epoch).unwrap();
+        cache.mark_used(id, Fence((i as u64) / 64 + 1)).unwrap();
+        cache.unpin(id).unwrap();
+    }
+    let wave_us = t_wave.elapsed().as_secs_f64() * 1e6 / 4_096.0;
+    cache.advance_completed(Fence(10_000)).unwrap();
+
+    // 4. EvictableCatalog::build + 200 multi-victim EvictionOverlay quotes (8 victims each).
+    let t_ov = Instant::now();
+    let catalog = EvictableCatalog::build(&cache);
+    for _ in 0..200 {
+        let mut ov = EvictionOverlay::new(&cache);
+        for _ in 0..8 {
+            let (vid, _) = ov
+                .select_victim(Some(&catalog), None, None, PageReleaseMode::None, |_| false)
+                .unwrap();
+            black_box(ov.evict_immediate(vid).unwrap().snapshot);
+        }
+    }
+    let overlay_us = t_ov.elapsed().as_secs_f64() * 1e6 / 200.0;
+
+    // 5. Evict 1,024 checkpoints + advance_completed page release.
+    let mut evict_cache = cache.clone();
+    let t_ev = Instant::now();
+    let rep = evict_cache.evict(EvictionTarget {
+        pages: 0,
+        snapshots: 1_024,
+    });
+    let upd = evict_cache.advance_completed(Fence(10_000)).unwrap();
+    black_box((rep.snapshots_scheduled, upd.reusable.pages.len()));
+    let evict_ms = t_ev.elapsed().as_secs_f64() * 1e3;
+
+    // 6. evict_all_unpinned on 4,097 checkpoints with 64 pinned branches.
+    let mut drain_cache = cache.clone();
+    for &id in &leaf_ids[..64] {
+        drain_cache.pin(id).unwrap();
+    }
+    let t_drain = Instant::now();
+    let drain_rep = drain_cache.evict_all_unpinned();
+    black_box(drain_rep.snapshots_scheduled);
+    let drain_ms = t_drain.elapsed().as_secs_f64() * 1e3;
+
+    println!(
+        "BENCH_PREFIX_CACHE_C1024 publish_4097_ms={publish_ms:.3} lookup_us={lookup_us:.3} wave_pin_touch_mark_unpin_us={wave_us:.3} overlay_8v_us={overlay_us:.3} evict_1024_ms={evict_ms:.3} evict_all_unpinned_ms={drain_ms:.3}"
+    );
+}

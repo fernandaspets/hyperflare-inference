@@ -12,12 +12,250 @@ mod hash;
 pub(crate) use eviction_sim::{EvictableCatalog, EvictionOverlay, PageReleaseMode};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use crate::Result;
 pub use flare_selene::{CheckpointId, PageId};
 pub use hash::{ConditioningEvent, PrefixHistory, PrefixKey, HASH_BLOCK_TOKENS};
 
 const _: () = assert!(HASH_BLOCK_TOKENS == 64);
+
+/// Maximum resource capacity backed by a dense `Vec<u64>` bitset (`128 KiB` max;
+/// C1024/C2048 370k-page pools use ~46 KiB, snapshot pools <= 2 KiB). Larger
+/// synthetic capacities fall back to a fast-hashed `HashSet` to avoid huge
+/// upfront allocations.
+const DENSE_OWNED_BITSET_LIMIT: u32 = 1_048_576;
+
+/// Zero-`unsafe` SplitMix64 hasher for monotonic/dense integer cache IDs
+/// (`CheckpointId`, `PageId`, `SnapshotId`), avoiding SipHash-1-3 overhead.
+#[derive(Default)]
+pub(super) struct FastU64Hasher(u64);
+
+impl Hasher for FastU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0 ^ 0x517c_c1b7_2722_0a95u64;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let mut z = self.0.wrapping_add(i).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.0 = z ^ (z >> 31);
+    }
+}
+
+pub(super) type FastU64BuildHasher = BuildHasherDefault<FastU64Hasher>;
+pub(super) type FastU64Map<K, V> = HashMap<K, V, FastU64BuildHasher>;
+pub(super) type FastU64Set<K> = HashSet<K, FastU64BuildHasher>;
+
+/// Zero-`unsafe` hasher for [`PrefixKey`], folding its cryptographic 128-bit
+/// Blake2b digest with `consumed_tokens` instead of running SipHash-1-3.
+#[derive(Default)]
+struct PrefixKeyHasher(u64);
+
+impl Hasher for PrefixKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if let Ok(arr) = <[u8; 16]>::try_from(bytes) {
+            let lo = u64::from_ne_bytes([
+                arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7],
+            ]);
+            let hi = u64::from_ne_bytes([
+                arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15],
+            ]);
+            let mut z = lo ^ hi.rotate_left(31) ^ self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            z ^= z >> 33;
+            z = z.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            self.0 = z ^ (z >> 33);
+            return;
+        }
+        let mut h = self.0 ^ 0x517c_c1b7_2722_0a95u64;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ i;
+    }
+}
+
+type PrefixKeyBuildHasher = BuildHasherDefault<PrefixKeyHasher>;
+type PrefixKeyMap<V> = HashMap<PrefixKey, V, PrefixKeyBuildHasher>;
+
+trait DenseResourceId: Copy + Eq + Hash {
+    fn raw_id(self) -> u32;
+}
+
+impl DenseResourceId for PageId {
+    #[inline]
+    fn raw_id(self) -> u32 {
+        self.0
+    }
+}
+
+impl DenseResourceId for SnapshotId {
+    #[inline]
+    fn raw_id(self) -> u32 {
+        self.0
+    }
+}
+
+/// Compact ownership set for bounded physical `PageId` and `SnapshotId` pools.
+///
+/// Uses a dense `Vec<u64>` bitset for all real serving capacities (<= 1M IDs)
+/// so membership, insert, and retirement checks execute in O(1) without hashing
+/// or heap churn, falling back to a fast-hashed `HashSet` for huge synthetic
+/// capacities.
+#[derive(Clone, Debug)]
+enum OwnedIdSet<T: DenseResourceId> {
+    Bitset { bits: Vec<u64>, len: usize },
+    Sparse(FastU64Set<T>),
+}
+
+impl<T: DenseResourceId> OwnedIdSet<T> {
+    fn with_capacity(capacity: u32) -> Self {
+        if capacity <= DENSE_OWNED_BITSET_LIMIT {
+            Self::Bitset {
+                bits: vec![0u64; (capacity as usize).div_ceil(64)],
+                len: 0,
+            }
+        } else {
+            Self::Sparse(FastU64Set::default())
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Bitset { len, .. } => *len,
+            Self::Sparse(set) => set.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn contains(&self, id: &T) -> bool {
+        match self {
+            Self::Bitset { bits, .. } => {
+                let idx = id.raw_id() as usize;
+                bits.get(idx >> 6)
+                    .is_some_and(|word| (word & (1u64 << (idx & 63))) != 0)
+            }
+            Self::Sparse(set) => set.contains(id),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: T) -> bool {
+        match self {
+            Self::Bitset { bits, len } => {
+                let idx = id.raw_id() as usize;
+                let word = &mut bits[idx >> 6];
+                let mask = 1u64 << (idx & 63);
+                if (*word & mask) != 0 {
+                    false
+                } else {
+                    *word |= mask;
+                    *len += 1;
+                    true
+                }
+            }
+            Self::Sparse(set) => set.insert(id),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: &T) -> bool {
+        match self {
+            Self::Bitset { bits, len } => {
+                let idx = id.raw_id() as usize;
+                let Some(word) = bits.get_mut(idx >> 6) else {
+                    return false;
+                };
+                let mask = 1u64 << (idx & 63);
+                if (*word & mask) == 0 {
+                    false
+                } else {
+                    *word &= !mask;
+                    *len -= 1;
+                    true
+                }
+            }
+            Self::Sparse(set) => set.remove(id),
+        }
+    }
+}
+
+impl<T: DenseResourceId> PartialEq for OwnedIdSet<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Bitset {
+                    bits: a,
+                    len: len_a,
+                },
+                Self::Bitset {
+                    bits: b,
+                    len: len_b,
+                },
+            ) => len_a == len_b && a == b,
+            (Self::Sparse(a), Self::Sparse(b)) => a == b,
+            (Self::Bitset { bits, len }, Self::Sparse(set))
+            | (Self::Sparse(set), Self::Bitset { bits, len }) => {
+                *len == set.len()
+                    && set.iter().all(|id| {
+                        let idx = id.raw_id() as usize;
+                        bits.get(idx >> 6)
+                            .is_some_and(|word| (word & (1u64 << (idx & 63))) != 0)
+                    })
+            }
+        }
+    }
+}
+
+impl<T: DenseResourceId> Eq for OwnedIdSet<T> {}
+
+#[cfg(test)]
+impl<T: DenseResourceId> PartialEq<HashSet<T>> for OwnedIdSet<T> {
+    fn eq(&self, other: &HashSet<T>) -> bool {
+        self.len() == other.len() && other.iter().all(|id| self.contains(id))
+    }
+}
+
+#[cfg(test)]
+impl<T: DenseResourceId> PartialEq<OwnedIdSet<T>> for HashSet<T> {
+    fn eq(&self, other: &OwnedIdSet<T>) -> bool {
+        other == self
+    }
+}
 
 #[derive(Clone, Debug)]
 enum BucketCounts {
@@ -365,16 +603,18 @@ pub struct PrefixCheckpointCache {
     page_tokens: usize,
     page_capacity: u32,
     snapshot_capacity: u32,
-    nodes: BTreeMap<CheckpointId, Checkpoint>,
-    prefixes: HashMap<PrefixKey, CheckpointId>,
+    nodes: FastU64Map<CheckpointId, Checkpoint>,
+    prefixes: PrefixKeyMap<CheckpointId>,
     /// Ready checkpoints indexed by aligned 64-token bucket boundary -> intra-block offset bitmask.
-    ready_by_bucket: HashMap<PrefixKey, BucketPresence>,
+    ready_by_bucket: PrefixKeyMap<BucketPresence>,
     /// Number of occupied ready buckets at each aligned token offset (`0, 64, 128, ...`).
     ready_blocks: BTreeMap<u64, usize>,
     /// Unready checkpoints grouped by their completion fence so `advance_completed` skips ready nodes.
     pending_ready: BTreeMap<Fence, Vec<CheckpointId>>,
-    /// Direct children of every non-leaf checkpoint so `retire_leaf` maintains `only_child` in O(1).
-    children: HashMap<CheckpointId, Vec<CheckpointId>>,
+    /// Direct children of every branched checkpoint (`child_count >= 2`). Single-child
+    /// linear parents store their lone child inline in `Checkpoint::only_child` with zero
+    /// map/vector allocation.
+    children: FastU64Map<CheckpointId, Vec<CheckpointId>>,
     /// Protected (`reused == true`) checkpoints ordered by `(reused_at_evicted_nodes, id)`.
     reused_by_node_epoch: BTreeSet<(u64, CheckpointId)>,
     /// Currently evictable ready checkpoints ordered ascending by `(protection_tier, retention_rank, id)`.
@@ -387,8 +627,8 @@ pub struct PrefixCheckpointCache {
     immediate_page_leaves: BTreeSet<(u8, RetentionRank, CheckpointId)>,
     /// Evictable checkpoints awaiting `completed >= fence` before entering `immediate_*`.
     pending_immediate: BTreeSet<(Fence, CheckpointId)>,
-    owned_pages: HashSet<PageId>,
-    owned_snapshots: HashSet<SnapshotId>,
+    owned_pages: OwnedIdSet<PageId>,
+    owned_snapshots: OwnedIdSet<SnapshotId>,
     retirement: Vec<RetiredResources>,
     completed: Fence,
     next_id: u64,
@@ -401,7 +641,7 @@ pub struct PrefixCheckpointCache {
     ready_tail_pages: usize,
     direct_pinned_checkpoints: usize,
     /// Checkpoints currently holding at least one direct pin (`direct_pins > 0`).
-    direct_pinned: HashSet<CheckpointId>,
+    direct_pinned: FastU64Set<CheckpointId>,
     /// Cumulative ready pages and ready checkpoints (leaves and compacted ancestors)
     /// retired from the cache, used to age reuse protection across workload shifts
     /// without configuration knobs.
@@ -430,20 +670,20 @@ impl PrefixCheckpointCache {
             page_tokens,
             page_capacity,
             snapshot_capacity,
-            nodes: BTreeMap::new(),
-            prefixes: HashMap::new(),
-            ready_by_bucket: HashMap::new(),
+            nodes: FastU64Map::default(),
+            prefixes: PrefixKeyMap::default(),
+            ready_by_bucket: PrefixKeyMap::default(),
             ready_blocks: BTreeMap::new(),
             pending_ready: BTreeMap::new(),
-            children: HashMap::new(),
+            children: FastU64Map::default(),
             reused_by_node_epoch: BTreeSet::new(),
             evictable: BTreeSet::new(),
             evictable_page_leaves: BTreeSet::new(),
             immediate_evictable: BTreeSet::new(),
             immediate_page_leaves: BTreeSet::new(),
             pending_immediate: BTreeSet::new(),
-            owned_pages: HashSet::new(),
-            owned_snapshots: HashSet::new(),
+            owned_pages: OwnedIdSet::with_capacity(page_capacity),
+            owned_snapshots: OwnedIdSet::with_capacity(snapshot_capacity),
             retirement: Vec::new(),
             completed: Fence(0),
             next_id: 1,
@@ -453,7 +693,7 @@ impl PrefixCheckpointCache {
             tail_pages: 0,
             ready_tail_pages: 0,
             direct_pinned_checkpoints: 0,
-            direct_pinned: HashSet::new(),
+            direct_pinned: FastU64Set::default(),
             evicted_pages: 0,
             evicted_checkpoints: 0,
             ready_generation: 1,
@@ -609,18 +849,22 @@ impl PrefixCheckpointCache {
             return false;
         };
         let parent_tokens = parent.prefix.consumed_tokens;
-        self.children.get(&id).is_some_and(|children| {
-            children.iter().any(|child_id| {
-                self.nodes.get(child_id).is_some_and(|child| {
-                    let child_tokens = child.prefix.consumed_tokens;
-                    child.ready
-                        && child.role == RetentionRole::Endpoint
-                        && child_tokens > parent_tokens
-                        && child_tokens <= max_query_tokens
-                        && child_tokens.saturating_sub(parent_tokens) < page_tokens
-                })
+        let matches_subpage = |child_id: CheckpointId| -> bool {
+            self.nodes.get(&child_id).is_some_and(|child| {
+                let child_tokens = child.prefix.consumed_tokens;
+                child.ready
+                    && child.role == RetentionRole::Endpoint
+                    && child_tokens > parent_tokens
+                    && child_tokens <= max_query_tokens
+                    && child_tokens.saturating_sub(parent_tokens) < page_tokens
             })
-        })
+        };
+        if let Some(only_child) = parent.only_child {
+            return matches_subpage(only_child);
+        }
+        self.children
+            .get(&id)
+            .is_some_and(|children| children.iter().copied().any(matches_subpage))
     }
 
     /// Checkpoints from the root to `id`, each with its parent.
@@ -728,16 +972,28 @@ impl PrefixCheckpointCache {
     }
 
     fn update_evictable_node(&mut self, id: CheckpointId, mutate: impl FnOnce(&mut Checkpoint)) {
-        let old = {
-            let node = &self.nodes[&id];
-            Self::is_eviction_candidate(node).then(|| {
-                (
-                    Self::node_eviction_key(node),
-                    Self::is_page_leaf_candidate(node),
-                    node.last_use.max(node.ready_after),
-                )
-            })
-        };
+        let completed = self.completed;
+        let node = self.nodes.get_mut(&id).unwrap();
+        let old = Self::is_eviction_candidate(node).then(|| {
+            (
+                Self::node_eviction_key(node),
+                Self::is_page_leaf_candidate(node),
+                node.last_use.max(node.ready_after),
+            )
+        });
+        mutate(node);
+        let new = Self::is_eviction_candidate(node).then(|| {
+            (
+                Self::node_eviction_key(node),
+                Self::is_page_leaf_candidate(node),
+                node.last_use.max(node.ready_after),
+            )
+        });
+        let old_state = old.map(|(k, l, r)| (k, l, (r > completed).then_some(r)));
+        let new_state = new.map(|(k, l, r)| (k, l, (r > completed).then_some(r)));
+        if old_state == new_state {
+            return;
+        }
         if let Some((key, was_leaf, old_retire)) = old {
             let removed = self.evictable.remove(&key);
             debug_assert!(removed);
@@ -745,7 +1001,7 @@ impl PrefixCheckpointCache {
                 let removed_leaf = self.evictable_page_leaves.remove(&key);
                 debug_assert!(removed_leaf);
             }
-            if old_retire <= self.completed {
+            if old_retire <= completed {
                 let removed_imm = self.immediate_evictable.remove(&key);
                 debug_assert!(removed_imm);
                 if was_leaf {
@@ -757,19 +1013,14 @@ impl PrefixCheckpointCache {
                 debug_assert!(removed_pending);
             }
         }
-        let node = self.nodes.get_mut(&id).unwrap();
-        mutate(node);
-        if Self::is_eviction_candidate(node) {
-            let new_key = Self::node_eviction_key(node);
-            let is_leaf = Self::is_page_leaf_candidate(node);
-            let new_retire = node.last_use.max(node.ready_after);
+        if let Some((new_key, is_leaf, new_retire)) = new {
             let inserted = self.evictable.insert(new_key);
             debug_assert!(inserted);
             if is_leaf {
                 let inserted_leaf = self.evictable_page_leaves.insert(new_key);
                 debug_assert!(inserted_leaf);
             }
-            if new_retire <= self.completed {
+            if new_retire <= completed {
                 let inserted_imm = self.immediate_evictable.insert(new_key);
                 debug_assert!(inserted_imm);
                 if is_leaf {
@@ -783,10 +1034,11 @@ impl PrefixCheckpointCache {
         }
     }
 
-    fn bump_last_use(&mut self, id: CheckpointId, through: Fence) {
+    fn bump_last_use_and_parent(&mut self, id: CheckpointId, through: Fence) -> Option<CheckpointId> {
         let node = self.nodes.get_mut(&id).unwrap();
+        let parent = node.parent;
         if through <= node.last_use {
-            return;
+            return parent;
         }
         let old_retire = node.last_use.max(node.ready_after);
         node.last_use = through;
@@ -795,7 +1047,7 @@ impl PrefixCheckpointCache {
             || new_retire <= self.completed
             || !Self::is_eviction_candidate(node)
         {
-            return;
+            return parent;
         }
         let key = Self::node_eviction_key(node);
         let is_leaf = Self::is_page_leaf_candidate(node);
@@ -812,6 +1064,13 @@ impl PrefixCheckpointCache {
         }
         let inserted_pending = self.pending_immediate.insert((new_retire, id));
         debug_assert!(inserted_pending);
+        parent
+    }
+
+    fn bump_ancestors_last_use(&mut self, mut cur: Option<CheckpointId>, through: Fence) {
+        while let Some(cid) = cur {
+            cur = self.bump_last_use_and_parent(cid, through);
+        }
     }
 
     /// Permanently demote reused checkpoints whose elapsed retirements since their last
@@ -854,24 +1113,6 @@ impl PrefixCheckpointCache {
         Self::node_eviction_key(node)
     }
 
-    fn mark_reused(&mut self, id: CheckpointId) {
-        let evicted_pages = self.evicted_pages;
-        let evicted_checkpoints = self.evicted_checkpoints;
-        let old_entry = {
-            let node = &self.nodes[&id];
-            node.reused.then_some((node.reused_at_evicted_nodes, id))
-        };
-        if let Some(entry) = old_entry {
-            self.reused_by_node_epoch.remove(&entry);
-        }
-        self.update_evictable_node(id, |node| {
-            node.reused = true;
-            node.reused_at_evicted_pages = evicted_pages;
-            node.reused_at_evicted_nodes = evicted_checkpoints;
-        });
-        self.reused_by_node_epoch.insert((evicted_checkpoints, id));
-    }
-
     /// Refresh this snapshot's demand; sharing ancestor pages does not reuse their snapshots.
     pub fn touch(&mut self, id: CheckpointId, use_epoch: u64) -> Result<()> {
         if use_epoch > self.checkpoint(id)?.accessed {
@@ -884,16 +1125,40 @@ impl PrefixCheckpointCache {
 
     /// Refresh demand recency and record a cross-request prefix reuse hit.
     pub fn touch_hit(&mut self, id: CheckpointId, use_epoch: u64) -> Result<()> {
-        self.touch(id, use_epoch)?;
-        self.mark_reused(id);
+        let old_entry = {
+            let node = self.checkpoint(id)?;
+            node.reused.then_some((node.reused_at_evicted_nodes, id))
+        };
+        let evicted_pages = self.evicted_pages;
+        let evicted_checkpoints = self.evicted_checkpoints;
+        let needs_epoch_update = old_entry != Some((evicted_checkpoints, id));
+        if needs_epoch_update && let Some(entry) = old_entry {
+            self.reused_by_node_epoch.remove(&entry);
+        }
+        self.update_evictable_node(id, |node| {
+            if use_epoch > node.accessed {
+                node.accessed = use_epoch;
+            }
+            node.reused = true;
+            node.reused_at_evicted_pages = evicted_pages;
+            node.reused_at_evicted_nodes = evicted_checkpoints;
+        });
+        if needs_epoch_update {
+            self.reused_by_node_epoch.insert((evicted_checkpoints, id));
+        }
         Ok(())
     }
 
     pub fn promote(&mut self, id: CheckpointId, role: RetentionRole, use_epoch: u64) -> Result<()> {
-        self.touch(id, use_epoch)?;
-        if role > self.nodes[&id].role {
+        let node = self.checkpoint(id)?;
+        if use_epoch > node.accessed || role > node.role {
             self.update_evictable_node(id, |node| {
-                node.role = role;
+                if use_epoch > node.accessed {
+                    node.accessed = use_epoch;
+                }
+                if role > node.role {
+                    node.role = role;
+                }
             });
         }
         Ok(())
@@ -931,10 +1196,6 @@ impl PrefixCheckpointCache {
                 "snapshot consumed-token length must exactly equal the checkpoint endpoint".into(),
             );
         }
-        let parent_chain = match proposal.parent {
-            Some(id) => self.chain(id)?,
-            None => Vec::new(),
-        };
         let parent_len = if let Some(id) = proposal.parent {
             let parent = self.checkpoint(id)?;
             if !parent.ready {
@@ -943,7 +1204,13 @@ impl PrefixCheckpointCache {
             if history.key_at(parent.prefix.consumed_tokens) != Some(parent.prefix) {
                 return Err("checkpoint parent does not match the supplied prefix history".into());
             }
-            parent.prefix.consumed_tokens
+            let len = parent.prefix.consumed_tokens;
+            // Verify every ancestor exists before any mutation, matching prior `self.chain(id)?`.
+            let mut cur = parent.parent;
+            while let Some(anc) = cur {
+                cur = self.checkpoint(anc)?.parent;
+            }
+            len
         } else {
             0
         };
@@ -961,32 +1228,61 @@ impl PrefixCheckpointCache {
                     .into(),
             );
         }
-        let mut candidate_pages = HashSet::new();
-        for page in &proposal.tail_pages {
-            if page.0 >= self.page_capacity
-                || self.owned_pages.contains(page)
-                || !candidate_pages.insert(*page)
-            {
+        let mut marked_pages = 0usize;
+        for &page in &proposal.tail_pages {
+            if page.0 >= self.page_capacity || !self.owned_pages.insert(page) {
+                for &prev in &proposal.tail_pages[..marked_pages] {
+                    self.owned_pages.remove(&prev);
+                }
                 return Err(
                     "checkpoint tail pages are out of capacity, duplicated, or already owned"
                         .into(),
                 );
             }
+            marked_pages += 1;
         }
         if proposal.snapshot.id.0 >= self.snapshot_capacity
             || self.owned_snapshots.contains(&proposal.snapshot.id)
         {
+            for &prev in &proposal.tail_pages[..marked_pages] {
+                self.owned_pages.remove(&prev);
+            }
             return Err("checkpoint snapshot is out of capacity or already owned".into());
         }
         if let Some(id) = self.prefixes.get(&prefix).copied() {
-            self.promote(id, role, use_epoch)?;
+            for &prev in &proposal.tail_pages[..marked_pages] {
+                self.owned_pages.remove(&prev);
+            }
             if record_existing_hit {
-                self.mark_reused(id);
+                let old_entry = {
+                    let node = &self.nodes[&id];
+                    node.reused.then_some((node.reused_at_evicted_nodes, id))
+                };
+                let evicted_pages = self.evicted_pages;
+                let evicted_checkpoints = self.evicted_checkpoints;
+                let needs_epoch_update = old_entry != Some((evicted_checkpoints, id));
+                if needs_epoch_update && let Some(entry) = old_entry {
+                    self.reused_by_node_epoch.remove(&entry);
+                }
+                self.update_evictable_node(id, |node| {
+                    if use_epoch > node.accessed {
+                        node.accessed = use_epoch;
+                    }
+                    if role > node.role {
+                        node.role = role;
+                    }
+                    node.reused = true;
+                    node.reused_at_evicted_pages = evicted_pages;
+                    node.reused_at_evicted_nodes = evicted_checkpoints;
+                });
+                if needs_epoch_update {
+                    self.reused_by_node_epoch.insert((evicted_checkpoints, id));
+                }
+            } else {
+                self.promote(id, role, use_epoch)?;
             }
             let ready = self.nodes[&id].ready;
-            for ancestor in parent_chain {
-                self.bump_last_use(ancestor, proposal.ready_after);
-            }
+            self.bump_ancestors_last_use(proposal.parent, proposal.ready_after);
             return Ok(PublishResult::Existing { id, ready });
         }
         // Inherit reuse protection only along a non-shared lineage (`published_children < 2`).
@@ -999,10 +1295,12 @@ impl PrefixCheckpointCache {
                 && parent.published_children < 2
                 && parent_len.saturating_mul(2) >= tail_tokens
         });
-        let next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or("checkpoint ID counter exhausted")?;
+        let Some(next_id) = self.next_id.checked_add(1) else {
+            for &prev in &proposal.tail_pages[..marked_pages] {
+                self.owned_pages.remove(&prev);
+            }
+            return Err("checkpoint ID counter exhausted".into());
+        };
         let id = CheckpointId::new(self.next_id);
         let ready = proposal.ready_after <= self.completed;
         let node = Checkpoint {
@@ -1027,24 +1325,40 @@ impl PrefixCheckpointCache {
             reused_at_evicted_nodes: self.evicted_checkpoints,
         };
         self.next_id = next_id;
-        self.owned_pages.extend(candidate_pages);
         self.owned_snapshots.insert(proposal.snapshot.id);
         if let Some(parent) = proposal.parent {
+            let mut promoted_pair: Option<(CheckpointId, CheckpointId)> = None;
+            let mut already_branched = false;
             self.update_evictable_node(parent, |parent_node| {
+                let prev_only = parent_node.only_child;
                 parent_node.child_count += 1;
                 parent_node.published_children =
                     parent_node.published_children.saturating_add(1).min(2);
-                parent_node.only_child = if parent_node.child_count == 1 {
-                    Some(id)
-                } else {
-                    None
-                };
+                match parent_node.child_count {
+                    1 => parent_node.only_child = Some(id),
+                    2 => {
+                        parent_node.only_child = None;
+                        promoted_pair = Some((
+                            prev_only.expect("single-child parent must track its lone child"),
+                            id,
+                        ));
+                    }
+                    _ => {
+                        parent_node.only_child = None;
+                        already_branched = true;
+                    }
+                }
             });
-            self.children.entry(parent).or_default().push(id);
+            if let Some((first, second)) = promoted_pair {
+                self.children.insert(parent, vec![first, second]);
+            } else if already_branched {
+                self.children
+                    .get_mut(&parent)
+                    .expect("branched parent must track its children")
+                    .push(id);
+            }
         }
-        for ancestor in parent_chain {
-            self.bump_last_use(ancestor, proposal.ready_after);
-        }
+        self.bump_ancestors_last_use(proposal.parent, proposal.ready_after);
         self.prefixes.insert(prefix, id);
         self.count(&node);
         if ready {
@@ -1175,84 +1489,118 @@ impl PrefixCheckpointCache {
     }
 
     pub fn page_chain(&self, id: CheckpointId) -> Result<Vec<PageId>> {
-        let mut pages = Vec::new();
-        for ancestor in self.chain(id)?.into_iter().rev() {
+        let mut inline = [CheckpointId::new(0); 16];
+        let mut inline_len = 0usize;
+        let mut overflow: Vec<CheckpointId> = Vec::new();
+        let mut total_pages = 0usize;
+        let mut next = Some(id);
+        while let Some(cid) = next {
+            let checkpoint = self.checkpoint(cid)?;
+            total_pages += checkpoint.tail_pages.len();
+            if inline_len < inline.len() && overflow.is_empty() {
+                inline[inline_len] = cid;
+                inline_len += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.reserve(inline_len + 8);
+                    overflow.extend_from_slice(&inline[..inline_len]);
+                }
+                overflow.push(cid);
+            }
+            next = checkpoint.parent;
+        }
+        let mut pages = Vec::with_capacity(total_pages);
+        let chain = if overflow.is_empty() {
+            &inline[..inline_len]
+        } else {
+            overflow.as_slice()
+        };
+        for &ancestor in chain.iter().rev() {
             pages.extend_from_slice(&self.nodes[&ancestor].tail_pages);
         }
         Ok(pages)
     }
 
     pub fn pin(&mut self, id: CheckpointId) -> Result<()> {
-        if !self.checkpoint(id)?.ready {
+        let node = self.checkpoint(id)?;
+        if !node.ready {
             return Err("cannot pin a checkpoint before GPU readiness".into());
         }
-        let chain = self.chain(id)?;
-        if self.nodes[&id].direct_pins == u64::MAX
-            || chain.iter().any(|id| self.nodes[id].pins == u64::MAX)
-        {
+        if node.direct_pins == u64::MAX || node.pins == u64::MAX {
             return Err("checkpoint reference count exhausted".into());
         }
-        let was_unpinned = self.nodes[&id].direct_pins == 0;
+        let was_unpinned = node.direct_pins == 0;
+        let mut cur = node.parent;
+        while let Some(anc) = cur {
+            let anc_node = self.checkpoint(anc)?;
+            if anc_node.pins == u64::MAX {
+                return Err("checkpoint reference count exhausted".into());
+            }
+            cur = anc_node.parent;
+        }
         if was_unpinned {
             self.direct_pinned_checkpoints += 1;
             let inserted = self.direct_pinned.insert(id);
             debug_assert!(inserted);
         }
+        let mut parent = None;
         self.update_evictable_node(id, |node| {
             node.direct_pins += 1;
             node.pins += 1;
+            parent = node.parent;
         });
-        for ancestor in chain {
-            if ancestor != id {
-                self.nodes.get_mut(&ancestor).unwrap().pins += 1;
-            }
+        while let Some(anc) = parent {
+            let anc_node = self.nodes.get_mut(&anc).unwrap();
+            anc_node.pins += 1;
+            parent = anc_node.parent;
         }
         Ok(())
     }
 
     pub fn unpin(&mut self, id: CheckpointId) -> Result<()> {
-        if self.checkpoint(id)?.direct_pins == 0 {
+        let node = self.checkpoint(id)?;
+        if node.direct_pins == 0 {
             return Err("checkpoint has no direct pin to release".into());
         }
-        let chain = self.chain(id)?;
-        let now_unpinned = self.nodes[&id].direct_pins == 1;
+        let now_unpinned = node.direct_pins == 1;
+        let mut cur = node.parent;
+        while let Some(anc) = cur {
+            cur = self.checkpoint(anc)?.parent;
+        }
         if now_unpinned {
             self.direct_pinned_checkpoints -= 1;
             let removed = self.direct_pinned.remove(&id);
             debug_assert!(removed);
         }
+        let mut parent = None;
         self.update_evictable_node(id, |node| {
             node.direct_pins -= 1;
             node.pins -= 1;
+            parent = node.parent;
         });
-        for ancestor in chain {
-            if ancestor != id {
-                self.nodes.get_mut(&ancestor).unwrap().pins -= 1;
-            }
+        while let Some(anc) = parent {
+            let anc_node = self.nodes.get_mut(&anc).unwrap();
+            anc_node.pins -= 1;
+            parent = anc_node.parent;
         }
         Ok(())
     }
 
     /// Record GPU reads before submission; pinning alone does not track GPU use.
     pub fn mark_used(&mut self, id: CheckpointId, through: Fence) -> Result<()> {
-        if !self.checkpoint(id)?.ready {
+        let node = self.checkpoint(id)?;
+        if !node.ready {
             return Err("cannot use a checkpoint before GPU readiness".into());
         }
-        for ancestor in self.chain(id)? {
-            self.bump_last_use(ancestor, through);
+        let mut cur = node.parent;
+        while let Some(anc) = cur {
+            cur = self.checkpoint(anc)?.parent;
         }
+        self.bump_ancestors_last_use(Some(id), through);
         Ok(())
     }
 
     fn retire_leaf(&mut self, id: CheckpointId) -> RetiredResources {
-        self.retire_leaf_with_only_child(id, None)
-    }
-
-    fn retire_leaf_with_only_child(
-        &mut self,
-        id: CheckpointId,
-        known_only_child: Option<Option<CheckpointId>>,
-    ) -> RetiredResources {
         let page_horizon = self.ready_tail_pages.max(1) as u64;
         let node_horizon = self.ready_checkpoints.max(1) as u64;
         let node = self.nodes.remove(&id).unwrap();
@@ -1275,24 +1623,22 @@ impl PrefixCheckpointCache {
         self.prefixes.remove(&node.prefix);
         debug_assert!(!self.children.contains_key(&id));
         if let Some(parent) = node.parent {
-            let only_child = {
-                let kids = self
-                    .children
-                    .get_mut(&parent)
-                    .expect("parent of retired leaf must track its children");
+            let only_child = if let Some(kids) = self.children.get_mut(&parent) {
                 let pos = kids
                     .iter()
                     .position(|child| *child == id)
                     .expect("retired leaf missing from parent's child list");
                 kids.swap_remove(pos);
-                match kids.len() {
-                    0 => {
-                        self.children.remove(&parent);
-                        None
-                    }
-                    1 => Some(kids[0]),
-                    _ => None,
+                if kids.len() == 1 {
+                    let remaining = kids[0];
+                    self.children.remove(&parent);
+                    Some(remaining)
+                } else {
+                    None
                 }
+            } else {
+                debug_assert_eq!(self.nodes[&parent].only_child, Some(id));
+                None
             };
             let node_ready = node.ready;
             self.update_evictable_node(parent, |parent_node| {
@@ -1307,10 +1653,12 @@ impl PrefixCheckpointCache {
             });
             debug_assert_eq!(
                 self.nodes[&parent].child_count,
-                self.children.get(&parent).map_or(0, Vec::len)
+                if self.nodes[&parent].only_child.is_some() {
+                    1
+                } else {
+                    self.children.get(&parent).map_or(0, Vec::len)
+                }
             );
-            debug_assert!(known_only_child.is_none_or(|known| known == only_child));
-            let _ = known_only_child;
         }
         let retired = RetiredResources {
             checkpoint: id,
@@ -1343,8 +1691,7 @@ impl PrefixCheckpointCache {
             let heir = node
                 .only_child
                 .expect("single-child ancestor must track its heir");
-            let removed_kids = self.children.remove(&id);
-            debug_assert_eq!(removed_kids.as_deref(), Some(&[heir][..]));
+            debug_assert!(!self.children.contains_key(&id));
             let tail_pages = node.tail_pages;
             let node_parent = node.parent;
             let node_pins = node.pins;
@@ -1368,18 +1715,19 @@ impl PrefixCheckpointCache {
             (heir, child_ready)
         };
         if let Some(parent) = node.parent {
-            let kids = self
-                .children
-                .get_mut(&parent)
-                .expect("parent of compacted checkpoint must track its children");
-            let slot = kids
-                .iter_mut()
-                .find(|child| **child == id)
-                .expect("compacted checkpoint missing from parent's child list");
-            *slot = heir;
             let parent_node = self.nodes.get_mut(&parent).unwrap();
             if parent_node.only_child == Some(id) {
                 parent_node.only_child = Some(heir);
+            } else {
+                let kids = self
+                    .children
+                    .get_mut(&parent)
+                    .expect("branched parent of compacted checkpoint must track its children");
+                let slot = kids
+                    .iter_mut()
+                    .find(|child| **child == id)
+                    .expect("compacted checkpoint missing from parent's child list");
+                *slot = heir;
             }
         }
         if child_ready {
@@ -1705,29 +2053,18 @@ impl PrefixCheckpointCache {
     }
 
     /// Retire every removable ready checkpoint (unpinned leaves and compactable ancestors)
-    /// in O(N) bottom-up worklist order without disturbing pinned entries or bypassing GPU
-    /// read retirement fences.
+    /// in bottom-up worklist order seeded directly from `self.evictable` without disturbing
+    /// pinned entries or bypassing GPU read retirement fences.
     pub fn evict_all_unpinned(&mut self) -> EvictionReport {
         let mut report = EvictionReport::default();
-        if self.nodes.is_empty() {
+        if self.evictable.is_empty() {
             return report;
         }
-        let mut children: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
-        let mut worklist: Vec<CheckpointId> = Vec::new();
-        for node in self.nodes.values() {
-            if let Some(parent) = node.parent {
-                children.entry(parent).or_default().push(node.id);
-            }
-            if node.ready
-                && ((node.pins == 0 && node.child_count == 0)
-                    || (node.direct_pins == 0 && node.child_count == 1))
-            {
-                worklist.push(node.id);
-            }
-        }
+        let mut worklist: Vec<CheckpointId> =
+            self.evictable.iter().map(|&(_, _, id)| id).collect();
         while let Some(id) = worklist.pop() {
-            let Some((ready, pins, direct_pins, child_count, parent)) = self.nodes.get(&id).map(
-                |node| {
+            let Some((ready, pins, direct_pins, child_count, parent)) =
+                self.nodes.get(&id).map(|node| {
                     (
                         node.ready,
                         node.pins,
@@ -1735,25 +2072,15 @@ impl PrefixCheckpointCache {
                         node.child_count,
                         node.parent,
                     )
-                },
-            ) else {
+                })
+            else {
                 continue;
             };
             if !ready {
                 continue;
             }
             let retired = if pins == 0 && child_count == 0 {
-                let only_child = if let Some(parent_id) = parent {
-                    let list = children.entry(parent_id).or_default();
-                    if let Some(pos) = list.iter().position(|&c| c == id) {
-                        list.swap_remove(pos);
-                    }
-                    Some(if list.len() == 1 { Some(list[0]) } else { None })
-                } else {
-                    None
-                };
-                children.remove(&id);
-                let retired = self.retire_leaf_with_only_child(id, only_child);
+                let retired = self.retire_leaf(id);
                 if let Some(parent_id) = parent {
                     worklist.push(parent_id);
                 }
@@ -1761,12 +2088,7 @@ impl PrefixCheckpointCache {
             } else if direct_pins == 0 && child_count == 1 {
                 let retired = self.compact_ancestor(id);
                 let heir = retired.heir.expect("compact_ancestor must report heir");
-                children.remove(&id);
                 if let Some(parent_id) = parent {
-                    let list = children.entry(parent_id).or_default();
-                    if let Some(slot) = list.iter_mut().find(|c| **c == id) {
-                        *slot = heir;
-                    }
                     worklist.push(parent_id);
                 }
                 worklist.push(heir);
@@ -2125,14 +2447,19 @@ impl PrefixCheckpointCache {
                 actual_pending, expected_pending,
                 "pending_ready drifted from unready checkpoints"
             );
+            let expected_branched_children: HashMap<CheckpointId, BTreeSet<CheckpointId>> =
+                expected_children
+                    .into_iter()
+                    .filter(|(_, ids)| ids.len() >= 2)
+                    .collect();
             let actual_children: HashMap<CheckpointId, BTreeSet<CheckpointId>> = self
                 .children
                 .iter()
                 .map(|(&parent, ids)| (parent, ids.iter().copied().collect()))
                 .collect();
             assert_eq!(
-                actual_children, expected_children,
-                "children index drifted from checkpoint parents"
+                actual_children, expected_branched_children,
+                "branched children index drifted from checkpoint parents"
             );
             assert_eq!(
                 self.reused_by_node_epoch, expected_reused,
@@ -2164,7 +2491,7 @@ impl PrefixCheckpointCache {
             let mut expected_immediate_leaves: BTreeSet<(u8, RetentionRank, CheckpointId)> =
                 BTreeSet::new();
             let mut expected_pending_immediate: BTreeSet<(Fence, CheckpointId)> = BTreeSet::new();
-            let mut expected_direct_pinned: HashSet<CheckpointId> = HashSet::new();
+            let mut expected_direct_pinned: FastU64Set<CheckpointId> = FastU64Set::default();
             for node in self.nodes.values() {
                 assert!(
                     node.protection_tier() <= Checkpoint::MAX_PROTECTION_TIER,
