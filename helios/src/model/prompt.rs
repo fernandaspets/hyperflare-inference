@@ -42,14 +42,16 @@ pub fn prepare_image_inputs(
     inputs: Vec<crate::frontend::images::ImageInput>,
 ) -> Result<PreparedInput> {
     let images = inputs.iter().map(|i| i.description.clone()).collect::<Vec<_>>();
-    if rendered
-        .token_ids
-        .iter()
-        .any(|token| config.contract.frontend.rejected_tokens.contains(token))
+    let rejected = &config.contract.frontend.rejected_tokens;
+    if !rejected.is_empty()
+        && rendered
+            .token_ids
+            .iter()
+            .any(|token| rejected.contains(token))
     {
         return Err("prompt contains an input token outside the prepared frontend contract".into());
     }
-    let mut prepared = match config.contract.frontend.image_layout {
+    let prepared = match config.contract.frontend.image_layout {
         Some(ImageLayoutKind::Bracketed) => crate::frontend::images::layouts::bracketed::prepare_input(
             frontend, processor, rendered, &images,
         )?,
@@ -116,6 +118,81 @@ pub fn prepare_image_inputs(
             }
         }
     };
+    finalize_prepared_image_inputs(config, processor, inputs, &images, prepared)
+}
+
+/// Owned-token fast path for server request preparation: takes `rendered.token_ids`
+/// without cloning on text-only `None` / `Deepseek` / `DeepseekRowMajor` prompts while
+/// preserving exact validation and output parity with [`prepare_image_inputs`].
+pub(crate) fn prepare_image_inputs_owned(
+    config: &ModelConfig,
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    rendered: &mut RenderedPrompt,
+    inputs: Vec<crate::frontend::images::ImageInput>,
+) -> Result<PreparedInput> {
+    let images = inputs.iter().map(|i| i.description.clone()).collect::<Vec<_>>();
+    let rejected = &config.contract.frontend.rejected_tokens;
+    if !rejected.is_empty()
+        && rendered
+            .token_ids
+            .iter()
+            .any(|token| rejected.contains(token))
+    {
+        return Err("prompt contains an input token outside the prepared frontend contract".into());
+    }
+    let prepared = match config.contract.frontend.image_layout {
+        Some(ImageLayoutKind::DeepseekRowMajor) => {
+            crate::frontend::images::layouts::deepseek::prepare_row_major_input_owned(
+                config.contract.vocabulary,
+                frontend,
+                processor,
+                rendered,
+                &images,
+            )?
+        }
+        Some(ImageLayoutKind::Deepseek) => {
+            crate::frontend::images::layouts::deepseek::prepare_input_owned(
+                config.contract.vocabulary,
+                frontend,
+                processor,
+                rendered,
+                &images,
+            )?
+        }
+        None => {
+            if !images.is_empty() {
+                return Err("prepared input contract has no image layout".into());
+            }
+            let tokens = std::mem::take(&mut rendered.token_ids);
+            let positions = if config.contract.frontend.position_dimensions == 3 {
+                (0..tokens.len()).map(|p| [p as i64; 3]).collect()
+            } else {
+                vec![]
+            };
+            PreparedInput {
+                tokens,
+                token_expansions: vec![],
+                data: PromptData {
+                    positions,
+                    ..Default::default()
+                },
+                conditioning: vec![],
+                conditioned_inputs: vec![],
+            }
+        }
+        _ => return prepare_image_inputs(config, frontend, processor, rendered, inputs),
+    };
+    finalize_prepared_image_inputs(config, processor, inputs, &images, prepared)
+}
+
+fn finalize_prepared_image_inputs(
+    config: &ModelConfig,
+    processor: Option<&ImageProcessor>,
+    inputs: Vec<crate::frontend::images::ImageInput>,
+    images: &[crate::frontend::images::ImageDescription],
+    mut prepared: PreparedInput,
+) -> Result<PreparedInput> {
     if prepared.token_expansions.len() != inputs.len() {
         return Err("image expansions do not match input descriptions".into());
     }
@@ -174,7 +251,16 @@ pub(crate) fn validate_conditioned_inputs(
         token_end = input.token_span.end;
         feature_end = input.feature_range.end;
     }
-    if data.vision_token_indices.iter().filter(|index| **index >= 0).count() != feature_end {
+    let bad_feature_count = if feature_end == 0 {
+        data.vision_token_indices.iter().any(|&index| index >= 0)
+    } else {
+        data.vision_token_indices
+            .iter()
+            .filter(|&&index| index >= 0)
+            .count()
+            != feature_end
+    };
+    if bad_feature_count {
         return Err("prompt features are not owned by conditioned input spans".into());
     }
     Ok(())
@@ -229,6 +315,68 @@ pub fn prepare_output(
     rendered: &RenderedPrompt,
     messages: &[Value],
     options: &Map<String, Value>,
+    structured: bool,
+    delimiters: &[(u32, String)],
+) -> Result<crate::output::OutputConfig> {
+    let tools = options
+        .get("tools")
+        .or_else(|| frontend.template_default("tools"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    prepare_output_with_tools(
+        config,
+        frontend,
+        rendered,
+        messages,
+        options,
+        tools,
+        structured,
+        delimiters,
+    )
+}
+
+/// Variant of [`prepare_output`] that moves `options["tools"]` out of `options`
+/// without deep-cloning the tool schema array (preserving exact fallback semantics
+/// when `"tools"` is absent or non-array).
+pub(crate) fn prepare_output_taking_options(
+    config: &ModelConfig,
+    frontend: &Frontend,
+    rendered: &RenderedPrompt,
+    messages: &[Value],
+    options: &mut Map<String, Value>,
+    structured: bool,
+    delimiters: &[(u32, String)],
+) -> Result<crate::output::OutputConfig> {
+    let tools = match options.remove("tools") {
+        Some(Value::Array(tools)) => tools,
+        Some(_) => Vec::new(),
+        None => frontend
+            .template_default("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    };
+    prepare_output_with_tools(
+        config,
+        frontend,
+        rendered,
+        messages,
+        options,
+        tools,
+        structured,
+        delimiters,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_output_with_tools(
+    config: &ModelConfig,
+    frontend: &Frontend,
+    rendered: &RenderedPrompt,
+    messages: &[Value],
+    options: &Map<String, Value>,
+    tools: Vec<Value>,
     structured: bool,
     delimiters: &[(u32, String)],
 ) -> Result<crate::output::OutputConfig> {
@@ -303,12 +451,6 @@ pub fn prepare_output(
         reasoning =
             open_assistant && opened.is_some_and(|open| closed.is_none_or(|close| open > close));
     }
-    let tools = options
-        .get("tools")
-        .or_else(|| frontend.template_default("tools"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
     if !tools.is_empty() && syntax.tools.is_none() {
         return Err("tool parsing is not prepared".into());
     }
@@ -327,9 +469,9 @@ pub fn prepare_output(
         })
         .collect::<Result<Vec<_>>>()?;
     if syntax.tools.as_ref().is_some_and(|tool| tool.kind == super::contract::ToolParserKind::Dsml) {
-        let tokenizer = frontend.tokenizer();
+        let added_vocab = frontend.tokenizer().get_added_vocabulary().get_vocab();
         for name in crate::output::dsml::CONTROL_MARKERS {
-            if let Some(&id) = tokenizer.get_added_vocabulary().get_vocab().get(name) {
+            if let Some(&id) = added_vocab.get(name) {
                 if !delimiters.iter().any(|(existing, _)| *existing == id) {
                     control_tokens.push((id, name.to_owned()));
                 }
@@ -1154,5 +1296,626 @@ mod tests {
             let actual = start(&qwen, text, ranges.clone(), &[user.clone()], options.clone());
             assert_eq!(actual, expected, "{ranges:?}");
         }
+    }
+
+    #[test]
+    fn deepseek_layout_owned_and_borrowed_preserve_exact_parity_and_precedence() {
+        use crate::frontend::images::{
+            DeepseekRowMajorImageSettings, ImageInput, ImageLimits, ImageSettings, ImageSource,
+        };
+        use crate::model::contract::{ImageSpan, ImageTokenLayout};
+
+        let frontend = image_frontend();
+        let placeholder_id = frontend.image_placeholder_token_id().unwrap();
+        let profiles = [
+            (ImageLayoutKind::Deepseek, ImageSettings::Deepseek4 {}),
+            (
+                ImageLayoutKind::DeepseekRowMajor,
+                ImageSettings::DeepseekRowMajor(DeepseekRowMajorImageSettings {
+                    min_pixels: 46656,
+                    max_tokens: 1024,
+                    max_width_height_ratio: None,
+                }),
+            ),
+        ];
+
+        for (layout, settings) in profiles {
+            let initial = ImageProcessor::load(settings.clone(), Default::default()).unwrap();
+            let geometry = initial.geometry(64, 64).unwrap();
+            let mut config = super::super::tests::config();
+            config.limits.max_sequence_tokens = 16_384;
+            config.limits.prefill_chunk_size = 4096;
+            config.contract.vocabulary = 1000;
+            config.contract.input_vocabulary = 1005;
+            config.contract.vision = crate::model::VisionCapabilities {
+                feature_slots: 4,
+                features_per_request: geometry.tokens,
+                max_images: 1,
+                patches_per_feature: 9,
+                patch_capacities: vec![geometry.patches],
+            };
+            let syntax = &mut config.contract.frontend;
+            syntax.image_layout = Some(layout);
+            syntax.position_dimensions = 0;
+            syntax.rejected_tokens.clear();
+            syntax.image_tokens = Some(ImageTokenLayout {
+                feature_token: match layout {
+                    ImageLayoutKind::Deepseek => 1002,
+                    ImageLayoutKind::DeepseekRowMajor => 1001,
+                    _ => unreachable!(),
+                },
+                span: match layout {
+                    ImageLayoutKind::Deepseek => Some(ImageSpan {
+                        start_token: 1000,
+                        end_token: 1004,
+                        max_tokens: 4096,
+                        interior_tokens: vec![1003],
+                        unscoped_tokens: vec![1001],
+                    }),
+                    ImageLayoutKind::DeepseekRowMajor => Some(ImageSpan {
+                        start_token: 1000,
+                        end_token: 1003,
+                        max_tokens: 4096,
+                        interior_tokens: vec![1002],
+                        unscoped_tokens: vec![],
+                    }),
+                    _ => unreachable!(),
+                },
+            });
+            let limits = ImageLimits {
+                max_images: 16,
+                max_total_patches: 16 * geometry.patches,
+                max_patches_per_image: geometry.patches,
+                patches_per_feature: 9,
+                ..Default::default()
+            };
+            let processor = ImageProcessor::load(settings, limits).unwrap();
+
+            // 1. Text-only zero-copy move: same allocation pointer, exact `-1` indices.
+            let text_tokens: Vec<u32> = (0..4096u32).map(|i| 32 + (i % 64)).collect();
+            let mut owned_rendered = RenderedPrompt {
+                message_boundaries: vec![128, 2048],
+                token_ids: text_tokens.clone(),
+                text: String::new(),
+                image_sources: vec![],
+                image_checkpoint_hints: vec![],
+                ordinary: vec![],
+            };
+            let original_ptr = owned_rendered.token_ids.as_ptr();
+            let borrowed_rendered = RenderedPrompt {
+                message_boundaries: vec![128, 2048],
+                token_ids: text_tokens,
+                text: String::new(),
+                image_sources: vec![],
+                image_checkpoint_hints: vec![],
+                ordinary: vec![],
+            };
+            let owned_out = prepare_image_inputs_owned(
+                &config,
+                &frontend,
+                Some(&processor),
+                &mut owned_rendered,
+                vec![],
+            )
+            .unwrap();
+            let borrowed_out = prepare_image_inputs(
+                &config,
+                &frontend,
+                Some(&processor),
+                &borrowed_rendered,
+                vec![],
+            )
+            .unwrap();
+            assert_eq!(owned_out.tokens.as_ptr(), original_ptr, "{layout:?}: expected zero-copy move");
+            assert_eq!(owned_out.tokens, borrowed_out.tokens);
+            assert_eq!(owned_out.data.vision_token_indices, vec![-1; 4096]);
+            assert_eq!(owned_out.data.positions, borrowed_out.data.positions);
+            assert_eq!(owned_out.data.vision_token_indices, borrowed_out.data.vision_token_indices);
+            assert_eq!(owned_out.data.spans, borrowed_out.data.spans);
+            assert!(owned_out.token_expansions.is_empty());
+
+            // 2. Exact error precedence: out-of-vocab beats placeholder-count mismatch even when
+            //    the unmatched placeholder appears earlier in the prompt.
+            let mut both_errors = RenderedPrompt {
+                message_boundaries: vec![],
+                token_ids: vec![placeholder_id, 65, 1000],
+                text: String::new(),
+                image_sources: vec![],
+                image_checkpoint_hints: vec![],
+                ordinary: vec![],
+            };
+            let err = prepare_image_inputs_owned(
+                &config,
+                &frontend,
+                Some(&processor),
+                &mut both_errors,
+                vec![],
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(err.contains("invalid DeepSeek image placeholder or prompt vocabulary"), "{err}");
+
+            let mut count_err = RenderedPrompt {
+                message_boundaries: vec![],
+                token_ids: vec![65, placeholder_id, 66],
+                text: String::new(),
+                image_sources: vec![],
+                image_checkpoint_hints: vec![],
+                ordinary: vec![],
+            };
+            let err = prepare_image_inputs_owned(
+                &config,
+                &frontend,
+                Some(&processor),
+                &mut count_err,
+                vec![],
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(err.contains("image placeholder count does not match input images"), "{err}");
+
+            // 3. Multi-image parity covering adjacent placeholders and all position % 4 phases.
+            let mut multi_tokens = vec![65, 66, placeholder_id, placeholder_id, 67, placeholder_id, 68];
+            multi_tokens.extend(std::iter::repeat_n(69u32, 3));
+            multi_tokens.push(placeholder_id);
+            let make_inputs = || -> Vec<ImageInput> {
+                (0..4u8)
+                    .map(|i| {
+                        let image = RgbImage::new(64, 64, vec![i; 64 * 64 * 3]).unwrap();
+                        let description = processor.describe_image(&image).unwrap();
+                        ImageInput {
+                            description,
+                            source: ImageSource::Decoded(std::sync::Arc::new(image)),
+                        }
+                    })
+                    .collect()
+            };
+            let mut multi_owned = RenderedPrompt {
+                message_boundaries: vec![],
+                token_ids: multi_tokens.clone(),
+                text: String::new(),
+                image_sources: vec![],
+                image_checkpoint_hints: vec![],
+                ordinary: vec![],
+            };
+            let multi_borrowed = RenderedPrompt {
+                message_boundaries: vec![],
+                token_ids: multi_tokens,
+                text: String::new(),
+                image_sources: vec![],
+                image_checkpoint_hints: vec![],
+                ordinary: vec![],
+            };
+            let a = prepare_image_inputs_owned(
+                &config,
+                &frontend,
+                Some(&processor),
+                &mut multi_owned,
+                make_inputs(),
+            )
+            .unwrap();
+            let b = prepare_image_inputs(
+                &config,
+                &frontend,
+                Some(&processor),
+                &multi_borrowed,
+                make_inputs(),
+            )
+            .unwrap();
+            assert_eq!(a.tokens, b.tokens, "{layout:?}");
+            assert_eq!(a.data.positions, b.data.positions, "{layout:?}");
+            assert_eq!(a.data.vision_token_indices, b.data.vision_token_indices, "{layout:?}");
+            assert_eq!(a.data.spans, b.data.spans, "{layout:?}");
+            assert_eq!(a.token_expansions, b.token_expansions, "{layout:?}");
+            assert_eq!(a.conditioning, b.conditioning, "{layout:?}");
+            assert_eq!(a.conditioned_inputs.len(), 4, "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn prepare_output_taking_options_preserves_tools_fallback_semantics() {
+        let frontend = image_frontend();
+        let mut config = super::super::tests::config();
+        let prepared: crate::model::PreparedContract = serde_json::from_str(include_str!(
+            "../../tests/support/contracts/deepseek41.json"
+        ))
+        .unwrap();
+        config.contract.frontend = prepared.frontend;
+        let rendered = RenderedPrompt {
+            message_boundaries: vec![],
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+            text: "<｜User｜>Hi<｜Assistant｜><think>".into(),
+            token_ids: vec![],
+        };
+        let messages = [json!({"role": "user", "content": "Hi"})];
+        let tool_list = json!([
+            {"type": "function", "function": {"name": "search", "description": "find files", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "edit", "description": "patch code", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+        ]);
+
+        // Array moved out of `options`, leaving sibling keys intact.
+        let mut opts_array = json!({"add_generation_prompt": true, "continue_final_message": false, "tools": tool_list})
+            .as_object()
+            .unwrap()
+            .clone();
+        let ref_out = prepare_output(&config, &frontend, &rendered, &messages, &opts_array, false, &[]).unwrap();
+        let fast_out = prepare_output_taking_options(&config, &frontend, &rendered, &messages, &mut opts_array, false, &[]).unwrap();
+        assert_eq!(fast_out.content.start, ref_out.content.start);
+        assert_eq!(fast_out.content.tools, ref_out.content.tools);
+        assert_eq!(fast_out.control_tokens, ref_out.control_tokens);
+        assert!(!opts_array.contains_key("tools"));
+        assert_eq!(opts_array.get("add_generation_prompt"), Some(&Value::Bool(true)));
+        assert_eq!(opts_array.get("continue_final_message"), Some(&Value::Bool(false)));
+
+        // Explicit non-array `tools: null` must yield empty tools without falling back.
+        let mut opts_null = json!({"add_generation_prompt": true, "tools": null})
+            .as_object()
+            .unwrap()
+            .clone();
+        let ref_null = prepare_output(&config, &frontend, &rendered, &messages, &opts_null, false, &[]).unwrap();
+        let fast_null = prepare_output_taking_options(&config, &frontend, &rendered, &messages, &mut opts_null, false, &[]).unwrap();
+        assert!(ref_null.content.tools.is_empty());
+        assert!(fast_null.content.tools.is_empty());
+        assert!(!opts_null.contains_key("tools"));
+
+        // Absent `tools` matches `prepare_output` fallback.
+        let mut opts_absent = json!({"add_generation_prompt": true})
+            .as_object()
+            .unwrap()
+            .clone();
+        let ref_absent = prepare_output(&config, &frontend, &rendered, &messages, &opts_absent, false, &[]).unwrap();
+        let fast_absent = prepare_output_taking_options(&config, &frontend, &rendered, &messages, &mut opts_absent, false, &[]).unwrap();
+        assert_eq!(fast_absent.content.tools, ref_absent.content.tools);
+    }
+
+    #[test]
+    fn validate_continuation_prompt_data_fast_paths_preserve_all_span_and_feature_guards() {
+        use crate::model::contract::{ImageSpan, ImageTokenLayout};
+        let mut config = super::super::tests::config();
+        config.contract.vocabulary = 1000;
+        config.contract.input_vocabulary = 1005;
+        config.limits.prefill_chunk_size = 4096;
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 16,
+            max_images: 4,
+            patches_per_feature: 9,
+            patch_capacities: vec![144],
+        };
+        config.contract.frontend.position_dimensions = 0;
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: 1002,
+            span: Some(ImageSpan {
+                start_token: 1000,
+                end_token: 1004,
+                max_tokens: 64,
+                interior_tokens: vec![1003],
+                unscoped_tokens: vec![1001],
+            }),
+        });
+
+        // 1. All-`-1` vision fast path accepts clean text + unscoped token (`1001` lies inside
+        //    `min_scoped..=max_scoped = 1000..=1004`!) and rejects stray feature/interior/start/end tokens.
+        let clean_tokens = vec![10, 20, 1001, 30, 40];
+        let clean_data = PromptData {
+            vision_token_indices: vec![-1; clean_tokens.len()],
+            ..Default::default()
+        };
+        super::super::validate_prompt_data(&config, &clean_tokens, &clean_data).unwrap();
+
+        for (bad_tok, expected_err) in [
+            (1002u32, "image feature tokens do not match"),
+            (1000u32, "image token spans do not match"),
+            (1003u32, "image token spans do not match"),
+            (1004u32, "image token spans do not match"),
+        ] {
+            let mut bad_tokens = clean_tokens.clone();
+            bad_tokens[3] = bad_tok;
+            let err = super::super::validate_prompt_data(&config, &bad_tokens, &clean_data)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected_err), "tok={bad_tok}: {err}");
+        }
+
+        // 2. Multi-span monotonic cursor accepts tokens inside both spans and rejects a stray
+        //    scoped token positioned before span 0, between spans 0..1, or after span 1.
+        // Layout: [10, (1000, 1002, 1003, 1004), 20, 30, (1000, 1002, 1004), 40]
+        let spanned_tokens = vec![10, 1000, 1002, 1003, 1004, 20, 30, 1000, 1002, 1004, 40];
+        let spanned_data = PromptData {
+            vision_token_indices: vec![-1, -1, 0, -1, -1, -1, -1, -1, 1, -1, -1],
+            spans: vec![1..5, 7..10],
+            ..Default::default()
+        };
+        super::super::validate_prompt_data(&config, &spanned_tokens, &spanned_data).unwrap();
+
+        for stray_pos in [0usize, 5, 6, 10] {
+            let mut bad = spanned_tokens.clone();
+            bad[stray_pos] = 1003;
+            let err = super::super::validate_prompt_data(&config, &bad, &spanned_data)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("image token spans do not match"),
+                "pos={stray_pos}: {err}"
+            );
+        }
+
+        // 3. Invalid `-2` vision index is caught before feature-token validation.
+        let mut bad_idx = clean_data.clone();
+        bad_idx.vision_token_indices[2] = -2;
+        let err = super::super::validate_prompt_data(&config, &clean_tokens, &bad_idx)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("prompt arrays violate prepared geometry"), "{err}");
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_deepseek_layout_and_prepare_output_18k_65k() {
+        use crate::frontend::images::{
+            DeepseekRowMajorImageSettings, ImageInput, ImageLimits, ImageSettings, ImageSource,
+        };
+        use crate::model::contract::{ImageSpan, ImageTokenLayout};
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn legacy_deepseek_prepare(
+            vocabulary: usize,
+            placeholder: u32,
+            token_ids: &[u32],
+            images: usize,
+        ) -> Result<(Vec<u32>, Vec<i32>)> {
+            if token_ids.iter().any(|t| *t as usize >= vocabulary) {
+                return Err("invalid DeepSeek image placeholder or prompt vocabulary".into());
+            }
+            if token_ids.iter().filter(|t| **t == placeholder).count() != images {
+                return Err("image placeholder count does not match input images".into());
+            }
+            let mut tokens = Vec::new();
+            let mut vision_token_indices = Vec::new();
+            for token in token_ids {
+                tokens.push(*token);
+                vision_token_indices.push(-1);
+            }
+            Ok((tokens, vision_token_indices))
+        }
+
+        let frontend = image_frontend();
+        let placeholder_id = frontend.image_placeholder_token_id().unwrap();
+        let settings = ImageSettings::DeepseekRowMajor(DeepseekRowMajorImageSettings {
+            min_pixels: 46656,
+            max_tokens: 1024,
+            max_width_height_ratio: None,
+        });
+        let initial = ImageProcessor::load(settings.clone(), Default::default()).unwrap();
+        let geometry = initial.geometry(256, 256).unwrap();
+        let mut config = super::super::tests::config();
+        let prepared: crate::model::PreparedContract = serde_json::from_str(include_str!(
+            "../../tests/support/contracts/deepseek41.json"
+        ))
+        .unwrap();
+        config.contract.frontend = prepared.frontend;
+        config.limits.max_sequence_tokens = 131_072;
+        config.limits.prefill_chunk_size = 4096;
+        config.contract.vocabulary = 129_280;
+        config.contract.input_vocabulary = 129_285;
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: geometry.tokens,
+            max_images: 4,
+            patches_per_feature: 9,
+            patch_capacities: vec![geometry.patches],
+        };
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::DeepseekRowMajor);
+        config.contract.frontend.position_dimensions = 0;
+        config.contract.frontend.rejected_tokens.clear();
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: 129_281,
+            span: Some(ImageSpan {
+                start_token: 129_280,
+                end_token: 129_283,
+                max_tokens: 4096,
+                interior_tokens: vec![129_282],
+                unscoped_tokens: vec![],
+            }),
+        });
+        let processor = ImageProcessor::load(
+            settings,
+            ImageLimits {
+                max_images: 16,
+                max_total_patches: 16 * geometry.patches,
+                max_patches_per_image: geometry.patches,
+                patches_per_feature: 9,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 20 realistic coding-agent tools (~36 KB JSON schema payload)
+        let tools_vec: Vec<Value> = (0..20)
+            .map(|i| {
+                let mut props = Map::new();
+                for p in 0..8 {
+                    props.insert(
+                        format!("param_{p}"),
+                        json!({
+                            "type": "string",
+                            "description": format!("Detailed schema guidance for tool {i} argument {p} in agentic coding workflows.")
+                        }),
+                    );
+                }
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("agent_tool_{i}"),
+                        "description": format!("Execute agent tool #{i} across repository files and return structured diagnostics."),
+                        "parameters": {
+                            "type": "object",
+                            "properties": props,
+                            "required": ["param_0", "param_1"]
+                        }
+                    }
+                })
+            })
+            .collect();
+        let messages = [json!({"role": "user", "content": "Investigate issue"})];
+
+        for &len in &[18_432usize, 65_536usize] {
+            let base_tokens: Vec<u32> = (0..len as u32).map(|i| 32 + (i % 64)).collect();
+            let iters = if len <= 20_000 { 200 } else { 80 };
+            let mut old_us = Vec::with_capacity(5);
+            let mut new_us = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let old_inputs: Vec<(RenderedPrompt, Map<String, Value>)> = (0..iters)
+                    .map(|_| {
+                        (
+                            RenderedPrompt {
+                                message_boundaries: vec![1024, 4096, 12288],
+                                token_ids: base_tokens.clone(),
+                                text: "<｜User｜>Investigate<｜Assistant｜><think>".into(),
+                                image_sources: vec![],
+                                image_checkpoint_hints: vec![],
+                                ordinary: vec![],
+                            },
+                            json!({"add_generation_prompt": true, "tools": tools_vec.clone()})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                        )
+                    })
+                    .collect();
+                // Measure legacy 3-pass unallocated DeepSeek prepare + prepare_output deep-cloning 20 tools
+                let t0 = Instant::now();
+                let mut sink = 0usize;
+                for (rendered, opts) in &old_inputs {
+                    let out = prepare_output(&config, &frontend, rendered, &messages, opts, false, &[]).unwrap();
+                    let (toks, idx) = legacy_deepseek_prepare(
+                        config.contract.vocabulary,
+                        placeholder_id,
+                        &rendered.token_ids,
+                        0,
+                    )
+                    .unwrap();
+                    let data = PromptData {
+                        vision_token_indices: idx,
+                        ..Default::default()
+                    };
+                    super::super::validate_prompt_data(&config, &toks, &data).unwrap();
+                    validate_conditioned_inputs(&config, &toks, &data, &[]).unwrap();
+                    sink = sink.wrapping_add(
+                        toks.len() + data.vision_token_indices.len() + out.content.tools.len(),
+                    );
+                }
+                black_box(sink);
+                old_us.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                drop(old_inputs);
+
+                let mut new_inputs: Vec<(RenderedPrompt, Map<String, Value>)> = (0..iters)
+                    .map(|_| {
+                        (
+                            RenderedPrompt {
+                                message_boundaries: vec![1024, 4096, 12288],
+                                token_ids: base_tokens.clone(),
+                                text: "<｜User｜>Investigate<｜Assistant｜><think>".into(),
+                                image_sources: vec![],
+                                image_checkpoint_hints: vec![],
+                                ordinary: vec![],
+                            },
+                            json!({"add_generation_prompt": true, "tools": tools_vec.clone()})
+                                .as_object()
+                                .unwrap()
+                                .clone(),
+                        )
+                    })
+                    .collect();
+                // Measure optimized prepare_output_taking_options + owned zero-copy DeepSeek prepare
+                let t1 = Instant::now();
+                let mut sink2 = 0usize;
+                for (rendered, opts) in &mut new_inputs {
+                    let out = prepare_output_taking_options(
+                        &config,
+                        &frontend,
+                        rendered,
+                        &messages,
+                        opts,
+                        false,
+                        &[],
+                    )
+                    .unwrap();
+                    let prep = prepare_image_inputs_owned(
+                        &config,
+                        &frontend,
+                        Some(&processor),
+                        rendered,
+                        vec![],
+                    )
+                    .unwrap();
+                    sink2 = sink2.wrapping_add(
+                        prep.tokens.len() + prep.data.vision_token_indices.len() + out.content.tools.len(),
+                    );
+                }
+                black_box(sink2);
+                new_us.push(t1.elapsed().as_secs_f64() * 1e6 / iters as f64);
+            }
+            old_us.sort_by(f64::total_cmp);
+            new_us.sort_by(f64::total_cmp);
+            println!(
+                "BENCH_PROMPT_LAYOUT_TOOLS(len={len}, tools=20): old={:.2}us new={:.2}us speedup={:.2}x",
+                old_us[2],
+                new_us[2],
+                old_us[2] / new_us[2]
+            );
+        }
+
+        // Also benchmark pure prepare_image_inputs_owned vs legacy on 18k text + 2 images.
+        let mut img_tokens: Vec<u32> = (0..18_432u32).map(|i| 32 + (i % 64)).collect();
+        img_tokens[4096] = placeholder_id;
+        img_tokens[12288] = placeholder_id;
+        let img = RgbImage::new(256, 256, vec![42; 256 * 256 * 3]).unwrap();
+        let desc = processor.describe_image(&img).unwrap();
+        let make_two = || -> Vec<ImageInput> {
+            vec![
+                ImageInput {
+                    description: desc.clone(),
+                    source: ImageSource::Decoded(std::sync::Arc::new(img.clone())),
+                },
+                ImageInput {
+                    description: desc.clone(),
+                    source: ImageSource::Decoded(std::sync::Arc::new(img.clone())),
+                },
+            ]
+        };
+        let mut img_times = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t = Instant::now();
+            let mut sink = 0usize;
+            for _ in 0..200 {
+                let mut rendered = RenderedPrompt {
+                    message_boundaries: vec![],
+                    token_ids: img_tokens.clone(),
+                    text: String::new(),
+                    image_sources: vec![],
+                    image_checkpoint_hints: vec![],
+                    ordinary: vec![],
+                };
+                let prep = prepare_image_inputs_owned(
+                    &config,
+                    &frontend,
+                    Some(&processor),
+                    &mut rendered,
+                    make_two(),
+                )
+                .unwrap();
+                sink = sink.wrapping_add(prep.tokens.len());
+            }
+            black_box(sink);
+            img_times.push(t.elapsed().as_secs_f64() * 1e6 / 200.0);
+        }
+        img_times.sort_by(f64::total_cmp);
+        println!("BENCH_DEEPSEEK_LAYOUT_2IMG(len=18432): new={:.2}us", img_times[2]);
     }
 }
