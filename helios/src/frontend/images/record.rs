@@ -47,28 +47,30 @@ impl ProcessedImages {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = vec![0u8; self.encoded_len()?];
         let mut writer = Writer(&mut out);
-        writer.bytes(b"FLAREIMG\x01");
-        writer.u64(self.geometry.len() as u64);
+        writer.bytes(b"FLAREIMG\x01")?;
+        writer.u64(self.geometry.len() as u64)?;
         for g in &self.geometry {
-            writer.u64(g.height as u64);
-            writer.u64(g.width as u64);
-            writer.u64(g.patches as u64);
-            writer.u64(g.tokens as u64);
+            writer.u64(g.height as u64)?;
+            writer.u64(g.width as u64)?;
+            writer.u64(g.patches as u64)?;
+            writer.u64(g.tokens as u64)?;
             for n in g.grid_thw {
-                writer.i64(n);
+                writer.i64(n)?;
             }
         }
-        writer.u64(self.pixel_values.len() as u64);
-        writer.f32_slice(&self.pixel_values);
-        writer.u64(self.position_ids.len() as u64);
-        writer.i64_slice(self.position_ids.as_flattened());
-        writer.u64(self.interpolation_indices.len() as u64);
-        writer.i64_slice(self.interpolation_indices.as_flattened());
-        writer.u64(self.interpolation_weights.len() as u64);
-        writer.f32_slice(self.interpolation_weights.as_flattened());
-        writer.u64(self.cu_seqlens.len() as u64);
-        writer.i32_slice(&self.cu_seqlens);
-        debug_assert!(writer.0.is_empty());
+        writer.u64(self.pixel_values.len() as u64)?;
+        writer.f32_slice(&self.pixel_values)?;
+        writer.u64(self.position_ids.len() as u64)?;
+        writer.i64_slice(self.position_ids.as_flattened())?;
+        writer.u64(self.interpolation_indices.len() as u64)?;
+        writer.i64_slice(self.interpolation_indices.as_flattened())?;
+        writer.u64(self.interpolation_weights.len() as u64)?;
+        writer.f32_slice(self.interpolation_weights.as_flattened())?;
+        writer.u64(self.cu_seqlens.len() as u64)?;
+        writer.i32_slice(&self.cu_seqlens)?;
+        if !writer.0.is_empty() {
+            return Err("prepared image record length mismatch".into());
+        }
         Ok(out)
     }
 
@@ -117,50 +119,69 @@ impl ProcessedImages {
 struct Writer<'a>(&'a mut [u8]);
 impl<'a> Writer<'a> {
     #[inline]
-    fn take(&mut self, n: usize) -> &mut [u8] {
+    fn take(&mut self, n: usize) -> Result<&mut [u8]> {
+        if n > self.0.len() {
+            return Err("prepared image record writer overflow".into());
+        }
         let buf = std::mem::take(&mut self.0);
         let (head, tail) = buf.split_at_mut(n);
         self.0 = tail;
-        head
+        Ok(head)
     }
 
     #[inline]
-    fn bytes(&mut self, src: &[u8]) {
-        self.take(src.len()).copy_from_slice(src);
+    fn bytes(&mut self, src: &[u8]) -> Result<()> {
+        self.take(src.len())?.copy_from_slice(src);
+        Ok(())
     }
 
     #[inline]
-    fn u64(&mut self, v: u64) {
-        self.bytes(&v.to_le_bytes());
+    fn u64(&mut self, v: u64) -> Result<()> {
+        self.bytes(&v.to_le_bytes())
     }
 
     #[inline]
-    fn i64(&mut self, v: i64) {
-        self.bytes(&v.to_le_bytes());
+    fn i64(&mut self, v: i64) -> Result<()> {
+        self.bytes(&v.to_le_bytes())
     }
 
-    fn f32_slice(&mut self, values: &[f32]) {
-        let dst = self.take(values.len() * 4);
+    fn f32_slice(&mut self, values: &[f32]) -> Result<()> {
+        let byte_len = values
+            .len()
+            .checked_mul(4)
+            .ok_or("prepared image serialized extent overflows")?;
+        let dst = self.take(byte_len)?;
         let (chunks, _) = dst.as_chunks_mut::<4>();
         for (d, &v) in chunks.iter_mut().zip(values) {
             *d = v.to_le_bytes();
         }
+        Ok(())
     }
 
-    fn i32_slice(&mut self, values: &[i32]) {
-        let dst = self.take(values.len() * 4);
+    fn i32_slice(&mut self, values: &[i32]) -> Result<()> {
+        let byte_len = values
+            .len()
+            .checked_mul(4)
+            .ok_or("prepared image serialized extent overflows")?;
+        let dst = self.take(byte_len)?;
         let (chunks, _) = dst.as_chunks_mut::<4>();
         for (d, &v) in chunks.iter_mut().zip(values) {
             *d = v.to_le_bytes();
         }
+        Ok(())
     }
 
-    fn i64_slice(&mut self, values: &[i64]) {
-        let dst = self.take(values.len() * 8);
+    fn i64_slice(&mut self, values: &[i64]) -> Result<()> {
+        let byte_len = values
+            .len()
+            .checked_mul(8)
+            .ok_or("prepared image serialized extent overflows")?;
+        let dst = self.take(byte_len)?;
         let (chunks, _) = dst.as_chunks_mut::<8>();
         for (d, &v) in chunks.iter_mut().zip(values) {
             *d = v.to_le_bytes();
         }
+        Ok(())
     }
 }
 
@@ -401,12 +422,21 @@ mod tests {
     }
 
     #[test]
+    fn writer_take_rejects_short_buffer_without_panicking() {
+        let mut small = [0u8; 7];
+        let mut writer = Writer(&mut small);
+        assert!(writer.u64(42).is_err());
+        assert!(writer.bytes(&[1, 2, 3, 4]).is_ok());
+        assert!(writer.i32_slice(&[1, 2]).is_err());
+    }
+
+    #[test]
     #[ignore = "microbenchmark; run with --release -- --ignored --nocapture"]
     fn bench_vision_record_encode_decode() {
         use std::hint::black_box;
         use std::time::Instant;
 
-        // 1080p (2,691 patches = 6.37 MiB) and 4K (9,216 patches = 21.82 MiB) DeepSeek-V4.1 shapes.
+        // 1080p (2,691 patches = 6.08 MiB) and 4K (9,216 patches = 20.81 MiB) DeepSeek-V4.1 shapes.
         for &(label, patches) in &[("1080p_2691p", 2_691usize), ("4k_9216p", 9_216usize)] {
             let sample = synthetic_processed(patches, false);
             let encoded = sample.encode().unwrap();
