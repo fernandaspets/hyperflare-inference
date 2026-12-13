@@ -6,9 +6,67 @@
 
 //! Mutually exclusive ownership of snapshot aliases and KV page ids.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use super::*;
+
+/// Fast zero-`unsafe` SplitMix64 integer hasher for private `u32` / `SnapshotId`
+/// maps and sets inside `AliasOverlay`.
+///
+/// Contract: intended only for internal single-`u32` keys (never untrusted
+/// client-supplied keys and never multi-field composite keys). Debug builds
+/// assert at most one hash write per `Hasher` instance.
+#[derive(Default)]
+struct FastU32Hasher {
+    state: u64,
+    #[cfg(debug_assertions)]
+    written: bool,
+}
+
+impl Hasher for FastU32Hasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                !self.written,
+                "FastU32Hasher expects a single integer key write"
+            );
+            self.written = true;
+        }
+        let mut h = self.state;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.state = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                !self.written,
+                "FastU32Hasher expects a single u32 key write"
+            );
+            self.written = true;
+        }
+        let mut z = u64::from(i).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.state = z ^ (z >> 31);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+type FastU32BuildHasher = BuildHasherDefault<FastU32Hasher>;
+type FastU32Map<K, V> = std::collections::HashMap<K, V, FastU32BuildHasher>;
+type FastU32Set<K> = std::collections::HashSet<K, FastU32BuildHasher>;
 
 /// Maximum pages scanned directly on the aliased `snapshots == 1` fast path in
 /// `free_fits_immediately_status` before handing off to `ProjectionScratch`:
@@ -1354,6 +1412,11 @@ pub(super) struct ReadonlySnapshotIndex {
     snap_blocked: Option<std::sync::Arc<Vec<u32>>>,
     snap_free: Option<std::sync::Arc<Vec<u32>>>,
     free_snaps_sorted: std::sync::Arc<Vec<SnapshotId>>,
+    /// Compact dense free-snapshot bitset (`1` bit per snapshot in `0..ranges.len()`),
+    /// kept in lockstep with `free_snaps_sorted` for O(1) membership checks without
+    /// `BTreeSet` pointer chasing.
+    base_free_bits: std::sync::Arc<Vec<u64>>,
+    base_free_bit_len: usize,
     commit_catalog: Option<std::sync::Arc<crate::cache::EvictableCatalog>>,
     free: Option<std::sync::Arc<[u32]>>,
     blocked: Option<std::sync::Arc<[u32]>>,
@@ -1366,6 +1429,15 @@ pub(super) struct ReadonlySnapshotIndex {
     best_two: Option<(usize, SnapshotId, SnapshotId)>,
 }
 
+#[inline]
+fn bitset_contains(bits: &[u64], bit_len: usize, idx: usize) -> Option<bool> {
+    if idx < bit_len {
+        Some((bits[idx >> 6] & (1u64 << (idx & 63))) != 0)
+    } else {
+        None
+    }
+}
+
 impl ReadonlySnapshotIndex {
     fn build(
         backing: Vec<bool>,
@@ -1374,7 +1446,18 @@ impl ReadonlySnapshotIndex {
         alias: &SnapshotAliasIndex,
         free_snapshots: &BTreeSet<SnapshotId>,
     ) -> Self {
-        let free_snaps_sorted = std::sync::Arc::new(free_snapshots.iter().copied().collect());
+        let base_free_bit_len = ranges.len();
+        let mut base_free_bits_vec = vec![0u64; base_free_bit_len.div_ceil(64)];
+        let mut free_snaps_vec = Vec::with_capacity(free_snapshots.len());
+        for &id in free_snapshots {
+            free_snaps_vec.push(id);
+            let idx = id.0 as usize;
+            if idx < base_free_bit_len {
+                base_free_bits_vec[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+        let free_snaps_sorted = std::sync::Arc::new(free_snaps_vec);
+        let base_free_bits = std::sync::Arc::new(base_free_bits_vec);
         let ranges_disjoint = if ranges.is_empty() {
             true
         } else {
@@ -1412,6 +1495,8 @@ impl ReadonlySnapshotIndex {
                     snap_blocked: Some(std::sync::Arc::new(snap_blocked)),
                     snap_free: Some(std::sync::Arc::new(snap_free)),
                     free_snaps_sorted,
+                    base_free_bits,
+                    base_free_bit_len,
                     commit_catalog: None,
                     free: None,
                     blocked: None,
@@ -1441,6 +1526,7 @@ impl ReadonlySnapshotIndex {
                     &snap_blocked,
                     &snap_free,
                     free_snapshots,
+                    Some((base_free_bits.as_slice(), base_free_bit_len)),
                     None,
                     usize::MAX,
                 )
@@ -1457,6 +1543,8 @@ impl ReadonlySnapshotIndex {
                 snap_blocked: Some(std::sync::Arc::new(snap_blocked)),
                 snap_free: Some(std::sync::Arc::new(snap_free)),
                 free_snaps_sorted,
+                base_free_bits,
+                base_free_bit_len,
                 commit_catalog: None,
                 free: None,
                 blocked: None,
@@ -1504,6 +1592,8 @@ impl ReadonlySnapshotIndex {
                 snap_blocked: None,
                 snap_free: None,
                 free_snaps_sorted,
+                base_free_bits,
+                base_free_bit_len,
                 commit_catalog: None,
                 free: Some(std::sync::Arc::from(free)),
                 blocked: Some(std::sync::Arc::from(blocked)),
@@ -1524,6 +1614,8 @@ impl ReadonlySnapshotIndex {
                 snap_blocked: None,
                 snap_free: None,
                 free_snaps_sorted,
+                base_free_bits,
+                base_free_bit_len,
                 commit_catalog: None,
                 free: Some(std::sync::Arc::from(free)),
                 blocked: Some(std::sync::Arc::from(blocked)),
@@ -1536,6 +1628,12 @@ impl ReadonlySnapshotIndex {
                 best_two,
             }
         }
+    }
+
+    #[inline]
+    fn is_base_free(&self, id: SnapshotId, fallback: &BTreeSet<SnapshotId>) -> bool {
+        bitset_contains(&self.base_free_bits, self.base_free_bit_len, id.0 as usize)
+            .unwrap_or_else(|| fallback.contains(&id))
     }
 
     fn select(
@@ -1565,7 +1663,9 @@ impl ReadonlySnapshotIndex {
                     let mut total = 0usize;
                     let mut selected = Vec::with_capacity(count);
                     for &(cost, id) in &self.by_cost[self.by_cost_cursor..] {
-                        if !free_snapshots.contains(&id) {
+                        let is_free = self.is_base_free(id, free_snapshots);
+                        debug_assert_eq!(is_free, free_snapshots.contains(&id));
+                        if !is_free {
                             continue;
                         }
                         total = total.saturating_add(cost);
@@ -1661,7 +1761,9 @@ impl ReadonlySnapshotIndex {
             let mut total = 0usize;
             let mut selected = Vec::with_capacity(count);
             for &(cost, id) in &self.by_cost[self.by_cost_cursor..] {
-                if !free_snapshots.contains(&id) {
+                let is_free = self.is_base_free(id, free_snapshots);
+                debug_assert_eq!(is_free, free_snapshots.contains(&id));
+                if !is_free {
                     continue;
                 }
                 total = total.saturating_add(cost);
@@ -1721,14 +1823,20 @@ impl ReadonlySnapshotIndex {
                 }
             }
             let free_snaps = std::sync::Arc::make_mut(&mut self.free_snaps_sorted);
+            let free_bits = std::sync::Arc::make_mut(&mut self.base_free_bits);
+            let bit_len = self.base_free_bit_len;
             for &id in reserved {
                 if let Ok(pos) = free_snaps.binary_search(&id) {
                     free_snaps.remove(pos);
                 }
+                let idx = id.0 as usize;
+                if idx < bit_len {
+                    free_bits[idx >> 6] &= !(1u64 << (idx & 63));
+                }
             }
         }
         while self.by_cost_cursor < self.by_cost.len()
-            && !free_snapshots.contains(&self.by_cost[self.by_cost_cursor].1)
+            && !self.is_base_free(self.by_cost[self.by_cost_cursor].1, free_snapshots)
         {
             self.by_cost_cursor += 1;
         }
@@ -1788,9 +1896,15 @@ impl ReadonlySnapshotIndex {
             }
         }
         let free_snaps = std::sync::Arc::make_mut(&mut self.free_snaps_sorted);
+        let free_bits = std::sync::Arc::make_mut(&mut self.base_free_bits);
+        let bit_len = self.base_free_bit_len;
         for &snap in snapshots {
             if let Err(pos) = free_snaps.binary_search(&snap) {
                 free_snaps.insert(pos, snap);
+            }
+            let idx = snap.0 as usize;
+            if idx < bit_len {
+                free_bits[idx >> 6] |= 1u64 << (idx & 63);
             }
         }
         self.summary_valid = false;
@@ -1829,9 +1943,15 @@ impl ReadonlySnapshotIndex {
             }
         }
         let free_snaps = std::sync::Arc::make_mut(&mut self.free_snaps_sorted);
+        let free_bits = std::sync::Arc::make_mut(&mut self.base_free_bits);
+        let bit_len = self.base_free_bit_len;
         for &id in reserved {
             if let Ok(pos) = free_snaps.binary_search(&id) {
                 free_snaps.remove(pos);
+            }
+            let idx = id.0 as usize;
+            if idx < bit_len {
+                free_bits[idx >> 6] &= !(1u64 << (idx & 63));
             }
         }
         if !self.ranges_disjoint {
@@ -1848,9 +1968,15 @@ fn select_best_two_with_overlaps(
     snap_blocked: &[u32],
     snap_free: &[u32],
     free_snapshots: &BTreeSet<SnapshotId>,
+    free_bits: Option<(&[u64], usize)>,
     allowed: Option<&BTreeSet<SnapshotId>>,
     budget: usize,
 ) -> Option<(usize, SnapshotId, SnapshotId)> {
+    let is_free = |id: SnapshotId| -> bool {
+        free_bits
+            .and_then(|(bits, bit_len)| bitset_contains(bits, bit_len, id.0 as usize))
+            .unwrap_or_else(|| free_snapshots.contains(&id))
+    };
     let mut first: Option<(usize, SnapshotId)> = None;
     let mut second: Option<(usize, SnapshotId)> = None;
     let is_candidate = |id: SnapshotId| -> Option<usize> {
@@ -1924,7 +2050,7 @@ fn select_best_two_with_overlaps(
                 continue;
             }
             let v = SnapshotId(v_raw);
-            if !free_snapshots.contains(&v) || allowed.is_some_and(|al| !al.contains(&v)) {
+            if !is_free(v) || allowed.is_some_and(|al| !al.contains(&v)) {
                 continue;
             }
             let Some(cost_v) = is_candidate(v) else {
@@ -1970,12 +2096,20 @@ struct AliasOverlay<'a> {
     ranges: &'a [std::ops::Range<u32>],
     base_free_snapshots: &'a BTreeSet<SnapshotId>,
     available_pages: usize,
-    backing_overrides: HashMap<u32, bool>,
-    refs_overrides: HashMap<u32, u32>,
-    snap_blocked_overrides: HashMap<u32, u32>,
-    snap_free_overrides: HashMap<u32, u32>,
-    added_free_snaps: BTreeSet<SnapshotId>,
-    removed_free_snaps: HashSet<SnapshotId>,
+    backing_overrides: FastU32Map<u32, bool>,
+    refs_overrides: FastU32Map<u32, u32>,
+    snap_blocked_overrides: FastU32Map<u32, u32>,
+    snap_free_overrides: FastU32Map<u32, u32>,
+    /// Newly freed snapshots (disjoint from `base_free_snapshots`), kept sorted ascending.
+    added_free_snaps: Vec<SnapshotId>,
+    removed_free_snaps: FastU32Set<SnapshotId>,
+    /// Exact set of base-free, not-removed snapshots whose `snap_free` or `snap_blocked`
+    /// has an override in this overlay. Maintained incrementally so disjoint `by_cost`
+    /// selection merges only truly dirty live candidates in `O(count + |dirty|)`.
+    dirty_base_free_snaps: FastU32Set<u32>,
+    /// Cursor into `index.by_cost` skipping leading snapshots already reserved in this overlay;
+    /// reset to `index.by_cost_cursor` whenever a previously removed base snapshot is released.
+    by_cost_cursor: usize,
 }
 
 impl<'a> AliasOverlay<'a> {
@@ -1987,18 +2121,21 @@ impl<'a> AliasOverlay<'a> {
         available_pages: usize,
     ) -> Self {
         debug_assert_eq!(index.free_snaps_sorted.len(), base_free_snapshots.len());
+        let by_cost_cursor = index.by_cost_cursor;
         Self {
             index,
             alias,
             ranges,
             base_free_snapshots,
             available_pages,
-            backing_overrides: HashMap::new(),
-            refs_overrides: HashMap::new(),
-            snap_blocked_overrides: HashMap::new(),
-            snap_free_overrides: HashMap::new(),
-            added_free_snaps: BTreeSet::new(),
-            removed_free_snaps: HashSet::new(),
+            backing_overrides: FastU32Map::default(),
+            refs_overrides: FastU32Map::default(),
+            snap_blocked_overrides: FastU32Map::default(),
+            snap_free_overrides: FastU32Map::default(),
+            added_free_snaps: Vec::new(),
+            removed_free_snaps: FastU32Set::default(),
+            dirty_base_free_snaps: FastU32Set::default(),
+            by_cost_cursor,
         }
     }
 
@@ -2008,10 +2145,24 @@ impl<'a> AliasOverlay<'a> {
     }
 
     #[inline]
+    fn is_base_free(&self, id: SnapshotId) -> bool {
+        self.index.is_base_free(id, self.base_free_snapshots)
+    }
+
+    #[inline]
+    fn is_base_free_and_not_removed(&self, id: SnapshotId) -> bool {
+        self.is_base_free(id)
+            && (self.removed_free_snaps.is_empty() || !self.removed_free_snaps.contains(&id))
+    }
+
+    #[inline]
+    fn is_added_free(&self, id: SnapshotId) -> bool {
+        !self.added_free_snaps.is_empty() && self.added_free_snaps.binary_search(&id).is_ok()
+    }
+
+    #[inline]
     fn is_free_snapshot(&self, id: SnapshotId) -> bool {
-        (self.base_free_snapshots.contains(&id)
-            && (self.removed_free_snaps.is_empty() || !self.removed_free_snaps.contains(&id)))
-            || (!self.added_free_snaps.is_empty() && self.added_free_snaps.contains(&id))
+        self.is_base_free_and_not_removed(id) || self.is_added_free(id)
     }
 
     #[inline]
@@ -2093,6 +2244,9 @@ impl<'a> AliasOverlay<'a> {
                         .or_insert_with(|| base_blocked[s as usize]);
                     *entry = (*entry as i32 + blocked_delta) as u32;
                 }
+                if self.is_base_free_and_not_removed(SnapshotId(s)) {
+                    self.dirty_base_free_snaps.insert(s);
+                }
             }
         }
     }
@@ -2106,8 +2260,21 @@ impl<'a> AliasOverlay<'a> {
     }
 
     fn release_snapshot(&mut self, id: SnapshotId) {
-        if !self.removed_free_snaps.remove(&id) {
-            self.added_free_snaps.insert(id);
+        if self.removed_free_snaps.remove(&id) {
+            self.by_cost_cursor = self.index.by_cost_cursor;
+            if self.snap_free_overrides.contains_key(&id.0)
+                || self.snap_blocked_overrides.contains_key(&id.0)
+            {
+                self.dirty_base_free_snaps.insert(id.0);
+            }
+        } else {
+            debug_assert!(
+                !self.is_base_free(id),
+                "release_snapshot called on snapshot already free in base index"
+            );
+            if let Err(pos) = self.added_free_snaps.binary_search(&id) {
+                self.added_free_snaps.insert(pos, id);
+            }
         }
         if let Some(range) = self.ranges.get(id.0 as usize) {
             for page in range.clone() {
@@ -2119,11 +2286,21 @@ impl<'a> AliasOverlay<'a> {
     }
 
     fn reserve_snapshot(&mut self, id: SnapshotId) {
-        if !self.added_free_snaps.remove(&id) {
+        if let Ok(pos) = self.added_free_snaps.binary_search(&id) {
+            self.added_free_snaps.remove(pos);
+        } else {
             assert!(
-                self.base_free_snapshots.contains(&id) && self.removed_free_snaps.insert(id),
+                self.is_base_free(id) && self.removed_free_snaps.insert(id),
                 "overlay snapshot reserved twice or not free"
             );
+            if !self.dirty_base_free_snaps.is_empty() {
+                self.dirty_base_free_snaps.remove(&id.0);
+            }
+            while self.by_cost_cursor < self.index.by_cost.len()
+                && !self.is_free_snapshot(self.index.by_cost[self.by_cost_cursor].1)
+            {
+                self.by_cost_cursor += 1;
+            }
         }
         if let Some(range) = self.ranges.get(id.0 as usize) {
             for page in range.clone() {
@@ -2131,6 +2308,174 @@ impl<'a> AliasOverlay<'a> {
                 self.set_page_state(page, false, new_r);
             }
         }
+    }
+
+    /// `O(count + |dirty|)` disjoint snapshot selection leveraging `index.by_cost`.
+    ///
+    /// Partition invariant (holds whenever `self.index.ranges_disjoint && self.index.summary_valid`):
+    /// every currently free unblocked snapshot belongs to exactly one of:
+    /// 1. Untouched base entries in `index.by_cost[by_cost_cursor..]` (neither removed nor in
+    ///    `dirty_base_free_snaps`), visited in strictly ascending `(cost, id)` order;
+    /// 2. `added_free_snaps` (strictly disjoint from base free snapshots);
+    /// 3. `dirty_base_free_snaps` (base-free, not removed, and overridden in this overlay).
+    fn select_disjoint_by_cost(&self, budget: usize, count: usize) -> Option<Vec<SnapshotId>> {
+        debug_assert!(self.index.ranges_disjoint && self.index.summary_valid);
+        let by_cost = &self.index.by_cost[self.by_cost_cursor..];
+        let has_removed = !self.removed_free_snaps.is_empty();
+        let has_dirty = !self.dirty_base_free_snaps.is_empty();
+        let has_added = !self.added_free_snaps.is_empty();
+
+        if count == 1 {
+            let mut best: Option<(usize, SnapshotId)> = None;
+            for &(cost, id) in by_cost {
+                if cost > budget {
+                    break;
+                }
+                if (has_removed && self.removed_free_snaps.contains(&id))
+                    || (has_dirty && self.dirty_base_free_snaps.contains(&id.0))
+                {
+                    continue;
+                }
+                best = Some((cost, id));
+                break;
+            }
+            if has_added {
+                for &id in &self.added_free_snaps {
+                    if self.snap_blocked(id.0) == 0 {
+                        let cost = self.snap_free(id.0) as usize;
+                        if cost <= budget && best.is_none_or(|b| (cost, id) < b) {
+                            best = Some((cost, id));
+                        }
+                    }
+                }
+            }
+            if has_dirty {
+                for &s in &self.dirty_base_free_snaps {
+                    if self.snap_blocked(s) == 0 {
+                        let cost = self.snap_free(s) as usize;
+                        let id = SnapshotId(s);
+                        if cost <= budget && best.is_none_or(|b| (cost, id) < b) {
+                            best = Some((cost, id));
+                        }
+                    }
+                }
+            }
+            return best.map(|(_, id)| vec![id]);
+        }
+
+        if count == 2 {
+            let mut first: Option<(usize, SnapshotId)> = None;
+            let mut second: Option<(usize, SnapshotId)> = None;
+            for &(cost, id) in by_cost {
+                if cost > budget {
+                    break;
+                }
+                if (has_removed && self.removed_free_snaps.contains(&id))
+                    || (has_dirty && self.dirty_base_free_snaps.contains(&id.0))
+                {
+                    continue;
+                }
+                if first.is_none() {
+                    first = Some((cost, id));
+                } else {
+                    second = Some((cost, id));
+                    break;
+                }
+            }
+            let mut consider = |id: SnapshotId| {
+                if self.snap_blocked(id.0) != 0 {
+                    return;
+                }
+                let cost = self.snap_free(id.0) as usize;
+                if cost > budget {
+                    return;
+                }
+                let key = (cost, id);
+                if first.is_none_or(|f| key < f) {
+                    second = first;
+                    first = Some(key);
+                } else if second.is_none_or(|s| key < s) {
+                    second = Some(key);
+                }
+            };
+            if has_added {
+                for &id in &self.added_free_snaps {
+                    consider(id);
+                }
+            }
+            if has_dirty {
+                for &s in &self.dirty_base_free_snaps {
+                    consider(SnapshotId(s));
+                }
+            }
+            let ((c1, id1), (c2, id2)) = (first?, second?);
+            if c1.saturating_add(c2) > budget {
+                return None;
+            }
+            return Some(if id1 < id2 {
+                vec![id1, id2]
+            } else {
+                vec![id2, id1]
+            });
+        }
+
+        // count >= 3 on disjoint pool: collect at most `count` untouched base entries plus dirty/added.
+        let mut candidates: Vec<(usize, SnapshotId)> = Vec::with_capacity(
+            count + self.added_free_snaps.len() + self.dirty_base_free_snaps.len(),
+        );
+        let mut base_taken = 0usize;
+        for &(cost, id) in by_cost {
+            if cost > budget {
+                break;
+            }
+            if (has_removed && self.removed_free_snaps.contains(&id))
+                || (has_dirty && self.dirty_base_free_snaps.contains(&id.0))
+            {
+                continue;
+            }
+            candidates.push((cost, id));
+            base_taken += 1;
+            if base_taken == count {
+                break;
+            }
+        }
+        if has_added {
+            for &id in &self.added_free_snaps {
+                if self.snap_blocked(id.0) == 0 {
+                    let cost = self.snap_free(id.0) as usize;
+                    if cost <= budget {
+                        candidates.push((cost, id));
+                    }
+                }
+            }
+        }
+        if has_dirty {
+            for &s in &self.dirty_base_free_snaps {
+                if self.snap_blocked(s) == 0 {
+                    let cost = self.snap_free(s) as usize;
+                    if cost <= budget {
+                        candidates.push((cost, SnapshotId(s)));
+                    }
+                }
+            }
+        }
+        if candidates.len() < count {
+            return None;
+        }
+        if candidates.len() > count {
+            candidates.select_nth_unstable(count - 1);
+        }
+        let mut total = 0usize;
+        let mut selected = Vec::with_capacity(count);
+        for &(cost, id) in &candidates[..count] {
+            total = total.saturating_add(cost);
+            if total > budget {
+                return None;
+            }
+            selected.push(id);
+        }
+        selected.sort_unstable();
+        Some(selected)
     }
 
     /// Visits every currently-free snapshot in ascending `SnapshotId` order (intersected with
@@ -2166,7 +2511,9 @@ impl<'a> AliasOverlay<'a> {
         let mut base_it = base
             .iter()
             .copied()
-            .filter(|id| self.removed_free_snaps.is_empty() || !self.removed_free_snaps.contains(id))
+            .filter(|id| {
+                self.removed_free_snaps.is_empty() || !self.removed_free_snaps.contains(id)
+            })
             .peekable();
         let mut add_it = self.added_free_snaps.iter().copied().peekable();
         loop {
@@ -2214,6 +2561,10 @@ impl<'a> AliasOverlay<'a> {
             return None;
         }
         let budget = self.available_pages - keep_pages;
+
+        if allowed.is_none() && self.index.ranges_disjoint && self.index.summary_valid {
+            return self.select_disjoint_by_cost(budget, count);
+        }
 
         if count == 1 {
             let mut best: Option<(usize, SnapshotId)> = None;
@@ -2387,7 +2738,7 @@ impl<'a> AliasOverlay<'a> {
 
         // Overlapping count >= 3: greedy min-(open_cost, id) updating only CSR neighbors.
         let mut candidates: Vec<(SnapshotId, usize, bool)> = Vec::new();
-        let mut snap_to_pos: HashMap<u32, usize> = HashMap::new();
+        let mut snap_to_pos: FastU32Map<u32, usize> = FastU32Map::default();
         self.for_each_free_candidate(allowed, |id| {
             if self.snap_blocked(id.0) == 0 {
                 let pos = candidates.len();
@@ -2399,7 +2750,7 @@ impl<'a> AliasOverlay<'a> {
             return None;
         }
         let mut selected = Vec::with_capacity(count);
-        let mut excluded: HashSet<u32> = HashSet::new();
+        let mut excluded: FastU32Set<u32> = FastU32Set::default();
         let mut excluded_pages = 0usize;
         for _ in 0..count {
             let best_pos = candidates
@@ -8433,5 +8784,506 @@ mod tests {
         s.free_pages.extend(held3);
         s.cache.unpin(child).unwrap();
         s.cache.unpin(root).unwrap();
+    }
+
+    /// Independent full-scan reference for `AliasOverlay::select_snapshots` that never
+    /// consults `index.by_cost`, `by_cost_cursor`, or `dirty_base_free_snaps`.
+    fn oracle_select_snapshots_full_scan(
+        overlay: &AliasOverlay<'_>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+        keep_pages: usize,
+        count: usize,
+    ) -> Option<Vec<SnapshotId>> {
+        if overlay.available_pages < keep_pages {
+            return None;
+        }
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        if overlay.free_snapshot_count() < count {
+            return None;
+        }
+        if let Some(al) = allowed
+            && al.len() < count
+        {
+            return None;
+        }
+        let budget = overlay.available_pages - keep_pages;
+        let mut free_candidates: Vec<(usize, SnapshotId)> = Vec::new();
+        overlay.for_each_free_candidate(allowed, |id| {
+            if overlay.snap_blocked(id.0) == 0 {
+                free_candidates.push((overlay.snap_free(id.0) as usize, id));
+            }
+        });
+        if free_candidates.len() < count {
+            return None;
+        }
+        if overlay.alias.ranges_disjoint {
+            free_candidates.sort_unstable();
+            let mut total = 0usize;
+            let mut out = Vec::with_capacity(count);
+            for &(cost, id) in &free_candidates[..count] {
+                total = total.saturating_add(cost);
+                if total > budget {
+                    return None;
+                }
+                out.push(id);
+            }
+            out.sort_unstable();
+            return Some(out);
+        }
+        // Overlapping count == 1 / 2 exact oracle.
+        if count == 1 {
+            free_candidates.sort_unstable();
+            let (cost, id) = free_candidates[0];
+            return (cost <= budget).then(|| vec![id]);
+        }
+        if count == 2 {
+            let mut best: Option<(usize, SnapshotId, SnapshotId)> = None;
+            for i in 0..free_candidates.len() {
+                for j in (i + 1)..free_candidates.len() {
+                    let (ca, a) = free_candidates[i];
+                    let (cb, b) = free_candidates[j];
+                    let (a, ca, b, cb) = if a < b {
+                        (a, ca, b, cb)
+                    } else {
+                        (b, cb, a, ca)
+                    };
+                    let ra = &overlay.ranges[a.0 as usize];
+                    let rb = &overlay.ranges[b.0 as usize];
+                    let lo = ra.start.max(rb.start);
+                    let hi = ra.end.min(rb.end);
+                    let shared = if lo < hi {
+                        (lo..hi).filter(|&p| overlay.backing(p)).count()
+                    } else {
+                        0
+                    };
+                    let u = ca + cb - shared;
+                    if u <= budget && best.is_none_or(|cur| (u, a, b) < cur) {
+                        best = Some((u, a, b));
+                    }
+                }
+            }
+            return best.map(|(_, a, b)| vec![a, b]);
+        }
+        // Greedy oracle for count >= 3 on overlapping layouts.
+        let mut cands: Vec<(SnapshotId, usize, bool)> = free_candidates
+            .into_iter()
+            .map(|(c, id)| (id, c, false))
+            .collect();
+        let mut selected = Vec::with_capacity(count);
+        let mut excluded: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut excluded_pages = 0usize;
+        for _ in 0..count {
+            let pos = cands
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, picked))| !*picked)
+                .min_by_key(|&(_, &(id, cost, _))| (cost, id))
+                .map(|(p, _)| p)?;
+            cands[pos].2 = true;
+            let id = cands[pos].0;
+            for page in overlay.ranges[id.0 as usize].clone() {
+                if overlay.backing(page) && excluded.insert(page) {
+                    excluded_pages += 1;
+                    if excluded_pages > budget {
+                        return None;
+                    }
+                    for &other in overlay.alias.snapshots_for_page(page as usize) {
+                        for item in &mut cands {
+                            if item.0.0 == other {
+                                item.1 -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+            selected.push(id);
+        }
+        selected.sort_unstable();
+        Some(selected)
+    }
+
+    #[test]
+    fn alias_overlay_by_cost_and_fast_maps_match_full_scan_oracle() {
+        let layouts: &[(&str, u32, Vec<std::ops::Range<u32>>)] = &[
+            (
+                "disjoint_sorted",
+                48,
+                (0..16u32).map(|i| (i * 3)..((i + 1) * 3)).collect(),
+            ),
+            (
+                "disjoint_unsorted_with_empty",
+                36,
+                vec![
+                    18..21,
+                    0..0,
+                    6..9,
+                    24..27,
+                    0..3,
+                    12..15,
+                    9..12,
+                    21..24,
+                    3..6,
+                    15..18,
+                    27..30,
+                    0..0,
+                    30..33,
+                    33..36,
+                ],
+            ),
+            (
+                "overlapping",
+                28,
+                vec![
+                    0..4,
+                    2..6,
+                    1..5,
+                    4..8,
+                    6..10,
+                    7..11,
+                    9..13,
+                    10..14,
+                    12..16,
+                    14..18,
+                    16..20,
+                    18..22,
+                    20..24,
+                    22..26,
+                ],
+            ),
+        ];
+
+        let mut seed = 0x51a7_c0de_2241_0001u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as usize
+        };
+
+        for (label, num_pages, ranges) in layouts {
+            let num_snaps = ranges.len() as u32;
+            let mut s = super::super::tests::scheduler(1, *num_pages, num_snaps);
+            s.share_snapshot_pages(ranges).unwrap();
+
+            // Pre-reserve several snapshots so base has a mix of free, occupied, and blocked rows.
+            let mut occupied: Vec<SnapshotId> = Vec::new();
+            for i in 0..4u32 {
+                let id = SnapshotId((i * 3) % num_snaps);
+                if s.free_snapshots.contains(&id) {
+                    s.reserve_snapshot_id(id);
+                    occupied.push(id);
+                }
+            }
+            // Occupy a handful of live KV pages (creating blocked snapshots and partial costs).
+            let mut live_kv: Vec<PageId> = Vec::new();
+            for _ in 0..6 {
+                let p = PageId((next() as u32) % *num_pages);
+                if s.free_pages.remove(&p) {
+                    live_kv.push(p);
+                }
+            }
+
+            let index = ReadonlySnapshotIndex::build(
+                s.free_backing(),
+                &s.page_snapshot_refs,
+                &s.snapshot_pages,
+                &s.snapshot_alias_index,
+                &s.free_snapshots,
+            );
+            assert!(s.snapshot_alias_index.has_page_csr());
+            let mut overlay = AliasOverlay::new(
+                index,
+                &s.snapshot_alias_index,
+                &s.snapshot_pages,
+                &s.free_snapshots,
+                s.free_pages.len(),
+            );
+            let mut live_occupied = occupied.clone();
+            let mut unreleased_kv = live_kv.clone();
+
+            for step in 0..250usize {
+                match next() % 5 {
+                    0 | 1 => {
+                        // Reserve an arbitrary currently-free snapshot.
+                        let mut free_now = Vec::new();
+                        overlay.for_each_free_candidate(None, |id| free_now.push(id));
+                        if !free_now.is_empty() {
+                            let id = free_now[next() % free_now.len()];
+                            overlay.reserve_snapshot(id);
+                            live_occupied.push(id);
+                        }
+                    }
+                    2 => {
+                        // Release an arbitrary occupied snapshot (exercises both `removed_free_snaps`
+                        // return + `by_cost_cursor` reset AND `added_free_snaps` sorted-Vec insert).
+                        if !live_occupied.is_empty() {
+                            let idx = next() % live_occupied.len();
+                            let id = live_occupied.swap_remove(idx);
+                            overlay.release_snapshot(id);
+                        }
+                    }
+                    3 => {
+                        // Release a live KV page (dirties free base snapshots and can unblock rows).
+                        if !unreleased_kv.is_empty() {
+                            let idx = next() % unreleased_kv.len();
+                            let page = unreleased_kv.swap_remove(idx);
+                            overlay.release_page(page);
+                        }
+                    }
+                    _ => {
+                        // Reserve the lowest-cost snapshot chosen by select_snapshots(1), matching
+                        // multi-lane wave quoting cadence.
+                        if let Some(picked) = overlay.select_snapshots(None, 0, 1) {
+                            overlay.reserve_snapshot(picked[0]);
+                            live_occupied.push(picked[0]);
+                        }
+                    }
+                }
+
+                // Verify exact `dirty_base_free_snaps` and `by_cost_cursor` invariants.
+                let expected_dirty: std::collections::BTreeSet<u32> = (0..num_snaps)
+                    .filter(|&sid| {
+                        let id = SnapshotId(sid);
+                        overlay.is_base_free_and_not_removed(id)
+                            && (overlay.snap_free_overrides.contains_key(&sid)
+                                || overlay.snap_blocked_overrides.contains_key(&sid))
+                    })
+                    .collect();
+                let actual_dirty: std::collections::BTreeSet<u32> =
+                    overlay.dirty_base_free_snaps.iter().copied().collect();
+                assert_eq!(
+                    actual_dirty, expected_dirty,
+                    "dirty_base_free_snaps mismatch ({label}) step={step}"
+                );
+                assert!(
+                    overlay.index.by_cost[..overlay.by_cost_cursor]
+                        .iter()
+                        .all(|&(_, id)| !overlay.is_free_snapshot(id)),
+                    "by_cost_cursor skipped a free snapshot ({label}) step={step}"
+                );
+                assert!(
+                    overlay.added_free_snaps.windows(2).all(|w| w[0] < w[1]),
+                    "added_free_snaps not strictly sorted ({label}) step={step}"
+                );
+
+                // Verify exact selection parity across count = 1..=4 and tight/loose/exceeded keeps.
+                let avail = overlay.available_pages;
+                let keeps = [
+                    0,
+                    avail.saturating_sub(6),
+                    avail.saturating_sub(2),
+                    avail,
+                    avail + 1,
+                ];
+                let subset: BTreeSet<SnapshotId> = (0..num_snaps)
+                    .filter(|_| next().is_multiple_of(2))
+                    .map(SnapshotId)
+                    .collect();
+                for &keep in &keeps {
+                    for count in 1..=4usize {
+                        assert_eq!(
+                            overlay.select_snapshots(None, keep, count),
+                            oracle_select_snapshots_full_scan(&overlay, None, keep, count),
+                            "select_snapshots(None) mismatch ({label}) step={step} keep={keep} count={count}"
+                        );
+                        assert_eq!(
+                            overlay.select_snapshots(Some(&subset), keep, count),
+                            oracle_select_snapshots_full_scan(&overlay, Some(&subset), keep, count),
+                            "select_snapshots(Some) mismatch ({label}) step={step} keep={keep} count={count}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "FastU32Hasher expects a single u32 key write")]
+    fn fast_u32_hasher_panics_on_composite_multi_write_in_debug() {
+        use std::hash::Hasher as _;
+        let mut h = FastU32Hasher::default();
+        h.write_u32(1);
+        h.write_u32(2);
+    }
+
+    #[test]
+    #[ignore = "manual release A/B benchmark (--release -- --ignored --nocapture --test-threads=1)"]
+    fn bench_alias_overlay_multi_lane_and_eviction_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn build_vmm_pool(
+            num_pages: u32,
+            num_snaps: u32,
+            pages_per_snap: u32,
+            blocked_pages: u32,
+            published_ckpts: u32,
+        ) -> RequestScheduler {
+            let mut s = super::super::tests::scheduler(1, num_pages, num_snaps);
+            let ranges: Vec<std::ops::Range<u32>> = (0..num_snaps)
+                .map(|i| (i * pages_per_snap)..((i + 1) * pages_per_snap).min(num_pages))
+                .collect();
+            s.share_snapshot_pages(&ranges).unwrap();
+            let pt = s.capabilities.page_tokens;
+            for i in 0..published_ckpts {
+                let snap = SnapshotId(i);
+                s.reserve_snapshot_id(snap);
+                let tail = s.free_pages.pop_last().unwrap();
+                let mut h = PrefixHistory::new([9; 32]);
+                let mut tokens = vec![11u32; pt];
+                tokens[0] = 100 + i;
+                h.append(&tokens, &[]).unwrap();
+                publish_at(
+                    &mut s,
+                    &h,
+                    None,
+                    pt as u64,
+                    vec![tail],
+                    snap,
+                    crate::cache::RetentionRole::Endpoint,
+                    u64::from(i) + 1,
+                );
+            }
+            for page in (published_ckpts * pages_per_snap)
+                ..(published_ckpts * pages_per_snap + blocked_pages).min(num_pages)
+            {
+                s.free_pages.remove(&PageId(page));
+            }
+            s
+        }
+
+        let rank = crate::cache::RetentionRank {
+            use_epoch: 100_000,
+            role: crate::cache::RetentionRole::Endpoint,
+            consumed_tokens: 8_192,
+        };
+
+        // 1. Live C1024 (92,387 pages, 2,797 snaps) & C2048 (111,250 pages, 3,371 snaps)
+        //    multi-lane SnapshotQuotePool steady-state waves (`quote_snapshots_preserving_with_budget(1, 2)` + `apply_quote`).
+        for (label, num_pages, num_snaps, lanes, iters) in [
+            (
+                "c1024_wave_64lanes_p12",
+                92_387u32,
+                2_797u32,
+                64usize,
+                60usize,
+            ),
+            ("c1024_wave_128lanes_p12", 92_387, 2_797, 128, 40),
+            ("c2048_wave_128lanes_p12", 111_250, 3_371, 128, 40),
+        ] {
+            let s = build_vmm_pool(num_pages, num_snaps, 33, 25_000, 128);
+            let _scope = s.checkpoint_planning_scope();
+            // Warm up ReadonlySnapshotIndex inside PlanningScope so we measure quoting, not index build.
+            let _ = s.snapshot_quote_pool();
+            let mut sink = 0u64;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let mut pool = s.snapshot_quote_pool();
+                for _ in 0..lanes {
+                    let q = pool
+                        .quote_snapshots_preserving_with_budget(1, 2, 0, rank, Some(8_192))
+                        .unwrap();
+                    sink = sink.wrapping_add(u64::from(q.snapshots[0].0));
+                    pool.apply_quote(&q);
+                }
+            }
+            let us_per_wave = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!(
+                "BENCH_ALIAS_OVERLAY {label}: {us_per_wave:.2} us/wave (iters={iters} sink={})",
+                black_box(sink)
+            );
+        }
+
+        // 2. Tight-KV C1024 multi-victim eviction quoting (`simulate_quote_overlay` with dirty
+        //    `release_page` + `release_snapshot` across 32 lanes).
+        {
+            let s = build_vmm_pool(92_387, 2_797, 33, 60_000, 256);
+            let keep = s.free_pages.len().saturating_sub(20);
+            let _scope = s.checkpoint_planning_scope();
+            let _ = s.snapshot_quote_pool();
+            let iters = 30usize;
+            let mut sink = 0u64;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let mut pool = s.snapshot_quote_pool();
+                for _ in 0..32 {
+                    let q = pool
+                        .quote_snapshots_preserving_with_budget(1, 2, keep, rank, None)
+                        .unwrap();
+                    sink = sink.wrapping_add(q.victims.len() as u64 + u64::from(q.snapshots[0].0));
+                    pool.apply_quote(&q);
+                }
+            }
+            let us_per_wave = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!(
+                "BENCH_ALIAS_OVERLAY c1024_evict_32lanes_dirty: {us_per_wave:.2} us/wave (iters={iters} sink={})",
+                black_box(sink)
+            );
+        }
+
+        // 3. Disjoint `select_snapshots(None, 0, count)` with 32 reserved + 16 dirty released rows.
+        {
+            let s = build_vmm_pool(92_387, 2_797, 33, 25_000, 128);
+            let index = ReadonlySnapshotIndex::build(
+                s.free_backing(),
+                &s.page_snapshot_refs,
+                &s.snapshot_pages,
+                &s.snapshot_alias_index,
+                &s.free_snapshots,
+            );
+            let mut overlay = AliasOverlay::new(
+                index,
+                &s.snapshot_alias_index,
+                &s.snapshot_pages,
+                &s.free_snapshots,
+                s.free_pages.len(),
+            );
+            let mut picked = Vec::new();
+            for _ in 0..32 {
+                let q = overlay.select_snapshots(None, 0, 1).unwrap();
+                overlay.reserve_snapshot(q[0]);
+                picked.push(q[0]);
+            }
+            for i in 0..16u32 {
+                overlay.release_snapshot(SnapshotId(i));
+            }
+            for &id in &picked[..8] {
+                overlay.release_snapshot(id);
+            }
+            // Verify parity before timing.
+            for count in [1usize, 2, 3] {
+                assert_eq!(
+                    overlay.select_snapshots(None, 0, count),
+                    oracle_select_snapshots_full_scan(&overlay, None, 0, count),
+                    "parity count={count}"
+                );
+            }
+            let iters = 5_000usize;
+            for count in [1usize, 2, 3] {
+                let mut sink = 0u64;
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let res = overlay.select_snapshots(None, 0, count).unwrap();
+                    sink = sink.wrapping_add(u64::from(res[0].0));
+                }
+                let ns_opt = t0.elapsed().as_secs_f64() * 1e9 / iters as f64;
+                let mut sink_ref = 0u64;
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    let res = oracle_select_snapshots_full_scan(&overlay, None, 0, count).unwrap();
+                    sink_ref = sink_ref.wrapping_add(u64::from(res[0].0));
+                }
+                let ns_ref = t1.elapsed().as_secs_f64() * 1e9 / iters as f64;
+                assert_eq!(sink, sink_ref);
+                eprintln!(
+                    "BENCH_ALIAS_OVERLAY c1024_select_dirty_k{count}: oracle={ns_ref:.1}ns opt={ns_opt:.1}ns speedup={:.2}x (sink={})",
+                    ns_ref / ns_opt.max(0.1),
+                    black_box(sink)
+                );
+            }
+        }
     }
 }
