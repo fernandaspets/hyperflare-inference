@@ -14,7 +14,9 @@ use super::{
 use crate::{AdmissionError, Error, Result, model::contract::ToolParserKind};
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 pub(crate) struct StrictToolSpec<'a> {
     pub name: String,
@@ -59,18 +61,194 @@ pub(crate) fn validate_strict_tool_schema(
     validate_strict_tool_schema_with_raw(compiler, tool_name, schema, None)
 }
 
+#[derive(Clone, Copy, Default)]
+struct SchemaScanFlags {
+    has_numeric_bounds: bool,
+    has_refs: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TypeSet(u8);
+
+impl TypeSet {
+    const OBJECT: u8 = 1 << 0;
+    const ARRAY: u8 = 1 << 1;
+    const STRING: u8 = 1 << 2;
+    const INTEGER: u8 = 1 << 3;
+    const NUMBER: u8 = 1 << 4;
+    const BOOLEAN: u8 = 1 << 5;
+    const NULL: u8 = 1 << 6;
+
+    #[inline]
+    fn from_name(name: &str) -> Option<u8> {
+        match name {
+            "object" => Some(Self::OBJECT),
+            "array" => Some(Self::ARRAY),
+            "string" => Some(Self::STRING),
+            "integer" => Some(Self::INTEGER),
+            "number" => Some(Self::NUMBER),
+            "boolean" => Some(Self::BOOLEAN),
+            "null" => Some(Self::NULL),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    fn insert(&mut self, bit: u8) -> bool {
+        let existed = (self.0 & bit) != 0;
+        self.0 |= bit;
+        !existed
+    }
+
+    #[inline]
+    fn matches_value(self, v: &Value) -> bool {
+        match v {
+            Value::Object(_) => self.has(Self::OBJECT),
+            Value::Array(_) => self.has(Self::ARRAY),
+            Value::String(_) => self.has(Self::STRING),
+            Value::Bool(_) => self.has(Self::BOOLEAN),
+            Value::Null => self.has(Self::NULL),
+            Value::Number(n) => {
+                self.has(Self::NUMBER)
+                    || (self.has(Self::INTEGER)
+                        && (n.is_i64()
+                            || n.is_u64()
+                            || n.as_f64()
+                                .is_some_and(|x| x.is_finite() && x.fract() == 0.0)))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PathSeg<'a> {
+    Root,
+    RefTarget(&'a str),
+    Def(&'a str, &'a str),
+    Prop(&'a str),
+    Items,
+    PrefixItem(usize),
+    AnyOf(usize),
+}
+
+#[derive(Clone, Copy)]
+struct PathFrame<'a, 'b> {
+    parent: Option<&'b PathFrame<'a, 'b>>,
+    seg: PathSeg<'a>,
+}
+
+impl<'a, 'b> std::fmt::Display for PathFrame<'a, 'b> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(parent) = self.parent {
+            parent.fmt(f)?;
+        }
+        match self.seg {
+            PathSeg::Root => f.write_str("$"),
+            PathSeg::RefTarget(target) => f.write_str(target),
+            PathSeg::Def(section, name) => write!(f, "$/{section}/{name}"),
+            PathSeg::Prop(name) => write!(f, "/properties/{name}"),
+            PathSeg::Items => f.write_str("/items"),
+            PathSeg::PrefixItem(i) => write!(f, "/prefixItems/{i}"),
+            PathSeg::AnyOf(i) => write!(f, "/anyOf/{i}"),
+        }
+    }
+}
+
+struct ValidationScratch<'a> {
+    nodes: usize,
+    unguarded: Vec<Cow<'a, str>>,
+    validated_refs: HashSet<Cow<'a, str>>,
+    seen_patterns: HashSet<&'a str>,
+    req_seen: HashSet<&'a str>,
+}
+
+impl<'a> ValidationScratch<'a> {
+    fn new() -> Self {
+        Self {
+            nodes: 0,
+            unguarded: Vec::new(),
+            validated_refs: HashSet::new(),
+            seen_patterns: HashSet::new(),
+            req_seen: HashSet::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct NodeKeywords<'a> {
+    ref_val: Option<&'a Value>,
+    any_of: Option<&'a Value>,
+    r#type: Option<&'a Value>,
+    const_val: Option<&'a Value>,
+    enum_val: Option<&'a Value>,
+    additional_properties: Option<&'a Value>,
+    properties: Option<&'a Value>,
+    required: Option<&'a Value>,
+    items: Option<&'a Value>,
+    prefix_items: Option<&'a Value>,
+    min_items: Option<&'a Value>,
+    max_items: Option<&'a Value>,
+    minimum: Option<&'a Value>,
+    maximum: Option<&'a Value>,
+    exclusive_minimum: Option<&'a Value>,
+    exclusive_maximum: Option<&'a Value>,
+    multiple_of: Option<&'a Value>,
+    min_length: Option<&'a Value>,
+    max_length: Option<&'a Value>,
+    pattern: Option<&'a Value>,
+    has_defs: bool,
+    has_any_numeric_bound: bool,
+}
+
+#[inline]
+fn has_disallowed_prop_delim(prop_name: &str) -> bool {
+    if prop_name.is_ascii() {
+        prop_name
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b'<' | b'>' | b' ' | 0x09..=0x0d))
+    } else {
+        prop_name.contains(['<', '>']) || prop_name.chars().any(char::is_whitespace)
+    }
+}
+
 pub(crate) fn validate_strict_tool_schema_with_raw(
     compiler: &GrammarCompiler,
     tool_name: &str,
     schema: &Value,
     raw_schema: Option<&str>,
 ) -> Result<TextGrammar> {
+    validate_strict_schema_tree(compiler, tool_name, schema, raw_schema)?;
+    compiler.compile_json_schema_text(schema)
+}
+
+fn validate_strict_schema_tree(
+    compiler: &GrammarCompiler,
+    tool_name: &str,
+    schema: &Value,
+    raw_schema: Option<&str>,
+) -> Result<()> {
     if !valid_wire_ident(tool_name) {
         return Err(grammar_err(format!(
             "strict tool {tool_name:?} name contains characters unsupported by tool wire framing"
         )));
     }
-    if schema.to_string().len() > MAX_GRAMMAR_BYTES {
+    let mut scan = SchemaScanFlags::default();
+    let mut size_budget = ExpansionBudget(MAX_GRAMMAR_BYTES);
+    if size_budget
+        .charge_json_value(schema, Some(&mut scan))
+        .is_err()
+    {
         return Err(grammar_err(format!(
             "strict tool {tool_name:?} JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"
         )));
@@ -80,7 +258,7 @@ pub(crate) fn validate_strict_tool_schema_with_raw(
             "strict tool {tool_name:?} parameters schema $ must be a JSON object"
         ))
     })?;
-    if root.get("type") != Some(&Value::String("object".into())) {
+    if root.get("type").and_then(Value::as_str) != Some("object") {
         return Err(grammar_err(format!(
             "strict tool {tool_name:?} parameters schema $ must declare \"type\": \"object\""
         )));
@@ -93,21 +271,43 @@ pub(crate) fn validate_strict_tool_schema_with_raw(
         }
     }
 
-    let mut nodes = 0usize;
-    let mut seen_patterns = HashSet::new();
-    let mut validated_refs = HashSet::new();
-    validated_refs.insert("#".to_owned());
+    let raw_tree = match raw_schema {
+        Some(raw) if scan.has_numeric_bounds => Some(RawJson::parse(raw).ok_or_else(|| {
+            grammar_err(format!(
+                "strict tool {tool_name:?} parameters schema $ failed raw JSON scan"
+            ))
+        })?),
+        Some(raw) => {
+            // Without numeric bounds (`minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`),
+            // exact decimal token lookup is never needed; still run an exact zero-allocation
+            // structural scan matching `RawJson::parse` so malformed or non-object raw JSON
+            // fails closed identically without materializing a HashMap tree.
+            match validate_raw_json_root(raw) {
+                RawRootCheck::Object => None,
+                RawRootCheck::NonObject => {
+                    return Err(grammar_err(format!(
+                        "strict tool {tool_name:?} schema $ must be a JSON object in raw JSON"
+                    )));
+                }
+                RawRootCheck::Invalid => {
+                    return Err(grammar_err(format!(
+                        "strict tool {tool_name:?} parameters schema $ failed raw JSON scan"
+                    )));
+                }
+            }
+        }
+        None => None,
+    };
 
-    let raw_tree = raw_schema
-        .map(|raw| {
-            RawJson::parse(raw).ok_or_else(|| {
-                grammar_err(format!(
-                    "strict tool {tool_name:?} parameters schema $ failed raw JSON scan"
-                ))
-            })
-        })
-        .transpose()?;
+    let mut scratch = ValidationScratch::new();
+    if scan.has_refs {
+        scratch.validated_refs.insert(Cow::Borrowed("#"));
+    }
 
+    let root_path = PathFrame {
+        parent: None,
+        seg: PathSeg::Root,
+    };
     validate_strict_node(
         compiler,
         tool_name,
@@ -115,12 +315,10 @@ pub(crate) fn validate_strict_tool_schema_with_raw(
         schema,
         raw_tree.as_ref(),
         raw_tree.as_ref(),
-        "$",
+        &root_path,
         0,
-        &mut nodes,
-        &mut HashSet::new(),
-        &mut validated_refs,
-        &mut seen_patterns,
+        0,
+        &mut scratch,
     )?;
 
     for defs_key in ["$defs", "definitions"] {
@@ -157,68 +355,51 @@ pub(crate) fn validate_strict_tool_schema_with_raw(
                 })?;
                 let raw_def = raw_defs
                     .map(|defs| {
-                        defs.get(def_name).ok_or_else(|| {
+                        defs.get(def_name.as_str()).ok_or_else(|| {
                             grammar_err(format!(
                                 "strict tool {tool_name:?} schema $/{defs_key}/{def_name} missing in raw JSON"
                             ))
                         })
                     })
                     .transpose()?;
-                let escaped = def_name.replace('~', "~0").replace('/', "~1");
-                let canonical = format!("#/{defs_key}/{escaped}");
-                let mut unguarded = HashSet::new();
-                unguarded.insert(canonical.clone());
-                validated_refs.insert(canonical);
-                validate_strict_node(
+                let unguarded_base = scratch.unguarded.len();
+                if scan.has_refs {
+                    let canonical = if def_name.contains(['~', '/']) {
+                        let escaped = def_name.replace('~', "~0").replace('/', "~1");
+                        format!("#/{defs_key}/{escaped}")
+                    } else {
+                        format!("#/{defs_key}/{def_name}")
+                    };
+                    scratch.unguarded.push(Cow::Owned(canonical.clone()));
+                    scratch.validated_refs.insert(Cow::Owned(canonical));
+                }
+                let def_path = PathFrame {
+                    parent: None,
+                    seg: PathSeg::Def(defs_key, def_name.as_str()),
+                };
+                let res = validate_strict_node(
                     compiler,
                     tool_name,
                     def_obj,
                     schema,
                     raw_tree.as_ref(),
                     raw_def,
-                    &format!("$/{defs_key}/{def_name}"),
+                    &def_path,
                     1,
-                    &mut nodes,
-                    &mut unguarded,
-                    &mut validated_refs,
-                    &mut seen_patterns,
-                )?;
+                    unguarded_base,
+                    &mut scratch,
+                );
+                scratch.unguarded.truncate(unguarded_base);
+                res?;
             }
         }
     }
 
-    check_unguarded_ref_cycles(tool_name, schema)?;
-    compiler.compile_json_schema_text(schema)
+    if scan.has_refs {
+        check_unguarded_ref_cycles(tool_name, schema)?;
+    }
+    Ok(())
 }
-
-const SUPPORTED_KEYS: &[&str] = &[
-    "type",
-    "properties",
-    "required",
-    "additionalProperties",
-    "items",
-    "prefixItems",
-    "minItems",
-    "maxItems",
-    "enum",
-    "const",
-    "anyOf",
-    "$ref",
-    "$defs",
-    "definitions",
-    "description",
-    "title",
-    "default",
-    "$schema",
-    "minimum",
-    "maximum",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
-    "multipleOf",
-    "minLength",
-    "maxLength",
-    "pattern",
-];
 
 fn unsupported_strict_literal(value: &Value) -> bool {
     const LIMIT: u64 = 1 << 53;
@@ -239,40 +420,75 @@ fn unsupported_strict_literal(value: &Value) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn validate_strict_node(
+fn validate_strict_node<'a>(
     compiler: &GrammarCompiler,
     tool_name: &str,
-    obj: &Map<String, Value>,
-    root_schema: &Value,
+    obj: &'a Map<String, Value>,
+    root_schema: &'a Value,
     raw_root: Option<&RawJson<'_>>,
     raw_node: Option<&RawJson<'_>>,
-    path: &str,
+    path: &PathFrame<'_, '_>,
     depth: usize,
-    nodes: &mut usize,
-    unguarded_refs: &mut HashSet<String>,
-    validated_refs: &mut HashSet<String>,
-    seen_patterns: &mut HashSet<String>,
+    unguarded_base: usize,
+    scratch: &mut ValidationScratch<'a>,
 ) -> Result<()> {
-    *nodes += 1;
-    if depth > MAX_SCHEMA_DEPTH || *nodes > MAX_SCHEMA_NODES {
+    scratch.nodes += 1;
+    if depth > MAX_SCHEMA_DEPTH || scratch.nodes > MAX_SCHEMA_NODES {
         return Err(grammar_err(format!(
             "strict tool {tool_name:?} schema exceeds depth or node limits at {path}"
         )));
     }
-    for key in obj.keys() {
-        if !SUPPORTED_KEYS.contains(&key.as_str()) {
-            return Err(grammar_err(format!(
-                "strict tool {tool_name:?} schema uses unsupported keyword {key:?} at {path}"
-            )));
+    let mut kw = NodeKeywords::default();
+    for (key, value) in obj {
+        match key.as_str() {
+            "type" => kw.r#type = Some(value),
+            "properties" => kw.properties = Some(value),
+            "required" => kw.required = Some(value),
+            "additionalProperties" => kw.additional_properties = Some(value),
+            "items" => kw.items = Some(value),
+            "prefixItems" => kw.prefix_items = Some(value),
+            "minItems" => kw.min_items = Some(value),
+            "maxItems" => kw.max_items = Some(value),
+            "enum" => kw.enum_val = Some(value),
+            "const" => kw.const_val = Some(value),
+            "anyOf" => kw.any_of = Some(value),
+            "$ref" => kw.ref_val = Some(value),
+            "$defs" | "definitions" => kw.has_defs = true,
+            "description" | "title" | "default" | "$schema" => {}
+            "minimum" => {
+                kw.minimum = Some(value);
+                kw.has_any_numeric_bound = true;
+            }
+            "maximum" => {
+                kw.maximum = Some(value);
+                kw.has_any_numeric_bound = true;
+            }
+            "exclusiveMinimum" => {
+                kw.exclusive_minimum = Some(value);
+                kw.has_any_numeric_bound = true;
+            }
+            "exclusiveMaximum" => {
+                kw.exclusive_maximum = Some(value);
+                kw.has_any_numeric_bound = true;
+            }
+            "multipleOf" => kw.multiple_of = Some(value),
+            "minLength" => kw.min_length = Some(value),
+            "maxLength" => kw.max_length = Some(value),
+            "pattern" => kw.pattern = Some(value),
+            _ => {
+                return Err(grammar_err(format!(
+                    "strict tool {tool_name:?} schema uses unsupported keyword {key:?} at {path}"
+                )));
+            }
         }
     }
-    if depth > 0 && (obj.contains_key("$defs") || obj.contains_key("definitions")) {
+    if depth > 0 && kw.has_defs {
         return Err(grammar_err(format!(
             "strict tool {tool_name:?} schema {path} may only declare $defs/definitions at the root"
         )));
     }
 
-    if let Some(ref_val) = obj.get("$ref") {
+    if let Some(ref_val) = kw.ref_val {
         let target = ref_val.as_str().ok_or_else(|| {
             grammar_err(format!(
                 "strict tool {tool_name:?} schema {path}/$ref must be a string"
@@ -295,12 +511,16 @@ fn validate_strict_node(
                 "strict tool {tool_name:?} schema {path}/$ref target {target:?} must be an object"
             ))
         })?;
-        if !unguarded_refs.insert(target.to_owned()) {
+        if scratch.unguarded[unguarded_base..]
+            .iter()
+            .any(|seen| seen.as_ref() == target)
+        {
             return Err(grammar_err(format!(
                 "strict tool {tool_name:?} schema contains cyclic unguarded $ref {target:?} at {path}"
             )));
         }
-        if validated_refs.insert(target.to_owned()) {
+        scratch.unguarded.push(Cow::Borrowed(target));
+        let res = if scratch.validated_refs.insert(Cow::Borrowed(target)) {
             let raw_target = raw_root
                 .map(|root_raw| {
                     resolve_raw_ref(root_raw, target).ok_or_else(|| {
@@ -310,6 +530,10 @@ fn validate_strict_node(
                     })
                 })
                 .transpose()?;
+            let ref_path = PathFrame {
+                parent: None,
+                seg: PathSeg::RefTarget(target),
+            };
             validate_strict_node(
                 compiler,
                 tool_name,
@@ -317,19 +541,19 @@ fn validate_strict_node(
                 root_schema,
                 raw_root,
                 raw_target,
-                target,
+                &ref_path,
                 depth + 1,
-                nodes,
-                unguarded_refs,
-                validated_refs,
-                seen_patterns,
-            )?;
-        }
-        unguarded_refs.remove(target);
-        return Ok(());
+                unguarded_base,
+                scratch,
+            )
+        } else {
+            Ok(())
+        };
+        scratch.unguarded.pop();
+        return res;
     }
 
-    if let Some(any_of) = obj.get("anyOf") {
+    if let Some(any_of) = kw.any_of {
         let branches = any_of.as_array().filter(|b| !b.is_empty()).ok_or_else(|| {
             grammar_err(format!(
                 "strict tool {tool_name:?} schema {path}/anyOf must be a nonempty array"
@@ -372,6 +596,10 @@ fn validate_strict_node(
                     })
                 })
                 .transpose()?;
+            let branch_path = PathFrame {
+                parent: Some(path),
+                seg: PathSeg::AnyOf(i),
+            };
             validate_strict_node(
                 compiler,
                 tool_name,
@@ -379,19 +607,17 @@ fn validate_strict_node(
                 root_schema,
                 raw_root,
                 raw_branch,
-                &format!("{path}/anyOf/{i}"),
+                &branch_path,
                 depth + 1,
-                nodes,
-                unguarded_refs,
-                validated_refs,
-                seen_patterns,
+                unguarded_base,
+                scratch,
             )?;
         }
         return Ok(());
     }
 
-    if obj.contains_key("enum") || obj.contains_key("const") {
-        let literal = if obj.contains_key("const") {
+    if kw.enum_val.is_some() || kw.const_val.is_some() {
+        let literal = if kw.const_val.is_some() {
             "const"
         } else {
             "enum"
@@ -404,25 +630,25 @@ fn validate_strict_node(
                 "strict tool {tool_name:?} schema {path} cannot combine {literal} with {key}"
             )));
         }
-        let kinds = declared_types(tool_name, obj, path)?;
+        let kinds = declared_types_val(tool_name, kw.r#type, path)?;
         if !kinds.is_empty()
-            && obj
-                .get("const")
+            && kw
+                .const_val
                 .into_iter()
                 .chain(
-                    obj.get("enum")
+                    kw.enum_val
                         .and_then(Value::as_array)
                         .into_iter()
                         .flatten(),
                 )
-                .any(|v| !kinds.iter().any(|kind| value_matches_kind(v, kind)))
+                .any(|v| !kinds.matches_value(v))
         {
             return Err(grammar_err(format!(
                 "strict tool {tool_name:?} schema {path} contains a literal outside its declared type"
             )));
         }
     }
-    if let Some(c) = obj.get("const") {
+    if let Some(c) = kw.const_val {
         if c.is_object() || c.is_array() {
             return Err(grammar_err(format!(
                 "strict tool {tool_name:?} schema {path}/const must be a JSON scalar"
@@ -436,7 +662,7 @@ fn validate_strict_node(
         return Ok(());
     }
 
-    if let Some(en) = obj.get("enum") {
+    if let Some(en) = kw.enum_val {
         let vals = en.as_array().filter(|a| !a.is_empty()).ok_or_else(|| {
             grammar_err(format!(
                 "strict tool {tool_name:?} schema {path}/enum must be a nonempty array"
@@ -457,7 +683,7 @@ fn validate_strict_node(
         return Ok(());
     }
 
-    let kinds = declared_types(tool_name, obj, path)?;
+    let kinds = declared_types_val(tool_name, kw.r#type, path)?;
     if kinds.is_empty() {
         return Err(grammar_err(format!(
             "strict tool {tool_name:?} schema {path} must specify type, anyOf, enum, const, or $ref"
@@ -473,58 +699,88 @@ fn validate_strict_node(
         })
         .transpose()?;
 
-    if kinds.contains(&"object") {
-        if obj.get("additionalProperties") != Some(&Value::Bool(false)) {
+    if kinds.has(TypeSet::OBJECT) {
+        if kw.additional_properties != Some(&Value::Bool(false)) {
             return Err(grammar_err(format!(
                 "strict tool {tool_name:?} object schema at {path} must set \"additionalProperties\": false"
             )));
         }
-        let empty_props = Map::new();
-        let props = match obj.get("properties") {
-            Some(v) => v.as_object().ok_or_else(|| {
+        let props = match kw.properties {
+            Some(v) => Some(v.as_object().ok_or_else(|| {
                 grammar_err(format!(
                     "strict tool {tool_name:?} schema {path}/properties must be an object"
                 ))
-            })?,
-            None => &empty_props,
+            })?),
+            None => None,
         };
-        let req_list = match obj.get("required") {
+        let props_len = props.map_or(0, Map::len);
+        let req_list: &[Value] = match kw.required {
             Some(v) => v.as_array().ok_or_else(|| {
                 grammar_err(format!(
                     "strict tool {tool_name:?} schema {path}/required must be an array"
                 ))
             })?,
-            None if props.is_empty() => &Vec::new(),
+            None if props_len == 0 => &[],
             None => {
                 return Err(grammar_err(format!(
                     "strict tool {tool_name:?} object schema at {path} must list all properties in \"required\""
                 )));
             }
         };
-        let mut req_seen = HashSet::with_capacity(req_list.len());
-        for entry in req_list {
-            let name = entry.as_str().ok_or_else(|| {
-                grammar_err(format!(
-                    "strict tool {tool_name:?} schema {path}/required entries must be strings"
-                ))
-            })?;
-            if !req_seen.insert(name) {
+        if req_list.len() <= 8 {
+            let mut seen_small = [""; 8];
+            let mut seen_len = 0usize;
+            for entry in req_list {
+                let name = entry.as_str().ok_or_else(|| {
+                    grammar_err(format!(
+                        "strict tool {tool_name:?} schema {path}/required entries must be strings"
+                    ))
+                })?;
+                if seen_small[..seen_len].contains(&name) {
+                    return Err(grammar_err(format!(
+                        "strict tool {tool_name:?} schema {path}/required duplicates {name:?}"
+                    )));
+                }
+                if !props.is_some_and(|p| p.contains_key(name)) {
+                    return Err(grammar_err(format!(
+                        "strict tool {tool_name:?} schema {path}/required references undeclared property {name:?}"
+                    )));
+                }
+                seen_small[seen_len] = name;
+                seen_len += 1;
+            }
+            if seen_len != props_len {
                 return Err(grammar_err(format!(
-                    "strict tool {tool_name:?} schema {path}/required duplicates {name:?}"
+                    "strict tool {tool_name:?} strict object schema at {path} must require every declared property"
                 )));
             }
-            if !props.contains_key(name) {
+        } else {
+            scratch.req_seen.clear();
+            scratch.req_seen.reserve(req_list.len());
+            for entry in req_list {
+                let name = entry.as_str().ok_or_else(|| {
+                    grammar_err(format!(
+                        "strict tool {tool_name:?} schema {path}/required entries must be strings"
+                    ))
+                })?;
+                if !scratch.req_seen.insert(name) {
+                    return Err(grammar_err(format!(
+                        "strict tool {tool_name:?} schema {path}/required duplicates {name:?}"
+                    )));
+                }
+                if !props.is_some_and(|p| p.contains_key(name)) {
+                    return Err(grammar_err(format!(
+                        "strict tool {tool_name:?} schema {path}/required references undeclared property {name:?}"
+                    )));
+                }
+            }
+            if scratch.req_seen.len() != props_len {
                 return Err(grammar_err(format!(
-                    "strict tool {tool_name:?} schema {path}/required references undeclared property {name:?}"
+                    "strict tool {tool_name:?} strict object schema at {path} must require every declared property"
                 )));
             }
         }
-        if req_seen.len() != props.len() {
-            return Err(grammar_err(format!(
-                "strict tool {tool_name:?} strict object schema at {path} must require every declared property"
-            )));
-        }
-        let raw_props = if props.is_empty() {
+        let raw_props = if props_len == 0 {
             None
         } else {
             raw_fields
@@ -540,60 +796,64 @@ fn validate_strict_node(
                 })
                 .transpose()?
         };
-        for (prop_name, prop_schema) in props {
-            if prop_name.contains(['<', '>']) || prop_name.chars().any(char::is_whitespace) {
-                return Err(grammar_err(format!(
-                    "strict tool {tool_name:?} property {prop_name:?} at {path} contains a delimiter that function-tag syntax cannot carry"
-                )));
-            }
-            if depth == 0 && !valid_wire_ident(prop_name) {
-                return Err(grammar_err(format!(
-                    "strict tool {tool_name:?} top-level property {prop_name:?} contains unsupported delimiter characters"
-                )));
-            }
-            let prop_obj = prop_schema.as_object().ok_or_else(|| {
-                grammar_err(format!(
-                    "strict tool {tool_name:?} schema {path}/properties/{prop_name} must be an object"
-                ))
-            })?;
-            let raw_prop = raw_props
-                .map(|raw_map| {
-                    raw_map.get(prop_name).ok_or_else(|| {
-                        grammar_err(format!(
-                            "strict tool {tool_name:?} schema {path}/properties/{prop_name} missing in raw JSON"
-                        ))
+        let child_unguarded_base = scratch.unguarded.len();
+        if let Some(props) = props {
+            for (prop_name, prop_schema) in props {
+                if has_disallowed_prop_delim(prop_name) {
+                    return Err(grammar_err(format!(
+                        "strict tool {tool_name:?} property {prop_name:?} at {path} contains a delimiter that function-tag syntax cannot carry"
+                    )));
+                }
+                if depth == 0 && !valid_wire_ident(prop_name) {
+                    return Err(grammar_err(format!(
+                        "strict tool {tool_name:?} top-level property {prop_name:?} contains unsupported delimiter characters"
+                    )));
+                }
+                let prop_obj = prop_schema.as_object().ok_or_else(|| {
+                    grammar_err(format!(
+                        "strict tool {tool_name:?} schema {path}/properties/{prop_name} must be an object"
+                    ))
+                })?;
+                let raw_prop = raw_props
+                    .map(|raw_map| {
+                        raw_map.get(prop_name.as_str()).ok_or_else(|| {
+                            grammar_err(format!(
+                                "strict tool {tool_name:?} schema {path}/properties/{prop_name} missing in raw JSON"
+                            ))
+                        })
                     })
-                })
-                .transpose()?;
-            // Entering an object property guards recursive references.
-            let mut child_unguarded = HashSet::new();
-            validate_strict_node(
-                compiler,
-                tool_name,
-                prop_obj,
-                root_schema,
-                raw_root,
-                raw_prop,
-                &format!("{path}/properties/{prop_name}"),
-                depth + 1,
-                nodes,
-                &mut child_unguarded,
-                validated_refs,
-                seen_patterns,
-            )?;
+                    .transpose()?;
+                // Entering an object property guards recursive references.
+                let prop_path = PathFrame {
+                    parent: Some(path),
+                    seg: PathSeg::Prop(prop_name.as_str()),
+                };
+                validate_strict_node(
+                    compiler,
+                    tool_name,
+                    prop_obj,
+                    root_schema,
+                    raw_root,
+                    raw_prop,
+                    &prop_path,
+                    depth + 1,
+                    child_unguarded_base,
+                    scratch,
+                )?;
+            }
         }
-    } else if obj.contains_key("properties")
-        || obj.contains_key("required")
-        || obj.contains_key("additionalProperties")
+    } else if kw.properties.is_some()
+        || kw.required.is_some()
+        || kw.additional_properties.is_some()
     {
         return Err(grammar_err(format!(
             "strict tool {tool_name:?} non-object schema at {path} cannot declare object keywords"
         )));
     }
 
-    if kinds.contains(&"array") {
-        let min_items = opt_u64(tool_name, obj, "minItems", path)?;
-        let max_items = opt_u64(tool_name, obj, "maxItems", path)?;
+    if kinds.has(TypeSet::ARRAY) {
+        let min_items = opt_u64_val(tool_name, kw.min_items, "minItems", path)?;
+        let max_items = opt_u64_val(tool_name, kw.max_items, "maxItems", path)?;
         if let (Some(mn), Some(mx)) = (min_items, max_items)
             && mn > mx
         {
@@ -601,7 +861,8 @@ fn validate_strict_node(
                 "strict tool {tool_name:?} schema {path} has minItems > maxItems"
             )));
         }
-        let has_prefix = if let Some(prefix_val) = obj.get("prefixItems") {
+        let child_unguarded_base = scratch.unguarded.len();
+        let prefix_len = if let Some(prefix_val) = kw.prefix_items {
             let arr = prefix_val
                 .as_array()
                 .filter(|a| !a.is_empty())
@@ -637,7 +898,10 @@ fn validate_strict_node(
                         })
                     })
                     .transpose()?;
-                let mut child_unguarded = HashSet::new();
+                let elem_path = PathFrame {
+                    parent: Some(path),
+                    seg: PathSeg::PrefixItem(i),
+                };
                 validate_strict_node(
                     compiler,
                     tool_name,
@@ -645,20 +909,18 @@ fn validate_strict_node(
                     root_schema,
                     raw_root,
                     raw_elem,
-                    &format!("{path}/prefixItems/{i}"),
+                    &elem_path,
                     depth + 1,
-                    nodes,
-                    &mut child_unguarded,
-                    validated_refs,
-                    seen_patterns,
+                    child_unguarded_base,
+                    scratch,
                 )?;
             }
-            true
+            Some(arr.len() as u64)
         } else {
-            false
+            None
         };
-        match obj.get("items") {
-            Some(Value::Bool(false)) if has_prefix => {}
+        match kw.items {
+            Some(Value::Bool(false)) if prefix_len.is_some() => {}
             Some(item_val) => {
                 let item_obj = item_val.as_object().ok_or_else(|| {
                     grammar_err(format!(
@@ -674,7 +936,10 @@ fn validate_strict_node(
                         })
                     })
                     .transpose()?;
-                let mut child_unguarded = HashSet::new();
+                let item_path = PathFrame {
+                    parent: Some(path),
+                    seg: PathSeg::Items,
+                };
                 validate_strict_node(
                     compiler,
                     tool_name,
@@ -682,18 +947,13 @@ fn validate_strict_node(
                     root_schema,
                     raw_root,
                     raw_item,
-                    &format!("{path}/items"),
+                    &item_path,
                     depth + 1,
-                    nodes,
-                    &mut child_unguarded,
-                    validated_refs,
-                    seen_patterns,
+                    child_unguarded_base,
+                    scratch,
                 )?;
             }
-            None if has_prefix
-                && max_items.is_some_and(|limit| {
-                    limit <= obj["prefixItems"].as_array().unwrap().len() as u64
-                }) => {}
+            None if prefix_len.is_some_and(|n| max_items.is_some_and(|limit| limit <= n)) => {}
             None => {
                 return Err(grammar_err(format!(
                     "strict tool {tool_name:?} array schema at {path} must constrain every element with items or a bounded tuple"
@@ -702,9 +962,9 @@ fn validate_strict_node(
         }
     }
 
-    if kinds.contains(&"string") {
-        let min_len = opt_u64(tool_name, obj, "minLength", path)?;
-        let max_len = opt_u64(tool_name, obj, "maxLength", path)?;
+    if kinds.has(TypeSet::STRING) {
+        let min_len = opt_u64_val(tool_name, kw.min_length, "minLength", path)?;
+        let max_len = opt_u64_val(tool_name, kw.max_length, "maxLength", path)?;
         if let (Some(mn), Some(mx)) = (min_len, max_len)
             && mn > mx
         {
@@ -712,22 +972,24 @@ fn validate_strict_node(
                 "strict tool {tool_name:?} schema {path} has minLength > maxLength"
             )));
         }
-        if let Some(pat_val) = obj.get("pattern") {
+        if let Some(pat_val) = kw.pattern {
             let pat = pat_val.as_str().filter(|p| !p.is_empty()).ok_or_else(|| {
                 grammar_err(format!(
                     "strict tool {tool_name:?} schema {path}/pattern must be a nonempty string"
                 ))
             })?;
-            if !seen_patterns.contains(pat) {
+            if !scratch.seen_patterns.contains(pat) {
                 compiler.validate_regex_pattern(&unanchored_regex(pat))?;
-                seen_patterns.insert(pat.to_owned());
+                scratch.seen_patterns.insert(pat);
             }
         }
     }
 
-    if kinds.contains(&"integer") || kinds.contains(&"number") {
-        validate_exact_numeric_bounds(tool_name, path, &kinds, obj, raw_fields)?;
-        if let Some(v) = obj.get("multipleOf")
+    if kinds.has(TypeSet::INTEGER) || kinds.has(TypeSet::NUMBER) {
+        if kw.has_any_numeric_bound {
+            validate_exact_numeric_bounds(tool_name, path, kinds, &kw, raw_fields)?;
+        }
+        if let Some(v) = kw.multiple_of
             && v.as_f64().filter(|m| *m > 0.0).is_none()
         {
             return Err(grammar_err(format!(
@@ -904,8 +1166,174 @@ impl ExactDecimal {
     }
 }
 
+enum RawRootCheck {
+    Object,
+    NonObject,
+    Invalid,
+}
+
+#[inline]
+const fn swar_has_zero(word: u64) -> u64 {
+    word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080
+}
+
+#[inline]
+const fn swar_has_ctrl(word: u64) -> u64 {
+    word.wrapping_sub(0x2020_2020_2020_2020) & !word & 0x8080_8080_8080_8080
+}
+
+/// Zero-allocation structural validator with exact syntax parity against [`RawJson::parse`]:
+/// verifies the same object/array/key/value/trailing-whitespace grammar using a 64-level
+/// inline bitstack (spilling to a `Vec<bool>` only beyond depth 64) without building any
+/// `HashMap` or `Vec<RawJson>` tree.
+fn validate_raw_json_root(raw: &str) -> RawRootCheck {
+    let bytes = raw.as_bytes();
+    let mut pos = skip_json_ws(bytes, 0);
+    let Some(&first) = bytes.get(pos) else {
+        return RawRootCheck::Invalid;
+    };
+    let root_is_object = first == b'{';
+    // Inline bitstack for nesting depth <= 64: bit `d` is 1 for Object, 0 for Array.
+    let mut inline_kinds: u64 = 0;
+    let mut depth: usize = 0;
+    let mut overflow: Vec<bool> = Vec::new();
+
+    macro_rules! push_frame {
+        ($is_obj:expr) => {{
+            if depth < 64 {
+                if $is_obj {
+                    inline_kinds |= 1u64 << depth;
+                } else {
+                    inline_kinds &= !(1u64 << depth);
+                }
+            } else {
+                overflow.push($is_obj);
+            }
+            depth += 1;
+        }};
+    }
+
+    loop {
+        pos = skip_json_ws(bytes, pos);
+        let Some(&b) = bytes.get(pos) else {
+            return RawRootCheck::Invalid;
+        };
+        match b {
+            b'{' => {
+                pos = skip_json_ws(bytes, pos + 1);
+                if bytes.get(pos) == Some(&b'}') {
+                    pos += 1;
+                } else {
+                    let Some((key_end, has_escape)) = skip_json_string_checked(bytes, pos) else {
+                        return RawRootCheck::Invalid;
+                    };
+                    if has_escape && serde_json::from_str::<String>(&raw[pos..key_end]).is_err() {
+                        return RawRootCheck::Invalid;
+                    }
+                    pos = skip_json_ws(bytes, key_end);
+                    if bytes.get(pos) != Some(&b':') {
+                        return RawRootCheck::Invalid;
+                    }
+                    pos += 1;
+                    push_frame!(true);
+                    continue;
+                }
+            }
+            b'[' => {
+                pos = skip_json_ws(bytes, pos + 1);
+                if bytes.get(pos) == Some(&b']') {
+                    pos += 1;
+                } else {
+                    push_frame!(false);
+                    continue;
+                }
+            }
+            b'"' => {
+                let Some(next) = skip_json_string(bytes, pos) else {
+                    return RawRootCheck::Invalid;
+                };
+                pos = next;
+            }
+            _ => {
+                let Some(next) = skip_json_scalar(bytes, pos) else {
+                    return RawRootCheck::Invalid;
+                };
+                pos = next;
+            }
+        }
+
+        loop {
+            if depth == 0 {
+                return if skip_json_ws(bytes, pos) == bytes.len() {
+                    if root_is_object {
+                        RawRootCheck::Object
+                    } else {
+                        RawRootCheck::NonObject
+                    }
+                } else {
+                    RawRootCheck::Invalid
+                };
+            }
+            let top_is_object = if depth <= 64 {
+                ((inline_kinds >> (depth - 1)) & 1) != 0
+            } else {
+                *overflow.last().unwrap()
+            };
+            pos = skip_json_ws(bytes, pos);
+            let Some(&delim) = bytes.get(pos) else {
+                return RawRootCheck::Invalid;
+            };
+            if top_is_object {
+                match delim {
+                    b',' => {
+                        pos = skip_json_ws(bytes, pos + 1);
+                        let Some((key_end, has_escape)) = skip_json_string_checked(bytes, pos)
+                        else {
+                            return RawRootCheck::Invalid;
+                        };
+                        if has_escape
+                            && serde_json::from_str::<String>(&raw[pos..key_end]).is_err()
+                        {
+                            return RawRootCheck::Invalid;
+                        }
+                        pos = skip_json_ws(bytes, key_end);
+                        if bytes.get(pos) != Some(&b':') {
+                            return RawRootCheck::Invalid;
+                        }
+                        pos += 1;
+                        break;
+                    }
+                    b'}' => {
+                        pos += 1;
+                        if depth > 64 {
+                            overflow.pop();
+                        }
+                        depth -= 1;
+                    }
+                    _ => return RawRootCheck::Invalid,
+                }
+            } else {
+                match delim {
+                    b',' => {
+                        pos += 1;
+                        break;
+                    }
+                    b']' => {
+                        pos += 1;
+                        if depth > 64 {
+                            overflow.pop();
+                        }
+                        depth -= 1;
+                    }
+                    _ => return RawRootCheck::Invalid,
+                }
+            }
+        }
+    }
+}
+
 enum RawJson<'a> {
-    Object(HashMap<String, RawJson<'a>>),
+    Object(HashMap<Cow<'a, str>, RawJson<'a>>),
     Array(Vec<RawJson<'a>>),
     Number(&'a str),
     Other,
@@ -918,8 +1346,8 @@ impl<'a> RawJson<'a> {
     fn parse(raw: &'a str) -> Option<Self> {
         enum Frame<'a> {
             Object {
-                map: HashMap<String, RawJson<'a>>,
-                key: Option<String>,
+                map: HashMap<Cow<'a, str>, RawJson<'a>>,
+                key: Option<Cow<'a, str>>,
             },
             Array(Vec<RawJson<'a>>),
         }
@@ -937,8 +1365,8 @@ impl<'a> RawJson<'a> {
                         pos += 1;
                         RawJson::Object(HashMap::new())
                     } else {
-                        let key_end = skip_json_string(bytes, pos)?;
-                        let key: String = serde_json::from_str(&raw[pos..key_end]).ok()?;
+                        let (key_end, has_escape) = skip_json_string_checked(bytes, pos)?;
+                        let key = parse_json_key_cow(raw, pos, key_end, has_escape)?;
                         pos = skip_json_ws(bytes, key_end);
                         if bytes.get(pos) != Some(&b':') {
                             return None;
@@ -989,9 +1417,8 @@ impl<'a> RawJson<'a> {
                         match *bytes.get(pos)? {
                             b',' => {
                                 pos = skip_json_ws(bytes, pos + 1);
-                                let key_end = skip_json_string(bytes, pos)?;
-                                let next_key: String =
-                                    serde_json::from_str(&raw[pos..key_end]).ok()?;
+                                let (key_end, has_escape) = skip_json_string_checked(bytes, pos)?;
+                                let next_key = parse_json_key_cow(raw, pos, key_end, has_escape)?;
                                 pos = skip_json_ws(bytes, key_end);
                                 if bytes.get(pos) != Some(&b':') {
                                     return None;
@@ -1033,7 +1460,7 @@ impl<'a> RawJson<'a> {
         }
     }
 
-    fn as_object(&self) -> Option<&HashMap<String, RawJson<'a>>> {
+    fn as_object(&self) -> Option<&HashMap<Cow<'a, str>, RawJson<'a>>> {
         match self {
             RawJson::Object(map) => Some(map),
             _ => None,
@@ -1066,7 +1493,23 @@ fn skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.get(start) != Some(&b'"') {
         return None;
     }
+    const QUOTE_MASK: u64 = 0x2222_2222_2222_2222;
+    const SLASH_MASK: u64 = 0x5c5c_5c5c_5c5c_5c5c;
     let mut i = start + 1;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let hit = swar_has_zero(word ^ QUOTE_MASK) | swar_has_zero(word ^ SLASH_MASK);
+        if hit == 0 {
+            i += 8;
+            continue;
+        }
+        i += (hit.trailing_zeros() as usize) >> 3;
+        if bytes[i] == b'"' {
+            return Some(i + 1);
+        }
+        // Must be `b'\\'`.
+        i = i.checked_add(2)?;
+    }
     while let Some(&b) = bytes.get(i) {
         match b {
             b'"' => return Some(i + 1),
@@ -1075,6 +1518,66 @@ fn skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Like [`skip_json_string`], also rejecting raw control bytes `< 0x20` and reporting
+/// whether any backslash escape appeared so unescaped keys can be borrowed directly
+/// without running `serde_json::from_str::<String>`.
+fn skip_json_string_checked(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    const QUOTE_MASK: u64 = 0x2222_2222_2222_2222;
+    const SLASH_MASK: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+    let mut i = start + 1;
+    let mut has_escape = false;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let hit = swar_has_ctrl(word)
+            | swar_has_zero(word ^ QUOTE_MASK)
+            | swar_has_zero(word ^ SLASH_MASK);
+        if hit == 0 {
+            i += 8;
+            continue;
+        }
+        i += (hit.trailing_zeros() as usize) >> 3;
+        match bytes[i] {
+            b'"' => return Some((i + 1, has_escape)),
+            b'\\' => {
+                has_escape = true;
+                i = i.checked_add(2)?;
+            }
+            _ => return None, // raw control byte < 0x20
+        }
+    }
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'"' => return Some((i + 1, has_escape)),
+            b'\\' => {
+                has_escape = true;
+                i = i.checked_add(2)?;
+            }
+            0x00..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+#[inline]
+fn parse_json_key_cow<'a>(
+    raw: &'a str,
+    start: usize,
+    end: usize,
+    has_escape: bool,
+) -> Option<Cow<'a, str>> {
+    if !has_escape {
+        Some(Cow::Borrowed(&raw[start + 1..end - 1]))
+    } else {
+        serde_json::from_str::<String>(&raw[start..end])
+            .ok()
+            .map(Cow::Owned)
+    }
 }
 
 fn skip_json_scalar(bytes: &[u8], start: usize) -> Option<usize> {
@@ -1124,14 +1627,18 @@ pub(crate) fn raw_json_object_fields(raw: &str) -> Option<HashMap<String, &str>>
     if bytes.first() != Some(&b'{') {
         return None;
     }
-    let mut map = HashMap::new();
     let mut pos = skip_json_ws(bytes, 1);
     if bytes.get(pos) == Some(&b'}') {
-        return (skip_json_ws(bytes, pos + 1) == bytes.len()).then_some(map);
+        return (skip_json_ws(bytes, pos + 1) == bytes.len()).then(HashMap::new);
     }
+    let mut map = HashMap::with_capacity(6);
     loop {
-        let key_end = skip_json_string(bytes, pos)?;
-        let key: String = serde_json::from_str(&s[pos..key_end]).ok()?;
+        let (key_end, has_escape) = skip_json_string_checked(bytes, pos)?;
+        let key = if !has_escape {
+            s[pos + 1..key_end - 1].to_owned()
+        } else {
+            serde_json::from_str::<String>(&s[pos..key_end]).ok()?
+        };
         pos = skip_json_ws(bytes, key_end);
         if bytes.get(pos) != Some(&b':') {
             return None;
@@ -1180,14 +1687,14 @@ struct ParsedBound {
     f64_val: f64,
 }
 
-fn parse_numeric_bound(
+fn parse_numeric_bound<'a>(
     tool_name: &str,
-    path: &str,
+    path: &PathFrame<'_, '_>,
     kw: &str,
-    obj: &Map<String, Value>,
-    raw_fields: Option<&HashMap<String, RawJson<'_>>>,
+    val: Option<&Value>,
+    raw_fields: Option<&HashMap<Cow<'a, str>, RawJson<'a>>>,
 ) -> Result<Option<ParsedBound>> {
-    let Some(v) = obj.get(kw) else {
+    let Some(v) = val else {
         return Ok(None);
     };
     let Some(f64_val) = v.as_f64().filter(|x| x.is_finite()) else {
@@ -1248,17 +1755,29 @@ fn effective_f64_max(max: Option<f64>, excl_max: Option<f64>) -> (Option<f64>, b
     }
 }
 
-fn validate_exact_numeric_bounds(
+fn validate_exact_numeric_bounds<'a>(
     tool_name: &str,
-    path: &str,
-    kinds: &[&str],
-    obj: &Map<String, Value>,
-    raw_fields: Option<&HashMap<String, RawJson<'_>>>,
+    path: &PathFrame<'_, '_>,
+    kinds: TypeSet,
+    kw: &NodeKeywords<'_>,
+    raw_fields: Option<&HashMap<Cow<'a, str>, RawJson<'a>>>,
 ) -> Result<()> {
-    let min = parse_numeric_bound(tool_name, path, "minimum", obj, raw_fields)?;
-    let max = parse_numeric_bound(tool_name, path, "maximum", obj, raw_fields)?;
-    let excl_min = parse_numeric_bound(tool_name, path, "exclusiveMinimum", obj, raw_fields)?;
-    let excl_max = parse_numeric_bound(tool_name, path, "exclusiveMaximum", obj, raw_fields)?;
+    let min = parse_numeric_bound(tool_name, path, "minimum", kw.minimum, raw_fields)?;
+    let max = parse_numeric_bound(tool_name, path, "maximum", kw.maximum, raw_fields)?;
+    let excl_min = parse_numeric_bound(
+        tool_name,
+        path,
+        "exclusiveMinimum",
+        kw.exclusive_minimum,
+        raw_fields,
+    )?;
+    let excl_max = parse_numeric_bound(
+        tool_name,
+        path,
+        "exclusiveMaximum",
+        kw.exclusive_maximum,
+        raw_fields,
+    )?;
 
     if min.is_none() && max.is_none() && excl_min.is_none() && excl_max.is_none() {
         return Ok(());
@@ -1273,7 +1792,7 @@ fn validate_exact_numeric_bounds(
         excl_max.as_ref().map(|b| b.f64_val),
     );
 
-    if kinds.contains(&"integer") {
+    if kinds.has(TypeSet::INTEGER) {
         let min_incl = match &min {
             Some(b) => Some(b.decimal.ceil_i128().ok_or_else(|| {
                 grammar_err(format!(
@@ -1383,7 +1902,7 @@ fn validate_exact_numeric_bounds(
         }
     }
 
-    if kinds.contains(&"number") {
+    if kinds.has(TypeSet::NUMBER) {
         for (kw, bound) in [
             ("minimum", &min),
             ("maximum", &max),
@@ -1436,13 +1955,13 @@ fn validate_exact_numeric_bounds(
 
     Ok(())
 }
-fn opt_u64(
+fn opt_u64_val(
     tool_name: &str,
-    obj: &Map<String, Value>,
+    val: Option<&Value>,
     key: &str,
-    path: &str,
+    path: &PathFrame<'_, '_>,
 ) -> Result<Option<u64>> {
-    match obj.get(key) {
+    match val {
         None => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| {
             grammar_err(format!(
@@ -1452,45 +1971,56 @@ fn opt_u64(
     }
 }
 
-fn declared_types<'a>(
+fn declared_types_val(
     tool_name: &str,
-    obj: &'a Map<String, Value>,
-    path: &str,
-) -> Result<Vec<&'a str>> {
-    let Some(t) = obj.get("type") else {
-        return Ok(Vec::new());
+    type_val: Option<&Value>,
+    path: &PathFrame<'_, '_>,
+) -> Result<TypeSet> {
+    let Some(t) = type_val else {
+        return Ok(TypeSet::default());
     };
-    let mut out = Vec::new();
+    let mut out = TypeSet::default();
     match t {
-        Value::String(s) => out.push(s.as_str()),
+        Value::String(s) => {
+            let Some(bit) = TypeSet::from_name(s.as_str()) else {
+                return Err(grammar_err(format!(
+                    "strict tool {tool_name:?} schema {path}/type has unknown JSON type {s:?}"
+                )));
+            };
+            out.insert(bit);
+        }
         Value::Array(arr) if !arr.is_empty() => {
-            for item in arr {
+            let mut first_unknown: Option<&str> = None;
+            for (idx, item) in arr.iter().enumerate() {
                 let s = item.as_str().ok_or_else(|| {
                     grammar_err(format!(
                         "strict tool {tool_name:?} schema {path}/type entries must be strings"
                     ))
                 })?;
-                if out.contains(&s) {
-                    return Err(grammar_err(format!(
-                        "strict tool {tool_name:?} schema {path}/type contains duplicate {s:?}"
-                    )));
+                if let Some(bit) = TypeSet::from_name(s) {
+                    if !out.insert(bit) {
+                        return Err(grammar_err(format!(
+                            "strict tool {tool_name:?} schema {path}/type contains duplicate {s:?}"
+                        )));
+                    }
+                } else {
+                    if arr[..idx].iter().any(|prev| prev.as_str() == Some(s)) {
+                        return Err(grammar_err(format!(
+                            "strict tool {tool_name:?} schema {path}/type contains duplicate {s:?}"
+                        )));
+                    }
+                    first_unknown.get_or_insert(s);
                 }
-                out.push(s);
+            }
+            if let Some(unknown) = first_unknown {
+                return Err(grammar_err(format!(
+                    "strict tool {tool_name:?} schema {path}/type has unknown JSON type {unknown:?}"
+                )));
             }
         }
         _ => {
             return Err(grammar_err(format!(
                 "strict tool {tool_name:?} schema {path}/type must be a string or nonempty array"
-            )));
-        }
-    }
-    for &k in &out {
-        if !matches!(
-            k,
-            "object" | "array" | "string" | "integer" | "number" | "boolean" | "null"
-        ) {
-            return Err(grammar_err(format!(
-                "strict tool {tool_name:?} schema {path}/type has unknown JSON type {k:?}"
             )));
         }
     }
@@ -1621,9 +2151,11 @@ fn resolve_ref_value<'a>(root_val: &'a Value, target: &str) -> Option<&'a Value>
 fn resolve_raw_ref<'a>(raw_root: &'a RawJson<'a>, target: &str) -> Option<&'a RawJson<'a>> {
     match parse_local_ref(target)? {
         LocalRef::Root => Some(raw_root),
-        LocalRef::Def(defs_key, name) => {
-            raw_root.as_object()?.get(defs_key)?.as_object()?.get(&name)
-        }
+        LocalRef::Def(defs_key, name) => raw_root
+            .as_object()?
+            .get(defs_key)?
+            .as_object()?
+            .get(name.as_str()),
     }
 }
 
@@ -1678,24 +2210,6 @@ fn unanchored_regex(pat: &str) -> String {
     append(&pat[start..]);
     out.push(')');
     out
-}
-
-fn value_matches_kind(v: &Value, kind: &str) -> bool {
-    match kind {
-        "object" => v.is_object(),
-        "array" => v.is_array(),
-        "string" => v.is_string(),
-        "integer" => v.as_number().is_some_and(|n| {
-            n.is_i64()
-                || n.is_u64()
-                || n.as_f64()
-                    .is_some_and(|x| x.is_finite() && x.fract() == 0.0)
-        }),
-        "number" => v.is_number(),
-        "boolean" => v.is_boolean(),
-        "null" => v.is_null(),
-        _ => false,
-    }
 }
 
 fn collect_rebased_defs(root_schema: &Value) -> Map<String, Value> {
@@ -1815,7 +2329,58 @@ impl std::io::Write for ExpansionBudget {
     }
 }
 
+#[inline]
+fn json_escaped_string_len(s: &str) -> usize {
+    const QUOTE_MASK: u64 = 0x2222_2222_2222_2222;
+    const SLASH_MASK: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+    let bytes = s.as_bytes();
+    let mut len = 2 + bytes.len();
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let word = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let hit = swar_has_ctrl(word)
+            | swar_has_zero(word ^ QUOTE_MASK)
+            | swar_has_zero(word ^ SLASH_MASK);
+        if hit == 0 {
+            i += 8;
+            continue;
+        }
+        i += (hit.trailing_zeros() as usize) >> 3;
+        let b = bytes[i];
+        len += if b < 0x20 {
+            match b {
+                0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 1,
+                _ => 5,
+            }
+        } else {
+            1
+        };
+        i += 1;
+    }
+    for &b in &bytes[i..] {
+        if b < 0x20 {
+            len += match b {
+                0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 1,
+                _ => 5,
+            };
+        } else if b == b'"' || b == b'\\' {
+            len += 1;
+        }
+    }
+    len
+}
+
+#[inline]
+fn decimal_digits_u64(n: u64) -> usize {
+    if n == 0 {
+        1
+    } else {
+        n.ilog10() as usize + 1
+    }
+}
+
 impl ExpansionBudget {
+    #[inline]
     fn charge(&mut self, bytes: usize) -> Result<()> {
         self.0 = self
             .0
@@ -1823,8 +2388,72 @@ impl ExpansionBudget {
             .ok_or_else(|| grammar_err("strict schema expansion limit"))?;
         Ok(())
     }
+
+    /// Charge the exact compact `serde_json` serialized byte length of `v` without
+    /// allocating, short-circuiting as soon as the budget is exceeded. When `scan`
+    /// is supplied, also records whether any object key names a numeric bound
+    /// keyword or `$ref` in the same single pass.
+    fn charge_json_value(&mut self, v: &Value, scan: Option<&mut SchemaScanFlags>) -> Result<()> {
+        match scan {
+            Some(flags) => self.charge_json_value_inner::<true>(v, flags),
+            None => {
+                let mut dummy = SchemaScanFlags::default();
+                self.charge_json_value_inner::<false>(v, &mut dummy)
+            }
+        }
+    }
+
+    fn charge_json_value_inner<const SCAN: bool>(
+        &mut self,
+        v: &Value,
+        flags: &mut SchemaScanFlags,
+    ) -> Result<()> {
+        match v {
+            Value::Null => self.charge(4),
+            Value::Bool(true) => self.charge(4),
+            Value::Bool(false) => self.charge(5),
+            Value::String(s) => self.charge(json_escaped_string_len(s)),
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    self.charge(decimal_digits_u64(u))
+                } else if let Some(i) = n.as_i64() {
+                    let extra = usize::from(i < 0);
+                    self.charge(extra + decimal_digits_u64(i.unsigned_abs()))
+                } else {
+                    serde_json::to_writer(self, n)
+                        .map_err(|_| grammar_err("strict schema expansion limit"))
+                }
+            }
+            Value::Array(items) => {
+                self.charge(2 + items.len().saturating_sub(1))?;
+                for item in items {
+                    self.charge_json_value_inner::<SCAN>(item, flags)?;
+                }
+                Ok(())
+            }
+            Value::Object(map) => {
+                self.charge(2 + map.len().saturating_sub(1) + map.len())?;
+                for (k, val) in map {
+                    if SCAN {
+                        match k.as_str() {
+                            "minimum"
+                            | "maximum"
+                            | "exclusiveMinimum"
+                            | "exclusiveMaximum" => flags.has_numeric_bounds = true,
+                            "$ref" => flags.has_refs = true,
+                            _ => {}
+                        }
+                    }
+                    self.charge(json_escaped_string_len(k))?;
+                    self.charge_json_value_inner::<SCAN>(val, flags)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn value(&mut self, v: &Value) -> Result<()> {
-        serde_json::to_writer(self, v).map_err(|_| grammar_err("strict schema expansion limit"))
+        self.charge_json_value(v, None)
     }
     // Walk exactly the reference/anyOf edges the wire splitter unfolds. An
     // alias used twice costs twice; no intermediate schemas are materialized.
@@ -2281,11 +2910,14 @@ impl GrammarCompiler {
         // its completed-argument validator. This pass only budgets and composes the
         // parser-specific wire grammar.
         let mut budget = ExpansionBudget(MAX_GRAMMAR_BYTES);
+        let mut source_bytes_per_tool = Vec::with_capacity(plan.tools.len());
         for tool in &plan.tools {
             let Some(schema) = tool.strict_schema else {
                 continue;
             };
+            let before = budget.0;
             budget.value(schema)?;
+            source_bytes_per_tool.push(before - budget.0);
             if kind == ToolParserKind::TmlJson {
                 // The wrapper can only rename references, not unfold them.
                 let mut structural = ExpansionBudget(MAX_GRAMMAR_BYTES);
@@ -2305,6 +2937,7 @@ impl GrammarCompiler {
                 }
             }
         }
+        let mut strict_idx = 0usize;
         for tool in &plan.tools {
             let Some(schema) = tool.strict_schema else {
                 continue;
@@ -2318,9 +2951,9 @@ impl GrammarCompiler {
                     .ok_or_else(|| grammar_err("missing strict output tool"))?;
                 function["strict"] = Value::Bool(true);
             }
-            let before = budget.0;
-            budget.value(schema)?;
-            let source_bytes = before - budget.0;
+            let source_bytes = source_bytes_per_tool[strict_idx];
+            strict_idx += 1;
+            budget.charge(source_bytes)?;
             if kind == ToolParserKind::TmlJson {
                 budget.charge(source_bytes)?;
             } else if let Some(props) = schema.get("properties").and_then(Value::as_object) {
@@ -2384,7 +3017,7 @@ impl GrammarCompiler {
                 Ok(true)
             }
             Some(AnswerConstraint::Json(schema)) => {
-                if schema.to_string().len() > MAX_GRAMMAR_BYTES {
+                if ExpansionBudget(MAX_GRAMMAR_BYTES).value(schema).is_err() {
                     return Err(grammar_err(format!(
                         "JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"
                     )));
@@ -2603,17 +3236,19 @@ impl GrammarCompiler {
                         }
                     };
                     let pname = format!("dsml_param_{t_idx}_{p_idx}");
-                    rules.push_str(&format!("{pname}: {p_head} ({val_expr})\n"));
+                    writeln!(rules, "{pname}: {p_head} ({val_expr})").unwrap();
                     param_seq.push(pname);
                 }
                 let iname = format!("dsml_invoke_{t_idx}");
                 if param_seq.is_empty() {
-                    rules.push_str(&format!("{iname}: {inv_open} ws {close_invoke}\n"));
+                    writeln!(rules, "{iname}: {inv_open} ws {close_invoke}").unwrap();
                 } else {
-                    rules.push_str(&format!(
-                        "{iname}: {inv_open} ws {} ws {close_invoke}\n",
+                    writeln!(
+                        rules,
+                        "{iname}: {inv_open} ws {} ws {close_invoke}",
                         param_seq.join(" ws ")
-                    ));
+                    )
+                    .unwrap();
                 }
                 invoke_alts.push(iname);
             } else {
@@ -6028,6 +6663,939 @@ mod tests {
             "local CPU temperature source search",
             &"r".repeat(385),
             false,
+        );
+    }
+
+    #[test]
+    fn expansion_budget_json_len_matches_serde_json_across_escapes_and_numbers() {
+        // Cover every ASCII byte 0x00..=0x7f, multi-byte UTF-8, integer boundaries, floats,
+        // empty/nested arrays & objects, and exact budget boundary (exact passes, exact-1 fails).
+        let all_ascii: String = (0u8..=127).map(char::from).collect();
+        let samples = [
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(""),
+            json!("plain ascii text 123"),
+            json!(all_ascii),
+            json!("quotes\"back\\slash\n\r\t\x08\x0c\x00\x1f｜DSML｜🦀"),
+            json!(0u64),
+            json!(1u64),
+            json!(9u64),
+            json!(10u64),
+            json!(u64::MAX),
+            json!(-1i64),
+            json!(i64::MIN),
+            json!(i64::MAX),
+            json!(0.0f64),
+            json!(-0.0f64),
+            json!(0.30000000000000004f64),
+            json!(1e25f64),
+            json!([]),
+            json!({}),
+            json!([1, "a\"b", null, true, false, {"k\x01": [i64::MIN, u64::MAX, 3.5]}]),
+        ];
+        for v in &samples {
+            let expected = serde_json::to_string(v).unwrap().len();
+            let mut b = ExpansionBudget(expected);
+            b.value(v)
+                .unwrap_or_else(|e| panic!("exact budget {expected} rejected {v}: {e}"));
+            assert_eq!(b.0, 0, "byte length mismatch for {v}");
+            if expected > 0 {
+                let mut tight = ExpansionBudget(expected - 1);
+                assert!(
+                    tight.value(v).is_err(),
+                    "budget {} should reject {expected}-byte value {v}",
+                    expected - 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_validation_fast_paths_preserve_exact_error_precedence_and_raw_checks() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+
+        // 1. Exact declared_types error precedence: non-string & duplicate beat unknown type.
+        let dup_unknown = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"x": {"type": ["bogus", "bogus"]}},
+            "required": ["x"]
+        });
+        let err = validate_strict_schema_tree(&compiler, "t", &dup_unknown, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("contains duplicate \"bogus\""), "{err}");
+
+        let nonstr_after_unknown = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"x": {"type": ["bogus", 7]}},
+            "required": ["x"]
+        });
+        let err = validate_strict_schema_tree(&compiler, "t", &nonstr_after_unknown, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("entries must be strings"), "{err}");
+
+        let unknown_after_valid = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"x": {"type": ["string", "bogus"]}},
+            "required": ["x"]
+        });
+        let err = validate_strict_schema_tree(&compiler, "t", &unknown_after_valid, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("has unknown JSON type \"bogus\""), "{err}");
+
+        // 2. Both stack (<= 8) and HashSet (> 8, 12 properties) `required` validation paths.
+        let mut props12 = Map::new();
+        let mut req12 = Vec::new();
+        for i in 0..12 {
+            let name = format!("p{i}");
+            props12.insert(name.clone(), json!({"type": "string"}));
+            req12.push(Value::String(name));
+        }
+        let valid12 = Value::Object(Map::from_iter([
+            ("type".into(), json!("object")),
+            ("additionalProperties".into(), json!(false)),
+            ("properties".into(), Value::Object(props12.clone())),
+            ("required".into(), Value::Array(req12.clone())),
+        ]));
+        validate_strict_schema_tree(&compiler, "wide", &valid12, None).unwrap();
+
+        let mut dup12 = req12.clone();
+        dup12[11] = json!("p0");
+        let invalid_dup12 = Value::Object(Map::from_iter([
+            ("type".into(), json!("object")),
+            ("additionalProperties".into(), json!(false)),
+            ("properties".into(), Value::Object(props12)),
+            ("required".into(), Value::Array(dup12)),
+        ]));
+        let err = validate_strict_schema_tree(&compiler, "wide", &invalid_dup12, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicates \"p0\""), "{err}");
+
+        // 3. Raw JSON checks on schemas without numeric bounds still reject malformed / non-object JSON.
+        let raw_valid = r#"{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string"}},"required":["a"]}"#;
+        let val_valid: Value = serde_json::from_str(raw_valid).unwrap();
+        validate_strict_schema_tree(&compiler, "t", &val_valid, Some(raw_valid)).unwrap();
+        let err_malformed = validate_strict_schema_tree(&compiler, "t", &val_valid, Some("{bad"))
+            .unwrap_err()
+            .to_string();
+        assert!(err_malformed.contains("failed raw JSON scan"), "{err_malformed}");
+        let err_non_obj = validate_strict_schema_tree(&compiler, "t", &val_valid, Some("[1,2]"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_non_obj.contains("must be a JSON object in raw JSON"),
+            "{err_non_obj}"
+        );
+
+        // 4. `raw_json_object_fields` unescaped, escaped, duplicate, and control-byte checks.
+        let fields =
+            raw_json_object_fields(r#"{"a":1,"\u0062":2,"a":3,"esc\"k":"val"}"#).unwrap();
+        assert_eq!(fields.get("a").copied(), Some("3"));
+        assert_eq!(fields.get("b").copied(), Some("2"));
+        assert_eq!(fields.get("esc\"k").copied(), Some("\"val\""));
+        assert!(raw_json_object_fields("{\"bad\nkey\":1}").is_none());
+    }
+
+    #[test]
+    fn validate_raw_json_root_and_swar_helpers_match_reference() {
+        // 1. Exhaustive SWAR verification over all 256 byte values in every lane (0..8),
+        //    plus cross-lane borrow boundary cases (0x20/0x21/0x7f/0x80/0xff neighbors).
+        for lane in 0..8usize {
+            for fill in [b'a', 0x20u8, 0x7fu8, 0x80u8, 0xffu8] {
+                for b in 0u8..=255 {
+                    let mut buf = [fill; 8];
+                    buf[lane] = b;
+                    let w = u64::from_le_bytes(buf);
+                    let got_ctrl = swar_has_ctrl(w) != 0;
+                    assert_eq!(got_ctrl, b < 0x20, "ctrl mismatch lane={lane} fill={fill:#x} b={b:#x}");
+                    let got_quote = swar_has_zero(w ^ 0x2222_2222_2222_2222) != 0;
+                    assert_eq!(got_quote, b == b'"', "quote mismatch lane={lane} b={b:#x}");
+                    let got_slash = swar_has_zero(w ^ 0x5c5c_5c5c_5c5c_5c5c) != 0;
+                    assert_eq!(got_slash, b == b'\\', "slash mismatch lane={lane} b={b:#x}");
+                    let hit = swar_has_ctrl(w)
+                        | swar_has_zero(w ^ 0x2222_2222_2222_2222)
+                        | swar_has_zero(w ^ 0x5c5c_5c5c_5c5c_5c5c);
+                    if b < 0x20 || b == b'"' || b == b'\\' {
+                        assert_eq!(
+                            (hit.trailing_zeros() as usize) >> 3,
+                            lane,
+                            "first-lane mismatch lane={lane} fill={fill:#x} b={b:#x}"
+                        );
+                        if lane + 1 < 8 {
+                            buf[lane + 1] = b'"';
+                            let w2 = u64::from_le_bytes(buf);
+                            let hit2 = swar_has_ctrl(w2)
+                                | swar_has_zero(w2 ^ 0x2222_2222_2222_2222)
+                                | swar_has_zero(w2 ^ 0x5c5c_5c5c_5c5c_5c5c);
+                            assert_eq!(
+                                (hit2.trailing_zeros() as usize) >> 3,
+                                lane,
+                                "two-hit first-lane mismatch lane={lane} fill={fill:#x} b={b:#x}"
+                            );
+                        }
+                    } else {
+                        assert_eq!(hit, 0);
+                    }
+                }
+            }
+        }
+
+        // 2. Differential parity: `validate_raw_json_root` agrees with `RawJson::parse`
+        //    on valid objects, non-objects, escaped keys, malformed syntax, and depth > 64.
+        let deep_70 = format!("{}{}", "[".repeat(70), "]".repeat(70));
+        let deep_obj_70 = format!("{}{}", r#"{"a":"#.repeat(70), format!("1{}", "}".repeat(70)));
+        let deep_bad_70 = format!("{}{}", r#"{"a":"#.repeat(70), format!("1,{}", "}".repeat(70)));
+        let cases: Vec<&str> = vec![
+            "",
+            "   ",
+            "{}",
+            "[]",
+            "123",
+            "\"hello\"",
+            "true",
+            r#"{"a":1,"b":[true,false,null,"long string spanning more than eight bytes cleanly",{"c":"x\"y\\z"}]}"#,
+            r#"{"\u0061":1}"#,
+            r#"{"\u00zz":1}"#,
+            "{bad}",
+            "{123}",
+            r#"{"a":}"#,
+            r#"{"a" 1}"#,
+            r#"{"a":1,}"#,
+            r#"[1,]"#,
+            r#"{"a":1} trailing"#,
+            "{\"raw\nctrl\":1}",
+            "{\"unterminated",
+            r#"{"long_unescaped_key_0123456789":"long_unescaped_val_0123456789"}"#,
+            deep_70.as_str(),
+            deep_obj_70.as_str(),
+            deep_bad_70.as_str(),
+        ];
+        for raw in cases {
+            let expected = match RawJson::parse(raw) {
+                Some(RawJson::Object(_)) => 0u8,
+                Some(_) => 1u8,
+                None => 2u8,
+            };
+            let got = match validate_raw_json_root(raw) {
+                RawRootCheck::Object => 0u8,
+                RawRootCheck::NonObject => 1u8,
+                RawRootCheck::Invalid => 2u8,
+            };
+            assert_eq!(got, expected, "validate_raw_json_root mismatch for {raw:?}");
+        }
+
+        // 3. `has_disallowed_prop_delim` agrees with char-based reference across all ASCII + Unicode whitespace.
+        for b in 0u8..=127 {
+            let s = String::from(char::from(b));
+            let expected = s.contains(['<', '>']) || s.chars().any(char::is_whitespace);
+            assert_eq!(has_disallowed_prop_delim(&s), expected, "delim mismatch for byte {b:#x}");
+        }
+        for s in ["ok_name", "a\u{00a0}b", "a\u{2003}b", "a<b", "a>b", "日本語"] {
+            let expected = s.contains(['<', '>']) || s.chars().any(char::is_whitespace);
+            assert_eq!(has_disallowed_prop_delim(s), expected, "delim mismatch for {s:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release A/B microbenchmark"]
+    fn bench_strict_tool_validation_and_raw_scan_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Verbatim pre-change helpers for apples-to-apples A/B benchmarking.
+        const LEGACY_SUPPORTED_KEYS: &[&str] = &[
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "items",
+            "prefixItems",
+            "minItems",
+            "maxItems",
+            "enum",
+            "const",
+            "anyOf",
+            "$ref",
+            "$defs",
+            "definitions",
+            "description",
+            "title",
+            "default",
+            "$schema",
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+            "minLength",
+            "maxLength",
+            "pattern",
+        ];
+
+        fn legacy_skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+            if bytes.get(start) != Some(&b'"') {
+                return None;
+            }
+            let mut i = start + 1;
+            while let Some(&b) = bytes.get(i) {
+                match b {
+                    b'"' => return Some(i + 1),
+                    b'\\' => i = i.checked_add(2)?,
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+
+        fn legacy_skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+            let i = skip_json_ws(bytes, start);
+            match *bytes.get(i)? {
+                b'"' => legacy_skip_json_string(bytes, i),
+                b'{' | b'[' => {
+                    let mut depth = 1usize;
+                    let mut pos = i + 1;
+                    while depth > 0 {
+                        match *bytes.get(pos)? {
+                            b'"' => pos = legacy_skip_json_string(bytes, pos)?,
+                            b'{' | b'[' => {
+                                depth += 1;
+                                pos += 1;
+                            }
+                            b'}' | b']' => {
+                                depth -= 1;
+                                pos += 1;
+                            }
+                            _ => pos += 1,
+                        }
+                    }
+                    Some(pos)
+                }
+                _ => skip_json_scalar(bytes, i),
+            }
+        }
+
+        enum LegacyRawJson<'a> {
+            Object(HashMap<String, LegacyRawJson<'a>>),
+            Array(Vec<LegacyRawJson<'a>>),
+            Number(&'a str),
+            Other,
+        }
+        impl<'a> LegacyRawJson<'a> {
+            fn parse(raw: &'a str) -> Option<Self> {
+                enum Frame<'a> {
+                    Object {
+                        map: HashMap<String, LegacyRawJson<'a>>,
+                        key: Option<String>,
+                    },
+                    Array(Vec<LegacyRawJson<'a>>),
+                }
+                let bytes = raw.as_bytes();
+                let mut pos = skip_json_ws(bytes, 0);
+                let mut stack: Vec<Frame<'a>> = Vec::new();
+                loop {
+                    pos = skip_json_ws(bytes, pos);
+                    let mut value = match *bytes.get(pos)? {
+                        b'{' => {
+                            pos = skip_json_ws(bytes, pos + 1);
+                            if bytes.get(pos) == Some(&b'}') {
+                                pos += 1;
+                                LegacyRawJson::Object(HashMap::new())
+                            } else {
+                                let key_end = legacy_skip_json_string(bytes, pos)?;
+                                let key: String = serde_json::from_str(&raw[pos..key_end]).ok()?;
+                                pos = skip_json_ws(bytes, key_end);
+                                if bytes.get(pos) != Some(&b':') {
+                                    return None;
+                                }
+                                pos += 1;
+                                stack.push(Frame::Object {
+                                    map: HashMap::new(),
+                                    key: Some(key),
+                                });
+                                continue;
+                            }
+                        }
+                        b'[' => {
+                            pos = skip_json_ws(bytes, pos + 1);
+                            if bytes.get(pos) == Some(&b']') {
+                                pos += 1;
+                                LegacyRawJson::Array(Vec::new())
+                            } else {
+                                stack.push(Frame::Array(Vec::new()));
+                                continue;
+                            }
+                        }
+                        b'"' => {
+                            pos = legacy_skip_json_string(bytes, pos)?;
+                            LegacyRawJson::Other
+                        }
+                        b'-' | b'0'..=b'9' => {
+                            let start = pos;
+                            let end = skip_json_scalar(bytes, start)?;
+                            pos = end;
+                            LegacyRawJson::Number(&raw[start..end])
+                        }
+                        _ => {
+                            pos = skip_json_scalar(bytes, pos)?;
+                            LegacyRawJson::Other
+                        }
+                    };
+                    loop {
+                        let Some(top) = stack.last_mut() else {
+                            return (skip_json_ws(bytes, pos) == bytes.len()).then_some(value);
+                        };
+                        match top {
+                            Frame::Object { map, key } => {
+                                let k = key.take()?;
+                                map.insert(k, value);
+                                pos = skip_json_ws(bytes, pos);
+                                match *bytes.get(pos)? {
+                                    b',' => {
+                                        pos = skip_json_ws(bytes, pos + 1);
+                                        let key_end = legacy_skip_json_string(bytes, pos)?;
+                                        let next_key: String =
+                                            serde_json::from_str(&raw[pos..key_end]).ok()?;
+                                        pos = skip_json_ws(bytes, key_end);
+                                        if bytes.get(pos) != Some(&b':') {
+                                            return None;
+                                        }
+                                        pos += 1;
+                                        *key = Some(next_key);
+                                        break;
+                                    }
+                                    b'}' => {
+                                        pos += 1;
+                                        let Some(Frame::Object { map, .. }) = stack.pop() else {
+                                            return None;
+                                        };
+                                        value = LegacyRawJson::Object(map);
+                                    }
+                                    _ => return None,
+                                }
+                            }
+                            Frame::Array(items) => {
+                                items.push(value);
+                                pos = skip_json_ws(bytes, pos);
+                                match *bytes.get(pos)? {
+                                    b',' => {
+                                        pos += 1;
+                                        break;
+                                    }
+                                    b']' => {
+                                        pos += 1;
+                                        let Some(Frame::Array(items)) = stack.pop() else {
+                                            return None;
+                                        };
+                                        value = LegacyRawJson::Array(items);
+                                    }
+                                    _ => return None,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            fn as_object(&self) -> Option<&HashMap<String, LegacyRawJson<'a>>> {
+                match self {
+                    LegacyRawJson::Object(m) => Some(m),
+                    _ => None,
+                }
+            }
+            fn as_array(&self) -> Option<&[LegacyRawJson<'a>]> {
+                match self {
+                    LegacyRawJson::Array(a) => Some(a),
+                    _ => None,
+                }
+            }
+            fn as_number_token(&self) -> Option<&'a str> {
+                match self {
+                    LegacyRawJson::Number(t) => Some(t),
+                    _ => None,
+                }
+            }
+        }
+
+        fn legacy_raw_json_object_fields(raw: &str) -> Option<HashMap<String, &str>> {
+            let s = raw.trim();
+            let bytes = s.as_bytes();
+            if bytes.first() != Some(&b'{') {
+                return None;
+            }
+            let mut map = HashMap::new();
+            let mut pos = skip_json_ws(bytes, 1);
+            if bytes.get(pos) == Some(&b'}') {
+                return (skip_json_ws(bytes, pos + 1) == bytes.len()).then_some(map);
+            }
+            loop {
+                let key_end = legacy_skip_json_string(bytes, pos)?;
+                let key: String = serde_json::from_str(&s[pos..key_end]).ok()?;
+                pos = skip_json_ws(bytes, key_end);
+                if bytes.get(pos) != Some(&b':') {
+                    return None;
+                }
+                pos = skip_json_ws(bytes, pos + 1);
+                let val_start = pos;
+                let val_end = legacy_skip_json_value(bytes, val_start)?;
+                map.insert(key, s[val_start..val_end].trim());
+                pos = skip_json_ws(bytes, val_end);
+                match *bytes.get(pos)? {
+                    b',' => pos = skip_json_ws(bytes, pos + 1),
+                    b'}' => return (skip_json_ws(bytes, pos + 1) == bytes.len()).then_some(map),
+                    _ => return None,
+                }
+            }
+        }
+
+        fn legacy_declared_types<'a>(obj: &'a Map<String, Value>) -> Vec<&'a str> {
+            let Some(t) = obj.get("type") else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            match t {
+                Value::String(s) => out.push(s.as_str()),
+                Value::Array(arr) => {
+                    for item in arr {
+                        let s = item.as_str().unwrap();
+                        if !out.contains(&s) {
+                            out.push(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            out
+        }
+
+        fn legacy_validate_node(
+            compiler: &GrammarCompiler,
+            tool_name: &str,
+            obj: &Map<String, Value>,
+            root_schema: &Value,
+            raw_root: Option<&LegacyRawJson<'_>>,
+            raw_node: Option<&LegacyRawJson<'_>>,
+            path: &str,
+            depth: usize,
+            nodes: &mut usize,
+            unguarded_refs: &mut HashSet<String>,
+            validated_refs: &mut HashSet<String>,
+            seen_patterns: &mut HashSet<String>,
+        ) -> Result<()> {
+            *nodes += 1;
+            if depth > MAX_SCHEMA_DEPTH || *nodes > MAX_SCHEMA_NODES {
+                return Err(grammar_err("limit"));
+            }
+            for key in obj.keys() {
+                if !LEGACY_SUPPORTED_KEYS.contains(&key.as_str()) {
+                    return Err(grammar_err("unsupported"));
+                }
+            }
+            if let Some(target) = obj.get("$ref").and_then(Value::as_str) {
+                let target_obj = resolve_ref_value(root_schema, target)
+                    .unwrap()
+                    .as_object()
+                    .unwrap();
+                unguarded_refs.insert(target.to_owned());
+                if validated_refs.insert(target.to_owned()) {
+                    let raw_target = raw_root.and_then(|r| match parse_local_ref(target)? {
+                        LocalRef::Root => Some(r),
+                        LocalRef::Def(dk, n) => r.as_object()?.get(dk)?.as_object()?.get(&n),
+                    });
+                    legacy_validate_node(
+                        compiler,
+                        tool_name,
+                        target_obj,
+                        root_schema,
+                        raw_root,
+                        raw_target,
+                        target,
+                        depth + 1,
+                        nodes,
+                        unguarded_refs,
+                        validated_refs,
+                        seen_patterns,
+                    )?;
+                }
+                unguarded_refs.remove(target);
+                return Ok(());
+            }
+            if let Some(branches) = obj.get("anyOf").and_then(Value::as_array) {
+                let raw_branches = raw_node
+                    .and_then(LegacyRawJson::as_object)
+                    .and_then(|f| f.get("anyOf"))
+                    .and_then(LegacyRawJson::as_array);
+                for (i, b) in branches.iter().enumerate() {
+                    legacy_validate_node(
+                        compiler,
+                        tool_name,
+                        b.as_object().unwrap(),
+                        root_schema,
+                        raw_root,
+                        raw_branches.and_then(|a| a.get(i)),
+                        &format!("{path}/anyOf/{i}"),
+                        depth + 1,
+                        nodes,
+                        unguarded_refs,
+                        validated_refs,
+                        seen_patterns,
+                    )?;
+                }
+                return Ok(());
+            }
+            if obj.contains_key("const") || obj.contains_key("enum") {
+                let _ = legacy_declared_types(obj);
+                return Ok(());
+            }
+            let kinds = legacy_declared_types(obj);
+            let raw_fields = raw_node.and_then(LegacyRawJson::as_object);
+            if kinds.contains(&"object") {
+                let empty = Map::new();
+                let props = obj
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&empty);
+                let empty_v = Vec::new();
+                let req_list = obj
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .unwrap_or(&empty_v);
+                let mut req_seen = HashSet::with_capacity(req_list.len());
+                for entry in req_list {
+                    let name = entry.as_str().unwrap();
+                    req_seen.insert(name);
+                    assert!(props.contains_key(name));
+                }
+                assert_eq!(req_seen.len(), props.len());
+                let raw_props = raw_fields
+                    .and_then(|f| f.get("properties"))
+                    .and_then(LegacyRawJson::as_object);
+                for (prop_name, prop_schema) in props {
+                    let mut child_unguarded = HashSet::new();
+                    legacy_validate_node(
+                        compiler,
+                        tool_name,
+                        prop_schema.as_object().unwrap(),
+                        root_schema,
+                        raw_root,
+                        raw_props.and_then(|m| m.get(prop_name)),
+                        &format!("{path}/properties/{prop_name}"),
+                        depth + 1,
+                        nodes,
+                        &mut child_unguarded,
+                        validated_refs,
+                        seen_patterns,
+                    )?;
+                }
+            }
+            if kinds.contains(&"array") {
+                if let Some(item_obj) = obj.get("items").and_then(Value::as_object) {
+                    let mut child_unguarded = HashSet::new();
+                    legacy_validate_node(
+                        compiler,
+                        tool_name,
+                        item_obj,
+                        root_schema,
+                        raw_root,
+                        raw_fields.and_then(|f| f.get("items")),
+                        &format!("{path}/items"),
+                        depth + 1,
+                        nodes,
+                        &mut child_unguarded,
+                        validated_refs,
+                        seen_patterns,
+                    )?;
+                }
+            }
+            if kinds.contains(&"string")
+                && let Some(pat) = obj.get("pattern").and_then(Value::as_str)
+                && !seen_patterns.contains(pat)
+            {
+                compiler.validate_regex_pattern(&unanchored_regex(pat))?;
+                seen_patterns.insert(pat.to_owned());
+            }
+            if kinds.contains(&"integer") || kinds.contains(&"number") {
+                for kw in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+                    if let Some(v) = obj.get(kw) {
+                        let raw_owned;
+                        let tok = match raw_fields {
+                            Some(f) => f.get(kw).and_then(LegacyRawJson::as_number_token).unwrap(),
+                            None => {
+                                raw_owned = v.to_string();
+                                raw_owned.as_str()
+                            }
+                        };
+                        let _ = ExactDecimal::parse(tok).unwrap();
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn legacy_validate_tree(
+            compiler: &GrammarCompiler,
+            tool_name: &str,
+            schema: &Value,
+            raw_schema: Option<&str>,
+        ) -> Result<()> {
+            assert!(schema.to_string().len() <= MAX_GRAMMAR_BYTES);
+            let root = schema.as_object().unwrap();
+            assert_eq!(root.get("type"), Some(&Value::String("object".into())));
+            let mut nodes = 0usize;
+            let mut seen_patterns = HashSet::new();
+            let mut validated_refs = HashSet::new();
+            validated_refs.insert("#".to_owned());
+            let raw_tree = raw_schema.map(|raw| LegacyRawJson::parse(raw).unwrap());
+            legacy_validate_node(
+                compiler,
+                tool_name,
+                root,
+                schema,
+                raw_tree.as_ref(),
+                raw_tree.as_ref(),
+                "$",
+                0,
+                &mut nodes,
+                &mut HashSet::new(),
+                &mut validated_refs,
+                &mut seen_patterns,
+            )?;
+            for defs_key in ["$defs", "definitions"] {
+                if let Some(defs_obj) = root.get(defs_key).and_then(Value::as_object) {
+                    let raw_defs = raw_tree
+                        .as_ref()
+                        .and_then(LegacyRawJson::as_object)
+                        .and_then(|f| f.get(defs_key))
+                        .and_then(LegacyRawJson::as_object);
+                    for (def_name, def_schema) in defs_obj {
+                        let escaped = def_name.replace('~', "~0").replace('/', "~1");
+                        let canonical = format!("#/{defs_key}/{escaped}");
+                        let mut unguarded = HashSet::new();
+                        unguarded.insert(canonical.clone());
+                        validated_refs.insert(canonical);
+                        legacy_validate_node(
+                            compiler,
+                            tool_name,
+                            def_schema.as_object().unwrap(),
+                            schema,
+                            raw_tree.as_ref(),
+                            raw_defs.and_then(|d| d.get(def_name)),
+                            &format!("$/{defs_key}/{def_name}"),
+                            1,
+                            &mut nodes,
+                            &mut unguarded,
+                            &mut validated_refs,
+                            &mut seen_patterns,
+                        )?;
+                    }
+                }
+            }
+            check_unguarded_ref_cycles(tool_name, schema)?;
+            Ok(())
+        }
+
+        // Build a realistic 16-tool agentic catalog: 12 standard string/array/object tools
+        // without numeric bounds + 4 tools with numeric bounds and `$defs`/`$ref`.
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let mut catalog: Vec<(String, Value, String)> = Vec::new();
+        for i in 0..12 {
+            let s = json!({
+                "type": "object",
+                "description": "Execute a workspace tool operation with structured parameters.",
+                "properties": {
+                    "path": {"type": "string", "description": "Absolute workspace file path"},
+                    "query": {"type": "string", "description": "Search pattern or command text"},
+                    "mode": {"enum": ["fast", "exact", "regex", "ast"]},
+                    "recursive": {"type": "boolean"},
+                    "extensions": {"type": "array", "items": {"type": "string"}},
+                    "options": {
+                        "type": "object",
+                        "properties": {
+                            "case_sensitive": {"type": "boolean"},
+                            "include_hidden": {"type": "boolean"},
+                            "encoding": {"type": ["string", "null"]}
+                        },
+                        "required": ["case_sensitive", "include_hidden", "encoding"],
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["path", "query", "mode", "recursive", "extensions", "options"],
+                "additionalProperties": false
+            });
+            let raw = serde_json::to_string(&s).unwrap();
+            catalog.push((format!("workspace_tool_{i}"), s, raw));
+        }
+        for i in 0..4 {
+            let s = json!({
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "threshold": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "filter": {"anyOf": [{"$ref": "#/$defs/Filter"}, {"type": "null"}]}
+                },
+                "required": ["limit", "threshold", "filter"],
+                "additionalProperties": false,
+                "$defs": {
+                    "Filter": {
+                        "type": "object",
+                        "properties": {
+                            "tag": {"type": "string"},
+                            "priority": {"type": "integer", "minimum": 0, "maximum": 10}
+                        },
+                        "required": ["tag", "priority"],
+                        "additionalProperties": false
+                    }
+                }
+            });
+            let raw = serde_json::to_string(&s).unwrap();
+            catalog.push((format!("bounded_tool_{i}"), s, raw));
+        }
+
+        // 1. Validate 16-tool catalog WITH raw_schema (production request admission path).
+        let iters = 2_000usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for (name, schema, raw) in &catalog {
+                legacy_validate_tree(&compiler, name, black_box(schema), Some(black_box(raw)))
+                    .unwrap();
+            }
+        }
+        let leg_with_raw = t0.elapsed();
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for (name, schema, raw) in &catalog {
+                validate_strict_schema_tree(
+                    &compiler,
+                    name,
+                    black_box(schema),
+                    Some(black_box(raw)),
+                )
+                .unwrap();
+            }
+        }
+        let fast_with_raw = t0.elapsed();
+        println!(
+            "strict_validate_16tools_raw ({iters} reqs): legacy={:.2} ms ({:.2} us/req) fast={:.2} ms ({:.2} us/req) speedup={:.2}x",
+            leg_with_raw.as_secs_f64() * 1e3,
+            leg_with_raw.as_secs_f64() * 1e6 / iters as f64,
+            fast_with_raw.as_secs_f64() * 1e3,
+            fast_with_raw.as_secs_f64() * 1e6 / iters as f64,
+            leg_with_raw.as_secs_f64() / fast_with_raw.as_secs_f64(),
+        );
+
+        // 2. Validate 16-tool catalog WITHOUT raw_schema.
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for (name, schema, _) in &catalog {
+                legacy_validate_tree(&compiler, name, black_box(schema), None).unwrap();
+            }
+        }
+        let leg_no_raw = t0.elapsed();
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for (name, schema, _) in &catalog {
+                validate_strict_schema_tree(&compiler, name, black_box(schema), None).unwrap();
+            }
+        }
+        let fast_no_raw = t0.elapsed();
+        println!(
+            "strict_validate_16tools_noraw ({iters} reqs): legacy={:.2} ms ({:.2} us/req) fast={:.2} ms ({:.2} us/req) speedup={:.2}x",
+            leg_no_raw.as_secs_f64() * 1e3,
+            leg_no_raw.as_secs_f64() * 1e6 / iters as f64,
+            fast_no_raw.as_secs_f64() * 1e3,
+            fast_no_raw.as_secs_f64() * 1e6 / iters as f64,
+            leg_no_raw.as_secs_f64() / fast_no_raw.as_secs_f64(),
+        );
+
+        // 3. `raw_json_object_fields` scanning a 16-tool OpenAI request body.
+        let tools_json: Vec<Value> = catalog
+            .iter()
+            .map(|(name, s, _)| json!({"type": "function", "function": {"name": name, "strict": true, "parameters": s}}))
+            .collect();
+        let req_raw = serde_json::to_string(&json!({
+            "model": "deepseek-v4.1-flash",
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "max_tokens": 4096,
+            "stream": true,
+            "tool_choice": "auto",
+            "messages": [{"role": "user", "content": "Search the repository for config loaders."}],
+            "tools": tools_json
+        }))
+        .unwrap();
+        let scan_iters = 20_000usize;
+        let t0 = Instant::now();
+        let mut leg_sum = 0usize;
+        for _ in 0..scan_iters {
+            let root = legacy_raw_json_object_fields(black_box(&req_raw)).unwrap();
+            for t in raw_json_array_elements(root["tools"]).unwrap() {
+                let entry = legacy_raw_json_object_fields(t).unwrap();
+                let func = legacy_raw_json_object_fields(entry["function"]).unwrap();
+                leg_sum += func["parameters"].len();
+            }
+        }
+        let leg_scan = t0.elapsed();
+
+        let t0 = Instant::now();
+        let mut fast_sum = 0usize;
+        for _ in 0..scan_iters {
+            let root = raw_json_object_fields(black_box(&req_raw)).unwrap();
+            for t in raw_json_array_elements(root["tools"]).unwrap() {
+                let entry = raw_json_object_fields(t).unwrap();
+                let func = raw_json_object_fields(entry["function"]).unwrap();
+                fast_sum += func["parameters"].len();
+            }
+        }
+        let fast_scan = t0.elapsed();
+        assert_eq!(fast_sum, leg_sum);
+        println!(
+            "raw_json_object_fields_16tools ({scan_iters} reqs): legacy={:.2} ms ({:.2} us/req) fast={:.2} ms ({:.2} us/req) speedup={:.2}x",
+            leg_scan.as_secs_f64() * 1e3,
+            leg_scan.as_secs_f64() * 1e6 / scan_iters as f64,
+            fast_scan.as_secs_f64() * 1e3,
+            fast_scan.as_secs_f64() * 1e6 / scan_iters as f64,
+            leg_scan.as_secs_f64() / fast_scan.as_secs_f64(),
+        );
+
+        // 4. `ExpansionBudget::value` (direct exact JSON len vs legacy `serde_json::to_writer`).
+        let bud_iters = 5_000usize;
+        let t0 = Instant::now();
+        let mut leg_bytes = 0usize;
+        for _ in 0..bud_iters {
+            let mut b = ExpansionBudget(MAX_GRAMMAR_BYTES);
+            for (_, schema, _) in &catalog {
+                serde_json::to_writer(&mut b, black_box(schema)).unwrap();
+            }
+            leg_bytes += MAX_GRAMMAR_BYTES - b.0;
+        }
+        let leg_bud = t0.elapsed();
+
+        let t0 = Instant::now();
+        let mut fast_bytes = 0usize;
+        for _ in 0..bud_iters {
+            let mut b = ExpansionBudget(MAX_GRAMMAR_BYTES);
+            for (_, schema, _) in &catalog {
+                b.value(black_box(schema)).unwrap();
+            }
+            fast_bytes += MAX_GRAMMAR_BYTES - b.0;
+        }
+        let fast_bud = t0.elapsed();
+        assert_eq!(fast_bytes, leg_bytes);
+        println!(
+            "expansion_budget_16tools ({bud_iters} reqs): legacy={:.2} ms ({:.2} us/req) fast={:.2} ms ({:.2} us/req) speedup={:.2}x",
+            leg_bud.as_secs_f64() * 1e3,
+            leg_bud.as_secs_f64() * 1e6 / bud_iters as f64,
+            fast_bud.as_secs_f64() * 1e3,
+            fast_bud.as_secs_f64() * 1e6 / bud_iters as f64,
+            leg_bud.as_secs_f64() / fast_bud.as_secs_f64(),
         );
     }
 }
