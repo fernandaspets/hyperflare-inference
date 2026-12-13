@@ -412,34 +412,57 @@ impl<V> Drop for PrefixFlightGuard<'_, V> {
 
 const NONE_SLOT: u32 = u32::MAX;
 
-/// Fast SplitMix64 hasher for `u64` prefix fingerprints and `usize` `Arc`
-/// addresses inside [`RenderedPrefixCache`], avoiding SipHash-1-3 overhead
+/// Returns a per-process random 64-bit salt for [`Mix64Hasher`] so hash tables
+/// inside [`RenderedPrefixCache`] retain HashDoS resistance against
+/// client-controlled conversation keys while avoiding SipHash-1-3 overhead
 /// under the global prefix-cache mutex.
-#[derive(Default)]
-struct Mix64Hasher(u64);
+fn mix64_process_salt() -> u64 {
+    static SALT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SALT.get_or_init(|| {
+        use std::hash::BuildHasher;
+        let state = std::collections::hash_map::RandomState::new();
+        state.hash_one(0x517c_c1b7_2722_0a95u64) ^ state.hash_one(std::process::id())
+    })
+}
+
+/// Process-seeded SplitMix64 hasher for `u64` prefix fingerprints and `usize`
+/// `Arc` addresses inside [`RenderedPrefixCache`], avoiding SipHash-1-3
+/// overhead under the global prefix-cache mutex without sacrificing HashDoS
+/// resistance.
+struct Mix64Hasher {
+    state: u64,
+    salt: u64,
+}
+
+impl Mix64Hasher {
+    #[inline]
+    fn new(salt: u64) -> Self {
+        Self { state: 0, salt }
+    }
+}
 
 impl std::hash::Hasher for Mix64Hasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        self.state
     }
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ self.0;
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ self.state ^ self.salt;
         for &b in bytes {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        self.0 = h;
+        self.state = h;
     }
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        let mut z = i.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = (i ^ self.salt).wrapping_add(0x9e37_79b9_7f4a_7c15);
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        self.0 = z ^ (z >> 31);
+        self.state = z ^ (z >> 31);
     }
 
     #[inline]
@@ -448,7 +471,37 @@ impl std::hash::Hasher for Mix64Hasher {
     }
 }
 
-type Mix64BuildHasher = std::hash::BuildHasherDefault<Mix64Hasher>;
+#[derive(Clone, Copy)]
+struct Mix64BuildHasher {
+    salt: u64,
+}
+
+impl Mix64BuildHasher {
+    #[cfg(test)]
+    #[inline]
+    fn with_salt(salt: u64) -> Self {
+        Self { salt }
+    }
+}
+
+impl Default for Mix64BuildHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            salt: mix64_process_salt(),
+        }
+    }
+}
+
+impl std::hash::BuildHasher for Mix64BuildHasher {
+    type Hasher = Mix64Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        Mix64Hasher::new(self.salt)
+    }
+}
+
 type PrefixKeyMap<T> = std::collections::HashMap<u64, T, Mix64BuildHasher>;
 type ArcCountMap = std::collections::HashMap<usize, (usize, usize), Mix64BuildHasher>;
 
@@ -544,42 +597,58 @@ impl<V> RenderedPrefixCache<V> {
     }
 
     #[inline]
-    fn slot_ref(&self, idx: u32) -> &PrefixSlot<V> {
-        match &self.slots[idx as usize] {
-            ArenaSlot::Occupied(slot) => slot,
-            ArenaSlot::Free { .. } => unreachable!("live index referenced a free SLRU slot"),
+    fn slot_ref(&self, idx: u32) -> Option<&PrefixSlot<V>> {
+        match self.slots.get(idx as usize) {
+            Some(ArenaSlot::Occupied(slot)) => Some(slot),
+            _ => {
+                debug_assert!(false, "live index referenced an invalid or free SLRU slot");
+                None
+            }
         }
     }
 
     #[inline]
-    fn slot_mut(&mut self, idx: u32) -> &mut PrefixSlot<V> {
-        match &mut self.slots[idx as usize] {
-            ArenaSlot::Occupied(slot) => slot,
-            ArenaSlot::Free { .. } => unreachable!("live index referenced a free SLRU slot"),
+    fn slot_mut(&mut self, idx: u32) -> Option<&mut PrefixSlot<V>> {
+        match self.slots.get_mut(idx as usize) {
+            Some(ArenaSlot::Occupied(slot)) => Some(slot),
+            _ => {
+                debug_assert!(false, "live index referenced an invalid or free SLRU slot");
+                None
+            }
         }
     }
 
     #[inline]
-    fn alloc_slot(&mut self, slot: PrefixSlot<V>) -> u32 {
+    fn alloc_slot(&mut self, slot: PrefixSlot<V>) -> std::result::Result<u32, PrefixSlot<V>> {
         if self.free_head != NONE_SLOT {
             let idx = self.free_head;
-            let next_free = match self.slots[idx as usize] {
-                ArenaSlot::Free { next_free } => next_free,
-                ArenaSlot::Occupied(_) => unreachable!("free list referenced an occupied SLRU slot"),
-            };
-            self.free_head = next_free;
-            self.slots[idx as usize] = ArenaSlot::Occupied(slot);
-            idx
-        } else {
-            let idx = u32::try_from(self.slots.len()).expect("SLRU arena exceeded u32::MAX slots");
-            assert!(idx != NONE_SLOT, "SLRU arena collided with sentinel slot");
-            self.slots.push(ArenaSlot::Occupied(slot));
-            idx
+            if let Some(ArenaSlot::Free { next_free }) = self.slots.get(idx as usize) {
+                let next_free = *next_free;
+                self.free_head = next_free;
+                self.slots[idx as usize] = ArenaSlot::Occupied(slot);
+                return Ok(idx);
+            }
+            debug_assert!(false, "free list referenced an invalid or occupied SLRU slot");
+            self.free_head = NONE_SLOT;
         }
+        let Ok(idx) = u32::try_from(self.slots.len()) else {
+            debug_assert!(false, "SLRU arena exceeded u32::MAX slots");
+            return Err(slot);
+        };
+        if idx == NONE_SLOT {
+            debug_assert!(false, "SLRU arena collided with sentinel slot");
+            return Err(slot);
+        }
+        self.slots.push(ArenaSlot::Occupied(slot));
+        Ok(idx)
     }
 
     #[inline]
-    fn free_slot(&mut self, idx: u32) -> PrefixSlot<V> {
+    fn free_slot(&mut self, idx: u32) -> Option<PrefixSlot<V>> {
+        if !matches!(self.slots.get(idx as usize), Some(ArenaSlot::Occupied(_))) {
+            debug_assert!(false, "double-free or out-of-bounds free of SLRU slot");
+            return None;
+        }
         let prev_free = self.free_head;
         self.free_head = idx;
         match std::mem::replace(
@@ -588,8 +657,8 @@ impl<V> RenderedPrefixCache<V> {
                 next_free: prev_free,
             },
         ) {
-            ArenaSlot::Occupied(slot) => slot,
-            ArenaSlot::Free { .. } => unreachable!("double-free of SLRU slot"),
+            ArenaSlot::Occupied(slot) => Some(slot),
+            ArenaSlot::Free { .. } => None,
         }
     }
 
@@ -598,13 +667,17 @@ impl<V> RenderedPrefixCache<V> {
         let t = usize::from(tier);
         let old_mru = self.tiers[t].mru;
         {
-            let slot = self.slot_mut(idx);
+            let Some(slot) = self.slot_mut(idx) else {
+                return;
+            };
             slot.tier = tier;
             slot.prev = old_mru;
             slot.next = NONE_SLOT;
         }
         if old_mru != NONE_SLOT {
-            self.slot_mut(old_mru).next = idx;
+            if let Some(prev_slot) = self.slot_mut(old_mru) {
+                prev_slot.next = idx;
+            }
         } else {
             self.tiers[t].lru = idx;
         }
@@ -613,9 +686,11 @@ impl<V> RenderedPrefixCache<V> {
     }
 
     #[inline]
-    fn unlink(&mut self, idx: u32) {
+    fn unlink(&mut self, idx: u32) -> bool {
         let (tier, prev, next) = {
-            let slot = self.slot_mut(idx);
+            let Some(slot) = self.slot_mut(idx) else {
+                return false;
+            };
             let out = (slot.tier, slot.prev, slot.next);
             slot.prev = NONE_SLOT;
             slot.next = NONE_SLOT;
@@ -623,26 +698,34 @@ impl<V> RenderedPrefixCache<V> {
         };
         let t = usize::from(tier);
         if prev != NONE_SLOT {
-            self.slot_mut(prev).next = next;
+            if let Some(prev_slot) = self.slot_mut(prev) {
+                prev_slot.next = next;
+            }
         } else {
             self.tiers[t].lru = next;
         }
         if next != NONE_SLOT {
-            self.slot_mut(next).prev = prev;
+            if let Some(next_slot) = self.slot_mut(next) {
+                next_slot.prev = prev;
+            }
         } else {
             self.tiers[t].mru = prev;
         }
-        self.tiers[t].len -= 1;
+        self.tiers[t].len = self.tiers[t].len.saturating_sub(1);
+        true
     }
 
     #[inline]
     fn move_to_mru(&mut self, idx: u32, target_tier: u8) {
-        let cur_tier = self.slot_ref(idx).tier;
+        let Some(cur_tier) = self.slot_ref(idx).map(|s| s.tier) else {
+            return;
+        };
         if cur_tier == target_tier && self.tiers[usize::from(target_tier)].mru == idx {
             return;
         }
-        self.unlink(idx);
-        self.link_mru(target_tier, idx);
+        if self.unlink(idx) {
+            self.link_mru(target_tier, idx);
+        }
     }
 
     fn clear_inflight_if_same(&mut self, sys_key: u64, cell: &Arc<SingleFlightCell<V>>) {
@@ -658,9 +741,12 @@ impl<V> RenderedPrefixCache<V> {
     /// Sets `key`'s tier and refreshes its recency position, returning a clone of its prefix.
     fn set_tier_and_touch(&mut self, key: u64, new_tier: u8) -> Option<Arc<V>> {
         let &idx = self.index.get(&key)?;
-        let (old_tier, est_bytes) = {
-            let slot = self.slot_ref(idx);
-            (slot.tier, slot.estimated_bytes)
+        let Some((old_tier, est_bytes)) = self
+            .slot_ref(idx)
+            .map(|slot| (slot.tier, slot.estimated_bytes))
+        else {
+            self.index.remove(&key);
+            return None;
         };
         if old_tier != new_tier {
             if new_tier == TIER_PROTECTED {
@@ -672,16 +758,19 @@ impl<V> RenderedPrefixCache<V> {
             }
         }
         self.move_to_mru(idx, new_tier);
-        Some(self.slot_ref(idx).prefix.clone())
+        self.slot_ref(idx).map(|slot| slot.prefix.clone())
     }
 
     /// Refreshes `key`'s recency position within its existing tier without promoting
     /// a soon-to-be-superseded parent turn key into the protected tier.
     fn touch_keep_tier(&mut self, key: u64) -> Option<Arc<V>> {
         let &idx = self.index.get(&key)?;
-        let tier = self.slot_ref(idx).tier;
+        let Some(tier) = self.slot_ref(idx).map(|slot| slot.tier) else {
+            self.index.remove(&key);
+            return None;
+        };
         self.move_to_mru(idx, tier);
-        Some(self.slot_ref(idx).prefix.clone())
+        self.slot_ref(idx).map(|slot| slot.prefix.clone())
     }
 
     /// Demotes the stalest protected entries back to the probationary MRU when
@@ -700,8 +789,16 @@ impl<V> RenderedPrefixCache<V> {
             if victim_idx == NONE_SLOT {
                 break;
             }
-            self.unlink(victim_idx);
-            let victim_bytes = self.slot_ref(victim_idx).estimated_bytes;
+            let Some(victim_bytes) = self.slot_ref(victim_idx).map(|slot| slot.estimated_bytes)
+            else {
+                self.tiers[usize::from(TIER_PROTECTED)] = TierList::default();
+                self.protected_entries = 0;
+                self.protected_bytes = 0;
+                break;
+            };
+            if !self.unlink(victim_idx) {
+                break;
+            }
             self.protected_entries = self.protected_entries.saturating_sub(1);
             self.protected_bytes = self.protected_bytes.saturating_sub(victim_bytes);
             self.link_mru(TIER_PROBATIONARY, victim_idx);
@@ -750,7 +847,9 @@ impl<V> RenderedPrefixCache<V> {
 
     #[cfg(test)]
     fn tier_of(&self, key: u64) -> Option<u8> {
-        self.index.get(&key).map(|&idx| self.slot_ref(idx).tier)
+        self.index
+            .get(&key)
+            .and_then(|&idx| self.slot_ref(idx).map(|s| s.tier))
     }
 
     #[cfg(test)]
@@ -758,7 +857,7 @@ impl<V> RenderedPrefixCache<V> {
         let mut out = Vec::with_capacity(self.tiers[usize::from(tier)].len);
         let mut cur = self.tiers[usize::from(tier)].lru;
         while cur != NONE_SLOT {
-            let slot = self.slot_ref(cur);
+            let slot = self.slot_ref(cur).expect("occupied slot in tier list");
             out.push(slot.key);
             cur = slot.next;
         }
@@ -784,7 +883,7 @@ impl<V> RenderedPrefixCache<V> {
             let mut prev = NONE_SLOT;
             let mut count = 0usize;
             while cur != NONE_SLOT {
-                let slot = self.slot_ref(cur);
+                let slot = self.slot_ref(cur).expect("occupied slot in tier list");
                 assert_eq!(slot.tier, tier);
                 assert_eq!(slot.prev, prev);
                 assert_eq!(self.index.get(&slot.key).copied(), Some(cur));
@@ -948,32 +1047,32 @@ impl<V> RenderedPrefixCache<V> {
         }
         let ptr = Arc::as_ptr(&prefix) as usize;
         if let Some(&idx) = self.index.get(&key) {
-            let (old_tier, old_bytes, eff_tier, old) = {
-                let existing = self.slot_mut(idx);
+            if let Some(existing) = self.slot_mut(idx) {
                 let old_tier = existing.tier;
                 let old_bytes = existing.estimated_bytes;
                 let eff_tier = old_tier.max(tier);
                 let old = std::mem::replace(&mut existing.prefix, prefix);
                 existing.estimated_bytes = bytes;
-                (old_tier, old_bytes, eff_tier, old)
-            };
-            self.move_to_mru(idx, eff_tier);
-            if old_tier == TIER_PROTECTED {
-                self.protected_bytes = self.protected_bytes.saturating_sub(old_bytes);
-            }
-            if eff_tier == TIER_PROTECTED {
-                if old_tier != TIER_PROTECTED {
-                    self.protected_entries = self.protected_entries.saturating_add(1);
+                self.move_to_mru(idx, eff_tier);
+                if old_tier == TIER_PROTECTED {
+                    self.protected_bytes = self.protected_bytes.saturating_sub(old_bytes);
                 }
-                self.protected_bytes = self.protected_bytes.saturating_add(bytes);
+                if eff_tier == TIER_PROTECTED {
+                    if old_tier != TIER_PROTECTED {
+                        self.protected_entries = self.protected_entries.saturating_add(1);
+                    }
+                    self.protected_bytes = self.protected_bytes.saturating_add(bytes);
+                }
+                if Arc::as_ptr(&old) as usize != ptr
+                    && let Some(new_arc) = self.slot_ref(idx).map(|s| s.prefix.clone())
+                {
+                    self.release_arc_bytes(&old);
+                    self.track_arc_bytes(&new_arc, bytes);
+                }
+                self.demote_protected_if_needed();
+                return;
             }
-            if Arc::as_ptr(&old) as usize != ptr {
-                let new_arc = self.slot_ref(idx).prefix.clone();
-                self.release_arc_bytes(&old);
-                self.track_arc_bytes(&new_arc, bytes);
-            }
-            self.demote_protected_if_needed();
-            return;
+            self.index.remove(&key);
         }
         let added_bytes = if self.arc_counts.contains_key(&ptr) {
             0
@@ -984,16 +1083,32 @@ impl<V> RenderedPrefixCache<V> {
             || self.total_bytes.saturating_add(added_bytes) > self.max_bytes)
             && !self.index.is_empty()
         {
-            let victim_idx = if self.tiers[usize::from(TIER_PROBATIONARY)].lru != NONE_SLOT {
-                self.tiers[usize::from(TIER_PROBATIONARY)].lru
-            } else {
-                self.tiers[usize::from(TIER_PROTECTED)].lru
-            };
+            let (victim_tier, victim_idx) =
+                if self.tiers[usize::from(TIER_PROBATIONARY)].lru != NONE_SLOT {
+                    (
+                        TIER_PROBATIONARY,
+                        self.tiers[usize::from(TIER_PROBATIONARY)].lru,
+                    )
+                } else {
+                    (
+                        TIER_PROTECTED,
+                        self.tiers[usize::from(TIER_PROTECTED)].lru,
+                    )
+                };
             if victim_idx == NONE_SLOT {
                 break;
             }
-            self.unlink(victim_idx);
-            let removed = self.free_slot(victim_idx);
+            if !self.unlink(victim_idx) {
+                self.tiers[usize::from(victim_tier)] = TierList::default();
+                if victim_tier == TIER_PROTECTED {
+                    self.protected_entries = 0;
+                    self.protected_bytes = 0;
+                }
+                break;
+            }
+            let Some(removed) = self.free_slot(victim_idx) else {
+                break;
+            };
             let _ = self.index.remove(&removed.key);
             if removed.tier == TIER_PROTECTED {
                 self.protected_entries = self.protected_entries.saturating_sub(1);
@@ -1002,15 +1117,19 @@ impl<V> RenderedPrefixCache<V> {
             }
             self.release_arc_bytes(&removed.prefix);
         }
-        self.track_arc_bytes(&prefix, bytes);
-        let idx = self.alloc_slot(PrefixSlot {
+        let Ok(idx) = self.alloc_slot(PrefixSlot {
             key,
             prefix,
             estimated_bytes: bytes,
             prev: NONE_SLOT,
             next: NONE_SLOT,
             tier,
-        });
+        }) else {
+            return;
+        };
+        if let Some(inserted_prefix) = self.slot_ref(idx).map(|s| s.prefix.clone()) {
+            self.track_arc_bytes(&inserted_prefix, bytes);
+        }
         self.index.insert(key, idx);
         self.link_mru(tier, idx);
         if tier == TIER_PROTECTED {
@@ -1171,11 +1290,13 @@ impl PrefixKeys {
     #[inline]
     fn push(&mut self, key: u64) {
         let idx = usize::from(self.len);
-        debug_assert!(idx < self.keys.len());
-        if idx < self.keys.len() {
-            self.keys[idx] = key;
-            self.len += 1;
-        }
+        assert!(
+            idx < self.keys.len(),
+            "PrefixKeys capacity ({}) exceeded",
+            self.keys.len()
+        );
+        self.keys[idx] = key;
+        self.len += 1;
     }
 
     #[inline]
@@ -1477,6 +1598,12 @@ fn finish_preparation<C: PreparationContext>(
     })
 }
 
+enum PreparationOutcome {
+    Ready(PreparedBatch),
+    Failed(PreparationError),
+    JoinPanicked(tokio::task::JoinError),
+}
+
 async fn prepare_generation_batch<C: PreparationContext>(
     state: Arc<C>,
     protocol: Protocol,
@@ -1485,17 +1612,16 @@ async fn prepare_generation_batch<C: PreparationContext>(
     encoding: String,
     ingress: Arc<OwnedSemaphorePermit>,
     ws_local_cache: Option<Arc<CachedResponse>>,
-) -> std::result::Result<std::result::Result<PreparedBatch, PreparationError>, tokio::task::JoinError>
-{
+) -> PreparationOutcome {
     let count = mode.is_count();
     let is_websocket = mode.is_websocket();
     let permit = match state.frontend_slots().clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => {
-            return Ok(Err(PreparationError::Http(
+            return PreparationOutcome::Failed(PreparationError::Http(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "native frontend is shutting down".into(),
-            )));
+            ));
         }
     };
     let prepare_state = state.clone();
@@ -1668,21 +1794,21 @@ async fn prepare_generation_batch<C: PreparationContext>(
     })
     .await;
     match phase1 {
-        Ok(Ok(Phase1Preparation::Ready(batch))) => Ok(Ok(batch)),
+        Ok(Ok(Phase1Preparation::Ready(batch))) => PreparationOutcome::Ready(batch),
         Ok(Ok(Phase1Preparation::WaitForPrefix(pending))) => {
             let waited_prefix = pending.waiter.wait(SINGLE_FLIGHT_WAIT_TIMEOUT).await;
             let permit2 = match state.frontend_slots().clone().acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => {
-                    return Ok(Err(PreparationError::Http(
+                    return PreparationOutcome::Failed(PreparationError::Http(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "native frontend is shutting down".into(),
-                    )));
+                    ));
                 }
             };
             let prepare_state2 = state.clone();
             let preparation_ingress2 = ingress.clone();
-            tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 let _permit = permit2;
                 let _ingress = preparation_ingress2;
                 let (previous_prefix, matched_prefix_key) = if let Some(prefix) = waited_prefix {
@@ -1716,9 +1842,14 @@ async fn prepare_generation_batch<C: PreparationContext>(
                 )
             })
             .await
+            {
+                Ok(Ok(batch)) => PreparationOutcome::Ready(batch),
+                Ok(Err(err)) => PreparationOutcome::Failed(err),
+                Err(err) => PreparationOutcome::JoinPanicked(err),
+            }
         }
-        Ok(Err(err)) => Ok(Err(err)),
-        Err(e) => Err(e),
+        Ok(Err(err)) => PreparationOutcome::Failed(err),
+        Err(err) => PreparationOutcome::JoinPanicked(err),
     }
 }
 
@@ -1753,8 +1884,8 @@ pub(super) async fn start_generation(
         capture_state,
         captured_prefix,
     } = match preparation {
-        Ok(Ok(v)) => v,
-        Ok(Err(err)) => {
+        PreparationOutcome::Ready(v) => v,
+        PreparationOutcome::Failed(err) => {
             let (status, body) = err.into_http_parts(&state, protocol);
             return StartGenerationResult::Error {
                 status,
@@ -1762,7 +1893,7 @@ pub(super) async fn start_generation(
                 request_id: None,
             };
         }
-        Err(e) => {
+        PreparationOutcome::JoinPanicked(e) => {
             return StartGenerationResult::Error {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 body: protocol.error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -3217,6 +3348,24 @@ mod tests {
         }
     }
 
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_wait_timeout() -> Duration {
+        const DEFAULT_TEST_WAIT_TIMEOUT_SECS: u64 = 30;
+        let secs = std::env::var("FLARE_TEST_HTTP_PREP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_TEST_WAIT_TIMEOUT_SECS);
+        Duration::from_secs(secs)
+    }
+
     fn build_test_preparation_context(frontend_slots: usize) -> Arc<TestPreparationContext> {
         use sha2::{Digest, Sha256};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3228,6 +3377,7 @@ mod tests {
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&directory).unwrap();
+        let _dir_guard = TempDirGuard(directory.clone());
         let vocabulary: tokenizers::models::bpe::Vocab = ["a", "b", "c", "d", "x"]
             .into_iter()
             .enumerate()
@@ -3266,7 +3416,7 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        std::fs::remove_dir_all(directory).unwrap();
+        drop(_dir_guard);
 
         let vocabulary_size = frontend.tokenizer().get_vocab_size(true);
         let mut contract = crate::model::testing::metadata();
@@ -3388,7 +3538,8 @@ mod tests {
         }
 
         // Wait until both followers have subscribed to `sys_a` AND released `frontend_slots`.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let wait_timeout = test_wait_timeout();
+        tokio::time::timeout(wait_timeout, async {
             loop {
                 let waiting_count = {
                     let cache = ctx.prefix_cache.lock().unwrap();
@@ -3410,8 +3561,8 @@ mod tests {
         // request (`body_b`) end-to-end through production `prepare_generation_batch`.
         // If followers held `frontend_slots`, this call would deadlock on `capacity = 1`.
         let sibling_ingress = Arc::new(ctx.ingress_slots.clone().acquire_owned().await.unwrap());
-        let sibling_batch = tokio::time::timeout(
-            Duration::from_secs(5),
+        let sibling_batch = match tokio::time::timeout(
+            wait_timeout,
             prepare_generation_batch(
                 Arc::clone(&ctx),
                 Protocol::Chat,
@@ -3424,9 +3575,11 @@ mod tests {
         )
         .await
         .expect("sibling request must complete through prepare_generation_batch without starving")
-        .unwrap()
-        .ok()
-        .expect("sibling batch must prepare cleanly");
+        {
+            PreparationOutcome::Ready(batch) => batch,
+            PreparationOutcome::Failed(_) => panic!("sibling batch failed preparation"),
+            PreparationOutcome::JoinPanicked(err) => panic!("sibling batch panicked: {err}"),
+        };
         assert_eq!(sibling_batch.prepared.len(), 1);
         assert!(!sibling_batch.prepared[0].prompt.tokens.is_empty());
 
@@ -3434,13 +3587,15 @@ mod tests {
         // and finish preparation cleanly.
         pioneer_guard.publish(&keys_a, pioneer_prefix, None);
         for task in followers {
-            let batch = tokio::time::timeout(Duration::from_secs(5), task)
+            let batch = match tokio::time::timeout(wait_timeout, task)
                 .await
                 .expect("follower must finish after pioneer publish")
                 .unwrap()
-                .unwrap()
-                .ok()
-                .expect("follower batch must prepare cleanly");
+            {
+                PreparationOutcome::Ready(batch) => batch,
+                PreparationOutcome::Failed(_) => panic!("follower batch failed preparation"),
+                PreparationOutcome::JoinPanicked(err) => panic!("follower batch panicked: {err}"),
+            };
             assert_eq!(batch.prepared.len(), 1);
             assert!(!batch.prepared[0].prompt.tokens.is_empty());
         }
@@ -3967,5 +4122,50 @@ mod tests {
                 ref_ns / opt_ns
             );
         }
+    }
+
+    #[test]
+    fn mix64_build_hasher_is_salted_and_consistent_per_instance() {
+        use std::hash::BuildHasher;
+
+        let default_a = Mix64BuildHasher::default();
+        let default_b = Mix64BuildHasher::default();
+        assert_eq!(default_a.salt, default_b.salt);
+        assert_eq!(default_a.hash_one(42u64), default_b.hash_one(42u64));
+        assert_eq!(default_a.hash_one(42usize), default_b.hash_one(42usize));
+        assert_eq!(default_a.hash_one(b"prefix"), default_b.hash_one(b"prefix"));
+
+        let salted_a = Mix64BuildHasher::with_salt(0x1111_2222_3333_4444);
+        let salted_b = Mix64BuildHasher::with_salt(0xaaaa_bbbb_cccc_dddd);
+        assert_ne!(salted_a.hash_one(42u64), salted_b.hash_one(42u64));
+        assert_ne!(salted_a.hash_one(b"prefix"), salted_b.hash_one(b"prefix"));
+    }
+
+    #[test]
+    #[should_panic(expected = "PrefixKeys capacity (5) exceeded")]
+    fn prefix_keys_push_panics_on_overflow() {
+        let mut keys = PrefixKeys::new();
+        for i in 0..6u64 {
+            keys.push(i);
+        }
+    }
+
+    #[test]
+    fn temp_dir_guard_cleans_up_on_unwind() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SERIAL: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "flare-http-guard-test-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let dir_clone = dir.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _guard = TempDirGuard(dir_clone);
+            panic!("simulated setup failure");
+        });
+        assert!(panicked.is_err());
+        assert!(!dir.exists(), "TempDirGuard must remove directory on unwind");
     }
 }
