@@ -1111,17 +1111,16 @@ mod tests {
                     "expected clean fill at sets={sets} idx={idx}"
                 );
             }
-            // For `sets == 1`, `clock` advanced by `WAYS == capacity()`, so way 0 aged
-            // out by 1 tick. For `sets >= 2`, all `2 * WAYS` ways remain pinned during
-            // `victim`/`insert_advisory` (`clock == 8 < capacity` on `sets >= 3` and
-            // `clock - 1 == 7 < 8` on `sets == 2`). For `sets >= 3`, `insert`'s `tick()`
-            // also leaves all `2 * WAYS` ways pinned, hitting `Victim::AllPinned` in `admit`.
-            if sets >= 2 {
-                assert!(matches!(
-                    pin_opt.victim(target, row_hash(target)),
-                    Victim::AllPinned
-                ));
-            }
+            // Across all `sets >= 1`, filling all `needed_ways` (`WAYS` when `sets == 1`,
+            // `2 * WAYS` when `sets >= 2`) with advisory inserts leaves every way pinned
+            // (`clock == needed_ways`, oldest `accessed == 1`, `clock - 1 < capacity()`),
+            // so `victim` returns `Victim::AllPinned` and `insert_advisory` declines.
+            // For `sets >= 3`, `insert`'s extra `tick()` still leaves `clock - 1 < capacity()`
+            // (`8 < 12`), so `admit` also hits `Victim::AllPinned`.
+            assert!(matches!(
+                pin_opt.victim(target, row_hash(target)),
+                Victim::AllPinned
+            ));
             w.fill(0xEE);
             s.fill(0xDD);
             let adv_opt = pin_opt.insert_advisory(target, &w, &s);
@@ -1131,9 +1130,7 @@ mod tests {
                 (adv_ref.added, adv_ref.evicted),
                 "all-pinned insert_advisory mismatch at sets={sets}"
             );
-            if sets >= 2 {
-                assert!(!adv_opt.added && !adv_opt.evicted);
-            }
+            assert!(!adv_opt.added && !adv_opt.evicted);
             let ins_opt = pin_opt.insert(target, &w, &s);
             let ins_ref = pin_ref.insert(target, &w, &s);
             assert_eq!(
