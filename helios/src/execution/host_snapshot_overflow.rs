@@ -170,15 +170,16 @@ pub(crate) struct PreparedHostTransfer<'a> {
 
 /// Delegates `/proc/meminfo` parsing, cgroup clamping, and reserve-free budget computation
 /// directly to `flare_selene::offload::host_pool_budget_and_total_from_meminfo` so tests execute
-/// the exact production `selene` pipeline without duplicating `/proc/meminfo` parsing.
+/// the exact production `selene` pipeline without duplicating `/proc/meminfo` parsing or
+/// collapsing parse errors into `None`.
 #[cfg(test)]
 fn available_host_memory_bytes_from(
     meminfo: &str,
     clamp: impl FnOnce(u64, u64) -> (u64, u64),
-) -> Option<u64> {
+) -> std::result::Result<u64, String> {
     flare_selene::offload::host_pool_budget_and_total_from_meminfo(meminfo, 0, false, clamp)
-        .ok()
         .map(|(free, _)| free)
+        .map_err(|e| e.to_string())
 }
 
 /// Sample effective available host RAM in bytes on Linux, clamped to cgroup v1/v2 memory
@@ -1890,15 +1891,25 @@ mod tests {
         // Cross-platform meminfo + clamp pipeline (exercises non-Linux targets too).
         assert_eq!(
             available_host_memory_bytes_from(&meminfo, |a, t| (a.min(t), t)),
-            Some(200 * gib)
+            Ok(200 * gib)
         );
         assert_eq!(
             available_host_memory_bytes_from(&meminfo, |a, t| (a.min(12 * gib), t.min(16 * gib))),
-            Some(12 * gib)
+            Ok(12 * gib)
         );
-        assert_eq!(
-            available_host_memory_bytes_from("MemTotal: 1024 kB\n", |a, t| (a, t)),
-            None
+        let missing_avail_err =
+            available_host_memory_bytes_from("MemTotal: 1024 kB\n", |a, t| (a, t))
+                .expect_err("meminfo without MemAvailable/MemFree must return an explicit error");
+        assert!(
+            missing_avail_err.contains("MemAvailable") || missing_avail_err.contains("memory"),
+            "unexpected error for missing MemAvailable: {missing_avail_err}"
+        );
+        let missing_total_err =
+            available_host_memory_bytes_from("MemAvailable: 1024 kB\n", |a, t| (a, t))
+                .expect_err("meminfo without MemTotal must return an explicit error");
+        assert!(
+            missing_total_err.contains("MemTotal"),
+            "unexpected error for missing MemTotal: {missing_total_err}"
         );
 
         #[cfg(target_os = "linux")]
@@ -1935,8 +1946,9 @@ mod tests {
             fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
             let v2_avail = available_host_memory_bytes_from(&meminfo, |a, t| {
                 flare_eos::clamp_linux_cgroup_memory_at(a, t, "0::/slice/leaf\n", &root)
-            });
-            assert_eq!(v2_avail, Some(26 * gib));
+            })
+            .expect("cgroup v2 meminfo");
+            assert_eq!(v2_avail, 26 * gib);
 
             // 2. cgroup v2 tight cap (1 GiB limit, 900 MiB non-reclaimable -> 124 MiB free)
             //    must cause `HostSnapshotPlan::plan` to refuse C1024 activation (`None`) instead
@@ -1947,16 +1959,17 @@ mod tests {
             fs::write(v2_leaf.join("memory.stat"), "inactive_file 0\n").unwrap();
             let v2_tight = available_host_memory_bytes_from(&meminfo, |a, t| {
                 flare_eos::clamp_linux_cgroup_memory_at(a, t, "0::/slice/leaf\n", &root)
-            });
-            assert_eq!(v2_tight, Some(124 * mib));
+            })
+            .expect("cgroup v2 tight meminfo");
+            assert_eq!(v2_tight, 124 * mib);
             let (config_c1024, manifest_c1024) =
                 dp_ep_fixture(256, 92_387, 2_797, 33, 3_043_840, false);
             assert!(
-                HostSnapshotPlan::plan(&config_c1024, &manifest_c1024, v2_tight).is_none(),
-                "tight cgroup v2 cap ({v2_tight:?}) must block host-snapshot activation"
+                HostSnapshotPlan::plan(&config_c1024, &manifest_c1024, Some(v2_tight)).is_none(),
+                "tight cgroup v2 cap ({v2_tight}) must block host-snapshot activation"
             );
             assert!(
-                HostSnapshotPlan::plan(&config_c1024, &manifest_c1024, v2_avail).is_some(),
+                HostSnapshotPlan::plan(&config_c1024, &manifest_c1024, Some(v2_avail)).is_some(),
                 "26 GiB cgroup v2 cap must permit host-snapshot activation"
             );
 
@@ -1980,8 +1993,9 @@ mod tests {
             .unwrap();
             let v1_avail = available_host_memory_bytes_from(&meminfo, |a, t| {
                 flare_eos::clamp_linux_cgroup_memory_at(a, t, "4:memory:/job\n", &root)
-            });
-            assert_eq!(v1_avail, Some(12 * gib));
+            })
+            .expect("cgroup v1 meminfo");
+            assert_eq!(v1_avail, 12 * gib);
 
             let _ = fs::remove_dir_all(&root);
         }
