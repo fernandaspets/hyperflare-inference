@@ -3969,8 +3969,9 @@ impl RequestScheduler {
         // steps so short completing turns drain promptly without starving long prompts.
         // When 0 or 1 lanes are aged, preserve the exact non-storm selection order.
         // Fast path: 0 or 1 eligible slots avoid initializing any inline stack buffer.
+        debug_assert!(self.slots.len() <= u32::MAX as usize);
         let non_rescue_step = self.submitted.0 % SINGLE_PREFILL_AGED_RESCUE_PERIOD != 0;
-        let mut first_eligible: Option<(usize, bool)> = None;
+        let mut first_eligible: Option<(u32, bool)> = None;
         let mut aged_count = 0usize;
         let mut multi_winner: Option<Option<(usize, usize)>> = None;
         for (slot, entry) in self.slots.iter().enumerate() {
@@ -3984,6 +3985,7 @@ impl RequestScheduler {
             if aged {
                 aged_count += 1;
             }
+            let slot_u32 = slot as u32;
             if let Some(first) = first_eligible {
                 multi_winner = Some(self.collect_single_prefill_multi(
                     kind,
@@ -3991,13 +3993,13 @@ impl RequestScheduler {
                     expected_request_kind,
                     non_rescue_step,
                     first,
-                    (slot, aged),
+                    (slot_u32, aged),
                     aged_count,
                     slot + 1,
                 ));
                 break;
             }
-            first_eligible = Some((slot, aged));
+            first_eligible = Some((slot_u32, aged));
         }
         let (work, slot) = match multi_winner {
             Some(winner) => winner?,
@@ -4005,7 +4007,7 @@ impl RequestScheduler {
                 let first = first_eligible?;
                 // With only 1 eligible slot, `aged_count <= 1`, so storm SRPT is never active.
                 let mut selector = SinglePrefillSelector::new(self, kind, capacity, false);
-                selector.eval_slot(self, first.0, first.1);
+                selector.eval_slot(self, first.0 as usize, first.1);
                 selector.finish()?
             }
         };
@@ -4042,7 +4044,8 @@ impl RequestScheduler {
     /// Tier-1 inline collector for [`Self::plan_single_prefill_for_proposal`] when 2 or more
     /// eligible slots exist. Stores up to 64 eligible slots in a 512 B stack buffer and only
     /// enters [`Self::collect_single_prefill_medium`] if a 65th eligible slot is reached,
-    /// preserving strictly ascending `slot` order across all tiers.
+    /// preserving strictly ascending `slot` order across all tiers. Slot indices fit in `u32`
+    /// because [`RequestHandle::slot`] is `u32`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn collect_single_prefill_multi(
@@ -4051,39 +4054,15 @@ impl RequestScheduler {
         capacity: usize,
         expected_request_kind: GraphKind,
         non_rescue_step: bool,
-        first: (usize, bool),
-        second: (usize, bool),
+        first: (u32, bool),
+        second: (u32, bool),
         mut aged_count: usize,
         next_slot: usize,
     ) -> Option<(usize, usize)> {
         const SMALL_INLINE_CAP: usize = 64;
-        if first.0 > u32::MAX as usize || second.0 > u32::MAX as usize {
-            let mut overflow = Vec::with_capacity(self.slots.len().saturating_sub(next_slot) + 2);
-            overflow.push(first);
-            overflow.push(second);
-            for (slot, entry) in self.slots.iter().enumerate().skip(next_slot) {
-                let Some(r) = entry.request.as_ref().filter(|r| {
-                    self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
-                }) else {
-                    continue;
-                };
-                let aged = self.now_ns.saturating_sub(r.accounting.last_progress_ns)
-                    >= SINGLE_PREFILL_STARVATION_AGE_NS;
-                if aged {
-                    aged_count += 1;
-                }
-                overflow.push((slot, aged));
-            }
-            let use_storm_srpt = non_rescue_step && aged_count >= 2;
-            let mut selector = SinglePrefillSelector::new(self, kind, capacity, use_storm_srpt);
-            for (slot, aged) in overflow {
-                selector.eval_slot(self, slot, aged);
-            }
-            return selector.finish();
-        }
         let mut small = [(0u32, false); SMALL_INLINE_CAP];
-        small[0] = (first.0 as u32, first.1);
-        small[1] = (second.0 as u32, second.1);
+        small[0] = first;
+        small[1] = second;
         let mut small_len = 2usize;
         for (slot, entry) in self.slots.iter().enumerate().skip(next_slot) {
             let Some(r) = entry.request.as_ref().filter(|r| {
@@ -4096,8 +4075,9 @@ impl RequestScheduler {
             if aged {
                 aged_count += 1;
             }
-            if small_len < SMALL_INLINE_CAP && slot <= u32::MAX as usize {
-                small[small_len] = (slot as u32, aged);
+            let slot_u32 = slot as u32;
+            if small_len < SMALL_INLINE_CAP {
+                small[small_len] = (slot_u32, aged);
                 small_len += 1;
             } else {
                 return self.collect_single_prefill_medium(
@@ -4106,7 +4086,7 @@ impl RequestScheduler {
                     expected_request_kind,
                     non_rescue_step,
                     &small[..small_len],
-                    (slot, aged),
+                    (slot_u32, aged),
                     aged_count,
                     slot + 1,
                 );
@@ -4130,26 +4110,13 @@ impl RequestScheduler {
         expected_request_kind: GraphKind,
         non_rescue_step: bool,
         prefix: &[(u32, bool)],
-        trigger: (usize, bool),
+        trigger: (u32, bool),
         mut aged_count: usize,
         next_slot: usize,
     ) -> Option<(usize, usize)> {
         const MEDIUM_INLINE_CAP: usize = 192;
-        if trigger.0 > u32::MAX as usize {
-            return self.collect_single_prefill_large(
-                kind,
-                capacity,
-                expected_request_kind,
-                non_rescue_step,
-                prefix,
-                &[],
-                trigger,
-                aged_count,
-                next_slot,
-            );
-        }
         let mut medium = [(0u32, false); MEDIUM_INLINE_CAP];
-        medium[0] = (trigger.0 as u32, trigger.1);
+        medium[0] = trigger;
         let mut medium_len = 1usize;
         for (slot, entry) in self.slots.iter().enumerate().skip(next_slot) {
             let Some(r) = entry.request.as_ref().filter(|r| {
@@ -4162,8 +4129,9 @@ impl RequestScheduler {
             if aged {
                 aged_count += 1;
             }
-            if medium_len < MEDIUM_INLINE_CAP && slot <= u32::MAX as usize {
-                medium[medium_len] = (slot as u32, aged);
+            let slot_u32 = slot as u32;
+            if medium_len < MEDIUM_INLINE_CAP {
+                medium[medium_len] = (slot_u32, aged);
                 medium_len += 1;
             } else {
                 return self.collect_single_prefill_large(
@@ -4173,7 +4141,7 @@ impl RequestScheduler {
                     non_rescue_step,
                     prefix,
                     &medium[..medium_len],
-                    (slot, aged),
+                    (slot_u32, aged),
                     aged_count,
                     slot + 1,
                 );
@@ -4199,20 +4167,15 @@ impl RequestScheduler {
         non_rescue_step: bool,
         prefix_a: &[(u32, bool)],
         prefix_b: &[(u32, bool)],
-        trigger: (usize, bool),
+        trigger: (u32, bool),
         mut aged_count: usize,
         next_slot: usize,
     ) -> Option<(usize, usize)> {
         const LARGE_INLINE_CAP: usize = 256;
         let mut large = [(0u32, false); LARGE_INLINE_CAP];
-        let mut large_len = 0usize;
-        let mut overflow: Vec<(usize, bool)> = Vec::new();
-        if trigger.0 <= u32::MAX as usize {
-            large[0] = (trigger.0 as u32, trigger.1);
-            large_len = 1;
-        } else {
-            overflow.push(trigger);
-        }
+        large[0] = trigger;
+        let mut large_len = 1usize;
+        let mut overflow: Vec<(u32, bool)> = Vec::new();
         for (slot, entry) in self.slots.iter().enumerate().skip(next_slot) {
             let Some(r) = entry.request.as_ref().filter(|r| {
                 self.eligible(r) && self.request_kind(r) == Some(expected_request_kind)
@@ -4224,11 +4187,12 @@ impl RequestScheduler {
             if aged {
                 aged_count += 1;
             }
-            if overflow.is_empty() && large_len < LARGE_INLINE_CAP && slot <= u32::MAX as usize {
-                large[large_len] = (slot as u32, aged);
+            let slot_u32 = slot as u32;
+            if overflow.is_empty() && large_len < LARGE_INLINE_CAP {
+                large[large_len] = (slot_u32, aged);
                 large_len += 1;
             } else {
-                overflow.push((slot, aged));
+                overflow.push((slot_u32, aged));
             }
         }
         let use_storm_srpt = non_rescue_step && aged_count >= 2;
@@ -4236,9 +4200,7 @@ impl RequestScheduler {
         selector.eval_u32_slice(self, prefix_a);
         selector.eval_u32_slice(self, prefix_b);
         selector.eval_u32_slice(self, &large[..large_len]);
-        for (slot, aged) in overflow {
-            selector.eval_slot(self, slot, aged);
-        }
+        selector.eval_u32_slice(self, &overflow);
         selector.finish()
     }
 }
@@ -4310,6 +4272,10 @@ impl SinglePrefillSelector {
     #[inline(always)]
     fn eval_slot(&mut self, scheduler: &RequestScheduler, slot: usize, aged: bool) {
         let r = scheduler.slots[slot].request.as_ref().unwrap();
+        // `r.message_boundaries` is strictly ascending — enforced at admission
+        // (`helios/src/model/admission.rs:269`) — verify unconditionally on every
+        // evaluated slot rather than only inside the `unshared_cold` short-circuit.
+        debug_assert!(r.message_boundaries.is_sorted());
         let cut = scheduler.checkpoint_cut(r);
         let work = scheduler.prefill_work_through(r, self.capacity, cut);
         if work == 0 {
@@ -4393,7 +4359,6 @@ impl SinglePrefillSelector {
         // the first boundary strictly past `r.prefix_tokens` in O(log B).
         let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
         let unshared_cold = !aged && r.prefix_tokens == 0 && {
-            debug_assert!(r.message_boundaries.is_sorted());
             let idx = r
                 .message_boundaries
                 .partition_point(|&b| (b as u64) <= r.prefix_tokens);
@@ -6831,9 +6796,11 @@ mod policy_fast_path_tests {
             && !s.is_non_terminal_prefill(kind, capacity);
         let max_prefill_cap = s.prefill_catalog.last().copied().unwrap_or(0);
         for (slot, entry) in s.slots.iter().enumerate() {
-            let Some(r) = entry.request.as_ref().filter(|r| {
-                s.eligible(r) && s.request_kind(r) == Some(expected_request_kind)
-            }) else {
+            let Some(r) = entry
+                .request
+                .as_ref()
+                .filter(|r| s.eligible(r) && s.request_kind(r) == Some(expected_request_kind))
+            else {
                 continue;
             };
             let cut = s.checkpoint_cut(r);
@@ -6904,6 +6871,234 @@ mod policy_fast_path_tests {
                 .iter()
                 .any(|&b| (b as u64) > r.prefix_tokens && b < r.prompt_tokens);
             let unshared_cold = !aged && r.prefix_tokens == 0 && !has_uncached_boundary;
+            let short_rem_tiebreak = std::cmp::Reverse(if unshared_cold { remaining } else { 0 });
+            if best.is_none_or(
+                |(b_pref, b_prog, b_aged, b_order, b_complete, b_work, b_short, b_slot)| {
+                    (
+                        prefers,
+                        in_progress,
+                        aged,
+                        age_order,
+                        completes_prompt,
+                        work,
+                        short_rem_tiebreak,
+                        std::cmp::Reverse(slot),
+                    ) > (
+                        b_pref,
+                        b_prog,
+                        b_aged,
+                        b_order,
+                        b_complete,
+                        b_work,
+                        b_short,
+                        std::cmp::Reverse(b_slot),
+                    )
+                },
+            ) {
+                best = Some((
+                    prefers,
+                    in_progress,
+                    aged,
+                    age_order,
+                    completes_prompt,
+                    work,
+                    short_rem_tiebreak,
+                    slot,
+                ));
+            }
+        }
+        let (work, slot) = if let Some(b) = best_srpt {
+            (b.5, b.6)
+        } else {
+            let (_, _, _, _, _, work, _, slot) = best?;
+            (work, slot)
+        };
+        let r = s.slots[slot].request.as_ref().unwrap();
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: r.handle,
+                start_position: r.scheduled_consumed,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        let plan = ScheduledPlan {
+            owner: s.plan_owner.clone(),
+            step,
+            epochs: vec![r.epoch],
+            estimated_duration_ns: duration_ns,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            origin: PlanOrigin::Ordinary,
+            cold_seed_prefill: false,
+            selected_cost: s.selected_cost(key),
+            checkpoint_plans: Vec::new(),
+        };
+        Some(PrefillProposalPlan(plan))
+    }
+
+    /// Single-tier 512-slot inline-buffer reference oracle (verbatim implementation prior to
+    /// tiered 64/192/256 collectors, using `partition_point` on sorted `message_boundaries`)
+    /// so differential tests verify bit-exact parity against both the two-pass baseline and
+    /// the single-tier inline collector.
+    fn reference_plan_single_prefill_single_tier(
+        s: &RequestScheduler,
+        kind: GraphKind,
+        capacity: usize,
+    ) -> Option<PrefillProposalPlan> {
+        if !s.submissions.is_empty() || !kind.is_prefill() {
+            return None;
+        }
+        let key = cost::Key {
+            drafts: 0,
+            kind,
+            batch: 1,
+            tokens: capacity,
+            prefill: 0,
+            packed: 0,
+        };
+        let duration_ns = s.costs.duration_key(key)?;
+        let need_scope = s.checkpoint_selections.borrow().is_none();
+        let _checkpoint_selections = need_scope.then(|| s.checkpoint_planning_scope());
+        let expected_request_kind = if kind == GraphKind::ScoredPrefill {
+            GraphKind::ScoredPrefill
+        } else {
+            GraphKind::Prefill
+        };
+        let mut best: Option<(
+            bool,
+            bool,
+            bool,
+            std::cmp::Reverse<u64>,
+            bool,
+            usize,
+            std::cmp::Reverse<u64>,
+            usize,
+        )> = None;
+        const INLINE_ELIGIBLE_CAP: usize = 512;
+        let non_rescue_step = s.submitted.0 % SINGLE_PREFILL_AGED_RESCUE_PERIOD != 0;
+        let mut inline_eligible = [(0u32, false); INLINE_ELIGIBLE_CAP];
+        let mut inline_len = 0usize;
+        let mut overflow_eligible: Vec<(usize, bool)> = Vec::new();
+        let mut aged_count = 0usize;
+        for (slot, entry) in s.slots.iter().enumerate() {
+            let Some(r) = entry
+                .request
+                .as_ref()
+                .filter(|r| s.eligible(r) && s.request_kind(r) == Some(expected_request_kind))
+            else {
+                continue;
+            };
+            let aged = s.now_ns.saturating_sub(r.accounting.last_progress_ns)
+                >= SINGLE_PREFILL_STARVATION_AGE_NS;
+            if aged {
+                aged_count += 1;
+            }
+            if inline_len < INLINE_ELIGIBLE_CAP && slot <= u32::MAX as usize {
+                inline_eligible[inline_len] = (slot as u32, aged);
+                inline_len += 1;
+            } else {
+                overflow_eligible.push((slot, aged));
+            }
+        }
+        if inline_len == 0 && overflow_eligible.is_empty() {
+            return None;
+        }
+        let use_storm_srpt = non_rescue_step && aged_count >= 2;
+        let mut best_srpt: Option<(
+            bool,
+            bool,
+            bool,
+            std::cmp::Reverse<u64>,
+            std::cmp::Reverse<u64>,
+            usize,
+            usize,
+        )> = None;
+        let is_standalone_full_main = kind == GraphKind::Prefill
+            && !s.terminal_prefill_catalog.is_empty()
+            && !s.is_non_terminal_prefill(kind, capacity);
+        let max_prefill_cap = s.prefill_catalog.last().copied().unwrap_or(0);
+        for (slot, aged) in inline_eligible[..inline_len]
+            .iter()
+            .map(|&(slot, aged)| (slot as usize, aged))
+            .chain(overflow_eligible.iter().copied())
+        {
+            let r = s.slots[slot].request.as_ref().unwrap();
+            let cut = s.checkpoint_cut(r);
+            let work = s.prefill_work_through(r, capacity, cut);
+            if work == 0 {
+                continue;
+            }
+            let Some(through) = r.scheduled_consumed.checked_add(work as u64) else {
+                continue;
+            };
+            if through > s.limits.max_sequence_tokens as u64
+                || s.pages_through(r, through) > r.reserved_pages.len()
+            {
+                continue;
+            }
+            let next_stop = cut
+                .unwrap_or(r.prompt_tokens)
+                .min(r.prefill_limit())
+                .min(r.prompt_tokens) as u64;
+            let completes_stop = through >= next_stop;
+            let completes_prompt = through >= r.prompt_tokens as u64;
+            let terminal_only = s.prefill_requires_terminal_completion(r, cut);
+            let resolved = s.resolve_prefill_kind(r, capacity, work, cut);
+            if kind == GraphKind::Prefill && (terminal_only || resolved != GraphKind::Prefill) {
+                continue;
+            }
+            if is_standalone_full_main
+                && !completes_stop
+                && max_prefill_cap > capacity
+                && s.prefill_work_through(r, max_prefill_cap, cut) > work
+            {
+                continue;
+            }
+            let prefers = resolved == kind || (kind == GraphKind::TerminalPrefill && terminal_only);
+            let in_progress = r.scheduled_consumed > r.prefix_tokens;
+            if use_storm_srpt {
+                let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
+                let cand = (
+                    prefers,
+                    in_progress,
+                    completes_prompt,
+                    std::cmp::Reverse(remaining),
+                    std::cmp::Reverse(r.admission_order),
+                    work,
+                    slot,
+                );
+                if best_srpt.is_none_or(|b| {
+                    (b.0, b.1, b.2, b.3, b.4, std::cmp::Reverse(b.6))
+                        < (
+                            cand.0,
+                            cand.1,
+                            cand.2,
+                            cand.3,
+                            cand.4,
+                            std::cmp::Reverse(cand.6),
+                        )
+                }) {
+                    best_srpt = Some(cand);
+                }
+                continue;
+            }
+            let age_order = std::cmp::Reverse(if aged { r.admission_order } else { 0 });
+            let remaining = (r.prompt_tokens as u64).saturating_sub(r.scheduled_consumed);
+            let unshared_cold = !aged && r.prefix_tokens == 0 && {
+                let idx = r
+                    .message_boundaries
+                    .partition_point(|&b| (b as u64) <= r.prefix_tokens);
+                !r.message_boundaries
+                    .get(idx)
+                    .is_some_and(|&b| b < r.prompt_tokens)
+            };
             let short_rem_tiebreak = std::cmp::Reverse(if unshared_cold { remaining } else { 0 });
             if best.is_none_or(
                 |(b_pref, b_prog, b_aged, b_order, b_complete, b_work, b_short, b_slot)| {
@@ -7193,33 +7388,102 @@ mod policy_fast_path_tests {
             (GraphKind::TerminalPrefill, 1024),
             (GraphKind::TerminalPrefill, 2048),
             (GraphKind::TerminalPrefill, 4096),
+            (GraphKind::ScoredPrefill, 256),
+            (GraphKind::ScoredPrefill, 512),
+            (GraphKind::ScoredPrefill, 1024),
+            (GraphKind::ScoredPrefill, 2048),
+            (GraphKind::ScoredPrefill, 4096),
         ];
+
+        let assert_plan_eq = |got: Option<PrefillProposalPlan>,
+                              expected: Option<PrefillProposalPlan>,
+                              label: &str,
+                              oracle: &str,
+                              kind: GraphKind,
+                              cap: usize| match (got, expected) {
+            (None, None) => {}
+            (Some(g), Some(r)) => {
+                assert_eq!(
+                    g.0.step.kind, r.0.step.kind,
+                    "{label} [{oracle}] {kind:?} {cap}"
+                );
+                assert_eq!(
+                    g.0.step.batch_capacity, r.0.step.batch_capacity,
+                    "{label} [{oracle}] {kind:?} {cap}"
+                );
+                assert_eq!(
+                    g.0.step.token_capacity, r.0.step.token_capacity,
+                    "{label} [{oracle}] {kind:?} {cap}"
+                );
+                assert_eq!(
+                    g.0.step.lanes, r.0.step.lanes,
+                    "{label} [{oracle}] {kind:?} {cap}"
+                );
+                assert_eq!(g.0.epochs, r.0.epochs, "{label} [{oracle}] {kind:?} {cap}");
+                assert_eq!(
+                    g.0.estimated_duration_ns, r.0.estimated_duration_ns,
+                    "{label} [{oracle}] {kind:?} {cap}"
+                );
+            }
+            (g, r) => panic!(
+                "{label} [{oracle}] Some/None mismatch {kind:?} {cap}: got={} ref={}",
+                g.is_some(),
+                r.is_some()
+            ),
+        };
 
         let assert_all_shapes = |sched: &RequestScheduler, label: &str| {
             let _scope = sched.checkpoint_planning_scope();
             for &(kind, cap) in &shapes {
                 let got = sched.plan_single_prefill_for_proposal(kind, cap);
-                let expected = reference_plan_single_prefill_for_proposal(sched, kind, cap);
-                match (got, expected) {
-                    (None, None) => {}
-                    (Some(g), Some(r)) => {
-                        assert_eq!(g.0.step.kind, r.0.step.kind, "{label} {kind:?} {cap}");
-                        assert_eq!(
-                            g.0.step.token_capacity, r.0.step.token_capacity,
-                            "{label} {kind:?} {cap}"
-                        );
-                        assert_eq!(g.0.step.lanes, r.0.step.lanes, "{label} {kind:?} {cap}");
-                        assert_eq!(g.0.epochs, r.0.epochs, "{label} {kind:?} {cap}");
-                        assert_eq!(
-                            g.0.estimated_duration_ns, r.0.estimated_duration_ns,
-                            "{label} {kind:?} {cap}"
-                        );
+                let ref_two_pass = reference_plan_single_prefill_for_proposal(sched, kind, cap);
+                let ref_single_tier = reference_plan_single_prefill_single_tier(sched, kind, cap);
+                assert_plan_eq(
+                    sched.plan_single_prefill_for_proposal(kind, cap),
+                    ref_two_pass,
+                    label,
+                    "two_pass",
+                    kind,
+                    cap,
+                );
+                assert_plan_eq(got, ref_single_tier, label, "single_tier", kind, cap);
+            }
+        };
+
+        // Helper that converts a scheduler's prefillers into `prompt_logprobs = true` requests
+        // and registers `GraphKind::ScoredPrefill` durations so scored prefill traverses every
+        // collector tier and overflow tail in-tree.
+        let convert_to_scored = |sched: &mut RequestScheduler| {
+            let scored_caps = [256usize, 512, 1024, 2048, 4096];
+            sched.scored_prefill_catalog = scored_caps.to_vec();
+            let mut scored_graphs = super::super::tests::duration_graphs(256);
+            for &cap in &scored_caps {
+                scored_graphs.push(GraphDescriptor {
+                    name: format!("ScoredPrefill-1-{cap}"),
+                    kind: GraphKind::ScoredPrefill,
+                    sampling_mode: SamplingMode::General,
+                    handle: 1,
+                    batch_capacity: 1,
+                    token_capacity: cap,
+                    prefill_capacity: 0,
+                    packed_token_capacity: 0,
+                    draft_tokens: 0,
+                    confidence_width: 0,
+                    estimated_duration_ns: (cap as u64 / 128).max(1) * 4 * MS,
+                    input_bindings: vec![],
+                    tuned_bindings: vec![],
+                });
+            }
+            sched.costs = super::super::tests::measured_costs(&scored_graphs);
+            sched
+                .costs
+                .advance_to(sched.now_ns, sched.policy.estimate_ttl_ns);
+            sched.bump_catalog_gen();
+            for entry in &mut sched.slots {
+                if let Some(r) = entry.request.as_mut() {
+                    if r.phase == RequestPhase::Prefill {
+                        r.prompt_logprobs = true;
                     }
-                    (g, r) => panic!(
-                        "{label} Some/None mismatch {kind:?} {cap}: got={} ref={}",
-                        g.is_some(),
-                        r.is_some()
-                    ),
                 }
             }
         };
@@ -7372,6 +7636,71 @@ mod policy_fast_path_tests {
             .plan_single_prefill_for_proposal(GraphKind::TerminalPrefill, 256)
             .expect("overflow SRPT tie should pick lower slot 540");
         assert_eq!(tie_win.0.step.lanes[0].request.slot, 540);
+
+        // 8. ScoredPrefill coverage across every collector tier (0, 1, 2, 64, 65, 256, 300)
+        //    and the synthetic 560-slot heap overflow tail, verifying rescue, storm-SRPT,
+        //    tail-winner selection, and deterministic lowest-slot tie-breaking.
+        let mut scored_empty = build_c256_scheduler(64, 0, 0, 0);
+        convert_to_scored(&mut scored_empty);
+        assert_all_shapes(&scored_empty, "scored_zero_prefillers");
+
+        for (n_dec, n_pre) in [(64usize, 1usize), (64, 2), (64, 64), (64, 65), (0, 256)] {
+            let mut scored_tiered = build_c256_scheduler(n_dec, n_pre, 0, 0);
+            convert_to_scored(&mut scored_tiered);
+            scored_tiered.submitted.0 = 0;
+            assert_all_shapes(&scored_tiered, &format!("scored_tier_rescue_{n_pre}"));
+            scored_tiered.submitted.0 = 1;
+            assert_all_shapes(&scored_tiered, &format!("scored_tier_srpt_{n_pre}"));
+        }
+
+        convert_to_scored(&mut tier3);
+        tier3.submitted.0 = 0;
+        assert_all_shapes(&tier3, "scored_tier3_300_rescue");
+        tier3.submitted.0 = 1;
+        assert_all_shapes(&tier3, "scored_tier3_300_srpt");
+
+        convert_to_scored(&mut overflow);
+        // Reset slot 540 so slot 550 is the unique overflow-tail winner first.
+        {
+            let earlier = overflow.slots[540].request.as_mut().unwrap();
+            earlier.prompt_tokens = 1_536;
+            earlier.scheduled_consumed = 0;
+            earlier.consumed_tokens = 0;
+            earlier.admission_order = 540;
+            earlier.accounting.last_progress_ns = overflow.now_ns.saturating_sub(500 * MS);
+        }
+        overflow.submitted.0 = 0;
+        assert_all_shapes(&overflow, "scored_overflow_560_rescue");
+        let scored_rescue_win = overflow
+            .plan_single_prefill_for_proposal(GraphKind::ScoredPrefill, 256)
+            .expect("scored overflow rescue should pick tail slot 550");
+        assert_eq!(scored_rescue_win.0.step.lanes[0].request.slot, 550);
+        overflow.submitted.0 = 1;
+        assert_all_shapes(&overflow, "scored_overflow_560_srpt");
+        let scored_srpt_win = overflow
+            .plan_single_prefill_for_proposal(GraphKind::ScoredPrefill, 256)
+            .expect("scored overflow SRPT should pick tail slot 550");
+        assert_eq!(scored_srpt_win.0.step.lanes[0].request.slot, 550);
+
+        // Restore slot 540 as an equal-key candidate in the overflow tail and verify lowest slot wins.
+        {
+            let earlier = overflow.slots[540].request.as_mut().unwrap();
+            earlier.prompt_tokens = 384;
+            earlier.scheduled_consumed = 256;
+            earlier.consumed_tokens = 256;
+            earlier.prefix_tokens = 0;
+            earlier.message_boundaries = vec![];
+            earlier.admission_order = 0;
+            earlier.accounting.last_progress_ns = overflow
+                .now_ns
+                .saturating_sub(SINGLE_PREFILL_STARVATION_AGE_NS + 10_000 * MS);
+        }
+        overflow.submitted.0 = 1;
+        assert_all_shapes(&overflow, "scored_overflow_560_srpt_tie");
+        let scored_tie_win = overflow
+            .plan_single_prefill_for_proposal(GraphKind::ScoredPrefill, 256)
+            .expect("scored overflow SRPT tie should pick lower slot 540");
+        assert_eq!(scored_tie_win.0.step.lanes[0].request.slot, 540);
     }
 
     #[test]
