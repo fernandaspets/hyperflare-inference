@@ -130,6 +130,13 @@ impl DenseResourceId for SnapshotId {
 /// so membership, insert, and retirement checks execute in O(1) without hashing
 /// or heap churn, falling back to a fast-hashed `HashSet` for huge synthetic
 /// capacities.
+///
+/// Bounds contract: in `Bitset` mode, storage is word-granular
+/// (`capacity.div_ceil(64)` 64-bit words). [`OwnedIdSet::insert`] returns
+/// `false` for IDs beyond the allocated word range (indistinguishable from an
+/// already-owned ID) rather than panicking, while IDs within the trailing bits
+/// of the final word are representable. Callers must enforce logical pool
+/// capacity (`id < capacity`) before inserting.
 #[derive(Clone, Debug)]
 enum OwnedIdSet<T: DenseResourceId> {
     Bitset { bits: Vec<u64>, len: usize },
@@ -1318,10 +1325,10 @@ impl PrefixCheckpointCache {
                 && parent.published_children < 2
                 && parent_len.saturating_mul(2) >= tail_tokens
         });
-        let next_id = self
-            .next_id
-            .checked_add(1)
-            .expect("checked above before committing");
+        let Some(next_id) = self.next_id.checked_add(1) else {
+            self.rollback_owned_pages(marked);
+            return Err("checkpoint ID counter exhausted".into());
+        };
         let id = CheckpointId::new(self.next_id);
         let ready = proposal.ready_after <= self.completed;
         let node = Checkpoint {

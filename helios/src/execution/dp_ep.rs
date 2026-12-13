@@ -66,6 +66,16 @@ type FastPrefixWorkMap = HashMap<u64, (usize, usize), BuildHasherDefault<FastDpE
 /// occasional very long prompt does not permanently pin megabytes per HTTP worker thread.
 const ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP: usize = 4_096;
 
+/// Target hash-table capacity retained in [`NARROW_BURST_PREFIX_SCRATCH`] after
+/// an outlier spike shrinks back down.
+const NARROW_BURST_PREFIX_SCRATCH_RETAIN_CAP: usize = 4_096;
+/// Upper capacity bound above which [`NARROW_BURST_PREFIX_SCRATCH`] clears and
+/// shrinks back to [`NARROW_BURST_PREFIX_SCRATCH_RETAIN_CAP`] so a single huge
+/// cold burst does not pin unbounded memory on every worker thread. Set above
+/// hashbrown's rounded bucket capacity for `4_096` (`7_168`) so normal waves up
+/// to 4k prefixes incur zero shrink or reallocation overhead.
+const NARROW_BURST_PREFIX_SCRATCH_MAX_CAP: usize = 8_192;
+
 thread_local! {
     static NARROW_BURST_PREFIX_SCRATCH: RefCell<FastPrefixWorkMap> =
         RefCell::new(FastPrefixWorkMap::default());
@@ -3671,7 +3681,12 @@ pub(crate) fn should_escalate_narrow_prefill_burst(
         };
         let enough = NARROW_BURST_PREFIX_SCRATCH.with(|cell| {
             if let Ok(mut seen) = cell.try_borrow_mut() {
-                accumulate(&mut seen, per_owner_tokens)
+                let enough = accumulate(&mut seen, per_owner_tokens);
+                if seen.capacity() > NARROW_BURST_PREFIX_SCRATCH_MAX_CAP {
+                    seen.clear();
+                    seen.shrink_to(NARROW_BURST_PREFIX_SCRATCH_RETAIN_CAP);
+                }
+                enough
             } else {
                 let mut seen = FastPrefixWorkMap::with_capacity_and_hasher(
                     total_items,
@@ -15002,9 +15017,112 @@ mod tests {
             parallelizable_tokens >= threshold
         }
 
+        // 0. Independent hand-checked boundary, tie-break, saturation, and
+        //    TLS scratch retention cases (not derived from `legacy_should_escalate`).
+        {
+            let chunk = 100usize;
+            let threshold = 2 * chunk * NARROW_PREFILL_ESCALATION_CHUNKS_PER_RANK;
+            let work = |prefix_hash: u64, uncached_tokens: usize| NarrowOwnedPrefillWork {
+                prefix_hash,
+                uncached_tokens,
+            };
+            // World size < 2 or zero chunk never escalates.
+            assert!(!should_escalate_narrow_prefill_burst(&[], chunk));
+            assert!(!should_escalate_narrow_prefill_burst(
+                &[&[work(1, threshold), work(2, threshold)]],
+                chunk,
+            ));
+            assert!(!should_escalate_narrow_prefill_burst(
+                &[&[work(1, threshold)], &[work(2, threshold)]],
+                0,
+            ));
+            // Zero-token items are ignored: only one active prefix remains.
+            assert!(!should_escalate_narrow_prefill_burst(
+                &[&[work(1, threshold)], &[work(2, 0)]],
+                chunk,
+            ));
+            // Multiple distinct prefixes owned by a single rank never escalate.
+            assert!(!should_escalate_narrow_prefill_burst(
+                &[&[work(1, threshold), work(2, threshold)], &[]],
+                chunk,
+            ));
+            // Exact threshold boundary: `threshold - 1` stays narrow, `threshold` escalates.
+            assert!(!should_escalate_narrow_prefill_burst(
+                &[&[work(1, threshold)], &[work(2, threshold - 1)]],
+                chunk,
+            ));
+            assert!(should_escalate_narrow_prefill_burst(
+                &[&[work(1, threshold)], &[work(2, threshold)]],
+                chunk,
+            ));
+            // Duplicate-prefix tie-break: equal tokens keep the earlier rank (active_owners == 1),
+            // whereas strictly greater tokens transfer ownership to the later rank. Exercise both
+            // the inline (`<= 8` items) and TLS hash-map (`> 8` items, via 8 zero-token pad items)
+            // paths.
+            for &pad_zeros in &[0usize, 8usize] {
+                let mut r0: Vec<NarrowOwnedPrefillWork> =
+                    (0..pad_zeros).map(|i| work(1_000 + i as u64, 0)).collect();
+                r0.push(work(1, threshold));
+                r0.push(work(2, threshold));
+                let r1_tie = [work(2, threshold)];
+                assert!(
+                    !should_escalate_narrow_prefill_burst(&[&r0, &r1_tie], chunk),
+                    "equal-token tie must stay on earlier rank (pad_zeros={pad_zeros})"
+                );
+                let r1_win = [work(2, threshold + 1)];
+                assert!(
+                    should_escalate_narrow_prefill_burst(&[&r0, &r1_win], chunk),
+                    "strictly larger token count must transfer ownership (pad_zeros={pad_zeros})"
+                );
+                // Saturation: two owners at `usize::MAX / 2 + 10` saturate `total_tokens` to
+                // `usize::MAX`, leaving `parallelizable_tokens = usize::MAX - max >= threshold`.
+                let mut s0: Vec<NarrowOwnedPrefillWork> =
+                    (0..pad_zeros).map(|i| work(2_000 + i as u64, 0)).collect();
+                s0.push(work(10, usize::MAX / 2 + 10));
+                let s1 = [work(11, usize::MAX / 2 + 10)];
+                assert!(
+                    should_escalate_narrow_prefill_burst(&[&s0, &s1], chunk),
+                    "balanced saturation must escalate (pad_zeros={pad_zeros})"
+                );
+                // Saturation: one owner at `usize::MAX` saturates both `total_tokens` and
+                // `max_owner_tokens` to `usize::MAX`, so `parallelizable_tokens == 0 < threshold`.
+                let mut d0: Vec<NarrowOwnedPrefillWork> =
+                    (0..pad_zeros).map(|i| work(3_000 + i as u64, 0)).collect();
+                d0.push(work(20, usize::MAX));
+                let d1 = [work(21, threshold)];
+                assert!(
+                    !should_escalate_narrow_prefill_burst(&[&d0, &d1], chunk),
+                    "single-owner usize::MAX saturation collapses parallelizable_tokens to 0 (pad_zeros={pad_zeros})"
+                );
+            }
+            // Outlier burst above `NARROW_BURST_PREFIX_SCRATCH_MAX_CAP` shrinks back cleanly.
+            let big_r0: Vec<NarrowOwnedPrefillWork> = (0..5_000u64).map(|h| work(h, 512)).collect();
+            let big_r1: Vec<NarrowOwnedPrefillWork> =
+                (5_000..10_000u64).map(|h| work(h, 512)).collect();
+            assert!(should_escalate_narrow_prefill_burst(
+                &[&big_r0, &big_r1],
+                chunk,
+            ));
+            NARROW_BURST_PREFIX_SCRATCH.with(|cell| {
+                let scratch = cell.borrow();
+                assert!(scratch.is_empty());
+                assert!(
+                    scratch.capacity() <= NARROW_BURST_PREFIX_SCRATCH_MAX_CAP,
+                    "scratch capacity {} exceeded cap {}",
+                    scratch.capacity(),
+                    NARROW_BURST_PREFIX_SCRATCH_MAX_CAP
+                );
+            });
+            // Subsequent small check still matches expected result after shrink.
+            assert!(should_escalate_narrow_prefill_burst(
+                &[&[work(1, threshold)], &[work(2, threshold)]],
+                chunk,
+            ));
+        }
+
         // 1. Randomized differential parity of `should_escalate_narrow_prefill_burst`
         //    across inline (<=8 items), map (>8 items), stack owners (<=16 ranks),
-        //    and heap-spill owners (>16 ranks), including saturation & ties.
+        //    and heap-spill owners (>16 ranks up to 70), including saturation & ties.
         let mut rng = 0x5EED_C0DE_CAFE_BABEu64;
         let mut next_u64 = || {
             rng ^= rng << 13;
@@ -15012,7 +15130,7 @@ mod tests {
             rng ^= rng << 17;
             rng
         };
-        for &world in &[1usize, 2, 4, 8, 16, 20] {
+        for &world in &[1usize, 2, 4, 8, 16, 20, 64, 65, 70] {
             for trial in 0..48usize {
                 let per_rank_cap = match trial % 4 {
                     0 => 2,
@@ -15132,14 +15250,17 @@ mod tests {
                 .collect();
             let slices: Vec<&[NarrowOwnedPrefillWork]> = owned.iter().map(Vec::as_slice).collect();
             let mut hits = 0u64;
+            let mut digest = 0x243f_6a88_85a3_08d3u64;
             let t0 = Instant::now();
-            for _ in 0..iters {
-                if should_escalate_narrow_prefill_burst(black_box(&slices), 4096) {
+            for iter in 0..iters {
+                let escalated = should_escalate_narrow_prefill_burst(black_box(&slices), 4096);
+                if escalated {
                     hits += 1;
                 }
+                digest = dp_ep_mix64(digest ^ ((iter as u64) << 1) ^ u64::from(escalated));
             }
             let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-            println!("BENCH_DP_EP_ESCALATE_{label} us={us:.2} chk={hits}");
+            println!("BENCH_DP_EP_ESCALATE_{label} us={us:.2} digest={digest:#018x} hits={hits}");
         }
 
         // 2. `try_decide_hetero_prefill_wave` (DP4-EP4 hetero split + homogeneous rescue).
@@ -15195,19 +15316,49 @@ mod tests {
             p.prefill = Some(win_pf);
         }
         const WAVE_ITERS: usize = 200_000;
-        let mut wave_chk = 0u64;
+        let fold_action = |acc: u64, rank: usize, action: DpEpRankAction| -> u64 {
+            let (tag, payload) = match action {
+                DpEpRankAction::Prefill {
+                    graph_index,
+                    packed,
+                } => (1u64, ((graph_index as u64) << 1) | u64::from(packed)),
+                DpEpRankAction::Decode { graph_index } => (2u64, graph_index as u64),
+                DpEpRankAction::SpecWidthOne { graph_index } => (3u64, graph_index as u64),
+                DpEpRankAction::SplitVerify { verify_budget } => (4u64, verify_budget as u64),
+                DpEpRankAction::ZeroLive { graph_index } => (5u64, graph_index as u64),
+            };
+            dp_ep_mix64(acc ^ ((rank as u64) << 40) ^ (tag << 32) ^ payload)
+        };
+        let mut wave_digest = 0x1319_8a2e_0370_7344u64;
         let t_wave = Instant::now();
-        for _ in 0..WAVE_ITERS {
-            if let Some(DpEpWaveDecision::Hetero { actions, .. }) =
-                try_decide_hetero_prefill_wave(&catalog, black_box(&mixed_props), 0, win_pf)
-            {
-                wave_chk += actions.len() as u64;
+        for iter in 0..WAVE_ITERS {
+            match try_decide_hetero_prefill_wave(&catalog, black_box(&mixed_props), 0, win_pf) {
+                Some(DpEpWaveDecision::Hetero { class, actions }) => {
+                    let class_tag = match class {
+                        CollectiveClass::RankLocal => 1u64,
+                        CollectiveClass::EncoderOnly => 2u64,
+                        CollectiveClass::FullMainOnly => 3u64,
+                        CollectiveClass::DraftOnly => 4u64,
+                        CollectiveClass::DraftAndMain => 5u64,
+                    };
+                    wave_digest = dp_ep_mix64(
+                        wave_digest
+                            ^ ((iter as u64) << 8)
+                            ^ (class_tag << 4)
+                            ^ actions.len() as u64,
+                    );
+                    for (rank, action) in actions.into_iter().enumerate() {
+                        wave_digest = fold_action(wave_digest, rank, action);
+                    }
+                }
+                _ => {
+                    wave_digest = dp_ep_mix64(wave_digest ^ ((iter as u64) << 8) ^ 0xff);
+                }
             }
-            if try_decide_hetero_prefill_wave(&catalog, black_box(&homog_props), 0, win_pf)
-                .is_none()
-            {
-                wave_chk += 1;
-            }
+            let homog_none =
+                try_decide_hetero_prefill_wave(&catalog, black_box(&homog_props), 0, win_pf)
+                    .is_none();
+            wave_digest = dp_ep_mix64(wave_digest ^ u64::from(homog_none));
         }
         let wave_ns = t_wave.elapsed().as_secs_f64() * 1e9 / WAVE_ITERS as f64;
 
@@ -15234,14 +15385,36 @@ mod tests {
             }
         }
         let out_ns = t_out.elapsed().as_secs_f64() * 1e9 / OUT_ITERS as f64;
-        let out_chk = ctrl
+        let mut sorted_rungs: Vec<((usize, usize, usize, usize, usize), &SplitRungTiming)> = ctrl
             .buckets
-            .values()
-            .flat_map(|b| b.rungs.iter())
-            .map(|(_, s)| s.total_attempts)
-            .sum::<u64>();
+            .iter()
+            .flat_map(|(&(b, tc, dt, l), bucket)| {
+                bucket.rungs.iter().map(move |&(p, ref s)| ((b, tc, dt, p, l), s))
+            })
+            .collect();
+        sorted_rungs.sort_unstable_by_key(|&(k, _)| k);
+        let mut out_digest = 0xa409_3822_299f_31d0u64;
+        let mut out_attempts = 0u64;
+        for ((b, tc, dt, p, l), s) in sorted_rungs {
+            out_attempts += s.total_attempts;
+            out_digest = dp_ep_mix64(
+                out_digest
+                    ^ ((b as u64) << 48)
+                    ^ ((tc as u64) << 32)
+                    ^ ((dt as u64) << 16)
+                    ^ (p as u64)
+                    ^ ((l as u64) << 8),
+            );
+            out_digest = dp_ep_mix64(
+                out_digest
+                    ^ s.total_attempts
+                    ^ (s.steady_samples << 17)
+                    ^ s.wall_median
+                    ^ s.last_used_step,
+            );
+        }
         println!(
-            "BENCH_DP_EP_WAVE_AND_OUTCOME hetero_pair_ns={wave_ns:.1} record_4ranks_ns={out_ns:.1} chk=({wave_chk},{out_chk})"
+            "BENCH_DP_EP_WAVE_AND_OUTCOME hetero_pair_ns={wave_ns:.1} record_4ranks_ns={out_ns:.1} digest=({wave_digest:#018x},{out_digest:#018x}) attempts={out_attempts}"
         );
     }
 

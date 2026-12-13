@@ -48,9 +48,8 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Zero-`unsafe` SplitMix64 hasher for internal transfer bookkeeping
-/// (`(JobId, u32)` in-flight table and overflow repeat checks; never externally
-/// controlled keys).
+/// Zero-`unsafe` SplitMix64 hasher for internal transfer repeat-check overflow
+/// tables (never externally controlled keys).
 #[derive(Default)]
 struct FastTransferHasher(u64);
 
@@ -235,11 +234,27 @@ pub(crate) fn expand_with_limit_and_resolver(
         ));
     }
     reject_repeats(job)?;
+    let row_descriptors = job.row.as_ref().map_or(0, |_| {
+        if let Some(part) = part {
+            let share = if job.replication.row {
+                part.record_bytes()
+            } else {
+                geometry.page_record_bytes()
+            };
+            if share == 0 {
+                0
+            } else {
+                geometry.row.unit_bytes.div_ceil(share) as usize
+            }
+        } else {
+            1
+        }
+    });
     let min_descriptors = job
         .pages
         .len()
         .saturating_mul(geometry.planes.len())
-        .saturating_add(job.row.as_ref().map_or(0, |(_, slots)| slots.len().max(1)));
+        .saturating_add(row_descriptors);
     descriptors.reserve(min_descriptors);
     for (page, slab) in &job.pages {
         let id = u64::from(page.0);
@@ -320,8 +335,11 @@ pub(crate) fn expand_with_limit_and_resolver(
 /// Uses an inline scan for `<= 8` items, a zero-allocation stack open-addressed
 /// table (`256` slots + 256-bit occupancy mask, handling all integer values
 /// including `0` and `MAX` with zero sentinel collisions) for `<= 128` items
-/// (covering every valid `WINDOW_PAGES == 64` job), and a SplitMix64 `HashSet`
-/// fallback beyond `128`, preserving exact first-duplicate error order.
+/// (covering every valid `WINDOW_PAGES == 64` job), and a defensive SplitMix64
+/// `HashSet` fallback beyond `128`, preserving exact first-duplicate error order.
+/// Note that [`expand_with_limit_and_resolver`] enforces `job.pages.len() <= WINDOW_PAGES`
+/// (`64`) prior to calling `reject_repeats`, so the `> 128` page-id branch is a
+/// defensive fallback for direct/unit callers or future larger windows.
 fn reject_repeats(job: &Job) -> Result<()> {
     const STACK_TABLE_CAP: usize = 256;
     const STACK_TABLE_MASK: usize = STACK_TABLE_CAP - 1;
@@ -364,6 +382,9 @@ fn reject_repeats(job: &Job) -> Result<()> {
             }
         }
     } else {
+        // Defensive fallback: production `expand_with_limit_and_resolver` enforces
+        // `job.pages.len() <= WINDOW_PAGES` (64) first, so this arm is only reached
+        // by direct unit tests or if `WINDOW_PAGES` grows beyond `STACK_MAX_ITEMS`.
         let mut seen =
             FastTransferSet::with_capacity_and_hasher(page_count, BuildHasherDefault::default());
         for &(page, _) in &job.pages {
@@ -3490,6 +3511,111 @@ mod tests {
                 ))
             };
             assert_same(&mk_job(pages, row), &format!("fuzz trial={trial}"));
+        }
+
+        // 3. Full-window (64-page) `expand` descriptor-tuple differential:
+        //    compare fresh `Vec::new()` against a pre-populated warm `Vec` across
+        //    both unmapped (`part = None`, Out/In) and split `RankPart` (multi-plane
+        //    + multi-piece row, including trailing extra row slots to verify the
+        //    tightened `pieces` reserve).
+        {
+            let geom = geometry(128, &[("k", 4096), ("v", 4096), ("sel", 100)], 20_000);
+            let layout = Layout::new(std::slice::from_ref(&geom)).unwrap();
+            let rank = &layout.ranks[0];
+            for direction in [Direction::Out, Direction::In] {
+                let job = Job {
+                    target_rank: None,
+                    codec: None,
+                    replication: Default::default(),
+                    id: JobId(88),
+                    window: 5,
+                    direction,
+                    pages: (0..WINDOW_PAGES)
+                        .map(|i| (PageId(i as u32 + 1), 0x10_0000 + i * 0x8000))
+                        .collect(),
+                    row: Some((StateSlotId(2), vec![0x8000_0000])),
+                };
+                let mut fresh = Vec::new();
+                expand(&geom, rank, None, &job, &mut fresh).unwrap();
+                let mut warm = Vec::with_capacity(WINDOW_PAGES * 3 + 8);
+                warm.push(Descriptor {
+                    destination: 0xDEAD,
+                    source: 0xBEEF,
+                    bytes: 1,
+                });
+                expand(&geom, rank, None, &job, &mut warm).unwrap();
+                assert_eq!(
+                    fresh, warm,
+                    "unmapped 64-page expand mismatch ({direction:?})"
+                );
+                assert_eq!(fresh.len(), WINDOW_PAGES * 3 + 1);
+                assert_eq!(
+                    fresh.iter().map(|d| d.bytes as u64).sum::<u64>(),
+                    WINDOW_PAGES as u64 * geom.page_bytes() + geom.row.unit_bytes
+                );
+            }
+
+            // Split RankPart with 64 pages × 3 planes + 3-piece row (`30_000 / 12_288 => 3`
+            // pieces with 4 KiB-aligned planes) and extra unused trailing slots in `row.1`
+            // (must emit only `pieces` row descriptors and reserve tightly for `pieces`, not
+            // `slots.len()`).
+            let ranks = [
+                geometry(128, &[("k", 4096), ("v", 4096), ("sel", 100)], 30_000),
+                geometry(128, &[("k", 4096), ("v", 4096), ("sel", 100)], 30_000),
+            ];
+            let split_layout = Layout::new(&ranks).unwrap();
+            let split_rank = &split_layout.ranks[1];
+            let page_record = split_layout.page_record_bytes as usize;
+            let page_part = ranks[1].page_record_bytes() as usize;
+            let total_slots = WINDOW_PAGES + 12;
+            let start = 0x7e00_0000_0000usize;
+            let page_base = 0x7e00_0100_0000usize;
+            let part = rank_part(
+                start..start + (16 << 20),
+                (page_record, total_slots, page_base, page_part),
+            );
+            let pieces = ranks[1]
+                .row
+                .unit_bytes
+                .div_ceil(ranks[1].page_record_bytes()) as usize;
+            assert_eq!(pieces, 3);
+            let split_job = Job {
+                target_rank: None,
+                codec: None,
+                replication: Default::default(),
+                id: JobId(89),
+                window: 6,
+                direction: Direction::Out,
+                pages: (0..WINDOW_PAGES)
+                    .map(|i| (PageId(i as u32 + 1), start + i * page_record))
+                    .collect(),
+                row: Some((
+                    StateSlotId(4),
+                    (0..10)
+                        .map(|j| start + (WINDOW_PAGES + j) * page_record)
+                        .collect(),
+                )),
+            };
+            let mut fresh = Vec::new();
+            expand(&ranks[1], split_rank, Some(&part), &split_job, &mut fresh).unwrap();
+            let mut warm = Vec::with_capacity(WINDOW_PAGES * 3 + pieces + 4);
+            warm.push(Descriptor {
+                destination: 1,
+                source: 2,
+                bytes: 3,
+            });
+            expand(&ranks[1], split_rank, Some(&part), &split_job, &mut warm).unwrap();
+            assert_eq!(fresh, warm, "split RankPart 64-page expand mismatch");
+            assert_eq!(fresh.len(), WINDOW_PAGES * 3 + pieces);
+            assert_eq!(
+                fresh.capacity(),
+                WINDOW_PAGES * 3 + pieces,
+                "fresh Vec should reserve exactly pages*planes + pieces, ignoring extra trailing row slots"
+            );
+            assert_eq!(
+                fresh.iter().map(|d| d.bytes as u64).sum::<u64>(),
+                WINDOW_PAGES as u64 * ranks[1].page_bytes() + ranks[1].row.unit_bytes
+            );
         }
     }
 
