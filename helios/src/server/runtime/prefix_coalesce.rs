@@ -37,17 +37,35 @@ fn scheduler_can_publish_checkpoint(scheduler: &RequestScheduler) -> bool {
             .is_some()
 }
 
+/// Phase-level pending predicate shared by per-boundary checks and the per-leader
+/// `max_target` upper-bound filter in [`find_leader_inner`].
+///
+/// Monotone in `target_tokens` across every [`RequestPhase`]: if `phase_pending_at`
+/// is `false` at `max_target`, it is guaranteed `false` for every `target <= max_target`.
 #[inline]
-fn live_pending_at(live: &LiveRequest, target_tokens: usize) -> bool {
+fn phase_pending_at(
+    phase: RequestPhase,
+    consumed_tokens: u64,
+    scheduled_consumed: u64,
+    target_tokens: usize,
+) -> bool {
     let target = target_tokens as u64;
-    match live.phase {
-        RequestPhase::Initialize | RequestPhase::Restore => live.consumed_tokens < target,
-        RequestPhase::Prefill => {
-            live.consumed_tokens < target && live.scheduled_consumed() <= target
-        }
-        RequestPhase::Snapshot => live.consumed_tokens <= target,
+    match phase {
+        RequestPhase::Initialize | RequestPhase::Restore => consumed_tokens < target,
+        RequestPhase::Prefill => consumed_tokens < target && scheduled_consumed <= target,
+        RequestPhase::Snapshot => consumed_tokens <= target,
         _ => false,
     }
+}
+
+#[inline]
+fn live_pending_at(live: &LiveRequest, target_tokens: usize) -> bool {
+    phase_pending_at(
+        live.phase,
+        live.consumed_tokens,
+        live.scheduled_consumed(),
+        target_tokens,
+    )
 }
 
 /// Returns `true` while `leader` is still actively prefilling toward `target_tokens` or running
@@ -72,7 +90,11 @@ pub(super) fn leader_pending(
 /// matching ranges while stopping at the first differing block on divergence.
 #[inline]
 fn compare_prefix_chunked(a: &[u32], b: &[u32]) -> Option<usize> {
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "compare_prefix_chunked requires equal-length slices"
+    );
     const CHUNK: usize = 256;
     let mut offset = 0usize;
     let mut a_chunks = a.chunks_exact(CHUNK);
@@ -248,32 +270,17 @@ fn find_leader_inner<'a>(
         };
         // Never wait behind a leader that has less progress toward the shared prefix than the
         // candidate already hits in the GPU cache, or whose phase has already passed `max_target`.
-        if live.consumed_tokens < resident_tokens as u64 {
+        // Because `live_pending_at` is monotone in `target_tokens`, rejecting when
+        // `!live_pending_at(live, max_target)` skips only leaders for which no boundary in
+        // `[min_target..=max_target]` can be pending.
+        if live.consumed_tokens < resident_tokens as u64 || !live_pending_at(live, max_target) {
             continue;
         }
-        match live.phase {
-            RequestPhase::Initialize | RequestPhase::Restore => {
-                if live.consumed_tokens >= max_target as u64 {
-                    continue;
-                }
-            }
-            RequestPhase::Prefill => {
-                if live.consumed_tokens >= max_target as u64
-                    || live.scheduled_consumed() > max_target as u64
-                {
-                    continue;
-                }
-            }
-            RequestPhase::Snapshot => {
-                if live.consumed_tokens > max_target as u64 {
-                    continue;
-                }
-            }
-            _ => continue,
-        }
 
-        // Per-leader prefix bounds guarantee each token index in `[0..max_target)` is compared
-        // at most once across all candidate boundaries of this leader.
+        // Per-leader prefix bounds guarantee each token index in `[0..max_target)` is
+        // chunk-compared at most once across all candidate boundaries of this leader
+        // (individual boundary-interior probes below may re-read up to four probe indices
+        // before scanning).
         let mut verified_match = 0usize;
         let mut first_mismatch = usize::MAX;
 
@@ -1602,8 +1609,9 @@ mod tests {
             worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
         }
 
-        // Compare optimized vs naive reference across 200 randomized candidate prompts and
-        // every combination of `(resident_tokens, exclude_slot, check_local_plan, skip_shadow)`.
+        // Compare optimized vs naive reference across 200 randomized candidate queries x 2
+        // `(skip_shadow, check_local)` configurations (400 differential comparisons) covering
+        // varied `(resident_tokens, exclude_slot)` inputs.
         for q in 0..200usize {
             let mut cand_tokens = base_prompt.clone();
             let cand_len = 256 + ((next_u64() as usize) % 13) * 256;
@@ -1674,6 +1682,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn phase_pending_at_is_monotone_in_target_across_all_phases() {
+        let phases = [
+            RequestPhase::Initialize,
+            RequestPhase::Inbound,
+            RequestPhase::Restore,
+            RequestPhase::Vision,
+            RequestPhase::Prefill,
+            RequestPhase::Resume,
+            RequestPhase::Decode,
+            RequestPhase::Snapshot,
+            RequestPhase::Finishing,
+        ];
+        for phase in phases {
+            for consumed in [0u64, 1, 64, 128, 256] {
+                for scheduled_delta in [0u64, 1, 64, 128] {
+                    let scheduled = consumed + scheduled_delta;
+                    for max_target in [0usize, 1, 64, 128, 256, 384] {
+                        let any_le_max = (0..=max_target)
+                            .any(|t| phase_pending_at(phase, consumed, scheduled, t));
+                        let at_max = phase_pending_at(phase, consumed, scheduled, max_target);
+                        assert_eq!(
+                            at_max, any_le_max,
+                            "monotonicity violated for phase={phase:?} consumed={consumed} scheduled={scheduled} max_target={max_target}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "equal-length slices")]
+    fn compare_prefix_chunked_panics_on_mismatched_lengths() {
+        let a = [1u32, 2, 3];
+        let b = [1u32, 2];
+        let _ = compare_prefix_chunked(&a, &b);
     }
 
     #[test]
@@ -1768,8 +1815,7 @@ mod tests {
             churn_cand_toks[0] = 240_000;
             let (churn_cand, _g3) = harness.incoming(churn_cand_toks, 4);
 
-            let base_iters = (128 * 64 / slots).max(16);
-            let opt_iters = 500usize;
+            let iters = (128 * 64 / slots).max(32);
             for (label, cand, narrow) in [
                 ("cold_storm_anchor", &anchor_cand.prompt, false),
                 ("multiturn_diverge_16k", &diverge_cand.prompt, false),
@@ -1842,14 +1888,9 @@ mod tests {
 
                 let mut base_runs = [0.0f64; 3];
                 let mut opt_runs = [0.0f64; 3];
-                let o_iters = if label == "multiturn_diverge_16k" {
-                    base_iters
-                } else {
-                    opt_iters
-                };
                 for r in 0..3 {
                     let t0 = Instant::now();
-                    for _ in 0..base_iters {
+                    for _ in 0..iters {
                         black_box(find_leader_naive_reference(
                             &worker.active,
                             &worker.scheduler,
@@ -1861,10 +1902,10 @@ mod tests {
                             !narrow,
                         ));
                     }
-                    base_runs[r] = t0.elapsed().as_nanos() as f64 / base_iters as f64;
+                    base_runs[r] = t0.elapsed().as_nanos() as f64 / iters as f64;
 
                     let t1 = Instant::now();
-                    for _ in 0..o_iters {
+                    for _ in 0..iters {
                         if narrow {
                             black_box(find_narrow_leader(
                                 &worker.active,
@@ -1885,7 +1926,7 @@ mod tests {
                             ));
                         }
                     }
-                    opt_runs[r] = t1.elapsed().as_nanos() as f64 / o_iters as f64;
+                    opt_runs[r] = t1.elapsed().as_nanos() as f64 / iters as f64;
                 }
                 base_runs.sort_by(f64::total_cmp);
                 opt_runs.sort_by(f64::total_cmp);
