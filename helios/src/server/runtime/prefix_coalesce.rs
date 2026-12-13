@@ -28,13 +28,43 @@ fn prompt_is_coalesceable(prompt: &Prompt) -> bool {
         && prompt.data.spans.is_empty()
 }
 
-fn scheduler_can_publish_checkpoint(scheduler: &RequestScheduler) -> bool {
+#[inline]
+pub(super) fn prompt_can_coalesce(
+    page_tokens: usize,
+    prompt: &Prompt,
+    resident_tokens: usize,
+) -> bool {
+    prompt_is_coalesceable(prompt)
+        && prompt.tokens.len().saturating_sub(resident_tokens) >= min_coalesce_gain(page_tokens)
+}
+
+pub(super) fn scheduler_can_publish_checkpoint(scheduler: &RequestScheduler) -> bool {
     scheduler.free_snapshot_count() > 0
         || scheduler
             .cache()
             .evictable_snapshots(None, true, None)
             .next()
             .is_some()
+}
+
+/// Returns `true` when `handle` is live in a phase where [`live_pending_at`] can
+/// still return `true` for some future checkpoint boundary (`Initialize`, `Restore`,
+/// `Prefill`, or `Snapshot`). Active slots already in `Decode` (or `Inbound`) can
+/// never act as in-flight prefix leaders and may be skipped in O(1).
+#[inline]
+pub(super) fn slot_is_potential_leader(
+    scheduler: &RequestScheduler,
+    handle: RequestHandle,
+) -> bool {
+    scheduler.request(handle).is_ok_and(|live| {
+        matches!(
+            live.phase,
+            RequestPhase::Initialize
+                | RequestPhase::Restore
+                | RequestPhase::Prefill
+                | RequestPhase::Snapshot
+        )
+    })
 }
 
 /// Phase-level pending predicate shared by per-boundary checks and the per-leader
@@ -131,7 +161,42 @@ pub(super) fn find_leader<'a>(
     if !scheduler_can_publish_checkpoint(scheduler) {
         return None;
     }
-    find_leader_inner(
+    find_leader_over_slots(
+        0..active.len(),
+        active,
+        scheduler,
+        page_tokens,
+        candidate,
+        resident_tokens,
+        exclude_slot,
+        true,
+        true,
+    )
+}
+
+/// Fast path of [`find_leader`] restricted to a caller-supplied ascending slice of
+/// active non-shadow slots currently in a potential leader phase
+/// (`Initialize | Restore | Prefill | Snapshot`) and a precomputed
+/// `can_publish_checkpoint` predicate.
+///
+/// Bit-exact identical to [`find_leader`] when `leader_slots` is sorted ascending
+/// and contains every active non-shadow slot for which [`slot_is_potential_leader`]
+/// holds; exits in O(1) during steady-state decode when no slot is prefilling.
+pub(super) fn find_leader_in_slots<'a>(
+    active: &[Option<Active<'a>>],
+    leader_slots: &[usize],
+    scheduler: &RequestScheduler,
+    can_publish: bool,
+    page_tokens: usize,
+    candidate: &Prompt,
+    resident_tokens: usize,
+    exclude_slot: Option<usize>,
+) -> Option<(RequestHandle, usize)> {
+    if !can_publish || leader_slots.is_empty() {
+        return None;
+    }
+    find_leader_over_slots(
+        leader_slots.iter().copied(),
         active,
         scheduler,
         page_tokens,
@@ -163,7 +228,8 @@ pub(super) fn find_narrow_leader<'a>(
     if snapshots_limit == 0 {
         return None;
     }
-    find_leader_inner(
+    find_leader_over_slots(
+        0..active.len(),
         active,
         scheduler,
         page_tokens,
@@ -175,7 +241,33 @@ pub(super) fn find_narrow_leader<'a>(
     )
 }
 
+#[cfg(test)]
 fn find_leader_inner<'a>(
+    active: &[Option<Active<'a>>],
+    scheduler: &RequestScheduler,
+    page_tokens: usize,
+    candidate: &Prompt,
+    resident_tokens: usize,
+    exclude_slot: Option<usize>,
+    skip_shadow_replicas: bool,
+    check_local_plan: bool,
+) -> Option<(RequestHandle, usize)> {
+    find_leader_over_slots(
+        0..active.len(),
+        active,
+        scheduler,
+        page_tokens,
+        candidate,
+        resident_tokens,
+        exclude_slot,
+        skip_shadow_replicas,
+        check_local_plan,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_leader_over_slots<'a, I: Iterator<Item = usize>>(
+    slots: I,
     active: &[Option<Active<'a>>],
     scheduler: &RequestScheduler,
     page_tokens: usize,
@@ -205,29 +297,37 @@ fn find_leader_inner<'a>(
     );
     let mut best: Option<(LeaderScore, RequestHandle, usize)> = None;
 
-    for (slot, entry) in active.iter().enumerate() {
+    for slot in slots {
         if exclude_slot == Some(slot) {
             continue;
         }
-        let Some(leader) = entry.as_ref() else {
+        let Some(leader) = active.get(slot).and_then(Option::as_ref) else {
             continue;
         };
+        let a_tokens = &leader.incoming.prompt.tokens;
+        let max_target = a_tokens.len().min(c_tokens.len());
+        if max_target < min_target {
+            continue;
+        }
+        // Reject unrelated leaders on token 0 in O(1) before comparing full
+        // `core_parameters` structs or touching scheduler state.
+        if a_tokens[0] != c_tokens[0]
+            || a_tokens[min_target - 1] != c_tokens[min_target - 1]
+            || a_tokens[min_target / 2] != c_tokens[min_target / 2]
+        {
+            continue;
+        }
         if (skip_shadow_replicas && leader.incoming.shadow_replica)
             || !prompt_is_coalesceable(&leader.incoming.prompt)
             || leader.incoming.prompt.core_parameters != candidate.core_parameters
         {
             continue;
         }
-        let a_tokens = &leader.incoming.prompt.tokens;
-        let max_target = a_tokens.len().min(c_tokens.len());
-        if max_target < min_target {
-            continue;
-        }
 
         let a_bounds = &leader.incoming.prompt.message_boundaries;
         let anchor = a_bounds.last().copied().unwrap_or(a_tokens.len());
 
-        // Upper-bound score pruning before touching token memory or scheduler state.
+        // Upper-bound score pruning before touching scheduler state or full token scans.
         if let Some((best_score, _, _)) = best {
             if best_score.0 {
                 // Once any anchor match exists, only an anchor match can beat it.
@@ -254,15 +354,6 @@ fn find_leader_inner<'a>(
                     continue;
                 }
             }
-        }
-
-        // Every valid target includes `[0..min_target)`; reject unrelated leaders in O(1)
-        // before querying scheduler state or iterating message boundaries.
-        if a_tokens[0] != c_tokens[0]
-            || a_tokens[min_target - 1] != c_tokens[min_target - 1]
-            || a_tokens[min_target / 2] != c_tokens[min_target / 2]
-        {
-            continue;
         }
 
         let Ok(live) = scheduler.request(leader.request) else {
@@ -2087,6 +2178,587 @@ mod tests {
                     opt_res.map(|(_, t)| t),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn runtime_admit_in_place_deferral_and_leader_slots_match_reference_behavior() {
+        let make_shared = |id: u32, len: usize| -> Vec<u32> {
+            let mut tokens: Vec<u32> = (0..len).map(|i| (i as u32) % 5).collect();
+            for j in 0..8 {
+                tokens[len - 1 - j] = ((id >> (j * 2)) & 3) + 1;
+            }
+            tokens
+        };
+        let make_distinct = |id: u32, len: usize| -> Vec<u32> {
+            let mut tokens: Vec<u32> = (0..len)
+                .map(|i| ((i as u32).wrapping_add(id.wrapping_mul(3))) % 5)
+                .collect();
+            tokens[0] = (id % 4) + 1;
+            tokens[1] = ((id / 4) % 4) + 1;
+            tokens[2] = ((id / 16) % 4) + 1;
+            tokens[3] = ((id / 64) % 4) + 1;
+            tokens
+        };
+
+        // 1. Differential parity of `find_leader_in_slots` + `slot_is_potential_leader`
+        //    against full-scan `find_leader` across mixed phases (Initialize, Prefill,
+        //    Decode, empty gaps) and both zero-snapshot and positive-snapshot limits.
+        let harness = TestHarness::new(16, 2048, 32, 512);
+        let (mut worker, _tx) = harness.worker();
+        let mut decode_streams = Vec::new();
+        for i in 0..3u32 {
+            let (inc, stream) = harness.incoming(make_distinct(100 + i, 64), 32);
+            decode_streams.push(stream);
+            worker.enqueue(vec![inc]);
+        }
+        let _ = worker.admit().unwrap();
+        let mut seq = 0u64;
+        loop {
+            let all_decode = (0..3).all(|slot| {
+                worker.active[slot].as_ref().is_some_and(|a| {
+                    worker
+                        .scheduler
+                        .request(a.request)
+                        .is_ok_and(|live| live.phase == RequestPhase::Decode)
+                })
+            });
+            if all_decode {
+                break;
+            }
+            let (step, _) = worker.plan().unwrap();
+            let step = step.expect("step to advance decoders");
+            seq += 1;
+            let fence = Fence(seq);
+            worker.reserve_and_pack(&step, fence).unwrap();
+            let mut records = vec![CompletionRecord::default(); 16];
+            for lane in &step.lanes {
+                let live = worker.scheduler.request(lane.request).unwrap();
+                let new_consumed = lane.start_position + lane.tokens as u64;
+                let sampled = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                    || (matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                        && new_consumed == live.prompt_tokens as u64);
+                records[lane.request.slot as usize] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: seq as i64,
+                    consumed_tokens: new_consumed as i64,
+                    generated_tokens: live.generated_tokens as i64 + i64::from(sampled),
+                    token_id: if sampled { 1 } else { -1 },
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            let frame = FrameCompletion {
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                packed_grammar_drafts: None,
+                fence,
+                graph_index: worker
+                    .inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.unique_graph_index(&step))
+                    .unwrap_or(0),
+                timing: Default::default(),
+                records: records.into(),
+            };
+            worker.complete(step.kind, frame).unwrap();
+            let _ = worker.publish().unwrap();
+        }
+        // Leave an empty slot gap at slot 1 while adding two Initialize/Prefill leaders.
+        if let Some(active) = worker.clear_active_slot(1) {
+            worker.scheduler.cancel(active.request).unwrap();
+        }
+        let (mut l_a, _la_stream) = harness.incoming(make_shared(1, 1024), 4);
+        l_a.prompt.message_boundaries = vec![512];
+        l_a.prompt.preserve_message_anchor = true;
+        let (mut l_b, _lb_stream) = harness.incoming(make_distinct(200, 1024), 4);
+        l_b.prompt.message_boundaries = vec![512];
+        l_b.prompt.preserve_message_anchor = true;
+        worker.enqueue(vec![l_a, l_b]);
+        let _ = worker.admit().unwrap();
+
+        let expected_slots: Vec<usize> = worker
+            .active
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                slot.as_ref()
+                    .is_some_and(|active| {
+                        slot_is_potential_leader(&worker.scheduler, active.request)
+                    })
+                    .then_some(idx)
+            })
+            .collect();
+        assert_eq!(
+            expected_slots.len(),
+            2,
+            "only the 2 non-Decode slots are potential leaders"
+        );
+        let can_publish = scheduler_can_publish_checkpoint(&worker.scheduler);
+        assert!(can_publish);
+        for probe_tokens in [
+            make_shared(99, 1024),
+            make_distinct(200, 1024),
+            make_distinct(999, 1024),
+            make_shared(5, 192),
+        ] {
+            let (mut probe, _ps) = harness.incoming(probe_tokens, 4);
+            probe.prompt.message_boundaries = vec![512];
+            for resident in [0usize, 256, 512, 896] {
+                let reference = find_leader(
+                    &worker.active,
+                    &worker.scheduler,
+                    64,
+                    &probe.prompt,
+                    resident,
+                    None,
+                );
+                let indexed = find_leader_in_slots(
+                    &worker.active,
+                    &expected_slots,
+                    &worker.scheduler,
+                    can_publish,
+                    64,
+                    &probe.prompt,
+                    resident,
+                    None,
+                );
+                assert_eq!(
+                    indexed, reference,
+                    "find_leader_in_slots diverged from find_leader (resident={resident})"
+                );
+            }
+        }
+        drop(decode_streams);
+
+        // 2. In-place deferral preserves exact FIFO ordering across coalesced followers,
+        //    admits unrelated requests behind them without HOL blocking, and cleanly
+        //    reaps mid-burst cancelled followers (leaving zero stale plan cache entries).
+        let (mut worker, _tx) = harness.worker();
+        assert!(worker.verify_cached_plan_parity);
+        let mut streams = Vec::new();
+        let mut batch = Vec::new();
+        for i in 0..6u32 {
+            let (mut inc, stream) = harness.incoming(make_shared(i, 1024), 2);
+            inc.prompt.message_boundaries = vec![512];
+            inc.prompt.preserve_message_anchor = true;
+            streams.push(Some(stream));
+            batch.push(inc);
+        }
+        // Two unrelated requests queued behind the shared burst must bypass in-place.
+        for u in 0..2u32 {
+            let (inc, stream) = harness.incoming(make_distinct(500 + u, 384), 2);
+            streams.push(Some(stream));
+            batch.push(inc);
+        }
+        worker.enqueue(batch);
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.active_count(), 3, "1 shared leader + 2 unrelated");
+        assert_eq!(worker.pending.len(), 5, "5 followers deferred in place");
+        let order_before: Vec<Vec<u32>> = worker
+            .pending
+            .iter()
+            .map(|req| req.prompt.tokens[1016..].to_vec())
+            .collect();
+        let expected_order: Vec<Vec<u32>> = (1..6u32)
+            .map(|i| make_shared(i, 1024)[1016..].to_vec())
+            .collect();
+        assert_eq!(
+            order_before, expected_order,
+            "in-place deferral must preserve exact FIFO order"
+        );
+
+        // Cancel follower index 2 (id=3) mid-deferral and re-run admit() with unblocked flags.
+        streams[3].take();
+        for req in worker.pending.iter_mut() {
+            req.blocked = None;
+        }
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.pending.len(), 4, "cancelled follower must be reaped");
+        let order_after_cancel: Vec<Vec<u32>> = worker
+            .pending
+            .iter()
+            .map(|req| req.prompt.tokens[1016..].to_vec())
+            .collect();
+        let expected_after_cancel: Vec<Vec<u32>> = [1u32, 2, 4, 5]
+            .into_iter()
+            .map(|i| make_shared(i, 1024)[1016..].to_vec())
+            .collect();
+        assert_eq!(
+            order_after_cancel, expected_after_cancel,
+            "reaping a cancelled follower must preserve FIFO order of remaining followers"
+        );
+        drive_worker_to_completion(&mut worker, 16);
+        assert_eq!(worker.pending.len(), 0);
+        assert_eq!(
+            worker.scheduler.stats().cache_hits,
+            4,
+            "all 4 surviving followers must hit the leader's published 512-token checkpoint"
+        );
+        drop(streams);
+
+        // 3. Contested warm-cache capacity queue: exercises PendingEligibleCache tombstoning,
+        //    in-place Capacity deferral, cached plan parity verification, and rejection of an
+        //    invalid prompt queued among capacity-blocked entries without corrupting cursor state.
+        let tight = TestHarness::new(16, 40, 32, 512);
+        let (mut worker, _tx) = tight.worker();
+        assert!(worker.verify_cached_plan_parity);
+        let (mut warm, _wg) = tight.incoming(make_shared(777, 512), 1);
+        warm.prompt.message_boundaries = vec![512];
+        worker.enqueue(vec![warm]);
+        drive_worker_to_completion(&mut worker, 16);
+        assert!(!worker.scheduler.cache().is_empty());
+
+        let mut contested_streams = Vec::new();
+        let mut contested = Vec::new();
+        for i in 0..10u32 {
+            let prompt = if i % 3 == 0 {
+                make_shared(800 + i, 1024)
+            } else {
+                make_distinct(800 + i, 1024)
+            };
+            let (inc, stream) = tight.incoming(prompt, 4);
+            contested_streams.push(stream);
+            contested.push(inc);
+        }
+        // Append an over-length prompt (> max_sequence_tokens = 4096) to exercise invalid-plan
+        // caching alongside in-place capacity deferrals, and verify it preserves FIFO error
+        // surfacing order behind capacity-blocked entries and rejects cleanly once reached.
+        let (too_long, mut too_long_stream) = tight.incoming(make_distinct(999, 4500), 4);
+        contested.push(too_long);
+        worker.enqueue(contested);
+        let _ = worker.admit().unwrap();
+        let blocked_count = worker
+            .pending
+            .iter()
+            .filter(|r| matches!(r.blocked, Some(AdmissionBlock::Capacity(_))))
+            .count();
+        assert!(
+            blocked_count >= 5,
+            "expected capacity-blocked queue, got {blocked_count}"
+        );
+        // Verify the over-length prompt received a rejection event (or was rejected cleanly once
+        // prior entries were blocked and FIFO reached it).
+        let mut rejected = false;
+        while let Ok(ev) = too_long_stream.events.try_recv() {
+            if matches!(
+                ev,
+                crate::server::GenerationEvent::AdmissionRejected(_)
+                    | crate::server::GenerationEvent::Error(_)
+            ) {
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "over-length prompt must be failed cleanly once reached during contested admission"
+        );
+        assert_eq!(
+            worker.pending.len(),
+            blocked_count,
+            "every remaining pending request must be capacity-blocked (invalid prompt rejected)"
+        );
+
+        // Re-run admit() after clearing blocked flags to exercise tombstoning across a full
+        // capacity-blocked pass with verify_cached_plan_parity enabled.
+        let pending_order: Vec<Vec<u32>> = worker
+            .pending
+            .iter()
+            .map(|r| r.prompt.tokens[..4].to_vec())
+            .collect();
+        for req in worker.pending.iter_mut() {
+            req.blocked = None;
+        }
+        let _ = worker.admit().unwrap();
+        let pending_order_after: Vec<Vec<u32>> = worker
+            .pending
+            .iter()
+            .map(|r| r.prompt.tokens[..4].to_vec())
+            .collect();
+        assert_eq!(
+            pending_order_after, pending_order,
+            "re-evaluating capacity-blocked queue in place must preserve exact FIFO order"
+        );
+        drop(contested_streams);
+    }
+
+    #[test]
+    #[ignore = "CPU release A/B benchmark: Worker::admit burst coalescing, contested capacity queue, and steady-state decode admission"]
+    fn bench_runtime_admit_burst_and_coalesce_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let make_shared_prompt = |id: u32, len: usize| -> Vec<u32> {
+            let mut tokens: Vec<u32> = (0..len).map(|i| (i as u32) % 5).collect();
+            for j in 0..8 {
+                tokens[len - 1 - j] = ((id >> (j * 2)) & 3) + 1;
+            }
+            tokens
+        };
+        let make_distinct_prompt = |id: u32, len: usize| -> Vec<u32> {
+            let mut tokens: Vec<u32> = (0..len)
+                .map(|i| ((i as u32).wrapping_add(id.wrapping_mul(3))) % 5)
+                .collect();
+            tokens[0] = (id % 4) + 1;
+            tokens[1] = ((id / 4) % 4) + 1;
+            tokens[2] = ((id / 16) % 4) + 1;
+            tokens[3] = ((id / 64) % 4) + 1;
+            tokens
+        };
+
+        // 1 & 2: Cold shared-prefix coalescing burst at C256 and C512 (1 active leader + N-1 followers).
+        for &(case_name, total_reqs, reps) in &[
+            ("cold_coalesce_burst_c256", 256usize, 40usize),
+            ("cold_coalesce_burst_c512", 512usize, 15usize),
+        ] {
+            let harness = TestHarness::new(total_reqs, (total_reqs as u32) * 32, 512, 512);
+            let (mut worker, _tx) = harness.worker();
+            worker.verify_cached_plan_parity = false;
+            let mut gens = Vec::with_capacity(total_reqs);
+            let (mut leader_inc, leader_gen) = harness.incoming(make_shared_prompt(0, 1024), 4);
+            leader_inc.prompt.message_boundaries = vec![512];
+            gens.push(leader_gen);
+            worker.enqueue(vec![leader_inc]);
+            let _ = worker.admit().unwrap();
+            assert_eq!(worker.active_count(), 1);
+
+            let mut followers = Vec::with_capacity(total_reqs - 1);
+            for i in 1..total_reqs {
+                let (mut inc, stream) = harness.incoming(make_shared_prompt(i as u32, 1024), 4);
+                inc.prompt.message_boundaries = vec![512];
+                gens.push(stream);
+                followers.push(inc);
+            }
+            worker.enqueue(followers);
+
+            // Warmup + parity check
+            let _ = worker.admit().unwrap();
+            let in_flight_count = worker
+                .pending
+                .iter()
+                .filter(|r| matches!(r.blocked, Some(AdmissionBlock::InFlightPrefix { .. })))
+                .count();
+            assert_eq!(worker.active_count(), 1);
+            assert_eq!(worker.pending.len(), total_reqs - 1);
+            assert_eq!(in_flight_count, total_reqs - 1);
+
+            let mut total_ns = 0u128;
+            let mut checksum = 0usize;
+            for _ in 0..reps {
+                for req in worker.pending.iter_mut() {
+                    req.blocked = None;
+                }
+                let t0 = Instant::now();
+                let _ = black_box(worker.admit().unwrap());
+                total_ns += t0.elapsed().as_nanos();
+                checksum = checksum.wrapping_add(worker.pending.len());
+            }
+            let us_per_burst = (total_ns as f64 / reps as f64) / 1_000.0;
+            println!("BENCH {case_name} us={us_per_burst:.3} reps={reps} checksum={checksum}");
+            drop(gens);
+        }
+
+        // 3: Warm contested capacity-blocked queue at C256 (warm GPU cache + tight KV + 256 queued).
+        {
+            let total_reqs = 256usize;
+            let reps = 20usize;
+            let harness = TestHarness::new(total_reqs, 64, 64, 512);
+            let (mut worker, _tx) = harness.worker();
+            worker.verify_cached_plan_parity = false;
+
+            // Warm one shared prefix into the GPU cache so `has_cached_prefixes == true`.
+            let (mut warm_inc, _warm_gen) = harness.incoming(make_shared_prompt(999, 512), 1);
+            warm_inc.prompt.message_boundaries = vec![512];
+            worker.enqueue(vec![warm_inc]);
+            drive_worker_to_completion(&mut worker, total_reqs);
+            assert!(
+                !worker.scheduler.cache().is_empty(),
+                "cache must be warm for contested priority scan"
+            );
+
+            // Fill remaining KV pages with distinct long active prompts until capacity blocks.
+            let mut gens = Vec::new();
+            let mut batch = Vec::with_capacity(total_reqs);
+            for i in 0..total_reqs {
+                let prompt = if i % 4 == 0 {
+                    make_shared_prompt(10_000 + i as u32, 1024)
+                } else {
+                    make_distinct_prompt(10_000 + i as u32, 1024)
+                };
+                let (inc, stream) = harness.incoming(prompt, 4);
+                gens.push(stream);
+                batch.push(inc);
+            }
+            worker.enqueue(batch);
+            let _ = worker.admit().unwrap();
+            let cap_blocked = worker
+                .pending
+                .iter()
+                .filter(|r| matches!(r.blocked, Some(AdmissionBlock::Capacity(_))))
+                .count();
+            assert!(
+                cap_blocked >= 200,
+                "expected >= 200 capacity-blocked entries, got {cap_blocked}"
+            );
+
+            let mut total_ns = 0u128;
+            let mut checksum = 0usize;
+            for _ in 0..reps {
+                for req in worker.pending.iter_mut() {
+                    req.blocked = None;
+                }
+                let t0 = Instant::now();
+                let _ = black_box(worker.admit().unwrap());
+                total_ns += t0.elapsed().as_nanos();
+                let blocked_now = worker
+                    .pending
+                    .iter()
+                    .filter(|r| matches!(r.blocked, Some(AdmissionBlock::Capacity(_))))
+                    .count();
+                assert_eq!(blocked_now, cap_blocked);
+                checksum = checksum.wrapping_add(blocked_now);
+            }
+            let us_per_burst = (total_ns as f64 / reps as f64) / 1_000.0;
+            println!(
+                "BENCH warm_contested_capacity_c256 us={us_per_burst:.3} reps={reps} checksum={checksum}"
+            );
+            drop(gens);
+        }
+
+        // 4: Steady-state decode admission at C256 active decoding slots + 128 new arrivals.
+        {
+            let max_active = 512usize;
+            let active_decoders = 256usize;
+            let arrivals = 128usize;
+            let reps = 20usize;
+            let harness = TestHarness::new(max_active, 32768, 512, 512);
+            let (mut worker, _tx) = harness.worker();
+            worker.verify_cached_plan_parity = false;
+
+            // Admit 256 short prompts and advance them past Initialize + Prefill into Decode.
+            // Temporarily price Decode high during fixture setup so all 256 slots finish
+            // Init/Prefill before any slot runs Decode.
+            let manifest = crate::model::testing::manifest(&harness.config);
+            let mut setup_graphs = manifest.graphs.clone();
+            for graph in &mut setup_graphs {
+                graph.estimated_duration_ns = match graph.kind {
+                    GraphKind::Init => 10_000,
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => 500_000,
+                    GraphKind::Decode => 500_000_000,
+                    GraphKind::Snapshot | GraphKind::Restore | GraphKind::Resume => 50_000,
+                    _ => 100_000,
+                };
+            }
+            worker
+                .scheduler
+                .measured_graph_durations(&setup_graphs)
+                .unwrap();
+
+            let mut decoder_gens = Vec::with_capacity(active_decoders);
+            let mut decoder_batch = Vec::with_capacity(active_decoders);
+            for i in 0..active_decoders {
+                let (inc, stream) = harness.incoming(make_distinct_prompt(i as u32, 64), 2048);
+                decoder_gens.push(stream);
+                decoder_batch.push(inc);
+            }
+            worker.enqueue(decoder_batch);
+            let _ = worker.admit().unwrap();
+            assert_eq!(worker.active_count(), active_decoders);
+
+            let mut seq = 0u64;
+            loop {
+                let all_decode = (0..active_decoders).all(|s| {
+                    worker.active[s].as_ref().is_some_and(|a| {
+                        worker
+                            .scheduler
+                            .request(a.request)
+                            .is_ok_and(|live| live.phase == RequestPhase::Decode)
+                    })
+                });
+                if all_decode {
+                    break;
+                }
+                assert!(seq < 4096, "decoder fixture did not reach Decode phase");
+                let (step, _) = worker.plan().unwrap();
+                let step = step.expect("advance decoders to Decode phase");
+                seq += 1;
+                let fence = Fence(seq);
+                worker.reserve_and_pack(&step, fence).unwrap();
+                let mut records = vec![CompletionRecord::default(); max_active];
+                for lane in &step.lanes {
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    let new_consumed = lane.start_position + lane.tokens as u64;
+                    let sampled = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                        || (matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            && new_consumed == live.prompt_tokens as u64);
+                    let new_generated = live.generated_tokens as i64 + i64::from(sampled);
+                    records[lane.request.slot as usize] = CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: seq as i64,
+                        consumed_tokens: new_consumed as i64,
+                        generated_tokens: new_generated,
+                        token_id: if sampled { 1 } else { -1 },
+                        status: 1,
+                        ..Default::default()
+                    };
+                }
+                let frame = FrameCompletion {
+                    logprobs: None,
+                    prompt_logprobs: None,
+                    proposal_confidence: None,
+                    speculative_survival: None,
+                    packed_grammar_drafts: None,
+                    fence,
+                    graph_index: worker
+                        .inputs
+                        .as_ref()
+                        .and_then(|inputs| inputs.unique_graph_index(&step))
+                        .unwrap_or(0),
+                    timing: Default::default(),
+                    records: records.into(),
+                };
+                worker.complete(step.kind, frame).unwrap();
+                let _ = worker.publish().unwrap();
+                for g in &mut decoder_gens {
+                    while g.events.try_recv().is_ok() {}
+                }
+            }
+
+            let mut total_ns = 0u128;
+            let mut checksum = 0usize;
+            for rep in 0..reps {
+                let mut arr_gens = Vec::with_capacity(arrivals);
+                let mut arr_batch = Vec::with_capacity(arrivals);
+                for j in 0..arrivals {
+                    let id = 50_000 + (rep as u32) * 512 + j as u32;
+                    let (inc, stream) = harness.incoming(make_distinct_prompt(id, 512), 4);
+                    arr_gens.push(stream);
+                    arr_batch.push(inc);
+                }
+                worker.enqueue(arr_batch);
+                let t0 = Instant::now();
+                let _ = black_box(worker.admit().unwrap());
+                total_ns += t0.elapsed().as_nanos();
+                let active_now = worker.active_count();
+                assert_eq!(active_now, active_decoders + arrivals);
+                checksum = checksum.wrapping_add(active_now);
+
+                // Cancel only the newly admitted slots so the 256 decoders stay in Decode.
+                for slot in active_decoders..max_active {
+                    if let Some(active) = worker.clear_active_slot(slot) {
+                        worker.scheduler.cancel(active.request).unwrap();
+                    }
+                }
+                drop(arr_gens);
+            }
+            let us_per_burst = (total_ns as f64 / reps as f64) / 1_000.0;
+            println!(
+                "BENCH steady_decode_admit_c256 us={us_per_burst:.3} reps={reps} checksum={checksum}"
+            );
+            drop(decoder_gens);
         }
     }
 }
