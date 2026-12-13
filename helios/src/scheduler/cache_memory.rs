@@ -11,7 +11,6 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use super::*;
 
-/// Fast zero-`unsafe` SplitMix64 integer hasher for private `u32` / `SnapshotId`
 /// Fast zero-`unsafe` SplitMix64 integer hasher for short-lived `u32` / `SnapshotId`
 /// maps and sets inside `AliasOverlay`.
 ///
@@ -2391,6 +2390,11 @@ impl<'a> AliasOverlay<'a> {
             debug_assert!(
                 self.is_base_free_and_not_removed(SnapshotId(s)),
                 "dirty_base_free_snaps contains non-live or non-base-free snapshot {s}"
+            );
+            debug_assert!(
+                self.snap_free_overrides.contains_key(&s)
+                    || self.snap_blocked_overrides.contains_key(&s),
+                "dirty_base_free_snaps contains non-overridden snapshot {s}"
             );
         }
     }
