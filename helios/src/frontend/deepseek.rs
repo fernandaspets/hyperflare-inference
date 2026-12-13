@@ -6,7 +6,7 @@
 
 //! Official DeepSeek conversation encoding with normalized message positions.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use super::{Frontend, Json, Map, PromptEncoder, RenderedPrompt};
 use crate::{Error, Failure, FrontendError, Result};
@@ -51,6 +51,12 @@ static DEEPSEEK_V41_ENCODING: LazyLock<(DeepseekV41Encoding, &'static str)> = La
         bos,
     )
 });
+
+/// Cached numeric `reasoning_effort` (`1..=100`) V4.1 encoders, lazily populated
+/// from [`DEEPSEEK_V41_ENCODING`] so repeated scored requests do not clone the
+/// encoder and its internal `AhoCorasick` matcher on every call.
+static DEEPSEEK_V41_SCORED_ENCODINGS: [OnceLock<DeepseekV41Encoding>; 100] =
+    [const { OnceLock::new() }; 100];
 
 pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::frontend(FrontendError::Input(Failure::new(message.into())))
@@ -226,32 +232,68 @@ fn parse_canonical_value(bytes: &[u8], pos: &mut usize, depth: usize) -> bool {
     }
 }
 
+/// Finds the first byte in `bytes` that terminates or requires validation inside a
+/// canonical JSON string (`< 0x20`, `'"'`, or `'\\'`), scanning 8 bytes per word in safe Rust.
+#[inline]
+fn find_canonical_string_special(bytes: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const BSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        // Invariant: in each term, a lane borrows into a higher lane only when that lower
+        // lane itself sets its own 0x80 bit, so `hit == 0` iff none of the 8 bytes is
+        // `< 0x20`, `'"'`, or `'\\'`, and `hit.trailing_zeros() >> 3` always names the
+        // exact lowest matching lane.
+        let ctrl = w.wrapping_sub(CTRL) & !w & HI;
+        let q = w ^ QUOTE;
+        let quote = q.wrapping_sub(LO) & !q & HI;
+        let bs = w ^ BSLASH;
+        let bslash = bs.wrapping_sub(LO) & !bs & HI;
+        let hit = ctrl | quote | bslash;
+        if hit != 0 {
+            return Some(i + (hit.trailing_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn parse_canonical_string(bytes: &[u8], pos: &mut usize) -> bool {
     if bytes.get(*pos) != Some(&b'"') {
         return false;
     }
     let mut i = *pos + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            *pos = i + 1;
-            return true;
-        }
-        if b < 0x20 {
-            return false;
-        }
-        if b == b'\\' {
-            i += 1;
-            match bytes.get(i) {
-                // Only escapes that `serde_json::to_string` emits verbatim.
-                // Reject `\/` (unescaped to `/`) and `\uXXXX` (may normalize).
-                Some(b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't') => {
-                    i += 1;
-                }
-                _ => return false,
+    while let Some(rel) = find_canonical_string_special(&bytes[i..]) {
+        i += rel;
+        match bytes[i] {
+            b'"' => {
+                *pos = i + 1;
+                return true;
             }
-        } else {
-            i += 1;
+            b'\\' => {
+                i += 1;
+                match bytes.get(i) {
+                    // Only escapes that `serde_json::to_string` emits verbatim.
+                    // Reject `\/` (unescaped to `/`) and `\uXXXX` (may normalize).
+                    Some(b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                        i += 1;
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
         }
     }
     false
@@ -661,11 +703,24 @@ fn official(
         PromptEncoder::DeepseekV41 => {
             let (encoding, bos) = &*DEEPSEEK_V41_ENCODING;
             let rendered = if let Some(score) = reasoning_effort_score {
-                encoding
-                    .clone()
-                    .with_reasoning_effort_score(score)
-                    .map_err(|error| invalid(error.to_string()))?
-                    .render_conversation(conversation)
+                if let Some(slot) = score
+                    .checked_sub(1)
+                    .and_then(|idx| DEEPSEEK_V41_SCORED_ENCODINGS.get(idx as usize))
+                {
+                    let scored = slot.get_or_init(|| {
+                        encoding
+                            .clone()
+                            .with_reasoning_effort_score(score)
+                            .expect("reasoning_effort score 1..=100 is always valid")
+                    });
+                    scored.render_conversation(conversation)
+                } else {
+                    encoding
+                        .clone()
+                        .with_reasoning_effort_score(score)
+                        .map_err(|error| invalid(error.to_string()))?
+                        .render_conversation(conversation)
+                }
             } else {
                 encoding.render_conversation(conversation)
             };
@@ -690,14 +745,25 @@ fn encode_deepseek_tail(
     mut special_cuts: Option<&mut Vec<(usize, usize, usize, bool)>>,
 ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
     let added_vocab = frontend.tokenizer.get_added_vocabulary().get_vocab();
-    let mut special_ids: Vec<(u32, usize, usize, bool)> = Vec::with_capacity(special_ranges.len());
-    let mut ordinary_spans: Vec<std::ops::Range<usize>> =
-        Vec::with_capacity(special_ranges.len() + 1);
+    // DeepSeek conversations repeat ~6-8 fixed special tokens hundreds of times; a small
+    // stack cache avoids repeated `HashMap<String, u32>` probes across multi-turn prompts.
+    let mut special_cache: [(&str, u32); 8] = [("", 0); 8];
+    let mut special_cache_len = 0usize;
+
+    // Tuple: `(token_id, range_start, range_end, is_image, has_preceding_ordinary_span)`.
+    let mut special_ids: Vec<(u32, usize, usize, bool, bool)> =
+        Vec::with_capacity(special_ranges.len());
+    let mut ordinary_spans: Vec<std::ops::Range<usize>> = Vec::new();
     let mut start = start_byte;
     let mut image_count = prefix_images;
 
     for range in special_ranges {
-        ordinary_spans.push(start..range.start);
+        let has_preceding = if start != range.start {
+            ordinary_spans.push(start..range.start);
+            true
+        } else {
+            false
+        };
         let special = &prompt[range.clone()];
         let is_image = special == IMAGE_SPECIAL_TOKEN;
         let id = if is_image {
@@ -705,16 +771,31 @@ fn encode_deepseek_tail(
             frontend.image_placeholder_token_id.ok_or_else(|| {
                 invalid("image inputs require a prepared image placeholder token ID")
             })?
+        } else if let Some(&(_, cached_id)) = special_cache[..special_cache_len]
+            .iter()
+            .find(|&&(tok, _)| tok == special)
+        {
+            cached_id
         } else {
-            added_vocab
+            let id = added_vocab
                 .get(special)
                 .copied()
-                .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?
+                .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?;
+            if special_cache_len < special_cache.len() {
+                special_cache[special_cache_len] = (special, id);
+                special_cache_len += 1;
+            }
+            id
         };
-        special_ids.push((id, range.start, range.end, is_image));
+        special_ids.push((id, range.start, range.end, is_image, has_preceding));
         start = range.end;
     }
-    ordinary_spans.push(start..prompt.len());
+    let has_tail = if start != prompt.len() {
+        ordinary_spans.push(start..prompt.len());
+        true
+    } else {
+        false
+    };
 
     if image_count != expected_images {
         return Err(invalid(
@@ -722,11 +803,15 @@ fn encode_deepseek_tail(
         ));
     }
 
-    let encoded_spans = frontend.encode_ordinary_spans(prompt, &ordinary_spans)?;
+    let encoded_spans = if ordinary_spans.is_empty() {
+        Vec::new()
+    } else {
+        frontend.encode_ordinary_spans(prompt, &ordinary_spans)?
+    };
     debug_assert_eq!(
         encoded_spans.len(),
         ordinary_spans.len(),
-        "encode_ordinary_spans must return one encoded span per input span"
+        "encode_ordinary_spans must return one encoded span per non-empty input span"
     );
     let total_tokens: usize = special_ids.len()
         + encoded_spans
@@ -737,12 +822,14 @@ fn encode_deepseek_tail(
     let mut offsets = Vec::with_capacity(total_tokens);
 
     let mut span_iter = encoded_spans.into_iter();
-    for (id, r_start, r_end, is_image) in special_ids {
-        let (part_ids, part_offsets) = span_iter.next().expect(
-            "encode_ordinary_spans preserves ordinary_spans.len() == special_ids.len() + 1",
-        );
-        token_ids.extend_from_slice(&part_ids);
-        offsets.extend_from_slice(&part_offsets);
+    for (id, r_start, r_end, is_image, has_preceding) in special_ids {
+        if has_preceding {
+            let (part_ids, part_offsets) = span_iter.next().expect(
+                "encode_ordinary_spans preserves one output per non-empty ordinary span",
+            );
+            token_ids.extend_from_slice(&part_ids);
+            offsets.extend_from_slice(&part_offsets);
+        }
         token_ids.push(id);
         offsets.push((r_start, r_end));
         if let Some(cuts) = special_cuts.as_deref_mut() {
@@ -754,12 +841,136 @@ fn encode_deepseek_tail(
             ));
         }
     }
-    if let Some((tail_ids, tail_offsets)) = span_iter.next() {
+    if has_tail {
+        let (tail_ids, tail_offsets) = span_iter
+            .next()
+            .expect("encode_ordinary_spans preserves trailing non-empty span");
         token_ids.extend_from_slice(&tail_ids);
         offsets.extend_from_slice(&tail_offsets);
     }
 
     Ok((token_ids, offsets))
+}
+
+/// Appends assistant checkpoint byte offsets into `checkpoint_hints` in O(M + S) time
+/// when `message_boundaries` and `special_ranges` are sorted (the invariant produced by
+/// the official encoders), falling back to a full scan otherwise.
+fn append_assistant_checkpoint_hints(
+    prompt: &str,
+    message_boundaries: &[usize],
+    special_ranges: &[std::ops::Range<usize>],
+    assistant_hints: &[(String, Vec<usize>)],
+    checkpoint_hints: &mut Vec<usize>,
+) -> Result<()> {
+    if !assistant_hints.iter().any(|(_, hints)| !hints.is_empty()) {
+        return Ok(());
+    }
+    let assistant = SpecialToken::Assistant.default_str();
+    let thinking_end = SpecialToken::ThinkingEnd.default_str();
+    let mut messages = assistant_hints.iter();
+
+    let sorted = message_boundaries.windows(2).all(|w| w[0] <= w[1])
+        && special_ranges.windows(2).all(|w| w[0].start <= w[1].start);
+
+    if sorted {
+        let mut cursor = 0usize;
+        for bounds in message_boundaries.windows(2) {
+            let (b0, b1) = (bounds[0], bounds[1]);
+            while cursor < special_ranges.len() && special_ranges[cursor].start < b0 {
+                cursor += 1;
+            }
+            let mut window_end = cursor;
+            while window_end < special_ranges.len() && special_ranges[window_end].start <= b1 {
+                window_end += 1;
+            }
+            let window = &special_ranges[cursor..window_end];
+            let Some(marker) = window.iter().find(|r| {
+                r.end <= b1 && r.len() == assistant.len() && &prompt[(*r).clone()] == assistant
+            }) else {
+                continue;
+            };
+            let Some((content, hints)) = messages.next() else {
+                return Err(invalid("unexpected rendered assistant message"));
+            };
+            if hints.is_empty() {
+                continue;
+            }
+            let end = window
+                .iter()
+                .find(|r| {
+                    r.start >= marker.end
+                        && r.end <= b1
+                        && r.len() == thinking_end.len()
+                        && &prompt[(*r).clone()] == thinking_end
+                })
+                .ok_or_else(|| invalid("rendered assistant message lacks a thinking delimiter"))?
+                .end;
+            if prompt.get(end..end + content.len()) != Some(content.as_str()) {
+                return Err(invalid(
+                    "rendered assistant content does not match checkpoint hints",
+                ));
+            }
+            checkpoint_hints.extend(hints.iter().map(|&offset| end + offset));
+        }
+    } else {
+        for bounds in message_boundaries.windows(2) {
+            let ranges = special_ranges
+                .iter()
+                .filter(|r| r.start >= bounds[0] && r.end <= bounds[1]);
+            let Some(marker) = ranges
+                .clone()
+                .find(|r| &prompt[(*r).clone()] == assistant)
+            else {
+                continue;
+            };
+            let Some((content, hints)) = messages.next() else {
+                return Err(invalid("unexpected rendered assistant message"));
+            };
+            if hints.is_empty() {
+                continue;
+            }
+            let end = ranges
+                .filter(|r| r.start >= marker.end)
+                .find(|r| &prompt[(*r).clone()] == thinking_end)
+                .ok_or_else(|| invalid("rendered assistant message lacks a thinking delimiter"))?
+                .end;
+            if prompt.get(end..end + content.len()) != Some(content.as_str()) {
+                return Err(invalid(
+                    "rendered assistant content does not match checkpoint hints",
+                ));
+            }
+            checkpoint_hints.extend(hints.iter().map(|&offset| end + offset));
+        }
+    }
+    if messages.next().is_some() {
+        return Err(invalid("rendered assistant message is missing"));
+    }
+    Ok(())
+}
+
+/// Checks in one linear merge pass that every non-decreasing `message_end_bytes` mark
+/// strictly below `cut_byte` is present in sorted `prev_marks`.
+#[inline]
+fn all_prefix_marks_present(
+    message_end_bytes: &[usize],
+    cut_byte: usize,
+    prev_marks: &[(usize, Option<usize>)],
+) -> bool {
+    debug_assert!(message_end_bytes.windows(2).all(|w| w[0] <= w[1]));
+    debug_assert!(prev_marks.windows(2).all(|w| w[0].0 <= w[1].0));
+    let mut cursor = 0usize;
+    for &b in message_end_bytes {
+        if b >= cut_byte {
+            break;
+        }
+        while cursor < prev_marks.len() && prev_marks[cursor].0 < b {
+            cursor += 1;
+        }
+        if prev_marks.get(cursor).is_none_or(|&(m, _)| m != b) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn render(
@@ -792,44 +1003,14 @@ pub(super) fn render_with_prefix(
             _ => Err(invalid("image input requires a data URL")),
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut checkpoint_hints = rendered.checkpoint_hints.clone();
-    if assistant_hints.iter().any(|(_, hints)| !hints.is_empty()) {
-        let assistant = SpecialToken::Assistant.default_str();
-        let thinking_end = SpecialToken::ThinkingEnd.default_str();
-        let mut messages = assistant_hints.iter();
-        for bounds in rendered.message_boundaries.windows(2) {
-            let ranges = rendered
-                .special_ranges
-                .iter()
-                .filter(|r| r.start >= bounds[0] && r.end <= bounds[1]);
-            let Some(marker) = ranges
-                .clone()
-                .find(|r| &rendered.prompt[(*r).clone()] == assistant)
-            else {
-                continue;
-            };
-            let Some((content, hints)) = messages.next() else {
-                return Err(invalid("unexpected rendered assistant message"));
-            };
-            if hints.is_empty() {
-                continue;
-            }
-            let end = ranges
-                .filter(|r| r.start >= marker.end)
-                .find(|r| &rendered.prompt[(*r).clone()] == thinking_end)
-                .ok_or_else(|| invalid("rendered assistant message lacks a thinking delimiter"))?
-                .end;
-            if rendered.prompt.get(end..end + content.len()) != Some(content.as_str()) {
-                return Err(invalid(
-                    "rendered assistant content does not match checkpoint hints",
-                ));
-            }
-            checkpoint_hints.extend(hints.iter().map(|&offset| end + offset));
-        }
-        if messages.next().is_some() {
-            return Err(invalid("rendered assistant message is missing"));
-        }
-    }
+    let mut checkpoint_hints = rendered.checkpoint_hints;
+    append_assistant_checkpoint_hints(
+        &rendered.prompt,
+        &rendered.message_boundaries,
+        &rendered.special_ranges,
+        &assistant_hints,
+        &mut checkpoint_hints,
+    )?;
     let message_end_bytes =
         strip_leading_bos_boundary(&rendered.prompt, &rendered.message_boundaries, bos)?;
     if checkpoint_hints.is_empty()
@@ -869,10 +1050,7 @@ pub(super) fn render_with_prefix(
         }
         if matched > 0
             && cut_tok > 0
-            && !message_end_bytes
-                .iter()
-                .filter(|&&b| b < cut_byte)
-                .any(|&b| prev_marks.binary_search_by_key(&b, |(m, _)| *m).is_err())
+            && all_prefix_marks_present(message_end_bytes, cut_byte, prev_marks)
         {
             let mut special_cuts = if build_prefix {
                 let mut cuts = Vec::with_capacity(rendered.special_ranges.len());
@@ -1617,5 +1795,481 @@ mod tests {
             "BENCH_COMBINED_20T_12A_24C: legacy={legacy_comb_us:.2}us opt={opt_comb_us:.2}us speedup={:.2}x",
             legacy_comb_us / opt_comb_us.max(1e-6)
         );
+    }
+
+    fn test_deepseek_frontend(encoder: PromptEncoder) -> (crate::frontend::Frontend, std::path::PathBuf) {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, TokenizerSettings};
+        use sha2::{Digest, Sha256};
+        use tokenizers::{AddedToken, Tokenizer};
+
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab([("[UNK]".into(), 0)].into_iter().collect())
+            .unk_token("[UNK]".into())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+        tokenizer
+            .add_special_tokens(
+                [
+                    "<｜begin▁of▁sentence｜>",
+                    "<｜System｜>",
+                    "<｜User｜>",
+                    "<｜Assistant｜>",
+                    "<think>",
+                    "</think>",
+                    "<｜end▁of▁sentence｜>",
+                    "<｜deepseek_image｜>",
+                    "｜DSML｜",
+                ]
+                .map(|s| AddedToken::from(s, true)),
+            )
+            .unwrap();
+        let bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let path = std::env::temp_dir().join(format!(
+            "flare-ds-bench-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let settings: FrontendSettings = serde_json::from_value(json!({
+            "tokenizer": {},
+            "eos_token_ids": [],
+            "prompt_encoder": i32::from(encoder),
+            "image_placeholder_token_id": 8,
+            "template_encoding": 0
+        }))
+        .unwrap();
+        let mut defaults = serde_json::Map::new();
+        defaults.insert("add_generation_prompt".into(), json!(true));
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: path.clone(),
+                    sha256: format!("{:x}", Sha256::digest(&bytes)),
+                    range: None,
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: None,
+            },
+            defaults,
+            &settings,
+        )
+        .unwrap();
+        (frontend, path)
+    }
+
+    /// True copied-binary release A/B benchmark for `official()` numeric reasoning effort,
+    /// `is_canonical_compact_json_object` SWAR scanning, `assistant_hints` resolution,
+    /// `encode_deepseek_tail` special-token lookups, and `render_with_prefix` mark checks.
+    /// Run with:
+    /// `<test-binary> frontend::deepseek::tests::bench_deepseek_v41_hot_paths --exact --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_deepseek_v41_hot_paths() {
+        let (frontend, tmp_path) = test_deepseek_frontend(PromptEncoder::DeepseekV41);
+
+        // 1. Numeric `reasoning_effort` (`Some(75)`) calls to `official()`.
+        let mut sys = Prompt::new();
+        sys.push_plain("You are a coding assistant.");
+        let mut usr = Prompt::new();
+        usr.push_plain("Inspect crates/helios/src/frontend/deepseek.rs.");
+        let conv = Conversation {
+            messages: vec![
+                InputMessage::System {
+                    content: sys,
+                    image_sources: Vec::new(),
+                    tools: None,
+                },
+                InputMessage::User {
+                    content: usr,
+                    image_sources: Vec::new(),
+                },
+            ],
+            thinking_mode: true,
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
+            response_format: ResponseFormat::Text,
+        };
+        // Warm cache once before timing.
+        let _ = official(PromptEncoder::DeepseekV41, &conv, Some(75)).unwrap();
+
+        const SCORED_ITERS: usize = 4_000;
+        let t0 = Instant::now();
+        let mut scored_bytes = 0usize;
+        for _ in 0..SCORED_ITERS {
+            let (r, _) = official(PromptEncoder::DeepseekV41, black_box(&conv), Some(75)).unwrap();
+            scored_bytes += r.prompt.len();
+        }
+        let dt_scored_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // 2. Large canonical compact JSON tool arguments (`is_canonical_compact_json_object`).
+        let big_code: String = (0..64)
+            .map(|i| {
+                format!("pub fn helper_{i}(x: usize, label: &str) -> Result<usize> {{ Ok(x.wrapping_mul(31) + {i}) }} // line\n")
+            })
+            .collect();
+        let tool_args_strings: Vec<String> = (0..24)
+            .map(|i| {
+                serde_json::to_string(&json!({
+                    "path": format!("crates/helios/src/module_{i}.rs"),
+                    "start_line": i * 10 + 1,
+                    "end_line": i * 10 + 64,
+                    "old_string": &big_code[..big_code.len() / 2],
+                    "new_string": &big_code,
+                    "dry_run": false
+                }))
+                .unwrap()
+            })
+            .collect();
+        const SWAR_ITERS: usize = 800;
+        let t1 = Instant::now();
+        let mut swar_hits = 0usize;
+        for _ in 0..SWAR_ITERS {
+            for s in &tool_args_strings {
+                if is_canonical_compact_json_object(black_box(s.as_str())) {
+                    swar_hits += s.len();
+                }
+            }
+        }
+        let dt_swar_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // 3. 80-turn multi-turn conversation with assistant checkpoint hints + scored effort.
+        let mut msgs_hinted = vec![json!({"role": "system", "content": "Coding agent."})];
+        for turn in 0..80 {
+            msgs_hinted.push(json!({"role": "user", "content": format!("Check step {turn}.") }));
+            msgs_hinted.push(json!({
+                "role": "assistant",
+                "reasoning_content": format!("Thinking step {turn}."),
+                "content": format!("Completed step {turn} cleanly."),
+                "_checkpoint_hints": [0]
+            }));
+        }
+        msgs_hinted.push(json!({"role": "user", "content": "Final check."}));
+        let mut opts_scored = serde_json::Map::new();
+        opts_scored.insert("reasoning_effort".into(), json!(75));
+
+        const HINTS_ITERS: usize = 60;
+        let t2 = Instant::now();
+        let mut hints_check = 0usize;
+        for _ in 0..HINTS_ITERS {
+            let (rp, _, _) = super::render_with_prefix(
+                &frontend,
+                black_box(&msgs_hinted),
+                black_box(&opts_scored),
+                None,
+                false,
+            )
+            .unwrap();
+            hints_check += rp.token_ids.len() + rp.message_boundaries.len();
+        }
+        let dt_hints_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        // 4. 120-turn multi-turn incremental prefix reuse (`build_prefix = true`) with scored effort.
+        let mut msgs_120 = vec![json!({"role": "system", "content": "Coding agent."})];
+        for turn in 0..120 {
+            msgs_120.push(json!({"role": "user", "content": format!("Run task {turn}.") }));
+            msgs_120.push(json!({
+                "role": "assistant",
+                "reasoning_content": format!("Planning task {turn}."),
+                "content": format!("Done task {turn}.")
+            }));
+        }
+        msgs_120.push(json!({"role": "user", "content": "Next turn."}));
+        let (_, prev_prefix, _) =
+            super::render_with_prefix(&frontend, &msgs_120, &opts_scored, None, true).unwrap();
+        let prev_prefix = prev_prefix.unwrap();
+        let mut msgs_120_next = msgs_120.clone();
+        msgs_120_next.push(json!({
+            "role": "assistant",
+            "reasoning_content": "Finishing.",
+            "content": "Ready."
+        }));
+        msgs_120_next.push(json!({"role": "user", "content": "Ship it."}));
+
+        const PREFIX_ITERS: usize = 80;
+        let t3 = Instant::now();
+        let mut prefix_check = 0usize;
+        for _ in 0..PREFIX_ITERS {
+            let (rp, next_p, cut) = super::render_with_prefix(
+                &frontend,
+                black_box(&msgs_120_next),
+                black_box(&opts_scored),
+                Some(&prev_prefix),
+                true,
+            )
+            .unwrap();
+            prefix_check += rp.token_ids.len() + rp.message_boundaries.len() + cut
+                + usize::from(next_p.is_some());
+        }
+        let dt_prefix_ms = t3.elapsed().as_secs_f64() * 1e3;
+
+        let _ = std::fs::remove_file(&tmp_path);
+        eprintln!(
+            "BENCH deepseek_v41_frontend: scored75={dt_scored_ms:.2}ms(bytes={scored_bytes}) \
+            | tool_args_swar={dt_swar_ms:.2}ms(bytes={swar_hits}) \
+            | hints_80t={dt_hints_ms:.2}ms(chk={hints_check}) \
+            | prefix_120t={dt_prefix_ms:.2}ms(chk={prefix_check})"
+        );
+    }
+
+    #[test]
+    fn swar_parse_canonical_string_matches_byte_reference_across_alignments_and_pairs() {
+        fn ref_parse_canonical_string(bytes: &[u8], pos: &mut usize) -> bool {
+            if bytes.get(*pos) != Some(&b'"') {
+                return false;
+            }
+            let mut i = *pos + 1;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'"' {
+                    *pos = i + 1;
+                    return true;
+                }
+                if b < 0x20 {
+                    return false;
+                }
+                if b == b'\\' {
+                    i += 1;
+                    match bytes.get(i) {
+                        Some(b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't') => i += 1,
+                        _ => return false,
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            false
+        }
+
+        let check = |raw: &str| {
+            let bytes = raw.as_bytes();
+            let mut p_actual = 0usize;
+            let mut p_ref = 0usize;
+            let ok_actual = super::parse_canonical_string(bytes, &mut p_actual);
+            let ok_ref = ref_parse_canonical_string(bytes, &mut p_ref);
+            assert_eq!(ok_actual, ok_ref, "ok mismatch on {raw:?}");
+            if ok_ref {
+                assert_eq!(p_actual, p_ref, "pos mismatch on {raw:?}");
+            }
+        };
+
+        // 1. Every ASCII char + multi-byte UTF-8 across lane alignments 0..=16.
+        let mut chars: Vec<char> = (0u8..=0x7f).map(char::from).collect();
+        chars.extend(['é', 'λ', '東', '｜', '🚀']);
+        for &c in &chars {
+            for pre in 0..=16 {
+                let mut s = String::with_capacity(pre + 16);
+                s.push('"');
+                s.push_str(&"a".repeat(pre));
+                s.push(c);
+                s.push_str("tail\"");
+                check(&s);
+            }
+        }
+
+        // 2. Exhaustive adjacent pairs across SWAR borrow-boundary bytes in lanes 0..=8.
+        let boundary = [
+            '\x00', '\x01', '\x1f', ' ', '"', '\\', 'n', 't', '/', 'u', '\x7f', 'é',
+        ];
+        for &a in &boundary {
+            for &b in &boundary {
+                for pre in 0..=8 {
+                    let mut s = String::new();
+                    s.push('"');
+                    s.push_str(&"x".repeat(pre));
+                    s.push(a);
+                    s.push(b);
+                    s.push_str("01234567\"");
+                    check(&s);
+                }
+            }
+        }
+
+        // 3. Valid and invalid escape endings + unterminated strings.
+        for case in [
+            "\"\"",
+            "\"\\\"\\\\\\b\\f\\n\\r\\t\"",
+            "\"\\/\"",
+            "\"\\u0041\"",
+            "\"\\x\"",
+            "\"unterminated\\",
+            "\"unterminated",
+            "noquote\"",
+        ] {
+            check(case);
+        }
+        for len in 0..=65 {
+            let body = &"AbcDef0123456789".repeat(5)[..len];
+            check(&format!("\"{body}\""));
+        }
+    }
+
+    #[test]
+    fn scored_deepseek_v41_cache_matches_fresh_across_bounds_and_rejects_out_of_range() {
+        let mut usr = Prompt::new();
+        usr.push_plain("Check score caching.");
+        let conv = Conversation {
+            messages: vec![InputMessage::User {
+                content: usr,
+                image_sources: Vec::new(),
+            }],
+            thinking_mode: true,
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
+            response_format: ResponseFormat::Text,
+        };
+        for score in [1u8, 25, 50, 75, 100] {
+            let expected = DeepseekV41Encoding::new()
+                .with_reasoning_effort_score(score)
+                .unwrap()
+                .render_conversation(&conv);
+            // Call twice to exercise both cold `OnceLock` fill and warm cache hit.
+            for _ in 0..2 {
+                let (got, bos) = official(PromptEncoder::DeepseekV41, &conv, Some(score)).unwrap();
+                assert_eq!(bos, SpecialToken::Bos.default_str());
+                assert_eq!(got.prompt, expected.prompt);
+                assert_eq!(got.special_ranges, expected.special_ranges);
+                assert_eq!(got.message_boundaries, expected.message_boundaries);
+            }
+        }
+        assert!(official(PromptEncoder::DeepseekV41, &conv, Some(0)).is_err());
+        assert!(official(PromptEncoder::DeepseekV41, &conv, Some(101)).is_err());
+    }
+
+    #[test]
+    fn linear_assistant_hints_and_prefix_marks_match_reference_and_error_paths() {
+        let a = SpecialToken::Assistant.default_str();
+        let te = SpecialToken::ThinkingEnd.default_str();
+        let u = SpecialToken::User.default_str();
+
+        // Build a 3-turn synthetic prompt with sorted special_ranges and mixed hinted/unhinted turns.
+        let mut prompt = String::new();
+        let mut bounds = vec![0usize];
+        let mut ranges = Vec::new();
+
+        // Turn 0: user
+        let s = prompt.len();
+        prompt.push_str(u);
+        ranges.push(s..prompt.len());
+        prompt.push_str("q0");
+        bounds.push(prompt.len());
+
+        // Turn 1: assistant (unhinted)
+        let s = prompt.len();
+        prompt.push_str(a);
+        ranges.push(s..prompt.len());
+        prompt.push_str("r0");
+        let s = prompt.len();
+        prompt.push_str(te);
+        ranges.push(s..prompt.len());
+        prompt.push_str("ans0");
+        bounds.push(prompt.len());
+
+        // Turn 2: assistant (hinted at offsets 2 and 4)
+        let s = prompt.len();
+        prompt.push_str(a);
+        ranges.push(s..prompt.len());
+        prompt.push_str("r1");
+        let s = prompt.len();
+        prompt.push_str(te);
+        ranges.push(s..prompt.len());
+        let expected_end_2 = prompt.len();
+        prompt.push_str("ans1!");
+        bounds.push(prompt.len());
+
+        let hints = vec![
+            (String::new(), Vec::new()),
+            ("ans1!".to_owned(), vec![2, 5]),
+        ];
+
+        // Sorted fast path matches expected offsets.
+        let mut out_sorted = vec![7usize];
+        super::append_assistant_checkpoint_hints(&prompt, &bounds, &ranges, &hints, &mut out_sorted)
+            .unwrap();
+        assert_eq!(out_sorted, vec![7, expected_end_2 + 2, expected_end_2 + 5]);
+
+        // Unsorted `special_ranges` exercises fallback and produces identical offsets.
+        let mut reversed_ranges = ranges.clone();
+        reversed_ranges.reverse();
+        let mut out_unsorted = vec![7usize];
+        super::append_assistant_checkpoint_hints(
+            &prompt,
+            &bounds,
+            &reversed_ranges,
+            &hints,
+            &mut out_unsorted,
+        )
+        .unwrap();
+        assert_eq!(out_unsorted, out_sorted);
+
+        // Error paths: mismatched content, missing assistant hint, extra assistant hint.
+        let bad_content = vec![
+            (String::new(), Vec::new()),
+            ("wrong".to_owned(), vec![1]),
+        ];
+        assert!(
+            super::append_assistant_checkpoint_hints(
+                &prompt,
+                &bounds,
+                &ranges,
+                &bad_content,
+                &mut Vec::new()
+            )
+            .is_err()
+        );
+        let too_few = vec![("ans0".to_owned(), vec![1])];
+        assert!(
+            super::append_assistant_checkpoint_hints(
+                &prompt,
+                &bounds,
+                &ranges,
+                &too_few,
+                &mut Vec::new()
+            )
+            .is_err()
+        );
+        let too_many = vec![
+            (String::new(), Vec::new()),
+            ("ans1!".to_owned(), vec![1]),
+            ("extra".to_owned(), vec![1]),
+        ];
+        assert!(
+            super::append_assistant_checkpoint_hints(
+                &prompt,
+                &bounds,
+                &ranges,
+                &too_many,
+                &mut Vec::new()
+            )
+            .is_err()
+        );
+
+        // `all_prefix_marks_present` differential check vs `binary_search_by_key`.
+        let prev_marks = vec![
+            (10usize, Some(3usize)),
+            (25, Some(7)),
+            (40, None),
+            (60, Some(15)),
+        ];
+        let cases: &[(&[usize], usize)] = &[
+            (&[], 50),
+            (&[10, 25, 40, 60], 60),
+            (&[10, 10, 25, 25, 40, 80], 50),
+            (&[10, 20, 40], 50),
+            (&[10, 25, 70], 60),
+            (&[5, 10], 50),
+            (&[10, 25, 40], 0),
+        ];
+        for &(ends, cut) in cases {
+            let expected = !ends
+                .iter()
+                .filter(|&&b| b < cut)
+                .any(|&b| prev_marks.binary_search_by_key(&b, |(m, _)| *m).is_err());
+            let actual = super::all_prefix_marks_present(ends, cut, &prev_marks);
+            assert_eq!(actual, expected, "ends={ends:?} cut={cut}");
+        }
     }
 }
