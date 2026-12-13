@@ -5968,6 +5968,9 @@ fn execute_hetero_split_wave<B: RankBackend>(
                         });
                     (true, pred)
                 } else {
+                    // Matches `collect_candidate_verifiers_with_grammar`'s binding preference;
+                    // when no verifier is eligible in `plan.lanes.len()..=verify_budget`, return
+                    // `None` to defer to midpoint sync rather than falling back to `verifiers[0]`.
                     let prefer_binding = has_draft_dependent_lane
                         && ladder.verifiers.iter().any(|entry| {
                             entry.binds_packed_grammar_mask
@@ -6024,20 +6027,19 @@ fn execute_hetero_split_wave<B: RankBackend>(
                                 draft_tokens,
                                 agreed.packed_token_capacity,
                             )?;
-                            // Enclosing `!has_draft_dependent_lane` guarantees no lane in `plan`
-                            // has a draft-dependent grammar mask, and `retarget_split_verify` only
-                            // preserves or tightens per-lane token counts.
-                            debug_assert!(
-                                !verify_plan.lanes.iter().any(|lane| {
-                                    lane_has_draft_dependent_grammar_mask_for_step(
-                                        worker,
-                                        false,
-                                        &verify_plan,
-                                        lane,
-                                    )
-                                }),
-                                "retarget_split_verify must not introduce a draft-dependent grammar lane"
-                            );
+                            // Preserve fail-closed protection in release builds as well: if a
+                            // future `retarget_split_verify` ever grew a constrained lane above
+                            // width 1, refuse submitting a non-binding verifier rather than
+                            // relying solely on `debug_assert!`.
+                            if !agreed.binds_packed_grammar_mask {
+                                validate_split_verify_grammar_binding(
+                                    worker,
+                                    false,
+                                    &verify_plan,
+                                    false,
+                                    "HeteroSplit pre-stage retarget introduced a draft-dependent grammar lane on a non-binding verifier",
+                                )?;
+                            }
                             if has_any_constrained_lane {
                                 fill_packed_grammar_for_verify(
                                     worker,
@@ -25629,7 +25631,8 @@ mod tests {
 
         // 5. Removing `packed_grammar_mask` from ALL Wide verifiers while Narrow STILL binds
         //    `packed_grammar_mask` must keep Wide family-isolated:
-        //    - `packed_grammar_shapes_for_family(false)` is empty while `(true)` stays populated;
+        //    - `SplitCatalog::from_manifest_family(..., false).packed_grammar_shapes()` is empty
+        //      while `(..., true)` stays populated (matching `runtime.rs` scheduler registration);
         //    - Wide `pre_wave_split_chain_state` reports `(false, 1)`;
         //    - Wide `lane_has_draft_dependent_grammar_mask_for_step(..., false, ...)` is `false`
         //      and `validate_split_verify_grammar_binding(..., false, ...)` does NOT spuriously
@@ -25648,8 +25651,16 @@ mod tests {
             worker.split_catalog.max_packed_grammar_width_for_family(true) >= 2,
             "fixture must retain Narrow packed_grammar_mask bindings for cross-family isolation check"
         );
-        assert!(worker.split_catalog.packed_grammar_shapes_for_family(false).is_empty());
-        assert!(!worker.split_catalog.packed_grammar_shapes_for_family(true).is_empty());
+        assert!(
+            SplitCatalog::from_manifest_family(&no_wide_bind, false)
+                .packed_grammar_shapes()
+                .is_empty()
+        );
+        assert!(
+            !SplitCatalog::from_manifest_family(&no_wide_bind, true)
+                .packed_grammar_shapes()
+                .is_empty()
+        );
         assert_eq!(pre_wave_split_chain_state(&worker), (false, 1));
         assert!(!lane_has_draft_dependent_grammar_mask_for_step(
             &worker,

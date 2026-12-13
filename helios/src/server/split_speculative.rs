@@ -1958,6 +1958,13 @@ impl SplitDepthController {
         )
     }
 
+    /// Predicts a `HeteroSplit` verifier rung before Phase-1 completion.
+    ///
+    /// Matches `collect_candidate_verifiers_with_grammar`'s binding preference (`prefer_binding`:
+    /// restrict to `binds_packed_grammar_mask` rungs whenever at least one is eligible inside
+    /// `live_lanes..=verify_budget`), while returning `None` (deferring to midpoint sync) when no
+    /// verifier is eligible in `live_lanes..=verify_budget` instead of falling back to
+    /// `verifiers[0]`.
     pub(crate) fn predict_hetero_prestage_for_grammar<'a>(
         &mut self,
         ladder: &'a SplitLadder,
@@ -2532,37 +2539,16 @@ impl SplitCatalog {
     }
 
     /// Returns `(batch, drafts, width, packed, grammar_width)` for every split verification graph
-    /// in this catalog that explicitly binds `packed_grammar_mask` (single-family catalogs built
-    /// via [`Self::from_manifest_family`] naturally restrict to that family; callers holding a
-    /// dual-family catalog should prefer [`Self::packed_grammar_shapes_for_family`]).
+    /// in this catalog that explicitly binds `packed_grammar_mask`.
+    ///
+    /// Production schedulers construct family-scoped catalogs via [`Self::from_manifest_family`]
+    /// so Wide and Narrow schedules register their binding shapes independently.
     pub fn packed_grammar_shapes(&self) -> Vec<(usize, usize, usize, usize, usize)> {
-        self.packed_grammar_shapes_filtered(None)
-    }
-
-    /// Family-scoped variant of [`Self::packed_grammar_shapes`], returning only shapes belonging
-    /// to Wide (`is_narrow == false`) or Narrow (`is_narrow == true`) split ladders so identical
-    /// `(batch, drafts, width, packed)` tuples in the other family cannot cross-contaminate
-    /// binding checks.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn packed_grammar_shapes_for_family(
-        &self,
-        is_narrow: bool,
-    ) -> Vec<(usize, usize, usize, usize, usize)> {
-        self.packed_grammar_shapes_filtered(Some(is_narrow))
-    }
-
-    fn packed_grammar_shapes_filtered(
-        &self,
-        family: Option<bool>,
-    ) -> Vec<(usize, usize, usize, usize, usize)> {
         let Some(layout) = self.packed_grammar else {
             return Vec::new();
         };
         let mut shapes = Vec::new();
         for ladder in &self.ladders {
-            if family.is_some_and(|want| ladder.is_narrow != want) {
-                continue;
-            }
             let grammar_width = layout.width.min(ladder.token_capacity);
             if grammar_width <= 1 {
                 continue;
@@ -3004,6 +2990,20 @@ pub(crate) fn effective_packed_grammar_step_width(
     }
 }
 
+/// Computes the symmetric worker count for packed-grammar fan-out given active lane count and
+/// available worker threads (returns `1` when below `PARALLEL_PACKED_GRAMMAR_MIN_LANES` or when
+/// fewer than 2 workers can each hold at least 2 lanes).
+#[inline]
+fn packed_grammar_worker_count(job_count: usize, available_threads: usize) -> usize {
+    if job_count < PARALLEL_PACKED_GRAMMAR_MIN_LANES {
+        return 1;
+    }
+    available_threads
+        .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
+        .min(job_count / 2)
+        .max(1)
+}
+
 /// Lazily initialized bounded `rayon::ThreadPool` for midpoint packed-grammar mask generation,
 /// eliminating per-wave OS `pthread_create`/`pthread_join` overhead on constrained C16..C2048
 /// waves without spawning any threads on unmasked workloads or single-core hosts.
@@ -3273,20 +3273,13 @@ impl PackedGrammarScratch {
         }
 
         if use_pool {
-            let parallel_pool = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
-                packed_grammar_pool().and_then(|pool| {
-                    let workers = pool
-                        .current_num_threads()
-                        .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
-                        .min(jobs.len() / 2);
-                    (workers >= 2).then_some((pool, workers))
-                })
-            } else {
-                None
-            };
+            let parallel_pool = packed_grammar_pool().and_then(|pool| {
+                let workers = packed_grammar_worker_count(jobs.len(), pool.current_num_threads());
+                (workers >= 2).then_some((pool, workers))
+            });
 
             if let Some((pool, workers)) = parallel_pool {
-                let chunk = jobs.len().div_ceil(workers).max(2);
+                let chunk = jobs.len().div_ceil(workers);
                 pool.install(|| {
                     jobs.par_chunks_mut(chunk).for_each(|job_chunk| {
                         for job in job_chunk {
@@ -3314,15 +3307,15 @@ impl PackedGrammarScratch {
                 }
             }
         } else {
-            let workers = if jobs.len() >= PARALLEL_PACKED_GRAMMAR_MIN_LANES {
-                std::thread::available_parallelism()
-                    .map(std::num::NonZeroUsize::get)
-                    .unwrap_or(1)
-                    .min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
-                    .min(jobs.len() / 2)
-            } else {
-                1
-            };
+            let available_threads = packed_grammar_pool().map_or_else(
+                || {
+                    std::thread::available_parallelism()
+                        .map(std::num::NonZeroUsize::get)
+                        .unwrap_or(1)
+                },
+                |pool| pool.current_num_threads(),
+            );
+            let workers = packed_grammar_worker_count(jobs.len(), available_threads);
             if workers >= 2 {
                 let chunk = jobs.len().div_ceil(workers);
                 std::thread::scope(|scope| {
@@ -7917,7 +7910,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_grammar_shapes_for_family_isolates_narrow_and_wide_bindings() {
+    fn max_packed_grammar_width_for_family_isolates_narrow_and_wide_bindings() {
         let mut catalog = SplitCatalog {
             ladders: vec![
                 SplitLadder {
@@ -7952,24 +7945,14 @@ mod tests {
                 mask_words: 16,
             }),
         };
-        assert!(catalog.packed_grammar_shapes_for_family(false).is_empty());
-        assert_eq!(
-            catalog.packed_grammar_shapes_for_family(true),
-            vec![(4, 7, 8, 16, 8)]
-        );
         assert_eq!(catalog.max_packed_grammar_width_for_family(false), 0);
         assert_eq!(catalog.max_packed_grammar_width_for_family(true), 8);
+        assert_eq!(catalog.packed_grammar_shapes(), vec![(4, 7, 8, 16, 8)]);
 
-        // Enabling a Wide binding on the same `(4, 7, 8, 16)` tuple registers both independently.
+        // Enabling a Wide binding on the same `(4, 7, 8, 16)` tuple updates Wide independently.
         catalog.ladders[0].verifiers[0].binds_packed_grammar_mask = true;
-        assert_eq!(
-            catalog.packed_grammar_shapes_for_family(false),
-            vec![(4, 7, 8, 16, 8)]
-        );
-        assert_eq!(
-            catalog.packed_grammar_shapes_for_family(true),
-            vec![(4, 7, 8, 16, 8)]
-        );
+        assert_eq!(catalog.max_packed_grammar_width_for_family(false), 8);
+        assert_eq!(catalog.max_packed_grammar_width_for_family(true), 8);
     }
 
     #[test]
@@ -8186,8 +8169,21 @@ mod tests {
         });
         let sample_draft: Vec<i32> = b"{\"tool\"".iter().map(|&b| i32::from(b)).collect();
 
-        // Warm up the lazily initialized rayon pool before timing.
-        let _ = packed_grammar_pool();
+        // Warm up and verify the lazily initialized rayon pool before timing so a pool build
+        // failure on a multi-core host cannot silently time the serial fallback as a pool run.
+        let host_threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let pool = packed_grammar_pool();
+        if host_threads >= 2 {
+            let pool = pool.expect(
+                "rayon packed-grammar pool must initialize on multi-core host for A/B benchmark",
+            );
+            assert_eq!(
+                pool.current_num_threads(),
+                host_threads.min(PARALLEL_PACKED_GRAMMAR_MAX_WORKERS)
+            );
+        }
 
         for &(label, batch, w, d) in &[
             ("C16-b4-D7", 4usize, 8usize, 7usize),
