@@ -8,8 +8,72 @@
 
 use super::*;
 use flare_selene::{ExportChain, ExportNode, ExportRefusal};
+use std::hash::{BuildHasher, Hasher};
 
 const MAX_COMPACTED_ANCESTORS_PER_NODE: usize = 256;
+
+/// Zero-`unsafe` SplitMix64 hasher for internal `CheckpointId` maps and sets.
+#[derive(Default)]
+struct FastCheckpointHasher {
+    state: u64,
+}
+
+impl FastCheckpointHasher {
+    #[inline]
+    fn mix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    fn fold_u64(&mut self, word: u64) {
+        self.state =
+            Self::mix64(self.state.rotate_left(19) ^ word.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    }
+}
+
+impl Hasher for FastCheckpointHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in chunks.by_ref() {
+            self.fold_u64(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.fold_u64(u64::from_le_bytes(buf));
+        }
+        self.fold_u64(bytes.len() as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.fold_u64(i);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+struct FastCheckpointBuildHasher;
+
+impl BuildHasher for FastCheckpointBuildHasher {
+    type Hasher = FastCheckpointHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastCheckpointHasher::default()
+    }
+}
+
+type FastCheckpointMap<V> = HashMap<CheckpointId, V, FastCheckpointBuildHasher>;
+type FastCheckpointSet = std::collections::HashSet<CheckpointId, FastCheckpointBuildHasher>;
 
 /// A checkpoint that left the GPU cache, reported at logical removal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,8 +107,62 @@ impl RequestScheduler {
         report
     }
 
+    /// True when every ancestor from `id` to the root exists in `self.cache`,
+    /// matching the precondition required by `self.cache.page_chain(id).is_ok()`.
+    fn ancestor_chain_intact(&self, id: CheckpointId) -> bool {
+        let mut cursor = Some(id);
+        while let Some(cur) = cursor {
+            let Ok(node) = self.cache.checkpoint(cur) else {
+                return false;
+            };
+            cursor = node.parent();
+        }
+        true
+    }
+
+    /// Zero-allocation equivalent of
+    /// `self.publication(child).is_some_and(|node| node.parent() == Some(key))`.
+    fn publication_parent_is(
+        &self,
+        child: CheckpointId,
+        expected_id: CheckpointId,
+        expected_key: PrefixKey,
+        expected_id_chain_intact: bool,
+    ) -> bool {
+        let Ok(cp) = self.cache.checkpoint(child) else {
+            return false;
+        };
+        let child_tokens = cp.prefix().consumed_tokens;
+        if child_tokens <= expected_key.consumed_tokens {
+            return false;
+        }
+        let mut cursor = cp.parent();
+        while let Some(anc_id) = cursor {
+            let Ok(anc) = self.cache.checkpoint(anc_id) else {
+                return false;
+            };
+            let anc_key = anc.prefix();
+            if self.offered_publications.contains(&anc_id) && anc_key.consumed_tokens < child_tokens
+            {
+                if anc_key != expected_key {
+                    return false;
+                }
+                return if anc_id == expected_id {
+                    expected_id_chain_intact
+                } else {
+                    self.ancestor_chain_intact(anc_id)
+                };
+            }
+            if anc_key.consumed_tokens < expected_key.consumed_tokens {
+                return false;
+            }
+            cursor = anc.parent();
+        }
+        false
+    }
+
     pub(super) fn record_evictions(&mut self, report: &EvictionReport) {
-        let mut retired_heir = HashMap::new();
+        let mut retired_heir: FastCheckpointMap<CheckpointId> = FastCheckpointMap::default();
         let mut offered = Vec::with_capacity(report.retired.len());
         for retired in &report.retired {
             self.pending_reoffers.remove(&retired.checkpoint);
@@ -82,6 +200,7 @@ impl RequestScheduler {
             }
         }
         if self.track_evictions {
+            let mut queued_publications: Option<FastCheckpointSet> = None;
             for retired in &report.retired {
                 let mut heir = retired.heir;
                 while let Some(id) = heir {
@@ -94,14 +213,35 @@ impl RequestScheduler {
                         .is_ok_and(|node| node.ready() && node.child_count() > 1)
                     {
                         self.record_publication(id);
+                        if let Some(queued) = queued_publications.as_mut() {
+                            queued.insert(id);
+                        }
                         let key = self.cache.checkpoint(id).unwrap().prefix();
-                        for child in &self.offered_publications {
-                            if !self.publications.contains(child)
-                                && self
-                                    .publication(*child)
-                                    .is_some_and(|node| node.parent() == Some(key))
-                            {
-                                self.publications.push(*child);
+                        let id_chain_intact = self.ancestor_chain_intact(id);
+                        let queued = queued_publications.get_or_insert_with(|| {
+                            let mut set = FastCheckpointSet::with_capacity_and_hasher(
+                                self.publications.len(),
+                                FastCheckpointBuildHasher,
+                            );
+                            set.extend(self.publications.iter().copied());
+                            set
+                        });
+                        for &child in &self.offered_publications {
+                            if queued.contains(&child) {
+                                continue;
+                            }
+                            let matched =
+                                self.publication_parent_is(child, id, key, id_chain_intact);
+                            #[cfg(debug_assertions)]
+                            debug_assert_eq!(
+                                matched,
+                                self.publication(child)
+                                    .is_some_and(|node| node.parent() == Some(key)),
+                                "fast fork-heir parent check diverged from publication() for {child:?}"
+                            );
+                            if matched {
+                                self.publications.push(child);
+                                queued.insert(child);
                             }
                         }
                         break;
