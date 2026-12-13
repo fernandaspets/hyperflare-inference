@@ -2654,8 +2654,9 @@ fn packed_terminal_prefill_sub_window_tiers_tail_window_and_midflight_deferred_l
     assert_eq!(single_enc.lanes()[0].request.slot, mid_deferred.slot);
 }
 
-#[test]
-fn packed_prefill_completion_priority_uses_remaining_packed_budget() {
+fn build_packed_prefill_budget_test_scheduler(
+    packed_shapes: &[(GraphKind, usize, usize, usize)],
+) -> RequestScheduler {
     use crate::execution::{GraphDescriptor, SamplingMode};
 
     let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
@@ -2674,30 +2675,22 @@ fn packed_prefill_completion_priority_uses_remaining_packed_budget() {
         tuned_bindings: Vec::new(),
     };
 
-    // Packed Prefill `batch=3, width=512, packed=1024` with a shared checkpoint cut at 256.
-    // After admitting `first_complete` (300 tokens) and `second_complete` (400 tokens),
-    // only `remaining = 324 < lane_limit (512)` tokens remain in `packed_token_capacity`:
-    // - `no_longer_completes` (500 tokens, no cut) had `completes_prompt=true` at `lane_limit=512`,
-    //   but under `remaining=324` it CANNOT complete (only takes 324 < 500).
-    // - `shorter_cut` (400 tokens remaining with a checkpoint cut at 256) had `max_work=256`,
-    //   `completes_prompt=false`, `remaining_prompt=400 < 500`, and takes a clean 256-token cut.
-    // Because neither completes under `lane_limit.min(remaining) == 324`, `shorter_cut`
-    // (`work.min(324) = 256 < 324` and `rem_prompt = 400 < 500`) must beat `no_longer_completes`.
     let mut sched = scheduler(4, 512, 64);
     sched.limits.prefill_chunk_size = 4096;
     sched.limits.max_sequence_tokens = 16_384;
     sched.policy.checkpoint_extra_work_fraction = 1.0;
     sched.prefill_graphs(&[256, 512, 4096]).unwrap();
-    sched
-        .packed_prefill_graphs(&[(GraphKind::Prefill, 3, 512, 1024)])
-        .unwrap();
+    sched.packed_prefill_graphs(packed_shapes).unwrap();
     let mut graphs = tests::duration_graphs(4);
-    for g in [
+    let mut overrides = vec![
         make_graph(GraphKind::Prefill, 1, 256, 0),
         make_graph(GraphKind::Prefill, 1, 512, 0),
         make_graph(GraphKind::Prefill, 1, 4096, 0),
-        make_graph(GraphKind::Prefill, 3, 512, 1024),
-    ] {
+    ];
+    for &(kind, batch, width, packed) in packed_shapes {
+        overrides.push(make_graph(kind, batch, width, packed));
+    }
+    for g in overrides {
         graphs.retain(|x| {
             !(x.kind == g.kind
                 && x.batch_capacity == g.batch_capacity
@@ -2709,21 +2702,41 @@ fn packed_prefill_completion_priority_uses_remaining_packed_budget() {
         graphs.push(g);
     }
     sched.measured_graph_durations(&graphs).unwrap();
+    sched
+}
 
-    let admit_prompt =
-        |sched: &mut RequestScheduler, len: usize, base: u32, cut_at: Option<usize>| {
-            let mut s = spec(len, 4);
-            s.prompt = (0..len as u32).map(|t| base + t).collect();
-            if let Some(pos) = cut_at {
-                s.message_boundaries = vec![pos];
-            }
-            sched.admit(s).unwrap()
-        };
+fn admit_prompt_with_cut(
+    sched: &mut RequestScheduler,
+    len: usize,
+    base: u32,
+    cut_at: Option<usize>,
+) -> RequestHandle {
+    let mut s = spec(len, 4);
+    s.prompt = (0..len as u32).map(|t| base + t).collect();
+    if let Some(pos) = cut_at {
+        s.message_boundaries = vec![pos];
+    }
+    sched.admit(s).unwrap()
+}
 
-    let first_complete = admit_prompt(&mut sched, 300, 10_000, None);
-    let second_complete = admit_prompt(&mut sched, 400, 20_000, None);
-    let no_longer_completes = admit_prompt(&mut sched, 500, 30_000, None);
-    let shorter_cut = admit_prompt(&mut sched, 400, 40_000, Some(256));
+#[test]
+fn packed_prefill_completion_priority_uses_remaining_packed_budget() {
+    // Packed Prefill `batch=3, width=512, packed=1024` with a shared checkpoint cut at 256.
+    // After admitting `first_complete` (300 tokens) and `second_complete` (400 tokens),
+    // only `remaining = 324 < lane_limit (512)` tokens remain in `packed_token_capacity`:
+    // - `no_longer_completes` (500 tokens, no cut) had `completes_prompt=true` at `lane_limit=512`,
+    //   but under `remaining=324` it CANNOT complete (only takes 324 < 500).
+    // - `shorter_cut` (400 tokens remaining with a checkpoint cut at 256) had `max_work=256`,
+    //   `completes_prompt=false`, `remaining_prompt=400 < 500`, and takes a clean 256-token cut.
+    // Because neither completes under `lane_limit.min(remaining) == 324`, `shorter_cut`
+    // (`work.min(324) = 256 < 324` and `rem_prompt = 400 < 500`) must beat `no_longer_completes`.
+    let mut sched =
+        build_packed_prefill_budget_test_scheduler(&[(GraphKind::Prefill, 3, 512, 1024)]);
+
+    let first_complete = admit_prompt_with_cut(&mut sched, 300, 10_000, None);
+    let second_complete = admit_prompt_with_cut(&mut sched, 400, 20_000, None);
+    let no_longer_completes = admit_prompt_with_cut(&mut sched, 500, 30_000, None);
+    let shorter_cut = admit_prompt_with_cut(&mut sched, 400, 40_000, Some(256));
 
     let init = sched.plan_rank_local().unwrap();
     sched.commit(&init, Fence(1)).unwrap();
@@ -2757,67 +2770,12 @@ fn packed_prefill_completion_priority_uses_remaining_packed_budget() {
 
 #[test]
 fn packed_prefill_in_progress_lanes_enforce_remaining_budget_completion_and_clamped_work_order() {
-    use crate::execution::{GraphDescriptor, SamplingMode};
-
-    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
-        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
-        kind,
-        sampling_mode: SamplingMode::General,
-        handle: 1,
-        batch_capacity: batch,
-        token_capacity: width,
-        prefill_capacity: 0,
-        packed_token_capacity: packed,
-        draft_tokens: 0,
-        confidence_width: 0,
-        estimated_duration_ns: (width.max(1) as u64) * 1_000,
-        input_bindings: Vec::new(),
-        tuned_bindings: Vec::new(),
-    };
-
     let build_sched = || {
-        let mut sched = scheduler(4, 512, 64);
-        sched.limits.prefill_chunk_size = 4096;
-        sched.limits.max_sequence_tokens = 16_384;
-        sched.policy.checkpoint_extra_work_fraction = 1.0;
-        sched.prefill_graphs(&[256, 512, 4096]).unwrap();
-        sched
-            .packed_prefill_graphs(&[
-                (GraphKind::Prefill, 4, 256, 1024),
-                (GraphKind::Prefill, 3, 512, 1024),
-            ])
-            .unwrap();
-        let mut graphs = tests::duration_graphs(4);
-        for g in [
-            make_graph(GraphKind::Prefill, 1, 256, 0),
-            make_graph(GraphKind::Prefill, 1, 512, 0),
-            make_graph(GraphKind::Prefill, 1, 4096, 0),
-            make_graph(GraphKind::Prefill, 4, 256, 1024),
-            make_graph(GraphKind::Prefill, 3, 512, 1024),
-        ] {
-            graphs.retain(|x| {
-                !(x.kind == g.kind
-                    && x.batch_capacity == g.batch_capacity
-                    && x.token_capacity == g.token_capacity
-                    && x.packed_token_capacity == g.packed_token_capacity
-                    && x.prefill_capacity == g.prefill_capacity
-                    && x.draft_tokens == g.draft_tokens)
-            });
-            graphs.push(g);
-        }
-        sched.measured_graph_durations(&graphs).unwrap();
-        sched
+        build_packed_prefill_budget_test_scheduler(&[
+            (GraphKind::Prefill, 4, 256, 1024),
+            (GraphKind::Prefill, 3, 512, 1024),
+        ])
     };
-
-    let admit_prompt =
-        |sched: &mut RequestScheduler, len: usize, base: u32, cut_at: Option<usize>| {
-            let mut s = spec(len, 4);
-            s.prompt = (0..len as u32).map(|t| base + t).collect();
-            if let Some(pos) = cut_at {
-                s.message_boundaries = vec![pos];
-            }
-            sched.admit(s).unwrap()
-        };
 
     // Helper: initialize all 4 admitted lanes and advance each by one 256-token prefill chunk
     // so every lane is already started (`in_progress == true`, `consumed_tokens == 256 > 0`),
@@ -2860,7 +2818,7 @@ fn packed_prefill_in_progress_lanes_enforce_remaining_budget_completion_and_clam
         }
     };
 
-    // Scenario A (pins step 1a `comp && work <= remaining` on already-started lanes):
+    // Scenario A (pins step 1a `work <= remaining` demotion on already-started lanes):
     // All 4 lanes have already consumed 256 tokens (`in_progress == true`).
     // After admitting `first_complete` (300 rem) and `second_complete` (400 rem), only
     // `remaining = 324 < lane_limit (512)` remains in `packed_token_capacity = 1024`:
@@ -2870,10 +2828,10 @@ fn packed_prefill_in_progress_lanes_enforce_remaining_budget_completion_and_clam
     //   so step 1b must select `shorter_cut` ahead of `no_longer_completes`.
     {
         let mut sched = build_sched();
-        let first_complete = admit_prompt(&mut sched, 256 + 300, 100_000, None);
-        let second_complete = admit_prompt(&mut sched, 256 + 400, 200_000, None);
-        let no_longer_completes = admit_prompt(&mut sched, 256 + 500, 300_000, None);
-        let shorter_cut = admit_prompt(&mut sched, 256 + 400, 400_000, Some(256 + 256));
+        let first_complete = admit_prompt_with_cut(&mut sched, 256 + 300, 100_000, None);
+        let second_complete = admit_prompt_with_cut(&mut sched, 256 + 400, 200_000, None);
+        let no_longer_completes = admit_prompt_with_cut(&mut sched, 256 + 500, 300_000, None);
+        let shorter_cut = admit_prompt_with_cut(&mut sched, 256 + 400, 400_000, Some(256 + 256));
         advance_all_to_in_progress(
             &mut sched,
             [
@@ -2918,10 +2876,12 @@ fn packed_prefill_in_progress_lanes_enforce_remaining_budget_completion_and_clam
     // ties both lanes and breaks by shorter `remaining_prompt` (`700 < 1100`), picking `later_short_rem`.
     {
         let mut sched = build_sched();
-        let first_complete = admit_prompt(&mut sched, 256 + 300, 500_000, None);
-        let second_complete = admit_prompt(&mut sched, 256 + 400, 600_000, None);
-        let earlier_long_cut = admit_prompt(&mut sched, 256 + 1100, 700_000, Some(256 + 384));
-        let later_short_rem = admit_prompt(&mut sched, 256 + 700, 800_000, Some(256 + 448));
+        let first_complete = admit_prompt_with_cut(&mut sched, 256 + 300, 500_000, None);
+        let second_complete = admit_prompt_with_cut(&mut sched, 256 + 400, 600_000, None);
+        let earlier_long_cut =
+            admit_prompt_with_cut(&mut sched, 256 + 1100, 700_000, Some(256 + 384));
+        let later_short_rem =
+            admit_prompt_with_cut(&mut sched, 256 + 700, 800_000, Some(256 + 448));
         advance_all_to_in_progress(
             &mut sched,
             [
@@ -2959,6 +2919,57 @@ fn packed_prefill_in_progress_lanes_enforce_remaining_budget_completion_and_clam
             ],
             "step 1b must rank clamped non-completing in-progress lanes by (work.min(324), rem_p), selecting later_short_rem (700<1100) over earlier_long_cut (slot={}, work=384)",
             earlier_long_cut.slot
+        );
+    }
+
+    // Scenario C (non-vacuously pins step 1a's `!comp` gate in `policy.rs`):
+    // After `first_complete` (304 rem) and `second_complete` (400 rem), `remaining = 320`.
+    // - `demoted_shorter_rem` (500 rem, no cut) has `comp == true` at `lane_limit=512`, `work=500 > 320`,
+    //   so step 1a skips it and step 1b scores it at `(work.min(320), rem_p) = (320, 500)`.
+    // - `non_completing_exact_fit` (1000 rem, cut at 256+320=576 -> `work=320`) has `comp == false`
+    //   and `work == 320 <= remaining`. If step 1a dropped `!comp`, it would greedily admit
+    //   `non_completing_exact_fit` in step 1a before step 1b compares `(320, 500)` vs `(320, 1000)`.
+    // With `!comp` enforced, both lanes reach step 1b and `demoted_shorter_rem` wins on shorter
+    // remaining prompt (`500 < 1000`).
+    {
+        let mut sched = build_sched();
+        let first_complete = admit_prompt_with_cut(&mut sched, 256 + 304, 900_000, None);
+        let second_complete = admit_prompt_with_cut(&mut sched, 256 + 400, 1_000_000, None);
+        let demoted_shorter_rem = admit_prompt_with_cut(&mut sched, 256 + 500, 1_100_000, None);
+        let non_completing_exact_fit =
+            admit_prompt_with_cut(&mut sched, 256 + 1000, 1_200_000, Some(256 + 320));
+        advance_all_to_in_progress(
+            &mut sched,
+            [
+                first_complete,
+                second_complete,
+                demoted_shorter_rem,
+                non_completing_exact_fit,
+            ],
+        );
+        assert_eq!(
+            sched.checkpoint_cut(sched.request(non_completing_exact_fit).unwrap()),
+            Some(256 + 320),
+            "test setup must anchor a checkpoint cut at token 576 (320 remaining work == remaining budget)"
+        );
+
+        let plan = sched
+            .plan_packed_prefill_for_proposal(GraphKind::Prefill, 3, 512, 1024)
+            .expect("expected 3-lane packed prefill plan for step 1a !comp gate pin");
+        let slots: Vec<(u32, usize)> = plan
+            .lanes()
+            .iter()
+            .map(|l| (l.request.slot, l.tokens))
+            .collect();
+        assert_eq!(
+            slots,
+            vec![
+                (first_complete.slot, 304),
+                (second_complete.slot, 400),
+                (demoted_shorter_rem.slot, 320),
+            ],
+            "step 1a must exclude non-completing non_completing_exact_fit (slot={}, work=320==remaining, rem_p=1000) so step 1b picks demoted_shorter_rem (rem_p=500)",
+            non_completing_exact_fit.slot
         );
     }
 }
