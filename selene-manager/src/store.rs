@@ -124,6 +124,8 @@ pub struct Namespace {
     reads: Option<DiskThread>,
     /// Reads submitted to `reads` and not yet completed.
     reads_pending: usize,
+    /// Number of reads for this namespace currently queued in `Store::read_backlog`.
+    reads_backlogged: usize,
     /// The later of the last read completion and the moment `reads` last went from idle
     /// to busy. A reads thread that is busy and has not moved for `NO_PROGRESS` is hung.
     read_progress: Instant,
@@ -133,6 +135,11 @@ pub struct Namespace {
     /// set, so code that inserts into `tree` must call `refresh_durability` for the new key.
     /// A removed record may linger here until the next refresh drops it.
     undurable: HashSet<Key>,
+    /// Number of tree nodes reflected in `undurable` via `refresh_durability` and
+    /// `evict_accounted`. Matches `tree.len()` on all production disk-backed paths;
+    /// if tests insert into `tree` directly without refreshing durability,
+    /// `select_dirty_writebacks` falls back to scanning `tree.ordered()`.
+    tracked_durability_nodes: usize,
 }
 
 impl Namespace {
@@ -609,6 +616,12 @@ pub struct Store {
     _lock: Option<disk::RootLock>,
     sessions: HashMap<u64, Session>,
     jobs: HashMap<u64, Job>,
+    /// Number of entries in `jobs` managed via `insert_job` / `remove_job`; matches `jobs.len()`
+    /// on all production paths so `active_write_jobs` stays O(1) and falls back cleanly if tests
+    /// mutate `jobs` directly.
+    tracked_jobs: usize,
+    /// Number of currently outstanding `Job::Write` entries in `jobs`.
+    active_write_jobs: usize,
     job_counter: u64,
     /// The last time any disk job finished, or the last tick with none outstanding.
     disk_progress: Instant,
@@ -762,6 +775,8 @@ impl Store {
             namespaces: HashMap::new(),
             sessions: HashMap::new(),
             jobs: HashMap::new(),
+            tracked_jobs: 0,
+            active_write_jobs: 0,
             job_counter: 0,
             disk_progress: Instant::now(),
             clock: 0,
@@ -932,9 +947,11 @@ impl Store {
             disk,
             reads,
             reads_pending: 0,
+            reads_backlogged: 0,
             read_progress: Instant::now(),
             inflight: HashSet::new(),
             undurable: HashSet::new(),
+            tracked_durability_nodes: 0,
         })
     }
 
@@ -1019,6 +1036,15 @@ impl Store {
             return 0;
         };
         let count = nodes.len() as u64;
+        if let Some(ns) = self.namespaces.get_mut(&id) {
+            if ns.tracked_durability_nodes == ns.tree.len() + nodes.len() {
+                ns.tracked_durability_nodes = ns.tree.len();
+            } else if ns.tree.is_empty() {
+                ns.tracked_durability_nodes = 0;
+            } else {
+                ns.tracked_durability_nodes = usize::MAX;
+            }
+        }
         for node in nodes {
             self.namespaces
                 .get_mut(&id)
@@ -1164,6 +1190,9 @@ impl Store {
             } else {
                 namespace.undurable.insert(key);
             }
+        }
+        if touched.is_none() {
+            namespace.tracked_durability_nodes = namespace.tree.len();
         }
         for key in flipped {
             self.delta(id, CatalogKind::Changed, key);
@@ -1541,8 +1570,81 @@ impl Store {
         }
     }
 
+    fn insert_job(&mut self, id: u64, job: Job) {
+        let was_synced = self.tracked_jobs == self.jobs.len();
+        let is_write = matches!(job, Job::Write { .. });
+        let prev = self.jobs.insert(id, job);
+        if !was_synced {
+            self.tracked_jobs = usize::MAX;
+            return;
+        }
+        match prev {
+            None => {
+                self.tracked_jobs += 1;
+                if is_write {
+                    self.active_write_jobs += 1;
+                }
+            }
+            Some(old) => {
+                let was_write = matches!(old, Job::Write { .. });
+                if is_write && !was_write {
+                    self.active_write_jobs += 1;
+                } else if !is_write && was_write {
+                    self.active_write_jobs = self.active_write_jobs.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn remove_job(&mut self, id: &u64) -> Option<Job> {
+        let was_synced = self.tracked_jobs == self.jobs.len();
+        let removed = self.jobs.remove(id)?;
+        if was_synced {
+            self.tracked_jobs -= 1;
+            if matches!(removed, Job::Write { .. }) {
+                self.active_write_jobs = self.active_write_jobs.saturating_sub(1);
+            }
+        } else if self.jobs.is_empty() {
+            self.tracked_jobs = 0;
+            self.active_write_jobs = 0;
+        } else {
+            self.tracked_jobs = usize::MAX;
+        }
+        Some(removed)
+    }
+
+    #[inline]
+    fn has_active_writes(&self) -> bool {
+        if self.tracked_jobs == self.jobs.len() {
+            self.active_write_jobs > 0
+        } else {
+            self.jobs.values().any(|job| matches!(job, Job::Write { .. }))
+        }
+    }
+
     fn clean_arena_victims(&self) -> Vec<(NamespaceId, Key, usize, usize)> {
-        let mut victims = Vec::new();
+        if self.namespaces.len() <= 1 {
+            // `Tree::ordered()` already yields nodes in ascending `(accessed, PrefixKey)` order
+            // (where `PrefixKey` compares `consumed_tokens` first), so a single namespace needs
+            // no secondary sort or HashMap lookups at all.
+            let mut victims = Vec::new();
+            for (&id, namespace) in &self.namespaces {
+                for node in namespace.tree.ordered() {
+                    if !node.pinned()
+                        && !node.location.disk_busy()
+                        && !node.location.reading()
+                        && Self::memory_evictable(node, true)
+                        && let Some(extent) = &node.location.memory
+                    {
+                        victims.push((id, node.key, extent.offset(), extent.capacity()));
+                    }
+                }
+            }
+            return victims;
+        }
+        // Across multiple namespaces, cache `accessed` inline so sorting avoids O(N log N)
+        // nested `namespaces[&id].tree[&key]` lookups while preserving exact stable order.
+        let mut keyed: Vec<(u64, NamespaceId, Key, usize, usize)> = Vec::new();
         for (&id, namespace) in &self.namespaces {
             for node in namespace.tree.ordered() {
                 if !node.pinned()
@@ -1551,14 +1653,40 @@ impl Store {
                     && Self::memory_evictable(node, true)
                     && let Some(extent) = &node.location.memory
                 {
-                    victims.push((id, node.key, extent.offset(), extent.capacity()));
+                    keyed.push((
+                        node.accessed(),
+                        id,
+                        node.key,
+                        extent.offset(),
+                        extent.capacity(),
+                    ));
                 }
             }
         }
-        victims.sort_by_key(|&(id, key, ..)| {
-            (self.namespaces[&id].tree[&key].accessed(), key.consumed_tokens)
-        });
-        victims
+        keyed.sort_by_key(|&(accessed, _, key, ..)| (accessed, key.consumed_tokens));
+        keyed
+            .into_iter()
+            .map(|(_, id, key, off, cap)| (id, key, off, cap))
+            .collect()
+    }
+
+    /// Unordered `(offset, capacity)` spans of clean durable arena extents, used when only
+    /// buddy-coalescing reachability (`coalescing_block(...).is_some()`) is needed.
+    fn clean_arena_spans(&self) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        for namespace in self.namespaces.values() {
+            for node in namespace.tree.nodes() {
+                if !node.pinned()
+                    && !node.location.disk_busy()
+                    && !node.location.reading()
+                    && Self::memory_evictable(node, true)
+                    && let Some(extent) = &node.location.memory
+                {
+                    spans.push((extent.offset(), extent.capacity()));
+                }
+            }
+        }
+        spans
     }
 
     fn can_satisfy_writeback_waiter(
@@ -1571,29 +1699,82 @@ impl Store {
                 if self.memory.can_allocate(bytes) {
                     return true;
                 }
-                let spans = spans.get_or_insert_with(|| {
-                    self.clean_arena_victims()
-                        .into_iter()
-                        .map(|(_, _, off, cap)| (off, cap))
-                        .collect()
-                });
+                let spans = spans.get_or_insert_with(|| self.clean_arena_spans());
                 self.memory.coalescing_block(bytes, spans).is_some()
             }
             None => true,
         }
     }
 
+    fn select_dirty_writebacks(&self, limit: usize, now: Instant) -> Vec<(NamespaceId, Key)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        // `(accessed, consumed_tokens, digest, namespace_id, target_key, ancestor_key)`
+        let mut top: Vec<((u64, u64, [u8; 16]), NamespaceId, Key, Key)> =
+            Vec::with_capacity(limit.min(16));
+        let mut consider = |id: NamespaceId, node: &flare_selene::shared::index::Node<Location>| {
+            if node.pinned()
+                || node.location.disk_busy()
+                || node.location.reading()
+                || node.location.memory.is_none()
+                || node.location.durable
+                || self.writeback.contains(&(id, node.key))
+            {
+                return;
+            }
+            let Some(ancestor) = self.writable_ancestor_at(id, node.key, false, now) else {
+                return;
+            };
+            let rank = (node.accessed(), node.key.consumed_tokens, node.key.digest);
+            if let Some(existing) = top
+                .iter_mut()
+                .find(|(_, eid, _, eanc)| *eid == id && *eanc == ancestor)
+            {
+                if rank < existing.0 {
+                    *existing = (rank, id, node.key, ancestor);
+                    top.sort_unstable_by_key(|entry| entry.0);
+                }
+                return;
+            }
+            if top.len() < limit || rank < top[top.len() - 1].0 {
+                top.push((rank, id, node.key, ancestor));
+                top.sort_unstable_by_key(|entry| entry.0);
+                if top.len() > limit {
+                    top.truncate(limit);
+                }
+            }
+        };
+        for (&id, namespace) in &self.namespaces {
+            if namespace.directory.is_some()
+                && namespace.tracked_durability_nodes == namespace.tree.len()
+            {
+                if namespace.undurable.is_empty() {
+                    continue;
+                }
+                if namespace.undurable.len() < namespace.tree.len() {
+                    for &key in &namespace.undurable {
+                        if let Some(node) = namespace.tree.node(&key) {
+                            consider(id, node);
+                        }
+                    }
+                    continue;
+                }
+            }
+            for node in namespace.tree.ordered() {
+                consider(id, node);
+            }
+        }
+        top.into_iter().map(|(_, id, key, _)| (id, key)).collect()
+    }
+
     fn start_dirty_writebacks(&mut self) {
         let idle = self.writers.iter().filter(|w| w.is_idle()).count();
-        for _ in 0..idle {
-            let Some((id, key)) = self.oldest(|id, node| {
-                node.location.memory.is_some()
-                    && !node.location.durable
-                    && !self.writeback.contains(&(id, node.key))
-                    && self.writable_ancestor(id, node.key, false).is_some()
-            }) else {
-                break;
-            };
+        if idle == 0 {
+            return;
+        }
+        let now = Instant::now();
+        for (id, key) in self.select_dirty_writebacks(idle, now) {
             self.request_writeback(id, key);
         }
     }
@@ -1721,7 +1902,7 @@ impl Store {
             }
         }
         if !self.writeback_waiters.is_empty() {
-            let any_writes = self.jobs.values().any(|job| matches!(job, Job::Write { .. }));
+            let any_writes = self.has_active_writes();
             let is_expired = |pending: &PendingPut| {
                 pending.writeback_since.is_some_and(|start| {
                     now.saturating_duration_since(start) >= PUT_WRITEBACK_WAIT
@@ -2028,11 +2209,7 @@ impl Store {
                             }
                         }
                     }
-                    None if self
-                        .jobs
-                        .values()
-                        .any(|job| matches!(job, Job::Write { .. })) =>
-                    {
+                    None if self.has_active_writes() => {
                         let needed = child_header.length(row) as usize;
                         self.wait_for_writeback(pending, Some(needed));
                         return;
@@ -2077,11 +2254,7 @@ impl Store {
                 let _ = self.namespaces.get_mut(&id).unwrap().tree.unpin(key);
                 self.wake_inflight_waiters(id, *key);
             }
-            if self
-                .jobs
-                .values()
-                .any(|job| matches!(job, Job::Write { .. }))
-            {
+            if self.has_active_writes() {
                 self.wait_for_writeback(pending, None);
             } else {
                 self.metrics.retry_budget += 1;
@@ -2488,12 +2661,12 @@ impl Store {
                     continue;
                 }
                 self.job_counter = job;
-                self.jobs.insert(job, Job::Compact { namespace: id, key });
                 namespace.tree.pin(&key).unwrap();
                 namespace.tree.drop_row(&key);
                 let location = &mut namespace.tree[&key].location;
                 location.writing = true;
                 location.job = Some(job);
+                self.insert_job(job, Job::Compact { namespace: id, key });
                 self.metrics.compactions += 1;
                 self.delta(id, CatalogKind::Changed, key);
             }
@@ -2835,7 +3008,7 @@ impl Store {
             },
         };
         self.note_read_submitted(namespace);
-        self.jobs.insert(
+        self.insert_job(
             job,
             Job::GetRead {
                 namespace,
@@ -2881,7 +3054,8 @@ impl Store {
         // when their reads complete, so submitting a namespace's reads in grant order is
         // what keeps a restore's windows in order. A read therefore queues behind any
         // backlogged read of its namespace instead of taking a free queue slot ahead of it.
-        if self.read_backlog.iter().any(|(id, ..)| *id == namespace) {
+        if !self.read_backlog.is_empty() && self.namespaces[&namespace].reads_backlogged > 0 {
+            self.namespaces.get_mut(&namespace).unwrap().reads_backlogged += 1;
             self.read_backlog.push_back((namespace, job, task));
             return;
         }
@@ -2891,14 +3065,17 @@ impl Store {
         };
         match result {
             Ok(()) => {}
-            Err(Full(task)) => self.read_backlog.push_back((namespace, job, task)),
+            Err(Full(task)) => {
+                self.namespaces.get_mut(&namespace).unwrap().reads_backlogged += 1;
+                self.read_backlog.push_back((namespace, job, task));
+            }
             Err(Disconnected(_)) => {
                 if let Some(Job::GetRead {
                     namespace,
                     connection,
                     transfer,
                     ..
-                }) = self.jobs.remove(&job)
+                }) = self.remove_job(&job)
                 {
                     let namespace = self.namespaces.get_mut(&namespace).unwrap();
                     namespace.reads_pending = namespace.reads_pending.saturating_sub(1);
@@ -3349,7 +3526,7 @@ impl Store {
                 self.retired_records.push((id, key, old));
                 true
             } else {
-                namespace
+                let inserted_new = namespace
                     .tree
                     .insert(
                         key,
@@ -3360,7 +3537,17 @@ impl Store {
                         true,
                         location,
                     )
-                    .is_ok()
+                    .is_ok();
+                if inserted_new && namespace.disk.is_some() {
+                    if namespace.tracked_durability_nodes.checked_add(1)
+                        == Some(namespace.tree.len())
+                    {
+                        namespace.tracked_durability_nodes += 1;
+                    } else {
+                        namespace.tracked_durability_nodes = usize::MAX;
+                    }
+                }
+                inserted_new
             };
             for key in &pins {
                 let _ = namespace.tree.unpin(key);
@@ -3767,7 +3954,7 @@ impl Store {
                 get.next_meta_read += 1;
             }
             self.note_read_submitted(id);
-            self.jobs.insert(
+            self.insert_job(
                 job,
                 Job::GetRead {
                     namespace: id,
@@ -4186,7 +4373,7 @@ impl Store {
             if failed {
                 self.metrics.nvme_errors += 1;
             }
-            let Some(job) = self.jobs.remove(&completion.id.0) else {
+            let Some(job) = self.remove_job(&completion.id.0) else {
                 continue;
             };
             if matches!(job, Job::GetRead { .. }) {
@@ -4386,7 +4573,7 @@ impl Store {
             {
                 self.start_dirty_writebacks();
             }
-            let any_writes = self.jobs.values().any(|job| matches!(job, Job::Write { .. }));
+            let any_writes = self.has_active_writes();
             self.wake_writeback_waiters(!any_writes);
         }
     }
@@ -4440,23 +4627,7 @@ impl Store {
         let Some(namespace) = self.namespaces.get(&id) else {
             return Vec::new();
         };
-        let mut descendants = Vec::new();
-        for node in namespace.tree.nodes() {
-            if node.key == root || node.key.consumed_tokens <= root.consumed_tokens {
-                continue;
-            }
-            let mut cursor = node.parent;
-            while let Some(parent) = cursor {
-                if parent == root {
-                    descendants.push(node.key);
-                    break;
-                }
-                if parent.consumed_tokens < root.consumed_tokens {
-                    break;
-                }
-                cursor = namespace.tree.node(&parent).and_then(|n| n.parent);
-            }
-        }
+        let mut descendants = namespace.tree.descendants(&root);
         descendants.sort_unstable_by_key(|key| (std::cmp::Reverse(key.consumed_tokens), key.digest));
         descendants
     }
@@ -4598,7 +4769,16 @@ impl Store {
     }
 
     fn pump_reads(&mut self) {
-        for (namespace, job, task) in std::mem::take(&mut self.read_backlog) {
+        if self.read_backlog.is_empty() {
+            return;
+        }
+        let backlog = std::mem::take(&mut self.read_backlog);
+        for (namespace, _, _) in &backlog {
+            if let Some(ns) = self.namespaces.get_mut(namespace) {
+                ns.reads_backlogged = 0;
+            }
+        }
+        for (namespace, job, task) in backlog {
             self.submit_read(namespace, job, task);
         }
     }
@@ -4628,7 +4808,7 @@ impl Store {
             }
             return Err(data);
         }
-        self.jobs.insert(
+        self.insert_job(
             job,
             Job::Chunk {
                 connection,
@@ -4718,6 +4898,16 @@ impl Store {
         target: Key,
         allow_pending_prune: bool,
     ) -> Option<Key> {
+        self.writable_ancestor_at(id, target, allow_pending_prune, Instant::now())
+    }
+
+    fn writable_ancestor_at(
+        &self,
+        id: NamespaceId,
+        target: Key,
+        allow_pending_prune: bool,
+        now: Instant,
+    ) -> Option<Key> {
         let namespace = &self.namespaces[&id];
         let mut node = namespace.tree.node(&target)?;
         while let Some(parent) = node.parent.filter(|p| !namespace.tree[p].location.durable) {
@@ -4728,7 +4918,7 @@ impl Store {
             || (!allow_pending_prune && self.pending_former_tips.contains(&(id, key)))
             || node.location.memory.is_none()
             || node.location.disk_busy()
-            || node.location.retry > Instant::now()
+            || node.location.retry > now
         {
             return None;
         }
@@ -4774,7 +4964,7 @@ impl Store {
             return;
         }
         self.job_counter = job;
-        self.jobs.insert(
+        self.insert_job(
             job,
             Job::Write {
                 namespace: id,
@@ -4792,6 +4982,9 @@ impl Store {
     }
 
     fn schedule_writeback(&mut self) {
+        if self.writeback.is_empty() {
+            return;
+        }
         for (id, key) in self.writeback.iter().copied().collect::<Vec<_>>() {
             self.write_ancestor(id, key, "eviction");
         }
@@ -4855,7 +5048,7 @@ impl Store {
         if worker.submit(task).is_ok() {
             put.finalizing = true;
             put.pending += 1;
-            self.jobs.insert(job, completion);
+            self.insert_job(job, completion);
         }
     }
 
@@ -12134,5 +12327,518 @@ mod tests {
         })
         .unwrap();
         drop(store);
+    }
+
+    struct TempShmGuard {
+        shm_dir: PathBuf,
+        shm_lock: PathBuf,
+    }
+    impl Drop for TempShmGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.shm_dir);
+            let _ = fs::remove_file(&self.shm_lock);
+        }
+    }
+
+    fn dram_test_store(label: &str, memory: usize) -> (Store, TempShmGuard) {
+        let name = format!(
+            "selene-unit-{}-{label}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut config = Config::dram_only(std::env::temp_dir().join(format!("{name}.sock")), memory);
+        config.name = name.clone();
+        config.staging = 8 << 20;
+        let guard = TempShmGuard {
+            shm_dir: Path::new(crate::local::SHM_ROOT).join(config.region_name().unwrap()),
+            shm_lock: Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock")),
+        };
+        let store = Store::open_with_direct_probe(config, |_| Ok(())).unwrap();
+        (store, guard)
+    }
+
+    fn reference_clean_arena_victims(store: &Store) -> Vec<(NamespaceId, Key, usize, usize)> {
+        let mut victims = Vec::new();
+        for (&id, namespace) in &store.namespaces {
+            for node in namespace.tree.ordered() {
+                if !node.pinned()
+                    && !node.location.disk_busy()
+                    && !node.location.reading()
+                    && Store::memory_evictable(node, true)
+                    && let Some(extent) = &node.location.memory
+                {
+                    victims.push((id, node.key, extent.offset(), extent.capacity()));
+                }
+            }
+        }
+        victims.sort_by_key(|&(id, key, ..)| {
+            (store.namespaces[&id].tree[&key].accessed(), key.consumed_tokens)
+        });
+        victims
+    }
+
+    fn reference_select_dirty_writebacks(
+        store: &Store,
+        limit: usize,
+        now: Instant,
+    ) -> Vec<(NamespaceId, Key)> {
+        let mut picked = Vec::new();
+        let mut busy_ancestors: HashSet<(NamespaceId, Key)> = HashSet::new();
+        let mut queued_targets: HashSet<(NamespaceId, Key)> = HashSet::new();
+        for _ in 0..limit {
+            let next = store.oldest(|id, node| {
+                if node.location.memory.is_none()
+                    || node.location.durable
+                    || store.writeback.contains(&(id, node.key))
+                    || queued_targets.contains(&(id, node.key))
+                {
+                    return false;
+                }
+                let Some(anc) = store.writable_ancestor_at(id, node.key, false, now) else {
+                    return false;
+                };
+                !busy_ancestors.contains(&(id, anc))
+            });
+            let Some((id, key)) = next else {
+                break;
+            };
+            let anc = store.writable_ancestor_at(id, key, false, now).unwrap();
+            busy_ancestors.insert((id, anc));
+            queued_targets.insert((id, key));
+            picked.push((id, key));
+        }
+        picked
+    }
+
+    #[test]
+    fn clean_arena_victims_spans_dirty_writebacks_and_active_writes_match_reference() {
+        let (mut store, _guard) = dram_test_store("store-fastpaths", 16 << 20);
+        let mk_desc = |tag: u8| {
+            let mut d = descriptor();
+            d.identity[0] = tag;
+            d
+        };
+        let mut ns_ids = Vec::new();
+        let mut descs = Vec::new();
+        for t in 1..=3u8 {
+            let d = mk_desc(t);
+            let id = store.register_namespace(d.clone()).unwrap();
+            // Simulate rooted namespace so `undurable` fast-path is exercised too.
+            store.namespaces.get_mut(&id).unwrap().directory =
+                Some(std::env::temp_dir().join(format!("fake-ns-{t}")));
+            ns_ids.push(id);
+            descs.push(d);
+        }
+
+        // Populate 1 namespace first to exercise the zero-sort 1-namespace fast path,
+        // then populate all 3 namespaces to exercise multi-namespace inline-accessed sort.
+        let now = Instant::now();
+        let mut next_id = 1u64;
+        for (ns_idx, (&id, desc)) in ns_ids.iter().zip(&descs).enumerate() {
+            let mut prev_durable: Option<Key> = None;
+            for i in 0..64u64 {
+                let mut digest = [0u8; 16];
+                digest[..8].copy_from_slice(&next_id.to_le_bytes());
+                digest[8] = ns_idx as u8;
+                next_id += 1;
+                let parent = if i % 8 == 0 { None } else { prev_durable };
+                let tokens = if let Some(p) = parent {
+                    p.consumed_tokens + 64
+                } else {
+                    64
+                };
+                let key = Key {
+                    consumed_tokens: tokens,
+                    digest,
+                };
+                let header = crate::record::new_header(desc, key, parent, [0; 16], 1).unwrap();
+                let extent = Arc::new(store.memory.allocate(4096).unwrap());
+                let durable = i % 4 != 3;
+                let loc = Location {
+                    header,
+                    memory: Some(extent),
+                    disk: None,
+                    durable,
+                    invalidated: false,
+                    writing: i % 19 == 0,
+                    job: None,
+                    retry: if i % 13 == 0 {
+                        now + Duration::from_secs(60)
+                    } else {
+                        now - Duration::from_secs(1)
+                    },
+                    admitted: now,
+                    bytes: 4096,
+                };
+                let ns = store.namespaces.get_mut(&id).unwrap();
+                ns.tree
+                    .insert(key, parent, [0; 16], 1, true, true, loc)
+                    .unwrap();
+                // Create shared access timestamps across namespaces to test tie-breaking.
+                ns.tree.access_at(&key, (i / 3) * 10 + (ns_idx as u64));
+                if !durable {
+                    ns.undurable.insert(key);
+                }
+                ns.tracked_durability_nodes = ns.tree.len();
+                if i % 17 == 0 {
+                    ns.tree.pin(&key).unwrap();
+                }
+                prev_durable = Some(key);
+            }
+            if ns_idx == 0 {
+                // Single-namespace populated: compare with 1-ns store view.
+                assert_eq!(
+                    store.clean_arena_victims(),
+                    reference_clean_arena_victims(&store)
+                );
+            }
+        }
+
+        // 1. Multi-namespace clean_arena_victims exact parity.
+        let got_victims = store.clean_arena_victims();
+        let exp_victims = reference_clean_arena_victims(&store);
+        assert!(!got_victims.is_empty());
+        assert_eq!(got_victims, exp_victims);
+
+        // 2. clean_arena_spans coalescing reachability parity across block classes.
+        let sorted_spans: Vec<(usize, usize)> =
+            exp_victims.iter().map(|&(_, _, off, cap)| (off, cap)).collect();
+        let fast_spans = store.clean_arena_spans();
+        assert_eq!(fast_spans.len(), sorted_spans.len());
+        for sz in [4096usize, 8192, 16384, 65536, 1 << 20, 8 << 20, 32 << 20] {
+            assert_eq!(
+                store.memory.coalescing_block(sz, &fast_spans).is_some(),
+                store.memory.coalescing_block(sz, &sorted_spans).is_some(),
+                "coalescing reachability mismatch at {sz} bytes"
+            );
+        }
+
+        // 3. select_dirty_writebacks parity across limits 0, 1, 2, 4, 8 (including shared ancestors).
+        for limit in [0usize, 1, 2, 4, 8, 16] {
+            let got = store.select_dirty_writebacks(limit, now);
+            let exp = reference_select_dirty_writebacks(&store, limit, now);
+            assert_eq!(got, exp, "dirty writeback selection mismatch at limit={limit}");
+        }
+
+        // 3b. Direct tree insertion without updating `undurable` trips the fallback safely.
+        {
+            let id = ns_ids[0];
+            let desc = &descs[0];
+            let mut digest = [0u8; 16];
+            digest[0] = 0xfe;
+            let untracked_key = Key {
+                consumed_tokens: 64,
+                digest,
+            };
+            let header = crate::record::new_header(desc, untracked_key, None, [0; 16], 1).unwrap();
+            let extent = Arc::new(store.memory.allocate(4096).unwrap());
+            let loc = Location {
+                header,
+                memory: Some(extent),
+                disk: None,
+                durable: false,
+                invalidated: false,
+                writing: false,
+                job: None,
+                retry: now - Duration::from_secs(1),
+                admitted: now,
+                bytes: 4096,
+            };
+            let ns = store.namespaces.get_mut(&id).unwrap();
+            ns.tree
+                .insert(untracked_key, None, [0; 16], 1, true, true, loc)
+                .unwrap();
+            // Oldest access tick (0) forces this untracked node to be selected first.
+            ns.tree.access_at(&untracked_key, 0);
+            assert_ne!(ns.tracked_durability_nodes, ns.tree.len());
+            let got = store.select_dirty_writebacks(4, now);
+            let exp = reference_select_dirty_writebacks(&store, 4, now);
+            assert_eq!(got, exp);
+            assert_eq!(got[0], (id, untracked_key));
+        }
+
+        // 4. O(1) active_write_jobs tracking + direct mutation fallback + recovery when drained.
+        assert!(!store.has_active_writes());
+        let mem1 = Arc::new(store.memory.allocate(4096).unwrap());
+        let tmp1 = Arc::new(DiskExtent::new(std::env::temp_dir().join("tmp-w1")));
+        let dummy_key = Key {
+            consumed_tokens: 64,
+            digest: [9; 16],
+        };
+        store.insert_job(
+            1,
+            Job::Compact {
+                namespace: ns_ids[0],
+                key: dummy_key,
+            },
+        );
+        assert!(!store.has_active_writes());
+        store.insert_job(
+            2,
+            Job::Write {
+                namespace: ns_ids[0],
+                key: dummy_key,
+                reason: "test",
+                _memory: Arc::clone(&mem1),
+                _temporary: Arc::clone(&tmp1),
+            },
+        );
+        assert!(store.has_active_writes());
+        // Replacing a Write job with a Compact job clears active_write_jobs.
+        store.insert_job(
+            2,
+            Job::Compact {
+                namespace: ns_ids[0],
+                key: dummy_key,
+            },
+        );
+        assert!(!store.has_active_writes());
+        // Direct mutation of store.jobs trips fallback safely until drained.
+        store.jobs.insert(
+            3,
+            Job::Write {
+                namespace: ns_ids[0],
+                key: dummy_key,
+                reason: "direct",
+                _memory: mem1,
+                _temporary: tmp1,
+            },
+        );
+        assert_ne!(store.tracked_jobs, store.jobs.len());
+        assert!(store.has_active_writes());
+        store.remove_job(&1);
+        store.remove_job(&2);
+        assert!(store.has_active_writes());
+        store.remove_job(&3);
+        assert_eq!(store.tracked_jobs, 0);
+        assert_eq!(store.active_write_jobs, 0);
+        assert!(!store.has_active_writes());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_store_victims_descendants_and_writebacks_ab() {
+        use std::hint::black_box;
+
+        // 1. clean_arena_victims (1 ns x 2048 AND 4 ns x 512) + clean_arena_spans.
+        for (label, ns_count, per_ns) in [
+            ("1ns_2048", 1usize, 2048usize),
+            ("4ns_x_512", 4usize, 512usize),
+        ] {
+            let (mut store, _guard) = dram_test_store(label, 32 << 20);
+            let now = Instant::now();
+            let mut seq = 1u64;
+            for n in 0..ns_count {
+                let mut d = descriptor();
+                d.identity[0] = (n + 1) as u8;
+                let id = store.register_namespace(d.clone()).unwrap();
+                store.namespaces.get_mut(&id).unwrap().directory =
+                    Some(std::env::temp_dir().join(format!("bench-ns-{n}")));
+                for i in 0..per_ns {
+                    let mut digest = [0u8; 16];
+                    digest[..8].copy_from_slice(&seq.to_le_bytes());
+                    seq += 1;
+                    let pages = (i % 32) as u32 + 1;
+                    let key = Key {
+                        consumed_tokens: u64::from(pages) * 64,
+                        digest,
+                    };
+                    let header = crate::record::new_header(&d, key, None, [0; 16], pages).unwrap();
+                    let extent = Arc::new(store.memory.allocate(4096).unwrap());
+                    let loc = Location {
+                        header,
+                        memory: Some(extent),
+                        disk: None,
+                        durable: true,
+                        invalidated: false,
+                        writing: false,
+                        job: None,
+                        retry: now - Duration::from_secs(1),
+                        admitted: now,
+                        bytes: 4096,
+                    };
+                    let ns = store.namespaces.get_mut(&id).unwrap();
+                    ns.tree
+                        .insert(key, None, [0; 16], pages as usize, true, true, loc)
+                        .unwrap();
+                    ns.tree.access_at(&key, (i as u64) * 4 + (n as u64));
+                }
+            }
+
+            let iters = 500usize;
+            let mut base_ms = [0.0f64; 3];
+            let mut opt_ms = [0.0f64; 3];
+            let mut base_chk = 0usize;
+            let mut opt_chk = 0usize;
+            for run in 0..3 {
+                let t0 = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    let v = reference_clean_arena_victims(black_box(&store));
+                    acc = acc.wrapping_add(v.len() + v[0].2 + v.last().unwrap().2);
+                }
+                base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+                base_chk = acc;
+
+                let t1 = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    let v = store.clean_arena_victims();
+                    acc = acc.wrapping_add(v.len() + v[0].2 + v.last().unwrap().2);
+                }
+                opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+                opt_chk = acc;
+            }
+            assert_eq!(base_chk, opt_chk);
+            base_ms.sort_by(|a, b| a.total_cmp(b));
+            opt_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "clean_arena_victims[{}] ({} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+                label,
+                iters,
+                base_ms[1],
+                base_ms[0],
+                base_ms[2],
+                opt_ms[1],
+                opt_ms[0],
+                opt_ms[2],
+                base_ms[1] / opt_ms[1],
+                opt_chk,
+            );
+
+            // Spans-only benchmark for can_satisfy_writeback_waiter.
+            let mut sp_base_ms = [0.0f64; 3];
+            let mut sp_opt_ms = [0.0f64; 3];
+            let mut sp_base_chk = 0usize;
+            let mut sp_opt_chk = 0usize;
+            for run in 0..3 {
+                let t0 = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    let s: Vec<(usize, usize)> = reference_clean_arena_victims(black_box(&store))
+                        .into_iter()
+                        .map(|(_, _, off, cap)| (off, cap))
+                        .collect();
+                    acc = acc.wrapping_add(s.len());
+                }
+                sp_base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+                sp_base_chk = acc;
+
+                let t1 = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    let s = store.clean_arena_spans();
+                    acc = acc.wrapping_add(s.len());
+                }
+                sp_opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+                sp_opt_chk = acc;
+            }
+            assert_eq!(sp_base_chk, sp_opt_chk);
+            sp_base_ms.sort_by(|a, b| a.total_cmp(b));
+            sp_opt_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "clean_arena_spans[{}] ({} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+                label,
+                iters,
+                sp_base_ms[1],
+                sp_base_ms[0],
+                sp_base_ms[2],
+                sp_opt_ms[1],
+                sp_opt_ms[0],
+                sp_opt_ms[2],
+                sp_base_ms[1] / sp_opt_ms[1],
+                sp_opt_chk,
+            );
+        }
+
+        // 2. select_dirty_writebacks (2 ns x 2,048 durable + 32 dirty = 4,160 records, limit=4).
+        let (mut wb_store, _wb_guard) = dram_test_store("wb-bench", 32 << 20);
+        let now = Instant::now();
+        let mut seq = 1u64;
+        for n in 0..2u8 {
+            let mut d = descriptor();
+            d.identity[0] = n + 10;
+            let id = wb_store.register_namespace(d.clone()).unwrap();
+            wb_store.namespaces.get_mut(&id).unwrap().directory =
+                Some(std::env::temp_dir().join(format!("bench-wb-{n}")));
+            for i in 0..2080usize {
+                let mut digest = [0u8; 16];
+                digest[..8].copy_from_slice(&seq.to_le_bytes());
+                seq += 1;
+                let key = Key {
+                    consumed_tokens: 64,
+                    digest,
+                };
+                let header = crate::record::new_header(&d, key, None, [0; 16], 1).unwrap();
+                let extent = Arc::new(wb_store.memory.allocate(4096).unwrap());
+                let durable = i < 2048;
+                let loc = Location {
+                    header,
+                    memory: Some(extent),
+                    disk: None,
+                    durable,
+                    invalidated: false,
+                    writing: false,
+                    job: None,
+                    retry: now - Duration::from_secs(1),
+                    admitted: now,
+                    bytes: 4096,
+                };
+                let ns = wb_store.namespaces.get_mut(&id).unwrap();
+                ns.tree.insert(key, None, [0; 16], 1, true, true, loc).unwrap();
+                ns.tree.access_at(&key, (i as u64) * 2 + u64::from(n));
+                if !durable {
+                    ns.undurable.insert(key);
+                }
+                ns.tracked_durability_nodes = ns.tree.len();
+            }
+        }
+        let wb_iters = 500usize;
+        let mut wb_base_ms = [0.0f64; 3];
+        let mut wb_opt_ms = [0.0f64; 3];
+        let mut wb_base_chk = 0u64;
+        let mut wb_opt_chk = 0u64;
+        for run in 0..3 {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..wb_iters {
+                let res = reference_select_dirty_writebacks(black_box(&wb_store), 4, now);
+                for (ns, k) in &res {
+                    acc = acc.wrapping_mul(31).wrapping_add(
+                        u64::from(ns[0]) ^ u64::from_le_bytes(k.digest[..8].try_into().unwrap()),
+                    );
+                }
+            }
+            wb_base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+            wb_base_chk = acc;
+
+            let t1 = Instant::now();
+            let mut acc = 0u64;
+            for _ in 0..wb_iters {
+                let res = wb_store.select_dirty_writebacks(4, now);
+                for (ns, k) in &res {
+                    acc = acc.wrapping_mul(31).wrapping_add(
+                        u64::from(ns[0]) ^ u64::from_le_bytes(k.digest[..8].try_into().unwrap()),
+                    );
+                }
+            }
+            wb_opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+            wb_opt_chk = acc;
+        }
+        assert_eq!(wb_base_chk, wb_opt_chk);
+        wb_base_ms.sort_by(|a, b| a.total_cmp(b));
+        wb_opt_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "select_dirty_writebacks (4096 durable + 64 dirty, limit=4, {} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+            wb_iters,
+            wb_base_ms[1],
+            wb_base_ms[0],
+            wb_base_ms[2],
+            wb_opt_ms[1],
+            wb_opt_ms[0],
+            wb_opt_ms[2],
+            wb_base_ms[1] / wb_opt_ms[1],
+            wb_opt_chk,
+        );
     }
 }
