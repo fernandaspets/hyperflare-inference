@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::{collections::hash_map::RandomState, hash::BuildHasher, sync::OnceLock};
+
 use super::super::metrics::scheduler::{
     Dispatch, GraphLabel, GraphSample, RequestDetail, SchedulerDetail, SchedulerMetrics,
     TRACE_CAPACITY,
@@ -18,6 +20,111 @@ const INTERVAL_NS: u64 = 2_000_000_000;
 const HISTORY_NS: u64 = 10_000_000_000;
 const HISTORY_CAPACITY: usize = 16_384;
 const REQUEST_ROWS: usize = 128;
+const REQUEST_SEEN_CAP: usize = 256;
+const FAST_SLOT_CAP: usize = 512;
+const BAR_MAX_WIDTH: usize = 24;
+const BAR_FILLED: &str = "████████████████████████";
+const BAR_EMPTY: &str = "░░░░░░░░░░░░░░░░░░░░░░░░";
+
+const _: () = assert!(REQUEST_SEEN_CAP >= REQUEST_ROWS * 2 && REQUEST_SEEN_CAP.is_power_of_two());
+const _: () = assert!(BAR_FILLED.len() == BAR_MAX_WIDTH * '█'.len_utf8());
+const _: () = assert!(BAR_EMPTY.len() == BAR_MAX_WIDTH * '░'.len_utf8());
+
+fn request_seen_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| RandomState::new().hash_one(0x5245_5155_4553_5453u64))
+}
+
+/// Stack-backed O(1) deduplication set for `SchedulerView::requests` (bounded to
+/// `<= REQUEST_ROWS` insertions, load factor `<= 0.5`), paired with a per-slot
+/// last-seen generation cache that skips hashing/probing on steady-state runs.
+struct RequestSeenSet {
+    keys: [RequestHandle; REQUEST_SEEN_CAP],
+    occupied: [u64; REQUEST_SEEN_CAP / 64],
+    fast_slot_gen: [u64; FAST_SLOT_CAP],
+    seed: u64,
+}
+
+impl RequestSeenSet {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            keys: [RequestHandle {
+                slot: 0,
+                generation: 0,
+            }; REQUEST_SEEN_CAP],
+            occupied: [0; REQUEST_SEEN_CAP / 64],
+            fast_slot_gen: [0; FAST_SLOT_CAP],
+            seed: request_seen_seed(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, handle: RequestHandle) -> bool {
+        let slot = handle.slot as usize;
+        if handle.generation != 0 && slot < FAST_SLOT_CAP {
+            if self.fast_slot_gen[slot] == handle.generation {
+                return false;
+            }
+            self.fast_slot_gen[slot] = handle.generation;
+        }
+        let mut h = (u64::from(handle.slot).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ handle.generation
+            ^ self.seed)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 31;
+        let mut idx = (h as usize) & (REQUEST_SEEN_CAP - 1);
+        loop {
+            let word = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            if (self.occupied[word] & bit) == 0 {
+                self.occupied[word] |= bit;
+                self.keys[idx] = handle;
+                return true;
+            }
+            if self.keys[idx] == handle {
+                return false;
+            }
+            idx = (idx + 1) & (REQUEST_SEEN_CAP - 1);
+        }
+    }
+}
+
+#[inline]
+fn is_model_work(kind: GraphKind) -> bool {
+    matches!(
+        kind,
+        GraphKind::Prefill
+            | GraphKind::TerminalPrefill
+            | GraphKind::ScoredPrefill
+            | GraphKind::Decode
+            | GraphKind::Speculative
+            | GraphKind::Vision
+    )
+}
+
+#[inline]
+fn activity_column(age: u64, width: usize) -> usize {
+    let bucket = if (width as u64) <= u64::MAX / HISTORY_NS {
+        (age * width as u64 / HISTORY_NS) as usize
+    } else {
+        (age as u128 * width as u128 / HISTORY_NS as u128) as usize
+    };
+    width - 1 - bucket
+}
+
+fn push_activity_spans(bins: &[Option<GraphKind>], out: &mut Vec<Span<'static>>) {
+    let empty_style = Style::default().fg(Color::Rgb(50, 64, 80));
+    for &kind in bins {
+        match kind {
+            Some(kind) => {
+                let (symbol, color) = kind_style(kind);
+                out.push(Span::styled(symbol, Style::default().fg(color)));
+            }
+            None => out.push(Span::styled("·", empty_style)),
+        }
+    }
+}
 
 pub(super) struct SchedulerView {
     now_ns: u64,
@@ -70,33 +177,45 @@ impl SchedulerView {
         {
             self.samples.pop_front();
         }
-        self.offset = self.offset.min(self.requests().len().saturating_sub(1));
+        if self.offset != 0 {
+            self.offset = self.offset.min(self.requests().len().saturating_sub(1));
+        }
     }
 
     pub fn scroll(&mut self, delta: isize) {
-        self.offset = self
-            .offset
-            .saturating_add_signed(delta)
-            .min(self.requests().len().saturating_sub(1));
+        let next = self.offset.saturating_add_signed(delta);
+        self.offset = if next == 0 {
+            0
+        } else {
+            next.min(self.requests().len().saturating_sub(1))
+        };
     }
 
     fn totals(&self, graphs: usize) -> Vec<GraphTotal> {
+        if graphs == 0 {
+            return Vec::new();
+        }
         let mut totals: Vec<_> = (0..graphs)
             .map(|graph| GraphTotal {
                 graph,
                 ..Default::default()
             })
             .collect();
-        for sample in self
-            .samples
-            .iter()
-            .filter(|s| self.now_ns.saturating_sub(s.at_ns) < INTERVAL_NS)
-        {
+        let now_ns = self.now_ns;
+        let (front, back) = self.samples.as_slices();
+        for sample in front.iter().chain(back.iter()) {
+            if now_ns.saturating_sub(sample.at_ns) >= INTERVAL_NS {
+                continue;
+            }
             let Some(total) = totals.get_mut(sample.graph) else {
                 continue;
             };
             total.calls += 1;
-            total.lanes += sample.generations.iter().filter(|g| **g != 0).count();
+            let mut lanes = 0usize;
+            for &g in &sample.generations {
+                lanes += usize::from(g != 0);
+            }
+            total.lanes += lanes;
             if let Some(ns) = sample.gpu_ns {
                 total.timed += 1;
                 total.gpu_ns = total.gpu_ns.saturating_add(ns);
@@ -119,8 +238,13 @@ impl SchedulerView {
         if rows.len() >= REQUEST_ROWS {
             return rows;
         }
-        for sample in self.samples.iter().rev() {
-            for (slot, generation) in sample.generations.iter().copied().enumerate() {
+        let mut seen = RequestSeenSet::new();
+        for &handle in &rows {
+            seen.insert(handle);
+        }
+        let (front, back) = self.samples.as_slices();
+        for sample in back.iter().rev().chain(front.iter().rev()) {
+            for (slot, &generation) in sample.generations.iter().enumerate() {
                 if generation == 0 {
                     continue;
                 }
@@ -128,11 +252,11 @@ impl SchedulerView {
                     slot: slot as u32,
                     generation,
                 };
-                if !rows.contains(&handle) {
+                if seen.insert(handle) {
                     rows.push(handle);
-                }
-                if rows.len() >= REQUEST_ROWS {
-                    return rows;
+                    if rows.len() >= REQUEST_ROWS {
+                        return rows;
+                    }
                 }
             }
         }
@@ -148,48 +272,97 @@ impl SchedulerView {
             .filter(|r| r.handle == handle)
     }
 
+    fn activity_bins(
+        &self,
+        handles: &[RequestHandle],
+        width: usize,
+        catalog: &[GraphLabel],
+    ) -> Vec<Option<GraphKind>> {
+        if handles.is_empty() || width == 0 {
+            return Vec::new();
+        }
+        let mut bins = vec![None; handles.len() * width];
+        let now_ns = self.now_ns;
+        let use_slot_index = handles.len() > 16
+            && handles.len() < u16::MAX as usize
+            && handles
+                .iter()
+                .all(|h| h.generation != 0 && (h.slot as usize) < FAST_SLOT_CAP);
+        let mut slot_head = [u16::MAX; FAST_SLOT_CAP];
+        let mut next_row = Vec::new();
+        if use_slot_index {
+            next_row.resize(handles.len(), u16::MAX);
+            for (row_idx, handle) in handles.iter().enumerate() {
+                let slot = handle.slot as usize;
+                next_row[row_idx] = slot_head[slot];
+                slot_head[slot] = row_idx as u16;
+            }
+        }
+
+        let (front, back) = self.samples.as_slices();
+        for sample in front.iter().chain(back.iter()) {
+            let age = now_ns.saturating_sub(sample.at_ns);
+            if age >= HISTORY_NS {
+                continue;
+            }
+            let Some(graph) = catalog.get(sample.graph) else {
+                continue;
+            };
+            let kind = graph.kind;
+            let column = activity_column(age, width);
+            let work = is_model_work(kind);
+            if use_slot_index
+                && sample.generations.len() < handles.len()
+                && sample.generations.len() <= FAST_SLOT_CAP
+            {
+                for (slot, &generation) in sample.generations.iter().enumerate() {
+                    if generation == 0 {
+                        continue;
+                    }
+                    let mut cur = slot_head[slot];
+                    while cur != u16::MAX {
+                        let row_idx = cur as usize;
+                        if handles[row_idx].generation == generation {
+                            let cell = &mut bins[row_idx * width + column];
+                            if work || !cell.is_some_and(is_model_work) {
+                                *cell = Some(kind);
+                            }
+                        }
+                        cur = next_row[row_idx];
+                    }
+                }
+            } else {
+                for (row_idx, handle) in handles.iter().enumerate() {
+                    if sample
+                        .generations
+                        .get(handle.slot as usize)
+                        .copied()
+                        .unwrap_or(0)
+                        != handle.generation
+                    {
+                        continue;
+                    }
+                    let cell = &mut bins[row_idx * width + column];
+                    if work || !cell.is_some_and(is_model_work) {
+                        *cell = Some(kind);
+                    }
+                }
+            }
+        }
+        bins
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn activity(
         &self,
         handle: RequestHandle,
         width: usize,
         catalog: &[GraphLabel],
     ) -> Vec<Span<'static>> {
-        let mut bins = vec![None; width];
-        for sample in &self.samples {
-            if sample.generations.get(handle.slot as usize).copied().unwrap_or(0) != handle.generation {
-                continue;
-            }
-            let age = self.now_ns.saturating_sub(sample.at_ns);
-            if age >= HISTORY_NS || width == 0 {
-                continue;
-            }
-            let column = width - 1 - (age as u128 * width as u128 / HISTORY_NS as u128) as usize;
-            if let Some(graph) = catalog.get(sample.graph) {
-                let model_work = |kind| {
-                    matches!(
-                        kind,
-                        GraphKind::Prefill
-                            | GraphKind::TerminalPrefill
-                            | GraphKind::ScoredPrefill
-                            | GraphKind::Decode
-                            | GraphKind::Speculative
-                            | GraphKind::Vision
-                    )
-                };
-                if model_work(graph.kind) || !bins[column].is_some_and(model_work) {
-                    bins[column] = Some(graph.kind);
-                }
-            }
-        }
-        bins.into_iter()
-            .map(|kind| match kind {
-                Some(kind) => {
-                    let (symbol, color) = kind_style(kind);
-                    Span::styled(symbol, Style::default().fg(color))
-                }
-                None => Span::styled("·", Style::default().fg(Color::Rgb(50, 64, 80))),
-            })
-            .collect()
+        let bins = self.activity_bins(&[handle], width, catalog);
+        let mut spans = Vec::with_capacity(width);
+        push_activity_spans(&bins, &mut spans);
+        spans
     }
 
     pub fn render(
@@ -348,13 +521,16 @@ impl SchedulerView {
             };
             let bar_width = (inner.width as usize)
                 .saturating_sub(prefix.chars().count() + 7)
-                .min(24);
-            let filled = (share * bar_width as f64).round() as usize;
+                .min(BAR_MAX_WIDTH);
+            let filled = ((share * bar_width as f64).round() as usize).min(bar_width);
             lines.push(Line::from(vec![
                 Span::styled(prefix, Style::default().fg(color)),
-                Span::styled("█".repeat(filled), Style::default().fg(color)),
                 Span::styled(
-                    "░".repeat(bar_width - filled),
+                    &BAR_FILLED[..filled * '█'.len_utf8()],
+                    Style::default().fg(color),
+                ),
+                Span::styled(
+                    &BAR_EMPTY[..(bar_width - filled) * '░'.len_utf8()],
                     Style::default().fg(Color::Rgb(50, 64, 80)),
                 ),
                 Span::raw(if total_ns == 0 {
@@ -413,11 +589,11 @@ impl SchedulerView {
             ))
             .style(Style::default().fg(MUTED)),
         ];
-        for handle in requests
-            .iter()
-            .skip(self.offset)
-            .take(inner.height.saturating_sub(1) as usize)
-        {
+        let start = self.offset.min(requests.len());
+        let visible_cap = inner.height.saturating_sub(1) as usize;
+        let visible = &requests[start..requests.len().min(start.saturating_add(visible_cap))];
+        let activity_bins = self.activity_bins(visible, width, catalog);
+        for (row_idx, handle) in visible.iter().enumerate() {
             let label = format!("{}.{}", handle.slot, handle.generation);
             let detail = self.request_detail(*handle);
             let prefix = match detail {
@@ -445,11 +621,17 @@ impl SchedulerView {
                     width = prefix_width.saturating_sub(1)
                 ),
             };
-            let mut spans = vec![Span::styled(
+            let mut spans = Vec::with_capacity(1 + width);
+            spans.push(Span::styled(
                 prefix,
                 Style::default().fg(if detail.is_some() { TEXT } else { MUTED }),
-            )];
-            spans.extend(self.activity(*handle, width, catalog));
+            ));
+            if width > 0 {
+                push_activity_spans(
+                    &activity_bins[row_idx * width..(row_idx + 1) * width],
+                    &mut spans,
+                );
+            }
             lines.push(Line::from(spans));
         }
         if requests.is_empty() {
@@ -778,5 +960,426 @@ mod tests {
                 "missing limit indicator for active={active}"
             );
         }
+    }
+
+    fn reference_totals(
+        view: &SchedulerView,
+        graphs: usize,
+    ) -> Vec<(usize, usize, usize, u64, u64, usize)> {
+        let mut totals: Vec<_> = (0..graphs)
+            .map(|graph| GraphTotal {
+                graph,
+                ..Default::default()
+            })
+            .collect();
+        for sample in view
+            .samples
+            .iter()
+            .filter(|s| view.now_ns.saturating_sub(s.at_ns) < INTERVAL_NS)
+        {
+            let Some(total) = totals.get_mut(sample.graph) else {
+                continue;
+            };
+            total.calls += 1;
+            total.lanes += sample.generations.iter().filter(|g| **g != 0).count();
+            if let Some(ns) = sample.gpu_ns {
+                total.timed += 1;
+                total.gpu_ns = total.gpu_ns.saturating_add(ns);
+                total.max_ns = total.max_ns.max(ns);
+            }
+        }
+        totals.retain(|t| t.calls > 0);
+        totals.sort_by_key(|t| (std::cmp::Reverse(t.gpu_ns), t.graph));
+        totals
+            .into_iter()
+            .map(|t| (t.graph, t.calls, t.timed, t.gpu_ns, t.max_ns, t.lanes))
+            .collect()
+    }
+
+    fn reference_requests(view: &SchedulerView) -> Vec<RequestHandle> {
+        let mut rows: Vec<_> = view
+            .detail
+            .requests
+            .iter()
+            .flatten()
+            .map(|r| r.handle)
+            .collect();
+        if rows.len() >= REQUEST_ROWS {
+            return rows;
+        }
+        for sample in view.samples.iter().rev() {
+            for (slot, generation) in sample.generations.iter().copied().enumerate() {
+                if generation == 0 {
+                    continue;
+                }
+                let handle = RequestHandle {
+                    slot: slot as u32,
+                    generation,
+                };
+                if !rows.contains(&handle) {
+                    rows.push(handle);
+                }
+                if rows.len() >= REQUEST_ROWS {
+                    return rows;
+                }
+            }
+        }
+        rows
+    }
+
+    fn reference_activity(
+        view: &SchedulerView,
+        handle: RequestHandle,
+        width: usize,
+        catalog: &[GraphLabel],
+    ) -> Vec<Option<GraphKind>> {
+        let mut bins = vec![None; width];
+        for sample in &view.samples {
+            if sample
+                .generations
+                .get(handle.slot as usize)
+                .copied()
+                .unwrap_or(0)
+                != handle.generation
+            {
+                continue;
+            }
+            let age = view.now_ns.saturating_sub(sample.at_ns);
+            if age >= HISTORY_NS || width == 0 {
+                continue;
+            }
+            let column = width - 1 - (age as u128 * width as u128 / HISTORY_NS as u128) as usize;
+            if let Some(graph) = catalog.get(sample.graph) {
+                let model_work = |kind| {
+                    matches!(
+                        kind,
+                        GraphKind::Prefill
+                            | GraphKind::TerminalPrefill
+                            | GraphKind::ScoredPrefill
+                            | GraphKind::Decode
+                            | GraphKind::Speculative
+                            | GraphKind::Vision
+                    )
+                };
+                if model_work(graph.kind) || !bins[column].is_some_and(model_work) {
+                    bins[column] = Some(graph.kind);
+                }
+            }
+        }
+        bins
+    }
+
+    #[test]
+    fn optimized_requests_totals_and_activities_match_reference_oracle() {
+        let mut rng = 0xD45B_0A4D_5C4E_D001u64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+
+        let all_kinds = [
+            GraphKind::Prefill,
+            GraphKind::TerminalPrefill,
+            GraphKind::ScoredPrefill,
+            GraphKind::Decode,
+            GraphKind::Speculative,
+            GraphKind::Mixed,
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Resume,
+            GraphKind::Snapshot,
+            GraphKind::Vision,
+        ];
+        let catalog: Vec<GraphLabel> = all_kinds
+            .iter()
+            .enumerate()
+            .map(|(i, &kind)| GraphLabel {
+                name: format!("g{i}"),
+                kind,
+                batch: 1 + (i % 8),
+                tokens: 64,
+                prefill: 0,
+                packed: 0,
+            })
+            .collect();
+
+        // Cover:
+        // - empty / small / medium / near-limit / over-limit active counts
+        // - wrapped VecDeque (both front and back slices non-empty)
+        // - slot >= FAST_SLOT_CAP (520), synthetic generation == 0 in detail.requests,
+        //   out-of-order timestamps, retired multi-generation reuse on same slot,
+        //   and both activity_bins branches (Branch A and Branch B: handles > sample.generations.len()).
+        for &(active_count, sample_count, max_lanes, force_high_slot, include_gen_zero) in &[
+            (0usize, 0usize, 0usize, false, false),
+            (1, 20, 4, false, true),
+            (20, 120, 8, false, false),
+            (40, 160, 12, false, false),
+            (64, 200, 64, false, false),
+            (127, 100, 32, true, false),
+            (130, 80, 32, false, false),
+            (10, 150, 520, true, false),
+        ] {
+            let now_ns = 25_000_000_000u64;
+            let mut view = SchedulerView {
+                now_ns,
+                ..Default::default()
+            };
+            view.detail.at_ns = now_ns;
+            view.detail.requests = (0..active_count)
+                .map(|i| {
+                    let slot = if force_high_slot && i + 1 == active_count {
+                        (FAST_SLOT_CAP + 8) as u32
+                    } else {
+                        i as u32
+                    };
+                    let generation = if include_gen_zero && i == 0 {
+                        0
+                    } else {
+                        1 + (next_u64() % 4)
+                    };
+                    Some(RequestDetail {
+                        handle: RequestHandle { slot, generation },
+                        phase: RequestPhase::Decode,
+                        consumed: 128,
+                        prompt: 100,
+                        generated: 28,
+                        last_progress_ns: now_ns,
+                        last_output_ns: Some(now_ns),
+                        published_deliveries: 1,
+                    })
+                })
+                .collect();
+
+            // Force VecDeque wraparound so both front & back slices are populated.
+            for k in 0..17 {
+                view.samples.push_back(sample(k, 0, 1, None));
+            }
+            for _ in 0..17 {
+                view.samples.pop_front();
+            }
+
+            for s in 0..sample_count {
+                // Include samples older than HISTORY_NS, between HISTORY_NS and INTERVAL_NS,
+                // inside INTERVAL_NS, and slightly out-of-order timestamps.
+                let age = (next_u64() % (HISTORY_NS + 2_000_000_000)) as u64;
+                let at_ns = now_ns.saturating_sub(age);
+                let lane_len = if max_lanes == 0 {
+                    0
+                } else {
+                    1 + (next_u64() as usize % max_lanes)
+                };
+                let mut gens = vec![0u64; lane_len];
+                for g in &mut gens {
+                    if next_u64() % 4 == 0 {
+                        *g = 1 + (next_u64() % 6);
+                    }
+                }
+                view.samples.push_back(GraphSample {
+                    at_ns,
+                    fence: crate::cache::Fence(s as u64),
+                    graph: (next_u64() as usize) % (catalog.len() + 2),
+                    gpu_ns: if next_u64() % 5 == 0 {
+                        None
+                    } else {
+                        Some(100_000 + (next_u64() % 9_000_000))
+                    },
+                    wall_ns: 1_000_000,
+                    queued: false,
+                    selection: Default::default(),
+                    credit_after_ns: 0.0,
+                    generations: gens,
+                });
+            }
+
+            let got_req = view.requests();
+            let exp_req = reference_requests(&view);
+            assert_eq!(
+                got_req, exp_req,
+                "requests mismatch for active={active_count}"
+            );
+
+            let got_tot: Vec<_> = view
+                .totals(catalog.len())
+                .into_iter()
+                .map(|t| (t.graph, t.calls, t.timed, t.gpu_ns, t.max_ns, t.lanes))
+                .collect();
+            let exp_tot = reference_totals(&view, catalog.len());
+            assert_eq!(
+                got_tot, exp_tot,
+                "totals mismatch for active={active_count}"
+            );
+
+            let visible = &got_req[..got_req.len().min(48)];
+            for &width in &[0usize, 1, 7, 32, 91] {
+                let got_bins = view.activity_bins(visible, width, &catalog);
+                if width == 0 || visible.is_empty() {
+                    assert!(got_bins.is_empty());
+                } else {
+                    assert_eq!(got_bins.len(), visible.len() * width);
+                    for (row_idx, &handle) in visible.iter().enumerate() {
+                        let exp_row = reference_activity(&view, handle, width, &catalog);
+                        assert_eq!(
+                            &got_bins[row_idx * width..(row_idx + 1) * width],
+                            exp_row.as_slice(),
+                            "activity_bins mismatch for active={active_count} row={row_idx} width={width}"
+                        );
+                    }
+                }
+            }
+
+            // Exercise scroll() clamping including down -> up -> 0 fast path.
+            view.scroll(1_000);
+            assert_eq!(view.offset, exp_req.len().saturating_sub(1));
+            view.scroll(-10_000);
+            assert_eq!(view.offset, 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for server::dashboard::scheduler A/B"]
+    fn bench_dashboard_scheduler_requests_activity_totals_ab() {
+        use std::hint::black_box;
+
+        let catalog: Vec<GraphLabel> = (0..200)
+            .map(|i| GraphLabel {
+                name: format!("graph_{i}"),
+                kind: match i % 5 {
+                    0 => GraphKind::Prefill,
+                    1 => GraphKind::Speculative,
+                    2 => GraphKind::Decode,
+                    3 => GraphKind::Snapshot,
+                    _ => GraphKind::Mixed,
+                },
+                batch: 1 + (i % 64),
+                tokens: 64 * (1 + (i % 8)),
+                prefill: if i % 5 == 4 { 512 } else { 0 },
+                packed: 0,
+            })
+            .collect();
+        let metrics = Metrics::default();
+        metrics.scheduler_trace.catalog.set(catalog).ok().unwrap();
+
+        let active = 64usize;
+        let now_ns = 20_000_000_000u64;
+        let mut view = SchedulerView {
+            now_ns,
+            ..Default::default()
+        };
+        view.detail.at_ns = now_ns;
+        view.detail.outstanding = active;
+        view.detail.requests = (0..active)
+            .map(|slot| {
+                Some(RequestDetail {
+                    handle: RequestHandle {
+                        slot: slot as u32,
+                        generation: 10,
+                    },
+                    phase: RequestPhase::Decode,
+                    consumed: 4096,
+                    prompt: 4000,
+                    generated: 96,
+                    last_progress_ns: now_ns - 5_000_000,
+                    last_output_ns: Some(now_ns - 5_000_000),
+                    published_deliveries: 20,
+                })
+            })
+            .collect();
+
+        // Fill full HISTORY_CAPACITY (16,384 samples spanning 10s, 64 lanes/sample) with a mix
+        // of active generation 10 and 24 retired generations (total 88 < REQUEST_ROWS = 128 so
+        // `requests()` must traverse history).
+        let mut samples = VecDeque::with_capacity(HISTORY_CAPACITY);
+        for s in 0..HISTORY_CAPACITY {
+            let at_ns = now_ns - HISTORY_NS + 1_000_000 + (s as u64) * 600_000;
+            let mut gens = vec![0u64; active];
+            for (slot, g) in gens.iter_mut().enumerate() {
+                if (s + slot) % 3 != 0 {
+                    *g = if s < 4_000 && slot < 24 { 9 } else { 10 };
+                }
+            }
+            samples.push_back(GraphSample {
+                at_ns,
+                fence: crate::cache::Fence(s as u64),
+                graph: s % 200,
+                gpu_ns: if s % 10 == 0 {
+                    None
+                } else {
+                    Some(2_500_000 + ((s as u64 % 7) * 500_000))
+                },
+                wall_ns: 3_000_000,
+                queued: false,
+                selection: Default::default(),
+                credit_after_ns: 0.0,
+                generations: gens,
+            });
+        }
+        view.samples = samples;
+        let history = History::new(
+            Instant::now(),
+            Snapshot {
+                active: active as u64,
+                ..Default::default()
+            },
+        );
+        let worker = super::worker::WorkerView::default();
+
+        // 1. requests() on 16,384 x 64 history
+        let mut chk_req = 0usize;
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            let r = black_box(&view).requests();
+            chk_req = chk_req.wrapping_add(
+                r.len() * 31
+                    + r.last()
+                        .map_or(0, |h| h.slot as usize + h.generation as usize),
+            );
+        }
+        let req_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. totals() on 16,384 samples across 200 graph shapes
+        let mut chk_tot = 0u64;
+        let t1 = Instant::now();
+        for _ in 0..100 {
+            let t = black_box(&view).totals(200);
+            chk_tot = chk_tot
+                .wrapping_add(t.len() as u64 + t.first().map_or(0, |g| g.gpu_ns + g.lanes as u64));
+        }
+        let tot_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        // 3. Full render_pane (150x45 -> ~21 visible request rows x 16,384 samples)
+        let mut terminal = Terminal::new(TestBackend::new(150, 45)).unwrap();
+        let mut chk_ren = 0u64;
+        let t2 = Instant::now();
+        for _ in 0..20 {
+            terminal
+                .draw(|frame| {
+                    render_pane(
+                        frame,
+                        "DeepSeek",
+                        &history,
+                        black_box(&view),
+                        &worker,
+                        &metrics,
+                        Pane::Scheduler,
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let mut h = 0u64;
+            for cell in &buf.content {
+                for b in cell.symbol().bytes() {
+                    h = h.wrapping_mul(131).wrapping_add(u64::from(b));
+                }
+            }
+            chk_ren = chk_ren.wrapping_add(h);
+        }
+        let ren_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "DASH_SCHED_BENCH req_ms={req_ms:.3} tot_ms={tot_ms:.3} ren_ms={ren_ms:.3} chk=({chk_req},{chk_tot},{chk_ren})"
+        );
     }
 }
