@@ -2270,22 +2270,32 @@ fn prefetch_read(ptr: *const u8) {
 /// Locate the exclusive end of the contiguous run in `requests[begin..]` whose row ID
 /// equals `id` (requires `requests` sorted by row ID and `requests[begin].0 == id`).
 ///
-/// Most gather waves have short duplicate runs (1–4 copies per row ID), so probing up to
-/// `LINEAR_PROBE` sequential L1-resident entries first avoids `O(log N)` cache-missing
-/// binary search steps per unique row ID while falling back to `partition_point` for long runs.
+/// Uses a 2-step L1-local probe followed by exponential galloping search (`2, 4, 8, ...`)
+/// into a bounded `partition_point`, taking `O(1)` for unique/pair runs and `O(log run_len)`
+/// L1-local steps for long duplicate runs instead of `O(log remaining)`.
 #[inline]
 fn sorted_run_end(requests: &[(i64, usize)], begin: usize, id: i64) -> usize {
-    const LINEAR_PROBE: usize = 4;
     let len = requests.len();
-    let linear_limit = (begin + LINEAR_PROBE).min(len);
-    let mut end = begin + 1;
-    while end < linear_limit && requests[end].0 == id {
-        end += 1;
+    let mut lo = begin + 1;
+    if lo >= len || requests[lo].0 != id {
+        return lo;
     }
-    if end < linear_limit || end == len || requests[end].0 != id {
-        return end;
+    lo += 1;
+    if lo >= len || requests[lo].0 != id {
+        return lo;
     }
-    end + requests[end..].partition_point(|&(next, _)| next == id)
+    let mut step = 2usize;
+    loop {
+        let probe = lo.saturating_add(step);
+        if probe >= len {
+            return lo + requests[lo..len].partition_point(|&(next, _)| next == id);
+        }
+        if requests[probe].0 != id {
+            return lo + requests[lo..probe].partition_point(|&(next, _)| next == id);
+        }
+        lo = probe + 1;
+        step <<= 1;
+    }
 }
 
 struct CachedReader {
@@ -2752,16 +2762,35 @@ fn gather_resident_scales(
     output: &mut [u8],
 ) {
     let bytes = data.bytes();
-    assert_eq!(output.len(), ids.len() * row_bytes);
-    if output.len() < PARALLEL_RESIDENT_SCALE_MIN_BYTES {
-        gather_scales_slice(bytes, row_bytes, ids, output);
+    let needed = ids
+        .len()
+        .checked_mul(row_bytes)
+        .expect("resident scale output byte length overflow");
+    assert!(
+        output.len() >= needed,
+        "resident scale output slice too short: {} < {needed}",
+        output.len()
+    );
+    let active_output = &mut output[..needed];
+    if needed < PARALLEL_RESIDENT_SCALE_MIN_BYTES {
+        gather_scales_slice(bytes, row_bytes, ids, active_output);
         return;
     }
-    let out_addr = output.as_mut_ptr() as usize;
+    let out_addr = active_output.as_mut_ptr() as usize;
     pool.parallel_for(ids.len(), GATHER_POOL_MIN_CHUNK_ROWS, |start, end| {
         let count = end - start;
         let id_chunk = &ids[start..end];
-        // SAFETY: Chunks `[start..end)` partition `0..ids.len()` disjointly within `output`.
+        // SAFETY:
+        // 1. `pool.parallel_for` partitions `0..ids.len()` into strictly disjoint `[start..end)`
+        //    ranges, so `[start * row_bytes .. end * row_bytes)` lies inside `active_output`
+        //    (`len == needed`) and never aliases another worker's slice.
+        // 2. When `row_bytes != 8`, `gather_scales_slice` delegates to `gather_resident_slice`,
+        //    which verifies `row_bytes >= 32 && row_bytes.is_multiple_of(32)` and
+        //    `(out_chunk.as_ptr() as usize).is_multiple_of(32)` dynamically per chunk before
+        //    entering `gather_bytes_slice_avx2` (`_mm256_stream_si256` requires 32-byte aligned
+        //    destinations); whenever `row_bytes` is a multiple of 32, `start * row_bytes`
+        //    preserves 32-byte alignment of `out_addr`, and any unaligned base/stride falls back
+        //    to scalar copies.
         let out_chunk = unsafe {
             std::slice::from_raw_parts_mut(
                 (out_addr + start * row_bytes) as *mut u8,
@@ -5383,7 +5412,8 @@ CapEff:\t0000000000004000
                 "copy_cached_hits mismatch at {batch_rows}"
             );
 
-            // 2. Pooled `gather_resident_scales` matches scalar `gather_scales_slice`.
+            // 2. Pooled `gather_resident_scales` matches scalar `gather_scales_slice`
+            //    and leaves any trailing padded slice bytes untouched.
             let mut actual_scales = vec![0x3Cu8; batch_rows * s_bytes];
             gather_resident_scales(&pool, &resident_scales, s_bytes, &ids, &mut actual_scales);
             assert_eq!(
@@ -5391,8 +5421,92 @@ CapEff:\t0000000000004000
                 &expected[scale_base..],
                 "gather_resident_scales mismatch at {batch_rows}"
             );
+            let pad_bytes = 64usize;
+            let mut padded_scales = vec![0xA5u8; batch_rows * s_bytes + pad_bytes];
+            gather_resident_scales(&pool, &resident_scales, s_bytes, &ids, &mut padded_scales);
+            assert_eq!(
+                &padded_scales[..batch_rows * s_bytes],
+                &expected[scale_base..],
+                "padded gather_resident_scales payload mismatch at {batch_rows}"
+            );
+            assert!(
+                padded_scales[batch_rows * s_bytes..]
+                    .iter()
+                    .all(|&b| b == 0xA5),
+                "padded gather_resident_scales clobbered trailing bytes at {batch_rows}"
+            );
         }
         std::fs::remove_file(&path).unwrap();
+
+        // 3. `sorted_run_end` galloping search matches `partition_point` across run lengths
+        //    from 1 through 1024 (covering every power-of-two gallop boundary).
+        let run_lengths = [
+            1usize, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257, 1024,
+        ];
+        let mut reqs = Vec::new();
+        for (key, &run_len) in run_lengths.iter().enumerate() {
+            for copy in 0..run_len {
+                reqs.push((key as i64, copy));
+            }
+        }
+        let mut begin = 0usize;
+        while begin < reqs.len() {
+            let id = reqs[begin].0;
+            let expected_end = begin + reqs[begin..].partition_point(|&(next, _)| next == id);
+            let actual_end = sorted_run_end(&reqs, begin, id);
+            assert_eq!(
+                actual_end, expected_end,
+                "sorted_run_end mismatch at id={id}"
+            );
+            begin = actual_end;
+        }
+
+        // 4. Verify 32-byte scale rows (AVX2 streaming path) with padded tail and both
+        //    32-byte-aligned and intentionally unaligned output slices.
+        let wide_path = std::env::temp_dir().join(format!(
+            "helios-engram-pool-parity-wide-{}.bin",
+            std::process::id()
+        ));
+        let wide_s_bytes = 32usize;
+        let wide_rows = 256usize;
+        let wide_data: Vec<u8> = (0..wide_rows * wide_s_bytes)
+            .map(|i| (i.wrapping_mul(31) ^ 0x5A) as u8)
+            .collect();
+        std::fs::write(&wide_path, &wide_data).unwrap();
+        let wide_file = open_file(&wide_path).unwrap();
+        let wide_plane = Plane::single(0, 0, wide_data.len(), wide_s_bytes);
+        let wide_resident = Resident::load(&wide_file, &wide_plane).unwrap();
+        let wide_ids: Vec<i64> = (0..2560usize)
+            .map(|i| {
+                if i % 17 == 0 {
+                    -1
+                } else {
+                    (i % wide_rows) as i64
+                }
+            })
+            .collect();
+        let wide_needed = wide_ids.len() * wide_s_bytes; // 81,920 B >= PARALLEL_RESIDENT_SCALE_MIN_BYTES
+        for offset in [0usize, 1usize] {
+            let mut wide_padded = vec![0x7Eu8; offset + wide_needed + 77];
+            gather_resident_scales(
+                &pool,
+                &wide_resident,
+                wide_s_bytes,
+                &wide_ids,
+                &mut wide_padded[offset..],
+            );
+            for (pos, &id) in wide_ids.iter().enumerate() {
+                let dst = &wide_padded[offset + pos * wide_s_bytes..offset + (pos + 1) * wide_s_bytes];
+                if id < 0 {
+                    assert!(dst.iter().all(|&b| b == 0));
+                } else {
+                    let r = id as usize;
+                    assert_eq!(dst, &wide_data[r * wide_s_bytes..(r + 1) * wide_s_bytes]);
+                }
+            }
+            assert!(wide_padded[offset + wide_needed..].iter().all(|&b| b == 0x7E));
+        }
+        std::fs::remove_file(&wide_path).unwrap();
     }
 
     #[test]

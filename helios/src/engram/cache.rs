@@ -1068,6 +1068,94 @@ mod tests {
                     "entry mismatch at sets={sets} slot={slot}"
                 );
             }
+
+            // Explicit all-pinned phase exercising `Victim::AllPinned` parity:
+            // fill every way across `target`'s candidate set(s) with freshly pinned rows,
+            // assert both `insert_advisory` and `insert` decline identically, then consume
+            // one pinned row and confirm admission matches on both caches.
+            let target = (sets * WAYS * 10 + 7) as i64;
+            let (primary, secondary) = opt.candidate_sets(target);
+            let needed_ways = if secondary.is_some() { WAYS * 2 } else { WAYS };
+            let mut same_pair: Vec<i64> = Vec::with_capacity(needed_ways);
+            for cand in (target + 1)..(target + 200_000) {
+                let (p, s) = opt.candidate_sets(cand);
+                let matches = match secondary {
+                    Some(ref sec) => {
+                        let s = s.as_ref().unwrap();
+                        (p == primary && s == sec) || (p == *sec && *s == primary)
+                    }
+                    None => p == primary,
+                };
+                if matches {
+                    same_pair.push(cand);
+                    if same_pair.len() == needed_ways {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                same_pair.len(),
+                needed_ways,
+                "failed to find {needed_ways} colliding keys for sets={sets}"
+            );
+            let mut pin_opt = RowCache::new(budget, rows, row_bytes).unwrap();
+            let mut pin_ref = ReferenceRowCache::new(budget, rows, row_bytes).unwrap();
+            for (idx, &id) in same_pair.iter().enumerate() {
+                w.fill(0x20u8.wrapping_add(idx as u8));
+                s.fill(0x40u8.wrapping_add(idx as u8));
+                let a = pin_opt.insert_advisory(id, &w, &s);
+                let b = pin_ref.insert_advisory(id, &w, &s);
+                assert_eq!((a.added, a.evicted), (b.added, b.evicted));
+                assert!(
+                    a.added && !a.evicted,
+                    "expected clean fill at sets={sets} idx={idx}"
+                );
+            }
+            // For `sets == 1`, `clock` advanced by `WAYS == capacity()`, so way 0 aged
+            // out by 1 tick. For `sets >= 2`, all `2 * WAYS` ways remain pinned during
+            // `victim`/`insert_advisory` (`clock == 8 < capacity` on `sets >= 3` and
+            // `clock - 1 == 7 < 8` on `sets == 2`). For `sets >= 3`, `insert`'s `tick()`
+            // also leaves all `2 * WAYS` ways pinned, hitting `Victim::AllPinned` in `admit`.
+            if sets >= 2 {
+                assert!(matches!(
+                    pin_opt.victim(target, row_hash(target)),
+                    Victim::AllPinned
+                ));
+            }
+            w.fill(0xEE);
+            s.fill(0xDD);
+            let adv_opt = pin_opt.insert_advisory(target, &w, &s);
+            let adv_ref = pin_ref.insert_advisory(target, &w, &s);
+            assert_eq!(
+                (adv_opt.added, adv_opt.evicted),
+                (adv_ref.added, adv_ref.evicted),
+                "all-pinned insert_advisory mismatch at sets={sets}"
+            );
+            if sets >= 2 {
+                assert!(!adv_opt.added && !adv_opt.evicted);
+            }
+            let ins_opt = pin_opt.insert(target, &w, &s);
+            let ins_ref = pin_ref.insert(target, &w, &s);
+            assert_eq!(
+                (ins_opt.added, ins_opt.evicted),
+                (ins_ref.added, ins_ref.evicted),
+                "all-pinned insert mismatch at sets={sets}"
+            );
+            if sets >= 3 {
+                assert!(!ins_opt.added && !ins_opt.evicted);
+            }
+            // Consume one pinned key to clear its pin, then verify both admit `target`.
+            let released = same_pair[0];
+            assert_eq!(pin_opt.get(released), pin_ref.get(released));
+            let after_opt = pin_opt.insert_advisory(target, &w, &s);
+            let after_ref = pin_ref.insert_advisory(target, &w, &s);
+            assert_eq!(
+                (after_opt.added, after_opt.evicted),
+                (after_ref.added, after_ref.evicted),
+                "post-release insert_advisory mismatch at sets={sets}"
+            );
+            assert_eq!(pin_opt.clock, pin_ref.clock);
+            assert_eq!(pin_opt.payload, pin_ref.payload);
         }
     }
 
