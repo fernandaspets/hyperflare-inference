@@ -62,9 +62,14 @@ impl Hasher for FastDpEpHasher {
 
 type FastPrefixWorkMap = HashMap<u64, (usize, usize), BuildHasherDefault<FastDpEpHasher>>;
 
-/// Maximum retained capacity for thread-local `ROUTER_FINGERPRINTS_SCRATCH` so an
-/// occasional very long prompt does not permanently pin megabytes per HTTP worker thread.
-const ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP: usize = 4_096;
+/// Target capacity retained in thread-local `ROUTER_FINGERPRINTS_SCRATCH` after an
+/// oversized prompt (> 524,288 tokens) triggers a shrink.
+const ROUTER_FINGERPRINTS_SCRATCH_RETAIN_CAP: usize = 4_096;
+/// Upper capacity bound (doubling boundary above `ROUTER_FINGERPRINTS_SCRATCH_RETAIN_CAP`)
+/// above which `ROUTER_FINGERPRINTS_SCRATCH` shrinks back down, avoiding repeated
+/// grow/shrink reallocation churn on prompts between 256k and 512k tokens while
+/// preventing extreme outliers from pinning megabytes per HTTP worker thread.
+const ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP: usize = 8_192;
 
 /// Target hash-table capacity retained in [`NARROW_BURST_PREFIX_SCRATCH`] after
 /// an outlier spike shrinks back down.
@@ -1896,7 +1901,7 @@ fn with_prefix_fingerprints<R>(
             let res = f(&guard, full_hash);
             guard.clear();
             if guard.capacity() > ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP {
-                guard.shrink_to(ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP);
+                guard.shrink_to(ROUTER_FINGERPRINTS_SCRATCH_RETAIN_CAP);
             }
             res
         } else {
@@ -2019,6 +2024,12 @@ impl PrefixDirectory {
         } else if let Some(words) = self.wide_ranks.get(&idx) {
             Some(RankMaskRef::Wide(words))
         } else {
+            // A `PrefixDirectory` serves a fixed `world_size`, so once any slot uses
+            // `wide_ranks` (`world_size > 64`), every live slot must carry one.
+            debug_assert!(
+                false,
+                "wide-world prefix directory slot {idx} missing wide_ranks entry"
+            );
             Some(RankMaskRef::Inline(self.slots[idx as usize].ranks_inline))
         }
     }
@@ -15461,9 +15472,16 @@ mod tests {
     #[test]
     fn prefix_fingerprints_oneshot_matches_streaming_xxh3_bit_for_bit() {
         let mut scratch = Vec::new();
-        for &len in &[
-            0usize, 1, 2, 17, 63, 64, 65, 127, 128, 129, 255, 256, 513, 4096, 8197,
-        ] {
+        // Sweep every length 0..=160 (covering every tail mod 64, including the 32-token /
+        // 128-byte and 58..61-token / 240-byte `twox-hash` XXH3 cutoff boundaries) plus a
+        // multi-block grid up to 8,255 tokens.
+        let mut lengths: Vec<usize> = (0..=160).collect();
+        for blocks in [3usize, 4, 7, 16, 64, 128] {
+            for tail in [0usize, 1, 31, 32, 33, 58, 59, 60, 63] {
+                lengths.push(blocks * 64 + tail);
+            }
+        }
+        for len in lengths {
             let tokens: Vec<u32> = (0..len)
                 .map(|i| ((i as u32).wrapping_mul(2654435761)) ^ 0x5a5a_1234)
                 .collect();
@@ -15477,7 +15495,18 @@ mod tests {
                 assert_eq!(fps, ref_fps.as_slice(), "scratch slice mismatch at len={len}");
             });
         }
-        // Verify oversized scratch buffer shrinks back to the configured cap on drop.
+        // Prompts between `RETAIN_CAP` and `MAX_CAP` keep their buffer without thrashing;
+        // prompts above `MAX_CAP` shrink back to `RETAIN_CAP` so outliers do not pin memory.
+        let mid: Vec<u32> = vec![5u32; (ROUTER_FINGERPRINTS_SCRATCH_RETAIN_CAP + 32) * 64];
+        with_prefix_fingerprints(&mid, |fps, _| {
+            assert_eq!(fps.len(), ROUTER_FINGERPRINTS_SCRATCH_RETAIN_CAP + 32);
+        });
+        ROUTER_FINGERPRINTS_SCRATCH.with(|cell| {
+            let g = cell.borrow();
+            assert!(g.is_empty());
+            assert!(g.capacity() >= ROUTER_FINGERPRINTS_SCRATCH_RETAIN_CAP + 32);
+            assert!(g.capacity() <= ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP);
+        });
         let huge: Vec<u32> = vec![7u32; (ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP + 32) * 64];
         with_prefix_fingerprints(&huge, |fps, _| {
             assert_eq!(fps.len(), ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP + 32);
@@ -15485,7 +15514,7 @@ mod tests {
         ROUTER_FINGERPRINTS_SCRATCH.with(|cell| {
             let g = cell.borrow();
             assert!(g.is_empty());
-            assert!(g.capacity() <= ROUTER_FINGERPRINTS_SCRATCH_MAX_CAP);
+            assert!(g.capacity() <= ROUTER_FINGERPRINTS_SCRATCH_RETAIN_CAP);
         });
     }
 
@@ -16133,20 +16162,21 @@ mod tests {
         for run in 0..3 {
             let mut bchk = 0u64;
             let t0 = Instant::now();
-            for _ in 0..FP_ITERS {
+            for iter in 0..FP_ITERS {
                 let (fps, full) = ref_prefix_fingerprints_streaming(black_box(&prompt_32k));
-                bchk ^= full ^ (fps.len() as u64);
+                bchk = bchk.wrapping_add(full ^ (fps.len() as u64) ^ (iter as u64));
             }
             fp_base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
 
             let mut ochk = 0u64;
             let t1 = Instant::now();
-            for _ in 0..FP_ITERS {
+            for iter in 0..FP_ITERS {
                 let full = prefix_fingerprints_into(black_box(&prompt_32k), &mut scratch);
-                ochk ^= full ^ (scratch.len() as u64);
+                ochk = ochk.wrapping_add(full ^ (scratch.len() as u64) ^ (iter as u64));
             }
             fp_opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
             fp_opt_chk = ochk;
+            assert_ne!(fp_opt_chk, 0, "fingerprint checksum must be non-degenerate");
             assert_eq!(fp_opt_chk, bchk);
         }
         fp_base_ms.sort_by(f64::total_cmp);

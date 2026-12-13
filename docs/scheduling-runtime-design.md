@@ -329,7 +329,12 @@ then same graph kind), else linear interpolation between the nearest smaller
 peer (or fastest measured decode) and nearest strictly larger peer, else upward
 secant extrapolation from two smaller measured anchors (two largest smaller
 peers, or decode floor and largest smaller peer) whenever the larger anchor is
-strictly slower. First execution drains the queue (`!is_fresh`), commits as
+strictly slower. (Checkpoint work-budget planning in `checkpoints.rs` uses a
+stricter bounded peer policy for unmeasured smaller ordinary prefill capacities:
+it requires two bounding points — bracketing peers `(c_lo, c_hi)`, `(0, decode_floor)`
+with `c_hi`, or two upper peers `(c_hi, c_hi2)` clamped below by the
+proportional floor — and never extrapolates above the largest measured catalog
+capacity so unmeasured larger shapes stay unknown until executed.) First execution drains the queue (`!is_fresh`), commits as
 `TimingOrigin::Discovery` without earning refresh credit, and records actual GPU
 duration. Indeterminate (`0`) outranks determinate by useful value, then shorter
 time, more requests, less recently used requests, and smaller padding; unknown
@@ -422,7 +427,10 @@ conservatively collapses both flags to an empty-queue drain; tail chaining
 applies to single-rank `GraphExecutor` and same-process `ThreadedExecutor`. Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
-durations (skipping unmeasured extras while keeping the anchor, allowing at
+durations (pricing unmeasured smaller ordinary capacities from measured catalog
+peers and the fastest decode floor via the bounded two-point policy above with
+no upward extrapolation above the largest measured capacity, skipping remaining
+unmeasured extras while keeping the anchor, allowing at
 most one zero-priced terminal discovery capture when snapshot-copy cost is
 unmeasured, and earning terminal budget from productive completed decode). For
 packed multi-request prefill steps, `plan_checkpoints` advances a read-only
