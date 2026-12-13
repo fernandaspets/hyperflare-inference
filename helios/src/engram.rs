@@ -337,7 +337,9 @@ pub(crate) fn plan_group_row_cache_budgets(
         let table_total_budget =
             usize::try_from(total_cache_bytes as u128 * entry.planes.total_nbytes() / unique_total_bytes)
                 .map_err(|_| "embedding row cache exceeds host address range")?;
-        if entry.sharing_count == 1 {
+        if table_total_budget == 0 {
+            unique_plans.push(TableCachePlan::Disabled);
+        } else if entry.sharing_count == 1 {
             unique_plans.push(TableCachePlan::Private {
                 total_budget: table_total_budget,
             });
@@ -2581,10 +2583,272 @@ mod tests {
         let distinct = Arc::new(MappedPlane::for_accounting_test(12 * gib, 2 * gib));
         let s_distinct =
             Shared::layout_fixture_with_mapped_planes(index.clone(), 1, vec![distinct]);
-        let s_plain = Shared::layout_fixture(index, 1);
+        let s_plain = Shared::layout_fixture(index.clone(), 1);
         assert_eq!(
             pending_mapped_weight_bytes_from_shared([s_distinct.as_ref(), s_plain.as_ref()]),
             10 * gib
         );
+
+        // When `mlock` admission was denied (`mlock_reserved == 0`), the mapping remains
+        // reclaimable file-backed page cache already reflected in Linux `MemAvailable` and
+        // must report 0 pending unaccounted bytes instead of permanently over-subtracting.
+        let unadmitted = Arc::new(MappedPlane::for_unadmitted_accounting_test(91 * gib));
+        assert_eq!(unadmitted.pending_unaccounted_bytes(), 0);
+        let s_unadmitted =
+            Shared::layout_fixture_with_mapped_planes(index, 1, vec![unadmitted]);
+        assert_eq!(
+            pending_mapped_weight_bytes_from_shared([s_unadmitted.as_ref()]),
+            0
+        );
     }
+
+    #[test]
+    fn plan_group_row_cache_budgets_disables_zero_share_table() {
+        let make_table = |nbytes: usize, row_bytes: usize, file: usize, offset: u64| Table {
+            planes: Planes {
+                weights: Plane {
+                    nbytes,
+                    row_bytes,
+                    segments: vec![PlaneSegment {
+                        file,
+                        offset,
+                        nbytes,
+                    }],
+                },
+                scales: None,
+            },
+            partition: None,
+            heads: 1,
+            weights: "w".into(),
+            scales: None,
+            hashes: "h".into(),
+            event: "e".into(),
+            request: None,
+            prefetch: None,
+        };
+        // Table 0 is 64 B next to a 1 GiB table 1 with a 1 MiB total cache budget:
+        // proportional share = 1 MiB * 64 / (1 GiB + 64) = 0 -> Disabled, not Private(0).
+        let index = Index {
+            tables: vec![
+                make_table(64, 64, 0, 0),
+                make_table(1 << 30, 256, 0, 4096),
+            ],
+        };
+        let plans = plan_group_row_cache_budgets(&[(&index, 16)], 1 << 20).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0][0], TableCachePlan::Disabled);
+        assert_eq!(
+            plans[0][1],
+            TableCachePlan::Private {
+                total_budget: ((1u128 << 20) * (1u128 << 30) / ((1u128 << 30) + 64)) as usize
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dp_ep_remapped_group_indexes_wire_through_shared_plan_to_one_shared_row_cache() {
+        let weights_row = 256usize;
+        let scales_row = 32usize;
+        let num_rows = 4096usize;
+        let make_index = |orig_file: usize| Index {
+            tables: vec![Table {
+                planes: Planes {
+                    weights: Plane {
+                        nbytes: num_rows * weights_row,
+                        row_bytes: weights_row,
+                        segments: vec![PlaneSegment {
+                            file: orig_file,
+                            offset: 4096,
+                            nbytes: num_rows * weights_row,
+                        }],
+                    },
+                    scales: Some(Plane {
+                        nbytes: num_rows * scales_row,
+                        row_bytes: scales_row,
+                        segments: vec![PlaneSegment {
+                            file: orig_file,
+                            offset: (4096 + num_rows * weights_row) as u64,
+                            nbytes: num_rows * scales_row,
+                        }],
+                    }),
+                },
+                partition: None,
+                heads: 1,
+                weights: "w".into(),
+                scales: Some("s".into()),
+                hashes: "h".into(),
+                event: "e".into(),
+                request: None,
+                prefetch: None,
+            }],
+        };
+
+        // Four DP4-EP4 delivery groups referencing the same shared Engram container file #7
+        // remap through the exact `BTreeMap` file-compaction pass used by `model.rs`.
+        let mut groups: Vec<(Index, usize)> = (0..4).map(|_| (make_index(7), 128)).collect();
+        let mut mapped_files = std::collections::BTreeMap::new();
+        let mut next_id = 0usize;
+        for (index, _) in &mut groups {
+            for table in &mut index.tables {
+                for plane in table.planes.iter_mut() {
+                    for segment in &mut plane.segments {
+                        let target = *mapped_files.entry(segment.file).or_insert_with(|| {
+                            let id = next_id;
+                            next_id += 1;
+                            id
+                        });
+                        segment.file = target;
+                    }
+                }
+            }
+        }
+        // All four ranks' remapped `Planes` must be byte-identical so deduplication engages.
+        assert_eq!(next_id, 1);
+        for rank in 1..4 {
+            assert_eq!(groups[rank].0.tables[0].planes, groups[0].0.tables[0].planes);
+        }
+
+        let total_budget = 4u64 << 20;
+        let refs: Vec<(&Index, usize)> = groups.iter().map(|(idx, mr)| (idx, *mr)).collect();
+        let plans = plan_group_row_cache_budgets(&refs, total_budget).unwrap();
+        assert_eq!(plans.len(), 4);
+        for rank in 0..4 {
+            assert!(
+                matches!(plans[rank][0], TableCachePlan::Shared { .. }),
+                "rank {rank} must select Shared plan, got {:?}",
+                plans[rank][0]
+            );
+        }
+
+        // Wire all four groups through `reader::Reader::from_test_disk_with_plan` sharing one
+        // `ResidentPlanes` registry (production `CachedReader::new_shared` path).
+        let shared_planes = ResidentPlanes::new();
+        let stats = Arc::new(Stats::default());
+        let readers: Vec<reader::Reader> = (0..4)
+            .map(|rank| {
+                reader::Reader::from_test_disk_with_plan(
+                    &groups[rank].0.tables[0].planes,
+                    plans[rank][0],
+                    128,
+                    Arc::clone(&stats),
+                    &shared_planes,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        // All four readers must share the exact same `SharedRowCache` instance (`Arc::ptr_eq`).
+        let first_cache = readers[0]
+            .shared_row_cache_arc()
+            .expect("rank 0 must hold SharedRowCache");
+        for (rank, reader) in readers.iter().enumerate().skip(1) {
+            let other = reader
+                .shared_row_cache_arc()
+                .expect("shared rank must hold SharedRowCache");
+            assert!(
+                Arc::ptr_eq(&first_cache, &other),
+                "rank {rank} did not deduplicate onto rank 0's SharedRowCache"
+            );
+        }
+        // Capacity is counted once and total committed cache + 4x workspaces stays <= budget.
+        assert_eq!(
+            stats.capacity_rows.load(Ordering::Relaxed) as usize,
+            first_cache.capacity()
+        );
+        let total_committed = stats.cache_bytes.load(Ordering::Relaxed);
+        assert!(
+            total_committed > 0 && total_committed <= total_budget,
+            "committed {total_committed} exceeds budget {total_budget}"
+        );
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn verify_plan_budget_wiring(
+        num_rows: usize,
+        weights_row: usize,
+        scales_row: usize,
+        max_rows: usize,
+        groups: usize,
+        total_cache_bytes: u64,
+    ) -> Result<u64> {
+        let table = Table {
+            planes: Planes {
+                weights: Plane {
+                    nbytes: num_rows * weights_row,
+                    row_bytes: weights_row,
+                    segments: vec![PlaneSegment {
+                        file: 0,
+                        offset: 0,
+                        nbytes: num_rows * weights_row,
+                    }],
+                },
+                scales: Some(Plane {
+                    nbytes: num_rows * scales_row,
+                    row_bytes: scales_row,
+                    segments: vec![PlaneSegment {
+                        file: 0,
+                        offset: (num_rows * weights_row) as u64,
+                        nbytes: num_rows * scales_row,
+                    }],
+                }),
+            },
+            partition: None,
+            heads: 1,
+            weights: "w".into(),
+            scales: Some("s".into()),
+            hashes: "h".into(),
+            event: "e".into(),
+            request: None,
+            prefetch: None,
+        };
+        let index = Index { tables: vec![table] };
+        let refs: Vec<(&Index, usize)> = (0..groups).map(|_| (&index, max_rows)).collect();
+        let plans = plan_group_row_cache_budgets(&refs, total_cache_bytes)?;
+        let stats = Arc::new(Stats::default());
+        let shared_planes = ResidentPlanes::new();
+        let mut readers = Vec::with_capacity(groups);
+        for plan in plans.iter().take(groups) {
+            readers.push(reader::Reader::from_test_disk_with_plan(
+                &index.tables[0].planes,
+                plan[0],
+                max_rows,
+                Arc::clone(&stats),
+                &shared_planes,
+            )?);
+        }
+        if groups > 1 && total_cache_bytes > 0 {
+            let first = readers[0]
+                .shared_row_cache_arc()
+                .ok_or("expected SharedRowCache for multi-group wiring")?;
+            for reader in &readers[1..] {
+                let other = reader
+                    .shared_row_cache_arc()
+                    .ok_or("expected SharedRowCache for sibling group")?;
+                if !Arc::ptr_eq(&first, &other) {
+                    return Err("sibling groups did not share one SharedRowCache".into());
+                }
+            }
+        }
+        Ok(stats.cache_bytes.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn verify_plan_budget_wiring(
+    num_rows: usize,
+    weights_row: usize,
+    scales_row: usize,
+    max_rows: usize,
+    groups: usize,
+    total_cache_bytes: u64,
+) -> Result<u64> {
+    tests::verify_plan_budget_wiring(
+        num_rows,
+        weights_row,
+        scales_row,
+        max_rows,
+        groups,
+        total_cache_bytes,
+    )
 }

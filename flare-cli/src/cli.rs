@@ -1199,7 +1199,9 @@ pub struct ServingOptions {
     pub embedding_table_storage: Option<Storage>,
 
     /// Per-host RAM budget for disk-backed embedding rows, including index, counters and miss
-    /// workspace; 0 disables [default: 4GiB on discrete GPUs, 1GiB on unified-memory GPUs].
+    /// workspace; 0 disables [default: auto-sized up to 64GiB from free host RAM on discrete
+    /// Linux GPUs without --memory-limit, 4GiB on other discrete GPUs (pass 4G to force the
+    /// fixed baseline), 1GiB on unified-memory GPUs].
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Serving options")]
     pub embedding_table_cache_size: Option<u64>,
 

@@ -327,11 +327,15 @@ impl MappedPlane {
         })
     }
 
-    /// Bytes of this mapped weight plane that are not yet reflected as locked/unevictable
-    /// in Linux `MemAvailable` (either still warming in Phase 1/2 or remaining clean file-backed
-    /// page cache when `mlock` is unavailable/partial).
+    /// Bytes of this mapped weight plane that are admitted for background `mlock` warming but
+    /// not yet reflected as locked/unevictable in Linux `MemAvailable`. When `mlock` admission
+    /// was denied (`mlock_reserved == 0`), the mapping remains reclaimable file-backed page cache
+    /// already accounted for by `MemAvailable`, so it reports `0`.
     #[cfg_attr(not(any(feature = "server", feature = "runtime-core", test)), allow(dead_code))]
     pub(super) fn pending_unaccounted_bytes(&self) -> u64 {
+        if self.mlock_reserved == 0 {
+            return 0;
+        }
         self.total_nbytes
             .saturating_sub(self.mlocked_bytes.load(Ordering::Acquire))
     }
@@ -343,8 +347,22 @@ impl MappedPlane {
             row_bytes: 0,
             total_rows: 0,
             total_nbytes,
-            mlock_reserved: 0,
+            mlock_reserved: total_nbytes,
             mlocked_bytes: Arc::new(AtomicU64::new(mlocked_bytes)),
+            warm_stop: Arc::new(AtomicBool::new(true)),
+            warm_threads: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_unadmitted_accounting_test(total_nbytes: u64) -> Self {
+        Self {
+            segments: Vec::new(),
+            row_bytes: 0,
+            total_rows: 0,
+            total_nbytes,
+            mlock_reserved: 0,
+            mlocked_bytes: Arc::new(AtomicU64::new(0)),
             warm_stop: Arc::new(AtomicBool::new(true)),
             warm_threads: std::sync::Mutex::new(Vec::new()),
         }
@@ -2273,6 +2291,18 @@ impl DiskReader {
         })
     }
 
+    #[cfg(all(test, unix))]
+    fn empty_for_test(stats: Arc<Stats>) -> Self {
+        Self {
+            lanes: Vec::new(),
+            _files: Vec::new(),
+            fragments: Vec::new(),
+            reads: Vec::new(),
+            resident_scales: None,
+            stats,
+        }
+    }
+
     pub fn gather(
         &mut self,
         pool: &GatherPool,
@@ -2692,11 +2722,11 @@ impl CachedScratch {
             drop(owned_guard);
         }
 
-        // Step B: wait on coalesced misses owned by sibling ranks. If an owner failed or panicked,
-        // fall back to fetching those rows directly through our own `fetch`.
+        // Step B: wait on coalesced misses owned by sibling ranks. If an owner failed, panicked,
+        // or timed out, fall back to fetching those rows directly through our own `fetch`,
+        // reusing the pre-reserved tail of `miss_ids`, `miss_groups`, and `miss_output` so no
+        // transient heap allocation exceeds `cached_reader_shared_workspace_bytes`.
         if !self.coalesced_waits.is_empty() {
-            let mut fallback_ids: Vec<i64> = Vec::new();
-            let mut fallback_groups: Vec<(usize, usize)> = Vec::new();
             for (id, begin, end, inflight) in self.coalesced_waits.drain(..) {
                 if inflight.wait_copy(&mut self.wait_row_buf[..row_bytes]) {
                     let w = &self.wait_row_buf[..weights];
@@ -2709,21 +2739,25 @@ impl CachedScratch {
                         }
                     }
                 } else {
-                    fallback_ids.push(id);
-                    fallback_groups.push((begin, end));
+                    self.miss_ids.push(id);
+                    self.miss_groups.push((begin, end));
                 }
             }
-            if !fallback_ids.is_empty() {
-                let fb_count = fallback_ids.len();
-                let mut fb_out = vec![0u8; fb_count * row_bytes];
-                if let Err(error) = fetch(&fallback_ids, &mut fb_out) {
+            let fb_count = self.miss_ids.len() - owned_count;
+            if fb_count > 0 {
+                let fb_start = owned_count * row_bytes;
+                let fb_end = (owned_count + fb_count) * row_bytes;
+                let fb_ids = &self.miss_ids[owned_count..];
+                let fb_out = &mut self.miss_output[fb_start..fb_end];
+                if let Err(error) = fetch(fb_ids, fb_out) {
+                    self.miss_groups.truncate(owned_count);
                     self.clear_pending_commit();
                     return Err(error);
                 }
-                for (index, &(begin, end)) in fallback_groups.iter().enumerate() {
+                for (index, &(begin, end)) in self.miss_groups[owned_count..].iter().enumerate() {
                     let w = &fb_out[index * weights..(index + 1) * weights];
-                    let s = &fb_out
-                        [fb_count * weights + index * scales..fb_count * weights + (index + 1) * scales];
+                    let s = &fb_out[fb_count * weights + index * scales
+                        ..fb_count * weights + (index + 1) * scales];
                     for &(_, row) in &self.requests[begin..end] {
                         output[row * weights..(row + 1) * weights].copy_from_slice(w);
                         if scales > 0 {
@@ -2732,9 +2766,11 @@ impl CachedScratch {
                         }
                     }
                 }
-                let (added, evicted) = shared.commit_batch(&fallback_ids, &fb_out, weights, scales);
+                let (added, evicted) = shared.commit_batch(fb_ids, fb_out, weights, scales);
                 stats.resident_rows.fetch_add(added, Ordering::Relaxed);
                 stats.evictions.fetch_add(evicted, Ordering::Relaxed);
+                self.miss_ids.truncate(owned_count);
+                self.miss_groups.truncate(owned_count);
             }
         }
 
@@ -3676,6 +3712,48 @@ impl Reader {
             None,
             &shared_planes,
         )
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn from_test_disk_with_plan(
+        planes: &Planes,
+        cache_plan: TableCachePlan,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        shared_planes: &ResidentPlanes,
+    ) -> Result<Self> {
+        let disk = DiskReader::empty_for_test(Arc::clone(&stats));
+        let data = match cache_plan {
+            TableCachePlan::Disabled => Data::Disk(disk),
+            TableCachePlan::Private { total_budget } => Data::Cached(Box::new(
+                CachedReader::new(disk, planes, total_budget, max_rows)?,
+            )),
+            TableCachePlan::Shared {
+                shared_payload_budget,
+            } => Data::Cached(Box::new(CachedReader::new_shared(
+                disk,
+                planes,
+                shared_payload_budget,
+                max_rows,
+                shared_planes,
+            )?)),
+        };
+        Ok(Self {
+            data,
+            stats,
+            gather_pool: shared_planes.gather_pool(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_row_cache_arc(&self) -> Option<Arc<SharedRowCache>> {
+        match &self.data {
+            Data::Cached(cached) => match &cached.cache {
+                CacheBackend::Shared(shared) => Some(Arc::clone(shared)),
+                CacheBackend::Private(_) => None,
+            },
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6801,6 +6879,155 @@ CapEff:\t0000000000004000
             assert_eq!(
                 &check_out
                     [warm_ids.len() * weights + pos * scales..warm_ids.len() * weights + (pos + 1) * scales],
+                &es[..]
+            );
+        }
+    }
+
+    #[test]
+    fn shared_gather_mixed_owned_and_failed_sibling_reuses_reserved_workspace_without_allocating() {
+        let weights = 64usize;
+        let scales = 8usize;
+        let row_bytes = weights + scales;
+        let max_rows = 32usize;
+        let total_rows = 256usize;
+        let planes = Planes {
+            weights: Plane {
+                nbytes: total_rows * weights,
+                row_bytes: weights,
+                segments: vec![PlaneSegment {
+                    file: 0,
+                    offset: 0,
+                    nbytes: total_rows * weights,
+                }],
+            },
+            scales: Some(Plane {
+                nbytes: total_rows * scales,
+                row_bytes: scales,
+                segments: vec![PlaneSegment {
+                    file: 0,
+                    offset: (total_rows * weights) as u64,
+                    nbytes: total_rows * scales,
+                }],
+            }),
+        };
+        let shared = Arc::new(SharedRowCache::new(64 * 1024, total_rows, row_bytes).unwrap());
+        let make_row = |id: i64| -> (Vec<u8>, Vec<u8>) {
+            let w = (0..weights)
+                .map(|j| ((id as usize * 17 + j * 5) & 0xff) as u8)
+                .collect();
+            let s = (0..scales)
+                .map(|j| ((id as usize * 13 + j * 3 + 7) & 0xff) as u8)
+                .collect();
+            (w, s)
+        };
+        let fill_fetch = |ids: &[i64], out: &mut [u8]| {
+            let n = ids.len();
+            for (idx, &id) in ids.iter().enumerate() {
+                let (w, s) = make_row(id);
+                out[idx * weights..(idx + 1) * weights].copy_from_slice(&w);
+                out[n * weights + idx * scales..n * weights + (idx + 1) * scales]
+                    .copy_from_slice(&s);
+            }
+        };
+
+        // Rank 0 owns rows [10, 11] and fails; Rank 1 requests [10, 11, 20, 21] so it owns
+        // [20, 21] (pending deferred commit) AND falls back on [10, 11] in the same gather.
+        let (mut scratch1, _) = CachedScratch::new_shared(max_rows, row_bytes).unwrap();
+        let cap_ids_before = scratch1.miss_ids.capacity();
+        let cap_groups_before = scratch1.miss_groups.capacity();
+        let cap_out_before = scratch1.miss_output.capacity();
+
+        let in_fetch = Arc::new(AtomicUsize::new(0));
+        let stats = Arc::new(Stats::default());
+        let r0_ids = [10i64, 11i64];
+        let r1_ids = [10i64, 20i64, 11i64, 21i64, 20i64];
+        let mut r1_out = vec![0u8; r1_ids.len() * row_bytes];
+        let mut r1_pending = false;
+
+        std::thread::scope(|scope| {
+            let sc0 = Arc::clone(&shared);
+            let st0 = Arc::clone(&stats);
+            let inf0 = Arc::clone(&in_fetch);
+            let planes_ref = &planes;
+            scope.spawn(move || {
+                let (mut s0, _) = CachedScratch::new_shared(max_rows, row_bytes).unwrap();
+                let mut out0 = vec![0u8; r0_ids.len() * row_bytes];
+                let res = s0.gather_shared_with_fetch(
+                    &sc0,
+                    &st0,
+                    planes_ref,
+                    &r0_ids,
+                    &mut out0,
+                    |_, _| {
+                        inf0.store(1, Ordering::Release);
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        Err("simulated sibling I/O error".into())
+                    },
+                );
+                assert!(res.is_err());
+            });
+
+            while in_fetch.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            r1_pending = scratch1
+                .gather_shared_with_fetch(
+                    &shared,
+                    &stats,
+                    &planes,
+                    &r1_ids,
+                    &mut r1_out,
+                    |ids, out| {
+                        fill_fetch(ids, out);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        });
+
+        // Pre-reserved workspace capacities must never grow during mixed owned + fallback gather.
+        assert_eq!(scratch1.miss_ids.capacity(), cap_ids_before);
+        assert_eq!(scratch1.miss_groups.capacity(), cap_groups_before);
+        assert_eq!(scratch1.miss_output.capacity(), cap_out_before);
+        assert!(r1_pending, "owned rows [20, 21] must remain pending for deferred commit");
+        let mut owned_sorted = scratch1.miss_ids.clone();
+        owned_sorted.sort_unstable();
+        assert_eq!(owned_sorted, vec![20i64, 21i64]);
+
+        // Every output row (both owned and fallback, including duplicate 20) must match oracle.
+        for (pos, &id) in r1_ids.iter().enumerate() {
+            let (ew, es) = make_row(id);
+            assert_eq!(&r1_out[pos * weights..(pos + 1) * weights], &ew[..]);
+            assert_eq!(
+                &r1_out[r1_ids.len() * weights + pos * scales
+                    ..r1_ids.len() * weights + (pos + 1) * scales],
+                &es[..]
+            );
+        }
+
+        // Deferred commit must insert the intact owned rows [20, 21] cleanly so a follow-up
+        // gather hits 100% across [10, 11, 20, 21] with zero disk fetches.
+        scratch1.commit_shared_misses(&shared, &stats);
+        let all_ids = [10i64, 11i64, 20i64, 21i64];
+        let mut verify_out = vec![0u8; all_ids.len() * row_bytes];
+        let pending2 = scratch1
+            .gather_shared_with_fetch(
+                &shared,
+                &stats,
+                &planes,
+                &all_ids,
+                &mut verify_out,
+                |_, _| panic!("all owned and fallback rows must now be cached"),
+            )
+            .unwrap();
+        assert!(!pending2);
+        for (pos, &id) in all_ids.iter().enumerate() {
+            let (ew, es) = make_row(id);
+            assert_eq!(&verify_out[pos * weights..(pos + 1) * weights], &ew[..]);
+            assert_eq!(
+                &verify_out[all_ids.len() * weights + pos * scales
+                    ..all_ids.len() * weights + (pos + 1) * scales],
                 &es[..]
             );
         }

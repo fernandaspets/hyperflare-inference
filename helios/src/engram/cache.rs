@@ -413,6 +413,11 @@ pub(super) struct InflightRow {
     ready: Condvar,
 }
 
+/// Upper bound on how long a coalesced waiter blocks on a sibling rank's in-flight disk fetch
+/// before falling back to an independent fetch of its own. Bounds worst-case stall propagation
+/// if a sibling worker hangs while staying orders of magnitude above normal NVMe miss latency.
+const INFLIGHT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl InflightRow {
     fn new() -> Self {
         Self {
@@ -437,14 +442,34 @@ impl InflightRow {
         self.ready.notify_all();
     }
 
-    /// Blocks until the owner finishes fetching this row. Copies `[weights || scales]` into `out`
-    /// and returns `true` on success, or returns `false` if the owner failed/panicked.
+    /// Blocks up to [`INFLIGHT_WAIT_TIMEOUT`] for the owner to finish fetching this row. Copies
+    /// `[weights || scales]` into `out` and returns `true` on success, or returns `false` if the
+    /// owner failed, panicked, or timed out (routing the caller to its own fallback fetch).
     pub(super) fn wait_copy(&self, out: &mut [u8]) -> bool {
+        self.wait_copy_timeout(out, INFLIGHT_WAIT_TIMEOUT)
+    }
+
+    fn wait_copy_timeout(&self, out: &mut [u8], timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             match &*guard {
                 InflightOutcome::Loading => {
-                    guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return false;
+                    };
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    let (next, wait_res) = self
+                        .ready
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next;
+                    if wait_res.timed_out() && matches!(*guard, InflightOutcome::Loading) {
+                        return false;
+                    }
                 }
                 InflightOutcome::Ready(bytes) => {
                     debug_assert_eq!(bytes.len(), out.len());
@@ -487,6 +512,10 @@ impl OwnedMissGuard<'_> {
     /// Removes every owned claim from its shard's in-flight table and publishes fetched bytes
     /// to any coalesced sibling ranks. Because `claims` is grouped by shard, each touched shard
     /// lock is acquired once and released before waking waiters (zero lock nesting).
+    ///
+    /// Panic-safety: `self.claims` stays owned across shard removal and payload packing; each
+    /// claim is popped only immediately before the infallible `publish_ready` call, so any
+    /// panic leaves all unpublished claims in `self.claims` for `Drop` to wake as `Failed`.
     pub(super) fn publish_all(
         mut self,
         miss_output: &[u8],
@@ -496,12 +525,11 @@ impl OwnedMissGuard<'_> {
     ) {
         debug_assert_eq!(self.claims.len(), count);
         let row_bytes = weights + scales;
-        let claims = std::mem::take(&mut self.claims);
         let mut begin = 0usize;
-        while begin < claims.len() {
-            let shard_idx = claims[begin].shard;
+        while begin < self.claims.len() {
+            let shard_idx = self.claims[begin].shard;
             let mut end = begin + 1;
-            while end < claims.len() && claims[end].shard == shard_idx {
+            while end < self.claims.len() && self.claims[end].shard == shard_idx {
                 end += 1;
             }
             {
@@ -509,7 +537,7 @@ impl OwnedMissGuard<'_> {
                     .state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                for claim in &claims[begin..end] {
+                for claim in &self.claims[begin..end] {
                     if state
                         .inflight
                         .get(&claim.id)
@@ -521,11 +549,12 @@ impl OwnedMissGuard<'_> {
             }
             begin = end;
         }
-        // Shard locks are now released and the map entries have been dropped. If `Arc::get_mut`
-        // succeeds, no waiter holds a clone (common Wide-mode disjoint case) so we skip both the
-        // row copy allocation and the condition-variable wake.
-        for (index, mut claim) in claims.into_iter().enumerate() {
-            if Arc::get_mut(&mut claim.inflight).is_none() {
+        // Shard locks are now released and map entries are removed. Pop from the back only
+        // after packing succeeds so a panic while indexing/allocating leaves `self.claims[..=index]`
+        // for `Drop` to wake with `Failed`. When `Arc::strong_count == 1`, no waiter holds a clone
+        // (common Wide-mode disjoint case) so we skip both the row copy allocation and wake.
+        while let Some(index) = self.claims.len().checked_sub(1) {
+            let packed = if Arc::strong_count(&self.claims[index].inflight) > 1 {
                 let mut packed = vec![0u8; row_bytes].into_boxed_slice();
                 let w = &miss_output[index * weights..(index + 1) * weights];
                 let s = &miss_output
@@ -534,6 +563,12 @@ impl OwnedMissGuard<'_> {
                 if scales > 0 {
                     packed[weights..].copy_from_slice(s);
                 }
+                Some(packed)
+            } else {
+                None
+            };
+            let claim = self.claims.pop().expect("checked non-empty");
+            if let Some(packed) = packed {
                 claim.inflight.publish_ready(packed);
             }
         }
@@ -550,14 +585,13 @@ impl OwnedMissGuard<'_> {
     ) -> (u64, u64) {
         debug_assert_eq!(self.claims.len(), count);
         let row_bytes = weights + scales;
-        let claims = std::mem::take(&mut self.claims);
         let mut added = 0u64;
         let mut evicted = 0u64;
         let mut begin = 0usize;
-        while begin < claims.len() {
-            let shard_idx = claims[begin].shard;
+        while begin < self.claims.len() {
+            let shard_idx = self.claims[begin].shard;
             let mut end = begin + 1;
-            while end < claims.len() && claims[end].shard == shard_idx {
+            while end < self.claims.len() && self.claims[end].shard == shard_idx {
                 end += 1;
             }
             {
@@ -565,7 +599,7 @@ impl OwnedMissGuard<'_> {
                     .state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                for (offset, claim) in claims[begin..end].iter().enumerate() {
+                for (offset, claim) in self.claims[begin..end].iter().enumerate() {
                     let index = begin + offset;
                     let w = &miss_output[index * weights..(index + 1) * weights];
                     let s = &miss_output
@@ -584,8 +618,8 @@ impl OwnedMissGuard<'_> {
             }
             begin = end;
         }
-        for (index, mut claim) in claims.into_iter().enumerate() {
-            if Arc::get_mut(&mut claim.inflight).is_none() {
+        while let Some(index) = self.claims.len().checked_sub(1) {
+            let packed = if Arc::strong_count(&self.claims[index].inflight) > 1 {
                 let mut packed = vec![0u8; row_bytes].into_boxed_slice();
                 let w = &miss_output[index * weights..(index + 1) * weights];
                 let s = &miss_output
@@ -594,6 +628,12 @@ impl OwnedMissGuard<'_> {
                 if scales > 0 {
                     packed[weights..].copy_from_slice(s);
                 }
+                Some(packed)
+            } else {
+                None
+            };
+            let claim = self.claims.pop().expect("checked non-empty");
+            if let Some(packed) = packed {
                 claim.inflight.publish_ready(packed);
             }
         }
@@ -2605,5 +2645,111 @@ mod tests {
             base_fetches as f64 / med_fetches as f64,
             med_ns as f64 / 1e6,
         );
+    }
+
+    #[test]
+    fn inflight_wait_copy_timeout_bounds_stalled_owner() {
+        let row = InflightRow::new();
+        let mut out = [0u8; 16];
+        let t0 = std::time::Instant::now();
+        assert!(
+            !row.wait_copy_timeout(&mut out, std::time::Duration::from_millis(20)),
+            "stalled Loading owner must time out and return false so waiter falls back"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "bounded wait must not block indefinitely"
+        );
+
+        // Publishing before timeout succeeds with exact bytes.
+        let payload = vec![0x5Au8; 16].into_boxed_slice();
+        row.publish_ready(payload);
+        assert!(row.wait_copy_timeout(&mut out, std::time::Duration::from_millis(20)));
+        assert_eq!(out, [0x5Au8; 16]);
+    }
+
+    #[test]
+    fn publish_all_and_advisory_panic_wakes_coalesced_waiters_as_failed() {
+        let weights = 32usize;
+        let scales = 8usize;
+        let row_bytes = weights + scales;
+        let shared = Arc::new(SharedRowCache::new(64 * 1024, 1024, row_bytes).unwrap());
+
+        for advisory in [false, true] {
+            let ids = [10i64, 11i64];
+            let reqs = [(ids[0], 0usize), (ids[1], 1usize)];
+            let mut out = vec![0u8; 2 * row_bytes];
+            let mut bucketed = Vec::new();
+            let mut miss_ids = Vec::new();
+            let mut miss_groups = Vec::new();
+            let mut waits = Vec::new();
+            let (_, guard) = shared.probe_and_claim_batch(
+                &reqs,
+                &mut out,
+                weights,
+                scales,
+                2 * weights,
+                &mut bucketed,
+                &mut miss_ids,
+                &mut miss_groups,
+                &mut waits,
+            );
+            assert_eq!(miss_ids.len(), 2);
+            assert!(waits.is_empty());
+
+            // Sibling joins both in-flight rows as coalesced waiters.
+            let mut sib_out = vec![0u8; 2 * row_bytes];
+            let mut sib_bucketed = Vec::new();
+            let mut sib_miss_ids = Vec::new();
+            let mut sib_miss_groups = Vec::new();
+            let mut sib_waits = Vec::new();
+            let (_, sib_guard) = shared.probe_and_claim_batch(
+                &reqs,
+                &mut sib_out,
+                weights,
+                scales,
+                2 * weights,
+                &mut sib_bucketed,
+                &mut sib_miss_ids,
+                &mut sib_miss_groups,
+                &mut sib_waits,
+            );
+            drop(sib_guard);
+            assert!(sib_miss_ids.is_empty());
+            assert_eq!(sib_waits.len(), 2);
+
+            // Trigger an out-of-bounds panic mid-publish using a truncated `miss_output`.
+            // Because `self.claims` stays owned until each packed row is built, `Drop` must
+            // remove any remaining shard entries and transition every unpublished waiter to `Failed`.
+            let truncated = vec![0x77u8; row_bytes];
+            let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if advisory {
+                    let _ = guard.publish_and_insert_advisory(&truncated, 2, weights, scales);
+                } else {
+                    guard.publish_all(&truncated, 2, weights, scales);
+                }
+            }));
+            assert!(panic_res.is_err(), "truncated slice must panic");
+
+            // Every coalesced waiter must wake immediately with `Failed` (no deadlock in Loading).
+            let mut buf = vec![0u8; row_bytes];
+            for (_, _, _, inflight) in sib_waits {
+                assert!(
+                    !inflight.wait_copy_timeout(&mut buf, std::time::Duration::from_millis(50)),
+                    "panic mid-publish (advisory={advisory}) must wake waiters as Failed"
+                );
+            }
+            // Shard inflight maps must have zero leaked entries.
+            for shard in &shared.shards {
+                assert!(
+                    shard
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .inflight
+                        .is_empty()
+                );
+            }
+        }
     }
 }
