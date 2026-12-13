@@ -71,11 +71,7 @@ fn push_event_free_block_boundary(
 }
 
 #[inline]
-fn validate_conditioning_events(
-    start: u64,
-    end: u64,
-    events: &[ConditioningEvent],
-) -> Result<()> {
+fn validate_conditioning_events(start: u64, end: u64, events: &[ConditioningEvent]) -> Result<()> {
     let mut last_position = start;
     for event in events {
         if event.position < last_position || event.position >= end {
@@ -183,10 +179,9 @@ impl PrefixHistory {
     /// Number of aligned 64-token hash blocks strictly preceding the earliest
     /// conditioning event in this history (or all aligned blocks when event-free).
     pub(crate) fn event_free_aligned_blocks(&self) -> usize {
-        let event_free_tokens = self
-            .events
-            .first()
-            .map_or(self.tokens.len(), |event| (event.position as usize).min(self.tokens.len()));
+        let event_free_tokens = self.events.first().map_or(self.tokens.len(), |event| {
+            (event.position as usize).min(self.tokens.len())
+        });
         (event_free_tokens / HASH_BLOCK_TOKENS).min(self.boundaries.len().saturating_sub(1))
     }
 
@@ -215,6 +210,11 @@ impl PrefixHistory {
     /// (`seeded_boundaries`, length `matched_blocks + 1`, where every token in
     /// `0..matched_blocks * HASH_BLOCK_TOKENS` matches the seed and precedes all `events`),
     /// hashing only the remaining suffix tokens and conditioning events.
+    ///
+    /// Returns an error if `seeded_boundaries` does not start with `root_key`
+    /// (`consumed_tokens == 0`), exceeds `tokens.len()`, has any boundary whose
+    /// `consumed_tokens` does not match its aligned block offset, or covers a
+    /// conditioning event.
     pub(crate) fn from_seeded_prefix(
         identity: [u8; 32],
         root_key: PrefixKey,
@@ -224,15 +224,28 @@ impl PrefixHistory {
     ) -> Result<Self> {
         let end = u64::try_from(tokens.len()).map_err(|_| "token length overflow")?;
         validate_conditioning_events(0, end, events)?;
-        let matched_blocks = seeded_boundaries.len().saturating_sub(1);
-        let matched_tokens = matched_blocks * HASH_BLOCK_TOKENS;
-        debug_assert!(matched_tokens <= tokens.len());
-        debug_assert!(!seeded_boundaries.is_empty() && seeded_boundaries[0] == root_key);
-        debug_assert!(
-            events
-                .first()
-                .is_none_or(|event| event.position >= matched_tokens as u64)
-        );
+        if root_key.consumed_tokens != 0 || seeded_boundaries.first() != Some(&root_key) {
+            return Err("seeded prefix root key mismatch".into());
+        }
+        let matched_blocks = seeded_boundaries.len() - 1;
+        let matched_tokens = matched_blocks
+            .checked_mul(HASH_BLOCK_TOKENS)
+            .ok_or("seeded prefix length overflow")?;
+        if matched_tokens > tokens.len() {
+            return Err("seeded prefix exceeds prompt token length".into());
+        }
+        for (block_idx, boundary) in seeded_boundaries.iter().enumerate() {
+            let expected = (block_idx * HASH_BLOCK_TOKENS) as u64;
+            if boundary.consumed_tokens != expected {
+                return Err("seeded prefix boundary token count mismatch".into());
+            }
+        }
+        if events
+            .first()
+            .is_some_and(|event| event.position < matched_tokens as u64)
+        {
+            return Err("conditioning event precedes seeded prefix boundary".into());
+        }
         let total_blocks = tokens.len() / HASH_BLOCK_TOKENS;
         let mut boundaries = Vec::with_capacity(total_blocks + 1);
         boundaries.extend_from_slice(seeded_boundaries);
@@ -512,9 +525,7 @@ mod tests {
 
         // 2. Multi-chunk append crossing partial tails and exact block boundaries.
         let mut chunked = PrefixHistory::new(identity);
-        for split in [0usize, 13, 64, 65, 191, 256, 333, tokens.len()]
-            .windows(2)
-        {
+        for split in [0usize, 13, 64, 65, 191, 256, 333, tokens.len()].windows(2) {
             chunked.append(&tokens[split[0]..split[1]], &[]).unwrap();
         }
 
@@ -590,7 +601,11 @@ mod tests {
     fn seeded_prefix_and_late_conditioning_match_reference_bit_for_bit() {
         let identity = [0x3Cu8; 32];
         let base_tokens: Vec<u32> = (0..(HASH_BLOCK_TOKENS * 12 + 37))
-            .map(|i| (i as u32).wrapping_mul(1_664_525).wrapping_add(1_013_904_223))
+            .map(|i| {
+                (i as u32)
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223)
+            })
             .collect();
         let mut full_seed = PrefixHistory::new(identity);
         full_seed.append(&base_tokens, &[]).unwrap();
@@ -661,6 +676,112 @@ mod tests {
                 &bad_events,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn from_seeded_prefix_rejects_invalid_seed_boundaries() {
+        let identity = [0x4Du8; 32];
+        let tokens: Vec<u32> = (0..(HASH_BLOCK_TOKENS * 4 + 11))
+            .map(|i| i as u32 + 17)
+            .collect();
+        let mut fresh = PrefixHistory::new(identity);
+        fresh.append(&tokens, &[]).unwrap();
+        let (root_key, _seed_tokens, seed_boundaries) = fresh.into_event_free_aligned_parts();
+        assert_eq!(seed_boundaries.len(), 5);
+
+        // 1. Empty seeded_boundaries slice.
+        assert!(PrefixHistory::from_seeded_prefix(identity, root_key, &[], &tokens, &[]).is_err());
+
+        // 2. Root key mismatch on seeded_boundaries[0].
+        let mut wrong_root = root_key;
+        wrong_root.digest[0] ^= 0xFF;
+        assert!(
+            PrefixHistory::from_seeded_prefix(
+                identity,
+                wrong_root,
+                &seed_boundaries[..=2],
+                &tokens,
+                &[],
+            )
+            .is_err()
+        );
+
+        // 3. Non-zero root_key.consumed_tokens even when seeded_boundaries[0] matches it.
+        let mut nonzero_root = seed_boundaries[..=2].to_vec();
+        nonzero_root[0].consumed_tokens = HASH_BLOCK_TOKENS as u64;
+        assert!(
+            PrefixHistory::from_seeded_prefix(
+                identity,
+                nonzero_root[0],
+                &nonzero_root,
+                &tokens,
+                &[],
+            )
+            .is_err()
+        );
+
+        // 4. Seeded boundaries exceed prompt token length.
+        assert!(
+            PrefixHistory::from_seeded_prefix(
+                identity,
+                root_key,
+                &seed_boundaries,
+                &tokens[..HASH_BLOCK_TOKENS * 3],
+                &[],
+            )
+            .is_err()
+        );
+
+        // 5. Corrupted terminal or interior boundary consumed_tokens count.
+        let mut bad_terminal = seed_boundaries[..=2].to_vec();
+        bad_terminal[2].consumed_tokens = (HASH_BLOCK_TOKENS * 3) as u64;
+        assert!(
+            PrefixHistory::from_seeded_prefix(identity, root_key, &bad_terminal, &tokens, &[])
+                .is_err()
+        );
+        let mut bad_interior = seed_boundaries[..=3].to_vec();
+        bad_interior[1].consumed_tokens = (HASH_BLOCK_TOKENS + 1) as u64;
+        assert!(
+            PrefixHistory::from_seeded_prefix(identity, root_key, &bad_interior, &tokens, &[])
+                .is_err()
+        );
+
+        // 6. Conditioning event strictly preceding the seeded boundary is rejected,
+        //    whereas an event exactly at the seeded boundary succeeds and matches fresh hashing.
+        let covered_event = [ConditioningEvent {
+            position: (HASH_BLOCK_TOKENS * 2 - 1) as u64,
+            identity: [0xA5; 32],
+        }];
+        assert!(
+            PrefixHistory::from_seeded_prefix(
+                identity,
+                root_key,
+                &seed_boundaries[..=2],
+                &tokens,
+                &covered_event,
+            )
+            .is_err()
+        );
+
+        let boundary_event = [ConditioningEvent {
+            position: (HASH_BLOCK_TOKENS * 2) as u64,
+            identity: [0xA5; 32],
+        }];
+        let seeded = PrefixHistory::from_seeded_prefix(
+            identity,
+            root_key,
+            &seed_boundaries[..=2],
+            &tokens,
+            &boundary_event,
+        )
+        .unwrap();
+        let mut expected = PrefixHistory::new(identity);
+        expected.append(&tokens, &boundary_event).unwrap();
+        assert_eq!(seeded.aligned_boundaries(), expected.aligned_boundaries());
+        assert_eq!(
+            seeded.key_at(tokens.len() as u64),
+            expected.key_at(tokens.len() as u64)
         );
     }
 }
