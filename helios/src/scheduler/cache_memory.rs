@@ -12,16 +12,29 @@ use std::hash::{BuildHasherDefault, Hasher};
 use super::*;
 
 /// Fast zero-`unsafe` SplitMix64 integer hasher for private `u32` / `SnapshotId`
+/// Fast zero-`unsafe` SplitMix64 integer hasher for short-lived `u32` / `SnapshotId`
 /// maps and sets inside `AliasOverlay`.
 ///
-/// Contract: intended only for internal single-`u32` keys (never untrusted
-/// client-supplied keys and never multi-field composite keys). Debug builds
-/// assert at most one hash write per `Hasher` instance.
+/// Contract: intended only for internal single-`u32` / `SnapshotId` keys (never
+/// untrusted client-supplied keys and never multi-field composite keys). Debug
+/// builds assert at most one hash write per `Hasher` instance; all `write*`
+/// methods also fold into `self.state` so even a hypothetical composite key in
+/// release mode preserves prior fields instead of discarding them.
 #[derive(Default)]
 struct FastU32Hasher {
     state: u64,
     #[cfg(debug_assertions)]
     written: bool,
+}
+
+impl FastU32Hasher {
+    #[inline]
+    fn mix_word(&mut self, word: u64) {
+        let mut z = (self.state ^ word).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.state = z ^ (z >> 31);
+    }
 }
 
 impl Hasher for FastU32Hasher {
@@ -52,10 +65,33 @@ impl Hasher for FastU32Hasher {
             );
             self.written = true;
         }
-        let mut z = u64::from(i).wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        self.state = z ^ (z >> 31);
+        self.mix_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                !self.written,
+                "FastU32Hasher expects a single integer key write"
+            );
+            self.written = true;
+        }
+        self.mix_word(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                !self.written,
+                "FastU32Hasher expects a single integer key write"
+            );
+            self.written = true;
+        }
+        self.mix_word(i as u64);
     }
 
     #[inline]
@@ -65,7 +101,11 @@ impl Hasher for FastU32Hasher {
 }
 
 type FastU32BuildHasher = BuildHasherDefault<FastU32Hasher>;
+/// Internal single-integer-keyed (`u32` / `SnapshotId`) map using [`FastU32Hasher`].
+/// Do not key by untrusted input or multi-field composite keys.
 type FastU32Map<K, V> = std::collections::HashMap<K, V, FastU32BuildHasher>;
+/// Internal single-integer-keyed (`u32` / `SnapshotId`) set using [`FastU32Hasher`].
+/// Do not key by untrusted input or multi-field composite keys.
 type FastU32Set<K> = std::collections::HashSet<K, FastU32BuildHasher>;
 
 /// Maximum pages scanned directly on the aliased `snapshots == 1` fast path in
@@ -2096,16 +2136,28 @@ struct AliasOverlay<'a> {
     ranges: &'a [std::ops::Range<u32>],
     base_free_snapshots: &'a BTreeSet<SnapshotId>,
     available_pages: usize,
+    /// Single-`u32` page-id keyed overrides (internal IDs only; [`FastU32Map`] invariant).
     backing_overrides: FastU32Map<u32, bool>,
+    /// Single-`u32` page-id keyed overrides (internal IDs only; [`FastU32Map`] invariant).
     refs_overrides: FastU32Map<u32, u32>,
+    /// Single-`u32` snapshot-id keyed overrides (internal IDs only; [`FastU32Map`] invariant).
     snap_blocked_overrides: FastU32Map<u32, u32>,
+    /// Single-`u32` snapshot-id keyed overrides (internal IDs only; [`FastU32Map`] invariant).
     snap_free_overrides: FastU32Map<u32, u32>,
     /// Newly freed snapshots (disjoint from `base_free_snapshots`), kept sorted ascending.
     added_free_snaps: Vec<SnapshotId>,
+    /// Single-`u32`-wrapped [`SnapshotId`] set (internal IDs only; [`FastU32Set`] invariant).
     removed_free_snaps: FastU32Set<SnapshotId>,
-    /// Exact set of base-free, not-removed snapshots whose `snap_free` or `snap_blocked`
-    /// has an override in this overlay. Maintained incrementally so disjoint `by_cost`
-    /// selection merges only truly dirty live candidates in `O(count + |dirty|)`.
+    /// Exact set of base-free, not-removed snapshot IDs (`u32`, [`FastU32Set`] invariant)
+    /// whose `snap_free` or `snap_blocked` has an override in this overlay.
+    ///
+    /// Mutation contract: `self.index` is an immutable snapshot for the lifetime of the
+    /// overlay, and every override write goes through `set_page_state` (with re-insertion
+    /// on un-reservation in `release_snapshot` and removal on reservation in
+    /// `reserve_snapshot`). Any future code that mutates base `snap_free`/`snap_blocked`
+    /// or inserts into `snap_free_overrides`/`snap_blocked_overrides` outside those
+    /// methods MUST also update `dirty_base_free_snaps`, or `select_disjoint_by_cost`
+    /// would read stale `index.by_cost` rows as clean.
     dirty_base_free_snaps: FastU32Set<u32>,
     /// Cursor into `index.by_cost` skipping leading snapshots already reserved in this overlay;
     /// reset to `index.by_cost_cursor` whenever a previously removed base snapshot is released.
@@ -2205,6 +2257,9 @@ impl<'a> AliasOverlay<'a> {
         self.index.snap_free.as_deref().unwrap()[snap as usize]
     }
 
+    /// Single mutation funnel for page backing/ref state and derived per-snapshot
+    /// `snap_free_overrides` / `snap_blocked_overrides`. Maintains the
+    /// `dirty_base_free_snaps` contract for every affected live base-free snapshot.
     fn set_page_state(&mut self, page: u32, new_free: bool, new_refs: u32) {
         let old_free = self.backing(page);
         let old_refs = self.refs(page);
@@ -2318,8 +2373,32 @@ impl<'a> AliasOverlay<'a> {
     ///    `dirty_base_free_snaps`), visited in strictly ascending `(cost, id)` order;
     /// 2. `added_free_snaps` (strictly disjoint from base free snapshots);
     /// 3. `dirty_base_free_snaps` (base-free, not removed, and overridden in this overlay).
+    #[cfg(debug_assertions)]
+    fn debug_assert_dirty_base_free_invariants(&self) {
+        for &s in self
+            .snap_free_overrides
+            .keys()
+            .chain(self.snap_blocked_overrides.keys())
+        {
+            if self.is_base_free_and_not_removed(SnapshotId(s)) {
+                debug_assert!(
+                    self.dirty_base_free_snaps.contains(&s),
+                    "dirty_base_free_snaps missing overridden live base-free snapshot {s}"
+                );
+            }
+        }
+        for &s in &self.dirty_base_free_snaps {
+            debug_assert!(
+                self.is_base_free_and_not_removed(SnapshotId(s)),
+                "dirty_base_free_snaps contains non-live or non-base-free snapshot {s}"
+            );
+        }
+    }
+
     fn select_disjoint_by_cost(&self, budget: usize, count: usize) -> Option<Vec<SnapshotId>> {
         debug_assert!(self.index.ranges_disjoint && self.index.summary_valid);
+        #[cfg(debug_assertions)]
+        self.debug_assert_dirty_base_free_invariants();
         let by_cost = &self.index.by_cost[self.by_cost_cursor..];
         let has_removed = !self.removed_free_snaps.is_empty();
         let has_dirty = !self.dirty_base_free_snaps.is_empty();
@@ -9107,6 +9186,42 @@ mod tests {
         let mut h = FastU32Hasher::default();
         h.write_u32(1);
         h.write_u32(2);
+    }
+
+    #[test]
+    fn fast_u32_map_and_set_roundtrip_and_fold_prior_state() {
+        let mut map: FastU32Map<u32, u32> = FastU32Map::default();
+        let mut set: FastU32Set<SnapshotId> = FastU32Set::default();
+        for i in 0..256u32 {
+            assert_eq!(map.insert(i, i.wrapping_mul(3)), None);
+            assert!(set.insert(SnapshotId(i)));
+        }
+        assert_eq!(map.len(), 256);
+        assert_eq!(set.len(), 256);
+        for i in 0..256u32 {
+            assert_eq!(map.get(&i), Some(&i.wrapping_mul(3)));
+            assert!(set.contains(&SnapshotId(i)));
+        }
+        assert_eq!(map.remove(&42), Some(126));
+        assert!(set.remove(&SnapshotId(42)));
+        assert_eq!(map.get(&42), None);
+        assert!(!set.contains(&SnapshotId(42)));
+
+        // Verify in release builds (where the debug single-write guard is compiled out)
+        // that `FastU32Hasher::write_u32` folds into prior state rather than discarding it.
+        #[cfg(not(debug_assertions))]
+        {
+            use std::hash::Hash as _;
+            let mut h1 = FastU32Hasher::default();
+            (1u32, 99u32).hash(&mut h1);
+            let mut h2 = FastU32Hasher::default();
+            (2u32, 99u32).hash(&mut h2);
+            assert_ne!(
+                h1.finish(),
+                h2.finish(),
+                "release fallback must fold prior state for composite keys"
+            );
+        }
     }
 
     #[test]
