@@ -8,77 +8,235 @@ use crate::{Result, frontend::Frontend};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
+const DEC_DIGITS_STR: &str = "00010203040506070809\
+    10111213141516171819\
+    20212223242526272829\
+    30313233343536373839\
+    40414243444546474849\
+    50515253545556575859\
+    60616263646566676869\
+    70717273747576777879\
+    80818283848586878889\
+    90919293949596979899";
+
+const fn build_dec_pair_strs() -> [&'static str; 100] {
+    let mut out = [""; 100];
+    let mut rest = DEC_DIGITS_STR;
+    let mut i = 0usize;
+    while i < 100 {
+        let (pair, next) = rest.split_at(2);
+        out[i] = pair;
+        rest = next;
+        i += 1;
+    }
+    out
+}
+
+const DEC_PAIR_STRS: [&'static str; 100] = build_dec_pair_strs();
+
 #[inline]
 pub(in crate::server) fn push_u64(out: &mut String, mut n: u64) {
     if n < 10 {
         out.push((b'0' + n as u8) as char);
         return;
     }
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
+    if n < 100 {
+        out.push_str(DEC_PAIR_STRS[n as usize]);
+        return;
+    }
+    if n < 10_000 {
+        let hi = (n / 100) as usize;
+        let lo = (n % 100) as usize;
+        if hi >= 10 {
+            out.push_str(DEC_PAIR_STRS[hi]);
+        } else {
+            out.push((b'0' + hi as u8) as char);
         }
+        out.push_str(DEC_PAIR_STRS[lo]);
+        return;
     }
-    for &b in &buf[i..] {
-        out.push(b as char);
+    // Collect base-100 chunks (at most 10 for u64::MAX) and emit directly from static
+    // `&'static str` digit pairs with zero runtime UTF-8 validation.
+    let mut pairs = [0u8; 10];
+    let mut len = 0usize;
+    while n >= 100 {
+        pairs[len] = (n % 100) as u8;
+        n /= 100;
+        len += 1;
     }
+    if n >= 10 {
+        out.push_str(DEC_PAIR_STRS[n as usize]);
+    } else {
+        out.push((b'0' + n as u8) as char);
+    }
+    while len > 0 {
+        len -= 1;
+        out.push_str(DEC_PAIR_STRS[pairs[len] as usize]);
+    }
+}
+
+#[inline]
+fn u32_to_string(n: u32) -> String {
+    if n < 256 {
+        return U8_STR_TABLES.0[n as usize].to_owned();
+    }
+    let mut s = String::with_capacity(10);
+    push_u64(&mut s, u64::from(n));
+    s
+}
+
+#[inline]
+fn token_id_label(id: u32) -> String {
+    let mut s = String::with_capacity(19);
+    s.push_str("token_id:");
+    push_u64(&mut s, u64::from(id));
+    s
+}
+
+/// Finds the first byte in `bytes` that requires RFC 8259 JSON string escaping
+/// (`< 0x20`, `'"'`, or `'\\'`), scanning 8 bytes per word in safe Rust.
+#[inline]
+fn find_json_escape_byte(bytes: &[u8]) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const BSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        // Invariant: in each term, a lane borrows into a higher lane only when that lower
+        // lane itself sets its own 0x80 bit, so `hit == 0` iff none of the 8 bytes needs
+        // escaping and `hit.trailing_zeros() >> 3` always names the exact lowest matching lane.
+        let ctrl = w.wrapping_sub(CTRL) & !w & HI;
+        let q = w ^ QUOTE;
+        let quote = q.wrapping_sub(LO) & !q & HI;
+        let bs = w ^ BSLASH;
+        let bslash = bs.wrapping_sub(LO) & !bs & HI;
+        let hit = ctrl | quote | bslash;
+        if hit != 0 {
+            return Some(i + (hit.trailing_zeros() >> 3) as usize);
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Appends a JSON-quoted string matching `serde_json::ser::CompactFormatter` byte for byte.
 #[inline]
 pub(in crate::server) fn push_json_string(out: &mut String, s: &str) {
-    out.push('"');
     let bytes = s.as_bytes();
+    let Some(mut i) = find_json_escape_byte(bytes) else {
+        if bytes.len() >= 32 {
+            out.reserve(s.len() + 2);
+        }
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+        return;
+    };
+    if bytes.len() >= 32 {
+        out.reserve(s.len() + 8);
+    }
+    out.push('"');
     let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let escaped = match b {
-            b'"' => Some("\\\""),
-            b'\\' => Some("\\\\"),
-            0x08 => Some("\\b"),
-            0x0c => Some("\\f"),
-            b'\n' => Some("\\n"),
-            b'\r' => Some("\\r"),
-            b'\t' => Some("\\t"),
-            0x00..=0x1f => None,
-            _ => continue,
-        };
+    loop {
         if start < i {
             out.push_str(&s[start..i]);
         }
-        if let Some(esc) = escaped {
-            out.push_str(esc);
-        } else {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            out.push_str("\\u00");
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
+        let b = bytes[i];
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let seq = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                out.push_str(std::str::from_utf8(&seq).expect("ASCII hex escape"));
+            }
         }
         start = i + 1;
-    }
-    if start < bytes.len() {
-        out.push_str(&s[start..]);
+        if start >= bytes.len() {
+            break;
+        }
+        let Some(rel) = find_json_escape_byte(&bytes[start..]) else {
+            out.push_str(&s[start..]);
+            break;
+        };
+        i = start + rel;
     }
     out.push('"');
 }
 
-#[inline]
-fn push_u8_ascii(out: &mut String, b: u8) {
-    if b >= 100 {
-        out.push((b'0' + b / 100) as char);
-        out.push((b'0' + (b / 10) % 10) as char);
-        out.push((b'0' + b % 10) as char);
-    } else if b >= 10 {
-        out.push((b'0' + b / 10) as char);
-        out.push((b'0' + b % 10) as char);
-    } else {
-        out.push((b'0' + b) as char);
+const fn build_u8_comma_table() -> ([u8; 256 * 4], [u8; 256]) {
+    let mut buf = [b'0'; 256 * 4];
+    let mut lens = [0u8; 256];
+    let mut v = 0usize;
+    while v < 256 {
+        let base = v * 4;
+        buf[base] = b',';
+        if v >= 100 {
+            buf[base + 1] = b'0' + (v / 100) as u8;
+            buf[base + 2] = b'0' + ((v / 10) % 10) as u8;
+            buf[base + 3] = b'0' + (v % 10) as u8;
+            lens[v] = 4;
+        } else if v >= 10 {
+            buf[base + 1] = b'0' + (v / 10) as u8;
+            buf[base + 2] = b'0' + (v % 10) as u8;
+            lens[v] = 3;
+        } else {
+            buf[base + 1] = b'0' + v as u8;
+            lens[v] = 2;
+        }
+        v += 1;
     }
+    (buf, lens)
 }
+
+const U8_COMMA_BYTES: ([u8; 256 * 4], [u8; 256]) = build_u8_comma_table();
+const U8_COMMA_STR: &str = match std::str::from_utf8(&U8_COMMA_BYTES.0) {
+    Ok(s) => s,
+    Err(_) => unreachable!(),
+};
+
+const fn build_u8_str_tables() -> ([&'static str; 256], [&'static str; 256]) {
+    let mut plain = [""; 256];
+    let mut with_comma = [""; 256];
+    let mut rest = U8_COMMA_STR;
+    let mut v = 0usize;
+    while v < 256 {
+        let (slot, next) = rest.split_at(4);
+        let len = U8_COMMA_BYTES.1[v] as usize;
+        let (wc, _) = slot.split_at(len);
+        let (_, p) = wc.split_at(1);
+        plain[v] = p;
+        with_comma[v] = wc;
+        rest = next;
+        v += 1;
+    }
+    (plain, with_comma)
+}
+
+const U8_STR_TABLES: ([&'static str; 256], [&'static str; 256]) = build_u8_str_tables();
 
 /// Appends `value` formatted identically to `serde_json::json!(value)` (`Number::from_f64(f64::from(value))`,
 /// or `null` for non-finite values), using a 32-byte stack buffer on the fast path with a
@@ -144,11 +302,11 @@ fn push_token_label_json(out: &mut String, id: u32, bytes: &[u8], token_ids: boo
 #[inline]
 fn push_bytes_array_json(out: &mut String, bytes: &[u8]) {
     out.push('[');
-    for (i, &b) in bytes.iter().enumerate() {
-        if i != 0 {
-            out.push(',');
+    if let Some((&first, rest)) = bytes.split_first() {
+        out.push_str(U8_STR_TABLES.0[first as usize]);
+        for &b in rest {
+            out.push_str(U8_STR_TABLES.1[b as usize]);
         }
-        push_u8_ascii(out, b);
     }
     out.push(']');
 }
@@ -179,6 +337,8 @@ pub(super) fn write_chat_json(
     options: &super::inference::LogprobOptions,
     frontend: &Frontend,
 ) -> Result<()> {
+    let per_entry = 64 + options.top.min(32) * 56;
+    out.reserve(16 + entries.len() * per_entry);
     out.push_str(r#"{"content":["#);
     for (idx, entry) in entries.iter().enumerate() {
         if idx != 0 {
@@ -216,6 +376,9 @@ pub(super) fn write_legacy_json(
     frontend: &Frontend,
     echo_offset: usize,
 ) -> Result<()> {
+    const INLINE_TOP: usize = 8;
+    let per_entry = 48 + options.top.min(32) * 24;
+    out.reserve(64 + entries.len() * per_entry);
     out.push_str(r#"{"tokens":["#);
     for (idx, entry) in entries.iter().enumerate() {
         if idx != 0 {
@@ -232,8 +395,8 @@ pub(super) fn write_legacy_json(
         push_f32_json(out, entry.value.logprob);
     }
     out.push_str(r#"],"top_logprobs":["#);
-    let mut seen_ids: Vec<u32> = Vec::new();
-    let mut seen_labels: Vec<Cow<'_, str>> = Vec::new();
+    let mut overflow_ids: Vec<u32> = Vec::new();
+    let mut overflow_labels: Vec<Cow<'_, str>> = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
         if idx != 0 {
             out.push(',');
@@ -246,13 +409,20 @@ pub(super) fn write_legacy_json(
         };
         let mut wrote = 0usize;
         if options.token_ids {
-            seen_ids.clear();
+            let mut inline_ids = [0u32; INLINE_TOP];
+            let mut inline_len = 0usize;
+            overflow_ids.clear();
             for &(id, lp) in entry.value.top.iter().take(top) {
                 let _ = frontend.token_bytes(id)?;
-                if seen_ids.contains(&id) {
+                if inline_ids[..inline_len].contains(&id) || overflow_ids.contains(&id) {
                     continue;
                 }
-                seen_ids.push(id);
+                if inline_len < INLINE_TOP {
+                    inline_ids[inline_len] = id;
+                    inline_len += 1;
+                } else {
+                    overflow_ids.push(id);
+                }
                 if wrote != 0 {
                     out.push(',');
                 }
@@ -263,11 +433,19 @@ pub(super) fn write_legacy_json(
                 wrote += 1;
             }
         } else {
-            seen_labels.clear();
+            let mut inline_labels: [Option<Cow<'_, str>>; INLINE_TOP] = Default::default();
+            let mut inline_len = 0usize;
+            overflow_labels.clear();
             for &(id, lp) in entry.value.top.iter().take(top) {
                 let bytes = frontend.token_bytes(id)?;
                 let label = String::from_utf8_lossy(bytes);
-                if seen_labels.iter().any(|prev| prev.as_ref() == label.as_ref()) {
+                let seen = inline_labels[..inline_len]
+                    .iter()
+                    .any(|prev| prev.as_deref() == Some(label.as_ref()))
+                    || overflow_labels
+                        .iter()
+                        .any(|prev| prev.as_ref() == label.as_ref());
+                if seen {
                     continue;
                 }
                 if wrote != 0 {
@@ -276,7 +454,12 @@ pub(super) fn write_legacy_json(
                 push_json_string(out, label.as_ref());
                 out.push(':');
                 push_f32_json(out, lp);
-                seen_labels.push(label);
+                if inline_len < INLINE_TOP {
+                    inline_labels[inline_len] = Some(label);
+                    inline_len += 1;
+                } else {
+                    overflow_labels.push(label);
+                }
                 wrote += 1;
             }
         }
@@ -347,62 +530,164 @@ pub(super) fn legacy(entries: &[Formatted]) -> Value {
         "top_logprobs":top, "text_offset":entries.iter().map(|e| e.offset).collect::<Vec<_>>()})
 }
 
+#[inline]
+fn f32_to_json_value(lp: f32) -> Value {
+    let clamped = if lp.is_finite() { lp } else { -9999.0 };
+    serde_json::Number::from_f64(f64::from(clamped))
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
+}
+
+#[inline]
+fn prompt_entry_value(lp: f32, rank: u64, decoded: String) -> Value {
+    let mut entry = serde_json::Map::with_capacity(3);
+    entry.insert("logprob".to_owned(), f32_to_json_value(lp));
+    entry.insert("rank".to_owned(), Value::from(rank));
+    entry.insert("decoded_token".to_owned(), Value::String(decoded));
+    Value::Object(entry)
+}
+
 pub(super) fn prompt(
-    tokens: &[u32], values: &[Option<crate::execution::PromptLogprobs>], top: usize,
-    token_ids: bool, frontend: &Frontend, offset: &mut usize, echo: bool,
+    tokens: &[u32],
+    values: &[Option<crate::execution::PromptLogprobs>],
+    top: usize,
+    token_ids: bool,
+    frontend: &Frontend,
+    offset: &mut usize,
+    echo: bool,
 ) -> Result<(Vec<Value>, Value)> {
-    if tokens.len() != values.len() { return Err("prompt logprob token count mismatch".into()); }
+    if tokens.len() != values.len() {
+        return Err("prompt logprob token count mismatch".into());
+    }
     let mut dictionaries = Vec::with_capacity(tokens.len());
-    let (mut texts, mut probabilities, mut alternatives, mut offsets) = (vec![], vec![], vec![], vec![]);
+    let echo_cap = if echo { tokens.len() } else { 0 };
+    let mut texts = Vec::with_capacity(echo_cap);
+    let mut probabilities = Vec::with_capacity(echo_cap);
+    let mut alternatives = Vec::with_capacity(echo_cap);
+    let mut offsets = Vec::with_capacity(echo_cap);
+
     let text = |id| -> Result<String> {
         Ok(String::from_utf8_lossy(frontend.token_bytes(id)?).into_owned())
     };
-    let displayed = |id, decoded: &str| if token_ids { format!("token_id:{id}") } else { decoded.to_owned() };
-    let number = |lp: f32| if lp.is_finite() { lp } else { -9999. };
-    for (&token, value) in tokens.iter().zip(values) {
-        let decoded = if value.is_none() { text(token).unwrap_or_default() } else { text(token)? };
-        let shown = displayed(token, &decoded);
-        if echo {
-            texts.push(json!(shown));
-            offsets.push(json!(*offset));
-            *offset += shown.chars().count();
+    let displayed = |id, decoded: &str| {
+        if token_ids {
+            token_id_label(id)
+        } else {
+            decoded.to_owned()
         }
+    };
+
+    for (&token, value) in tokens.iter().zip(values) {
         let Some(value) = value else {
             if echo {
+                let shown = if token_ids {
+                    token_id_label(token)
+                } else {
+                    text(token).unwrap_or_default()
+                };
+                let char_count = if shown.is_ascii() {
+                    shown.len()
+                } else {
+                    shown.chars().count()
+                };
+                texts.push(Value::String(shown));
+                offsets.push(Value::from(*offset));
+                *offset += char_count;
                 probabilities.push(Value::Null);
                 alternatives.push(Value::Null);
             }
             dictionaries.push(Value::Null);
             continue;
         };
-        let mut dictionary = serde_json::Map::new();
-        let mut legacy = serde_json::Map::new();
-        let mut rank = 1;
+
+        let mut actual_decoded = Some(text(token)?);
+        let shown = if echo {
+            let s = displayed(token, actual_decoded.as_deref().unwrap());
+            let char_count = if s.is_ascii() {
+                s.len()
+            } else {
+                s.chars().count()
+            };
+            texts.push(Value::String(s.clone()));
+            offsets.push(Value::from(*offset));
+            *offset += char_count;
+            Some(s)
+        } else {
+            None
+        };
+
+        let top_n = value.value.top.len().min(top);
+        let mut dictionary = serde_json::Map::with_capacity(top_n + 1);
+        let mut legacy = if echo {
+            serde_json::Map::with_capacity(top_n + 1)
+        } else {
+            serde_json::Map::new()
+        };
+        let mut rank = 1usize;
         for (index, &(id, lp)) in value.value.top.iter().take(top).enumerate() {
             if index > 0 && lp < value.value.top[index - 1].1 {
                 rank = index + 1;
             }
-            let decoded = text(id)?;
-            dictionary.insert(id.to_string(), json!({"logprob":number(lp),"rank":rank,"decoded_token":decoded}));
-            if echo {
-                legacy.entry(displayed(id, &decoded)).or_insert_with(|| json!(number(lp)));
+            if id == token {
+                if let Some(ref s) = shown
+                    && !legacy.contains_key(s.as_str())
+                {
+                    legacy.insert(s.clone(), f32_to_json_value(lp));
+                }
+                if let Some(decoded) = actual_decoded.take() {
+                    dictionary.insert(
+                        u32_to_string(token),
+                        prompt_entry_value(value.value.logprob, u64::from(value.rank), decoded),
+                    );
+                }
+                continue;
             }
+            let alt_decoded = text(id)?;
+            if echo {
+                let key = displayed(id, &alt_decoded);
+                legacy.entry(key).or_insert_with(|| f32_to_json_value(lp));
+            }
+            dictionary.insert(
+                u32_to_string(id),
+                prompt_entry_value(lp, rank as u64, alt_decoded),
+            );
         }
-        dictionary.insert(token.to_string(), json!({"logprob":number(value.value.logprob),"rank":value.rank,"decoded_token":decoded}));
+        if let Some(decoded) = actual_decoded {
+            dictionary.insert(
+                u32_to_string(token),
+                prompt_entry_value(value.value.logprob, u64::from(value.rank), decoded),
+            );
+        }
         dictionaries.push(Value::Object(dictionary));
-        if echo {
-            legacy.entry(shown).or_insert_with(|| json!(number(value.value.logprob)));
-            probabilities.push(json!(number(value.value.logprob)));
+        if let Some(shown) = shown {
+            let lp_val = f32_to_json_value(value.value.logprob);
+            legacy.entry(shown).or_insert_with(|| lp_val.clone());
+            probabilities.push(lp_val);
             alternatives.push(Value::Object(legacy));
         }
     }
-    Ok((dictionaries, json!({"tokens":texts,"token_logprobs":probabilities,
-        "top_logprobs":alternatives,"text_offset":offsets})))
+
+    let mut legacy_obj = serde_json::Map::with_capacity(4);
+    legacy_obj.insert("tokens".to_owned(), Value::Array(texts));
+    legacy_obj.insert("token_logprobs".to_owned(), Value::Array(probabilities));
+    legacy_obj.insert("top_logprobs".to_owned(), Value::Array(alternatives));
+    legacy_obj.insert("text_offset".to_owned(), Value::Array(offsets));
+    Ok((dictionaries, Value::Object(legacy_obj)))
 }
 
-pub(super) fn append_legacy(output: &mut Value, following: Value) {
+pub(super) fn append_legacy(output: &mut Value, mut following: Value) {
+    let out_obj = output.as_object_mut().unwrap();
+    let next_obj = following.as_object_mut().unwrap();
     for key in ["tokens", "token_logprobs", "top_logprobs", "text_offset"] {
-        output[key].as_array_mut().unwrap().extend(following[key].as_array().unwrap().iter().cloned());
+        let dst = out_obj.get_mut(key).and_then(Value::as_array_mut).unwrap();
+        let Some(Value::Array(src)) = next_obj.remove(key) else {
+            panic!("legacy logprobs field {key} must be an array");
+        };
+        if dst.is_empty() {
+            *dst = src;
+        } else {
+            dst.extend(src);
+        }
     }
 }
 
@@ -1225,6 +1510,538 @@ mod prompt_tests {
                 cdom_ns / craw_ns,
                 ldom_ns / lraw_ns
             );
+        }
+    }
+
+    /// True copied-binary release A/B benchmark for `push_json_string`, `push_u64`,
+    /// `write_chat_json`, `write_legacy_json`, `append_legacy`, and `prompt`.
+    /// Run with:
+    /// `<test-binary> server::logprobs::tests::bench_logprobs_primitives_and_append --exact --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "manual release benchmark (--release -- --ignored --nocapture)"]
+    fn bench_logprobs_primitives_and_append() {
+        use crate::execution::{PromptLogprobs, TokenLogprobs};
+        use crate::server::inference::LogprobOptions;
+        use crate::server::token_spans::ReturnedLogprob;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. `push_json_string` on 1 KiB clean prose chunks.
+        let clean_1k = "The quick brown fox jumps over the lazy dog 0123456789 without quotes or control bytes. ".repeat(12);
+        let mut buf = String::with_capacity(40 * 1024);
+        const CLEAN_ITERS: usize = 80_000;
+        let t0 = Instant::now();
+        let mut clean_bytes = 0u64;
+        for _ in 0..CLEAN_ITERS {
+            buf.clear();
+            super::push_json_string(&mut buf, black_box(&clean_1k));
+            clean_bytes += buf.len() as u64;
+        }
+        let dt_clean_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // 2. `push_json_string` on 32 KiB Rust tool-argument strings.
+        let mut code_32k = String::with_capacity(34 * 1024);
+        for line in 0..380 {
+            code_32k.push_str(&format!(
+                "pub fn process_row_{line}(input: &str) -> Result<String> {{ let s = \"val\\\\{line}\"; Ok(format!(\"row={{input}}:{{s}}\")) }} // 東京\n"
+            ));
+        }
+        const CODE_ITERS: usize = 3_000;
+        let t1 = Instant::now();
+        let mut code_bytes = 0u64;
+        for _ in 0..CODE_ITERS {
+            buf.clear();
+            super::push_json_string(&mut buf, black_box(&code_32k));
+            code_bytes += buf.len() as u64;
+        }
+        let dt_code_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // 3. `push_u64` across realistic 1-to-10-digit server counters.
+        let nums: [u64; 16] = [
+            0, 1, 7, 12, 64, 256, 1024, 4096, 32768, 129280, 131072, 1700000000, 1765612345,
+            99999999, 42, 8192,
+        ];
+        const U64_ITERS: usize = 200_000;
+        let t2 = Instant::now();
+        let mut u64_bytes = 0u64;
+        for _ in 0..U64_ITERS {
+            buf.clear();
+            for &n in &nums {
+                super::push_u64(&mut buf, black_box(n));
+                buf.push(',');
+            }
+            u64_bytes += buf.len() as u64;
+        }
+        let dt_u64_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        // 4 & 5. `write_chat_json` and `write_legacy_json` (50k tokens, top=5).
+        let pieces: Vec<String> = (0..32)
+            .map(|i| match i % 4 {
+                0 => format!(" tok_{i}_value"),
+                1 => format!(" \"arg_{i}\""),
+                2 => format!(" 東京_{i}"),
+                _ => format!(" line_{i}\n"),
+            })
+            .collect();
+        let piece_refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let frontend = crate::server::output::tests::frontend(&piece_refs);
+        let options = LogprobOptions {
+            top: 5,
+            token_ids: false,
+            ids: vec![],
+        };
+        let samples: Vec<ReturnedLogprob> = (0..8u32)
+            .map(|i| ReturnedLogprob {
+                value: TokenLogprobs {
+                    token: i,
+                    logprob: -0.15 - i as f32 * 0.05,
+                    top: (0..5u32)
+                        .map(|k| ((i + k) & 31, -0.15 - k as f32 * 0.25))
+                        .collect(),
+                },
+                start: i as usize * 8,
+                text_offset: i as usize * 8,
+                silent: false,
+            })
+            .collect();
+        const STREAM_N: usize = 50_000;
+        let t3 = Instant::now();
+        let mut chat_bytes = 0u64;
+        for i in 0..STREAM_N {
+            buf.clear();
+            super::write_chat_json(
+                &mut buf,
+                std::slice::from_ref(&samples[i & 7]),
+                &options,
+                &frontend,
+            )
+            .unwrap();
+            chat_bytes += black_box(buf.len()) as u64;
+        }
+        let dt_chat_ms = t3.elapsed().as_secs_f64() * 1e3;
+
+        let t4 = Instant::now();
+        let mut legacy_bytes = 0u64;
+        for i in 0..STREAM_N {
+            buf.clear();
+            super::write_legacy_json(
+                &mut buf,
+                std::slice::from_ref(&samples[i & 7]),
+                &options,
+                &frontend,
+                128,
+            )
+            .unwrap();
+            legacy_bytes += black_box(buf.len()) as u64;
+        }
+        let dt_legacy_ms = t4.elapsed().as_secs_f64() * 1e3;
+
+        // 6. `append_legacy` merging 4 chunks of 1,024 echoed prompt-logprob entries.
+        let chunk_tokens: Vec<u32> = (0..1024u32).map(|i| i & 31).collect();
+        let chunk_vals: Vec<Option<PromptLogprobs>> = (0..1024u32)
+            .map(|i| {
+                Some(PromptLogprobs {
+                    value: TokenLogprobs {
+                        token: i & 31,
+                        logprob: -0.2,
+                        top: (0..5u32).map(|k| ((i + k) & 31, -0.2 - k as f32 * 0.1)).collect(),
+                    },
+                    rank: 1,
+                })
+            })
+            .collect();
+        let mut off_tmp = 0usize;
+        let (_, template_chunk) =
+            super::prompt(&chunk_tokens, &chunk_vals, 5, false, &frontend, &mut off_tmp, true)
+                .unwrap();
+
+        const APPEND_ITERS: usize = 80;
+        // Pre-clone owned chunks outside timed loop so only `append_legacy` itself is timed.
+        let mut batches: Vec<Vec<Value>> = (0..APPEND_ITERS)
+            .map(|_| (0..4).map(|_| template_chunk.clone()).collect())
+            .collect();
+        let t5 = Instant::now();
+        let mut append_len = 0u64;
+        for batch in &mut batches {
+            let mut it = batch.drain(..);
+            let mut acc = it.next().unwrap();
+            for next in it {
+                super::append_legacy(&mut acc, black_box(next));
+            }
+            append_len += acc["tokens"].as_array().unwrap().len() as u64;
+        }
+        let dt_append_ms = t5.elapsed().as_secs_f64() * 1e3;
+
+        // 7. `prompt()` on 4,096 tokens (`echo = false`, sparse + dense prompt logprobs).
+        let prompt_tokens: Vec<u32> = (0..4096u32).map(|i| i & 31).collect();
+        let prompt_vals_sparse: Vec<Option<PromptLogprobs>> = (0..4096u32)
+            .map(|i| {
+                (i % 8 == 0).then(|| PromptLogprobs {
+                    value: TokenLogprobs {
+                        token: i & 31,
+                        logprob: -0.2,
+                        top: (0..5u32).map(|k| ((i + k) & 31, -0.2 - k as f32 * 0.1)).collect(),
+                    },
+                    rank: 1,
+                })
+            })
+            .collect();
+        const PROMPT_ITERS: usize = 40;
+        let t6 = Instant::now();
+        let mut prompt_chk = 0u64;
+        for _ in 0..PROMPT_ITERS {
+            let mut off = 0usize;
+            let (dicts, _) = super::prompt(
+                black_box(&prompt_tokens),
+                black_box(&prompt_vals_sparse),
+                5,
+                false,
+                &frontend,
+                &mut off,
+                false,
+            )
+            .unwrap();
+            prompt_chk += dicts.len() as u64;
+        }
+        let dt_prompt_ms = t6.elapsed().as_secs_f64() * 1e3;
+
+        eprintln!(
+            "BENCH logprobs_all: json_clean1k={dt_clean_ms:.2}ms(b={clean_bytes}) \
+            | json_code32k={dt_code_ms:.2}ms(b={code_bytes}) \
+            | push_u64={dt_u64_ms:.2}ms(b={u64_bytes}) \
+            | chat_raw50k={dt_chat_ms:.2}ms(b={chat_bytes}) \
+            | legacy_raw50k={dt_legacy_ms:.2}ms(b={legacy_bytes}) \
+            | append_legacy={dt_append_ms:.2}ms(n={append_len}) \
+            | prompt_sparse={dt_prompt_ms:.2}ms(n={prompt_chk})"
+        );
+    }
+
+    #[test]
+    fn swar_push_json_string_and_numeric_luts_match_reference_exhaustively() {
+        let mut out = String::new();
+
+        // 1. `push_json_string` across all 128 ASCII chars + UTF-8 at every alignment 0..=16.
+        let mut chars: Vec<char> = (0u8..=0x7f).map(char::from).collect();
+        chars.extend(['é', 'λ', '東', '京', '｜', '🚀']);
+        for &c in &chars {
+            for pre in 0..=16 {
+                let mut s = "a".repeat(pre);
+                s.push(c);
+                s.push_str("tail0123");
+                out.clear();
+                super::push_json_string(&mut out, &s);
+                assert_eq!(out, serde_json::to_string(&s).unwrap(), "char={c:?} pre={pre}");
+            }
+        }
+        // Adjacent SWAR borrow-boundary pairs in lanes 0..=8.
+        let boundary = [
+            '\x00', '\x01', '\x08', '\x0a', '\x1f', ' ', '"', '\\', '\x7f', 'é', '東',
+        ];
+        for &a in &boundary {
+            for &b in &boundary {
+                for pre in 0..=8 {
+                    let mut s = "x".repeat(pre);
+                    s.push(a);
+                    s.push(b);
+                    s.push_str("01234567");
+                    out.clear();
+                    super::push_json_string(&mut out, &s);
+                    assert_eq!(out, serde_json::to_string(&s).unwrap(), "a={a:?} b={b:?} pre={pre}");
+                }
+            }
+        }
+        for len in 0..=65 {
+            let s = &"AbcDef0123456789".repeat(5)[..len];
+            out.clear();
+            super::push_json_string(&mut out, s);
+            assert_eq!(out, serde_json::to_string(s).unwrap(), "clean len={len}");
+        }
+
+        // 2. `push_u64` across 0..=1005, every power of 10 boundary, and u64::MAX.
+        let mut nums: Vec<u64> = (0..=1005).collect();
+        let mut p = 10u64;
+        for _ in 1..=19 {
+            nums.push(p - 1);
+            nums.push(p);
+            nums.push(p + 1);
+            p = p.saturating_mul(10);
+        }
+        nums.push(u64::MAX);
+        for n in nums {
+            out.clear();
+            super::push_u64(&mut out, n);
+            assert_eq!(out, n.to_string(), "push_u64 mismatch for {n}");
+        }
+
+        // 3. `push_bytes_array_json` across all 256 bytes and lengths 0..=20 (stack + fallback).
+        for b in 0u8..=255 {
+            out.clear();
+            super::push_bytes_array_json(&mut out, &[b]);
+            assert_eq!(out, format!("[{b}]"));
+        }
+        for len in 0..=20 {
+            let slice: Vec<u8> = (0..len).map(|i| ((i * 37) & 0xff) as u8).collect();
+            out.clear();
+            super::push_bytes_array_json(&mut out, &slice);
+            assert_eq!(out, serde_json::to_string(&slice).unwrap(), "len={len}");
+        }
+    }
+
+    #[test]
+    fn write_legacy_json_inline_and_overflow_dedupe_match_dom() {
+        use crate::execution::TokenLogprobs;
+        use crate::server::inference::LogprobOptions;
+        use crate::server::token_spans::ReturnedLogprob;
+
+        // Include duplicate token text ("dup") at distinct token IDs (0 and 12) plus > 8 entries
+        // to exercise both the inline stack dedupe (<= 8) and Vec overflow (> 8) paths.
+        let pieces: Vec<String> = (0..20)
+            .map(|i| if i == 12 { "dup".to_owned() } else if i == 0 { "dup".to_owned() } else { format!("t_{i}") })
+            .collect();
+        let refs: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        let frontend = crate::server::output::tests::frontend(&refs);
+
+        let top_list: Vec<(u32, f32)> = vec![
+            (0, -0.1),
+            (1, -0.2),
+            (2, -0.3),
+            (1, -0.4), // duplicate id in inline range
+            (3, -0.5),
+            (4, -0.6),
+            (5, -0.7),
+            (6, -0.8),
+            (7, -0.9),
+            (8, -1.0),
+            (9, -1.1),
+            (10, -1.2),
+            (12, -1.3), // duplicate label of id 0 in overflow range
+            (9, -1.4),  // duplicate id in overflow range
+            (11, -1.5),
+        ];
+        let entry = ReturnedLogprob {
+            value: TokenLogprobs {
+                token: 0,
+                logprob: -0.1,
+                top: top_list,
+            },
+            start: 0,
+            text_offset: 5,
+            silent: false,
+        };
+
+        for top in [1usize, 5, 8, 9, 15] {
+            for token_ids in [false, true] {
+                let options = LogprobOptions {
+                    top,
+                    token_ids,
+                    ids: vec![],
+                };
+                let formatted = super::format(&entry, &options, &frontend).unwrap();
+                let expected = super::legacy(std::slice::from_ref(&formatted));
+                let mut raw = String::new();
+                super::write_legacy_json(
+                    &mut raw,
+                    std::slice::from_ref(&entry),
+                    &options,
+                    &frontend,
+                    0,
+                )
+                .unwrap();
+                let actual: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "write_legacy_json mismatch for top={top} token_ids={token_ids}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_and_append_legacy_match_reference_across_sparse_echo_and_token_ids() {
+        use crate::execution::{PromptLogprobs, TokenLogprobs};
+
+        fn reference_prompt(
+            tokens: &[u32],
+            values: &[Option<PromptLogprobs>],
+            top: usize,
+            token_ids: bool,
+            frontend: &crate::frontend::Frontend,
+            offset: &mut usize,
+            echo: bool,
+        ) -> (Vec<Value>, Value) {
+            let mut dictionaries = Vec::with_capacity(tokens.len());
+            let (mut texts, mut probabilities, mut alternatives, mut offsets) =
+                (vec![], vec![], vec![], vec![]);
+            let text = |id| -> String {
+                String::from_utf8_lossy(frontend.token_bytes(id).unwrap()).into_owned()
+            };
+            let displayed = |id, decoded: &str| {
+                if token_ids {
+                    format!("token_id:{id}")
+                } else {
+                    decoded.to_owned()
+                }
+            };
+            let number = |lp: f32| if lp.is_finite() { lp } else { -9999.0 };
+            for (&token, value) in tokens.iter().zip(values) {
+                let decoded = text(token);
+                let shown = displayed(token, &decoded);
+                if echo {
+                    texts.push(json!(shown));
+                    offsets.push(json!(*offset));
+                    *offset += shown.chars().count();
+                }
+                let Some(value) = value else {
+                    dictionaries.push(Value::Null);
+                    if echo {
+                        probabilities.push(Value::Null);
+                        alternatives.push(Value::Null);
+                    }
+                    continue;
+                };
+                let mut dictionary = serde_json::Map::new();
+                let mut legacy = serde_json::Map::new();
+                let mut rank = 1usize;
+                for (index, &(id, lp)) in value.value.top.iter().take(top).enumerate() {
+                    if index > 0 && lp < value.value.top[index - 1].1 {
+                        rank = index + 1;
+                    }
+                    let alt_decoded = text(id);
+                    dictionary.insert(
+                        id.to_string(),
+                        json!({"logprob": number(lp), "rank": rank, "decoded_token": alt_decoded}),
+                    );
+                    if echo {
+                        legacy
+                            .entry(displayed(id, &alt_decoded))
+                            .or_insert_with(|| json!(number(lp)));
+                    }
+                }
+                dictionary.insert(
+                    token.to_string(),
+                    json!({"logprob": number(value.value.logprob), "rank": value.rank, "decoded_token": decoded}),
+                );
+                dictionaries.push(Value::Object(dictionary));
+                if echo {
+                    legacy
+                        .entry(shown)
+                        .or_insert_with(|| json!(number(value.value.logprob)));
+                    probabilities.push(json!(number(value.value.logprob)));
+                    alternatives.push(Value::Object(legacy));
+                }
+            }
+            (
+                dictionaries,
+                json!({"tokens": texts, "token_logprobs": probabilities, "top_logprobs": alternatives, "text_offset": offsets}),
+            )
+        }
+
+        let pieces = ["hello", " 東京", "\"quoted\"", "world"];
+        let frontend = crate::server::output::tests::frontend(&pieces);
+
+        // Cover: None, token at top[0], None, token in middle with distinct top lp + duplicate,
+        // token absent from top, and non-finite logprob clamping.
+        let tokens = [0u32, 1, 2, 3, 1, 2];
+        let values = [
+            None,
+            Some(PromptLogprobs {
+                value: TokenLogprobs {
+                    token: 1,
+                    logprob: -0.25,
+                    top: vec![(1, -0.25), (2, -0.25), (3, -1.5)],
+                },
+                rank: 1,
+            }),
+            None,
+            Some(PromptLogprobs {
+                value: TokenLogprobs {
+                    token: 3,
+                    logprob: f32::NEG_INFINITY,
+                    top: vec![(0, -0.5), (3, -0.9), (3, -1.2), (1, -2.0)],
+                },
+                rank: 2,
+            }),
+            Some(PromptLogprobs {
+                value: TokenLogprobs {
+                    token: 1,
+                    logprob: -0.75,
+                    top: vec![(0, -0.1), (2, -0.4)],
+                },
+                rank: 3,
+            }),
+            Some(PromptLogprobs {
+                value: TokenLogprobs {
+                    token: 2,
+                    logprob: -0.3,
+                    top: vec![(0, -0.1), (2, -0.3), (1, -0.5)],
+                },
+                rank: 2,
+            }),
+        ];
+
+        for echo in [false, true] {
+            for token_ids in [false, true] {
+                let mut off_ref = 0usize;
+                let (dicts_ref, leg_ref) =
+                    reference_prompt(&tokens, &values, 4, token_ids, &frontend, &mut off_ref, echo);
+                let mut off_all = 0usize;
+                let (dicts_all, leg_all) =
+                    super::prompt(&tokens, &values, 4, token_ids, &frontend, &mut off_all, echo)
+                        .unwrap();
+                assert_eq!(off_all, off_ref);
+                // Compare serialized JSON strings so `serde_json` preserve_order key ordering is checked verbatim.
+                assert_eq!(
+                    serde_json::to_string(&dicts_all).unwrap(),
+                    serde_json::to_string(&dicts_ref).unwrap(),
+                    "prompt dicts mismatch for echo={echo} token_ids={token_ids}"
+                );
+                assert_eq!(
+                    serde_json::to_string(&leg_all).unwrap(),
+                    serde_json::to_string(&leg_ref).unwrap(),
+                    "prompt legacy mismatch for echo={echo} token_ids={token_ids}"
+                );
+
+                let mut off_split = 0usize;
+                let (mut dicts_a, mut leg_a) = super::prompt(
+                    &tokens[..3],
+                    &values[..3],
+                    4,
+                    token_ids,
+                    &frontend,
+                    &mut off_split,
+                    echo,
+                )
+                .unwrap();
+                let (dicts_b, leg_b) = super::prompt(
+                    &tokens[3..],
+                    &values[3..],
+                    4,
+                    token_ids,
+                    &frontend,
+                    &mut off_split,
+                    echo,
+                )
+                .unwrap();
+                dicts_a.extend(dicts_b);
+                super::append_legacy(&mut leg_a, leg_b);
+                assert_eq!(off_split, off_all);
+                assert_eq!(
+                    serde_json::to_string(&dicts_a).unwrap(),
+                    serde_json::to_string(&dicts_all).unwrap()
+                );
+                assert_eq!(
+                    serde_json::to_string(&leg_a).unwrap(),
+                    serde_json::to_string(&leg_all).unwrap()
+                );
+
+                // Also verify appending into an empty initial legacy container.
+                let mut empty = json!({"tokens":[],"token_logprobs":[],"top_logprobs":[],"text_offset":[]});
+                super::append_legacy(&mut empty, leg_all.clone());
+                assert_eq!(
+                    serde_json::to_string(&empty).unwrap(),
+                    serde_json::to_string(&leg_all).unwrap()
+                );
+            }
         }
     }
 }
