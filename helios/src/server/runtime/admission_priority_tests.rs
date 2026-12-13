@@ -321,21 +321,30 @@ struct MissHostStore {
     hit: Option<flare_selene::HostHit>,
     can_fetch_allow: bool,
     fetched: Arc<AtomicUsize>,
+    reused_calls: Arc<AtomicUsize>,
 }
 
 impl MissHostStore {
     fn empty() -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (store, lookups, fetched, _) = Self::empty_with_reused();
+        (store, lookups, fetched)
+    }
+
+    fn empty_with_reused() -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let lookup_calls = Arc::new(AtomicUsize::new(0));
         let fetched = Arc::new(AtomicUsize::new(0));
+        let reused_calls = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 lookup_calls: Arc::clone(&lookup_calls),
                 hit: None,
                 can_fetch_allow: true,
                 fetched: Arc::clone(&fetched),
+                reused_calls: Arc::clone(&reused_calls),
             },
             lookup_calls,
             fetched,
+            reused_calls,
         )
     }
 
@@ -348,6 +357,7 @@ impl MissHostStore {
                 hit: Some(hit),
                 can_fetch_allow: true,
                 fetched: Arc::clone(&fetched),
+                reused_calls: Arc::new(AtomicUsize::new(0)),
             },
             lookup_calls,
             fetched,
@@ -363,6 +373,7 @@ impl MissHostStore {
                 hit: Some(hit),
                 can_fetch_allow: false,
                 fetched: Arc::clone(&fetched),
+                reused_calls: Arc::new(AtomicUsize::new(0)),
             },
             lookup_calls,
             fetched,
@@ -374,7 +385,9 @@ impl flare_selene::HostStore for MissHostStore {
     fn can_fetch(&self, _hit: &flare_selene::HostHit) -> bool {
         self.can_fetch_allow
     }
-    fn reused(&mut self, _key: crate::cache::PrefixKey) {}
+    fn reused(&mut self, _key: crate::cache::PrefixKey) {
+        self.reused_calls.fetch_add(1, Ordering::Relaxed);
+    }
     fn evicted(
         &mut self,
         _key: crate::cache::PrefixKey,
@@ -1137,24 +1150,700 @@ fn pending_plan_cache_reaps_removed_requests_without_aliasing() {
 }
 
 #[test]
+fn contested_scan_preserves_fifo_error_surfacing_order() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    let harness = TestHarness::new(4, 512, 32, 256);
+    let (mut worker, tx) = harness.worker(16);
+    let mut seq = 0u64;
+
+    let warm_prefix = make_tokens(1, page_tokens * 2);
+    seed_checkpoint(&harness, &mut worker, &tx, 4, &mut seq, &warm_prefix);
+
+    // Fill all 4 slots with holders.
+    let mut holder_batch = Vec::new();
+    let mut holders = Vec::new();
+    for h in 0..4u32 {
+        let (inc, gen_h) = harness.incoming_with_boundaries(make_tokens(h + 1, 32), vec![], 8);
+        holder_batch.push(inc);
+        holders.push(gen_h);
+    }
+    tx.send(holder_batch).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.active_count(), 4);
+
+    // Queue: [valid_cold, unsupported_logprobs, invalid_max_new_0, valid_warm].
+    let mut cold = vec![3u32; page_tokens * 3];
+    cold[0] = 3;
+    cold[1] = 2;
+    let cold_len = cold.len();
+    let (cold_inc, mut cold_gen) = harness.incoming_with_boundaries(cold, vec![], 1);
+
+    let (mut lp_inc, mut lp_gen) = harness.incoming_with_boundaries(make_tokens(0, 64), vec![], 1);
+    lp_inc.prompt.logprobs = true;
+
+    let (inv_inc, mut inv_gen) = harness.incoming_with_boundaries(make_tokens(1, 64), vec![], 0);
+
+    let mut warm = warm_prefix.clone();
+    warm.extend(vec![1u32; 16]);
+    let warm_len = warm.len();
+    let (warm_inc, mut warm_gen) =
+        harness.incoming_with_boundaries(warm, vec![warm_prefix.len()], 1);
+
+    tx.send(vec![cold_inc, lp_inc, inv_inc, warm_inc]).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 4);
+
+    // Open slot 0: valid warm continuation is prioritized, and neither later
+    // invalid request is rejected ahead of the older valid cold request.
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert_eq!(
+        worker.active[0]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .prompt
+            .tokens
+            .len(),
+        warm_len
+    );
+    assert!(warm_gen.admission.try_recv().is_ok());
+    assert!(
+        lp_gen.admission.try_recv().is_err(),
+        "later logprobs-error request must not reject ahead of older valid cold request"
+    );
+    assert!(
+        inv_gen.admission.try_recv().is_err(),
+        "later invalid request must not reject ahead of older valid cold request"
+    );
+    assert_eq!(worker.pending.len(), 3);
+
+    // Open slot 1: older valid cold request admits before the invalid entries.
+    worker.active[1]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert_eq!(
+        worker.active[1]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .prompt
+            .tokens
+            .len(),
+        cold_len
+    );
+    assert!(cold_gen.admission.try_recv().is_ok());
+    assert!(lp_gen.admission.try_recv().is_err());
+    assert!(inv_gen.admission.try_recv().is_err());
+    assert_eq!(worker.pending.len(), 2);
+
+    // Open slot 0 again: now unsupported_logprobs is first_eligible=0, followed
+    // immediately by invalid_max_new_0; both reject in arrival order without
+    // consuming the freed slot.
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert!(lp_gen.admission.try_recv().unwrap().is_err());
+    assert!(inv_gen.admission.try_recv().unwrap().is_err());
+    assert!(worker.pending.is_empty());
+    assert!(worker.active[0].is_none());
+
+    // Case B: when an invalid request is already at first_eligible=0 ahead of a
+    // valid warm request, it rejects immediately in FIFO order and the valid
+    // warm request admits in the same pass.
+    let (h4, _g4) = harness.incoming_with_boundaries(make_tokens(2, 32), vec![], 8);
+    tx.send(vec![h4]).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.active_count(), 4);
+
+    let (mut head_lp, mut head_lp_gen) =
+        harness.incoming_with_boundaries(make_tokens(0, 64), vec![], 1);
+    head_lp.prompt.logprobs = true;
+    let mut warm2 = warm_prefix.clone();
+    warm2.extend(vec![2u32; 16]);
+    let (warm2_inc, mut warm2_gen) =
+        harness.incoming_with_boundaries(warm2, vec![warm_prefix.len()], 1);
+    tx.send(vec![head_lp, warm2_inc]).unwrap();
+    let _ = worker.admit().unwrap();
+
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert!(head_lp_gen.admission.try_recv().unwrap().is_err());
+    assert!(warm2_gen.admission.try_recv().unwrap().is_ok());
+    assert!(worker.pending.is_empty());
+    drop(holders);
+}
+
+#[test]
+fn drop_shadow_replica_slots_reaps_cached_pending_plans_promptly() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    let harness = TestHarness::new(4, 512, 32, 256);
+    let (mut worker, tx) = harness.worker(16);
+    let mut seq = 0u64;
+
+    let warm_prefix = make_tokens(1, page_tokens * 2);
+    seed_checkpoint(&harness, &mut worker, &tx, 4, &mut seq, &warm_prefix);
+
+    let mut holder_batch = Vec::new();
+    let mut holders = Vec::new();
+    for h in 0..4u32 {
+        let (inc, gen_h) = harness.incoming_with_boundaries(make_tokens(h + 1, 32), vec![], 8);
+        holder_batch.push(inc);
+        holders.push(gen_h);
+    }
+    tx.send(holder_batch).unwrap();
+    let _ = worker.admit().unwrap();
+
+    let (mut shadow_a, _gsa) =
+        harness.incoming_with_boundaries(make_tokens(0, page_tokens * 2), vec![], 1);
+    shadow_a.shadow_replica = true;
+    let (mut shadow_b, _gsb) =
+        harness.incoming_with_boundaries(make_tokens(3, page_tokens * 2), vec![], 1);
+    shadow_b.shadow_replica = true;
+    let (owned_cold, _goc) =
+        harness.incoming_with_boundaries(make_tokens(2, page_tokens * 2), vec![], 1);
+    let mut warm = warm_prefix.clone();
+    warm.extend(vec![1u32; 16]);
+    let (owned_warm, _gow) = harness.incoming_with_boundaries(warm, vec![warm_prefix.len()], 1);
+
+    tx.send(vec![shadow_a, shadow_b, owned_cold, owned_warm])
+        .unwrap();
+    let _ = worker.admit().unwrap();
+
+    // Open one slot so contested scan populates cached plans for all queued entries,
+    // admits owned_warm, and leaves [shadow_a, shadow_b, owned_cold] cached.
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 3);
+    assert_eq!(worker.pending_admission_plans.len(), 3);
+
+    // Narrow -> Wide shadow strip immediately drops shadow_a and shadow_b plans.
+    worker.drop_shadow_replica_slots().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(
+        worker.pending_admission_plans.len(),
+        1,
+        "dropped shadow replicas must be reaped from pending_admission_plans immediately"
+    );
+
+    // Modeling dp_ep_runtime's Narrow -> Wide drain (`worker.pending.drain(..)`)
+    // followed immediately by `drop_shadow_replica_slots()`.
+    let _drained: Vec<_> = worker.pending.drain(..).collect();
+    worker.drop_shadow_replica_slots().unwrap();
+    assert!(worker.pending_admission_plans.is_empty());
+    assert_eq!(worker.pending_admission_bypass_streak, 0);
+    drop(holders);
+}
+
+#[test]
+fn admission_plan_epoch_reuses_fresh_plans_and_invalidates_on_cache_change() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    let harness = TestHarness::new(4, 512, 32, 256);
+    let (mut worker, tx) = harness.worker(16);
+    let mut seq = 0u64;
+
+    let warm_prefix = make_tokens(1, page_tokens * 2);
+    seed_checkpoint(&harness, &mut worker, &tx, 4, &mut seq, &warm_prefix);
+
+    // Fill slots with holders.
+    let mut holder_batch = Vec::new();
+    let mut holders = Vec::new();
+    for h in 0..4u32 {
+        let (inc, gen_h) = harness.incoming_with_boundaries(make_tokens(h + 1, 32), vec![], 8);
+        holder_batch.push(inc);
+        holders.push(gen_h);
+    }
+    tx.send(holder_batch).unwrap();
+    let _ = worker.admit().unwrap();
+
+    // Queue 2 cold prompts (one of which will later match a newly published prefix)
+    // plus 2 warm continuations.
+    let mut cold_stay = vec![3u32; page_tokens * 3];
+    cold_stay[0] = 3;
+    cold_stay[1] = 2;
+    let mut cold_becomes_warm_prefix = vec![0u32; page_tokens * 2];
+    cold_becomes_warm_prefix[0] = 0;
+    cold_becomes_warm_prefix[1] = 3;
+    cold_becomes_warm_prefix[page_tokens] = 2;
+    let mut cold_becomes_warm = cold_becomes_warm_prefix.clone();
+    cold_becomes_warm.extend(vec![1u32; 16]);
+    let cbw_len = cold_becomes_warm.len();
+
+    let (c0, _gc0) = harness.incoming_with_boundaries(cold_stay, vec![], 1);
+    let (c1, _gc1) = harness.incoming_with_boundaries(
+        cold_becomes_warm,
+        vec![cold_becomes_warm_prefix.len()],
+        1,
+    );
+    let mut w0_toks = warm_prefix.clone();
+    w0_toks.extend(vec![1u32; 16]);
+    let mut w1_toks = warm_prefix.clone();
+    w1_toks.extend(vec![2u32; 16]);
+    let (w0, _gw0) = harness.incoming_with_boundaries(w0_toks, vec![warm_prefix.len()], 1);
+    let (w1, _gw1) = harness.incoming_with_boundaries(w1_toks, vec![warm_prefix.len()], 1);
+    tx.send(vec![c0, c1, w0, w1]).unwrap();
+    let _ = worker.admit().unwrap();
+
+    // First contested admission populates cached plans stamped with `ready_generation`.
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    let gen_after_first = worker.scheduler.cache().ready_generation();
+    assert_eq!(worker.pending.len(), 3);
+    assert_eq!(worker.pending_admission_plans.len(), 3);
+    assert!(
+        worker
+            .pending_admission_plans
+            .values()
+            .all(|entry| entry.refreshed_generation == gen_after_first)
+    );
+
+    // Second contested admission with an eviction-free cancellation (no
+    // publication or checkpoint eviction) must preserve `ready_generation`
+    // and reuse cached plans without redundant refreshes.
+    worker.active[1]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert_eq!(
+        worker.scheduler.cache().ready_generation(),
+        gen_after_first,
+        "eviction-free cancel+admit must preserve cache ready_generation"
+    );
+    assert_eq!(worker.pending.len(), 2);
+
+    // Keep `[c0, c1]` and their stale cached plans (resident_tokens == 0,
+    // refreshed_generation == gen_after_first) in `worker.pending` while
+    // seeding a new checkpoint matching `cold_becomes_warm_prefix` on slot 0.
+    for inc in &mut worker.pending {
+        inc.blocked = Some(AdmissionBlock::StoreInbound);
+    }
+    for slot in 0..4 {
+        worker.active[slot]
+            .as_ref()
+            .unwrap()
+            .incoming
+            .cancelled
+            .store(true, Ordering::Release);
+    }
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending_admission_plans.len(), 2);
+    let (seed_inc, _gseed) = harness.incoming_with_boundaries(
+        cold_becomes_warm_prefix.clone(),
+        vec![cold_becomes_warm_prefix.len()],
+        1,
+    );
+    tx.send(vec![seed_inc]).unwrap();
+    let _ = worker.admit().unwrap();
+    let mut seed_steps = 0usize;
+    while worker.active_count() > 0 {
+        seed_steps += 1;
+        assert!(seed_steps < 500);
+        if step_worker_once(&mut worker, 4, &mut seq).is_none() {
+            break;
+        }
+    }
+    assert_eq!(worker.pending_admission_plans.len(), 2);
+    let mut refill_batch = Vec::new();
+    let mut refill_holders = Vec::new();
+    for h in 0..4u32 {
+        let (inc, gen_h) = harness.incoming_with_boundaries(make_tokens(h + 1, 32), vec![], 8);
+        refill_batch.push(inc);
+        refill_holders.push(gen_h);
+    }
+    tx.send(refill_batch).unwrap();
+    let _ = worker.admit().unwrap();
+    for inc in &mut worker.pending {
+        inc.blocked = None;
+    }
+    // Cached stale plan for `c1` (from `gen_after_first`, 0 resident) must
+    // refresh after the new checkpoint publication and win over `c0`.
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert_ne!(worker.scheduler.cache().ready_generation(), gen_after_first);
+    let admitted = worker.active[0].as_ref().expect("slot 0 admitted");
+    assert_eq!(admitted.incoming.prompt.tokens.len(), cbw_len);
+    assert_eq!(
+        worker
+            .scheduler
+            .request(admitted.request)
+            .unwrap()
+            .reused_prompt_tokens(),
+        cold_becomes_warm_prefix.len() as u64
+    );
+    drop(holders);
+    drop(refill_holders);
+}
+
+#[test]
+fn evicting_cancel_bumps_ready_generation_and_refreshes_cached_pending_plan() {
+    use crate::scheduler::RequestPhase;
+    use crate::server::GenerationEvent;
+
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    // Pool has 11 pages: 2 pages for `warm_prefix`, 2 pages each for two
+    // growable decoders (`dec0`, `dec1`), 4 pages for a large filler, and 1
+    // page for a small exact-hit holder (`warm_exact`) so cancelling the 1-page
+    // holder gives 1 page to `dec0` and forces `refill_reservations` to evict
+    // `warm_prefix` for `dec1` inside `Scheduler::cancel`.
+    let harness = TestHarness::new(4, 11, 32, 256);
+    let (mut worker, tx) = harness.worker(16);
+    let mut seq = 0u64;
+
+    // 1. Seed a 2-page ready checkpoint `warm_prefix`.
+    let warm_prefix = make_tokens(1, page_tokens * 2);
+    seed_checkpoint(&harness, &mut worker, &tx, 4, &mut seq, &warm_prefix);
+    let initial_published = worker.scheduler.cache().stats().published_checkpoints;
+    assert!(initial_published >= 1);
+
+    // 2. Admit two growable decoders (`dec0`, `dec1`, 1-page prompts -> 2 pages
+    //    reserved each) and step until both enter `Decode`.
+    let (dec0, _gdec0) = harness.incoming_with_boundaries(make_tokens(2, page_tokens), vec![], 128);
+    let (dec1, _gdec1) = harness.incoming_with_boundaries(make_tokens(3, page_tokens), vec![], 128);
+    tx.send(vec![dec0, dec1]).unwrap();
+    let _ = worker.admit().unwrap();
+    let mut prep_steps = 0usize;
+    loop {
+        prep_steps += 1;
+        assert!(prep_steps < 64, "dec0 and dec1 must reach Decode");
+        let h0 = worker.active[0].as_ref().unwrap().request;
+        let h1 = worker.active[1].as_ref().unwrap().request;
+        if worker.scheduler.request(h0).unwrap().phase == RequestPhase::Decode
+            && worker.scheduler.request(h1).unwrap().phase == RequestPhase::Decode
+        {
+            break;
+        }
+        assert!(step_worker_once(&mut worker, 4, &mut seq).is_some());
+    }
+    // Fill slots 2 and 3 to leave `free_pages == 0` while `warm_prefix` stays
+    // resident.
+    let free_after_decode = worker.scheduler.free_page_count();
+    assert!(
+        free_after_decode >= 3,
+        "expected >= 3 free pages after dec0/dec1 reach Decode, got {free_after_decode}"
+    );
+    let filler_prompt_pages = free_after_decode - 2; // +1 growable leaves 1 page for slot 3
+    let (filler2, _gf2) = harness.incoming_with_boundaries(
+        make_tokens(0, page_tokens * filler_prompt_pages),
+        vec![],
+        16,
+    );
+    // Slot 3 holder: exact hit on `warm_prefix` -> reserves only 1 output page
+    // (`free_pages` drops to 0).
+    let (holder3, _gh3) =
+        harness.incoming_with_boundaries(warm_prefix.clone(), vec![warm_prefix.len()], 128);
+    tx.send(vec![filler2, holder3]).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.active_count(), 4);
+    assert_eq!(worker.scheduler.free_page_count(), 0);
+
+    // 3. Queue `[cold, warm_target, warm_exact]` and cancel slot 3 (`holder3`)
+    //    so a REAL contested scan runs: `warm_target` (2 uncached pages on
+    //    `warm_prefix`) is planned and cached in `worker.pending_admission_plans`
+    //    pointing at `warm_prefix`'s `CheckpointId`, while `warm_exact` (0
+    //    uncached pages, 1 output page) wins slot 3 and keeps `free_pages == 0`.
+    let mut cold_toks = vec![0u32; page_tokens * 2];
+    cold_toks[0] = 3;
+    cold_toks[1] = 2;
+    let (cold, _gc) = harness.incoming_with_boundaries(cold_toks, vec![], 1);
+    let mut warm_toks = warm_prefix.clone();
+    warm_toks.extend(vec![2u32; page_tokens + 4]);
+    let (warm_target, mut warm_gen) =
+        harness.incoming_with_boundaries(warm_toks, vec![warm_prefix.len()], 1);
+    let warm_key = Worker::pending_plan_key(&warm_target);
+    let (warm_exact, _gwe) =
+        harness.incoming_with_boundaries(warm_prefix.clone(), vec![warm_prefix.len()], 128);
+    tx.send(vec![cold, warm_target, warm_exact]).unwrap();
+
+    worker.active[3]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    let pre_cancel_gen = worker.scheduler.cache().ready_generation();
+    let cached_warm = worker
+        .pending_admission_plans
+        .get(&warm_key)
+        .expect("contested scan must cache warm_target's AdmissionPlan");
+    assert!(
+        cached_warm.plan.has_prefix_hit(),
+        "warm_target's cached plan must point at ready warm_prefix checkpoint"
+    );
+    let cached_ckpt_id = worker
+        .scheduler
+        .cache()
+        .lookup(cached_warm.plan.history())
+        .unwrap()
+        .checkpoint
+        .expect("warm_prefix checkpoint id");
+    assert_eq!(cached_warm.refreshed_generation, pre_cancel_gen);
+    assert_eq!(worker.scheduler.free_page_count(), 0);
+
+    // 4. Advance `dec0` and `dec1` by one page of decode tokens so BOTH have
+    //    `want >= 1` while `warm_prefix` is still pinned by `warm_exact` on slot 3
+    //    (cannot be evicted yet).
+    let mut advance_steps = 0usize;
+    loop {
+        advance_steps += 1;
+        assert!(advance_steps < 64, "dec0 and dec1 must starve for a page");
+        let h0 = worker.active[0].as_ref().unwrap().request;
+        let h1 = worker.active[1].as_ref().unwrap().request;
+        let r0 = worker.scheduler.request(h0).unwrap();
+        let r1 = worker.scheduler.request(h1).unwrap();
+        let ahead = 1 + page_tokens as u64;
+        let w0 = (r0.scheduled_consumed() + ahead)
+            .div_ceil(page_tokens as u64)
+            .saturating_sub(r0.pages().count() as u64);
+        let w1 = (r1.scheduled_consumed() + ahead)
+            .div_ceil(page_tokens as u64)
+            .saturating_sub(r1.pages().count() as u64);
+        if w0 >= 1 && w1 >= 1 {
+            break;
+        }
+        if step_worker_once(&mut worker, 4, &mut seq).is_none() {
+            break;
+        }
+    }
+    assert!(
+        worker.scheduler.cache().checkpoint(cached_ckpt_id).is_ok(),
+        "cached checkpoint must still be resident while pinned by warm_exact"
+    );
+
+    // 5. Cancel `warm_exact` on slot 3 (releases pin on `warm_prefix` + frees 1
+    //    page): `Scheduler::cancel -> refill_reservations` gives that 1 page to
+    //    `dec0`, then calls `evict_for_pressure_cached` for `dec1`, evicting
+    //    `cached_ckpt_id` INSIDE `cancel` and bumping `cache().ready_generation()`.
+    let gen_before_evicting_cancel = worker.scheduler.cache().ready_generation();
+    worker.active[3]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert!(
+        worker.scheduler.cache().checkpoint(cached_ckpt_id).is_err(),
+        "Scheduler::cancel -> refill_reservations must have evicted warm_target's cached checkpoint"
+    );
+    assert_ne!(
+        worker.scheduler.cache().ready_generation(),
+        gen_before_evicting_cancel,
+        "evicting cancel must bump PrefixCheckpointCache::ready_generation"
+    );
+
+    // 6. Free slots 0 and 2 so `warm_target` (which needs 5 pages cold) has
+    //    enough pages to admit: its cached plan MUST refresh to `Lookup::default()`
+    //    instead of calling `cache.pin` on the retired checkpoint and rejecting.
+    for slot in [0usize, 2] {
+        if let Some(active) = worker.active[slot].as_ref() {
+            active.incoming.cancelled.store(true, Ordering::Release);
+        }
+    }
+    let mut admitted_cleanly = false;
+    for _ in 0..32 {
+        let _ = worker.admit().unwrap();
+        if let Ok(event) = warm_gen.events.try_recv() {
+            assert!(
+                !matches!(event, GenerationEvent::Error(_)),
+                "warm_target must refresh stale plan after evicting cancel instead of rejecting: {event:?}"
+            );
+            admitted_cleanly = true;
+            break;
+        }
+        if let Some(active) = worker
+            .active
+            .iter()
+            .flatten()
+            .find(|a| Worker::pending_plan_key(&a.incoming) == warm_key)
+        {
+            assert_eq!(
+                worker
+                    .scheduler
+                    .request(active.request)
+                    .unwrap()
+                    .reused_prompt_tokens(),
+                0,
+                "warm_target must admit cold after its cached checkpoint was evicted"
+            );
+            admitted_cleanly = true;
+            break;
+        }
+        if step_worker_once(&mut worker, 4, &mut seq).is_none() {
+            break;
+        }
+    }
+    assert!(
+        admitted_cleanly,
+        "warm_target must admit cleanly after evicting cancel"
+    );
+}
+
+#[test]
+fn exact_prefix_hit_exits_contested_scan_early() {
+    let page_tokens = crate::model::testing::metadata().cache.page_tokens;
+    let harness = TestHarness::new(4, 512, 32, 256);
+    let (mut worker, tx) = harness.worker(16);
+    let mut seq = 0u64;
+
+    let warm_prefix = make_tokens(1, page_tokens * 2);
+    seed_checkpoint(&harness, &mut worker, &tx, 4, &mut seq, &warm_prefix);
+
+    let mut holder_batch = Vec::new();
+    let mut holders = Vec::new();
+    for h in 0..4u32 {
+        let (inc, gen_h) = harness.incoming_with_boundaries(make_tokens(h + 1, 32), vec![], 8);
+        holder_batch.push(inc);
+        holders.push(gen_h);
+    }
+    tx.send(holder_batch).unwrap();
+    let _ = worker.admit().unwrap();
+
+    // Queue: [cold_0, exact_hit(warm_prefix), cold_1, cold_2, cold_3].
+    let (c0, _gc0) = harness.incoming_with_boundaries(make_tokens(3, page_tokens * 3), vec![], 1);
+    let (exact, _ge) =
+        harness.incoming_with_boundaries(warm_prefix.clone(), vec![warm_prefix.len()], 1);
+    let (c1, _gc1) = harness.incoming_with_boundaries(make_tokens(0, page_tokens * 3), vec![], 1);
+    let (c2, _gc2) = harness.incoming_with_boundaries(make_tokens(2, page_tokens * 3), vec![], 1);
+    let (c3, _gc3) = harness.incoming_with_boundaries(make_tokens(1, page_tokens * 3), vec![], 1);
+    tx.send(vec![c0, exact, c1, c2, c3]).unwrap();
+    let _ = worker.admit().unwrap();
+
+    worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .cancelled
+        .store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+
+    let admitted = worker.active[0].as_ref().expect("slot 0 admitted");
+    assert_eq!(
+        worker
+            .scheduler
+            .request(admitted.request)
+            .unwrap()
+            .reused_prompt_tokens(),
+        warm_prefix.len() as u64
+    );
+    // Only `c0` (before `exact`) should have been planned; `c1..c3` after the
+    // exact hit must be skipped by the early exit.
+    assert_eq!(
+        worker.pending_admission_plans.len(),
+        1,
+        "exact prefix hit must exit contested scan before planning trailing cold entries"
+    );
+    drop(holders);
+}
+
+#[test]
+fn coalesced_host_store_follower_notifies_reused_on_full_gpu_hit_admission() {
+    let harness = TestHarness::new(4, 512, 32, 256);
+    let (mut worker, tx) = harness.worker(16);
+    let (store, _lookups, _fetched, reused_calls) = MissHostStore::empty_with_reused();
+    worker.attach_store(Some(Box::new(store)));
+    let mut seq = 0u64;
+
+    let shared_prompt = make_tokens(0, 512);
+    let (leader, _gl) =
+        harness.incoming_with_boundaries(shared_prompt.clone(), vec![shared_prompt.len()], 1);
+    let (follower, _gf) =
+        harness.incoming_with_boundaries(shared_prompt.clone(), vec![shared_prompt.len()], 1);
+
+    tx.send(vec![leader, follower]).unwrap();
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.active_count(), 1);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::InFlightPrefix { .. })
+    ));
+    assert_eq!(
+        reused_calls.load(Ordering::Relaxed),
+        0,
+        "deferred follower must not notify store.reused before admission"
+    );
+    assert_eq!(
+        worker.pending_admission_plans.len(),
+        1,
+        "zero-clone owned_plan handoff should preserve deferred follower's plan"
+    );
+
+    let mut follower_reused_full = false;
+    let mut steps = 0usize;
+    while worker.active_count() > 0 || !worker.pending.is_empty() {
+        steps += 1;
+        assert!(steps < 500);
+        let _ = worker.admit().unwrap();
+        for active in worker.active.iter().flatten() {
+            let live = worker.scheduler.request(active.request).unwrap();
+            if live.reused_prompt_tokens() == shared_prompt.len() as u64 {
+                follower_reused_full = true;
+            }
+        }
+        if step_worker_once(&mut worker, 4, &mut seq).is_none() {
+            break;
+        }
+    }
+    assert!(follower_reused_full);
+    assert_eq!(
+        reused_calls.load(Ordering::Relaxed),
+        1,
+        "coalesced follower admitting on a full GPU prefix hit must call store.reused once"
+    );
+}
+
+#[test]
 #[ignore = "off-card CPU admission latency and churn rank microbenchmark"]
 fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
     let page_tokens = crate::model::testing::metadata().cache.page_tokens;
-    // Measure contested admission rank reduction and per-admit CPU time across
-    // per-rank queue depths matching DP4-EP4 C256 (64/rank) through C2048 (512/rank)
-    // under a 15% cold-arrival burst preceding returning warm continuations.
-    for (label, per_rank_slots, cold_burst, warm_queued) in [
-        ("C256-r64", 64usize, 16usize, 48usize),
-        ("C512-r128", 128usize, 32usize, 96usize),
-        ("C1024-r256", 256usize, 48usize, 128usize),
-        ("C2048-r512", 512usize, 64usize, 192usize),
-    ] {
+    let run_tier = |per_rank_slots: usize,
+                    cold_burst: usize,
+                    warm_queued: usize,
+                    exact_warm: bool,
+                    force_fifo: bool,
+                    batch_free: usize| {
         let total_queued = cold_burst + warm_queued;
         let harness = TestHarness::new(per_rank_slots, 4096, 512, 256);
         let (mut worker, tx) = harness.worker(total_queued + per_rank_slots);
         let mut seq = 0u64;
 
-        // Seed 16 distinct 2-page warm session prefixes into GPU cache.
         let mut warm_prefixes = Vec::new();
         for s in 0..16u32 {
             let mut prefix = make_tokens(s, page_tokens * 2);
@@ -1173,7 +1862,6 @@ fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
             warm_prefixes.push(prefix);
         }
 
-        // Saturate all active slots with holders.
         let mut holders = Vec::new();
         let mut holder_batch = Vec::new();
         for h in 0..per_rank_slots {
@@ -1189,7 +1877,6 @@ fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
         let _ = worker.admit().unwrap();
         assert_eq!(worker.active_count(), per_rank_slots);
 
-        // Queue cold burst first, followed by returning warm continuations.
         let mut queued = Vec::with_capacity(total_queued);
         let mut queued_gens = Vec::with_capacity(total_queued);
         for c in 0..cold_burst {
@@ -1205,7 +1892,9 @@ fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
         for w in 0..warm_queued {
             let prefix = &warm_prefixes[w % warm_prefixes.len()];
             let mut cont = prefix.clone();
-            cont.extend(vec![(w % 4) as u32; 16]);
+            if !exact_warm {
+                cont.extend(vec![(w % 4) as u32; 16]);
+            }
             let (inc, gen_h) = harness.incoming_with_boundaries(cont, vec![prefix.len()], 1);
             queued.push(inc);
             queued_gens.push(gen_h);
@@ -1217,40 +1906,99 @@ fn bench_admission_churn_priority_and_host_coalesce_c64_to_c512_per_rank() {
         let start = std::time::Instant::now();
         let mut warm_ranks = Vec::with_capacity(warm_queued);
         let mut cold_ranks = Vec::with_capacity(cold_burst);
-        for rank in 0..total_queued {
-            let slot = rank % per_rank_slots;
-            worker.active[slot]
-                .as_ref()
-                .unwrap()
-                .incoming
-                .cancelled
-                .store(true, Ordering::Release);
-            let _ = worker.admit().unwrap();
-            let active = worker.active[slot].as_ref().expect("admitted");
-            let live = worker.scheduler.request(active.request).unwrap();
-            if live.reused_prompt_tokens() == (page_tokens * 2) as u64 {
-                warm_ranks.push(rank);
-            } else {
-                cold_ranks.push(rank);
+        let mut rank = 0usize;
+        while rank < total_queued {
+            let step = batch_free.min(total_queued - rank);
+            let mut freed_slots = Vec::with_capacity(step);
+            for offset in 0..step {
+                let slot = (rank + offset) % per_rank_slots;
+                worker.active[slot]
+                    .as_ref()
+                    .unwrap()
+                    .incoming
+                    .cancelled
+                    .store(true, Ordering::Release);
+                freed_slots.push(slot);
             }
+            if force_fifo {
+                worker.pending_admission_bypass_streak = PENDING_ADMISSION_FIFO_BYPASS_LIMIT;
+            }
+            let _ = worker.admit().unwrap();
+            for (offset, slot) in freed_slots.into_iter().enumerate() {
+                let active = worker.active[slot].as_ref().expect("admitted");
+                let live = worker.scheduler.request(active.request).unwrap();
+                if live.reused_prompt_tokens() == (page_tokens * 2) as u64 {
+                    warm_ranks.push(rank + offset);
+                } else {
+                    cold_ranks.push(rank + offset);
+                }
+            }
+            rank += step;
         }
         let elapsed_us = start.elapsed().as_secs_f64() * 1e6;
-        let fifo_warm_mean = cold_burst as f64 + (warm_queued.saturating_sub(1) as f64) / 2.0;
-        let prio_warm_mean = warm_ranks.iter().sum::<usize>() as f64 / warm_ranks.len() as f64;
-        let fifo_warm_max = total_queued - 1;
-        let prio_warm_max = *warm_ranks.last().unwrap();
         let avg_admit_us = elapsed_us / total_queued as f64;
-        eprintln!(
-            "FLARE_BENCH_CHURN label={label} slots={per_rank_slots} cold={cold_burst} warm={warm_queued} \
-             fifo_warm_mean={fifo_warm_mean:.2} prio_warm_mean={prio_warm_mean:.2} \
-             fifo_warm_max={fifo_warm_max} prio_warm_max={prio_warm_max} \
-             first_cold_rank={} avg_admit_us={avg_admit_us:.1}",
-            cold_ranks[0]
-        );
-        assert_eq!(cold_ranks[0], PENDING_ADMISSION_FIFO_BYPASS_LIMIT);
-        assert!(prio_warm_mean < fifo_warm_mean);
+        let warm_mean = warm_ranks.iter().sum::<usize>() as f64 / warm_ranks.len() as f64;
+        let warm_max = *warm_ranks.last().unwrap();
+        let first_cold = cold_ranks[0];
         drop(holders);
         drop(queued_gens);
+        (avg_admit_us, warm_mean, warm_max, first_cold)
+    };
+
+    // Measure side-by-side FIFO baseline vs prioritized admission across per-rank
+    // queue depths matching DP4-EP4 C256 (64/rank) through C2048 (512/rank).
+    for (label, per_rank_slots, cold_burst, warm_queued, exact_warm) in [
+        ("C256-r64", 64usize, 16usize, 48usize, false),
+        ("C512-r128", 128usize, 32usize, 96usize, false),
+        ("C1024-r256", 256usize, 48usize, 128usize, false),
+        ("C2048-r512", 512usize, 64usize, 192usize, false),
+        ("C512-r128-exact", 128usize, 32usize, 96usize, true),
+    ] {
+        let (fifo_us, fifo_warm_mean, fifo_warm_max, fifo_first_cold) =
+            run_tier(per_rank_slots, cold_burst, warm_queued, exact_warm, true, 1);
+        assert_eq!(
+            fifo_first_cold, 0,
+            "FIFO baseline must admit cold head first"
+        );
+        let (prio_us, prio_warm_mean, prio_warm_max, first_cold) = run_tier(
+            per_rank_slots,
+            cold_burst,
+            warm_queued,
+            exact_warm,
+            false,
+            1,
+        );
+        eprintln!(
+            "FLARE_BENCH_CHURN label={label} slots={per_rank_slots} cold={cold_burst} warm={warm_queued} \
+             batch_free=1 fifo_warm_mean={fifo_warm_mean:.2} prio_warm_mean={prio_warm_mean:.2} \
+             fifo_warm_max={fifo_warm_max} prio_warm_max={prio_warm_max} first_cold_rank={first_cold} \
+             fifo_admit_us={fifo_us:.2} prio_admit_us={prio_us:.2} ratio={:.2}x",
+            prio_us / fifo_us.max(0.01)
+        );
+        assert_eq!(first_cold, PENDING_ADMISSION_FIFO_BYPASS_LIMIT);
+        assert!(prio_warm_mean < fifo_warm_mean);
+    }
+
+    // Measure multi-slot wave drain (32 slots freed per `admit()` call).
+    for (label, per_rank_slots, cold_burst, warm_queued, batch_free) in [
+        ("C1024-r256-wave32", 256usize, 48usize, 128usize, 32usize),
+        ("C2048-r512-wave64", 512usize, 64usize, 192usize, 64usize),
+    ] {
+        let fifo_warm_mean = cold_burst as f64 + (warm_queued.saturating_sub(1) as f64) / 2.0;
+        let (prio_us, prio_warm_mean, prio_warm_max, first_cold) = run_tier(
+            per_rank_slots,
+            cold_burst,
+            warm_queued,
+            false,
+            false,
+            batch_free,
+        );
+        eprintln!(
+            "FLARE_BENCH_WAVE label={label} slots={per_rank_slots} cold={cold_burst} warm={warm_queued} \
+             batch_free={batch_free} fifo_warm_mean={fifo_warm_mean:.2} prio_warm_mean={prio_warm_mean:.2} \
+             prio_warm_max={prio_warm_max} first_cold_rank={first_cold} prio_admit_us={prio_us:.2}"
+        );
+        assert!(prio_warm_mean < fifo_warm_mean);
     }
 
     // Measure host-store miss coalescing across 32 concurrent cold arrivals

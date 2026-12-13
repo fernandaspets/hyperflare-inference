@@ -110,6 +110,7 @@ impl Fixture {
                 direct_pinned: cache.direct_pinned.clone(),
                 evicted_pages: cache.evicted_pages,
                 evicted_checkpoints: cache.evicted_checkpoints,
+                ready_generation: cache.ready_generation,
             },
             ids: self.ids,
             histories: self.histories.clone(),

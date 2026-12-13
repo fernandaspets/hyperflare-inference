@@ -2476,6 +2476,9 @@ struct PendingAdmissionPlan {
     /// reuse the key address while a cached plan remains in the map.
     owner: std::sync::Weak<Mutex<Option<Error>>>,
     plan: crate::scheduler::AdmissionPlan,
+    /// Value of `PrefixCheckpointCache::ready_generation()` when `plan.lookup`
+    /// was last built or refreshed (`0` forces a refresh on next use).
+    refreshed_generation: u64,
 }
 
 struct Worker<'a> {
@@ -2494,11 +2497,16 @@ struct Worker<'a> {
     pending: VecDeque<Incoming>,
     /// Consecutive times contested pending admission selected a cached or
     /// smaller-footprint request ahead of the oldest eligible FIFO request.
+    ///
+    /// Preempted `parked` readmissions always precede `pending` and neither
+    /// increment nor reset this counter, so the
+    /// [`PENDING_ADMISSION_FIFO_BYPASS_LIMIT`] starvation bound applies
+    /// strictly across `pending`-sourced admissions.
     pending_admission_bypass_streak: usize,
     /// Cached [`crate::scheduler::AdmissionPlan`] per queued [`Incoming`] (keyed
     /// by the unique allocation address of `incoming.failure` and guarded by a
-    /// `Weak` handle against pointer reuse) so contested admission scans refresh
-    /// GPU prefix residency in place without rebuilding `PrefixHistory`.
+    /// `Weak` handle against pointer reuse) so contested admission scans reuse
+    /// or refresh GPU prefix residency in place without rebuilding `PrefixHistory`.
     pending_admission_plans: HashMap<usize, PendingAdmissionPlan>,
     /// Preempted requests, readmitted before new ones.
     parked: VecDeque<(Incoming, Parked<'a>)>,
@@ -3328,30 +3336,81 @@ impl<'a> Worker<'a> {
         Arc::as_ptr(&incoming.failure) as usize
     }
 
+    fn remove_pending_admission_plan(&mut self, incoming: &Incoming) {
+        let _ = self
+            .pending_admission_plans
+            .remove(&Self::pending_plan_key(incoming));
+    }
+
+    fn reap_pending_admission_plans_to_queue(&mut self) {
+        if self.pending.is_empty() {
+            self.pending_admission_plans.clear();
+            self.pending_admission_bypass_streak = 0;
+            return;
+        }
+        if self.pending_admission_plans.is_empty() {
+            return;
+        }
+        let live_keys: HashSet<usize> = self
+            .pending
+            .iter()
+            .map(Self::pending_plan_key)
+            .collect();
+        self.pending_admission_plans
+            .retain(|key, entry| entry.owner.strong_count() > 0 && live_keys.contains(key));
+    }
+
     fn insert_pending_admission_plan(
         &mut self,
         incoming: &Incoming,
         plan: crate::scheduler::AdmissionPlan,
+        refreshed_generation: u64,
     ) {
         self.pending_admission_plans.insert(
             Self::pending_plan_key(incoming),
             PendingAdmissionPlan {
                 owner: Arc::downgrade(&incoming.failure),
                 plan,
+                refreshed_generation,
             },
         );
     }
 
-    fn take_pending_admission_plan(
+    fn take_fresh_pending_admission_plan(
         &mut self,
         incoming_idx: usize,
-    ) -> Option<crate::scheduler::AdmissionPlan> {
+    ) -> Option<(crate::scheduler::AdmissionPlan, u64)> {
         let incoming = &self.pending[incoming_idx];
         let key = Self::pending_plan_key(incoming);
         let expected_ptr = Arc::as_ptr(&incoming.failure);
-        let entry = self.pending_admission_plans.remove(&key)?;
-        (entry.owner.strong_count() > 0 && std::sync::Weak::as_ptr(&entry.owner) == expected_ptr)
-            .then_some(entry.plan)
+        let mut entry = self.pending_admission_plans.remove(&key)?;
+        if entry.owner.strong_count() == 0
+            || std::sync::Weak::as_ptr(&entry.owner) != expected_ptr
+        {
+            return None;
+        }
+        let ready_gen = self.scheduler.cache().ready_generation();
+        if entry.refreshed_generation != ready_gen {
+            self.scheduler
+                .refresh_admission_plan_in_place(&mut entry.plan)
+                .ok()?;
+            entry.refreshed_generation = ready_gen;
+        } else {
+            #[cfg(all(test, debug_assertions))]
+            {
+                let live = self
+                    .scheduler
+                    .cache()
+                    .lookup(entry.plan.history())
+                    .expect("cached pending plan history matches scheduler cache");
+                debug_assert_eq!(
+                    (entry.plan.resident_tokens(), entry.plan.has_prefix_hit()),
+                    (live.consumed_tokens, live.checkpoint.is_some()),
+                    "pending_admission_plans ready_generation skipped refresh on stale cache state"
+                );
+            }
+        }
+        Some((entry.plan, entry.refreshed_generation))
     }
 
     /// Selects the next eligible request from `self.pending`, taking an O(1)
@@ -3363,11 +3422,16 @@ impl<'a> Worker<'a> {
     /// cold uncached arrivals (breaking ties by smaller uncached KV page demand,
     /// then arrival order) so warm multi-turn sessions avoid stalling behind
     /// cold arrival bursts and protect resident checkpoints from eviction.
+    ///
+    /// Validation and unsupported-logprobs errors at `idx > first_eligible` are
+    /// skipped during priority scans so later invalid requests never jump ahead
+    /// of older eligible admissions; they surface in arrival order once they
+    /// become `first_eligible` or on a forced FIFO turn.
     fn select_pending_admission(
         &mut self,
         resources: (crate::cache::Fence, usize, usize, usize),
         now: std::time::Instant,
-    ) -> Option<(usize, bool, Option<crate::scheduler::AdmissionPlan>)> {
+    ) -> Option<(usize, bool, Option<(crate::scheduler::AdmissionPlan, u64)>)> {
         let mut first_eligible: Option<usize> = None;
         let mut first_cancelled: Option<usize> = None;
         let mut eligible_count = 0usize;
@@ -3424,32 +3488,23 @@ impl<'a> Worker<'a> {
                 < self.pending[first_eligible].prompt_score_end
                 || self.pending[first_eligible].pool_plan.is_some();
             let plan = if skip_cache {
-                let _ = self.take_pending_admission_plan(first_eligible);
+                let _ = self
+                    .pending_admission_plans
+                    .remove(&Self::pending_plan_key(&self.pending[first_eligible]));
                 None
             } else {
-                self.take_pending_admission_plan(first_eligible)
-                    .and_then(|mut plan| {
-                        self.scheduler
-                            .refresh_admission_plan_in_place(&mut plan)
-                            .ok()
-                            .map(|()| plan)
-                    })
+                self.take_fresh_pending_admission_plan(first_eligible)
             };
             return Some((first_eligible, false, plan));
         }
 
         if self.pending_admission_plans.len() > self.pending.len() {
-            let live_keys: HashSet<usize> = self
-                .pending
-                .iter()
-                .map(Self::pending_plan_key)
-                .collect();
-            self.pending_admission_plans
-                .retain(|key, entry| entry.owner.strong_count() > 0 && live_keys.contains(key));
+            self.reap_pending_admission_plans_to_queue();
         }
 
         let speculative = !self.config.speculative_widths.is_empty();
         let page_tokens = self.config.contract.cache.page_tokens.max(1) as u64;
+        let ready_gen = self.scheduler.cache().ready_generation();
         let mut best: Option<(usize, (u8, u64, usize))> = None;
         let mut scanned = 0usize;
 
@@ -3466,7 +3521,14 @@ impl<'a> Worker<'a> {
                 let _ = self
                     .pending_admission_plans
                     .remove(&Self::pending_plan_key(incoming));
-                return Some((idx, false, None));
+                if idx == first_eligible {
+                    return Some((idx, false, None));
+                }
+                scanned += 1;
+                if scanned >= PENDING_ADMISSION_SCAN_WINDOW {
+                    break;
+                }
+                continue;
             }
             let prompt_tokens = incoming.prompt.tokens.len() as u64;
             let (resident_tokens, has_prefix_hit) = if incoming.prompt_scored
@@ -3483,15 +3545,38 @@ impl<'a> Worker<'a> {
                     entry.owner.strong_count() > 0
                         && std::sync::Weak::as_ptr(&entry.owner) == expected_ptr
                 }) {
-                    if self
+                    if entry.refreshed_generation == ready_gen {
+                        #[cfg(all(test, debug_assertions))]
+                        {
+                            let live = self
+                                .scheduler
+                                .cache()
+                                .lookup(entry.plan.history())
+                                .expect("cached pending plan history matches scheduler cache");
+                            debug_assert_eq!(
+                                (entry.plan.resident_tokens(), entry.plan.has_prefix_hit()),
+                                (live.consumed_tokens, live.checkpoint.is_some()),
+                                "pending_admission_plans ready_generation skipped refresh on stale cache state"
+                            );
+                        }
+                        (entry.plan.resident_tokens(), entry.plan.has_prefix_hit())
+                    } else if self
                         .scheduler
                         .refresh_admission_plan_in_place(&mut entry.plan)
                         .is_ok()
                     {
+                        entry.refreshed_generation = ready_gen;
                         (entry.plan.resident_tokens(), entry.plan.has_prefix_hit())
                     } else {
                         let _ = self.pending_admission_plans.remove(&key);
-                        return Some((idx, false, None));
+                        if idx == first_eligible {
+                            return Some((idx, false, None));
+                        }
+                        scanned += 1;
+                        if scanned >= PENDING_ADMISSION_SCAN_WINDOW {
+                            break;
+                        }
+                        continue;
                     }
                 } else {
                     let spec = incoming.spec(speculative);
@@ -3502,13 +3587,26 @@ impl<'a> Worker<'a> {
                         Ok(plan) => {
                             let info = (plan.resident_tokens(), plan.has_prefix_hit());
                             let owner = Arc::downgrade(&incoming.failure);
-                            self.pending_admission_plans
-                                .insert(key, PendingAdmissionPlan { owner, plan });
+                            self.pending_admission_plans.insert(
+                                key,
+                                PendingAdmissionPlan {
+                                    owner,
+                                    plan,
+                                    refreshed_generation: ready_gen,
+                                },
+                            );
                             info
                         }
                         Err(_) => {
-                            // Surface admission validation/capacity errors immediately.
-                            return Some((idx, false, None));
+                            if idx == first_eligible {
+                                // Oldest eligible entry fails in FIFO order.
+                                return Some((idx, false, None));
+                            }
+                            scanned += 1;
+                            if scanned >= PENDING_ADMISSION_SCAN_WINDOW {
+                                break;
+                            }
+                            continue;
                         }
                     }
                 }
@@ -3534,6 +3632,11 @@ impl<'a> Worker<'a> {
             let rank = (tier, footprint_key, idx);
             if best.is_none_or(|(_, best_rank)| rank < best_rank) {
                 best = Some((idx, rank));
+                if tier == 0 && footprint_key == 0 {
+                    // An exact cached prefix hit at the earliest eligible index
+                    // achieves the global minimum rank `(0, 0, idx)`.
+                    break;
+                }
             }
             scanned += 1;
             if scanned >= PENDING_ADMISSION_SCAN_WINDOW {
@@ -3547,10 +3650,12 @@ impl<'a> Worker<'a> {
             < self.pending[chosen].prompt_score_end
             || self.pending[chosen].pool_plan.is_some();
         let plan = if skip_cache {
-            let _ = self.take_pending_admission_plan(chosen);
+            let _ = self
+                .pending_admission_plans
+                .remove(&Self::pending_plan_key(&self.pending[chosen]));
             None
         } else {
-            self.take_pending_admission_plan(chosen)
+            self.take_fresh_pending_admission_plan(chosen)
         };
         Some((chosen, bypassed, plan))
     }
@@ -3677,9 +3782,9 @@ impl<'a> Worker<'a> {
             };
             if incoming.awaits_pool(std::time::Instant::now()) {
                 if parked.is_none()
-                    && let Some(plan) = cached_plan
+                    && let Some((plan, plan_gen)) = cached_plan
                 {
-                    self.insert_pending_admission_plan(&incoming, plan);
+                    self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                 }
                 match parked {
                     Some(parked) => self.parked.insert(position, (incoming, parked)),
@@ -3711,7 +3816,7 @@ impl<'a> Worker<'a> {
                 let (queued_plan, effective_plan_refreshed) = if incoming.pool_plan.is_some() {
                     (incoming.pool_plan.as_ref(), plan_refreshed)
                 } else {
-                    (cached_plan.as_ref(), cached_plan.is_some())
+                    (None, cached_plan.is_some())
                 };
                 admit_with_host_store(
                     &mut self.scheduler,
@@ -3723,6 +3828,7 @@ impl<'a> Worker<'a> {
                         core_parameters: &incoming.prompt.core_parameters,
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan,
+                        owned_plan: &mut cached_plan,
                         plan_refreshed: effective_plan_refreshed,
                         accounting: checkpoint_accounting,
                         coalesce: fresh_prompt.then_some((
@@ -3737,15 +3843,27 @@ impl<'a> Worker<'a> {
                     &mut incoming.restore_wait,
                 )
             } else {
+                let current_ready_gen = self.scheduler.cache().ready_generation();
                 let planned = match cached_plan.take() {
-                    Some(plan) if !spec.prompt_logprobs => Ok(plan),
-                    _ => self.scheduler.plan_admission_with_core_parameters(
-                        &spec,
-                        &incoming.prompt.core_parameters,
-                    ),
+                    Some((mut plan, plan_gen)) if !spec.prompt_logprobs => {
+                        if plan_gen != current_ready_gen {
+                            self.scheduler
+                                .refresh_admission_plan_in_place(&mut plan)
+                                .map(|()| (plan, current_ready_gen))
+                        } else {
+                            Ok((plan, plan_gen))
+                        }
+                    }
+                    _ => self
+                        .scheduler
+                        .plan_admission_with_core_parameters(
+                            &spec,
+                            &incoming.prompt.core_parameters,
+                        )
+                        .map(|plan| (plan, current_ready_gen)),
                 };
                 match planned {
-                    Ok(plan) => {
+                    Ok((plan, plan_gen)) => {
                         if fresh_prompt
                             && let Some((leader, target_tokens)) = prefix_coalesce::find_leader(
                                 &self.active,
@@ -3757,7 +3875,7 @@ impl<'a> Worker<'a> {
                             )
                         {
                             if parked.is_none() && !spec.prompt_logprobs {
-                                self.insert_pending_admission_plan(&incoming, plan);
+                                self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                             }
                             incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
                                 leader,
@@ -3790,9 +3908,9 @@ impl<'a> Worker<'a> {
                 }
                 Ok(HostAdmission::DeferredStoreInbound) => {
                     if parked.is_none()
-                        && let Some(plan) = cached_plan
+                        && let Some((plan, plan_gen)) = cached_plan
                     {
-                        self.insert_pending_admission_plan(&incoming, plan);
+                        self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                     }
                     incoming.blocked = Some(AdmissionBlock::StoreInbound);
                     match parked {
@@ -3806,9 +3924,9 @@ impl<'a> Worker<'a> {
                     target_tokens,
                 }) => {
                     if parked.is_none()
-                        && let Some(plan) = cached_plan
+                        && let Some((plan, plan_gen)) = cached_plan
                     {
-                        self.insert_pending_admission_plan(&incoming, plan);
+                        self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                     }
                     incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
                         leader,
@@ -3823,9 +3941,13 @@ impl<'a> Worker<'a> {
                 // Pages are short: wait for running requests to finish or yield theirs.
                 Err(Error::Admission(AdmissionError::Capacity(_))) => {
                     if parked.is_none()
-                        && let Some(plan) = cached_plan
+                        && let Some((plan, plan_gen)) = cached_plan
                     {
-                        self.insert_pending_admission_plan(&incoming, plan);
+                        // Preserve the exact `ready_generation` at which `plan.lookup`
+                        // was computed: if `ensure_resources` evicted checkpoints
+                        // before returning `Capacity`, `cache.ready_generation()` has
+                        // already advanced past `plan_gen`, forcing a refresh next scan.
+                        self.insert_pending_admission_plan(&incoming, plan, plan_gen);
                     }
                     incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                     match parked {
@@ -4306,12 +4428,17 @@ impl<'a> Worker<'a> {
             let old = std::mem::take(&mut self.pending);
             for incoming in old {
                 if NarrowCancelMasks::has_word_bit(&cancels.pending, idx) {
+                    self.remove_pending_admission_plan(&incoming);
                     incoming.record_cancelled();
                     cancelled_any = true;
                 } else {
                     self.pending.push_back(incoming);
                 }
                 idx += 1;
+            }
+            if self.pending.is_empty() {
+                self.pending_admission_plans.clear();
+                self.pending_admission_bypass_streak = 0;
             }
         }
         Ok(cancelled_any)
@@ -4334,6 +4461,7 @@ impl<'a> Worker<'a> {
         }
         self.parked.retain(|(incoming, _)| !incoming.shadow_replica);
         self.pending.retain(|incoming| !incoming.shadow_replica);
+        self.reap_pending_admission_plans_to_queue();
         for (incoming, _) in &mut self.parked {
             incoming.blocked = None;
         }
@@ -4567,6 +4695,7 @@ impl<'a> Worker<'a> {
                 let Some(mut incoming) = self.pending.pop_front() else {
                     break;
                 };
+                self.remove_pending_admission_plan(&incoming);
                 if let Some(AdmissionBlock::InFlightPrefix {
                     leader,
                     target_tokens,
@@ -4593,6 +4722,7 @@ impl<'a> Worker<'a> {
                         if self.active_count() == 0
                             && let Some(inc) = self.pending.pop_front()
                         {
+                            self.remove_pending_admission_plan(&inc);
                             inc.reject_admission(Error::admission(
                                 AdmissionError::Capacity,
                                 "request exceeds per-rank KV cache capacity when fleet is idle",
@@ -7674,6 +7804,7 @@ struct HostAdmissionProbe<'w, 'a> {
     core_parameters: &'a crate::model::CoreParameters,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
+    owned_plan: &'a mut Option<(crate::scheduler::AdmissionPlan, u64)>,
     plan_refreshed: bool,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     coalesce: Option<(&'a [Option<Active<'w>>], usize, &'a Prompt)>,
@@ -7681,6 +7812,12 @@ struct HostAdmissionProbe<'w, 'a> {
 
 /// Plan the admission, look the history up in the host store above the GPU
 /// checkpoint, and start a restore when the transfer beats recomputation.
+///
+/// Deferring behind an active in-flight prefix leader (`DeferredInFlightPrefix`)
+/// returns before recording host-lookup metrics or `store.reused(key)`, matching
+/// `DeferredStoreInbound` and non-store prefix coalescing so lookup metrics and
+/// reuse notifications fire once per admitted request (including when a deferred
+/// follower later admits on a full GPU prefix hit).
 fn admit_with_host_store(
     scheduler: &mut RequestScheduler,
     store: &mut dyn flare_selene::HostStore,
@@ -7697,19 +7834,33 @@ fn admit_with_host_store(
         core_parameters,
         pool_lookup,
         queued_plan,
+        owned_plan,
         plan_refreshed,
         accounting,
         coalesce,
     } = probe;
-    let plan = match (queued_plan, plan_refreshed) {
-        (Some(plan), true) => plan.clone(),
-        (Some(plan), false) => {
+    let current_ready_gen = scheduler.cache().ready_generation();
+    let (plan, plan_gen) = if let Some(plan) = queued_plan {
+        if plan_refreshed {
+            (plan.clone(), current_ready_gen)
+        } else {
             let mut plan = plan.clone();
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
-            plan
+            (plan, current_ready_gen)
         }
-        (None, _) => scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
+    } else if let Some((mut plan, mut plan_gen)) = owned_plan.take() {
+        if !plan_refreshed || plan_gen != current_ready_gen {
+            scheduler.refresh_admission_plan_in_place(&mut plan)?;
+            plan_gen = current_ready_gen;
+        }
+        (plan, plan_gen)
+    } else {
+        (
+            scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
+            current_ready_gen,
+        )
     };
+    let return_owned_plan = queued_plan.is_none();
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
         .flatten();
@@ -7804,6 +7955,9 @@ fn admit_with_host_store(
                     None,
                 )
             {
+                if return_owned_plan {
+                    *owned_plan = Some((plan, plan_gen));
+                }
                 return Ok(HostAdmission::DeferredInFlightPrefix {
                     leader,
                     target_tokens,
@@ -7819,6 +7973,9 @@ fn admit_with_host_store(
             if store.inbound_in_flight() > 0
                 && restore_wait.defer(transfer_seconds, prefill_saved_seconds)
             {
+                if return_owned_plan {
+                    *owned_plan = Some((plan, plan_gen));
+                }
                 return Ok(HostAdmission::DeferredStoreInbound);
             }
             if let Some((active, page_tokens, prompt)) = coalesce
@@ -7831,6 +7988,9 @@ fn admit_with_host_store(
                     None,
                 )
             {
+                if return_owned_plan {
+                    *owned_plan = Some((plan, plan_gen));
+                }
                 return Ok(HostAdmission::DeferredInFlightPrefix {
                     leader,
                     target_tokens,

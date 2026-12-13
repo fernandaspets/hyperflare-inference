@@ -407,6 +407,12 @@ pub struct PrefixCheckpointCache {
     /// without configuration knobs.
     evicted_pages: u64,
     evicted_checkpoints: u64,
+    /// Monotonic generation bumped on every ready checkpoint publication,
+    /// eviction, or compaction (`index_ready_bucket` / `unindex_ready_bucket`).
+    /// Starts at `1` and skips `0` so `0` can serve as an unrefreshed sentinel;
+    /// two `lookup(&history)` calls seeing the same `ready_generation` observe
+    /// the exact same ready prefix tree.
+    ready_generation: u64,
 }
 
 impl PrefixCheckpointCache {
@@ -450,6 +456,7 @@ impl PrefixCheckpointCache {
             direct_pinned: HashSet::new(),
             evicted_pages: 0,
             evicted_checkpoints: 0,
+            ready_generation: 1,
         })
     }
 
@@ -476,7 +483,14 @@ impl PrefixCheckpointCache {
         self.tail_pages -= node.tail_pages.len();
     }
 
+    #[inline]
+    fn bump_ready_generation(&mut self) {
+        let next = self.ready_generation.wrapping_add(1);
+        self.ready_generation = if next == 0 { 1 } else { next };
+    }
+
     fn index_ready_bucket(&mut self, bucket_key: PrefixKey, offset: u8) {
+        self.bump_ready_generation();
         match self.ready_by_bucket.entry(bucket_key) {
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
                 occupied.get_mut().insert(offset);
@@ -492,6 +506,7 @@ impl PrefixCheckpointCache {
     }
 
     fn unindex_ready_bucket(&mut self, bucket_key: PrefixKey, offset: u8) {
+        self.bump_ready_generation();
         let emptied = self
             .ready_by_bucket
             .get_mut(&bucket_key)
@@ -528,6 +543,13 @@ impl PrefixCheckpointCache {
 
     pub fn completed(&self) -> Fence {
         self.completed
+    }
+
+    /// Monotonic generation bumped whenever a ready checkpoint is published,
+    /// evicted, or compacted. Guaranteed nonzero (`0` is reserved as a stale
+    /// sentinel for callers caching lookup results).
+    pub fn ready_generation(&self) -> u64 {
+        self.ready_generation
     }
 
     pub fn checkpoint(&self, id: CheckpointId) -> Result<&Checkpoint> {
