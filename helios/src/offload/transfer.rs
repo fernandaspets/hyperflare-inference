@@ -31,7 +31,8 @@
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
     sync::{
         Arc,
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
@@ -39,6 +40,57 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Zero-`unsafe` SplitMix64 hasher for internal transfer bookkeeping
+/// (`(JobId, u32)` in-flight table and overflow repeat checks; never externally
+/// controlled keys).
+#[derive(Default)]
+struct FastTransferHasher(u64);
+
+impl FastTransferHasher {
+    #[inline]
+    fn fold(&mut self, word: u64) {
+        self.0 = mix64(self.0 ^ word.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    }
+}
+
+impl Hasher for FastTransferHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.fold(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.fold(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.fold(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.fold(i as u64);
+    }
+}
+
+type FastTransferSet<K> = HashSet<K, BuildHasherDefault<FastTransferHasher>>;
 
 use flare_selene::{
     CLOSE_TIMEOUT, CacheGeometry, Direction, Error, Job, JobId, Layout, PageCopier, QUEUE_DEPTH,
@@ -183,6 +235,12 @@ pub(crate) fn expand_with_limit_and_resolver(
         ));
     }
     reject_repeats(job)?;
+    let min_descriptors = job
+        .pages
+        .len()
+        .saturating_mul(geometry.planes.len())
+        .saturating_add(job.row.as_ref().map_or(0, |(_, slots)| slots.len().max(1)));
+    descriptors.reserve(min_descriptors);
     for (page, slab) in &job.pages {
         let id = u64::from(page.0);
         if id >= geometry.page_capacity {
@@ -258,29 +316,123 @@ pub(crate) fn expand_with_limit_and_resolver(
 
 /// A page id or a slab address named twice would place two copies of one
 /// range in a batch whose entries execute in no defined order.
+///
+/// Uses an inline scan for `<= 8` items, a zero-allocation stack open-addressed
+/// table (`256` slots + 256-bit occupancy mask, handling all integer values
+/// including `0` and `MAX` with zero sentinel collisions) for `<= 128` items
+/// (covering every valid `WINDOW_PAGES == 64` job), and a SplitMix64 `HashSet`
+/// fallback beyond `128`, preserving exact first-duplicate error order.
 fn reject_repeats(job: &Job) -> Result<()> {
-    for (index, (page, _)) in job.pages.iter().enumerate() {
-        if job.pages[..index]
-            .iter()
-            .any(|(earlier, _)| earlier == page)
-        {
-            return Err(invalid(format!(
-                "transfer job {} window {} names page id {} twice",
-                job.id.0, job.window, page.0
-            )));
+    const STACK_TABLE_CAP: usize = 256;
+    const STACK_TABLE_MASK: usize = STACK_TABLE_CAP - 1;
+    const STACK_MAX_ITEMS: usize = 128;
+
+    let page_count = job.pages.len();
+    if page_count <= 8 {
+        for (index, (page, _)) in job.pages.iter().enumerate() {
+            if job.pages[..index]
+                .iter()
+                .any(|(earlier, _)| earlier == page)
+            {
+                return Err(invalid(format!(
+                    "transfer job {} window {} names page id {} twice",
+                    job.id.0, job.window, page.0
+                )));
+            }
+        }
+    } else if page_count <= STACK_MAX_ITEMS {
+        let mut keys = [0u32; STACK_TABLE_CAP];
+        let mut occupied = [0u64; STACK_TABLE_CAP / 64];
+        for &(page, _) in &job.pages {
+            let id = page.0;
+            let mut idx = (mix64(u64::from(id)) as usize) & STACK_TABLE_MASK;
+            loop {
+                let word = &mut occupied[idx >> 6];
+                let bit = 1u64 << (idx & 63);
+                if (*word & bit) == 0 {
+                    *word |= bit;
+                    keys[idx] = id;
+                    break;
+                }
+                if keys[idx] == id {
+                    return Err(invalid(format!(
+                        "transfer job {} window {} names page id {} twice",
+                        job.id.0, job.window, id
+                    )));
+                }
+                idx = (idx + 1) & STACK_TABLE_MASK;
+            }
+        }
+    } else {
+        let mut seen =
+            FastTransferSet::with_capacity_and_hasher(page_count, BuildHasherDefault::default());
+        for &(page, _) in &job.pages {
+            if !seen.insert(page.0) {
+                return Err(invalid(format!(
+                    "transfer job {} window {} names page id {} twice",
+                    job.id.0, job.window, page.0
+                )));
+            }
         }
     }
-    let slots = job
-        .pages
-        .iter()
-        .map(|(_, slot)| slot)
-        .chain(job.row.iter().flat_map(|(_, slots)| slots));
-    for (index, slot) in slots.clone().enumerate() {
-        if slots.clone().take(index).any(|earlier| earlier == slot) {
-            return Err(invalid(format!(
-                "transfer job {} window {} names slot {slot:#x} twice",
-                job.id.0, job.window
-            )));
+
+    let row_slots: &[usize] = job
+        .row
+        .as_ref()
+        .map_or(&[], |(_, slots)| slots.as_slice());
+    let total_slots = page_count.saturating_add(row_slots.len());
+    if total_slots <= 8 {
+        let slots = job.pages.iter().map(|(_, slot)| slot).chain(row_slots);
+        for (index, slot) in slots.clone().enumerate() {
+            if slots.clone().take(index).any(|earlier| earlier == slot) {
+                return Err(invalid(format!(
+                    "transfer job {} window {} names slot {slot:#x} twice",
+                    job.id.0, job.window
+                )));
+            }
+        }
+    } else if total_slots <= STACK_MAX_ITEMS {
+        let mut keys = [0usize; STACK_TABLE_CAP];
+        let mut occupied = [0u64; STACK_TABLE_CAP / 64];
+        let slots = job
+            .pages
+            .iter()
+            .map(|&(_, slot)| slot)
+            .chain(row_slots.iter().copied());
+        for slot in slots {
+            let mut idx = (mix64(slot as u64) as usize) & STACK_TABLE_MASK;
+            loop {
+                let word = &mut occupied[idx >> 6];
+                let bit = 1u64 << (idx & 63);
+                if (*word & bit) == 0 {
+                    *word |= bit;
+                    keys[idx] = slot;
+                    break;
+                }
+                if keys[idx] == slot {
+                    return Err(invalid(format!(
+                        "transfer job {} window {} names slot {slot:#x} twice",
+                        job.id.0, job.window
+                    )));
+                }
+                idx = (idx + 1) & STACK_TABLE_MASK;
+            }
+        }
+    } else {
+        let mut seen =
+            FastTransferSet::with_capacity_and_hasher(total_slots, BuildHasherDefault::default());
+        for slot in job
+            .pages
+            .iter()
+            .map(|&(_, slot)| slot)
+            .chain(row_slots.iter().copied())
+        {
+            if !seen.insert(slot) {
+                return Err(invalid(format!(
+                    "transfer job {} window {} names slot {slot:#x} twice",
+                    job.id.0, job.window
+                )));
+            }
         }
     }
     Ok(())
@@ -3193,6 +3345,201 @@ mod tests {
                     .is_err()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn reject_repeats_and_expand_match_legacy_oracle_across_sizes_sentinels_and_duplicate_orders() {
+        fn legacy_reject_repeats(job: &Job) -> Result<()> {
+            for (index, (page, _)) in job.pages.iter().enumerate() {
+                if job.pages[..index]
+                    .iter()
+                    .any(|(earlier, _)| earlier == page)
+                {
+                    return Err(invalid(format!(
+                        "transfer job {} window {} names page id {} twice",
+                        job.id.0, job.window, page.0
+                    )));
+                }
+            }
+            let slots = job
+                .pages
+                .iter()
+                .map(|(_, slot)| slot)
+                .chain(job.row.iter().flat_map(|(_, slots)| slots));
+            for (index, slot) in slots.clone().enumerate() {
+                if slots.clone().take(index).any(|earlier| earlier == slot) {
+                    return Err(invalid(format!(
+                        "transfer job {} window {} names slot {slot:#x} twice",
+                        job.id.0, job.window
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        let assert_same = |job: &Job, ctx: &str| {
+            let got = reject_repeats(job).map_err(|e| e.to_string());
+            let want = legacy_reject_repeats(job).map_err(|e| e.to_string());
+            assert_eq!(got, want, "{ctx}");
+        };
+
+        let mk_job = |pages: Vec<(PageId, usize)>, row: Option<(StateSlotId, Vec<usize>)>| Job {
+            target_rank: None,
+            codec: None,
+            replication: Default::default(),
+            id: JobId(77),
+            window: 3,
+            direction: Direction::Out,
+            pages,
+            row,
+        };
+
+        // 1. Boundary sizes crossing inline (<=8), stack table (9..=128), and heap fallback (>128),
+        //    plus sentinel values `0`, `u32::MAX`, and `usize::MAX`.
+        for &n in &[0usize, 1, 2, 7, 8, 9, 16, 64, 127, 128, 129, 160] {
+            let pages: Vec<_> = (0..n)
+                .map(|i| {
+                    let pid = if i == 0 {
+                        0
+                    } else if i == n - 1 && n >= 2 {
+                        u32::MAX
+                    } else {
+                        i as u32
+                    };
+                    let slot = if i == 0 {
+                        0usize
+                    } else if i == n - 1 && n >= 2 {
+                        usize::MAX
+                    } else {
+                        0x1000 + i * 0x100
+                    };
+                    (PageId(pid), slot)
+                })
+                .collect();
+            assert_same(&mk_job(pages.clone(), None), &format!("unique n={n}"));
+
+            if n >= 2 {
+                // Duplicate page id 0 and u32::MAX, plus earlier vs later duplicate order.
+                let mut dup_zero = pages.clone();
+                dup_zero[n - 1].0 = PageId(0);
+                assert_same(&mk_job(dup_zero, None), &format!("dup page 0 n={n}"));
+
+                let mut dup_max = pages.clone();
+                dup_max[0].0 = PageId(u32::MAX);
+                assert_same(&mk_job(dup_max, None), &format!("dup page MAX n={n}"));
+
+                // Duplicate slot 0 and usize::MAX.
+                let mut dup_s0 = pages.clone();
+                dup_s0[n - 1].1 = 0;
+                assert_same(&mk_job(dup_s0, None), &format!("dup slot 0 n={n}"));
+
+                let mut dup_smax = pages.clone();
+                dup_smax[0].1 = usize::MAX;
+                assert_same(&mk_job(dup_smax, None), &format!("dup slot MAX n={n}"));
+
+                // Both a duplicate page and an earlier duplicate slot: page check runs first.
+                let mut both = pages.clone();
+                both[1].1 = both[0].1;
+                both[n - 1].0 = both[0].0;
+                assert_same(&mk_job(both, None), &format!("page beats slot n={n}"));
+
+                // Row slot collides with page slot and with another row slot (including crossing 128).
+                let row_collide_page = vec![0x9000_0000, pages[n / 2].1, 0x9000_1000];
+                assert_same(
+                    &mk_job(pages.clone(), Some((StateSlotId(1), row_collide_page))),
+                    &format!("row collides page n={n}"),
+                );
+                let row_collide_self = vec![0x9000_0000, 0x9000_1000, 0x9000_0000];
+                assert_same(
+                    &mk_job(pages.clone(), Some((StateSlotId(1), row_collide_self))),
+                    &format!("row collides row n={n}"),
+                );
+            }
+        }
+
+        // 2. Randomized fuzz across 256 trials with multiple duplicate candidates to pin
+        //    exact first-duplicate selection order.
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for trial in 0..256usize {
+            let n_pages = (next_u64() as usize) % 144;
+            let n_row = (next_u64() as usize) % 16;
+            let page_domain = ((next_u64() as usize) % 180).max(4);
+            let slot_domain = ((next_u64() as usize) % 180).max(4);
+            let pages = (0..n_pages)
+                .map(|_| {
+                    let p = (next_u64() as usize % page_domain) as u32;
+                    let s = next_u64() as usize % slot_domain;
+                    (PageId(p), s)
+                })
+                .collect();
+            let row = if n_row == 0 {
+                None
+            } else {
+                Some((
+                    StateSlotId(1),
+                    (0..n_row)
+                        .map(|_| next_u64() as usize % slot_domain)
+                        .collect(),
+                ))
+            };
+            assert_same(&mk_job(pages, row), &format!("fuzz trial={trial}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for offload::transfer expand & reject_repeats scaling"]
+    fn bench_offload_transfer_expand_and_reject_repeats_scaling() {
+        use std::hint::black_box;
+
+        let geom = geometry(4096, &[("k", 4096), ("v", 4096)], 16 * 4096);
+        let layout = Layout::new(std::slice::from_ref(&geom)).unwrap();
+        let rank = &layout.ranks[0];
+
+        for &(n_pages, iters) in &[(16usize, 80_000usize), (32, 60_000), (64, 40_000)] {
+            let job = Job {
+                target_rank: None,
+                codec: None,
+                replication: Default::default(),
+                id: JobId(42),
+                window: 1,
+                direction: Direction::Out,
+                pages: (0..n_pages)
+                    .map(|i| (PageId(i as u32 + 1), 0x10_0000 + i * 0x4000))
+                    .collect(),
+                row: Some((StateSlotId(1), vec![0x8000_0000])),
+            };
+
+            let mut reused = Vec::with_capacity(n_pages * 2 + 4);
+            let mut chk = 0u64;
+            let t_warm = Instant::now();
+            for _ in 0..iters {
+                expand(&geom, rank, None, black_box(&job), &mut reused).unwrap();
+                chk = chk
+                    .wrapping_add(reused.len() as u64)
+                    .wrapping_add(reused.last().map_or(0, |d| d.destination));
+            }
+            let warm_ns = t_warm.elapsed().as_secs_f64() * 1e9 / iters as f64;
+
+            let mut fresh_chk = 0u64;
+            let t_fresh = Instant::now();
+            for _ in 0..(iters / 2) {
+                let mut fresh = Vec::new();
+                expand(&geom, rank, None, black_box(&job), &mut fresh).unwrap();
+                fresh_chk = fresh_chk
+                    .wrapping_add(fresh.len() as u64)
+                    .wrapping_add(fresh.last().map_or(0, |d| d.source));
+            }
+            let fresh_ns = t_fresh.elapsed().as_secs_f64() * 1e9 / (iters / 2) as f64;
+            println!(
+                "BENCH_OFFLOAD_TRANSFER_W{n_pages} expand_warm_ns={warm_ns:.1} expand_fresh_ns={fresh_ns:.1} chk=({chk},{fresh_chk})"
+            );
         }
     }
 }
