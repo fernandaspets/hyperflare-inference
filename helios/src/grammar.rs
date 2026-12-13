@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use llguidance::api::{GrammarWithLexer, ParserLimits, TopLevelGrammar};
+use llguidance::earley::ParserStats;
 use llguidance::toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
-use llguidance::{Matcher, ParserFactory, token_bytes_from_tokenizer_json};
+use llguidance::{Matcher, ParserFactory, TokenParser, token_bytes_from_tokenizer_json};
 use serde_json::Value;
 use tokenizers::Tokenizer;
 use twox_hash::XxHash3_64;
@@ -44,9 +45,17 @@ const MATCHER_BYTES_PER_ROW: usize = 256;
 const MATCHER_BYTES_PER_ITEM: usize = 64;
 const MATCHER_MAX_LEXER_OPS_CAP: usize = 32_768;
 
+/// Conservative per-AST-node metadata overhead layered on top of `RegexVec::num_bytes()`.
+const MATCHER_BYTES_PER_AST_NODE: usize = 32;
+
 /// JSON Schema keywords whose relative ordering affects `llguidance::json::schema`
 /// `compile_contents_map` applicator intersection order (and therefore derived object
 /// property emission order). Objects containing any of these keep their original key order.
+///
+/// Mirrors `in_place_applicator_kwds` in pinned `llguidance =1.9.1` (`src/json/schema.rs:663`,
+/// declared with exact `=1.9.1` pin in `helios/Cargo.toml`). Any upgrade of `llguidance` must
+/// re-audit `in_place_applicator_kwds` and update both this list and the pinned-version test
+/// `order_sensitive_schema_applicators_match_pinned_llguidance_version`.
 const ORDER_SENSITIVE_SCHEMA_APPLICATORS: &[&str] =
     &["const", "enum", "allOf", "anyOf", "oneOf", "$ref"];
 
@@ -343,13 +352,7 @@ impl Hash for GrammarCacheKey {
     }
 }
 
-/// Conservative resident heap-byte estimate for a compiled `llguidance` `Matcher`.
-fn estimate_matcher_bytes(matcher: &Matcher, key_len: usize) -> usize {
-    let base = std::mem::size_of::<Matcher>()
-        .saturating_add(key_len.saturating_mul(4).max(MATCHER_BASE_ESTIMATE_BYTES));
-    let Ok(stats) = matcher.last_step_stats() else {
-        return base;
-    };
+fn estimate_parser_stats_bytes(stats: &ParserStats) -> usize {
     let lexer_est = stats
         .lexer_ops
         .min(MATCHER_MAX_LEXER_OPS_CAP)
@@ -360,22 +363,54 @@ fn estimate_matcher_bytes(matcher: &Matcher, key_len: usize) -> usize {
         .max(stats.cached_rows)
         .saturating_mul(MATCHER_BYTES_PER_ROW);
     let item_est = stats.all_items.saturating_mul(MATCHER_BYTES_PER_ITEM);
-    base.saturating_add(lexer_est)
+    lexer_est
         .saturating_add(lexeme_est)
         .saturating_add(row_est)
         .saturating_add(item_est)
 }
 
-/// Conservative resident heap-byte estimate for a cached `RequestGrammar` template
-/// (initial vocabulary mask buffer plus compiled `Matcher` tables).
-fn estimate_request_grammar_bytes(request: &RequestGrammar, key_len: usize) -> usize {
+/// Resident heap-byte estimate for a freshly compiled `llguidance` `TokenParser` derived
+/// directly from its compiled lexer DFA (`RegexVec::num_bytes`), AST nodes, Earley row tables,
+/// and debug grammar buffer so never-stepped `TextGrammar` templates reflect real compiled
+/// footprint rather than empty `last_step_stats()`.
+fn estimate_token_parser_bytes(parser: &TokenParser, key_len: usize) -> usize {
+    let lexer = parser.parser.lexer_stats();
+    let lexer_dfa_bytes = lexer
+        .num_bytes
+        .saturating_add(lexer.num_ast_nodes.saturating_mul(MATCHER_BYTES_PER_AST_NODE));
+    let parser_table_bytes = estimate_parser_stats_bytes(parser.parser.stats());
+    let base = std::mem::size_of::<TokenParser>()
+        .saturating_add(parser.dbg_grammar.capacity())
+        .saturating_add(key_len.saturating_mul(2).max(MATCHER_BASE_ESTIMATE_BYTES));
+    base.saturating_add(lexer_dfa_bytes)
+        .saturating_add(parser_table_bytes)
+}
+
+/// Resident heap-byte estimate for a cached `RequestGrammar` template (initial vocabulary mask
+/// buffer, compiled `TokenParser` DFA/tables, plus post-`refresh_mask()` step allocation).
+fn estimate_request_grammar_bytes(
+    request: &RequestGrammar,
+    compiled_parser_bytes: usize,
+) -> usize {
     let mask_bytes = request
         .mask
         .capacity()
         .saturating_mul(std::mem::size_of::<i32>());
+    let step_bytes = request
+        .matcher
+        .last_step_stats()
+        .map_or(0, estimate_parser_stats_bytes);
     std::mem::size_of::<RequestGrammar>()
         .saturating_add(mask_bytes)
-        .saturating_add(estimate_matcher_bytes(&request.matcher, key_len))
+        .saturating_add(compiled_parser_bytes)
+        .saturating_add(step_bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InsertOutcome {
+    Inserted { evicted: u64 },
+    Updated,
+    SkippedOversize,
 }
 
 struct LruEntry<V> {
@@ -416,16 +451,17 @@ impl<V: Clone> BoundedGrammarLru<V> {
     }
 
     /// Insert `value` with estimated `value_bytes`, charging `key.bytes.len() + value_bytes`
-    /// against `max_bytes`. Returns the number of LRU victims evicted.
-    fn insert(&mut self, key: GrammarCacheKey, value: V, value_bytes: usize) -> u64 {
+    /// against `max_bytes`. Returns whether the entry was inserted (with LRU victim count),
+    /// refreshed in place, or skipped because it exceeded `max_bytes`.
+    fn insert(&mut self, key: GrammarCacheKey, value: V, value_bytes: usize) -> InsertOutcome {
         let entry_bytes = key.bytes.len().saturating_add(value_bytes);
         if entry_bytes > self.max_bytes {
-            return 0;
+            return InsertOutcome::SkippedOversize;
         }
         let now = self.tick();
         if let Some(existing) = self.entries.get_mut(&key) {
             existing.last_used = now;
-            return 0;
+            return InsertOutcome::Updated;
         }
         let mut evicted = 0u64;
         while !self.entries.is_empty()
@@ -454,7 +490,7 @@ impl<V: Clone> BoundedGrammarLru<V> {
                 last_used: now,
             },
         );
-        evicted
+        InsertOutcome::Inserted { evicted }
     }
 
     fn len(&self) -> usize {
@@ -470,6 +506,10 @@ enum FlightOutcome<V> {
 struct InFlightCompile<V> {
     outcome: Mutex<FlightOutcome<V>>,
     ready: Condvar,
+    #[cfg(test)]
+    waiters: AtomicUsize,
+    #[cfg(test)]
+    waiter_cv: Condvar,
 }
 
 impl<V: Clone> InFlightCompile<V> {
@@ -477,6 +517,10 @@ impl<V: Clone> InFlightCompile<V> {
         Self {
             outcome: Mutex::new(FlightOutcome::Pending),
             ready: Condvar::new(),
+            #[cfg(test)]
+            waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            waiter_cv: Condvar::new(),
         }
     }
 
@@ -485,9 +529,17 @@ impl<V: Clone> InFlightCompile<V> {
             .outcome
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(test)]
+        let mut counted = false;
         loop {
             match &*guard {
                 FlightOutcome::Pending => {
+                    #[cfg(test)]
+                    if !counted {
+                        self.waiters.fetch_add(1, Ordering::SeqCst);
+                        counted = true;
+                        self.waiter_cv.notify_all();
+                    }
                     guard = self
                         .ready
                         .wait(guard)
@@ -495,6 +547,20 @@ impl<V: Clone> InFlightCompile<V> {
                 }
                 FlightOutcome::Ready(val) => return val.clone(),
             }
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_for_parked_waiters(&self, expected: usize) {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while self.waiters.load(Ordering::SeqCst) < expected {
+            guard = self
+                .waiter_cv
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 
@@ -519,6 +585,7 @@ struct CachePoolCounters {
     misses: AtomicU64,
     coalesced: AtomicU64,
     evictions: AtomicU64,
+    skipped_oversize: AtomicU64,
     entries: AtomicUsize,
     resident_bytes: AtomicUsize,
 }
@@ -530,6 +597,7 @@ impl CachePoolCounters {
             misses: self.misses.load(Ordering::Relaxed),
             coalesced: self.coalesced.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
+            skipped_oversize: self.skipped_oversize.load(Ordering::Relaxed),
             entries: self.entries.load(Ordering::Relaxed),
             resident_bytes: self.resident_bytes.load(Ordering::Relaxed),
         }
@@ -586,6 +654,22 @@ impl<V: Clone> SingleFlightCache<V> {
         self.counters.snapshot()
     }
 
+    #[cfg(test)]
+    fn wait_for_parked_waiters(&self, key: &GrammarCacheKey, expected: usize) {
+        let flight = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .in_flight
+                .get(key)
+                .cloned()
+                .expect("expected active in-flight compile entry for key")
+        };
+        flight.wait_for_parked_waiters(expected);
+    }
+
     /// Look up `key` or coalesce concurrent misses for the same key into one `compile` call
     /// executed outside the cache mutex. Errors never enter the cache and wake followers to
     /// run `compile` independently so each caller observes its exact error.
@@ -595,6 +679,9 @@ impl<V: Clone> SingleFlightCache<V> {
     {
         let Some(key) = key else {
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .skipped_oversize
+                .fetch_add(1, Ordering::Relaxed);
             return compile().map(|(v, _)| v);
         };
 
@@ -633,9 +720,18 @@ impl<V: Clone> SingleFlightCache<V> {
                     {
                         state.in_flight.remove(&key);
                     }
-                    let evicted = state.lru.insert(key, value.clone(), value_bytes);
-                    if evicted > 0 {
-                        self.counters.evictions.fetch_add(evicted, Ordering::Relaxed);
+                    match state.lru.insert(key, value.clone(), value_bytes) {
+                        InsertOutcome::Inserted { evicted } => {
+                            if evicted > 0 {
+                                self.counters.evictions.fetch_add(evicted, Ordering::Relaxed);
+                            }
+                        }
+                        InsertOutcome::Updated => {}
+                        InsertOutcome::SkippedOversize => {
+                            self.counters
+                                .skipped_oversize
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     self.counters
                         .entries
@@ -671,6 +767,10 @@ pub struct GrammarCachePoolStats {
     pub misses: u64,
     pub coalesced: u64,
     pub evictions: u64,
+    /// Compiles bypassed from LRU storage because the key exceeded `MAX_CACHED_GRAMMAR_KEY_BYTES`
+    /// or `key + value` exceeded the pool's resident byte budget (concurrent waiters may still
+    /// coalesce on the leader's result without retaining it in the LRU).
+    pub skipped_oversize: u64,
     pub entries: usize,
     pub resident_bytes: usize,
 }
@@ -893,7 +993,12 @@ impl GrammarCompiler {
             }
         }
         let mut counter = ByteCounter(0);
-        let _ = serde_json::to_writer(&mut counter, schema);
+        serde_json::to_writer(&mut counter, schema).map_err(|error| {
+            Error::Admission(AdmissionError::Grammar(Failure::caused_by(
+                format!("failed to serialize JSON schema for size check: {error}"),
+                error,
+            )))
+        })?;
         if counter.0 > MAX_GRAMMAR_BYTES {
             return Err(Error::admission(
                 AdmissionError::Grammar,
@@ -1238,11 +1343,11 @@ impl GrammarCompiler {
         let key = GrammarCacheKey::from_json_schema(schema);
         let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
         let template = self.text_cache.get_or_compile(key, || {
-            let compiled = self.compile_text_grammar_uncached(
+            let (compiled, value_bytes) = self.compile_text_grammar_uncached_with_bytes(
                 TopLevelGrammar::from_json_schema(schema.clone()),
                 "strict tool JSON schema",
+                key_len,
             )?;
-            let value_bytes = estimate_matcher_bytes(&compiled.matcher, key_len);
             Ok((Arc::new(compiled.matcher), value_bytes))
         })?;
         let matcher = Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone());
@@ -1272,17 +1377,19 @@ impl GrammarCompiler {
         self.compile_text_grammar(grammar, "custom tool grammar")
     }
 
-    fn compile_text_grammar_uncached(
+    fn compile_text_grammar_uncached_with_bytes(
         &self,
         grammar: TopLevelGrammar,
         description: &'static str,
-    ) -> Result<TextGrammar> {
+        key_len: usize,
+    ) -> Result<(TextGrammar, usize)> {
         let parser = self.factory.create_parser(grammar).map_err(|e| {
             Error::admission(
                 AdmissionError::Grammar,
                 format!("invalid {description}: {e:#}"),
             )
         })?;
+        let value_bytes = estimate_token_parser_bytes(&parser, key_len);
         let mut matcher = Matcher::new(Ok(parser));
         let warnings = matcher.grammar_warnings();
         if !warnings.is_empty() || matcher.is_error() {
@@ -1294,10 +1401,23 @@ impl GrammarCompiler {
                 ),
             ));
         }
-        Ok(TextGrammar {
-            matcher,
-            description,
-        })
+        Ok((
+            TextGrammar {
+                matcher,
+                description,
+            },
+            value_bytes,
+        ))
+    }
+
+    #[cfg(any(test, feature = "server"))]
+    fn compile_text_grammar_uncached(
+        &self,
+        grammar: TopLevelGrammar,
+        description: &'static str,
+    ) -> Result<TextGrammar> {
+        self.compile_text_grammar_uncached_with_bytes(grammar, description, 0)
+            .map(|(compiled, _)| compiled)
     }
 
     /// Validate that `source` compiles as a bounded regex grammar without retaining a
@@ -1327,8 +1447,8 @@ impl GrammarCompiler {
         let key = GrammarCacheKey::from_grammar(&grammar);
         let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
         let template = self.text_cache.get_or_compile(key, || {
-            let compiled = self.compile_text_grammar_uncached(grammar, description)?;
-            let value_bytes = estimate_matcher_bytes(&compiled.matcher, key_len);
+            let (compiled, value_bytes) =
+                self.compile_text_grammar_uncached_with_bytes(grammar, description, key_len)?;
             Ok((Arc::new(compiled.matcher), value_bytes))
         })?;
         let matcher = Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone());
@@ -1338,13 +1458,18 @@ impl GrammarCompiler {
         })
     }
 
-    fn compile_uncached(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
+    fn compile_uncached_with_bytes(
+        &self,
+        grammar: TopLevelGrammar,
+        key_len: usize,
+    ) -> Result<(RequestGrammar, usize)> {
         let parser = self.factory.create_parser(grammar).map_err(|error| {
             Error::Admission(AdmissionError::Grammar(Failure::boxed(
                 format!("invalid grammar: {error:#}"),
                 error.into_boxed_dyn_error(),
             )))
         })?;
+        let compiled_parser_bytes = estimate_token_parser_bytes(&parser, key_len);
         let mut matcher = Matcher::new(Ok(parser));
         let warnings = matcher.grammar_warnings();
         if !warnings.is_empty() {
@@ -1367,16 +1492,24 @@ impl GrammarCompiler {
             error: None,
         };
         request.refresh_mask()?;
-        Ok(request)
+        let value_bytes = estimate_request_grammar_bytes(&request, compiled_parser_bytes);
+        Ok((request, value_bytes))
+    }
+
+    #[cfg(test)]
+    fn compile_uncached(&self, grammar: TopLevelGrammar) -> Result<RequestGrammar> {
+        self.compile_uncached_with_bytes(grammar, 0)
+            .map(|(request, _)| request)
     }
 
     fn compile_json_schema_direct(&self, schema: &Value) -> Result<RequestGrammar> {
         let key = GrammarCacheKey::from_json_schema(schema);
         let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
         let template = self.request_cache.get_or_compile(key, || {
-            let request =
-                self.compile_uncached(TopLevelGrammar::from_json_schema(schema.clone()))?;
-            let value_bytes = estimate_request_grammar_bytes(&request, key_len);
+            let (request, value_bytes) = self.compile_uncached_with_bytes(
+                TopLevelGrammar::from_json_schema(schema.clone()),
+                key_len,
+            )?;
             Ok((Arc::new(request), value_bytes))
         })?;
         Ok(Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone()))
@@ -1386,8 +1519,7 @@ impl GrammarCompiler {
         let key = GrammarCacheKey::from_grammar(&grammar);
         let key_len = key.as_ref().map_or(0, |k| k.bytes.len());
         let template = self.request_cache.get_or_compile(key, || {
-            let request = self.compile_uncached(grammar)?;
-            let value_bytes = estimate_request_grammar_bytes(&request, key_len);
+            let (request, value_bytes) = self.compile_uncached_with_bytes(grammar, key_len)?;
             Ok((Arc::new(request), value_bytes))
         })?;
         Ok(Arc::try_unwrap(template).unwrap_or_else(|arc| arc.deep_clone()))
@@ -3123,17 +3255,17 @@ pub(crate) mod tests {
         let k1 = mk_key("k1", 4);
         let k2 = mk_key("k2", 4);
         let k3 = mk_key("k3", 4);
-        assert_eq!(lru.insert(k1.clone(), 1usize, 0), 0);
-        assert_eq!(lru.insert(k2.clone(), 2usize, 0), 0);
+        assert_eq!(lru.insert(k1.clone(), 1usize, 0), InsertOutcome::Inserted { evicted: 0 });
+        assert_eq!(lru.insert(k2.clone(), 2usize, 0), InsertOutcome::Inserted { evicted: 0 });
         assert_eq!(lru.get(&k1), Some(1));
-        assert_eq!(lru.insert(k3.clone(), 3usize, 0), 1);
+        assert_eq!(lru.insert(k3.clone(), 3usize, 0), InsertOutcome::Inserted { evicted: 1 });
         assert_eq!(lru.get(&k1), Some(1), "MRU k1 must survive eviction");
         assert_eq!(lru.get(&k2), None, "LRU k2 must be evicted");
         assert_eq!(lru.get(&k3), Some(3));
 
         // Duplicate insert must not double-count resident_bytes.
         let before_bytes = lru.resident_bytes;
-        assert_eq!(lru.insert(k3.clone(), 3usize, 0), 0);
+        assert_eq!(lru.insert(k3.clone(), 3usize, 0), InsertOutcome::Updated);
         assert_eq!(lru.resident_bytes, before_bytes);
 
         // Resident byte-budget eviction (key + value bytes) + oversized entry skip.
@@ -3142,16 +3274,19 @@ pub(crate) mod tests {
         let b = mk_key("b", 2); // 4 B key + 40 B value = 44 B (total 88 <= 100)
         let c = mk_key("c", 2); // 4 B key + 40 B value = 44 B (must evict a -> 88 <= 100)
         let huge_val = mk_key("hv", 2); // 5 B key + 120 B value = 125 > 100 -> skipped cleanly
-        assert_eq!(tight.insert(a.clone(), 10usize, 40), 0);
-        assert_eq!(tight.insert(b.clone(), 20usize, 40), 0);
+        assert_eq!(tight.insert(a.clone(), 10usize, 40), InsertOutcome::Inserted { evicted: 0 });
+        assert_eq!(tight.insert(b.clone(), 20usize, 40), InsertOutcome::Inserted { evicted: 0 });
         assert_eq!(tight.resident_bytes, 88);
-        assert_eq!(tight.insert(c.clone(), 30usize, 40), 1);
+        assert_eq!(tight.insert(c.clone(), 30usize, 40), InsertOutcome::Inserted { evicted: 1 });
         assert!(tight.resident_bytes <= 100);
         assert_eq!(tight.get(&a), None);
         assert_eq!(tight.get(&b), Some(20));
         assert_eq!(tight.get(&c), Some(30));
         let bytes_before_huge = tight.resident_bytes;
-        assert_eq!(tight.insert(huge_val.clone(), 99usize, 120), 0);
+        assert_eq!(
+            tight.insert(huge_val.clone(), 99usize, 120),
+            InsertOutcome::SkippedOversize
+        );
         assert_eq!(tight.get(&huge_val), None);
         assert_eq!(tight.resident_bytes, bytes_before_huge);
 
@@ -3159,6 +3294,60 @@ pub(crate) mod tests {
         let huge_grammar =
             TopLevelGrammar::from_lark("a".repeat(MAX_CACHED_GRAMMAR_KEY_BYTES + 16));
         assert!(GrammarCacheKey::from_grammar(&huge_grammar).is_none());
+
+        // SingleFlightCache must explicitly count both oversize entries and oversize (None) keys.
+        let sf = Arc::new(SingleFlightCache::<Arc<u64>>::new(8, 64));
+        let oversize_key = mk_key("oversize", 4); // 13 B key + 100 B value = 113 > 64
+        let (ov_entered_tx, ov_entered_rx) = std::sync::mpsc::channel();
+        let (ov_release_tx, ov_release_rx) = std::sync::mpsc::channel();
+        let ov_leader = {
+            let sf = Arc::clone(&sf);
+            let key = oversize_key.clone();
+            std::thread::spawn(move || {
+                sf.get_or_compile(Some(key), || {
+                    ov_entered_tx.send(()).unwrap();
+                    ov_release_rx.recv().unwrap();
+                    Ok((Arc::new(500u64), 100))
+                })
+                .unwrap()
+            })
+        };
+        ov_entered_rx.recv().unwrap();
+        let ov_follower = {
+            let sf = Arc::clone(&sf);
+            let key = oversize_key.clone();
+            std::thread::spawn(move || {
+                sf.get_or_compile(Some(key), || Ok((Arc::new(501u64), 100)))
+                    .unwrap()
+            })
+        };
+        sf.wait_for_parked_waiters(&oversize_key, 1);
+        ov_release_tx.send(()).unwrap();
+        assert_eq!(*ov_leader.join().unwrap(), 500);
+        assert_eq!(*ov_follower.join().unwrap(), 500);
+        let snap1 = sf.snapshot();
+        assert_eq!(snap1.misses, 1);
+        assert_eq!(snap1.coalesced, 1);
+        assert_eq!(snap1.skipped_oversize, 1);
+        assert_eq!(snap1.entries, 0);
+        assert_eq!(snap1.resident_bytes, 0);
+
+        // Subsequent call misses again and increments `skipped_oversize` because entry was dropped.
+        assert_eq!(
+            *sf.get_or_compile(Some(oversize_key), || Ok((Arc::new(502u64), 100)))
+                .unwrap(),
+            502
+        );
+        // Oversized key (`None`) also increments `skipped_oversize`.
+        assert_eq!(
+            *sf.get_or_compile(None, || Ok((Arc::new(503u64), 8))).unwrap(),
+            503
+        );
+        let snap2 = sf.snapshot();
+        assert_eq!(snap2.misses, 3);
+        assert_eq!(snap2.skipped_oversize, 3);
+        assert_eq!(snap2.entries, 0);
+        assert_eq!(snap2.resident_bytes, 0);
     }
 
     #[test]
@@ -3210,8 +3399,9 @@ pub(crate) mod tests {
             }));
         }
         follower_started.wait();
-        // Give followers a brief moment to park on the flight condvar before releasing leader.
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        // Deterministically wait until all 7 followers have entered `InFlightCompile::wait`
+        // under `FlightOutcome::Pending` (zero sleep, zero runner-load flake).
+        cache.wait_for_parked_waiters(&key, 7);
         release_tx.send(()).unwrap();
 
         assert_eq!(*leader.join().unwrap(), 42);
@@ -3221,8 +3411,9 @@ pub(crate) mod tests {
         assert_eq!(compiles.load(Ordering::SeqCst), 1);
         let snap = cache.snapshot();
         assert_eq!(snap.misses, 1);
-        assert_eq!(snap.coalesced + snap.hits, 7);
-        assert!(snap.coalesced >= 1, "expected concurrent followers to coalesce");
+        assert_eq!(snap.coalesced, 7, "all 7 parked followers must coalesce deterministically");
+        assert_eq!(snap.hits, 0);
+        assert_eq!(snap.skipped_oversize, 0);
         assert_eq!(snap.entries, 1);
         assert_eq!(snap.resident_bytes, key.bytes.len() + 64);
 
@@ -3252,7 +3443,7 @@ pub(crate) mod tests {
                 cache.get_or_compile(Some(key), || Ok((Arc::new(777u64), 32)))
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        cache.wait_for_parked_waiters(&err_key, 1);
         er_tx.send(()).unwrap();
         assert!(err_leader.join().unwrap().is_err());
         assert_eq!(*err_follower.join().unwrap().unwrap(), 777);
@@ -3283,7 +3474,7 @@ pub(crate) mod tests {
                 cache.get_or_compile(Some(key), || Ok((Arc::new(888u64), 32)))
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        cache.wait_for_parked_waiters(&panic_key, 1);
         pr_tx.send(()).unwrap();
         assert!(panic_leader.join().is_err());
         assert_eq!(*panic_follower.join().unwrap().unwrap(), 888);
@@ -3458,6 +3649,146 @@ pub(crate) mod tests {
             (distinct - VALIDATION_REGEX_CACHE_CAP) as u64
         );
         assert_eq!(stats.validation_regex.hits, 1);
+
+        // End-to-end strict-tool admission check through `strict::validate_strict_tool_schema`:
+        // patterns must route to `validation_regex_cache` (advancing `validation_regex.misses`
+        // by +2) while `text_cache` records ONLY the strict tool schema itself (+1 entry, 0
+        // pattern entries or evictions). Reverting `strict.rs:722` back to `compile_text`
+        // would add +3 entries to `text_cache` and leave `validation_regex.misses` unchanged.
+        let strict_pattern_schema = json!({
+            "type": "object",
+            "properties": {
+                "ticket": {"type": "string", "pattern": "^[A-Z]{2}-[0-9]{4}$"},
+                "region": {"type": "string", "pattern": "^(us|eu|ap)-[a-z]{2}[0-9]$"}
+            },
+            "required": ["ticket", "region"],
+            "additionalProperties": false
+        });
+        let before_strict = compiler.cache_stats();
+        let tool_grammar = crate::grammar::strict::validate_strict_tool_schema(
+            &compiler,
+            "strict_pattern_tool",
+            &strict_pattern_schema,
+        )
+        .unwrap();
+        tool_grammar
+            .validate(r#"{"ticket":"AB-1234","region":"us-ea1"}"#)
+            .unwrap();
+        let after_first_strict = compiler.cache_stats();
+        assert_eq!(
+            after_first_strict.validation_regex.misses,
+            before_strict.validation_regex.misses + 2,
+            "strict schema pattern checks must populate validation_regex_cache"
+        );
+        assert_eq!(
+            after_first_strict.text.entries,
+            before_strict.text.entries + 1,
+            "text_cache must store only the compiled strict tool schema, not pattern regexes"
+        );
+        assert_eq!(after_first_strict.text.evictions, 0);
+
+        // Second validation of the identical strict tool hits BOTH `validation_regex` (+2 hits)
+        // and `text_cache` (+1 hit) with zero new misses.
+        let _ = crate::grammar::strict::validate_strict_tool_schema(
+            &compiler,
+            "strict_pattern_tool",
+            &strict_pattern_schema,
+        )
+        .unwrap();
+        let after_second_strict = compiler.cache_stats();
+        assert_eq!(
+            after_second_strict.validation_regex.hits,
+            after_first_strict.validation_regex.hits + 2
+        );
+        assert_eq!(
+            after_second_strict.validation_regex.misses,
+            after_first_strict.validation_regex.misses
+        );
+        assert_eq!(
+            after_second_strict.text.hits,
+            after_first_strict.text.hits + 1
+        );
+        assert_eq!(
+            after_second_strict.text.misses,
+            after_first_strict.text.misses
+        );
+    }
+
+    #[test]
+    fn estimate_token_parser_bytes_tracks_compiled_lexer_footprint() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let simple_schema = json!({"type": "integer"});
+        let complex_schema = json!({
+            "type": "object",
+            "properties": {
+                "email": {"type": "string", "pattern": "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,8}$"},
+                "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+                "semver": {"type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$"},
+                "mode": {"enum": ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]},
+                "count": {"type": "integer", "minimum": 1, "maximum": 999999}
+            },
+            "required": ["email", "uuid", "semver", "mode", "count"],
+            "additionalProperties": false
+        });
+        let simple_key_len = GrammarCacheKey::from_json_schema(&simple_schema)
+            .unwrap()
+            .bytes
+            .len();
+        let complex_key_len = GrammarCacheKey::from_json_schema(&complex_schema)
+            .unwrap()
+            .bytes
+            .len();
+
+        let _ = compiler.compile_json_schema_text(&simple_schema).unwrap();
+        let simple_bytes = compiler.cache_stats().text.resident_bytes;
+        let _ = compiler.compile_json_schema_text(&complex_schema).unwrap();
+        let total_bytes = compiler.cache_stats().text.resident_bytes;
+        let complex_bytes = total_bytes - simple_bytes;
+
+        assert!(
+            simple_bytes > simple_key_len + MATCHER_BASE_ESTIMATE_BYTES,
+            "fresh TextGrammar charge ({simple_bytes}) must include compiled TokenParser DFA/tables beyond base"
+        );
+        assert!(
+            complex_bytes > simple_bytes,
+            "complex multi-regex schema ({complex_bytes} B) must charge strictly more resident bytes than simple schema ({simple_bytes} B)"
+        );
+        assert!(
+            complex_bytes > complex_key_len * 4 + MATCHER_BASE_ESTIMATE_BYTES,
+            "complex regex DFA footprint ({complex_bytes} B) must exceed the old 16 KiB + 4*key_len floor ({} B)",
+            complex_key_len * 4 + MATCHER_BASE_ESTIMATE_BYTES
+        );
+    }
+
+    #[test]
+    fn order_sensitive_schema_applicators_match_pinned_llguidance_version() {
+        // Pin `ORDER_SENSITIVE_SCHEMA_APPLICATORS` to the exact `llguidance` crate version in
+        // `helios/Cargo.toml` so bumping `llguidance` forces re-auditing `in_place_applicator_kwds`.
+        let cargo_toml = include_str!("../Cargo.toml");
+        assert!(
+            cargo_toml.contains(r#"llguidance = { version = "=1.9.1""#),
+            "llguidance version pin changed in helios/Cargo.toml; re-audit ORDER_SENSITIVE_SCHEMA_APPLICATORS against llguidance::json::schema::in_place_applicator_kwds"
+        );
+
+        // Every keyword in `ORDER_SENSITIVE_SCHEMA_APPLICATORS` must disable sibling key sorting.
+        for &kw in ORDER_SENSITIVE_SCHEMA_APPLICATORS {
+            let val = match kw {
+                "const" => r#""x""#,
+                "enum" => r#"["x","y"]"#,
+                "allOf" | "anyOf" | "oneOf" => r#"[{"type":"string"}]"#,
+                "$ref" => r##""#/$defs/t""##,
+                other => panic!("unexpected applicator keyword {other}"),
+            };
+            let first: Value =
+                serde_json::from_str(&format!(r#"{{"type":"string","{kw}":{val}}}"#)).unwrap();
+            let second: Value =
+                serde_json::from_str(&format!(r#"{{"{kw}":{val},"type":"string"}}"#)).unwrap();
+            assert_ne!(
+                GrammarCacheKey::from_json_schema(&first).unwrap(),
+                GrammarCacheKey::from_json_schema(&second).unwrap(),
+                "applicator keyword `{kw}` must preserve sibling key order"
+            );
+        }
     }
 
     #[test]
