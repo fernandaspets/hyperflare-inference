@@ -41,6 +41,62 @@ pub(crate) struct ExpectedRecord {
     pub row: bool,
 }
 
+/// Compact open-addressed index over `nodes` keyed by `PrefixKey`, used only when
+/// `expected_records` encounters an out-of-order or strided chain on `> 16` nodes.
+/// Stores `u32` indices into `nodes` (preserving first-occurrence semantics on duplicate keys)
+/// with a single contiguous allocation and no `SipHash` overhead.
+struct ChainNodeIndex {
+    slots: Vec<u32>,
+    mask: usize,
+}
+
+impl ChainNodeIndex {
+    fn build(nodes: &[plan::ChainNode]) -> Self {
+        let cap = nodes.len().saturating_mul(2).next_power_of_two().max(4);
+        let mask = cap - 1;
+        let mut slots = vec![u32::MAX; cap];
+        for (i, node) in nodes.iter().enumerate() {
+            let mut h = Self::hash(&node.key) & mask;
+            loop {
+                let cur = slots[h];
+                if cur == u32::MAX {
+                    slots[h] = i as u32;
+                    break;
+                }
+                if nodes[cur as usize].key == node.key {
+                    break;
+                }
+                h = (h + 1) & mask;
+            }
+        }
+        Self { slots, mask }
+    }
+
+    #[inline]
+    fn hash(key: &PrefixKey) -> usize {
+        let lo = u64::from_le_bytes(key.digest[..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(key.digest[8..16].try_into().unwrap());
+        let mixed = (lo ^ hi.rotate_left(17) ^ key.consumed_tokens)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mixed ^ (mixed >> 32)) as usize
+    }
+
+    #[inline]
+    fn get(&self, nodes: &[plan::ChainNode], key: &PrefixKey) -> Option<usize> {
+        let mut h = Self::hash(key) & self.mask;
+        loop {
+            let cur = self.slots[h];
+            if cur == u32::MAX {
+                return None;
+            }
+            if nodes[cur as usize].key == *key {
+                return Some(cur as usize);
+            }
+            h = (h + 1) & self.mask;
+        }
+    }
+}
+
 /// The records a part must be granted: those of its chain from the page that
 /// holds its first token to its end, with the first record entered at the
 /// record-relative page where the part starts. A part that ends in the page it
@@ -51,10 +107,39 @@ pub(crate) fn expected_records(
     nodes: &[plan::ChainNode],
 ) -> Option<Vec<ExpectedRecord>> {
     let start_page = part.begin_tokens / page_tokens;
-    let mut records = Vec::new();
+    let mut records = Vec::with_capacity(part.chain.len());
     let mut total = 0usize;
+    let mut scan = 0usize;
+    let mut max_seen_tokens = 0u64;
+    let mut by_key: Option<ChainNodeIndex> = None;
     for (index, key) in part.chain.iter().enumerate() {
-        let node = nodes.iter().find(|node| node.key == *key)?;
+        let node = if let Some(idx) = &by_key {
+            &nodes[idx.get(nodes, key)?]
+        } else if scan < nodes.len()
+            && nodes[scan].key == *key
+            && (scan == 0 || key.consumed_tokens > max_seen_tokens)
+        {
+            let found = &nodes[scan];
+            max_seen_tokens = max_seen_tokens.max(found.key.consumed_tokens);
+            scan += 1;
+            found
+        } else if scan == 0 {
+            // Ordered chains often start at an interior offset of `nodes`; scan forward once
+            // without allocating an index, then stay O(1)/step if subsequent nodes are contiguous.
+            let pos = nodes.iter().position(|node| node.key == *key)?;
+            for node in &nodes[..=pos] {
+                max_seen_tokens = max_seen_tokens.max(node.key.consumed_tokens);
+            }
+            scan = pos + 1;
+            &nodes[pos]
+        } else if nodes.len() <= 16 || u32::try_from(nodes.len()).is_err() {
+            nodes.iter().find(|node| node.key == *key)?
+        } else {
+            let idx = ChainNodeIndex::build(nodes);
+            let pos = idx.get(nodes, key)?;
+            by_key = Some(idx);
+            &nodes[pos]
+        };
         let end = key.consumed_tokens / page_tokens;
         let start = end.checked_sub(node.tail_pages as u64)?;
         let from = start.max(start_page);
@@ -174,10 +259,48 @@ impl WallUnion {
     }
 }
 
+/// Compact set of peer ranks waiting to drain a window: inline `u64` bitmask for ranks `0..64`
+/// (zero heap allocations per window), with a boxed `BTreeSet` overflow for rank `>= 64`.
+#[derive(Default)]
+struct PeerRankSet {
+    inline: u64,
+    overflow: Option<Box<BTreeSet<usize>>>,
+}
+
+impl PeerRankSet {
+    #[inline]
+    fn insert(&mut self, rank: usize) {
+        if rank < 64 {
+            self.inline |= 1u64 << rank;
+        } else {
+            self.overflow
+                .get_or_insert_with(|| Box::new(BTreeSet::new()))
+                .insert(rank);
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, rank: usize) -> bool {
+        if rank < 64 {
+            let bit = 1u64 << rank;
+            let was_set = (self.inline & bit) != 0;
+            self.inline &= !bit;
+            was_set
+        } else {
+            self.overflow.as_mut().is_some_and(|set| set.remove(&rank))
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline == 0 && self.overflow.as_ref().is_none_or(|set| set.is_empty())
+    }
+}
+
 struct Window {
     jobs_left: u32,
     /// Shared-memory peer ranks that have not yet drained their copy of this window.
-    peers_left: BTreeSet<usize>,
+    peers_left: PeerRankSet,
     released: bool,
     /// When this window was dispatched to rank 0 and shared peers; `None` if never dispatched,
     /// not tracked for shared-peer aggregation, or already released.
@@ -212,6 +335,8 @@ struct Claim {
     terminal: Option<wire::ClaimTerminal>,
     coverage: Coverage,
     windows: BTreeMap<u32, Window>,
+    /// Number of entries in `windows` whose `released == false`, keeping `drive_claim` O(1).
+    unreleased_windows: u32,
     jobs_outstanding: u32,
     bad: Option<wire::CopyOutcome>,
     verdict_sent: bool,
@@ -463,6 +588,7 @@ impl Engine {
                 released: false,
                 terminal: None,
                 windows: BTreeMap::new(),
+                unreleased_windows: 0,
                 jobs_outstanding: 0,
                 bad: None,
                 verdict_sent: false,
@@ -669,18 +795,24 @@ impl Engine {
                 return false;
             }
         };
-        claim.windows.insert(
-            spec.index,
-            Window {
-                jobs_left: 0,
-                peers_left: BTreeSet::new(),
-                released: false,
-                dispatched_at: None,
-                local_copier_wait: crate::copier::CopierWaitTracker::default(),
-                max_rank_active: Duration::ZERO,
-                slot,
-            },
-        );
+        if claim
+            .windows
+            .insert(
+                spec.index,
+                Window {
+                    jobs_left: 0,
+                    peers_left: PeerRankSet::default(),
+                    released: false,
+                    dispatched_at: None,
+                    local_copier_wait: crate::copier::CopierWaitTracker::default(),
+                    max_rank_active: Duration::ZERO,
+                    slot,
+                },
+            )
+            .is_none_or(|prev| prev.released)
+        {
+            claim.unreleased_windows += 1;
+        }
         let Some(region) = memory.as_ref().and_then(|m| m.region(spec.region())) else {
             self.fail_restore(
                 restore,
@@ -711,15 +843,21 @@ impl Engine {
                 claim.slot,
                 self.ranks.is_some().then_some(0),
             );
-            let forward: Vec<_> = claim
-                .peers
-                .iter()
-                .filter(|p| p.shared && p.done.is_none())
-                .map(|p| (p.rank, p.xfer))
-                .collect();
+            let forward: Vec<_> = if claim.peers.is_empty() {
+                Vec::new()
+            } else {
+                claim
+                    .peers
+                    .iter()
+                    .filter(|p| p.shared && p.done.is_none())
+                    .map(|p| (p.rank, p.xfer))
+                    .collect()
+            };
             let window = claim.windows.get_mut(&spec.index).expect("inserted");
             window.jobs_left = jobs.len() as u32;
-            window.peers_left = forward.iter().map(|p| p.0).collect();
+            for &(rank, _) in &forward {
+                window.peers_left.insert(rank);
+            }
             claim.jobs_outstanding += jobs.len() as u32;
             claim.note_window_dispatched(spec.index, Instant::now());
             for job in jobs {
@@ -804,7 +942,9 @@ impl Engine {
         }
         let window = claim.windows.get_mut(&spec.index).expect("inserted");
         window.jobs_left = jobs.len() as u32;
-        window.peers_left = forward.iter().map(|(rank, _, _)| *rank).collect();
+        for (rank, _, _) in &forward {
+            window.peers_left.insert(*rank);
+        }
         claim.jobs_outstanding += jobs.len() as u32;
         claim.note_window_dispatched(spec.index, Instant::now());
         for job in jobs {
@@ -903,7 +1043,7 @@ impl Engine {
         };
         let restore = claim.restore;
         if let Some(window) = claim.windows.get_mut(&index)
-            && window.peers_left.remove(&rank)
+            && window.peers_left.remove(rank)
         {
             let wait = if result.is_ok() {
                 excluded_wait
@@ -965,10 +1105,15 @@ impl Engine {
             // The rank cannot show its copies stopped: nothing it may write is released.
             return self.quarantine();
         }
-        // A shared peer that is done owes no window any more.
-        for window in claim.windows.values_mut() {
-            if window.peers_left.remove(&rank) {
+        // A shared peer that is done owes no window any more; collect windows that just
+        // became ready to release in the same pass.
+        let mut ready = Vec::new();
+        for (&index, window) in &mut claim.windows {
+            if window.peers_left.remove(rank) {
                 window.note_rank_done(now, Duration::ZERO);
+            }
+            if window.jobs_left == 0 && window.peers_left.is_empty() && !window.released {
+                ready.push(index);
             }
         }
         if let Err(error) = result {
@@ -979,18 +1124,6 @@ impl Engine {
                 wire::CopyOutcome::CopyErrorOutcome,
             );
         }
-        let ready: Vec<u32> = self
-            .requester
-            .claims
-            .get(&claim_id)
-            .map(|c| {
-                c.windows
-                    .iter()
-                    .filter(|(_, w)| w.jobs_left == 0 && w.peers_left.is_empty() && !w.released)
-                    .map(|(index, _)| *index)
-                    .collect()
-            })
-            .unwrap_or_default();
         for index in ready {
             self.release_window(claim_id, index, now);
         }
@@ -1125,6 +1258,7 @@ impl Engine {
             return;
         }
         w.released = true;
+        c.unreleased_windows = c.unreleased_windows.saturating_sub(1);
         if w.dispatched_at.take().is_some() {
             c.collective_window_wall.on_end(w.max_rank_active, now);
         }
@@ -1200,7 +1334,7 @@ impl Engine {
         {
             claim.local_done_at = Some(Instant::now());
         }
-        let mut send = Vec::new();
+        let mut send: Option<Out> = None;
         let restore = claim.restore;
         if let Some(terminal) = &claim.terminal {
             if terminal.fence_required
@@ -1208,16 +1342,20 @@ impl Engine {
                 && claim.peers.iter().all(|peer| peer.done.is_some())
             {
                 claim.fence_sent = true;
-                send.push(Out::FenceAck(wire::FenceAck {
+                send = Some(Out::FenceAck(wire::FenceAck {
                     subject: Some(wire::fence_ack::Subject::ClaimId(id)),
                     outcome: wire::FenceOutcome::Drained as i32,
                 }));
             }
         } else if !claim.verdict_sent && claim.granted && !claim.released {
+            debug_assert_eq!(
+                claim.unreleased_windows == 0,
+                claim.windows.values().all(|w| w.released)
+            );
             let outcome = if let Some(bad) = claim.bad {
                 Some(bad)
             } else if claim.coverage.complete()
-                && claim.windows.values().all(|w| w.released)
+                && claim.unreleased_windows == 0
                 && (claim.ended || !claim.via_channel)
                 && claim.peers.iter().all(|p| matches!(p.done, Some(Ok(()))))
             {
@@ -1227,7 +1365,7 @@ impl Engine {
             };
             if let Some(outcome) = outcome {
                 claim.verdict_sent = true;
-                send.push(Out::CopyResult(wire::CopyResult {
+                send = Some(Out::CopyResult(wire::CopyResult {
                     claim_id: id,
                     outcome: outcome as i32,
                 }));
@@ -1238,7 +1376,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|t| !t.fence_required || claim.fence_sent)
             && claim.peers.iter().all(|p| p.done.is_some());
-        for message in send {
+        if let Some(message) = send {
             self.emit(message);
         }
         self.check_restore(restore);
@@ -1710,6 +1848,7 @@ mod tests {
             terminal: None,
             coverage: Coverage::new(Vec::new()),
             windows: BTreeMap::new(),
+            unreleased_windows: 0,
             jobs_outstanding: 0,
             bad: None,
             verdict_sent: true,
@@ -1997,5 +2136,352 @@ mod tests {
             ],
         );
         assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
+    }
+
+    fn reference_expected_records(
+        page_tokens: u64,
+        part: &plan::Part,
+        nodes: &[plan::ChainNode],
+    ) -> Option<Vec<ExpectedRecord>> {
+        let start_page = part.begin_tokens / page_tokens;
+        let mut records = Vec::new();
+        let mut total = 0usize;
+        for (index, key) in part.chain.iter().enumerate() {
+            let node = nodes.iter().find(|node| node.key == *key)?;
+            let end = key.consumed_tokens / page_tokens;
+            let start = end.checked_sub(node.tail_pages as u64)?;
+            let from = start.max(start_page);
+            let pages = end.saturating_sub(from);
+            let last = index + 1 == part.chain.len();
+            if pages == 0 && !last {
+                continue;
+            }
+            total += pages as usize;
+            records.push(ExpectedRecord {
+                key: *key,
+                first_page: (from - start) as u32,
+                pages: pages as u32,
+                row: last && part.row,
+            });
+        }
+        (total == part.pages && !records.is_empty()).then_some(records)
+    }
+
+    fn mk_key(consumed_tokens: u64, tag: u8) -> PrefixKey {
+        let mut digest = [0u8; 16];
+        digest[0] = tag;
+        digest[1..9].copy_from_slice(&consumed_tokens.to_le_bytes());
+        PrefixKey {
+            consumed_tokens,
+            digest,
+        }
+    }
+
+    fn mk_part(begin_tokens: u64, chain: Vec<PrefixKey>, pages: usize, row: bool) -> plan::Part {
+        let end = chain
+            .last()
+            .copied()
+            .unwrap_or_else(|| mk_key(begin_tokens, 0));
+        plan::Part {
+            level: crate::levels::Level::HostDram,
+            source: plan::SourceId(1),
+            begin_tokens,
+            end,
+            first_page: 0,
+            dest_page: 0,
+            pages,
+            row,
+            chain,
+        }
+    }
+
+    #[test]
+    fn expected_records_and_peer_rank_set_parity() {
+        let pt = 64u64;
+
+        // 1. Ordered contiguous chain (64 nodes) and interior offset slices.
+        let nodes: Vec<plan::ChainNode> = (0..64u64)
+            .map(|i| plan::ChainNode {
+                key: mk_key((i + 1) * 4 * pt, i as u8),
+                tail_pages: 4,
+            })
+            .collect();
+        let full_chain: Vec<PrefixKey> = nodes.iter().map(|n| n.key).collect();
+        let full_part = mk_part(0, full_chain.clone(), 64 * 4, true);
+        assert_eq!(
+            expected_records(pt, &full_part, &nodes),
+            reference_expected_records(pt, &full_part, &nodes)
+        );
+
+        // Interior offset starting at node 12, entering mid-record at page 50.
+        let slice_chain = full_chain[12..40].to_vec();
+        let slice_part = mk_part(50 * pt, slice_chain, (40 * 4) - 50, false);
+        assert_eq!(
+            expected_records(pt, &slice_part, &nodes),
+            reference_expected_records(pt, &slice_part, &nodes)
+        );
+
+        // 2. Permuted / out-of-order chains for both small (<= 16) and large (> 16) node slices.
+        for count in [8usize, 16, 17, 48] {
+            let ns: Vec<plan::ChainNode> = (0..count as u64)
+                .map(|i| plan::ChainNode {
+                    key: mk_key((i + 1) * 2 * pt, i as u8),
+                    tail_pages: 2,
+                })
+                .collect();
+            let reversed: Vec<PrefixKey> = ns.iter().rev().map(|n| n.key).collect();
+            let part = mk_part(0, reversed, count * 2, true);
+            assert_eq!(
+                expected_records(pt, &part, &ns),
+                reference_expected_records(pt, &part, &ns)
+            );
+            // Skipping every other node (forces HashMap fallback for > 16).
+            let strided: Vec<PrefixKey> =
+                ns.iter().step_by(2).map(|n| n.key).collect();
+            let expected_pages = strided.len() * 2;
+            let sp = mk_part(0, strided, expected_pages, false);
+            assert_eq!(
+                expected_records(pt, &sp, &ns),
+                reference_expected_records(pt, &sp, &ns)
+            );
+        }
+
+        // 3. Duplicate keys in `nodes` with differing tail_pages: first occurrence MUST win.
+        for pad in [0usize, 24] {
+            let k_dup = mk_key(4 * pt, 0xAA);
+            let k_hi = mk_key(8 * pt, 0xBB);
+            let mut dup_nodes = vec![
+                plan::ChainNode {
+                    key: k_dup,
+                    tail_pages: 4, // first occurrence
+                },
+                plan::ChainNode {
+                    key: k_dup,
+                    tail_pages: 2, // second occurrence (must not be picked)
+                },
+                plan::ChainNode {
+                    key: k_hi,
+                    tail_pages: 4,
+                },
+            ];
+            for extra in 0..pad {
+                dup_nodes.push(plan::ChainNode {
+                    key: mk_key((20 + extra as u64) * pt, extra as u8),
+                    tail_pages: 1,
+                });
+            }
+            // Repeated lookup of k_dup in part.chain must pick tail_pages=4 both times.
+            let p_dup = mk_part(0, vec![k_dup, k_dup, k_hi], 12, true);
+            assert_eq!(
+                expected_records(pt, &p_dup, &dup_nodes),
+                reference_expected_records(pt, &p_dup, &dup_nodes)
+            );
+            // Non-monotonic nodes with earlier duplicate: [X(128), A(64), X(128)].
+            let k_x = mk_key(8 * pt, 0xCC);
+            let k_a = mk_key(4 * pt, 0xDD);
+            let mut nm_nodes = vec![
+                plan::ChainNode {
+                    key: k_x,
+                    tail_pages: 4,
+                },
+                plan::ChainNode {
+                    key: k_a,
+                    tail_pages: 4,
+                },
+                plan::ChainNode {
+                    key: k_x,
+                    tail_pages: 1,
+                },
+            ];
+            for extra in 0..pad {
+                nm_nodes.push(plan::ChainNode {
+                    key: mk_key((30 + extra as u64) * pt, extra as u8),
+                    tail_pages: 1,
+                });
+            }
+            let p_nm = mk_part(0, vec![k_a, k_x], 8, false);
+            assert_eq!(
+                expected_records(pt, &p_nm, &nm_nodes),
+                reference_expected_records(pt, &p_nm, &nm_nodes)
+            );
+        }
+
+        // 4. Missing key, zero-page interior, and row-only tail edge cases.
+        let missing = mk_part(0, vec![full_chain[0], mk_key(999 * pt, 0xFF)], 8, false);
+        assert_eq!(expected_records(pt, &missing, &nodes), None);
+        assert_eq!(reference_expected_records(pt, &missing, &nodes), None);
+
+        let row_only_node = vec![plan::ChainNode {
+            key: mk_key(4 * pt, 1),
+            tail_pages: 0,
+        }];
+        let row_only_part = mk_part(4 * pt, vec![row_only_node[0].key], 0, true);
+        assert_eq!(
+            expected_records(pt, &row_only_part, &row_only_node),
+            reference_expected_records(pt, &row_only_part, &row_only_node)
+        );
+        assert!(expected_records(pt, &row_only_part, &row_only_node).is_some());
+
+        // 5. PeerRankSet inline (< 64) and overflow (>= 64) parity against BTreeSet.
+        let test_ranks = [0usize, 1, 3, 7, 31, 63, 64, 65, 127, 255];
+        let mut set = PeerRankSet::default();
+        let mut ref_set = BTreeSet::new();
+        assert!(set.is_empty());
+        for &r in &test_ranks {
+            set.insert(r);
+            ref_set.insert(r);
+            assert_eq!(set.is_empty(), ref_set.is_empty());
+        }
+        // Duplicate inserts are idempotent.
+        for &r in &[0usize, 63, 64, 127] {
+            set.insert(r);
+            ref_set.insert(r);
+        }
+        // Removing absent rank returns false.
+        assert!(!set.remove(2));
+        assert!(!set.remove(66));
+        assert!(!set.remove(500));
+        // Remove all ranks in mixed order; every return value and is_empty must match BTreeSet.
+        for &r in &[64, 0, 127, 63, 3, 65, 31, 255, 7, 1] {
+            assert_eq!(set.remove(r), ref_set.remove(&r));
+            assert!(!set.remove(r));
+            assert_eq!(set.is_empty(), ref_set.is_empty());
+        }
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_expected_records_and_peer_rank_set_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let pt = 64u64;
+        let nodes: Vec<plan::ChainNode> = (0..256u64)
+            .map(|i| plan::ChainNode {
+                key: mk_key((i + 1) * 4 * pt, (i & 0xFF) as u8),
+                tail_pages: 4,
+            })
+            .collect();
+        let ordered_chain: Vec<PrefixKey> = nodes.iter().map(|n| n.key).collect();
+        let ordered_part = mk_part(0, ordered_chain.clone(), 256 * 4, true);
+
+        // Permuted chain: reverses the 256 keys to exercise the HashMap fallback vs O(N^2) find.
+        let permuted_chain: Vec<PrefixKey> = nodes.iter().rev().map(|n| n.key).collect();
+        let permuted_part = mk_part(0, permuted_chain, 256 * 4, true);
+
+        let iters = 5_000usize;
+        for (label, part) in [
+            ("ordered_256", &ordered_part),
+            ("permuted_256", &permuted_part),
+        ] {
+            let mut base_ms = [0.0f64; 3];
+            let mut opt_ms = [0.0f64; 3];
+            let mut base_chk = 0u64;
+            let mut opt_chk = 0u64;
+
+            for run in 0..3 {
+                let t0 = Instant::now();
+                let mut acc = 0u64;
+                for _ in 0..iters {
+                    let recs =
+                        reference_expected_records(pt, black_box(part), black_box(&nodes)).unwrap();
+                    acc = acc.wrapping_add(
+                        recs.len() as u64 + u64::from(recs.last().unwrap().first_page),
+                    );
+                }
+                base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+                base_chk = acc;
+
+                let t1 = Instant::now();
+                let mut acc = 0u64;
+                for _ in 0..iters {
+                    let recs = expected_records(pt, black_box(part), black_box(&nodes)).unwrap();
+                    acc = acc.wrapping_add(
+                        recs.len() as u64 + u64::from(recs.last().unwrap().first_page),
+                    );
+                }
+                opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+                opt_chk = acc;
+            }
+            assert_eq!(base_chk, opt_chk);
+            base_ms.sort_by(|a, b| a.total_cmp(b));
+            opt_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "expected_records[{}] ({} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+                label,
+                iters,
+                base_ms[1],
+                base_ms[0],
+                base_ms[2],
+                opt_ms[1],
+                opt_ms[0],
+                opt_ms[2],
+                base_ms[1] / opt_ms[1],
+                opt_chk,
+            );
+        }
+
+        // PeerRankSet vs BTreeSet<usize> across 200,000 window lifecycle cycles (7 peers: TP8/DP8).
+        let cycles = 200_000usize;
+        let peers = [1usize, 2, 3, 4, 5, 6, 7];
+        let mut base_ms = [0.0f64; 3];
+        let mut opt_ms = [0.0f64; 3];
+        let mut base_chk = 0usize;
+        let mut opt_chk = 0usize;
+        for run in 0..3 {
+            let t0 = Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..cycles {
+                let mut s = BTreeSet::new();
+                for &p in black_box(&peers) {
+                    s.insert(p);
+                }
+                for &p in black_box(&peers) {
+                    if s.remove(&p) {
+                        acc += 1;
+                    }
+                }
+                if s.is_empty() {
+                    acc += 1;
+                }
+            }
+            base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+            base_chk = acc;
+
+            let t1 = Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..cycles {
+                let mut s = PeerRankSet::default();
+                for &p in black_box(&peers) {
+                    s.insert(p);
+                }
+                for &p in black_box(&peers) {
+                    if s.remove(p) {
+                        acc += 1;
+                    }
+                }
+                if s.is_empty() {
+                    acc += 1;
+                }
+            }
+            opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+            opt_chk = acc;
+        }
+        assert_eq!(base_chk, opt_chk);
+        base_ms.sort_by(|a, b| a.total_cmp(b));
+        opt_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "peer_rank_set (7 peers x {} windows): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+            cycles,
+            base_ms[1],
+            base_ms[0],
+            base_ms[2],
+            opt_ms[1],
+            opt_ms[0],
+            opt_ms[2],
+            base_ms[1] / opt_ms[1],
+            opt_chk,
+        );
     }
 }
