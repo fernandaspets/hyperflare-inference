@@ -22,6 +22,10 @@ const HISTORY_CAPACITY: usize = 16_384;
 const REQUEST_ROWS: usize = 128;
 const REQUEST_SEEN_CAP: usize = 256;
 const FAST_SLOT_CAP: usize = 512;
+/// Maximum `rows * width` cells buffered per `activity_bins` pass inside `render_requests`,
+/// keeping temporary allocation bounded on oversized terminals while preserving a single pass
+/// for normal terminal sizes (`<= 16,384` cells).
+const ACTIVITY_BIN_CELL_CAP: usize = 16_384;
 const BAR_MAX_WIDTH: usize = 24;
 const BAR_FILLED: &str = "████████████████████████";
 const BAR_EMPTY: &str = "░░░░░░░░░░░░░░░░░░░░░░░░";
@@ -592,47 +596,58 @@ impl SchedulerView {
         let start = self.offset.min(requests.len());
         let visible_cap = inner.height.saturating_sub(1) as usize;
         let visible = &requests[start..requests.len().min(start.saturating_add(visible_cap))];
-        let activity_bins = self.activity_bins(visible, width, catalog);
-        for (row_idx, handle) in visible.iter().enumerate() {
-            let label = format!("{}.{}", handle.slot, handle.generation);
-            let detail = self.request_detail(*handle);
-            let prefix = match detail {
-                Some(r) => {
-                    let phase = phase(r.phase);
-                    let gap = ms(self.detail.at_ns.saturating_sub(r.last_progress_ns));
-                    if wide {
-                        let output_gap = r.last_output_ns.map_or_else(
-                            || "—".to_owned(),
-                            |at| format!("{:.0}", ms(self.detail.at_ns.saturating_sub(at))),
-                        );
-                        format!(
-                            " {label:<14} {phase:<10} {:>11} {:>6} {gap:>7.0} {output_gap:>7} {:>7} ",
-                            format!("{}/{}", r.consumed.min(r.prompt as u64), r.prompt),
-                            r.generated,
-                            r.published_deliveries
-                        )
-                    } else {
-                        format!(" {label:<14} {phase:<10} {gap:>6.0} ")
-                    }
-                }
-                None => format!(
-                    " {:<width$}",
-                    format!("{label:<14} retired"),
-                    width = prefix_width.saturating_sub(1)
-                ),
+        let strip_rows = if width == 0 {
+            visible.len().max(1)
+        } else {
+            (ACTIVITY_BIN_CELL_CAP / width).max(1)
+        };
+        for chunk in visible.chunks(strip_rows) {
+            let activity_bins = if width > 0 {
+                self.activity_bins(chunk, width, catalog)
+            } else {
+                Vec::new()
             };
-            let mut spans = Vec::with_capacity(1 + width);
-            spans.push(Span::styled(
-                prefix,
-                Style::default().fg(if detail.is_some() { TEXT } else { MUTED }),
-            ));
-            if width > 0 {
-                push_activity_spans(
-                    &activity_bins[row_idx * width..(row_idx + 1) * width],
-                    &mut spans,
-                );
+            for (row_idx, handle) in chunk.iter().enumerate() {
+                let label = format!("{}.{}", handle.slot, handle.generation);
+                let detail = self.request_detail(*handle);
+                let prefix = match detail {
+                    Some(r) => {
+                        let phase = phase(r.phase);
+                        let gap = ms(self.detail.at_ns.saturating_sub(r.last_progress_ns));
+                        if wide {
+                            let output_gap = r.last_output_ns.map_or_else(
+                                || "—".to_owned(),
+                                |at| format!("{:.0}", ms(self.detail.at_ns.saturating_sub(at))),
+                            );
+                            format!(
+                                " {label:<14} {phase:<10} {:>11} {:>6} {gap:>7.0} {output_gap:>7} {:>7} ",
+                                format!("{}/{}", r.consumed.min(r.prompt as u64), r.prompt),
+                                r.generated,
+                                r.published_deliveries
+                            )
+                        } else {
+                            format!(" {label:<14} {phase:<10} {gap:>6.0} ")
+                        }
+                    }
+                    None => format!(
+                        " {:<width$}",
+                        format!("{label:<14} retired"),
+                        width = prefix_width.saturating_sub(1)
+                    ),
+                };
+                let mut spans = Vec::with_capacity(1 + width);
+                spans.push(Span::styled(
+                    prefix,
+                    Style::default().fg(if detail.is_some() { TEXT } else { MUTED }),
+                ));
+                if width > 0 {
+                    push_activity_spans(
+                        &activity_bins[row_idx * width..(row_idx + 1) * width],
+                        &mut spans,
+                    );
+                }
+                lines.push(Line::from(spans));
             }
-            lines.push(Line::from(spans));
         }
         if requests.is_empty() {
             lines.push(Line::from(" No active or recently served requests."));
@@ -1326,26 +1341,45 @@ mod tests {
         );
         let worker = super::worker::WorkerView::default();
 
-        // 1. requests() on 16,384 x 64 history
-        let mut chk_req = 0usize;
+        // 1. requests() on 16,384 x 64 history (fold every returned row)
+        let mut chk_req = 0u64;
         let t0 = Instant::now();
         for _ in 0..20 {
             let r = black_box(&view).requests();
-            chk_req = chk_req.wrapping_add(
-                r.len() * 31
-                    + r.last()
-                        .map_or(0, |h| h.slot as usize + h.generation as usize),
-            );
+            let mut h = r.len() as u64;
+            for req in &r {
+                h = h
+                    .wrapping_mul(131)
+                    .wrapping_add(u64::from(req.slot))
+                    .wrapping_mul(131)
+                    .wrapping_add(req.generation);
+            }
+            chk_req = chk_req.wrapping_add(h);
         }
         let req_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        // 2. totals() on 16,384 samples across 200 graph shapes
+        // 2. totals() on 16,384 samples across 200 graph shapes (fold every graph-total row)
         let mut chk_tot = 0u64;
         let t1 = Instant::now();
         for _ in 0..100 {
             let t = black_box(&view).totals(200);
-            chk_tot = chk_tot
-                .wrapping_add(t.len() as u64 + t.first().map_or(0, |g| g.gpu_ns + g.lanes as u64));
+            let mut h = t.len() as u64;
+            for g in &t {
+                h = h
+                    .wrapping_mul(131)
+                    .wrapping_add(g.graph as u64)
+                    .wrapping_mul(131)
+                    .wrapping_add(g.calls as u64)
+                    .wrapping_mul(131)
+                    .wrapping_add(g.lanes as u64)
+                    .wrapping_mul(131)
+                    .wrapping_add(g.timed as u64)
+                    .wrapping_mul(131)
+                    .wrapping_add(g.gpu_ns)
+                    .wrapping_mul(131)
+                    .wrapping_add(g.max_ns);
+            }
+            chk_tot = chk_tot.wrapping_add(h);
         }
         let tot_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
@@ -1378,8 +1412,76 @@ mod tests {
         }
         let ren_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
+        assert_ne!(chk_req, 0);
+        assert_ne!(chk_tot, 0);
+        assert_ne!(chk_ren, 0);
+
         eprintln!(
             "DASH_SCHED_BENCH req_ms={req_ms:.3} tot_ms={tot_ms:.3} ren_ms={ren_ms:.3} chk=({chk_req},{chk_tot},{chk_ren})"
         );
+    }
+
+    #[test]
+    fn render_requests_chunked_activity_strips_match_unchunked_bins() {
+        let cat = catalog();
+        let mut view = SchedulerView {
+            now_ns: 10_000_000_000,
+            ..Default::default()
+        };
+        // Populate 128 distinct handles across the last 10 s so an oversized 300x140 terminal
+        // exceeds `ACTIVITY_BIN_CELL_CAP` (`128 * ~226 > 16,384`) and exercises multi-strip
+        // chunking in `render_requests`.
+        let mut gens = vec![0u64; REQUEST_ROWS];
+        for (slot, g) in gens.iter_mut().enumerate() {
+            *g = (slot as u64) + 1;
+        }
+        for i in 0..16u64 {
+            let mut sample_gens = vec![0u64; REQUEST_ROWS];
+            for slot in 0..REQUEST_ROWS {
+                if (slot + i as usize) % 3 == 0 {
+                    sample_gens[slot] = gens[slot];
+                }
+            }
+            view.samples.push_back(GraphSample {
+                at_ns: 1_000_000_000 + i * 500_000_000,
+                fence: crate::cache::Fence(i + 1),
+                graph: (i as usize) % cat.len(),
+                gpu_ns: Some(2_000_000),
+                wall_ns: 2_500_000,
+                queued: false,
+                selection: Default::default(),
+                credit_after_ns: 0.0,
+                generations: sample_gens,
+            });
+        }
+        let handles = view.requests();
+        assert_eq!(handles.len(), REQUEST_ROWS);
+
+        let width = 220usize;
+        assert!(handles.len() * width > ACTIVITY_BIN_CELL_CAP);
+        let unchunked = view.activity_bins(&handles, width, &cat);
+        let strip_rows = (ACTIVITY_BIN_CELL_CAP / width).max(1);
+        assert!(strip_rows < handles.len());
+        let mut chunked = Vec::with_capacity(handles.len() * width);
+        for chunk in handles.chunks(strip_rows) {
+            chunked.extend(view.activity_bins(chunk, width, &cat));
+        }
+        assert_eq!(chunked, unchunked);
+
+        // Also render through `render_requests` at 300x140 (multi-strip) and 60x20 (width == 0).
+        let mut wide_term = Terminal::new(TestBackend::new(300, 140)).unwrap();
+        wide_term
+            .draw(|frame| {
+                let area = frame.area();
+                view.render_requests(frame, area, &cat);
+            })
+            .unwrap();
+        let mut narrow_term = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        narrow_term
+            .draw(|frame| {
+                let area = frame.area();
+                view.render_requests(frame, area, &cat);
+            })
+            .unwrap();
     }
 }
