@@ -412,9 +412,12 @@ impl Core {
         if expected == 0 {
             return true;
         }
+        // Fast path is O(1) in both debug and release builds when every
+        // `agents` mutation routes through `insert_live_agent` / `remove_agent`
+        // (verified against the full scan in `live_ranks_index_*` unit tests);
+        // direct test mutations invalidate `live_ranks_valid()` and fall back.
         if self.live_ranks_valid() {
-            let ready = self
-                .live_ranks
+            self.live_ranks
                 .get(&(session.instance, session.nonce))
                 .is_some_and(|live| {
                     if live.count < expected {
@@ -425,19 +428,7 @@ impl Core {
                     }
                     (1..ranks.world as usize)
                         .all(|r| live.by_rank.get(r).is_some_and(Option::is_some))
-                });
-            debug_assert_eq!(
-                ready,
-                (1..ranks.world).all(|rank| {
-                    self.agents.values().any(|a| {
-                        a.instance == session.instance
-                            && a.rank0 == session.nonce
-                            && a.rank == rank
-                            && !a.drain_only
-                    })
                 })
-            );
-            ready
         } else {
             (1..ranks.world).all(|rank| {
                 self.agents.values().any(|a| {

@@ -730,14 +730,13 @@ impl Core {
         }
     }
 
+    /// Returns the number of open puts belonging to `process` in O(1) whenever
+    /// all mutations have gone through `insert_put` / `remove_put` (both debug
+    /// and release builds), falling back to a full scan of `self.puts` if a
+    /// test mutated `self.puts` directly.
     pub(super) fn open_puts_for(&self, process: ProcKey) -> usize {
         if self.tracked_puts == self.puts.len() {
-            let count = self.puts_by_proc.get(&process).copied().unwrap_or(0);
-            debug_assert_eq!(
-                count,
-                self.puts.keys().filter(|k| (k.0, k.1) == process).count()
-            );
-            count
+            self.puts_by_proc.get(&process).copied().unwrap_or(0)
         } else {
             self.puts.keys().filter(|k| (k.0, k.1) == process).count()
         }
