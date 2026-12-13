@@ -23811,6 +23811,239 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn dp4_ep4_hetero_split_prestage_shadow_covers_binding_draft_independent_and_unmasked_waves() {
+        let (mut config, mut manifest, frontend) = dual_catalog_split_only_fixture(2);
+        manifest.graphs.retain(|g| !g.is_narrow());
+        config
+            .contract
+            .graphs
+            .retain(|gc| manifest.graphs.iter().any(|g| g.name == gc.graph));
+        for (i, g) in manifest.graphs.iter_mut().enumerate() {
+            g.handle = i + 1;
+        }
+        config.limits.max_sequence_tokens = 4096;
+        config.limits.pages = 1024;
+        config.parallelism = ParallelismContract::DpEp {
+            world_size: 4,
+            ep_hetero_recv_tokens: 8192,
+            ep_max_local_tokens: 0,
+            dp_ep_narrow_max_fleet_concurrency: 0,
+        };
+        let config = Arc::new(config);
+        let frontend = Arc::new(frontend);
+        let catalog = DpEpCatalog::from_manifest(&manifest, config.parallelism).unwrap();
+        let coordinator = Arc::new(DpEpCoordinator::new(catalog));
+
+        let mut graph_gpu_ns_by_name = HashMap::new();
+        for (idx, g) in manifest.graphs.iter().enumerate() {
+            if g.kind.is_prefill() {
+                coordinator.record_graph_duration_for_test(idx, 60_000_000, true);
+                graph_gpu_ns_by_name.insert(g.name.clone(), 60_000_000);
+            } else if g.name == "packed-verify1x8-drafts7-tokens2"
+                || g.name == "packed-verify2x8-drafts7-tokens4"
+            {
+                coordinator.record_graph_duration_for_test(idx, 40_000_000, true);
+                graph_gpu_ns_by_name.insert(g.name.clone(), 40_000_000);
+            } else if g.name == "packed-verify1x8-drafts7-tokens4"
+                || g.name == "packed-verify2x8-drafts7-tokens8"
+            {
+                coordinator.record_graph_duration_for_test(idx, 60_000_000, true);
+                graph_gpu_ns_by_name.insert(g.name.clone(), 60_000_000);
+            } else if g.name == "packed-verify1x8-drafts7-tokens8"
+                || g.name == "packed-verify2x8-drafts7-tokens16"
+            {
+                coordinator.record_graph_duration_for_test(idx, 120_000_000, true);
+                graph_gpu_ns_by_name.insert(g.name.clone(), 120_000_000);
+            } else if g.name.contains("packed-proposal") {
+                graph_gpu_ns_by_name.insert(g.name.clone(), 20_000_000);
+            }
+        }
+
+        let mut grammar_target: Vec<u32> = b"{\"k\":1}".iter().map(|&b| u32::from(b)).collect();
+        grammar_target.push(256);
+
+        let metrics = Arc::new(super::super::super::metrics::Metrics::new(
+            config.limits.pages * 4,
+            config.contract.cache.page_tokens,
+            config.decode_weight_bytes,
+            config.completion_token_capacity,
+        ));
+        let fleet_metrics = Arc::new(DpEpFleetMetrics::new(metrics.clone(), 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut fabric = MockEpFabric::new(4, 8192).with_forbidden_probe(b'X' as u32);
+        fabric.graph_gpu_ns_by_name = Some(graph_gpu_ns_by_name);
+        fabric.set_confidence_override(Some(0.95));
+        let fabric = Arc::new(fabric);
+
+        let tok = byte_tokenizer();
+        let compiler =
+            GrammarCompiler::new(&tok, config.contract.vocabulary, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": { "k": { "type": "integer" } },
+            "required": ["k"],
+            "additionalProperties": false
+        });
+
+        let mut senders = Vec::with_capacity(4);
+        let mut receivers = Vec::with_capacity(4);
+        for _ in 0..4usize {
+            let (tx, rx) = mpsc::sync_channel::<Vec<Incoming>>(64);
+            senders.push(tx);
+            receivers.push(rx);
+        }
+
+        // Pre-queue one long-lived unconstrained decode companion (`max_new = 600`) on ranks
+        // 1..3 alongside 7 back-to-back rank-0 prefills (`200` tokens each, so `200 + 200 > 256`
+        // keeps rank 0 at strictly one prefill per wave) before spawning worker threads. Drain
+        // the unconstrained streams concurrently so their >256 tokens never fill `mpsc::channel(256)`.
+        let mut unmasked_drains = Vec::with_capacity(3);
+        for r in 1..4usize {
+            let prompt_u: Vec<u32> = (0..12).map(|k| 30 + (r as u32) * 13 + k).collect();
+            let (inc_u, s_u) =
+                make_dual_incoming(plain_prompt(prompt_u, 600, None), metrics.clone());
+            senders[r].send(vec![inc_u]).unwrap();
+            unmasked_drains.push(thread::spawn(move || drain_generation(s_u)));
+        }
+        let mut phase_a_streams = Vec::with_capacity(7);
+        let mut phase_a_batch = Vec::with_capacity(7);
+        for i in 0..7u32 {
+            // 200 tokens fits in one 256-token prefill wave while preventing two queued prefills
+            // from packing into the same 256-token wave (200 + 200 > 256).
+            let prompt: Vec<u32> = (0..200).map(|k| 100 + ((i * 29 + k) % 140)).collect();
+            let (inc, s) = make_dual_incoming(plain_prompt(prompt, 1, None), metrics.clone());
+            phase_a_batch.push(inc);
+            phase_a_streams.push(s);
+        }
+        senders[0].send(phase_a_batch).unwrap();
+
+        let mut threads = Vec::with_capacity(4);
+        for (rank, rx) in receivers.into_iter().enumerate() {
+            let r_cfg = config.clone();
+            let r_fe = frontend.clone();
+            let r_stop = stop.clone();
+            let r_metrics = metrics.clone();
+            let r_fleet = fleet_metrics.clone();
+            let r_coord = coordinator.clone();
+            let r_manifest = manifest.clone();
+            let r_fabric = fabric.clone();
+            let r_target = grammar_target.clone();
+            threads.push(thread::spawn(move || {
+                let scheduler =
+                    configure_rank_scheduler(&r_cfg, &r_manifest, PolicyConfig::default())?;
+                let inputs = crate::model::Inputs::new(&r_cfg, &r_manifest)?;
+                let mut worker =
+                    new_dp_ep_worker(&r_cfg, &r_fe, &r_stop, &r_metrics, scheduler, rx, 64);
+                worker.inputs = Some(inputs);
+                let mut backend =
+                    MockRankBackend::new(rank, r_manifest, &r_cfg, r_fabric, r_target);
+                let result = run_dp_ep_rank(rank, &mut worker, &mut backend, &r_coord, &r_fleet);
+                if let Err(err) = &result {
+                    r_coord.abort(err.clone());
+                }
+                result
+            }));
+        }
+        coordinator.wake_all();
+
+        for s in phase_a_streams {
+            let (toks, _, reason, _) = drain_generation(s);
+            assert_eq!(reason, "length");
+            assert_eq!(toks.len(), 1);
+        }
+        let (hits_after_unmasked, _, _) = metrics.hetero_split_prestage_stats();
+        assert!(
+            hits_after_unmasked >= 2,
+            "unconstrained 1-lane HeteroSplit waves on binding verifiers must hit pre-stage shadow path (hits={hits_after_unmasked})"
+        );
+
+        // Phase B: run 8 rounds where each rank 1..3 receives one `max_new = 2` streaming JSON
+        // request alongside a 3-prefill back-to-back batch on rank 0 so rank 0 stays in Prefill
+        // across both the `inc_m` prefill wave and the immediately following 2-lane decode wave
+        // (`remaining == 1`: `has_any_constrained_lane == true`, `!has_draft_dependent_lane`) on
+        // binding `packed-verify2x8-*` verifiers (3 warmup + >=5 pre-stage shadow hits).
+        let mut constrained_streams = Vec::with_capacity(24);
+        for round in 0..8u32 {
+            let mut round_m = Vec::with_capacity(3);
+            for r in 1..4usize {
+                let matcher = compiler.compile_json_schema(&schema).unwrap();
+                let prompt_m: Vec<u32> = (0..12)
+                    .map(|k| 50 + round * 17 + (r as u32) * 7 + k)
+                    .collect();
+                let (inc_m, s_m) =
+                    make_dual_incoming(plain_prompt(prompt_m, 2, Some(matcher)), metrics.clone());
+                senders[r].send(vec![inc_m]).unwrap();
+                round_m.push(s_m);
+            }
+            let mut r0_batch = Vec::with_capacity(3);
+            let mut r0_streams = Vec::with_capacity(3);
+            for k_idx in 0..3u32 {
+                let prompt: Vec<u32> = (0..200)
+                    .map(|k| 120 + ((round * 41 + k_idx * 11 + k) % 130))
+                    .collect();
+                let (inc, s) = make_dual_incoming(plain_prompt(prompt, 1, None), metrics.clone());
+                r0_batch.push(inc);
+                r0_streams.push(s);
+            }
+            senders[0].send(r0_batch).unwrap();
+            coordinator.wake_all();
+            for s in r0_streams {
+                let (toks, _, reason, _) = drain_generation(s);
+                assert_eq!(reason, "length");
+                assert_eq!(toks.len(), 1);
+            }
+            constrained_streams.extend(round_m);
+        }
+
+        for s in constrained_streams {
+            let (toks, _, reason, _) = drain_generation(s);
+            assert_eq!(reason, "length");
+            assert_eq!(
+                toks,
+                vec![b'{' as u32, b'"' as u32],
+                "position-0 grammar masking must be enforced on pre-staged draft-independent HeteroSplit waves"
+            );
+        }
+        for h in unmasked_drains {
+            let (toks, _, reason, _) = h.join().unwrap();
+            assert_eq!(reason, "length");
+            assert_eq!(toks.len(), 600);
+        }
+
+        stop.store(true, Ordering::Release);
+        drop(senders);
+        coordinator.wake_all();
+        for h in threads {
+            h.join().unwrap().unwrap();
+        }
+
+        let (hits_total, _, _) = metrics.hetero_split_prestage_stats();
+        assert!(
+            hits_total >= hits_after_unmasked + 3,
+            "binding 2-lane draft-independent HeteroSplit waves must hit pre-stage shadow path (before={hits_after_unmasked}, total={hits_total})"
+        );
+        assert_eq!(
+            fabric.read_grammar_drafts_count.load(Ordering::Relaxed),
+            0,
+            "draft-independent HeteroSplit pre-stage waves must skip packed_grammar_drafts readback"
+        );
+        assert_eq!(metrics.split_masked_midpoint_deferrals(), 0);
+        let launches = fabric.launches();
+        assert!(
+            launches
+                .iter()
+                .any(|(_, name, _, _, _)| name.starts_with("packed-verify2x8-")),
+            "2-lane draft-independent HeteroSplit cohort must launch binding packed-verify2x8 verifier"
+        );
+        assert!(
+            launches
+                .iter()
+                .any(|(_, name, _, _, _)| name.starts_with("packed-verify1x8-")),
+            "1-lane unconstrained HeteroSplit cohort must launch binding packed-verify1x8 verifier"
+        );
+    }
+
+    #[test]
     fn validate_dp_ep_rank_manifests_accepts_independent_local_offload_and_rejects_mismatched_or_shared() {
         use flare_selene::offload::{
             self, Binding as SeleneBinding, PrefixCacheOffload, PrepareInputs, Startup,
