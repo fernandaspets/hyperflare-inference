@@ -168,28 +168,17 @@ pub(crate) struct PreparedHostTransfer<'a> {
     pub(crate) runs: &'a [RowTransferRun],
 }
 
-/// Parses `MemAvailable` and `MemTotal` from `/proc/meminfo`-formatted text, applies `clamp`,
-/// and computes the host-snapshot available-memory budget with zero service/system reserve —
-/// matching `flare_selene::offload::host_pool_budget_and_total_with_reserve(0, false)`.
+/// Delegates `/proc/meminfo` parsing, cgroup clamping, and reserve-free budget computation
+/// directly to `flare_selene::offload::host_pool_budget_and_total_from_meminfo` so tests execute
+/// the exact production `selene` pipeline without duplicating `/proc/meminfo` parsing.
 #[cfg(test)]
 fn available_host_memory_bytes_from(
     meminfo: &str,
     clamp: impl FnOnce(u64, u64) -> (u64, u64),
 ) -> Option<u64> {
-    let total = meminfo.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        (fields.next()? == "MemTotal:").then_some(())?;
-        let kib = fields.next()?.parse::<u64>().ok()?;
-        (fields.next()? == "kB").then_some(kib)?.checked_mul(1024)
-    })?;
-    let available = flare_selene::offload::available_memory(meminfo, usize::MAX).ok()? as u64;
-    let (clamped_avail, clamped_total) = clamp(available, total);
-    Some(flare_selene::offload::host_pool_budget_from(
-        clamped_avail,
-        clamped_total,
-        0,
-        false,
-    ))
+    flare_selene::offload::host_pool_budget_and_total_from_meminfo(meminfo, 0, false, clamp)
+        .ok()
+        .map(|(free, _)| free)
 }
 
 /// Sample effective available host RAM in bytes on Linux, clamped to cgroup v1/v2 memory
