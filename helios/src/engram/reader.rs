@@ -6,7 +6,10 @@
 
 //! Bounded, direct-I/O row gathering into the same buffers used by resident tables.
 
-use super::{Stats, cache::RowCache};
+use super::{
+    Stats,
+    cache::{InflightRow, RowCache, SharedRowCache},
+};
 use crate::{Result, os::ThpAdvice, startup::Phase};
 #[cfg(unix)]
 use io_uring::{EnterFlags, IoUring, opcode, types};
@@ -83,6 +86,12 @@ pub(crate) struct Plane {
 enum PlaneEntry {
     Loading,
     Loaded(Arc<Resident>),
+    Failed(String),
+}
+
+enum SharedCacheEntry {
+    Creating,
+    Ready(Arc<SharedRowCache>),
     Failed(String),
 }
 
@@ -929,6 +938,8 @@ impl Drop for GatherPool {
 pub(crate) struct ResidentPlanes {
     entries: std::sync::Mutex<std::collections::HashMap<Plane, PlaneEntry>>,
     ready: std::sync::Condvar,
+    shared_caches: std::sync::Mutex<std::collections::HashMap<Planes, SharedCacheEntry>>,
+    shared_caches_ready: std::sync::Condvar,
     #[cfg(target_os = "linux")]
     mapped: std::sync::Mutex<std::collections::HashMap<Plane, MappedPlaneEntry>>,
     #[cfg(target_os = "linux")]
@@ -957,6 +968,8 @@ impl ResidentPlanes {
             Self {
                 entries: std::sync::Mutex::new(std::collections::HashMap::new()),
                 ready: std::sync::Condvar::new(),
+                shared_caches: std::sync::Mutex::new(std::collections::HashMap::new()),
+                shared_caches_ready: std::sync::Condvar::new(),
                 gather_pool: Arc::new(GatherPool::new()),
             }
         }
@@ -973,6 +986,8 @@ impl ResidentPlanes {
         Self {
             entries: std::sync::Mutex::new(std::collections::HashMap::new()),
             ready: std::sync::Condvar::new(),
+            shared_caches: std::sync::Mutex::new(std::collections::HashMap::new()),
+            shared_caches_ready: std::sync::Condvar::new(),
             mapped: std::sync::Mutex::new(std::collections::HashMap::new()),
             mapped_ready: std::sync::Condvar::new(),
             numa_target,
@@ -1168,6 +1183,105 @@ impl ResidentPlanes {
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) fn shared_cache_len(&self) -> usize {
+        self.shared_caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| matches!(entry, SharedCacheEntry::Ready(_)))
+            .count()
+    }
+
+    /// Creates or shares one [`SharedRowCache`] for identical immutable `planes` across
+    /// concurrent DP-EP rank loaders. Returns `(cache, fresh)` where `fresh == true` only for
+    /// the rank that allocated the cache (used to charge `stats.capacity_rows` and payload
+    /// `stats.cache_bytes` once).
+    pub(super) fn get_or_create_row_cache(
+        &self,
+        planes: &Planes,
+        payload_budget: usize,
+        rows: usize,
+        row_bytes: usize,
+    ) -> Result<(Arc<SharedRowCache>, bool)> {
+        {
+            let mut entries = self
+                .shared_caches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                match entries.get(planes) {
+                    Some(SharedCacheEntry::Ready(existing)) => {
+                        return Ok((Arc::clone(existing), false));
+                    }
+                    Some(SharedCacheEntry::Failed(message)) => {
+                        return Err(message.clone().into());
+                    }
+                    Some(SharedCacheEntry::Creating) => {
+                        entries = self
+                            .shared_caches_ready
+                            .wait(entries)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    None => {
+                        entries.insert(planes.clone(), SharedCacheEntry::Creating);
+                        break;
+                    }
+                }
+            }
+        }
+        struct PanicGuard<'a> {
+            owner: &'a ResidentPlanes,
+            planes: Planes,
+            armed: bool,
+        }
+        impl Drop for PanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut entries = self
+                        .owner
+                        .shared_caches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    entries.insert(
+                        self.planes.clone(),
+                        SharedCacheEntry::Failed(
+                            "shared embedding row cache allocator panicked".into(),
+                        ),
+                    );
+                    drop(entries);
+                    self.owner.shared_caches_ready.notify_all();
+                }
+            }
+        }
+        let mut guard = PanicGuard {
+            owner: self,
+            planes: planes.clone(),
+            armed: true,
+        };
+        let result = SharedRowCache::new(payload_budget, rows, row_bytes);
+        let mut entries = self
+            .shared_caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(cache) => {
+                let shared = Arc::new(cache);
+                entries.insert(planes.clone(), SharedCacheEntry::Ready(Arc::clone(&shared)));
+                guard.armed = false;
+                drop(entries);
+                self.shared_caches_ready.notify_all();
+                Ok((shared, true))
+            }
+            Err(error) => {
+                entries.insert(planes.clone(), SharedCacheEntry::Failed(error.to_string()));
+                guard.armed = false;
+                drop(entries);
+                self.shared_caches_ready.notify_all();
+                Err(error)
+            }
+        }
+    }
 }
 
 /// Loads or shares a resident scale plane for a disk-backed Engram reader,
@@ -1191,7 +1305,7 @@ fn load_resident_scale_plane(
     Ok(scales)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Planes {
     pub weights: Plane,
     pub scales: Option<Plane>,
@@ -2336,16 +2450,375 @@ fn sorted_run_end(requests: &[(i64, usize)], begin: usize, id: i64) -> usize {
     }
 }
 
-struct CachedReader {
-    disk: DiskReader,
-    cache: RowCache,
+/// Per-table row-cache sizing plan selected for one delivery group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableCachePlan {
+    /// No row cache (RAM, auto-mapped, or `--embedding-table-cache-size 0`).
+    Disabled,
+    /// Single delivery group owns this table: private zero-lock [`RowCache`] with `total_budget`
+    /// covering both workspace and payload bytes.
+    Private { total_budget: usize },
+    /// Multiple delivery groups share this exact [`Planes`]: one [`SharedRowCache`] with
+    /// `shared_payload_budget` allocated once in [`ResidentPlanes`], plus each group's own
+    /// bounded miss workspace (already deducted across all sharing groups).
+    Shared { shared_payload_budget: usize },
+}
+
+impl TableCachePlan {
+    pub(super) fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
+enum CacheBackend {
+    Private(RowCache),
+    Shared(Arc<SharedRowCache>),
+}
+
+impl CacheBackend {
+    #[cfg(test)]
+    fn truncate_payload_for_test(&mut self) {
+        match self {
+            Self::Private(cache) => cache.truncate_payload_for_test(),
+            Self::Shared(cache) => cache.truncate_payload_for_test(),
+        }
+    }
+}
+
+/// Bounded per-rank gather/miss scratch workspace for [`CachedReader`].
+///
+/// Factored out of `DiskReader` so both production direct-I/O paths and pure-CPU multi-rank
+/// unit tests execute the exact same shared-cache probe, publish-before-wait, fallback,
+/// deferred-commit, and advisory-warm logic.
+struct CachedScratch {
     requests: Vec<(i64, usize)>,
     miss_ids: Vec<i64>,
     miss_groups: Vec<(usize, usize)>,
     hit_groups: Vec<(usize, usize, usize)>,
+    bucketed_runs: Vec<(i64, usize, usize)>,
+    coalesced_waits: Vec<(i64, usize, usize, Arc<InflightRow>)>,
     miss_output: Vec<u8>,
+    wait_row_buf: Vec<u8>,
     pending_commit: Option<[usize; 2]>,
     max_rows: usize,
+}
+
+/// Workspace bytes reserved per delivery group for one [`CachedReader`] using a
+/// [`SharedRowCache`]. Deducted once per sharing group from the table's total host budget
+/// before sizing the shared payload pool so aggregate host memory stays within budget.
+pub(crate) fn cached_reader_shared_workspace_bytes(max_rows: usize, row_bytes: usize) -> Result<usize> {
+    if max_rows == 0 {
+        return Err("embedding row cache requires a nonzero gather capacity".into());
+    }
+    max_rows
+        .checked_mul(
+            size_of::<(i64, usize)>()
+                + size_of::<i64>()
+                + size_of::<(usize, usize)>()
+                + size_of::<(i64, usize, usize)>()
+                + size_of::<(i64, usize, usize, Arc<InflightRow>)>()
+                + row_bytes,
+        )
+        .and_then(|n| n.checked_add(row_bytes))
+        .and_then(|n| n.checked_add(size_of::<CachedReader>()))
+        .ok_or_else(|| "embedding row cache workspace size overflow".into())
+}
+
+fn allocated_workspace_vec<T: Copy>(len: usize, value: T) -> Result<Vec<T>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|e| format!("embedding row cache workspace: {e}"))?;
+    data.resize(len, value);
+    // Touch the entire workspace before KV sizing, including vectors
+    // whose length is cleared after allocation.
+    for index in (0..len).step_by((4096 / size_of::<T>()).max(1)) {
+        unsafe { data.as_mut_ptr().add(index).write_volatile(data[index]) };
+    }
+    Ok(data)
+}
+
+impl CachedScratch {
+    fn new_private(max_rows: usize, row_bytes: usize) -> Result<(Self, usize)> {
+        if max_rows == 0 {
+            return Err("embedding row cache requires a nonzero gather capacity".into());
+        }
+        let workspace = max_rows
+            .checked_mul(
+                size_of::<(i64, usize)>()
+                    + size_of::<i64>()
+                    + size_of::<(usize, usize)>()
+                    + size_of::<(usize, usize, usize)>()
+                    + row_bytes,
+            )
+            .and_then(|n| n.checked_add(size_of::<CachedReader>()))
+            .ok_or("embedding row cache workspace size overflow")?;
+        let mut requests = allocated_workspace_vec(max_rows, (0i64, 0usize))?;
+        let mut miss_ids = allocated_workspace_vec(max_rows, 0i64)?;
+        let mut miss_groups = allocated_workspace_vec(max_rows, (0usize, 0usize))?;
+        let mut hit_groups = allocated_workspace_vec(max_rows, (0usize, 0usize, 0usize))?;
+        requests.clear();
+        miss_ids.clear();
+        miss_groups.clear();
+        hit_groups.clear();
+        let miss_output = allocated_workspace_vec(max_rows * row_bytes, 0u8)?;
+        Ok((
+            Self {
+                requests,
+                miss_ids,
+                miss_groups,
+                hit_groups,
+                bucketed_runs: Vec::new(),
+                coalesced_waits: Vec::new(),
+                miss_output,
+                wait_row_buf: Vec::new(),
+                pending_commit: None,
+                max_rows,
+            },
+            workspace,
+        ))
+    }
+
+    fn new_shared(max_rows: usize, row_bytes: usize) -> Result<(Self, usize)> {
+        let workspace = cached_reader_shared_workspace_bytes(max_rows, row_bytes)?;
+        let mut requests = allocated_workspace_vec(max_rows, (0i64, 0usize))?;
+        let mut miss_ids = allocated_workspace_vec(max_rows, 0i64)?;
+        let mut miss_groups = allocated_workspace_vec(max_rows, (0usize, 0usize))?;
+        let mut bucketed_runs = allocated_workspace_vec(max_rows, (0i64, 0usize, 0usize))?;
+        requests.clear();
+        miss_ids.clear();
+        miss_groups.clear();
+        bucketed_runs.clear();
+        let mut coalesced_waits = Vec::new();
+        coalesced_waits
+            .try_reserve_exact(max_rows)
+            .map_err(|e| format!("embedding row cache workspace: {e}"))?;
+        let miss_output = allocated_workspace_vec(max_rows * row_bytes, 0u8)?;
+        let wait_row_buf = allocated_workspace_vec(row_bytes, 0u8)?;
+        Ok((
+            Self {
+                requests,
+                miss_ids,
+                miss_groups,
+                hit_groups: Vec::new(),
+                bucketed_runs,
+                coalesced_waits,
+                miss_output,
+                wait_row_buf,
+                pending_commit: None,
+                max_rows,
+            },
+            workspace,
+        ))
+    }
+
+    fn clear_pending_commit(&mut self) {
+        self.pending_commit = None;
+        self.miss_ids.clear();
+    }
+
+    fn gather_shared_with_fetch(
+        &mut self,
+        shared: &SharedRowCache,
+        stats: &Stats,
+        planes: &Planes,
+        ids: &[i64],
+        output: &mut [u8],
+        mut fetch: impl FnMut(&[i64], &mut [u8]) -> Result<()>,
+    ) -> Result<bool> {
+        self.clear_pending_commit();
+        if ids.len() > self.max_rows {
+            return Err("embedding gather exceeds the row cache workspace capacity".into());
+        }
+        let weights = planes.weights.row_bytes;
+        let scales = planes.scale_row_bytes();
+        let row_bytes = weights + scales;
+        let scale_base = ids.len() * weights;
+        self.requests.clear();
+        for (row, &id) in ids.iter().enumerate() {
+            if id < 0 {
+                output[row * weights..(row + 1) * weights].fill(0);
+                if scales > 0 {
+                    output[scale_base + row * scales..scale_base + (row + 1) * scales].fill(0);
+                }
+            } else {
+                self.requests.push((id, row));
+            }
+        }
+        self.requests.sort_unstable_by_key(|&(id, _)| id);
+
+        let (hits, owned_guard) = shared.probe_and_claim_batch(
+            &self.requests,
+            output,
+            weights,
+            scales,
+            scale_base,
+            &mut self.bucketed_runs,
+            &mut self.miss_ids,
+            &mut self.miss_groups,
+            &mut self.coalesced_waits,
+        );
+        let owned_count = self.miss_ids.len();
+        let coalesced_count = self.coalesced_waits.len();
+        stats.hits.fetch_add(hits, Ordering::Relaxed);
+        stats
+            .misses
+            .fetch_add((owned_count + coalesced_count) as u64, Ordering::Relaxed);
+
+        // Step A (strict publish-before-wait): fetch and publish all misses owned by this rank
+        // before waiting on any sibling rank's in-flight misses so cyclic wait deadlocks cannot
+        // occur when concurrent batches overlap on multiple row IDs.
+        if owned_count > 0 {
+            if let Err(error) = fetch(&self.miss_ids, &mut self.miss_output[..owned_count * row_bytes])
+            {
+                drop(owned_guard);
+                self.coalesced_waits.clear();
+                self.clear_pending_commit();
+                return Err(error);
+            }
+            for (index, &(begin, end)) in self.miss_groups.iter().enumerate() {
+                let w = &self.miss_output[index * weights..(index + 1) * weights];
+                let s = &self.miss_output[owned_count * weights + index * scales
+                    ..owned_count * weights + (index + 1) * scales];
+                for &(_, row) in &self.requests[begin..end] {
+                    output[row * weights..(row + 1) * weights].copy_from_slice(w);
+                    if scales > 0 {
+                        output[scale_base + row * scales..scale_base + (row + 1) * scales]
+                            .copy_from_slice(s);
+                    }
+                }
+            }
+            owned_guard.publish_all(&self.miss_output, owned_count, weights, scales);
+        } else {
+            drop(owned_guard);
+        }
+
+        // Step B: wait on coalesced misses owned by sibling ranks. If an owner failed or panicked,
+        // fall back to fetching those rows directly through our own `fetch`.
+        if !self.coalesced_waits.is_empty() {
+            let mut fallback_ids: Vec<i64> = Vec::new();
+            let mut fallback_groups: Vec<(usize, usize)> = Vec::new();
+            for (id, begin, end, inflight) in self.coalesced_waits.drain(..) {
+                if inflight.wait_copy(&mut self.wait_row_buf[..row_bytes]) {
+                    let w = &self.wait_row_buf[..weights];
+                    let s = &self.wait_row_buf[weights..row_bytes];
+                    for &(_, row) in &self.requests[begin..end] {
+                        output[row * weights..(row + 1) * weights].copy_from_slice(w);
+                        if scales > 0 {
+                            output[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                .copy_from_slice(s);
+                        }
+                    }
+                } else {
+                    fallback_ids.push(id);
+                    fallback_groups.push((begin, end));
+                }
+            }
+            if !fallback_ids.is_empty() {
+                let fb_count = fallback_ids.len();
+                let mut fb_out = vec![0u8; fb_count * row_bytes];
+                if let Err(error) = fetch(&fallback_ids, &mut fb_out) {
+                    self.clear_pending_commit();
+                    return Err(error);
+                }
+                for (index, &(begin, end)) in fallback_groups.iter().enumerate() {
+                    let w = &fb_out[index * weights..(index + 1) * weights];
+                    let s = &fb_out
+                        [fb_count * weights + index * scales..fb_count * weights + (index + 1) * scales];
+                    for &(_, row) in &self.requests[begin..end] {
+                        output[row * weights..(row + 1) * weights].copy_from_slice(w);
+                        if scales > 0 {
+                            output[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                .copy_from_slice(s);
+                        }
+                    }
+                }
+                let (added, evicted) = shared.commit_batch(&fallback_ids, &fb_out, weights, scales);
+                stats.resident_rows.fetch_add(added, Ordering::Relaxed);
+                stats.evictions.fetch_add(evicted, Ordering::Relaxed);
+            }
+        }
+
+        if owned_count > 0 {
+            self.pending_commit = Some([weights, scales]);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn commit_shared_misses(&mut self, shared: &SharedRowCache, stats: &Stats) {
+        let Some([weights, scales]) = self.pending_commit.take() else {
+            self.miss_ids.clear();
+            return;
+        };
+        let count = self.miss_ids.len();
+        if count == 0 {
+            return;
+        }
+        let (added, evicted) = shared.commit_batch(&self.miss_ids, &self.miss_output, weights, scales);
+        self.miss_ids.clear();
+        stats.resident_rows.fetch_add(added, Ordering::Relaxed);
+        stats.evictions.fetch_add(evicted, Ordering::Relaxed);
+    }
+
+    fn warm_shared_with_fetch(
+        &mut self,
+        shared: &SharedRowCache,
+        stats: &Stats,
+        planes: &Planes,
+        ids: &[i64],
+        mut fetch: impl FnMut(&[i64], &mut [u8]) -> Result<()>,
+    ) -> Result<usize> {
+        self.clear_pending_commit();
+        let weights = planes.weights.row_bytes;
+        let scales = planes.scale_row_bytes();
+        let limit = planes.weights.nbytes / weights;
+        let mut total_loaded = 0usize;
+        let mut candidates: Vec<i64> = Vec::new();
+        for chunk in ids.chunks(self.max_rows) {
+            candidates.clear();
+            for &id in chunk {
+                if id >= 0 && (id as usize) < limit {
+                    candidates.push(id);
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            let guard = shared.claim_warm_batch(&candidates, &mut self.miss_ids);
+            if self.miss_ids.is_empty() {
+                drop(guard);
+                continue;
+            }
+            let count = self.miss_ids.len();
+            if let Err(error) = fetch(
+                &self.miss_ids,
+                &mut self.miss_output[..count * (weights + scales)],
+            ) {
+                drop(guard);
+                self.miss_ids.clear();
+                return Err(error);
+            }
+            let (added, evicted) =
+                guard.publish_and_insert_advisory(&self.miss_output, count, weights, scales);
+            self.miss_ids.clear();
+            stats.resident_rows.fetch_add(added, Ordering::Relaxed);
+            stats.evictions.fetch_add(evicted, Ordering::Relaxed);
+            stats
+                .prefetch_rows_loaded
+                .fetch_add(count as u64, Ordering::Relaxed);
+            total_loaded += count;
+        }
+        Ok(total_loaded)
+    }
+}
+
+struct CachedReader {
+    disk: DiskReader,
+    cache: CacheBackend,
+    scratch: CachedScratch,
 }
 
 fn copy_cached_hits_slice(
@@ -2414,44 +2887,11 @@ fn copy_cached_hits(
 
 impl CachedReader {
     fn new(disk: DiskReader, planes: &Planes, budget: usize, max_rows: usize) -> Result<Self> {
-        if max_rows == 0 {
-            return Err("embedding row cache requires a nonzero gather capacity".into());
-        }
         let row_bytes = planes.row_bytes();
-        let workspace = max_rows
-            .checked_mul(
-                size_of::<(i64, usize)>()
-                    + size_of::<i64>()
-                    + size_of::<(usize, usize)>()
-                    + size_of::<(usize, usize, usize)>()
-                    + row_bytes,
-            )
-            .and_then(|n| n.checked_add(size_of::<Self>()))
-            .ok_or("embedding row cache workspace size overflow")?;
+        let (scratch, workspace) = CachedScratch::new_private(max_rows, row_bytes)?;
         let payload_budget = budget
             .checked_sub(workspace)
             .ok_or("embedding row cache budget cannot hold its bounded miss workspace")?;
-        fn allocated<T: Copy>(len: usize, value: T) -> Result<Vec<T>> {
-            let mut data = Vec::new();
-            data.try_reserve_exact(len)
-                .map_err(|e| format!("embedding row cache workspace: {e}"))?;
-            data.resize(len, value);
-            // Touch the entire workspace before KV sizing, including vectors
-            // whose length is cleared after allocation.
-            for index in (0..len).step_by((4096 / size_of::<T>()).max(1)) {
-                unsafe { data.as_mut_ptr().add(index).write_volatile(data[index]) };
-            }
-            Ok(data)
-        }
-        let mut requests = allocated(max_rows, (0i64, 0usize))?;
-        let mut miss_ids = allocated(max_rows, 0i64)?;
-        let mut miss_groups = allocated(max_rows, (0usize, 0usize))?;
-        let mut hit_groups = allocated(max_rows, (0usize, 0usize, 0usize))?;
-        requests.clear();
-        miss_ids.clear();
-        miss_groups.clear();
-        hit_groups.clear();
-        let miss_output = allocated(max_rows * row_bytes, 0u8)?;
         let cache = RowCache::new(
             payload_budget,
             planes.weights.nbytes / planes.weights.row_bytes,
@@ -2466,20 +2906,48 @@ impl CachedReader {
             .fetch_add(bytes as u64, Ordering::Relaxed);
         Ok(Self {
             disk,
-            cache,
-            requests,
-            miss_ids,
-            miss_groups,
-            hit_groups,
-            miss_output,
-            pending_commit: None,
-            max_rows,
+            cache: CacheBackend::Private(cache),
+            scratch,
+        })
+    }
+
+    fn new_shared(
+        disk: DiskReader,
+        planes: &Planes,
+        shared_payload_budget: usize,
+        max_rows: usize,
+        shared_planes: &ResidentPlanes,
+    ) -> Result<Self> {
+        let row_bytes = planes.row_bytes();
+        let (scratch, workspace) = CachedScratch::new_shared(max_rows, row_bytes)?;
+        let (shared_cache, fresh) = shared_planes.get_or_create_row_cache(
+            planes,
+            shared_payload_budget,
+            planes.weights.nbytes / planes.weights.row_bytes,
+            row_bytes,
+        )?;
+        if fresh {
+            disk.stats
+                .capacity_rows
+                .fetch_add(shared_cache.capacity() as u64, Ordering::Relaxed);
+            disk.stats.cache_bytes.fetch_add(
+                (shared_cache.bytes() + workspace) as u64,
+                Ordering::Relaxed,
+            );
+        } else {
+            disk.stats
+                .cache_bytes
+                .fetch_add(workspace as u64, Ordering::Relaxed);
+        }
+        Ok(Self {
+            disk,
+            cache: CacheBackend::Shared(shared_cache),
+            scratch,
         })
     }
 
     fn clear_pending_commit(&mut self) {
-        self.pending_commit = None;
-        self.miss_ids.clear();
+        self.scratch.clear_pending_commit();
     }
 
     /// Populate `output` from cached hits and direct-I/O misses without inserting
@@ -2492,16 +2960,32 @@ impl CachedReader {
         ids: &[i64],
         output: &mut [u8],
     ) -> Result<bool> {
-        self.clear_pending_commit();
-        if ids.len() > self.max_rows {
+        let cache = match &mut self.cache {
+            CacheBackend::Shared(shared) => {
+                let disk = &mut self.disk;
+                let stats = Arc::clone(&disk.stats);
+                return self.scratch.gather_shared_with_fetch(
+                    shared,
+                    &stats,
+                    planes,
+                    ids,
+                    output,
+                    |miss_ids, out| disk.gather(pool, planes, miss_ids, out),
+                );
+            }
+            CacheBackend::Private(cache) => cache,
+        };
+        let scratch = &mut self.scratch;
+        scratch.clear_pending_commit();
+        if ids.len() > scratch.max_rows {
             return Err("embedding gather exceeds the row cache workspace capacity".into());
         }
         let weights = planes.weights.row_bytes;
         let scales = planes.scale_row_bytes();
         let scale_base = ids.len() * weights;
-        self.requests.clear();
-        self.miss_groups.clear();
-        self.hit_groups.clear();
+        scratch.requests.clear();
+        scratch.miss_groups.clear();
+        scratch.hit_groups.clear();
         for (row, &id) in ids.iter().enumerate() {
             if id < 0 {
                 output[row * weights..(row + 1) * weights].fill(0);
@@ -2509,29 +2993,30 @@ impl CachedReader {
                     output[scale_base + row * scales..scale_base + (row + 1) * scales].fill(0);
                 }
             } else {
-                self.requests.push((id, row));
+                scratch.requests.push((id, row));
             }
         }
-        self.requests.sort_unstable_by_key(|&(id, _)| id);
+        scratch.requests.sort_unstable_by_key(|&(id, _)| id);
         let mut begin = 0;
         let mut hits = 0;
-        while begin < self.requests.len() {
-            let id = self.requests[begin].0;
-            let end = sorted_run_end(&self.requests, begin, id);
-            if let Some(payload) = self.cache.get(id) {
+        while begin < scratch.requests.len() {
+            let id = scratch.requests[begin].0;
+            let end = sorted_run_end(&scratch.requests, begin, id);
+            if let Some(payload) = cache.get(id) {
                 hits += 1;
-                self.hit_groups
+                scratch
+                    .hit_groups
                     .push((payload.as_ptr() as usize, begin, end));
             } else {
-                self.miss_ids.push(id);
-                self.miss_groups.push((begin, end));
+                scratch.miss_ids.push(id);
+                scratch.miss_groups.push((begin, end));
             }
             begin = end;
         }
         copy_cached_hits(
             pool,
-            &self.hit_groups,
-            &self.requests,
+            &scratch.hit_groups,
+            &scratch.requests,
             output,
             weights,
             scales,
@@ -2541,25 +3026,25 @@ impl CachedReader {
         self.disk
             .stats
             .misses
-            .fetch_add(self.miss_ids.len() as u64, Ordering::Relaxed);
-        if self.miss_ids.is_empty() {
+            .fetch_add(scratch.miss_ids.len() as u64, Ordering::Relaxed);
+        if scratch.miss_ids.is_empty() {
             return Ok(false);
         }
-        let count = self.miss_ids.len();
+        let count = scratch.miss_ids.len();
         if let Err(error) = self.disk.gather(
             pool,
             planes,
-            &self.miss_ids,
-            &mut self.miss_output[..count * (weights + scales)],
+            &scratch.miss_ids,
+            &mut scratch.miss_output[..count * (weights + scales)],
         ) {
-            self.clear_pending_commit();
+            scratch.clear_pending_commit();
             return Err(error);
         }
-        for (index, &(begin, end)) in self.miss_groups.iter().enumerate() {
-            let w = &self.miss_output[index * weights..(index + 1) * weights];
-            let s = &self.miss_output
+        for (index, &(begin, end)) in scratch.miss_groups.iter().enumerate() {
+            let w = &scratch.miss_output[index * weights..(index + 1) * weights];
+            let s = &scratch.miss_output
                 [count * weights + index * scales..count * weights + (index + 1) * scales];
-            for &(_, row) in &self.requests[begin..end] {
+            for &(_, row) in &scratch.requests[begin..end] {
                 output[row * weights..(row + 1) * weights].copy_from_slice(w);
                 if scales > 0 {
                     output[scale_base + row * scales..scale_base + (row + 1) * scales]
@@ -2567,33 +3052,41 @@ impl CachedReader {
                 }
             }
         }
-        self.pending_commit = Some([weights, scales]);
+        scratch.pending_commit = Some([weights, scales]);
         Ok(true)
     }
 
     /// Insert misses fetched by the preceding successful [`Self::gather_into_output`]
     /// into the row cache after the staging frame has been signaled.
     fn commit_misses(&mut self) {
-        let Some([weights, scales]) = self.pending_commit.take() else {
-            self.miss_ids.clear();
+        let cache = match &mut self.cache {
+            CacheBackend::Shared(shared) => {
+                self.scratch.commit_shared_misses(shared, &self.disk.stats);
+                return;
+            }
+            CacheBackend::Private(cache) => cache,
+        };
+        let scratch = &mut self.scratch;
+        let Some([weights, scales]) = scratch.pending_commit.take() else {
+            scratch.miss_ids.clear();
             return;
         };
-        let count = self.miss_ids.len();
+        let count = scratch.miss_ids.len();
         if count == 0 {
             return;
         }
         let mut added = 0u64;
         let mut evicted = 0u64;
-        for (index, &id) in self.miss_ids.iter().enumerate() {
-            let w = &self.miss_output[index * weights..(index + 1) * weights];
-            let s = &self.miss_output
+        for (index, &id) in scratch.miss_ids.iter().enumerate() {
+            let w = &scratch.miss_output[index * weights..(index + 1) * weights];
+            let s = &scratch.miss_output
                 [count * weights + index * scales..count * weights + (index + 1) * scales];
             // Only complete successful disk gathers enter the immutable cache.
-            let inserted = self.cache.insert(id, w, s);
+            let inserted = cache.insert(id, w, s);
             added += u64::from(inserted.added);
             evicted += u64::from(inserted.evicted);
         }
-        self.miss_ids.clear();
+        scratch.miss_ids.clear();
         self.disk
             .stats
             .resident_rows
@@ -2605,56 +3098,71 @@ impl CachedReader {
     }
 
     fn warm(&mut self, pool: &GatherPool, planes: &Planes, ids: &[i64]) -> Result<usize> {
-        self.clear_pending_commit();
+        let cache = match &mut self.cache {
+            CacheBackend::Shared(shared) => {
+                let disk = &mut self.disk;
+                let stats = Arc::clone(&disk.stats);
+                return self.scratch.warm_shared_with_fetch(
+                    shared,
+                    &stats,
+                    planes,
+                    ids,
+                    |miss_ids, out| disk.gather(pool, planes, miss_ids, out),
+                );
+            }
+            CacheBackend::Private(cache) => cache,
+        };
+        let scratch = &mut self.scratch;
+        scratch.clear_pending_commit();
         let weights = planes.weights.row_bytes;
         let scales = planes.scale_row_bytes();
         let limit = planes.weights.nbytes / weights;
         let mut total_loaded = 0usize;
-        for chunk in ids.chunks(self.max_rows) {
-            self.miss_ids.clear();
+        for chunk in ids.chunks(scratch.max_rows) {
+            scratch.miss_ids.clear();
             for &id in chunk {
                 if id >= 0 && (id as usize) < limit {
-                    self.miss_ids.push(id);
+                    scratch.miss_ids.push(id);
                 }
             }
-            if self.miss_ids.is_empty() {
+            if scratch.miss_ids.is_empty() {
                 continue;
             }
-            self.miss_ids.sort_unstable();
-            self.miss_ids.dedup();
+            scratch.miss_ids.sort_unstable();
+            scratch.miss_ids.dedup();
             let mut misses = 0usize;
-            for index in 0..self.miss_ids.len() {
-                let id = self.miss_ids[index];
-                if !self.cache.pin_if_present(id) {
-                    self.miss_ids[misses] = id;
+            for index in 0..scratch.miss_ids.len() {
+                let id = scratch.miss_ids[index];
+                if !cache.pin_if_present(id) {
+                    scratch.miss_ids[misses] = id;
                     misses += 1;
                 }
             }
-            self.miss_ids.truncate(misses);
-            if self.miss_ids.is_empty() {
+            scratch.miss_ids.truncate(misses);
+            if scratch.miss_ids.is_empty() {
                 continue;
             }
-            let count = self.miss_ids.len();
+            let count = scratch.miss_ids.len();
             if let Err(error) = self.disk.gather(
                 pool,
                 planes,
-                &self.miss_ids,
-                &mut self.miss_output[..count * (weights + scales)],
+                &scratch.miss_ids,
+                &mut scratch.miss_output[..count * (weights + scales)],
             ) {
-                self.miss_ids.clear();
+                scratch.miss_ids.clear();
                 return Err(error);
             }
             let mut added = 0u64;
             let mut evicted = 0u64;
-            for (index, &id) in self.miss_ids.iter().enumerate() {
-                let w = &self.miss_output[index * weights..(index + 1) * weights];
-                let s = &self.miss_output
+            for (index, &id) in scratch.miss_ids.iter().enumerate() {
+                let w = &scratch.miss_output[index * weights..(index + 1) * weights];
+                let s = &scratch.miss_output
                     [count * weights + index * scales..count * weights + (index + 1) * scales];
-                let inserted = self.cache.insert_advisory(id, w, s);
+                let inserted = cache.insert_advisory(id, w, s);
                 added += u64::from(inserted.added);
                 evicted += u64::from(inserted.evicted);
             }
-            self.miss_ids.clear();
+            scratch.miss_ids.clear();
             self.disk
                 .stats
                 .resident_rows
@@ -3006,12 +3514,19 @@ impl Reader {
         resident_scales: bool,
     ) -> Result<Self> {
         let shared_planes = ResidentPlanes::new();
+        let cache_plan = if cache_bytes == 0 {
+            TableCachePlan::Disabled
+        } else {
+            TableCachePlan::Private {
+                total_budget: cache_bytes,
+            }
+        };
         Self::from_files_impl(
             files,
             planes,
             resident,
             false,
-            cache_bytes,
+            cache_plan,
             max_rows,
             stats,
             workers,
@@ -3055,6 +3570,7 @@ impl Reader {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn from_files_sharing_mapped(
         files: &[Arc<File>],
         planes: &Planes,
@@ -3069,12 +3585,50 @@ impl Reader {
         progress: Option<&Phase>,
         shared_planes: &ResidentPlanes,
     ) -> Result<Self> {
+        let cache_plan = if cache_bytes == 0 {
+            TableCachePlan::Disabled
+        } else {
+            TableCachePlan::Private {
+                total_budget: cache_bytes,
+            }
+        };
+        Self::from_files_sharing_planned(
+            files,
+            planes,
+            resident,
+            map_weights,
+            cache_plan,
+            max_rows,
+            stats,
+            workers,
+            resident_scales,
+            thp,
+            progress,
+            shared_planes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_files_sharing_planned(
+        files: &[Arc<File>],
+        planes: &Planes,
+        resident: bool,
+        map_weights: bool,
+        cache_plan: TableCachePlan,
+        max_rows: usize,
+        stats: Arc<Stats>,
+        workers: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
+        shared_planes: &ResidentPlanes,
+    ) -> Result<Self> {
         Self::from_files_impl(
             files,
             planes,
             resident,
             map_weights,
-            cache_bytes,
+            cache_plan,
             max_rows,
             stats,
             workers,
@@ -3100,12 +3654,19 @@ impl Reader {
         total_depth: usize,
     ) -> Result<Self> {
         let shared_planes = ResidentPlanes::new();
+        let cache_plan = if cache_bytes == 0 {
+            TableCachePlan::Disabled
+        } else {
+            TableCachePlan::Private {
+                total_budget: cache_bytes,
+            }
+        };
         Self::from_files_impl(
             files,
             planes,
             resident,
             false,
-            cache_bytes,
+            cache_plan,
             max_rows,
             stats,
             workers,
@@ -3123,7 +3684,7 @@ impl Reader {
         planes: &Planes,
         resident: bool,
         map_weights: bool,
-        cache_bytes: usize,
+        cache_plan: TableCachePlan,
         max_rows: usize,
         stats: Arc<Stats>,
         workers: usize,
@@ -3135,7 +3696,7 @@ impl Reader {
     ) -> Result<Self> {
         #[cfg(not(target_os = "linux"))]
         let _ = map_weights;
-        if (resident || map_weights) && cache_bytes != 0 {
+        if (resident || map_weights) && cache_plan.is_enabled() {
             return Err("embedding row cache requires disk table storage".into());
         }
         if planes
@@ -3200,15 +3761,20 @@ impl Reader {
                     )?);
                 }
             }
-            if cache_bytes != 0 {
-                Data::Cached(Box::new(CachedReader::new(
+            match cache_plan {
+                TableCachePlan::Disabled => Data::Disk(disk),
+                TableCachePlan::Private { total_budget } => Data::Cached(Box::new(
+                    CachedReader::new(disk, planes, total_budget, max_rows)?,
+                )),
+                TableCachePlan::Shared {
+                    shared_payload_budget,
+                } => Data::Cached(Box::new(CachedReader::new_shared(
                     disk,
                     planes,
-                    cache_bytes,
+                    shared_payload_budget,
                     max_rows,
-                )?))
-            } else {
-                Data::Disk(disk)
+                    shared_planes,
+                )?)),
             }
         };
         Ok(Self {
@@ -5925,6 +6491,317 @@ CapEff:\t0000000000004000
             eprintln!(
                 "BENCH_ENGRAM resident_scales_n{batch_rows}: ref_med={ref_us:.2}us opt_med={opt_us:.2}us speedup={:.2}x",
                 ref_us / opt_us
+            );
+        }
+    }
+
+    #[test]
+    fn resident_planes_get_or_create_row_cache_deduplicates_across_four_ranks_and_recovers_from_error()
+    {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let planes = Planes::two(
+            Plane::single(0, 0, 100_000 * 256, 256),
+            Plane::single(1, 0, 100_000 * 8, 8),
+        );
+        let shared = Arc::new(ResidentPlanes::new());
+        let bar = Arc::new(Barrier::new(4));
+        let fresh_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let shared = Arc::clone(&shared);
+            let planes = planes.clone();
+            let bar = Arc::clone(&bar);
+            let fresh_count = Arc::clone(&fresh_count);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let (cache, fresh) = shared
+                    .get_or_create_row_cache(&planes, 2 << 20, 100_000, 264)
+                    .unwrap();
+                if fresh {
+                    fresh_count.fetch_add(1, Ordering::Relaxed);
+                }
+                cache
+            }));
+        }
+        let caches: Vec<Arc<SharedRowCache>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(shared.shared_cache_len(), 1);
+        assert_eq!(fresh_count.load(Ordering::Relaxed), 1);
+        for c in &caches[1..] {
+            assert!(Arc::ptr_eq(&caches[0], c));
+        }
+
+        // Error propagation: impossible budget fails cleanly without hanging sibling loaders.
+        let bad_planes = Planes::single(Plane::single(0, 4096, 1000 * 256, 256));
+        let err_bar = Arc::new(Barrier::new(2));
+        let mut err_handles = Vec::new();
+        for _ in 0..2 {
+            let shared = Arc::clone(&shared);
+            let bad_planes = bad_planes.clone();
+            let err_bar = Arc::clone(&err_bar);
+            err_handles.push(std::thread::spawn(move || {
+                err_bar.wait();
+                shared
+                    .get_or_create_row_cache(&bad_planes, 64, 1000, 256)
+                    .is_err()
+            }));
+        }
+        for h in err_handles {
+            assert!(h.join().unwrap());
+        }
+    }
+
+    #[test]
+    fn cached_scratch_shared_four_rank_gather_fallback_commit_and_warm_parity() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let weights = 64usize;
+        let scales = 8usize;
+        let row_bytes = weights + scales;
+        let total_rows = 4096usize;
+        let planes = Planes::two(
+            Plane::single(0, 0, total_rows * weights, weights),
+            Plane::single(1, 0, total_rows * scales, scales),
+        );
+        let shared_planes = ResidentPlanes::new();
+        let (shared_cache, fresh) = shared_planes
+            .get_or_create_row_cache(&planes, 2 << 20, total_rows, row_bytes)
+            .unwrap();
+        assert!(fresh);
+
+        let make_row = |id: i64| -> (Vec<u8>, Vec<u8>) {
+            let w: Vec<u8> = (0..weights)
+                .map(|j| ((id as usize * 31 + j * 7 + 3) & 0xFF) as u8)
+                .collect();
+            let s: Vec<u8> = (0..scales)
+                .map(|j| ((id as usize * 17 + j * 13 + 5) & 0xFF) as u8)
+                .collect();
+            (w, s)
+        };
+        let fill_fetch = |miss_ids: &[i64], out: &mut [u8]| {
+            let count = miss_ids.len();
+            for (idx, &id) in miss_ids.iter().enumerate() {
+                let (w, s) = make_row(id);
+                out[idx * weights..(idx + 1) * weights].copy_from_slice(&w);
+                out[count * weights + idx * scales..count * weights + (idx + 1) * scales]
+                    .copy_from_slice(&s);
+            }
+        };
+
+        // 1. Narrow 4-rank concurrent gather via `CachedScratch::gather_shared_with_fetch`:
+        //    proves 4x -> 1x fetch deduplication, deferred commit, and 100% cache hit on wave 2.
+        let ids: Vec<i64> = (0..64)
+            .map(|i| if i % 11 == 0 { -1 } else { (i % 40) as i64 })
+            .collect();
+        let mut expected = vec![0u8; ids.len() * row_bytes];
+        let scale_base = ids.len() * weights;
+        for (pos, &id) in ids.iter().enumerate() {
+            if id >= 0 {
+                let (w, s) = make_row(id);
+                expected[pos * weights..(pos + 1) * weights].copy_from_slice(&w);
+                expected[scale_base + pos * scales..scale_base + (pos + 1) * scales]
+                    .copy_from_slice(&s);
+            }
+        }
+        let mut unique_ids: Vec<i64> = ids.iter().copied().filter(|&id| id >= 0).collect();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+
+        let disk_rows = Arc::new(AtomicUsize::new(0));
+        let owner_entered = Arc::new(AtomicUsize::new(0));
+        let after_commit = Arc::new(Barrier::new(4));
+        let stats_per_rank: Vec<Arc<Stats>> = (0..4).map(|_| Arc::new(Stats::default())).collect();
+
+        std::thread::scope(|scope| {
+            for rank in 0..4usize {
+                let shared_cache = Arc::clone(&shared_cache);
+                let planes = &planes;
+                let ids = &ids;
+                let expected = &expected;
+                let disk_rows = Arc::clone(&disk_rows);
+                let owner_entered = Arc::clone(&owner_entered);
+                let after_commit = Arc::clone(&after_commit);
+                let stats = Arc::clone(&stats_per_rank[rank]);
+                scope.spawn(move || {
+                    let (mut scratch, ws) = CachedScratch::new_shared(256, row_bytes).unwrap();
+                    assert_eq!(
+                        ws,
+                        cached_reader_shared_workspace_bytes(256, row_bytes).unwrap()
+                    );
+                    if rank != 0 {
+                        while owner_entered.load(Ordering::Acquire) == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                    let mut out = vec![0u8; ids.len() * row_bytes];
+                    let pending = scratch
+                        .gather_shared_with_fetch(
+                            &shared_cache,
+                            &stats,
+                            planes,
+                            ids,
+                            &mut out,
+                            |miss_ids, mout| {
+                                if rank == 0 {
+                                    owner_entered.store(1, Ordering::Release);
+                                    // Brief hold so ranks 1..3 observe in-flight claims and coalesce.
+                                    std::thread::sleep(Duration::from_millis(15));
+                                }
+                                disk_rows.fetch_add(miss_ids.len(), Ordering::Relaxed);
+                                fill_fetch(miss_ids, mout);
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(&out, expected, "rank {rank} wave 1 output mismatch");
+                    if pending {
+                        scratch.commit_shared_misses(&shared_cache, &stats);
+                    }
+                    after_commit.wait();
+
+                    // Wave 2: 100% shared cache hit with zero fetches.
+                    out.fill(0);
+                    let pending2 = scratch
+                        .gather_shared_with_fetch(
+                            &shared_cache,
+                            &stats,
+                            planes,
+                            ids,
+                            &mut out,
+                            |_, _| panic!("wave 2 must hit 100% in SharedRowCache"),
+                        )
+                        .unwrap();
+                    assert!(!pending2);
+                    assert_eq!(&out, expected, "rank {rank} wave 2 output mismatch");
+                });
+            }
+        });
+        assert_eq!(
+            disk_rows.load(Ordering::Relaxed),
+            unique_ids.len(),
+            "4-rank narrow gather via CachedScratch must fetch each unique ID once"
+        );
+
+        // 2. Owner error fallback: rank 0 fails its fetch while rank 1 coalesces onto the same
+        //    uncached IDs; rank 1 wakes cleanly, falls back to its own fetch, and populates exact
+        //    output bytes + shared cache.
+        let fb_ids: Vec<i64> = (500..516).collect();
+        let mut fb_expected = vec![0u8; fb_ids.len() * row_bytes];
+        let fb_scale_base = fb_ids.len() * weights;
+        for (pos, &id) in fb_ids.iter().enumerate() {
+            let (w, s) = make_row(id);
+            fb_expected[pos * weights..(pos + 1) * weights].copy_from_slice(&w);
+            fb_expected[fb_scale_base + pos * scales..fb_scale_base + (pos + 1) * scales]
+                .copy_from_slice(&s);
+        }
+        let fb_owner_in_fetch = Arc::new(AtomicUsize::new(0));
+        let fb_r1_fell_back = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let sc0 = Arc::clone(&shared_cache);
+            let st0 = Arc::new(Stats::default());
+            let in_fetch0 = Arc::clone(&fb_owner_in_fetch);
+            let planes_ref = &planes;
+            let fb_ids_ref = &fb_ids;
+            scope.spawn(move || {
+                let (mut scratch0, _) = CachedScratch::new_shared(256, row_bytes).unwrap();
+                let mut out0 = vec![0u8; fb_ids_ref.len() * row_bytes];
+                let res = scratch0.gather_shared_with_fetch(
+                    &sc0,
+                    &st0,
+                    planes_ref,
+                    fb_ids_ref,
+                    &mut out0,
+                    |_, _| {
+                        in_fetch0.store(1, Ordering::Release);
+                        std::thread::sleep(Duration::from_millis(15));
+                        Err("simulated owner disk error".into())
+                    },
+                );
+                assert!(res.is_err());
+            });
+
+            let sc1 = Arc::clone(&shared_cache);
+            let st1 = Arc::new(Stats::default());
+            let in_fetch1 = Arc::clone(&fb_owner_in_fetch);
+            let fell_back = Arc::clone(&fb_r1_fell_back);
+            let fb_expected_ref = &fb_expected;
+            scope.spawn(move || {
+                while in_fetch1.load(Ordering::Acquire) == 0 {
+                    std::thread::yield_now();
+                }
+                let (mut scratch1, _) = CachedScratch::new_shared(256, row_bytes).unwrap();
+                let mut out1 = vec![0u8; fb_ids_ref.len() * row_bytes];
+                let pending = scratch1
+                    .gather_shared_with_fetch(
+                        &sc1,
+                        &st1,
+                        planes_ref,
+                        fb_ids_ref,
+                        &mut out1,
+                        |miss_ids, mout| {
+                            fell_back.fetch_add(miss_ids.len(), Ordering::Relaxed);
+                            fill_fetch(miss_ids, mout);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert!(!pending, "fallback rows commit immediately during fallback");
+                assert_eq!(&out1, fb_expected_ref);
+            });
+        });
+        assert_eq!(fb_r1_fell_back.load(Ordering::Relaxed), fb_ids.len());
+
+        // 3. Advisory warm via `CachedScratch::warm_shared_with_fetch` populates SharedRowCache
+        //    so a subsequent gather on another rank hits 100% with zero disk fetches.
+        let warm_ids: Vec<i64> = (900..924).collect();
+        let (mut warm_scratch, _) = CachedScratch::new_shared(256, row_bytes).unwrap();
+        let warm_stats = Stats::default();
+        let loaded = warm_scratch
+            .warm_shared_with_fetch(&shared_cache, &warm_stats, &planes, &warm_ids, |ids, out| {
+                fill_fetch(ids, out);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(loaded, warm_ids.len());
+        assert_eq!(
+            warm_stats.prefetch_rows_loaded.load(Ordering::Relaxed) as usize,
+            warm_ids.len()
+        );
+        // Second warm on the same IDs loads 0 rows (all already resident & pinned).
+        let loaded_again = warm_scratch
+            .warm_shared_with_fetch(&shared_cache, &warm_stats, &planes, &warm_ids, |_, _| {
+                panic!("already-resident rows must not be re-fetched by advisory warm")
+            })
+            .unwrap();
+        assert_eq!(loaded_again, 0);
+        // Subsequent live gather on another scratch hits 100% with zero disk reads.
+        let (mut check_scratch, _) = CachedScratch::new_shared(256, row_bytes).unwrap();
+        let mut check_out = vec![0u8; warm_ids.len() * row_bytes];
+        let pending = check_scratch
+            .gather_shared_with_fetch(
+                &shared_cache,
+                &warm_stats,
+                &planes,
+                &warm_ids,
+                &mut check_out,
+                |_, _| panic!("warmed rows must hit 100% in SharedRowCache"),
+            )
+            .unwrap();
+        assert!(!pending);
+        for (pos, &id) in warm_ids.iter().enumerate() {
+            let (ew, es) = make_row(id);
+            assert_eq!(&check_out[pos * weights..(pos + 1) * weights], &ew[..]);
+            assert_eq!(
+                &check_out
+                    [warm_ids.len() * weights + pos * scales..warm_ids.len() * weights + (pos + 1) * scales],
+                &es[..]
             );
         }
     }

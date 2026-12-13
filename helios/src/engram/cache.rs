@@ -6,10 +6,16 @@
 //! Fixed-capacity, two-choice four-way row storage for immutable embedding tables.
 
 use crate::Result;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Condvar, Mutex},
+};
 
 const WAYS: usize = 4;
 const PINNED: u64 = 1 << 63;
 const CLOCK_MASK: u64 = !PINNED;
+/// Maximum independent shards for [`SharedRowCache`]. Power of two so shard routing is a mask.
+pub(super) const MAX_SHARED_SHARDS: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -383,6 +389,568 @@ impl RowCache {
     #[cfg(test)]
     pub(super) fn truncate_payload_for_test(&mut self) {
         self.payload.clear();
+    }
+}
+
+#[inline]
+fn shared_shard_index(hash: u64, shard_mask: usize) -> usize {
+    // Golden-ratio odd multiplier decorrelates top shard bits from intra-shard
+    // `hash % sets` and `(hash >> 32) % (sets - 1)` candidate-set placement.
+    ((hash.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize & shard_mask
+}
+
+enum InflightOutcome {
+    Loading,
+    /// Fetched `[weights || scales]` bytes (`row_bytes` long) published to coalesced waiters.
+    Ready(Box<[u8]>),
+    /// Owner failed or panicked before publishing; waiters fall back to fetching the row directly.
+    Failed,
+}
+
+/// Single-flight rendezvous for an in-flight disk miss shared across concurrent ranks.
+pub(super) struct InflightRow {
+    state: Mutex<InflightOutcome>,
+    ready: Condvar,
+}
+
+impl InflightRow {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InflightOutcome::Loading),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn publish_ready(&self, bytes: Box<[u8]>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = InflightOutcome::Ready(bytes);
+        drop(guard);
+        self.ready.notify_all();
+    }
+
+    fn publish_failed(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, InflightOutcome::Loading) {
+            *guard = InflightOutcome::Failed;
+        }
+        drop(guard);
+        self.ready.notify_all();
+    }
+
+    /// Blocks until the owner finishes fetching this row. Copies `[weights || scales]` into `out`
+    /// and returns `true` on success, or returns `false` if the owner failed/panicked.
+    pub(super) fn wait_copy(&self, out: &mut [u8]) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &*guard {
+                InflightOutcome::Loading => {
+                    guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                InflightOutcome::Ready(bytes) => {
+                    debug_assert_eq!(bytes.len(), out.len());
+                    out.copy_from_slice(bytes);
+                    return true;
+                }
+                InflightOutcome::Failed => return false,
+            }
+        }
+    }
+}
+
+struct ShardState {
+    cache: RowCache,
+    inflight: HashMap<i64, Arc<InflightRow>>,
+}
+
+struct Shard {
+    state: Mutex<ShardState>,
+}
+
+/// Claim on an in-flight row registered by the rank that won single-flight ownership.
+struct OwnedMissClaim {
+    shard: usize,
+    id: i64,
+    inflight: Arc<InflightRow>,
+}
+
+/// RAII guard for all in-flight row misses owned by one rank during a gather or advisory warm.
+///
+/// If dropped without calling [`Self::publish_all`] or [`Self::publish_and_insert_advisory`]
+/// (e.g. disk I/O error or unwind), removes every remaining claim from its shard and wakes
+/// coalesced waiters with `Failed` so no sibling rank can hang.
+pub(super) struct OwnedMissGuard<'a> {
+    cache: &'a SharedRowCache,
+    claims: Vec<OwnedMissClaim>,
+}
+
+impl OwnedMissGuard<'_> {
+    /// Removes every owned claim from its shard's in-flight table and publishes fetched bytes
+    /// to any coalesced sibling ranks. Because `claims` is grouped by shard, each touched shard
+    /// lock is acquired once and released before waking waiters (zero lock nesting).
+    pub(super) fn publish_all(
+        mut self,
+        miss_output: &[u8],
+        count: usize,
+        weights: usize,
+        scales: usize,
+    ) {
+        debug_assert_eq!(self.claims.len(), count);
+        let row_bytes = weights + scales;
+        let claims = std::mem::take(&mut self.claims);
+        let mut begin = 0usize;
+        while begin < claims.len() {
+            let shard_idx = claims[begin].shard;
+            let mut end = begin + 1;
+            while end < claims.len() && claims[end].shard == shard_idx {
+                end += 1;
+            }
+            {
+                let mut state = self.cache.shards[shard_idx]
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for claim in &claims[begin..end] {
+                    if state
+                        .inflight
+                        .get(&claim.id)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &claim.inflight))
+                    {
+                        state.inflight.remove(&claim.id);
+                    }
+                }
+            }
+            begin = end;
+        }
+        // Shard locks are now released and the map entries have been dropped. If `Arc::get_mut`
+        // succeeds, no waiter holds a clone (common Wide-mode disjoint case) so we skip both the
+        // row copy allocation and the condition-variable wake.
+        for (index, mut claim) in claims.into_iter().enumerate() {
+            if Arc::get_mut(&mut claim.inflight).is_none() {
+                let mut packed = vec![0u8; row_bytes].into_boxed_slice();
+                let w = &miss_output[index * weights..(index + 1) * weights];
+                let s = &miss_output
+                    [count * weights + index * scales..count * weights + (index + 1) * scales];
+                packed[..weights].copy_from_slice(w);
+                if scales > 0 {
+                    packed[weights..].copy_from_slice(s);
+                }
+                claim.inflight.publish_ready(packed);
+            }
+        }
+    }
+
+    /// Inserts advisory-warmed rows into their shards, removes in-flight claims, and wakes any
+    /// real gather that coalesced onto the warm fetch. Returns `(added, evicted)`.
+    pub(super) fn publish_and_insert_advisory(
+        mut self,
+        miss_output: &[u8],
+        count: usize,
+        weights: usize,
+        scales: usize,
+    ) -> (u64, u64) {
+        debug_assert_eq!(self.claims.len(), count);
+        let row_bytes = weights + scales;
+        let claims = std::mem::take(&mut self.claims);
+        let mut added = 0u64;
+        let mut evicted = 0u64;
+        let mut begin = 0usize;
+        while begin < claims.len() {
+            let shard_idx = claims[begin].shard;
+            let mut end = begin + 1;
+            while end < claims.len() && claims[end].shard == shard_idx {
+                end += 1;
+            }
+            {
+                let mut state = self.cache.shards[shard_idx]
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (offset, claim) in claims[begin..end].iter().enumerate() {
+                    let index = begin + offset;
+                    let w = &miss_output[index * weights..(index + 1) * weights];
+                    let s = &miss_output
+                        [count * weights + index * scales..count * weights + (index + 1) * scales];
+                    let inserted = state.cache.insert_advisory(claim.id, w, s);
+                    added += u64::from(inserted.added);
+                    evicted += u64::from(inserted.evicted);
+                    if state
+                        .inflight
+                        .get(&claim.id)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &claim.inflight))
+                    {
+                        state.inflight.remove(&claim.id);
+                    }
+                }
+            }
+            begin = end;
+        }
+        for (index, mut claim) in claims.into_iter().enumerate() {
+            if Arc::get_mut(&mut claim.inflight).is_none() {
+                let mut packed = vec![0u8; row_bytes].into_boxed_slice();
+                let w = &miss_output[index * weights..(index + 1) * weights];
+                let s = &miss_output
+                    [count * weights + index * scales..count * weights + (index + 1) * scales];
+                packed[..weights].copy_from_slice(w);
+                if scales > 0 {
+                    packed[weights..].copy_from_slice(s);
+                }
+                claim.inflight.publish_ready(packed);
+            }
+        }
+        (added, evicted)
+    }
+}
+
+impl Drop for OwnedMissGuard<'_> {
+    fn drop(&mut self) {
+        if self.claims.is_empty() {
+            return;
+        }
+        let claims = std::mem::take(&mut self.claims);
+        let mut begin = 0usize;
+        while begin < claims.len() {
+            let shard_idx = claims[begin].shard;
+            let mut end = begin + 1;
+            while end < claims.len() && claims[end].shard == shard_idx {
+                end += 1;
+            }
+            {
+                let mut state = self.cache.shards[shard_idx]
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for claim in &claims[begin..end] {
+                    if state
+                        .inflight
+                        .get(&claim.id)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &claim.inflight))
+                    {
+                        state.inflight.remove(&claim.id);
+                    }
+                }
+            }
+            begin = end;
+        }
+        for claim in claims {
+            claim.inflight.publish_failed();
+        }
+    }
+}
+
+/// Sharded concurrent row cache shared across multiple DP-EP delivery groups referencing the
+/// same immutable embedding table, with per-shard single-flight miss coalescing.
+///
+/// Callers must publish (or drop) their [`OwnedMissGuard`] before waiting on any coalesced
+/// [`InflightRow`]s returned from the same probe; this strict publish-before-wait discipline
+/// prevents cyclic wait deadlocks when sibling ranks overlap on multiple row IDs.
+pub(super) struct SharedRowCache {
+    shards: Box<[Shard]>,
+    shard_mask: usize,
+    capacity: usize,
+    bytes: usize,
+}
+
+impl SharedRowCache {
+    pub(super) fn new(budget: usize, rows: usize, row_bytes: usize) -> Result<Self> {
+        let min_set_bytes = row_bytes
+            .checked_add(size_of::<Entry>())
+            .and_then(|n| n.checked_mul(WAYS))
+            .ok_or("embedding row cache size overflow")?;
+        let min_shard_bytes = min_set_bytes
+            .checked_add(16)
+            .ok_or("embedding row cache size overflow")?;
+        let max_by_budget = budget / min_shard_bytes;
+        let max_by_rows = rows.div_ceil(WAYS).max(1);
+        let mut shard_count = MAX_SHARED_SHARDS
+            .min(max_by_budget.max(1))
+            .min(max_by_rows);
+        // Round down to a power of two (at least 1).
+        shard_count = 1usize << shard_count.ilog2();
+
+        // Step down power-of-two shard count if `RowCache`'s power-of-two history table rounds
+        // a tight per-shard budget below one set; always reaches 1 if single-shard fits.
+        let built = loop {
+            let per_shard_budget = budget / shard_count;
+            let mut candidate = Vec::with_capacity(shard_count);
+            let mut ok = true;
+            for _ in 0..shard_count {
+                match RowCache::new(per_shard_budget, rows, row_bytes) {
+                    Ok(cache) => candidate.push(Shard {
+                        state: Mutex::new(ShardState {
+                            cache,
+                            inflight: HashMap::new(),
+                        }),
+                    }),
+                    Err(err) => {
+                        if shard_count == 1 {
+                            return Err(err);
+                        }
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                break candidate;
+            }
+            shard_count >>= 1;
+        };
+
+        let shards = built.into_boxed_slice();
+        let mut capacity = 0usize;
+        let mut bytes = 0usize;
+        for shard in shards.iter() {
+            let state = shard.state.lock().unwrap_or_else(|e| e.into_inner());
+            capacity = capacity.saturating_add(state.cache.capacity());
+            bytes = bytes.saturating_add(state.cache.bytes());
+        }
+        let shard_mask = shards.len() - 1;
+        Ok(Self {
+            shards,
+            shard_mask,
+            capacity,
+            bytes,
+        })
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn truncate_payload_for_test(&self) {
+        for shard in self.shards.iter() {
+            let mut state = shard.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.cache.truncate_payload_for_test();
+        }
+    }
+
+    /// Probes all unique row runs in sorted `requests`, copying cache hits directly into `output`,
+    /// claiming ownership of uncached non-inflight misses in `miss_ids` / `miss_groups`, and
+    /// recording already-inflight misses in `coalesced_waits`.
+    ///
+    /// Acquires each touched shard lock at most once per batch. Returns `(hit_count, guard)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn probe_and_claim_batch<'a>(
+        &'a self,
+        requests: &[(i64, usize)],
+        output: &mut [u8],
+        weights: usize,
+        scales: usize,
+        scale_base: usize,
+        bucketed_runs: &mut Vec<(i64, usize, usize)>,
+        miss_ids: &mut Vec<i64>,
+        miss_groups: &mut Vec<(usize, usize)>,
+        coalesced_waits: &mut Vec<(i64, usize, usize, Arc<InflightRow>)>,
+    ) -> (u64, OwnedMissGuard<'a>) {
+        miss_ids.clear();
+        miss_groups.clear();
+        coalesced_waits.clear();
+        bucketed_runs.clear();
+        if requests.is_empty() {
+            return (
+                0,
+                OwnedMissGuard {
+                    cache: self,
+                    claims: Vec::new(),
+                },
+            );
+        }
+
+        let shard_count = self.shards.len();
+        let mut counts = [0usize; MAX_SHARED_SHARDS];
+        let mut begin = 0usize;
+        let mut unique_runs = 0usize;
+        while begin < requests.len() {
+            let id = requests[begin].0;
+            let mut end = begin + 1;
+            while end < requests.len() && requests[end].0 == id {
+                end += 1;
+            }
+            let shard_idx = shared_shard_index(row_hash(id), self.shard_mask);
+            counts[shard_idx] += 1;
+            unique_runs += 1;
+            begin = end;
+        }
+
+        let mut starts = [0usize; MAX_SHARED_SHARDS];
+        let mut cursor = [0usize; MAX_SHARED_SHARDS];
+        let mut running = 0usize;
+        for s in 0..shard_count {
+            starts[s] = running;
+            cursor[s] = running;
+            running += counts[s];
+        }
+        bucketed_runs.resize(unique_runs, (0, 0, 0));
+        begin = 0;
+        while begin < requests.len() {
+            let id = requests[begin].0;
+            let mut end = begin + 1;
+            while end < requests.len() && requests[end].0 == id {
+                end += 1;
+            }
+            let shard_idx = shared_shard_index(row_hash(id), self.shard_mask);
+            let pos = cursor[shard_idx];
+            bucketed_runs[pos] = (id, begin, end);
+            cursor[shard_idx] = pos + 1;
+            begin = end;
+        }
+
+        let mut hits = 0u64;
+        let mut claims = Vec::new();
+        for s in 0..shard_count {
+            let count = counts[s];
+            if count == 0 {
+                continue;
+            }
+            let slice = &bucketed_runs[starts[s]..starts[s] + count];
+            let mut state = self.shards[s]
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &(id, run_begin, run_end) in slice {
+                if let Some(payload) = state.cache.get(id) {
+                    hits += 1;
+                    let w = &payload[..weights];
+                    let sc = &payload[weights..weights + scales];
+                    for &(_, row) in &requests[run_begin..run_end] {
+                        output[row * weights..(row + 1) * weights].copy_from_slice(w);
+                        if scales > 0 {
+                            output[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                .copy_from_slice(sc);
+                        }
+                    }
+                } else if let Some(existing) = state.inflight.get(&id) {
+                    coalesced_waits.push((id, run_begin, run_end, Arc::clone(existing)));
+                } else {
+                    let entry = Arc::new(InflightRow::new());
+                    state.inflight.insert(id, Arc::clone(&entry));
+                    miss_ids.push(id);
+                    miss_groups.push((run_begin, run_end));
+                    claims.push(OwnedMissClaim {
+                        shard: s,
+                        id,
+                        inflight: entry,
+                    });
+                }
+            }
+        }
+        (hits, OwnedMissGuard { cache: self, claims })
+    }
+
+    /// Inserts a batch of fetched rows into their owning shards, grouping contiguous shard runs
+    /// so each touched shard lock is acquired once. Returns `(added, evicted)`.
+    pub(super) fn commit_batch(
+        &self,
+        ids: &[i64],
+        miss_output: &[u8],
+        weights: usize,
+        scales: usize,
+    ) -> (u64, u64) {
+        let count = ids.len();
+        if count == 0 {
+            return (0, 0);
+        }
+        let mut added = 0u64;
+        let mut evicted = 0u64;
+        let mut begin = 0usize;
+        while begin < count {
+            let shard_idx = shared_shard_index(row_hash(ids[begin]), self.shard_mask);
+            let mut end = begin + 1;
+            while end < count
+                && shared_shard_index(row_hash(ids[end]), self.shard_mask) == shard_idx
+            {
+                end += 1;
+            }
+            let mut state = self.shards[shard_idx]
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (offset, &id) in ids[begin..end].iter().enumerate() {
+                let index = begin + offset;
+                let w = &miss_output[index * weights..(index + 1) * weights];
+                let s = &miss_output
+                    [count * weights + index * scales..count * weights + (index + 1) * scales];
+                let inserted = state.cache.insert(id, w, s);
+                added += u64::from(inserted.added);
+                evicted += u64::from(inserted.evicted);
+            }
+            begin = end;
+        }
+        (added, evicted)
+    }
+
+    /// Claims advisory-warm candidates that are neither resident (pinning already-resident hits)
+    /// nor already in-flight on another rank. Writes shard-grouped owned IDs into `claimed_ids`.
+    pub(super) fn claim_warm_batch<'a>(
+        &'a self,
+        unique_sorted_ids: &[i64],
+        claimed_ids: &mut Vec<i64>,
+    ) -> OwnedMissGuard<'a> {
+        claimed_ids.clear();
+        if unique_sorted_ids.is_empty() {
+            return OwnedMissGuard {
+                cache: self,
+                claims: Vec::new(),
+            };
+        }
+        let shard_count = self.shards.len();
+        let mut counts = [0usize; MAX_SHARED_SHARDS];
+        for &id in unique_sorted_ids {
+            counts[shared_shard_index(row_hash(id), self.shard_mask)] += 1;
+        }
+        let mut starts = [0usize; MAX_SHARED_SHARDS];
+        let mut cursor = [0usize; MAX_SHARED_SHARDS];
+        let mut running = 0usize;
+        for s in 0..shard_count {
+            starts[s] = running;
+            cursor[s] = running;
+            running += counts[s];
+        }
+        let mut bucketed = vec![0i64; unique_sorted_ids.len()];
+        for &id in unique_sorted_ids {
+            let s = shared_shard_index(row_hash(id), self.shard_mask);
+            let pos = cursor[s];
+            bucketed[pos] = id;
+            cursor[s] = pos + 1;
+        }
+        let mut claims = Vec::new();
+        for s in 0..shard_count {
+            let count = counts[s];
+            if count == 0 {
+                continue;
+            }
+            let mut state = self.shards[s]
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &id in &bucketed[starts[s]..starts[s] + count] {
+                if state.cache.pin_if_present(id) || state.inflight.contains_key(&id) {
+                    continue;
+                }
+                let entry = Arc::new(InflightRow::new());
+                state.inflight.insert(id, Arc::clone(&entry));
+                claimed_ids.push(id);
+                claims.push(OwnedMissClaim {
+                    shard: s,
+                    id,
+                    inflight: entry,
+                });
+            }
+        }
+        OwnedMissGuard {
+            cache: self,
+            claims,
+        }
     }
 }
 
@@ -1256,5 +1824,786 @@ mod tests {
                 ref_ns / opt_ns
             );
         }
+    }
+
+    fn synth_row(id: i64, weights: usize, scales: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut w = vec![0u8; weights];
+        let mut s = vec![0u8; scales];
+        let mut h = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        for b in &mut w {
+            h ^= h >> 12;
+            h ^= h << 25;
+            h ^= h >> 27;
+            *b = (h.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+        }
+        for b in &mut s {
+            h ^= h >> 12;
+            h ^= h << 25;
+            h ^= h >> 27;
+            *b = (h.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+        }
+        (w, s)
+    }
+
+    fn fill_synth_batch(ids: &[i64], out: &mut [u8], weights: usize, scales: usize) {
+        let count = ids.len();
+        for (idx, &id) in ids.iter().enumerate() {
+            let (w, s) = synth_row(id, weights, scales);
+            out[idx * weights..(idx + 1) * weights].copy_from_slice(&w);
+            if scales > 0 {
+                out[count * weights + idx * scales..count * weights + (idx + 1) * scales]
+                    .copy_from_slice(&s);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_row_cache_budget_shards_and_small_fallback() {
+        let row_bytes = 264usize; // 256B NVFP4 weights + 8B scales
+        for budget in [2048usize, 16_384, 65_536, 262_144, 4 << 20] {
+            let cache = SharedRowCache::new(budget, 1_000_000, row_bytes).unwrap();
+            assert!(
+                cache.bytes() <= budget,
+                "budget={budget} bytes={}",
+                cache.bytes()
+            );
+            assert_eq!(cache.capacity() % WAYS, 0);
+            assert!(cache.shard_count().is_power_of_two());
+            if budget >= (1 << 20) {
+                assert_eq!(cache.shard_count(), MAX_SHARED_SHARDS);
+            }
+        }
+        assert!(SharedRowCache::new(512, 1000, row_bytes).is_err());
+    }
+
+    #[test]
+    fn shared_row_cache_narrow_four_rank_single_flight_deduplicates_fetches_and_matches_oracle() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let weights = 64usize;
+        let scales = 8usize;
+        let row_bytes = weights + scales;
+        let shared = Arc::new(SharedRowCache::new(4 << 20, 100_000, row_bytes).unwrap());
+
+        // Narrow lockstep wave: all 4 ranks request the exact same 128-row batch (including
+        // duplicate IDs and -1 sentinels) concurrently.
+        let ids: Vec<i64> = (0..128)
+            .map(|i| {
+                if i % 17 == 0 {
+                    -1
+                } else {
+                    ((i * 7) % 80) as i64
+                }
+            })
+            .collect();
+        let mut unique_ids: Vec<i64> = ids.iter().copied().filter(|&id| id >= 0).collect();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        let expected_unique = unique_ids.len();
+
+        let mut expected_out = vec![0u8; ids.len() * row_bytes];
+        let scale_base = ids.len() * weights;
+        for (pos, &id) in ids.iter().enumerate() {
+            if id >= 0 {
+                let (w, s) = synth_row(id, weights, scales);
+                expected_out[pos * weights..(pos + 1) * weights].copy_from_slice(&w);
+                expected_out[scale_base + pos * scales..scale_base + (pos + 1) * scales]
+                    .copy_from_slice(&s);
+            }
+        }
+
+        let fetched_rows = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(Barrier::new(4));
+        let commit_barrier = Arc::new(Barrier::new(4));
+        let owner_entered = Arc::new(AtomicUsize::new(0));
+        let release_owner = Arc::new(Barrier::new(4));
+
+        // Run Wave 1 (cold single-flight coalesce) then Wave 2 (100% shared cache hit).
+        std::thread::scope(|scope| {
+            for rank in 0..4usize {
+                let shared = Arc::clone(&shared);
+                let ids = &ids;
+                let expected_out = &expected_out;
+                let fetched_rows = Arc::clone(&fetched_rows);
+                let start_barrier = Arc::clone(&start_barrier);
+                let commit_barrier = Arc::clone(&commit_barrier);
+                let owner_entered = Arc::clone(&owner_entered);
+                let release_owner = Arc::clone(&release_owner);
+                scope.spawn(move || {
+                    let mut bucketed = Vec::new();
+                    let mut miss_ids = Vec::new();
+                    let mut miss_groups = Vec::new();
+                    let mut waits = Vec::new();
+                    let mut requests: Vec<(i64, usize)> = Vec::new();
+                    let mut out = vec![0u8; ids.len() * row_bytes];
+
+                    // Wave 1: Rank 0 claims first and holds in-flight claims across `release_owner`
+                    // so ranks 1..3 deterministically observe every ID in-flight and coalesce 4x->1x.
+                    start_barrier.wait();
+                    if rank != 0 {
+                        while owner_entered.load(Ordering::Acquire) == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                    for (pos, &id) in ids.iter().enumerate() {
+                        if id >= 0 {
+                            requests.push((id, pos));
+                        }
+                    }
+                    requests.sort_unstable_by_key(|&(id, _)| id);
+                    let (hits, guard) = shared.probe_and_claim_batch(
+                        &requests,
+                        &mut out,
+                        weights,
+                        scales,
+                        scale_base,
+                        &mut bucketed,
+                        &mut miss_ids,
+                        &mut miss_groups,
+                        &mut waits,
+                    );
+                    assert_eq!(hits, 0);
+                    if rank == 0 {
+                        owner_entered.store(1, Ordering::Release);
+                    }
+                    release_owner.wait();
+
+                    let owned_count = miss_ids.len();
+                    let mut miss_out = vec![0u8; owned_count * row_bytes];
+                    if owned_count > 0 {
+                        fetched_rows.fetch_add(owned_count, Ordering::Relaxed);
+                        fill_synth_batch(&miss_ids, &mut miss_out, weights, scales);
+                        for (idx, &(b, e)) in miss_groups.iter().enumerate() {
+                            let w = &miss_out[idx * weights..(idx + 1) * weights];
+                            let s = &miss_out
+                                [owned_count * weights + idx * scales..owned_count * weights + (idx + 1) * scales];
+                            for &(_, row) in &requests[b..e] {
+                                out[row * weights..(row + 1) * weights].copy_from_slice(w);
+                                out[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                    .copy_from_slice(s);
+                            }
+                        }
+                        guard.publish_all(&miss_out, owned_count, weights, scales);
+                    } else {
+                        drop(guard);
+                    }
+                    let mut wait_buf = vec![0u8; row_bytes];
+                    for (_, b, e, inflight) in waits.drain(..) {
+                        assert!(inflight.wait_copy(&mut wait_buf));
+                        for &(_, row) in &requests[b..e] {
+                            out[row * weights..(row + 1) * weights]
+                                .copy_from_slice(&wait_buf[..weights]);
+                            out[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                .copy_from_slice(&wait_buf[weights..]);
+                        }
+                    }
+                    assert_eq!(&out, expected_out, "wave 1 mismatch on rank {rank}");
+                    if owned_count > 0 {
+                        shared.commit_batch(&miss_ids, &miss_out, weights, scales);
+                    }
+
+                    // Wave 2: all 4 ranks re-request the same IDs and hit 100% in SharedRowCache.
+                    commit_barrier.wait();
+                    out.fill(0);
+                    let (hits2, guard2) = shared.probe_and_claim_batch(
+                        &requests,
+                        &mut out,
+                        weights,
+                        scales,
+                        scale_base,
+                        &mut bucketed,
+                        &mut miss_ids,
+                        &mut miss_groups,
+                        &mut waits,
+                    );
+                    drop(guard2);
+                    assert_eq!(hits2 as usize, expected_unique);
+                    assert!(miss_ids.is_empty());
+                    assert!(waits.is_empty());
+                    assert_eq!(&out, expected_out, "wave 2 hit mismatch on rank {rank}");
+                });
+            }
+        });
+        assert_eq!(
+            fetched_rows.load(Ordering::Relaxed),
+            expected_unique,
+            "4-rank narrow lockstep wave must fetch each unique row exactly once"
+        );
+    }
+
+    #[test]
+    fn shared_row_cache_crossing_overlap_has_zero_deadlock_under_publish_before_wait() {
+        use std::sync::Barrier;
+
+        let weights = 32usize;
+        let scales = 8usize;
+        let row_bytes = weights + scales;
+        let shared = Arc::new(SharedRowCache::new(1 << 20, 100_000, row_bytes).unwrap());
+        let barrier = Arc::new(Barrier::new(4));
+
+        // 4 threads concurrently request overlapping reversed/shifted ID ranges across 20 rounds.
+        // Publish-before-wait guarantees zero cyclic wait deadlock even when thread A owns rows
+        // thread B waits on while thread B owns rows thread A waits on.
+        std::thread::scope(|scope| {
+            for tid in 0..4usize {
+                let shared = Arc::clone(&shared);
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let mut bucketed = Vec::new();
+                    let mut miss_ids = Vec::new();
+                    let mut miss_groups = Vec::new();
+                    let mut waits = Vec::new();
+                    let mut wait_buf = vec![0u8; row_bytes];
+                    for round in 0..20i64 {
+                        let base = round * 256;
+                        let ids: Vec<i64> = if tid % 2 == 0 {
+                            (0..64).map(|k| base + k).collect()
+                        } else {
+                            (0..64).rev().map(|k| base + k).collect()
+                        };
+                        let mut requests: Vec<(i64, usize)> =
+                            ids.iter().copied().enumerate().map(|(p, id)| (id, p)).collect();
+                        requests.sort_unstable_by_key(|&(id, _)| id);
+                        let mut out = vec![0u8; ids.len() * row_bytes];
+                        let scale_base = ids.len() * weights;
+
+                        barrier.wait();
+                        let (_hits, guard) = shared.probe_and_claim_batch(
+                            &requests,
+                            &mut out,
+                            weights,
+                            scales,
+                            scale_base,
+                            &mut bucketed,
+                            &mut miss_ids,
+                            &mut miss_groups,
+                            &mut waits,
+                        );
+                        let owned = miss_ids.len();
+                        let mut miss_out = vec![0u8; owned * row_bytes];
+                        if owned > 0 {
+                            fill_synth_batch(&miss_ids, &mut miss_out, weights, scales);
+                            for (idx, &(b, e)) in miss_groups.iter().enumerate() {
+                                let w = &miss_out[idx * weights..(idx + 1) * weights];
+                                let s = &miss_out[owned * weights + idx * scales
+                                    ..owned * weights + (idx + 1) * scales];
+                                for &(_, row) in &requests[b..e] {
+                                    out[row * weights..(row + 1) * weights].copy_from_slice(w);
+                                    out[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                        .copy_from_slice(s);
+                                }
+                            }
+                            guard.publish_all(&miss_out, owned, weights, scales);
+                        } else {
+                            drop(guard);
+                        }
+                        for (_, b, e, inflight) in waits.drain(..) {
+                            assert!(inflight.wait_copy(&mut wait_buf));
+                            for &(_, row) in &requests[b..e] {
+                                out[row * weights..(row + 1) * weights]
+                                    .copy_from_slice(&wait_buf[..weights]);
+                                out[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                    .copy_from_slice(&wait_buf[weights..]);
+                            }
+                        }
+                        for (pos, &id) in ids.iter().enumerate() {
+                            let (w, s) = synth_row(id, weights, scales);
+                            assert_eq!(&out[pos * weights..(pos + 1) * weights], &w[..]);
+                            assert_eq!(
+                                &out[scale_base + pos * scales..scale_base + (pos + 1) * scales],
+                                &s[..]
+                            );
+                        }
+                        if owned > 0 {
+                            shared.commit_batch(&miss_ids, &miss_out, weights, scales);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn shared_row_cache_owner_error_and_panic_wake_waiters_cleanly_for_fallback() {
+        let weights = 32usize;
+        let scales = 8usize;
+        let row_bytes = weights + scales;
+        let shared = Arc::new(SharedRowCache::new(1 << 20, 10_000, row_bytes).unwrap());
+
+        for simulate_panic in [false, true] {
+            let base = if simulate_panic { 500i64 } else { 100i64 };
+            let reqs: Vec<(i64, usize)> = vec![(base, 0), (base + 1, 1), (base + 2, 2)];
+            let mut b0 = Vec::new();
+            let mut m0 = Vec::new();
+            let mut mg0 = Vec::new();
+            let mut w0 = Vec::new();
+            let mut out0 = vec![0u8; 3 * row_bytes];
+            let (_, guard0) = shared.probe_and_claim_batch(
+                &reqs,
+                &mut out0,
+                weights,
+                scales,
+                3 * weights,
+                &mut b0,
+                &mut m0,
+                &mut mg0,
+                &mut w0,
+            );
+            assert_eq!(m0.len(), 3);
+            assert!(w0.is_empty());
+
+            // Sibling rank coalesces onto all 3 in-flight misses.
+            let mut b1 = Vec::new();
+            let mut m1 = Vec::new();
+            let mut mg1 = Vec::new();
+            let mut w1 = Vec::new();
+            let mut out1 = vec![0u8; 3 * row_bytes];
+            let (_, guard1) = shared.probe_and_claim_batch(
+                &reqs,
+                &mut out1,
+                weights,
+                scales,
+                3 * weights,
+                &mut b1,
+                &mut m1,
+                &mut mg1,
+                &mut w1,
+            );
+            drop(guard1);
+            assert!(m1.is_empty());
+            assert_eq!(w1.len(), 3);
+
+            // Drop owner guard (via error return or unwind panic) in a separate thread so waiter
+            // wakes immediately with `wait_copy == false`.
+            let waiter = std::thread::spawn(move || {
+                let mut buf = vec![0u8; row_bytes];
+                for (_, _, _, inflight) in w1 {
+                    assert!(
+                        !inflight.wait_copy(&mut buf),
+                        "failed/panicked owner must wake waiters with Failed"
+                    );
+                }
+            });
+            if simulate_panic {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _held = guard0;
+                    panic!("simulated disk fetch panic");
+                }));
+            } else {
+                drop(guard0);
+            }
+            waiter.join().unwrap();
+
+            // After failure cleanup, inflight entries are removed and a retry claims cleanly.
+            let mut w_retry = Vec::new();
+            let (_, guard_retry) = shared.probe_and_claim_batch(
+                &reqs,
+                &mut out1,
+                weights,
+                scales,
+                3 * weights,
+                &mut b1,
+                &mut m1,
+                &mut mg1,
+                &mut w_retry,
+            );
+            assert_eq!(m1.len(), 3);
+            assert!(w_retry.is_empty());
+            let mut miss_out = vec![0u8; 3 * row_bytes];
+            fill_synth_batch(&m1, &mut miss_out, weights, scales);
+            guard_retry.publish_all(&miss_out, 3, weights, scales);
+        }
+    }
+
+    #[test]
+    fn shared_row_cache_advisory_warm_deduplicates_and_coalesces_with_live_gather() {
+        let weights = 32usize;
+        let scales = 8usize;
+        let row_bytes = weights + scales;
+        let shared = Arc::new(SharedRowCache::new(1 << 20, 10_000, row_bytes).unwrap());
+
+        let ids: Vec<i64> = (10..26).collect();
+        let mut claimed0 = Vec::new();
+        let guard0 = shared.claim_warm_batch(&ids, &mut claimed0);
+        assert_eq!(claimed0.len(), ids.len());
+
+        // Second rank advisory warm sees every ID already in-flight and claims zero rows.
+        let mut claimed1 = Vec::new();
+        let guard1 = shared.claim_warm_batch(&ids, &mut claimed1);
+        drop(guard1);
+        assert!(claimed1.is_empty());
+
+        // Live gather arriving mid-warm coalesces onto the warm fetch instead of reading disk.
+        let reqs: Vec<(i64, usize)> = ids.iter().copied().enumerate().map(|(p, id)| (id, p)).collect();
+        let mut b = Vec::new();
+        let mut m = Vec::new();
+        let mut mg = Vec::new();
+        let mut waits = Vec::new();
+        let mut out = vec![0u8; ids.len() * row_bytes];
+        let (_, gather_guard) = shared.probe_and_claim_batch(
+            &reqs,
+            &mut out,
+            weights,
+            scales,
+            ids.len() * weights,
+            &mut b,
+            &mut m,
+            &mut mg,
+            &mut waits,
+        );
+        drop(gather_guard);
+        assert!(m.is_empty());
+        assert_eq!(waits.len(), ids.len());
+
+        // Complete advisory warm; live gather wakes and receives exact bytes, and subsequent
+        // probe hits 100% in cache.
+        let mut warm_out = vec![0u8; claimed0.len() * row_bytes];
+        fill_synth_batch(&claimed0, &mut warm_out, weights, scales);
+        let (added, evicted) =
+            guard0.publish_and_insert_advisory(&warm_out, claimed0.len(), weights, scales);
+        assert_eq!(added as usize, ids.len());
+        assert_eq!(evicted, 0);
+
+        let mut wait_buf = vec![0u8; row_bytes];
+        for (id, begin, end, inflight) in waits.drain(..) {
+            assert!(inflight.wait_copy(&mut wait_buf));
+            let (ew, es) = synth_row(id, weights, scales);
+            assert_eq!(&wait_buf[..weights], &ew[..]);
+            assert_eq!(&wait_buf[weights..], &es[..]);
+            assert_eq!(end - begin, 1);
+        }
+
+        let (hits, g2) = shared.probe_and_claim_batch(
+            &reqs,
+            &mut out,
+            weights,
+            scales,
+            ids.len() * weights,
+            &mut b,
+            &mut m,
+            &mut mg,
+            &mut waits,
+        );
+        drop(g2);
+        assert_eq!(hits as usize, ids.len());
+        assert!(m.is_empty());
+        assert!(waits.is_empty());
+    }
+
+    #[test]
+    #[ignore = "CPU release A/B microbenchmark: 4x split RowCache vs SharedRowCache (Wide 4x RAM + Narrow 4x IOPS)"]
+    fn bench_shared_row_cache_dp4_ep4_wide_and_narrow_ab() {
+        use std::{
+            hint::black_box,
+            sync::{
+                Barrier,
+                atomic::{AtomicU64, AtomicUsize, Ordering},
+            },
+            time::Instant,
+        };
+
+        // Same total host RAM budget (4 MiB payload across 4 DP4-EP4 ranks) at DSV41-Flash row
+        // geometry (256 B weights + 8 B scales = 264 B/row):
+        //   Base: 4 independent 1 MiB RowCaches (~3,600 rows/rank)
+        //   Opt:  1 shared 4 MiB SharedRowCache (~14,500 unique rows shared across all 4 ranks)
+        let weights = 256usize;
+        let scales = 8usize;
+        let row_bytes = weights + scales;
+        let total_budget = 4usize << 20;
+        let per_rank_budget = total_budget / 4;
+        let table_rows = 200_000usize;
+
+        // Workload 1 (Wide DP4-EP4): 10,000-row hot working set (~2.64 MiB) + cold scan noise.
+        // Fits in the 4 MiB shared cache (~14,500 rows) while overflowing each split 1 MiB cache
+        // (~3,600 rows/rank).
+        let hot_rows = 10_000i64;
+        let waves = 160usize;
+        let batch_len = 128usize;
+        let mut wide_batches: Vec<Vec<Vec<i64>>> = vec![Vec::with_capacity(waves); 4];
+        let mut state = 0x5EED_CAFE_1234_5678u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for wave in 0..waves {
+            for rank in 0..4usize {
+                let mut ids = Vec::with_capacity(batch_len);
+                for _ in 0..batch_len {
+                    let r = next_u64();
+                    let id = if (r & 15) == 0 {
+                        hot_rows + (r as i64).abs() % 50_000
+                    } else {
+                        ((r >> 4) as i64).abs() % hot_rows
+                    };
+                    ids.push(id);
+                }
+                wide_batches[rank].push(ids);
+            }
+            let _ = wave;
+        }
+
+        let mut wide_base_runs = [(0u128, 0u64, 0u64); 3];
+        let mut wide_opt_runs = [(0u128, 0u64, 0u64); 3];
+        let mut wide_opt_chk = 0u64;
+        for run in 0..3 {
+            // Base: 4 private split RowCaches (1 MiB each).
+            let mut split_caches: Vec<RowCache> = (0..4)
+                .map(|_| RowCache::new(per_rank_budget, table_rows, row_bytes).unwrap())
+                .collect();
+            let mut base_hits = 0u64;
+            let mut base_misses = 0u64;
+            let mut chk = 0u64;
+            let t0 = Instant::now();
+            for wave in 0..waves {
+                for rank in 0..4usize {
+                    let mut reqs: Vec<(i64, usize)> = wide_batches[rank][wave]
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(p, id)| (id, p))
+                        .collect();
+                    reqs.sort_unstable_by_key(|&(id, _)| id);
+                    let mut out = vec![0u8; batch_len * row_bytes];
+                    let scale_base = batch_len * weights;
+                    let mut miss_ids = Vec::new();
+                    let mut miss_groups = Vec::new();
+                    let mut b = 0;
+                    while b < reqs.len() {
+                        let id = reqs[b].0;
+                        let mut e = b + 1;
+                        while e < reqs.len() && reqs[e].0 == id {
+                            e += 1;
+                        }
+                        if let Some(payload) = split_caches[rank].get(id) {
+                            base_hits += 1;
+                            for &(_, row) in &reqs[b..e] {
+                                out[row * weights..(row + 1) * weights]
+                                    .copy_from_slice(&payload[..weights]);
+                                out[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                    .copy_from_slice(&payload[weights..]);
+                            }
+                        } else {
+                            base_misses += 1;
+                            miss_ids.push(id);
+                            miss_groups.push((b, e));
+                        }
+                        b = e;
+                    }
+                    if !miss_ids.is_empty() {
+                        let c = miss_ids.len();
+                        let mut mout = vec![0u8; c * row_bytes];
+                        fill_synth_batch(&miss_ids, &mut mout, weights, scales);
+                        for (idx, &(gb, ge)) in miss_groups.iter().enumerate() {
+                            let w = &mout[idx * weights..(idx + 1) * weights];
+                            let s = &mout[c * weights + idx * scales..c * weights + (idx + 1) * scales];
+                            for &(_, row) in &reqs[gb..ge] {
+                                out[row * weights..(row + 1) * weights].copy_from_slice(w);
+                                out[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                    .copy_from_slice(s);
+                            }
+                            split_caches[rank].insert(miss_ids[idx], w, s);
+                        }
+                    }
+                    chk = chk.wrapping_add(
+                        out.iter().step_by(31).fold(0u64, |a, &v| a.wrapping_add(v as u64)),
+                    );
+                }
+            }
+            wide_base_runs[run] = (t0.elapsed().as_nanos(), base_hits, base_misses);
+            let wide_base_chk = black_box(chk);
+
+            // Opt: 1 shared 4 MiB SharedRowCache across all 4 ranks.
+            let shared = SharedRowCache::new(total_budget, table_rows, row_bytes).unwrap();
+            let mut opt_hits = 0u64;
+            let mut opt_misses = 0u64;
+            let mut chk2 = 0u64;
+            let mut bucketed = Vec::new();
+            let mut miss_ids = Vec::new();
+            let mut miss_groups = Vec::new();
+            let mut waits = Vec::new();
+            let t1 = Instant::now();
+            for wave in 0..waves {
+                for rank in 0..4usize {
+                    let mut reqs: Vec<(i64, usize)> = wide_batches[rank][wave]
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(p, id)| (id, p))
+                        .collect();
+                    reqs.sort_unstable_by_key(|&(id, _)| id);
+                    let mut out = vec![0u8; batch_len * row_bytes];
+                    let scale_base = batch_len * weights;
+                    let (hits, guard) = shared.probe_and_claim_batch(
+                        &reqs,
+                        &mut out,
+                        weights,
+                        scales,
+                        scale_base,
+                        &mut bucketed,
+                        &mut miss_ids,
+                        &mut miss_groups,
+                        &mut waits,
+                    );
+                    opt_hits += hits;
+                    opt_misses += miss_ids.len() as u64;
+                    if !miss_ids.is_empty() {
+                        let c = miss_ids.len();
+                        let mut mout = vec![0u8; c * row_bytes];
+                        fill_synth_batch(&miss_ids, &mut mout, weights, scales);
+                        for (idx, &(gb, ge)) in miss_groups.iter().enumerate() {
+                            let w = &mout[idx * weights..(idx + 1) * weights];
+                            let s = &mout[c * weights + idx * scales..c * weights + (idx + 1) * scales];
+                            for &(_, row) in &reqs[gb..ge] {
+                                out[row * weights..(row + 1) * weights].copy_from_slice(w);
+                                out[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                    .copy_from_slice(s);
+                            }
+                        }
+                        guard.publish_all(&mout, c, weights, scales);
+                        shared.commit_batch(&miss_ids, &mout, weights, scales);
+                    } else {
+                        drop(guard);
+                    }
+                    chk2 = chk2.wrapping_add(
+                        out.iter().step_by(31).fold(0u64, |a, &v| a.wrapping_add(v as u64)),
+                    );
+                }
+            }
+            wide_opt_runs[run] = (t1.elapsed().as_nanos(), opt_hits, opt_misses);
+            wide_opt_chk = black_box(chk2);
+            assert_eq!(wide_base_chk, wide_opt_chk);
+        }
+        wide_base_runs.sort_unstable_by_key(|r| r.0);
+        wide_opt_runs.sort_unstable_by_key(|r| r.0);
+        let (wb_ns, wb_hits, wb_misses) = wide_base_runs[1];
+        let (wo_ns, wo_hits, wo_misses) = wide_opt_runs[1];
+        eprintln!(
+            "BENCH_SHARED_ROWCACHE wide_4rank_4mib: base_med={:.2}ms (hits={wb_hits} misses={wb_misses} hit_rate={:.1}%) opt_med={:.2}ms (hits={wo_hits} misses={wo_misses} hit_rate={:.1}%) miss_reduction={:.2}x chk={wide_opt_chk}",
+            wb_ns as f64 / 1e6,
+            100.0 * wb_hits as f64 / (wb_hits + wb_misses) as f64,
+            wo_ns as f64 / 1e6,
+            100.0 * wo_hits as f64 / (wo_hits + wo_misses) as f64,
+            wb_misses as f64 / wo_misses.max(1) as f64,
+        );
+
+        // Workload 2 (Narrow DP4-EP4 lockstep): 4 concurrent threads requesting identical cold
+        // 128-row batches across 40 waves (3-run measurement). Measures actual fetched disk rows
+        // (4x -> ~1x via single-flight coalescing) and verifies exact byte checksum parity.
+        let narrow_waves = 40usize;
+        let narrow_batches: Vec<Vec<i64>> = (0..narrow_waves)
+            .map(|w| (0..128i64).map(|k| (w as i64) * 128 + k).collect())
+            .collect();
+        let base_fetches = (narrow_waves * 128 * 4) as u64;
+        let mut expected_single_rank_chk = 0u64;
+        for ids in &narrow_batches {
+            let mut mout = vec![0u8; ids.len() * row_bytes];
+            fill_synth_batch(ids, &mut mout, weights, scales);
+            expected_single_rank_chk = expected_single_rank_chk.wrapping_add(
+                mout.iter()
+                    .step_by(31)
+                    .fold(0u64, |a, &v| a.wrapping_add(v as u64)),
+            );
+        }
+        let expected_narrow_chk = expected_single_rank_chk.wrapping_mul(4);
+
+        let mut narrow_runs = [(0u128, 0u64); 3];
+        for run in 0..3 {
+            let opt_fetches = Arc::new(AtomicUsize::new(0));
+            let opt_chk = Arc::new(AtomicU64::new(0));
+            let shared = Arc::new(SharedRowCache::new(total_budget, table_rows, row_bytes).unwrap());
+            let bar = Arc::new(Barrier::new(4));
+            let t_narrow = Instant::now();
+            std::thread::scope(|scope| {
+                for _ in 0..4usize {
+                    let shared = Arc::clone(&shared);
+                    let bar = Arc::clone(&bar);
+                    let opt_fetches = Arc::clone(&opt_fetches);
+                    let opt_chk = Arc::clone(&opt_chk);
+                    let narrow_batches = &narrow_batches;
+                    scope.spawn(move || {
+                        let mut bucketed = Vec::new();
+                        let mut miss_ids = Vec::new();
+                        let mut miss_groups = Vec::new();
+                        let mut waits = Vec::new();
+                        let mut wait_buf = vec![0u8; row_bytes];
+                        let mut local_chk = 0u64;
+                        for ids in narrow_batches {
+                            let mut reqs: Vec<(i64, usize)> =
+                                ids.iter().copied().enumerate().map(|(p, id)| (id, p)).collect();
+                            reqs.sort_unstable_by_key(|&(id, _)| id);
+                            let mut out = vec![0u8; ids.len() * row_bytes];
+                            let scale_base = ids.len() * weights;
+                            bar.wait();
+                            let (_, guard) = shared.probe_and_claim_batch(
+                                &reqs,
+                                &mut out,
+                                weights,
+                                scales,
+                                scale_base,
+                                &mut bucketed,
+                                &mut miss_ids,
+                                &mut miss_groups,
+                                &mut waits,
+                            );
+                            let owned = miss_ids.len();
+                            let mut mout = vec![0u8; owned * row_bytes];
+                            if owned > 0 {
+                                opt_fetches.fetch_add(owned, Ordering::Relaxed);
+                                fill_synth_batch(&miss_ids, &mut mout, weights, scales);
+                                for (idx, &(gb, ge)) in miss_groups.iter().enumerate() {
+                                    let w = &mout[idx * weights..(idx + 1) * weights];
+                                    let s = &mout[owned * weights + idx * scales
+                                        ..owned * weights + (idx + 1) * scales];
+                                    for &(_, row) in &reqs[gb..ge] {
+                                        out[row * weights..(row + 1) * weights].copy_from_slice(w);
+                                        out[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                            .copy_from_slice(s);
+                                    }
+                                }
+                                guard.publish_all(&mout, owned, weights, scales);
+                                shared.commit_batch(&miss_ids, &mout, weights, scales);
+                            } else {
+                                drop(guard);
+                            }
+                            for (_, gb, ge, inflight) in waits.drain(..) {
+                                assert!(inflight.wait_copy(&mut wait_buf));
+                                for &(_, row) in &reqs[gb..ge] {
+                                    out[row * weights..(row + 1) * weights]
+                                        .copy_from_slice(&wait_buf[..weights]);
+                                    out[scale_base + row * scales..scale_base + (row + 1) * scales]
+                                        .copy_from_slice(&wait_buf[weights..]);
+                                }
+                            }
+                            local_chk = local_chk.wrapping_add(
+                                out.iter()
+                                    .step_by(31)
+                                    .fold(0u64, |a, &v| a.wrapping_add(v as u64)),
+                            );
+                        }
+                        opt_chk.fetch_add(local_chk, Ordering::Relaxed);
+                    });
+                }
+            });
+            let got_fetches = opt_fetches.load(Ordering::Relaxed) as u64;
+            assert_eq!(opt_chk.load(Ordering::Relaxed), expected_narrow_chk);
+            assert!(
+                got_fetches <= base_fetches / 2,
+                "narrow 4-rank coalescing expected >2x fetch reduction, got {got_fetches}/{base_fetches}"
+            );
+            narrow_runs[run] = (t_narrow.elapsed().as_nanos(), got_fetches);
+        }
+        narrow_runs.sort_unstable_by_key(|r| r.1);
+        let (med_ns, med_fetches) = narrow_runs[1];
+        eprintln!(
+            "BENCH_SHARED_ROWCACHE narrow_4rank_lockstep: base_disk_rows={base_fetches} opt_disk_rows_med={med_fetches} (runs={:?}) fetch_reduction={:.2}x wall={:.2}ms chk={expected_narrow_chk}",
+            [narrow_runs[0].1, narrow_runs[1].1, narrow_runs[2].1],
+            base_fetches as f64 / med_fetches as f64,
+            med_ns as f64 / 1e6,
+        );
     }
 }

@@ -1513,7 +1513,6 @@ impl NativeModel {
                         phase.advance_bytes(0);
                     }
                     let storage = options.embedding_table_storage.unwrap_or_default();
-                    let group_budget = embedding_table_cache_bytes / engram.len() as u64;
                     // Open direct-I/O handles only for containers that actually carry embedding
                     // planes rather than every weight companion in the deployment.
                     let mut mapped_files = std::collections::BTreeMap::new();
@@ -1568,12 +1567,24 @@ impl NativeModel {
                         .into_iter()
                         .zip(std::mem::take(&mut engram_tokens))
                         .collect();
+                    let group_specs: Vec<_> = groups
+                        .iter()
+                        .map(|((index, _), tokens)| (index, *tokens))
+                        .collect();
+                    let group_cache_plans = crate::engram::plan_group_row_cache_budgets(
+                        &group_specs,
+                        embedding_table_cache_bytes,
+                    )?;
                     let direct_files = &direct_files;
                     let embedding_workers = options.embedding_workers();
                     let phase_ref = &phase;
                     thread::scope(|scope| -> Result<()> {
                         let mut handles = Vec::with_capacity(groups.len());
-                        for (group, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
+                        for (group, (((index, ranks), tokens), table_plans)) in groups
+                            .into_iter()
+                            .zip(group_cache_plans.into_iter())
+                            .enumerate()
+                        {
                             let first = ranks[0];
                             let context = model.ranks[first].context as usize;
                             let device = devices[first];
@@ -1592,7 +1603,7 @@ impl NativeModel {
                                         {
                                             crate::engram::numa::pin_current_thread(&target.cpus);
                                         }
-                                        crate::engram::Shared::new_sharing(
+                                        crate::engram::Shared::new_sharing_with_plans(
                                             index,
                                             direct_files,
                                             ranks.len(),
@@ -1601,7 +1612,7 @@ impl NativeModel {
                                             device,
                                             storage,
                                             embedding_table_auto_mapped,
-                                            group_budget,
+                                            &table_plans,
                                             embedding_workers,
                                             embedding_table_resident_scales,
                                             embedding_table_prefetch,
