@@ -7,12 +7,16 @@
 //! CPU prepared-input records retained beside GPU checkpoint records.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, VecDeque},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak, mpsc},
-    time::Duration,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use super::record::checksum;
@@ -222,8 +226,15 @@ struct InputLookup {
 struct Owner {
     source_stripes: [Mutex<()>; 64],
     staging: Arc<Mutex<Staging>>,
+    memory_limit: u64,
+    memory: Arc<Mutex<MemoryCache>>,
+    /// Count of in-flight `Put` jobs whose `MemoryCache::retain` has not yet run
+    /// plus queued `Invalidate` notifications/jobs not yet applied by the worker.
+    /// When zero, `get_blocking` can serve in-memory hits directly without a
+    /// channel/worker round-trip while preserving FIFO visibility of all mutations.
+    pending_mutations: Arc<AtomicU64>,
     waiters: Waiters,
-    generation: std::sync::atomic::AtomicU64,
+    generation: AtomicU64,
     invalidations: Arc<Mutex<Vec<InputKey>>>,
     sender: Mutex<Option<mpsc::SyncSender<Job>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -278,6 +289,10 @@ impl InputStore {
             leases: Vec::new(),
         }));
         let worker_staging = staging.clone();
+        let memory_cache = Arc::new(Mutex::new(MemoryCache::new(memory)));
+        let worker_memory = memory_cache.clone();
+        let pending_mutations = Arc::new(AtomicU64::new(0));
+        let worker_pending_mutations = pending_mutations.clone();
         let (sender, receiver) = mpsc::sync_channel(QUEUE);
         let stats = Arc::new(Mutex::new(InputStats {
             memory_limit: memory,
@@ -305,6 +320,7 @@ impl InputStore {
                 flare_eos::lower_priority(super::disk::NICE);
                 match Worker::new(
                     memory,
+                    worker_memory,
                     directory,
                     budget,
                     shared,
@@ -313,7 +329,12 @@ impl InputStore {
                 ) {
                     Ok(worker) => {
                         if ready.send(Ok(())).is_ok() {
-                            worker.run(receiver, pending, worker_invalidations);
+                            worker.run(
+                                receiver,
+                                pending,
+                                worker_invalidations,
+                                worker_pending_mutations,
+                            );
                         }
                     }
                     Err(error) => {
@@ -340,8 +361,11 @@ impl InputStore {
             owner: Arc::new(Owner {
                 source_stripes: std::array::from_fn(|_| Mutex::new(())),
                 staging,
+                memory_limit: memory,
+                memory: memory_cache,
+                pending_mutations,
                 waiters,
-                generation: std::sync::atomic::AtomicU64::new(0),
+                generation: AtomicU64::new(0),
                 invalidations,
                 sender: Mutex::new(Some(sender)),
                 thread: Mutex::new(Some(thread)),
@@ -363,10 +387,7 @@ impl InputStore {
     fn lookup(&self, key: InputKey, payload: bool) -> Option<InputLookup> {
         let (reply, receiver) = mpsc::sync_channel(1);
         let mut waiters = self.owner.waiters.lock().unwrap();
-        let epoch = self
-            .owner
-            .generation
-            .load(std::sync::atomic::Ordering::Acquire);
+        let epoch = self.owner.generation.load(Ordering::Acquire);
         if let Some(existing) = waiters.get_mut(&(key, payload, epoch)) {
             if existing.len() >= QUEUE {
                 self.owner.stats.lock().unwrap().skipped += 1;
@@ -393,18 +414,53 @@ impl InputStore {
         }
         Some(InputLookup { receiver })
     }
+    fn try_get_memory_fast(
+        &self,
+        key: InputKey,
+        payload: bool,
+    ) -> Option<Arc<PreparedInputRecord>> {
+        if self.owner.memory_limit == 0
+            || self.owner.pending_mutations.load(Ordering::Acquire) != 0
+        {
+            return None;
+        }
+        let record = {
+            let mut memory = self.owner.memory.lock().unwrap();
+            if self.owner.pending_mutations.load(Ordering::Acquire) != 0 {
+                return None;
+            }
+            memory.get(key, payload)?
+        };
+        let mut s = self.owner.stats.lock().unwrap();
+        s.hits += 1;
+        s.memory_hits += 1;
+        if payload {
+            s.payload_hits += 1;
+        } else {
+            s.metadata_hits += 1;
+        }
+        Some(record)
+    }
     pub fn get_blocking(&self, key: InputKey, payload: bool) -> Option<Arc<PreparedInputRecord>> {
+        if let Some(record) = self.try_get_memory_fast(key, payload) {
+            return Some(record);
+        }
         self.lookup(key, payload)?.receiver.recv().ok().flatten()
     }
     /// Drop a record rejected by the consumer's typed metadata or payload validation.
     pub fn invalidate(&self, key: InputKey) {
-        self.owner
-            .generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.owner.invalidations.lock().unwrap().push(key);
-        if let Some(sender) = self.owner.sender.lock().unwrap().as_ref() {
+        self.owner.generation.fetch_add(1, Ordering::AcqRel);
+        let sender = self.owner.sender.lock().unwrap();
+        {
+            let mut invalidations = self.owner.invalidations.lock().unwrap();
+            invalidations.push(key);
+            self.owner.pending_mutations.fetch_add(1, Ordering::Release);
+        }
+        if let Some(sender) = sender.as_ref() {
             self.owner.stats.lock().unwrap().queued += 1;
+            self.owner.pending_mutations.fetch_add(1, Ordering::Release);
             if sender.try_send(Job::Invalidate(key)).is_err() {
+                self.owner.pending_mutations.fetch_sub(1, Ordering::AcqRel);
                 let mut stats = self.owner.stats.lock().unwrap();
                 stats.queued = stats.queued.saturating_sub(1);
             }
@@ -419,12 +475,12 @@ impl InputStore {
             self.owner.stats.lock().unwrap().skipped += 1;
             return;
         };
-        self.owner
-            .generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.owner.generation.fetch_add(1, Ordering::AcqRel);
         if let Some(sender) = self.owner.sender.lock().unwrap().as_ref() {
             self.owner.stats.lock().unwrap().queued += 1;
+            self.owner.pending_mutations.fetch_add(1, Ordering::Release);
             if sender.try_send(Job::Put(key, record, reservation)).is_err() {
+                self.owner.pending_mutations.fetch_sub(1, Ordering::AcqRel);
                 let mut stats = self.owner.stats.lock().unwrap();
                 stats.queued = stats.queued.saturating_sub(1);
                 stats.skipped += 1;
@@ -456,12 +512,15 @@ impl InputStore {
                 return Err(error);
             }
         };
+        self.owner.generation.fetch_add(1, Ordering::AcqRel);
         let sender = self.owner.sender.lock().unwrap();
         let Some(sender) = sender.as_ref() else {
             return Ok(false);
         };
         self.owner.stats.lock().unwrap().queued += 1;
+        self.owner.pending_mutations.fetch_add(1, Ordering::Release);
         if sender.try_send(Job::Put(key, record, reservation)).is_err() {
+            self.owner.pending_mutations.fetch_sub(1, Ordering::AcqRel);
             let mut stats = self.owner.stats.lock().unwrap();
             stats.queued = stats.queued.saturating_sub(1);
             stats.skipped += 1;
@@ -471,15 +530,175 @@ impl InputStore {
     }
     pub fn stats(&self) -> InputStats {
         let mut snapshot = *self.owner.stats.lock().unwrap();
-        let mut staging = self.owner.staging.lock().unwrap();
-        snapshot.staging_bytes = staging.used();
-        snapshot.staging_limit = staging.limit;
+        {
+            let mut staging = self.owner.staging.lock().unwrap();
+            snapshot.staging_bytes = staging.used();
+            snapshot.staging_limit = staging.limit;
+        }
+        if self.owner.memory_limit != 0 {
+            let mut memory = self.owner.memory.lock().unwrap();
+            snapshot.memory_records = memory.entries.len();
+            snapshot.memory_bytes = memory.total_bytes();
+        }
         snapshot
     }
 }
 struct MemoryEntry {
     record: Arc<PreparedInputRecord>,
+    bytes: u64,
     touched: u64,
+}
+struct MemoryCache {
+    limit: u64,
+    entries: HashMap<InputKey, MemoryEntry>,
+    /// Strictly ascending `(touched, key)` LRU order so eviction visits oldest
+    /// entries first in O(1) amortized per victim instead of scanning the map.
+    order: BTreeSet<(u64, InputKey)>,
+    resident_bytes: u64,
+    leased: Vec<(Weak<PreparedInputRecord>, u64)>,
+    leased_bytes: u64,
+    clock: u64,
+}
+impl MemoryCache {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            entries: HashMap::new(),
+            order: BTreeSet::new(),
+            resident_bytes: 0,
+            leased: Vec::new(),
+            leased_bytes: 0,
+            clock: 0,
+        }
+    }
+    fn prune_leased(&mut self) {
+        let mut index = 0;
+        while index < self.leased.len() {
+            if self.leased[index].0.strong_count() == 0 {
+                let (_, bytes) = self.leased.swap_remove(index);
+                self.leased_bytes = self.leased_bytes.saturating_sub(bytes);
+            } else {
+                index += 1;
+            }
+        }
+    }
+    fn total_bytes(&mut self) -> u64 {
+        if !self.leased.is_empty() {
+            self.prune_leased();
+        }
+        self.resident_bytes + self.leased_bytes
+    }
+    fn remove_entry(&mut self, key: &InputKey) -> Option<MemoryEntry> {
+        let entry = self.entries.remove(key)?;
+        let removed = self.order.remove(&(entry.touched, *key));
+        debug_assert!(removed);
+        self.resident_bytes = self.resident_bytes.saturating_sub(entry.bytes);
+        Some(entry)
+    }
+    fn invalidate_key(&mut self, key: &InputKey) {
+        if let Some(entry) = self.remove_entry(key) {
+            if Arc::strong_count(&entry.record) > 1 {
+                self.leased
+                    .push((Arc::downgrade(&entry.record), entry.bytes));
+                self.leased_bytes += entry.bytes;
+            }
+        }
+    }
+    fn get(&mut self, key: InputKey, payload: bool) -> Option<Arc<PreparedInputRecord>> {
+        let (record, old_touched) = {
+            let entry = self.entries.get_mut(&key)?;
+            if payload && entry.record.payload.is_none() {
+                return None;
+            }
+            let old_touched = entry.touched;
+            if old_touched != self.clock {
+                self.clock += 1;
+                entry.touched = self.clock;
+                (entry.record.clone(), Some(old_touched))
+            } else {
+                (entry.record.clone(), None)
+            }
+        };
+        if let Some(old_touched) = old_touched {
+            let removed = self.order.remove(&(old_touched, key));
+            debug_assert!(removed);
+            self.order.insert((self.clock, key));
+        }
+        Some(record)
+    }
+    fn retain(&mut self, key: InputKey, record: Arc<PreparedInputRecord>) -> bool {
+        let record_bytes = record.bytes();
+        if self.limit == 0 || record_bytes > self.limit {
+            return false;
+        }
+        let existing_reclaimable = if let Some(entry) = self.entries.get(&key) {
+            if entry.record.payload.is_some() || record.payload.is_none() {
+                return false;
+            }
+            if Arc::strong_count(&entry.record) == 1 {
+                entry.bytes
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let total = self.total_bytes();
+        let headroom = self.limit - record_bytes;
+        let target_free = total.saturating_sub(headroom);
+        let mut first_victim: Option<InputKey> = None;
+        let mut extra_victims: Vec<InputKey> = Vec::new();
+        if target_free > existing_reclaimable {
+            let mut remaining = target_free - existing_reclaimable;
+            // Verify unleased entries can satisfy the budget before mutating the cache.
+            for &(_, candidate_key) in &self.order {
+                if candidate_key == key {
+                    continue;
+                }
+                let entry = &self.entries[&candidate_key];
+                if Arc::strong_count(&entry.record) == 1 {
+                    if first_victim.is_none() {
+                        first_victim = Some(candidate_key);
+                    } else {
+                        extra_victims.push(candidate_key);
+                    }
+                    remaining = remaining.saturating_sub(entry.bytes);
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            if remaining > 0 {
+                return false;
+            }
+        }
+        if let Some(entry) = self.remove_entry(&key) {
+            if Arc::strong_count(&entry.record) > 1 {
+                self.leased
+                    .push((Arc::downgrade(&entry.record), entry.bytes));
+                self.leased_bytes += entry.bytes;
+            }
+        }
+        if let Some(victim_key) = first_victim {
+            self.remove_entry(&victim_key);
+        }
+        for victim_key in extra_victims {
+            self.remove_entry(&victim_key);
+        }
+        self.clock += 1;
+        let touched = self.clock;
+        self.entries.insert(
+            key,
+            MemoryEntry {
+                record,
+                bytes: record_bytes,
+                touched,
+            },
+        );
+        self.order.insert((touched, key));
+        self.resident_bytes += record_bytes;
+        true
+    }
 }
 struct DiskEntry {
     bytes: u64,
@@ -492,16 +711,18 @@ struct Worker {
     directory: Option<PathBuf>,
     budget: Arc<DiskBudget>,
     stats: Arc<Mutex<InputStats>>,
-    memory: HashMap<InputKey, MemoryEntry>,
-    leased: Vec<(Weak<PreparedInputRecord>, u64)>,
+    memory: Arc<Mutex<MemoryCache>>,
     disk: HashMap<InputKey, DiskEntry>,
-    clock: u64,
+    disk_order: BTreeSet<(u64, InputKey)>,
+    disk_resident_bytes: u64,
+    disk_clock: u64,
     orphan_bytes: u64,
     disk_writes_blocked: bool,
 }
 impl Worker {
     fn new(
         limit: u64,
+        memory: Arc<Mutex<MemoryCache>>,
         directory: Option<PathBuf>,
         budget: Arc<DiskBudget>,
         stats: Arc<Mutex<InputStats>>,
@@ -514,20 +735,59 @@ impl Worker {
             directory,
             budget,
             stats,
-            memory: HashMap::new(),
-            leased: Vec::new(),
+            memory,
             disk: HashMap::new(),
-            clock: 0,
+            disk_order: BTreeSet::new(),
+            disk_resident_bytes: 0,
+            disk_clock: 0,
             orphan_bytes: 0,
             disk_writes_blocked: false,
         };
         if let Err(error) = w.scan(observer) {
-            w.budget
-                .release_input(w.disk.values().map(|entry| entry.bytes).sum());
+            w.budget.release_input(w.disk_resident_bytes);
             return Err(error);
         }
         w.refresh();
         Ok(w)
+    }
+    fn insert_disk_entry(
+        &mut self,
+        key: InputKey,
+        bytes: u64,
+        touched: u64,
+        has_payload: bool,
+    ) -> Option<DiskEntry> {
+        let previous = self.disk.insert(
+            key,
+            DiskEntry {
+                bytes,
+                touched,
+                has_payload,
+            },
+        );
+        if let Some(prev) = &previous {
+            let removed = self.disk_order.remove(&(prev.touched, key));
+            debug_assert!(removed);
+            self.disk_resident_bytes = self.disk_resident_bytes.saturating_sub(prev.bytes);
+        }
+        self.disk_order.insert((touched, key));
+        self.disk_resident_bytes += bytes;
+        previous
+    }
+    fn touch_disk_entry(&mut self, key: &InputKey) {
+        let Some(entry) = self.disk.get_mut(key) else {
+            return;
+        };
+        let old_touched = entry.touched;
+        if old_touched != 0 && old_touched == self.disk_clock {
+            return;
+        }
+        self.disk_clock += 1;
+        let touched = self.disk_clock;
+        entry.touched = touched;
+        let removed = self.disk_order.remove(&(old_touched, *key));
+        debug_assert!(removed);
+        self.disk_order.insert((touched, *key));
     }
     fn scan(
         &mut self,
@@ -605,14 +865,7 @@ impl Worker {
                 Ok((key, bytes, has_payload))
                     if self.disk.len() < MAX_DISK_RECORDS && self.budget.reserve_input(bytes) =>
                 {
-                    self.disk.insert(
-                        key,
-                        DiskEntry {
-                            bytes,
-                            touched: 0,
-                            has_payload,
-                        },
-                    );
+                    self.insert_disk_entry(key, bytes, 0, has_payload);
                 }
                 _ => fs::remove_file(&path)
                     .map_err(|error| failure("remove prepared-input record", &path, error))?,
@@ -627,42 +880,47 @@ impl Worker {
     fn apply_invalidate(
         &mut self,
         key: InputKey,
-        pending: &mut std::collections::VecDeque<(
-            InputKey,
-            Arc<PreparedInputRecord>,
-            std::time::Instant,
-            Reservation,
-        )>,
+        pending: &mut VecDeque<(InputKey, Arc<PreparedInputRecord>, Instant, Reservation)>,
     ) {
         let before = pending.len();
         pending.retain(|(pending_key, _, _, _)| *pending_key != key);
         for _ in pending.len()..before {
             self.completed();
         }
-        if let Some(entry) = self.memory.remove(&key) {
-            self.leased
-                .push((Arc::downgrade(&entry.record), entry.record.bytes()));
+        if self.limit != 0 {
+            self.memory.lock().unwrap().invalidate_key(&key);
         }
         self.remove_disk(&key);
+    }
+    fn drain_invalidations(
+        &mut self,
+        invalidations: &Mutex<Vec<InputKey>>,
+        pending_mutations: &AtomicU64,
+        pending: &mut VecDeque<(InputKey, Arc<PreparedInputRecord>, Instant, Reservation)>,
+    ) {
+        let batch = std::mem::take(&mut *invalidations.lock().unwrap());
+        if batch.is_empty() {
+            return;
+        }
+        let count = batch.len() as u64;
+        for key in batch {
+            self.apply_invalidate(key, pending);
+        }
+        pending_mutations.fetch_sub(count, Ordering::AcqRel);
     }
     fn run(
         mut self,
         receiver: mpsc::Receiver<Job>,
         waiters: Waiters,
         invalidations: Arc<Mutex<Vec<InputKey>>>,
+        pending_mutations: Arc<AtomicU64>,
     ) {
         flare_eos::lower_priority(super::disk::NICE);
-        let mut pending: std::collections::VecDeque<(
-            InputKey,
-            Arc<PreparedInputRecord>,
-            std::time::Instant,
-            Reservation,
-        )> = std::collections::VecDeque::new();
+        let mut pending: VecDeque<(InputKey, Arc<PreparedInputRecord>, Instant, Reservation)> =
+            VecDeque::new();
         let mut disconnected = false;
         loop {
-            for key in std::mem::take(&mut *invalidations.lock().unwrap()) {
-                self.apply_invalidate(key, &mut pending);
-            }
+            self.drain_invalidations(&invalidations, &pending_mutations, &mut pending);
             self.reclaim();
             if pending.is_empty() {
                 self.budget.clear_checkpoint_pressure();
@@ -671,7 +929,7 @@ impl Worker {
             for _ in 0..waiting {
                 let (key, record, until, reservation) = pending.pop_front().unwrap();
                 if !self.write(key, record.clone()) {
-                    if std::time::Instant::now() < until {
+                    if Instant::now() < until {
                         pending.push_back((key, record, until, reservation));
                     } else {
                         self.stats.lock().unwrap().skipped += 1;
@@ -688,12 +946,10 @@ impl Worker {
                 Ok(Job::Invalidate(key)) => {
                     self.apply_invalidate(key, &mut pending);
                     self.completed();
+                    pending_mutations.fetch_sub(1, Ordering::AcqRel);
                 }
                 Ok(Job::Get(key, payload, epoch)) => {
-                    for inv in std::mem::take(&mut *invalidations.lock().unwrap()) {
-                        self.apply_invalidate(inv, &mut pending);
-                    }
-                    self.clock += 1;
+                    self.drain_invalidations(&invalidations, &pending_mutations, &mut pending);
                     let value = self.get(key, payload);
                     let mut s = self.stats.lock().unwrap();
                     s.queued = s.queued.saturating_sub(1);
@@ -720,14 +976,16 @@ impl Worker {
                     }
                 }
                 Ok(Job::Put(key, record, reservation)) => {
-                    self.clock += 1;
                     self.retain(key, record.clone());
+                    // Memory state is already visible; release fast-path readers before any
+                    // synchronous disk write / fsync runs.
+                    pending_mutations.fetch_sub(1, Ordering::AcqRel);
                     if !self.write(key, record.clone()) {
                         if pending.len() < QUEUE {
                             pending.push_back((
                                 key,
                                 record,
-                                std::time::Instant::now() + Duration::from_secs(1),
+                                Instant::now() + Duration::from_secs(1),
                                 reservation,
                             ));
                         } else {
@@ -751,30 +1009,32 @@ impl Worker {
         }
     }
     fn get(&mut self, key: InputKey, payload: bool) -> Option<Arc<PreparedInputRecord>> {
-        if let Some(entry) = self.memory.get_mut(&key) {
-            if !payload || entry.record.payload.is_some() {
-                entry.touched = self.clock;
+        if self.limit != 0 {
+            if let Some(record) = self.memory.lock().unwrap().get(key, payload) {
                 self.stats.lock().unwrap().memory_hits += 1;
-                return Some(entry.record.clone());
+                return Some(record);
             }
         }
-        let entry = self.disk.get_mut(&key)?;
-        if payload && !entry.has_payload {
-            return None;
-        }
-        entry.touched = self.clock;
+        let entry_bytes = {
+            let entry = self.disk.get(&key)?;
+            if payload && !entry.has_payload {
+                return None;
+            }
+            entry.bytes
+        };
+        self.touch_disk_entry(&key);
         let path = self.directory.as_ref()?.join(file_name(&key));
-        let metadata_bytes = match inspect_metadata_bytes(&path) {
-            Ok(bytes) => bytes,
+        let opened = match open_and_parse(&path) {
+            Ok(opened) => opened,
             Err(_) => {
                 self.stats.lock().unwrap().failures += 1;
                 self.remove_disk(&key);
                 return None;
             }
         };
+        let metadata_bytes = opened.metadata_len as u64;
         let bytes = if payload {
-            entry
-                .bytes
+            entry_bytes
                 .saturating_add(metadata_bytes)
                 .saturating_add(ENTRY_BYTES)
         } else {
@@ -783,15 +1043,11 @@ impl Worker {
                 .saturating_add(ENTRY_BYTES + HEADER as u64)
         };
         let reservation = Reservation::new(&self.staging, bytes)?;
-        match read_limited(&path, key, payload, bytes) {
+        match read_opened_body(opened, key, payload, bytes) {
             Ok(record) => {
                 self.stats.lock().unwrap().disk_hits += 1;
                 let record = Arc::new(record);
-                self.retain(key, record.clone());
-                let retained = self
-                    .memory
-                    .get(&key)
-                    .is_some_and(|e| Arc::ptr_eq(&e.record, &record));
+                let retained = self.retain(key, record.clone());
                 self.staging.lock().unwrap().leases.push((
                     Arc::downgrade(&record),
                     bytes,
@@ -807,60 +1063,11 @@ impl Worker {
             }
         }
     }
-    fn memory_bytes(&mut self) -> u64 {
-        self.leased.retain(|(weak, _)| weak.strong_count() != 0);
-        self.memory.values().map(|e| e.record.bytes()).sum::<u64>()
-            + self.leased.iter().map(|(_, bytes)| bytes).sum::<u64>()
-    }
-    fn retain(&mut self, key: InputKey, record: Arc<PreparedInputRecord>) {
-        if self.limit == 0 || record.bytes() > self.limit {
-            return;
+    fn retain(&mut self, key: InputKey, record: Arc<PreparedInputRecord>) -> bool {
+        if self.limit == 0 {
+            return false;
         }
-        if let Some(entry) = self.memory.get(&key) {
-            if entry.record.payload.is_some() || record.payload.is_none() {
-                return;
-            }
-        }
-        // Check whether evicting unleased entries can make room before modifying the cache.
-        self.leased.retain(|(weak, _)| weak.strong_count() != 0);
-        let pinned_bytes = self.leased.iter().map(|(_, bytes)| *bytes).sum::<u64>()
-            + self
-                .memory
-                .iter()
-                .filter(|(k, e)| **k != key && Arc::strong_count(&e.record) > 1)
-                .map(|(_, e)| e.record.bytes())
-                .sum::<u64>()
-            + self
-                .memory
-                .get(&key)
-                .filter(|e| Arc::strong_count(&e.record) > 1)
-                .map_or(0, |e| e.record.bytes());
-        if pinned_bytes.saturating_add(record.bytes()) > self.limit {
-            return;
-        }
-        if let Some(entry) = self.memory.remove(&key) {
-            self.leased
-                .push((Arc::downgrade(&entry.record), entry.record.bytes()));
-        }
-        while self.memory_bytes().saturating_add(record.bytes()) > self.limit {
-            let Some(key) = self
-                .memory
-                .iter()
-                .filter(|(_, e)| Arc::strong_count(&e.record) == 1)
-                .min_by_key(|(_, e)| e.touched)
-                .map(|(k, _)| *k)
-            else {
-                return;
-            };
-            self.memory.remove(&key);
-        }
-        self.memory.insert(
-            key,
-            MemoryEntry {
-                record,
-                touched: self.clock,
-            },
-        );
+        self.memory.lock().unwrap().retain(key, record)
     }
     fn remove_disk(&mut self, key: &InputKey) -> bool {
         if !self.disk.contains_key(key) {
@@ -875,16 +1082,14 @@ impl Worker {
             Err(_) => return false,
         }
         let entry = self.disk.remove(key).unwrap();
+        let removed = self.disk_order.remove(&(entry.touched, *key));
+        debug_assert!(removed);
+        self.disk_resident_bytes = self.disk_resident_bytes.saturating_sub(entry.bytes);
         self.budget.release_input(entry.bytes);
         true
     }
     fn evict_disk(&mut self) -> bool {
-        let Some(key) = self
-            .disk
-            .iter()
-            .min_by_key(|(_, e)| e.touched)
-            .map(|(k, _)| *k)
-        else {
+        let Some(&(_, key)) = self.disk_order.first() else {
             return false;
         };
         self.remove_disk(&key)
@@ -931,14 +1136,11 @@ impl Worker {
         let path = dir.join(file_name(&key));
         match write(&path, key, &record) {
             Ok(()) => {
-                if let Some(previous) = self.disk.insert(
-                    key,
-                    DiskEntry {
-                        bytes,
-                        touched: self.clock,
-                        has_payload: record.payload.is_some(),
-                    },
-                ) {
+                self.disk_clock += 1;
+                let touched = self.disk_clock;
+                if let Some(previous) =
+                    self.insert_disk_entry(key, bytes, touched, record.payload.is_some())
+                {
                     self.budget.release_input(previous.bytes);
                 }
                 self.stats.lock().unwrap().stored += 1;
@@ -959,14 +1161,19 @@ impl Worker {
         true
     }
     fn refresh(&mut self) {
-        let bytes = self.memory_bytes();
+        let (memory_records, memory_bytes) = if self.limit == 0 {
+            (0, 0)
+        } else {
+            let mut memory = self.memory.lock().unwrap();
+            (memory.entries.len(), memory.total_bytes())
+        };
         let mut s = self.stats.lock().unwrap();
-        s.memory_records = self.memory.len();
-        s.memory_bytes = bytes;
+        s.memory_records = memory_records;
+        s.memory_bytes = memory_bytes;
         s.disk_records = self.disk.len();
         s.index_bytes = self.disk.len() as u64 * ENTRY_BYTES;
         s.memory_limit = self.limit;
-        s.disk_bytes = self.disk.values().map(|e| e.bytes).sum::<u64>() + self.orphan_bytes;
+        s.disk_bytes = self.disk_resident_bytes + self.orphan_bytes;
     }
 }
 fn is_temporary_name(name: &str) -> bool {
@@ -977,14 +1184,21 @@ fn is_temporary_name(name: &str) -> bool {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
 }
-fn file_name(key: &InputKey) -> String {
-    let mut name = String::with_capacity(70);
-    for byte in key {
-        use std::fmt::Write;
-        write!(name, "{byte:02x}").unwrap();
+fn file_name_bytes(key: &InputKey) -> [u8; 70] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 70];
+    for (index, &byte) in key.iter().enumerate() {
+        bytes[index * 2] = HEX[(byte >> 4) as usize];
+        bytes[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
     }
-    name.push_str(".input");
-    name
+    bytes[64..70].copy_from_slice(b".input");
+    bytes
+}
+fn file_name(key: &InputKey) -> String {
+    let bytes = file_name_bytes(key);
+    std::str::from_utf8(&bytes)
+        .expect("ASCII hex file name is valid UTF-8")
+        .to_owned()
 }
 fn header(key: InputKey, record: &PreparedInputRecord) -> [u8; HEADER] {
     let mut h = [0; HEADER];
@@ -1032,13 +1246,28 @@ fn parse(h: &[u8; HEADER], length: u64) -> std::io::Result<(InputKey, usize, usi
         h[12] == 1,
     ))
 }
-fn inspect_metadata_bytes(path: &Path) -> std::io::Result<u64> {
-    let mut f = fs::File::open(path)?;
-    let length = f.metadata()?.len();
-    let mut h = [0; HEADER];
-    f.read_exact(&mut h)?;
-    let (_, metadata, _, _) = parse(&h, length)?;
-    Ok(metadata as u64)
+struct OpenedInput {
+    file: fs::File,
+    header: [u8; HEADER],
+    key: InputKey,
+    metadata_len: usize,
+    payload_len: usize,
+    present: bool,
+}
+fn open_and_parse(path: &Path) -> std::io::Result<OpenedInput> {
+    let mut file = fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut header = [0; HEADER];
+    file.read_exact(&mut header)?;
+    let (key, metadata_len, payload_len, present) = parse(&header, length)?;
+    Ok(OpenedInput {
+        file,
+        header,
+        key,
+        metadata_len,
+        payload_len,
+        present,
+    })
 }
 fn inspect(path: &Path) -> std::io::Result<(InputKey, u64, bool)> {
     let mut f = fs::File::open(path)?;
@@ -1052,10 +1281,10 @@ fn inspect(path: &Path) -> std::io::Result<(InputKey, u64, bool)> {
     let mut h = [0; HEADER];
     f.read_exact(&mut h)?;
     let (key, _, _, has_payload) = parse(&h, length)?;
-    if path
-        .file_name()
-        .is_none_or(|n| n != file_name(&key).as_str())
-    {
+    let expected_name_bytes = file_name_bytes(&key);
+    let expected_name =
+        std::str::from_utf8(&expected_name_bytes).expect("ASCII hex file name is valid UTF-8");
+    if path.file_name().is_none_or(|n| n != expected_name) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "prepared-input key differs from file name",
@@ -1065,39 +1294,38 @@ fn inspect(path: &Path) -> std::io::Result<(InputKey, u64, bool)> {
 }
 #[cfg(test)]
 fn read(path: &Path, expected: InputKey, payload: bool) -> std::io::Result<PreparedInputRecord> {
-    read_limited(path, expected, payload, u64::MAX)
+    let opened = open_and_parse(path)?;
+    read_opened_body(opened, expected, payload, u64::MAX)
 }
-fn read_limited(
-    path: &Path,
+fn read_opened_body(
+    mut opened: OpenedInput,
     expected: InputKey,
     payload: bool,
     limit: u64,
 ) -> std::io::Result<PreparedInputRecord> {
-    let mut f = fs::File::open(path)?;
-    let length = f.metadata()?.len();
-    let mut h = [0; HEADER];
-    f.read_exact(&mut h)?;
-    let (key, m, p, present) = parse(&h, length)?;
-    if key != expected {
+    if opened.key != expected {
         return Err(std::io::Error::other("prepared-input identity mismatch"));
     }
-    let bytes = HEADER as u64 + 2 * m as u64 + if payload { p as u64 } else { 0 } + ENTRY_BYTES;
+    let bytes = HEADER as u64
+        + 2 * opened.metadata_len as u64
+        + if payload { opened.payload_len as u64 } else { 0 }
+        + ENTRY_BYTES;
     if bytes > limit {
         return Err(std::io::Error::other(
             "prepared input exceeds reserved read window",
         ));
     }
-    let mut metadata = vec![0; m];
-    f.read_exact(&mut metadata)?;
-    if checksum(&metadata) != u64::from_le_bytes(h[64..72].try_into().unwrap()) {
+    let mut metadata = vec![0; opened.metadata_len];
+    opened.file.read_exact(&mut metadata)?;
+    if checksum(&metadata) != u64::from_le_bytes(opened.header[64..72].try_into().unwrap()) {
         return Err(std::io::Error::other(
             "prepared-input metadata checksum mismatch",
         ));
     }
-    let data = if payload && present {
-        let mut data = vec![0; p];
-        f.read_exact(&mut data)?;
-        if checksum(&data) != u64::from_le_bytes(h[72..80].try_into().unwrap()) {
+    let data = if payload && opened.present {
+        let mut data = vec![0; opened.payload_len];
+        opened.file.read_exact(&mut data)?;
+        if checksum(&data) != u64::from_le_bytes(opened.header[72..80].try_into().unwrap()) {
             return Err(std::io::Error::other(
                 "prepared-input payload checksum mismatch",
             ));
@@ -1106,7 +1334,7 @@ fn read_limited(
     } else {
         None
     };
-    if payload && !present {
+    if payload && !opened.present {
         return Err(std::io::Error::other("prepared-input payload absent"));
     }
     Ok(PreparedInputRecord {
@@ -1791,5 +2019,692 @@ mod tests {
         assert_eq!(budget.checkpoint_limit(), limit);
         assert_eq!(budget.checkpoint_pressure(), 0);
         assert!(budget.reserve_input(limit));
+    }
+
+    /// Verbatim pre-change memory-cache retention/eviction oracle for parity testing and A/B benchmarks.
+    struct ReferenceMemoryCache {
+        limit: u64,
+        memory: HashMap<InputKey, (Arc<PreparedInputRecord>, u64)>,
+        leased: Vec<(Weak<PreparedInputRecord>, u64)>,
+        clock: u64,
+    }
+    impl ReferenceMemoryCache {
+        fn new(limit: u64) -> Self {
+            Self {
+                limit,
+                memory: HashMap::new(),
+                leased: Vec::new(),
+                clock: 0,
+            }
+        }
+        fn memory_bytes(&mut self) -> u64 {
+            self.leased.retain(|(weak, _)| weak.strong_count() != 0);
+            self.memory.values().map(|(r, _)| r.bytes()).sum::<u64>()
+                + self.leased.iter().map(|(_, bytes)| *bytes).sum::<u64>()
+        }
+        fn get(&mut self, key: InputKey, payload: bool) -> Option<Arc<PreparedInputRecord>> {
+            let entry = self.memory.get_mut(&key)?;
+            if payload && entry.0.payload.is_none() {
+                return None;
+            }
+            self.clock += 1;
+            entry.1 = self.clock;
+            Some(entry.0.clone())
+        }
+        fn invalidate(&mut self, key: &InputKey) {
+            if let Some((record, _)) = self.memory.remove(key) {
+                self.leased.push((Arc::downgrade(&record), record.bytes()));
+            }
+        }
+        fn retain(&mut self, key: InputKey, record: Arc<PreparedInputRecord>) -> bool {
+            if self.limit == 0 || record.bytes() > self.limit {
+                return false;
+            }
+            if let Some((existing, _)) = self.memory.get(&key) {
+                if existing.payload.is_some() || record.payload.is_none() {
+                    return false;
+                }
+            }
+            self.leased.retain(|(weak, _)| weak.strong_count() != 0);
+            let pinned_bytes = self.leased.iter().map(|(_, bytes)| *bytes).sum::<u64>()
+                + self
+                    .memory
+                    .iter()
+                    .filter(|(k, (r, _))| **k != key && Arc::strong_count(r) > 1)
+                    .map(|(_, (r, _))| r.bytes())
+                    .sum::<u64>()
+                + self
+                    .memory
+                    .get(&key)
+                    .filter(|(r, _)| Arc::strong_count(r) > 1)
+                    .map_or(0, |(r, _)| r.bytes());
+            if pinned_bytes.saturating_add(record.bytes()) > self.limit {
+                return false;
+            }
+            if let Some((existing, _)) = self.memory.remove(&key) {
+                self.leased
+                    .push((Arc::downgrade(&existing), existing.bytes()));
+            }
+            while self.memory_bytes().saturating_add(record.bytes()) > self.limit {
+                let Some(evict_key) = self
+                    .memory
+                    .iter()
+                    .filter(|(_, (r, _))| Arc::strong_count(r) == 1)
+                    .min_by_key(|(_, (_, touched))| *touched)
+                    .map(|(k, _)| *k)
+                else {
+                    return false;
+                };
+                self.memory.remove(&evict_key);
+            }
+            self.clock += 1;
+            self.memory.insert(key, (record, self.clock));
+            true
+        }
+    }
+
+    fn sized_record(meta_len: usize, payload_len: Option<usize>, tag: u8) -> Arc<PreparedInputRecord> {
+        Arc::new(PreparedInputRecord {
+            metadata: Arc::from(vec![tag; meta_len]),
+            payload: payload_len.map(|len| Arc::new(vec![tag.wrapping_add(1); len])),
+        })
+    }
+
+    #[test]
+    fn file_name_matches_legacy_hex_format() {
+        fn legacy_file_name(key: &InputKey) -> String {
+            let mut name = String::with_capacity(70);
+            for byte in key {
+                use std::fmt::Write;
+                write!(name, "{byte:02x}").unwrap();
+            }
+            name.push_str(".input");
+            name
+        }
+        let samples: [InputKey; 4] = [
+            [0x00; 32],
+            [0xff; 32],
+            std::array::from_fn(|i| i as u8),
+            std::array::from_fn(|i| (0xe0 + i) as u8),
+        ];
+        for key in samples {
+            let expected = legacy_file_name(&key);
+            assert_eq!(file_name(&key), expected);
+            assert_eq!(file_name_bytes(&key).as_slice(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn memory_fast_path_serves_concurrent_bursts_above_queue_without_misses() {
+        let store = InputStore::start(1 << 20, None, DiskBudget::new(0, 0)).unwrap();
+        let keys: Vec<InputKey> = (0u64..16).map(|i| indexed_key(0x22, i)).collect();
+        for (idx, &key) in keys.iter().enumerate() {
+            let tag = idx as u8;
+            store.insert(key, sized_record(32, Some(128), tag));
+            if (idx + 1) % 4 == 0 {
+                wait(&store, |s| s.queued == 0);
+            }
+        }
+        // Also seed a metadata-only key to confirm payload=true does not hit it on the fast path.
+        let meta_only_key = indexed_key(0x33, 0);
+        store.insert(meta_only_key, sized_record(32, None, 0xaa));
+        wait(&store, |s| s.queued == 0 && s.memory_records == 17);
+
+        let threads = 32usize;
+        let lookups_per_thread = 500usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let store = store.clone();
+                let keys = &keys;
+                let barrier = barrier.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    for iter in 0..lookups_per_thread {
+                        let idx = (tid * 7 + iter) % keys.len();
+                        let tag = idx as u8;
+                        let rec = store
+                            .get_blocking(keys[idx], true)
+                            .expect("hot RAM burst must never miss or saturate");
+                        assert_eq!(rec.metadata[0], tag);
+                        assert_eq!(rec.payload.as_ref().unwrap()[0], tag.wrapping_add(1));
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+
+        let expected = (threads * lookups_per_thread) as u64;
+        let stats = store.stats();
+        assert_eq!(stats.hits, expected);
+        assert_eq!(stats.memory_hits, expected);
+        assert_eq!(stats.payload_hits, expected);
+        assert_eq!(stats.metadata_hits, 0);
+        assert_eq!(stats.disk_hits, 0);
+        assert_eq!(stats.misses, 0);
+        assert_eq!(stats.skipped, 0);
+
+        let meta = store.get_blocking(meta_only_key, false).unwrap();
+        assert_eq!(meta.metadata[0], 0xaa);
+        assert!(store.get_blocking(meta_only_key, true).is_none());
+        let after = store.stats();
+        assert_eq!(after.metadata_hits, 1);
+        assert_eq!(after.payload_misses, 1);
+    }
+
+    #[test]
+    fn memory_fast_path_respects_insert_invalidate_replace_linearizability() {
+        let one_record = sized_record(32, Some(64), 0).bytes();
+        let store = InputStore::start(one_record, None, DiskBudget::new(0, 0)).unwrap();
+        let k1 = indexed_key(0x41, 1);
+        let k2 = indexed_key(0x41, 2);
+
+        for round in 0..50u8 {
+            let v1 = round.wrapping_mul(3);
+            let v2 = v1.wrapping_add(1);
+            let v3 = v1.wrapping_add(2);
+
+            store.insert(k1, sized_record(32, Some(64), v1));
+            let got1 = store.get_blocking(k1, true).unwrap();
+            assert_eq!(got1.metadata[0], v1);
+            drop(got1);
+
+            store.invalidate(k1);
+            assert!(
+                store.get_blocking(k1, true).is_none(),
+                "invalidate must never be bypassed by stale memory fast path (round {round})"
+            );
+
+            assert!(
+                store
+                    .insert_with(k1, 96, || {
+                        Ok(PreparedInputRecord {
+                            metadata: Arc::from(vec![v2; 32]),
+                            payload: Some(Arc::new(vec![v2.wrapping_add(1); 64])),
+                        })
+                    })
+                    .unwrap()
+            );
+            let got2 = store.get_blocking(k1, true).unwrap();
+            assert_eq!(got2.metadata[0], v2);
+            drop(got2);
+
+            // Inserting k2 must evict k1 from the 1-record memory cache; immediately querying k1
+            // must observe the eviction instead of reading pre-eviction memory.
+            store.insert(k2, sized_record(32, Some(64), v3));
+            assert!(
+                store.get_blocking(k1, true).is_none(),
+                "evicted key must not remain visible after sequential insert (round {round})"
+            );
+            let got3 = store.get_blocking(k2, true).unwrap();
+            assert_eq!(got3.metadata[0], v3);
+            drop(got3);
+        }
+    }
+
+    #[test]
+    fn memory_cache_lru_and_pinned_eviction_match_reference_oracle() {
+        let limit = 4096u64;
+        let mut fast = MemoryCache::new(limit);
+        let mut oracle = ReferenceMemoryCache::new(limit);
+        let mut fast_leases: Vec<Arc<PreparedInputRecord>> = Vec::new();
+        let mut oracle_leases: Vec<Arc<PreparedInputRecord>> = Vec::new();
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for step in 0..1000usize {
+            let op = next_u64() % 10;
+            let key = indexed_key(0x55, next_u64() % 24);
+            match op {
+                0..=4 => {
+                    let meta_len = (next_u64() % 256) as usize;
+                    let payload_len = match next_u64() % 4 {
+                        0 => None,
+                        1 => Some((next_u64() % 512) as usize),
+                        2 => Some((next_u64() % 1800) as usize),
+                        _ => Some(5000), // oversized > limit
+                    };
+                    let tag = (step & 0xff) as u8;
+                    let rec_fast = sized_record(meta_len, payload_len, tag);
+                    let rec_oracle = sized_record(meta_len, payload_len, tag);
+                    assert_eq!(
+                        fast.retain(key, rec_fast),
+                        oracle.retain(key, rec_oracle),
+                        "retain mismatch at step {step}"
+                    );
+                }
+                5..=7 => {
+                    let want_payload = (next_u64() & 1) == 1;
+                    let f = fast.get(key, want_payload);
+                    let o = oracle.get(key, want_payload);
+                    assert_eq!(f.is_some(), o.is_some(), "get mismatch at step {step}");
+                    if let (Some(fr), Some(or)) = (f, o) {
+                        assert_eq!(fr.metadata, or.metadata);
+                        assert_eq!(fr.payload, or.payload);
+                        if (next_u64() % 3) == 0 && fast_leases.len() < 4 {
+                            fast_leases.push(fr);
+                            oracle_leases.push(or);
+                        }
+                    }
+                }
+                8 => {
+                    fast.invalidate_key(&key);
+                    oracle.invalidate(&key);
+                }
+                _ => {
+                    if !fast_leases.is_empty() {
+                        let idx = (next_u64() as usize) % fast_leases.len();
+                        fast_leases.swap_remove(idx);
+                        oracle_leases.swap_remove(idx);
+                    }
+                }
+            }
+
+            let fast_keys: BTreeSet<InputKey> = fast.entries.keys().copied().collect();
+            let oracle_keys: BTreeSet<InputKey> = oracle.memory.keys().copied().collect();
+            assert_eq!(fast_keys, oracle_keys, "resident key set diverged at step {step}");
+            assert_eq!(fast.order.len(), fast.entries.len());
+            assert_eq!(
+                fast.resident_bytes,
+                fast.entries.values().map(|e| e.record.bytes()).sum::<u64>()
+            );
+            assert_eq!(
+                fast.total_bytes(),
+                oracle.memory_bytes(),
+                "total bytes diverged at step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn disk_lru_promotes_scanned_entries_and_single_open_enforces_all_checks() {
+        let dir = Directory::new();
+        let sample = record(true);
+        let record_bytes = HEADER as u64
+            + sample.metadata.len() as u64
+            + sample.payload.as_ref().unwrap().len() as u64;
+        let k0 = indexed_key(0x61, 0);
+        let k1 = indexed_key(0x61, 1);
+        let k2 = indexed_key(0x61, 2);
+        write(&dir.0.join(file_name(&k0)), k0, &sample).unwrap();
+        write(&dir.0.join(file_name(&k1)), k1, &sample).unwrap();
+
+        // Reopen with budget for exactly 2 disk records. Both k0 and k1 start with touched=0.
+        let store = InputStore::start(
+            0,
+            Some(dir.0.clone()),
+            DiskBudget::new(record_bytes * 2, 0),
+        )
+        .unwrap();
+        // Touch k0 so it moves ahead of untouched k1 (touched 0 -> 1); touching k0 a second
+        // time exercises the already-newest disk_clock fast path.
+        assert!(store.get_blocking(k0, true).is_some());
+        assert!(store.get_blocking(k0, true).is_some());
+        // Inserting k2 must evict untouched k1, NOT k0.
+        store.insert(k2, sample.clone());
+        wait(&store, |s| s.stored == 1);
+        assert!(store.get_blocking(k0, true).is_some());
+        assert!(store.get_blocking(k1, true).is_none());
+        assert!(store.get_blocking(k2, true).is_some());
+        assert_eq!(store.stats().disk_bytes, record_bytes * 2);
+
+        // Single-open codec error cases.
+        let meta_only_key = indexed_key(0x62, 0);
+        let meta_path = dir.0.join(file_name(&meta_only_key));
+        write(&meta_path, meta_only_key, &record(false)).unwrap();
+        assert!(read(&meta_path, meta_only_key, false).is_ok());
+        assert!(read(&meta_path, meta_only_key, true).is_err());
+        assert!(read(&meta_path, indexed_key(0x62, 1), false).is_err());
+        let opened = open_and_parse(&meta_path).unwrap();
+        assert!(read_opened_body(opened, meta_only_key, false, 1).is_err());
+    }
+
+    #[test]
+    #[ignore = "manual release A/B microbenchmark"]
+    fn bench_input_store_hot_paths_ab() {
+        use std::hint::black_box;
+
+        fn legacy_inspect_metadata_bytes(path: &Path) -> std::io::Result<u64> {
+            let mut f = fs::File::open(path)?;
+            let length = f.metadata()?.len();
+            let mut h = [0; HEADER];
+            f.read_exact(&mut h)?;
+            let (_, metadata, _, _) = parse(&h, length)?;
+            Ok(metadata as u64)
+        }
+        fn legacy_read_limited(
+            path: &Path,
+            expected: InputKey,
+            payload: bool,
+            limit: u64,
+        ) -> std::io::Result<PreparedInputRecord> {
+            let mut f = fs::File::open(path)?;
+            let length = f.metadata()?.len();
+            let mut h = [0; HEADER];
+            f.read_exact(&mut h)?;
+            let (key, m, p, present) = parse(&h, length)?;
+            if key != expected {
+                return Err(std::io::Error::other("prepared-input identity mismatch"));
+            }
+            let bytes =
+                HEADER as u64 + 2 * m as u64 + if payload { p as u64 } else { 0 } + ENTRY_BYTES;
+            if bytes > limit {
+                return Err(std::io::Error::other(
+                    "prepared input exceeds reserved read window",
+                ));
+            }
+            let mut metadata = vec![0; m];
+            f.read_exact(&mut metadata)?;
+            if checksum(&metadata) != u64::from_le_bytes(h[64..72].try_into().unwrap()) {
+                return Err(std::io::Error::other(
+                    "prepared-input metadata checksum mismatch",
+                ));
+            }
+            let data = if payload && present {
+                let mut data = vec![0; p];
+                f.read_exact(&mut data)?;
+                if checksum(&data) != u64::from_le_bytes(h[72..80].try_into().unwrap()) {
+                    return Err(std::io::Error::other(
+                        "prepared-input payload checksum mismatch",
+                    ));
+                }
+                Some(Arc::new(data))
+            } else {
+                None
+            };
+            if payload && !present {
+                return Err(std::io::Error::other("prepared-input payload absent"));
+            }
+            Ok(PreparedInputRecord {
+                metadata: metadata.into(),
+                payload: data,
+            })
+        }
+        fn legacy_file_name(key: &InputKey) -> String {
+            let mut name = String::with_capacity(70);
+            for byte in key {
+                use std::fmt::Write;
+                write!(name, "{byte:02x}").unwrap();
+            }
+            name.push_str(".input");
+            name
+        }
+
+        // 1. Single-thread hot RAM hit: direct memory fast path vs legacy worker round-trip (`lookup`).
+        let store = InputStore::start(64 << 20, None, DiskBudget::new(0, 0)).unwrap();
+        let hot_keys: Vec<InputKey> = (0u64..16).map(|i| indexed_key(0x70, i)).collect();
+        for (i, &k) in hot_keys.iter().enumerate() {
+            store.insert(k, sized_record(256, Some(4096), i as u8));
+            if (i + 1) % 4 == 0 {
+                wait(&store, |s| s.queued == 0);
+            }
+        }
+        wait(&store, |s| s.queued == 0 && s.memory_records == 16);
+
+        let st_iters = 20_000usize;
+        let t0 = Instant::now();
+        let mut legacy_hits = 0usize;
+        for i in 0..st_iters {
+            let k = hot_keys[i & 15];
+            if let Some(rec) = store.lookup(k, true).and_then(|l| l.receiver.recv().ok().flatten())
+            {
+                legacy_hits += rec.metadata.len();
+            }
+        }
+        let legacy_st = t0.elapsed();
+        black_box(legacy_hits);
+
+        let t0 = Instant::now();
+        let mut fast_hits = 0usize;
+        for i in 0..st_iters {
+            let k = hot_keys[i & 15];
+            if let Some(rec) = store.get_blocking(k, true) {
+                fast_hits += rec.metadata.len();
+            }
+        }
+        let fast_st = t0.elapsed();
+        assert_eq!(fast_hits, legacy_hits);
+        println!(
+            "ram_hit_1t ({st_iters} ops): legacy={:.2} ms ({:.0} ns/op) fast={:.2} ms ({:.0} ns/op) speedup={:.2}x",
+            legacy_st.as_secs_f64() * 1e3,
+            legacy_st.as_nanos() as f64 / st_iters as f64,
+            fast_st.as_secs_f64() * 1e3,
+            fast_st.as_nanos() as f64 / st_iters as f64,
+            legacy_st.as_secs_f64() / fast_st.as_secs_f64(),
+        );
+
+        // 2. 16-thread concurrent hot RAM burst (16 > QUEUE=8).
+        let threads = 16usize;
+        let per_thread = 2_000usize;
+        let run_burst = |use_fast: bool| -> (Duration, usize) {
+            let barrier = Arc::new(std::sync::Barrier::new(threads));
+            let t0 = Instant::now();
+            let hits: usize = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for tid in 0..threads {
+                    let store = store.clone();
+                    let hot_keys = &hot_keys;
+                    let barrier = barrier.clone();
+                    handles.push(scope.spawn(move || {
+                        barrier.wait();
+                        let mut ok = 0usize;
+                        for iter in 0..per_thread {
+                            let k = hot_keys[(tid + iter) & 15];
+                            let rec = if use_fast {
+                                store.get_blocking(k, true)
+                            } else {
+                                store
+                                    .lookup(k, true)
+                                    .and_then(|l| l.receiver.recv().ok().flatten())
+                            };
+                            if rec.is_some() {
+                                ok += 1;
+                            }
+                        }
+                        ok
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            (t0.elapsed(), hits)
+        };
+        let (legacy_mt, legacy_mt_hits) = run_burst(false);
+        let (fast_mt, fast_mt_hits) = run_burst(true);
+        let total_mt = threads * per_thread;
+        assert_eq!(fast_mt_hits, total_mt);
+        println!(
+            "ram_hit_16t ({total_mt} ops): legacy={:.2} ms (hits={legacy_mt_hits}/{total_mt}) fast={:.2} ms (hits={fast_mt_hits}/{total_mt}) speedup={:.2}x",
+            legacy_mt.as_secs_f64() * 1e3,
+            fast_mt.as_secs_f64() * 1e3,
+            legacy_mt.as_secs_f64() / fast_mt.as_secs_f64(),
+        );
+
+        // 3. Memory LRU churn at 2,048 resident entries + 1,024 evictions + 1 bulk eviction (512 small -> 1 large),
+        //    with distinct Arcs per key (matching production PreparedInputRecord ownership) and 16 pinned oldest leases.
+        let sample_small = sized_record(256, Some(512), 1);
+        let small_bytes = sample_small.bytes();
+        let mem_limit = small_bytes * 2048;
+        let churn_keys: Vec<InputKey> = (0u64..3073).map(|i| indexed_key(0x71, i)).collect();
+        let leg_records: Vec<Arc<PreparedInputRecord>> = (0..3072)
+            .map(|i| sized_record(256, Some(512), (i & 0xff) as u8))
+            .collect();
+        let fast_records: Vec<Arc<PreparedInputRecord>> = (0..3072)
+            .map(|i| sized_record(256, Some(512), (i & 0xff) as u8))
+            .collect();
+        let leg_bulk = sized_record(256, Some((small_bytes as usize) * 512 - 512), 2);
+        let fast_bulk = sized_record(256, Some((small_bytes as usize) * 512 - 512), 2);
+
+        // Pin the 16 oldest entries in both caches to exercise pinned-skip + eviction together.
+        let leg_pins: Vec<Arc<PreparedInputRecord>> = leg_records[..16].to_vec();
+        let fast_pins: Vec<Arc<PreparedInputRecord>> = fast_records[..16].to_vec();
+
+        let t0 = Instant::now();
+        let mut leg_mem = ReferenceMemoryCache::new(mem_limit);
+        for (&k, rec) in churn_keys[..3072].iter().zip(leg_records) {
+            assert!(leg_mem.retain(k, rec));
+        }
+        assert!(leg_mem.retain(churn_keys[3072], leg_bulk));
+        let leg_mem_dt = t0.elapsed();
+        black_box((leg_mem.memory_bytes(), leg_pins.len()));
+
+        let t0 = Instant::now();
+        let mut fast_mem = MemoryCache::new(mem_limit);
+        for (&k, rec) in churn_keys[..3072].iter().zip(fast_records) {
+            assert!(fast_mem.retain(k, rec));
+        }
+        assert!(fast_mem.retain(churn_keys[3072], fast_bulk));
+        let fast_mem_dt = t0.elapsed();
+        black_box(fast_pins.len());
+        assert_eq!(fast_mem.entries.len(), leg_mem.memory.len());
+        assert_eq!(fast_mem.total_bytes(), leg_mem.memory_bytes());
+        let fast_keys: BTreeSet<InputKey> = fast_mem.entries.keys().copied().collect();
+        let leg_keys: BTreeSet<InputKey> = leg_mem.memory.keys().copied().collect();
+        assert_eq!(fast_keys, leg_keys);
+        println!(
+            "memory_lru_churn (2048 cap, 16 pinned, 1024+512 evicts): legacy={:.2} ms fast={:.2} ms speedup={:.2}x",
+            leg_mem_dt.as_secs_f64() * 1e3,
+            fast_mem_dt.as_secs_f64() * 1e3,
+            leg_mem_dt.as_secs_f64() / fast_mem_dt.as_secs_f64(),
+        );
+
+        // 4. Disk LRU eviction + refresh accounting at MAX_DISK_RECORDS = 4,096.
+        let disk_keys: Vec<InputKey> = (0u64..(MAX_DISK_RECORDS as u64 + 512))
+            .map(|i| indexed_key(0x72, i))
+            .collect();
+        let t0 = Instant::now();
+        let mut leg_disk: HashMap<InputKey, DiskEntry> = HashMap::with_capacity(MAX_DISK_RECORDS);
+        let mut leg_sum = 0u64;
+        for (i, &k) in disk_keys.iter().enumerate() {
+            if leg_disk.len() >= MAX_DISK_RECORDS {
+                let victim = *leg_disk.iter().min_by_key(|(_, e)| e.touched).unwrap().0;
+                leg_disk.remove(&victim);
+            }
+            leg_disk.insert(
+                k,
+                DiskEntry {
+                    bytes: 65_536,
+                    touched: (i + 1) as u64,
+                    has_payload: true,
+                },
+            );
+            leg_sum = leg_sum.wrapping_add(leg_disk.values().map(|e| e.bytes).sum::<u64>());
+        }
+        let leg_disk_dt = t0.elapsed();
+
+        let t0 = Instant::now();
+        let mut fast_disk: HashMap<InputKey, DiskEntry> = HashMap::with_capacity(MAX_DISK_RECORDS);
+        let mut fast_order: BTreeSet<(u64, InputKey)> = BTreeSet::new();
+        let mut fast_bytes = 0u64;
+        let mut fast_sum = 0u64;
+        for (i, &k) in disk_keys.iter().enumerate() {
+            if fast_disk.len() >= MAX_DISK_RECORDS {
+                let (touched, victim) = fast_order.pop_first().unwrap();
+                let removed = fast_disk.remove(&victim).unwrap();
+                debug_assert_eq!(removed.touched, touched);
+                fast_bytes -= removed.bytes;
+            }
+            let touched = (i + 1) as u64;
+            fast_disk.insert(
+                k,
+                DiskEntry {
+                    bytes: 65_536,
+                    touched,
+                    has_payload: true,
+                },
+            );
+            fast_order.insert((touched, k));
+            fast_bytes += 65_536;
+            fast_sum = fast_sum.wrapping_add(fast_bytes);
+        }
+        let fast_disk_dt = t0.elapsed();
+        assert_eq!(fast_sum, leg_sum);
+        println!(
+            "disk_lru_and_refresh (4096 cap, 512 evicts + 4608 refreshes): legacy={:.2} ms fast={:.2} ms speedup={:.2}x",
+            leg_disk_dt.as_secs_f64() * 1e3,
+            fast_disk_dt.as_secs_f64() * 1e3,
+            leg_disk_dt.as_secs_f64() / fast_disk_dt.as_secs_f64(),
+        );
+
+        // 5. Single-open vs legacy double-open disk read (metadata-only & 64 KiB payload).
+        let dir = Directory::new();
+        let disk_key = indexed_key(0x73, 1);
+        let disk_path = dir.0.join(file_name(&disk_key));
+        let disk_rec = sized_record(4096, Some(65_536), 9);
+        write(&disk_path, disk_key, &disk_rec).unwrap();
+        let entry_bytes = HEADER as u64 + 4096 + 65_536;
+
+        for (label, want_payload, iters) in [
+            ("disk_read_meta_4k", false, 5_000usize),
+            ("disk_read_payload_64k", true, 2_000usize),
+        ] {
+            let t0 = Instant::now();
+            let mut acc_leg = 0usize;
+            for _ in 0..iters {
+                let m = legacy_inspect_metadata_bytes(&disk_path).unwrap();
+                let limit = if want_payload {
+                    entry_bytes + m + ENTRY_BYTES
+                } else {
+                    m * 2 + ENTRY_BYTES + HEADER as u64
+                };
+                let r = legacy_read_limited(&disk_path, disk_key, want_payload, limit).unwrap();
+                acc_leg += r.metadata.len();
+            }
+            let leg_dt = t0.elapsed();
+
+            let t0 = Instant::now();
+            let mut acc_fast = 0usize;
+            for _ in 0..iters {
+                let opened = open_and_parse(&disk_path).unwrap();
+                let m = opened.metadata_len as u64;
+                let limit = if want_payload {
+                    entry_bytes + m + ENTRY_BYTES
+                } else {
+                    m * 2 + ENTRY_BYTES + HEADER as u64
+                };
+                let r = read_opened_body(opened, disk_key, want_payload, limit).unwrap();
+                acc_fast += r.metadata.len();
+            }
+            let fast_dt = t0.elapsed();
+            assert_eq!(acc_fast, acc_leg);
+            println!(
+                "{label} ({iters} ops): legacy={:.2} ms ({:.2} us/op) fast={:.2} ms ({:.2} us/op) speedup={:.2}x",
+                leg_dt.as_secs_f64() * 1e3,
+                leg_dt.as_secs_f64() * 1e6 / iters as f64,
+                fast_dt.as_secs_f64() * 1e3,
+                fast_dt.as_secs_f64() * 1e6 / iters as f64,
+                leg_dt.as_secs_f64() / fast_dt.as_secs_f64(),
+            );
+        }
+
+        // 6. file_name LUT vs std::fmt::Write.
+        let fname_iters = 100_000usize;
+        let t0 = Instant::now();
+        let mut acc_leg = 0usize;
+        for i in 0..fname_iters {
+            acc_leg += black_box(legacy_file_name(&hot_keys[i & 15])).len();
+        }
+        let leg_fn = t0.elapsed();
+
+        let t0 = Instant::now();
+        let mut acc_fast = 0usize;
+        for i in 0..fname_iters {
+            acc_fast += black_box(file_name(&hot_keys[i & 15])).len();
+        }
+        let fast_fn = t0.elapsed();
+        assert_eq!(acc_fast, acc_leg);
+        println!(
+            "file_name ({fname_iters} ops): legacy={:.2} ms fast={:.2} ms speedup={:.2}x",
+            leg_fn.as_secs_f64() * 1e3,
+            fast_fn.as_secs_f64() * 1e3,
+            leg_fn.as_secs_f64() / fast_fn.as_secs_f64(),
+        );
     }
 }
