@@ -229,9 +229,13 @@ impl PersistedPoolIndex {
         Some(prev)
     }
 
+    /// Return all persisted keys sharing the same page bucket (`consumed_tokens / page_tokens`)
+    /// as `key`. Accepting `&PrefixKey` instead of a bare `u64` makes passing an already-divided
+    /// page index a compile-time error while preserving valid page-0 lookups
+    /// (`consumed_tokens < page_tokens`).
     #[inline]
-    fn keys_on_same_page(&self, consumed_tokens: u64) -> &[PrefixKey] {
-        let page = consumed_tokens / self.page_tokens;
+    fn keys_on_same_page(&self, key: &PrefixKey) -> &[PrefixKey] {
+        let page = key.consumed_tokens / self.page_tokens;
         self.by_page
             .get(&page)
             .map_or(&[], PageKeyBucket::as_slice)
@@ -398,6 +402,11 @@ impl FinishingQueue {
         self.set.contains(key)
     }
 
+    /// Drain all queued keys ordered by descending `consumed_tokens`.
+    ///
+    /// Equal-`consumed_tokens` tie ordering is intentionally unspecified (unstable
+    /// sort): `finish_retired` only requires descendants to precede ancestors, and
+    /// every child has strictly greater `consumed_tokens` than its parent.
     fn take_sorted_desc(&mut self) -> Vec<PrefixKey> {
         self.set.clear();
         let mut keys = std::mem::take(&mut self.keys);
@@ -1900,19 +1909,23 @@ impl Core {
         self.assert_clean_slots_invariant();
     }
 
-    fn refresh_handover(&mut self, key: &PrefixKey) {
+    /// Revalidate a persisted pool handover for `key`, returning `true` if a
+    /// stale or orphaned handover was removed from `persisted_in_pool`.
+    fn refresh_handover(&mut self, key: &PrefixKey) -> bool {
         let Some(&handover) = self.persisted_in_pool.get(key) else {
-            return;
+            return false;
         };
         let Some(node) = self.index.node(key) else {
             self.persisted_in_pool.remove(key);
-            return;
+            return true;
         };
         if !node.ready || !node.location.durable || !self.handover_valid(node, handover) {
             self.update_clean_slots(key, |core| {
                 core.persisted_in_pool.remove(key);
             });
+            return true;
         }
+        false
     }
 
     fn refresh_ancestors(&mut self, mut key: Option<PrefixKey>) {
@@ -1925,13 +1938,19 @@ impl Core {
         }
     }
 
-    fn refresh_same_page_descendants(&mut self, key: &PrefixKey) -> usize {
+    /// Inspect every persisted key sharing `key`'s page bucket with strictly
+    /// greater `consumed_tokens` and revalidate each handover.
+    ///
+    /// Returns `(candidates_checked, handovers_removed)` so callers and tests
+    /// distinguish same-page candidates inspected from handovers actually
+    /// invalidated and removed.
+    fn refresh_same_page_descendants(&mut self, key: &PrefixKey) -> (usize, usize) {
         if self.persisted_in_pool.is_empty() {
-            return 0;
+            return (0, 0);
         }
-        let bucket = self.persisted_in_pool.keys_on_same_page(key.consumed_tokens);
+        let bucket = self.persisted_in_pool.keys_on_same_page(key);
         if bucket.is_empty() {
-            return 0;
+            return (0, 0);
         }
         let mut inline = [PrefixKey {
             consumed_tokens: 0,
@@ -1949,13 +1968,14 @@ impl Core {
                 }
             }
         }
+        let mut removed = 0usize;
         for descendant in &inline[..inline_len] {
-            self.refresh_handover(descendant);
+            removed += usize::from(self.refresh_handover(descendant));
         }
         for descendant in &overflow {
-            self.refresh_handover(descendant);
+            removed += usize::from(self.refresh_handover(descendant));
         }
-        inline_len + overflow.len()
+        (inline_len + overflow.len(), removed)
     }
 
     fn promote_role(&mut self, key: &PrefixKey, role: crate::CaptureRole) {
@@ -9794,7 +9814,11 @@ mod tests {
             assert_eq!(idx.is_empty(), ref_map.is_empty());
             idx.assert_page_index_consistent();
             for page in 0..16u64 {
-                let mut got: Vec<PrefixKey> = idx.keys_on_same_page(page * PT).to_vec();
+                let probe = PrefixKey {
+                    consumed_tokens: page * PT,
+                    digest: [0; 16],
+                };
+                let mut got: Vec<PrefixKey> = idx.keys_on_same_page(&probe).to_vec();
                 got.sort_unstable_by_key(|x| (x.consumed_tokens, x.digest));
                 let mut want: Vec<PrefixKey> = ref_map
                     .keys()
@@ -9805,7 +9829,8 @@ mod tests {
                 assert_eq!(got, want, "page bucket {page} diverged");
             }
         }
-        // Zero `page_tokens` clamps to 1 uniformly on both insert and `keys_on_same_page`.
+        // Zero `page_tokens` clamps to 1 uniformly on both insert and `keys_on_same_page`,
+        // and valid page-0 keys (`consumed_tokens < page_tokens`) remain queryable via `&PrefixKey`.
         {
             let mut clamped = PersistedPoolIndex::new(0);
             let k = PrefixKey {
@@ -9821,8 +9846,43 @@ mod tests {
                     descendant_row: false,
                 },
             );
-            assert_eq!(clamped.keys_on_same_page(7), &[k]);
+            assert_eq!(clamped.keys_on_same_page(&k), &[k]);
             clamped.assert_page_index_consistent();
+
+            // `refresh_same_page_descendants` distinguishes candidates inspected from
+            // handovers actually invalidated/removed.
+            let mut core = store_core(4096, 64, false);
+            let mut h = history(PT + 32, 999);
+            h.append(&[999u32; 16], &[]).unwrap();
+            let parent_cp = published(&h, 4, None, 0, 1);
+            let child_cp = published(&h, 20, Some(4), 0, 2);
+            core.store(&parent_cp).unwrap();
+            finish(&mut core);
+            core.store(&child_cp).unwrap();
+            finish(&mut core);
+            let child_node = core.index.node(&child_cp.key).unwrap();
+            let valid_handover = PoolHandover {
+                capture_role: child_node.location.capture_role,
+                row: child_node.row,
+                forked: child_node.children() >= 2,
+                descendant_row: core.has_descendant_row(&child_cp.key),
+            };
+            core.announced.insert(child_cp.key);
+            core.update_clean_slots(&child_cp.key, |c| {
+                c.persisted_in_pool.insert(child_cp.key, valid_handover);
+            });
+            // Valid handover on page 0 (`consumed_tokens < PT`): 1 candidate checked, 0 removed.
+            assert_eq!(core.refresh_same_page_descendants(&parent_cp.key), (1, 0));
+            assert!(core.persisted_in_pool.contains_key(&child_cp.key));
+            // Promote node's capture role above `valid_handover.capture_role` so `handover_valid`
+            // fails: 1 candidate checked, 1 handover removed.
+            core.index
+                .node_mut(&child_cp.key)
+                .unwrap()
+                .location
+                .capture_role = crate::CaptureRole::Anchor;
+            assert_eq!(core.refresh_same_page_descendants(&parent_cp.key), (1, 1));
+            assert!(!core.persisted_in_pool.contains_key(&child_cp.key));
         }
 
         // 3. DeferredQueue differential parity vs Vec<(PrefixKey, Option<usize>, PublishedCheckpoint)>.
@@ -9885,13 +9945,15 @@ mod tests {
             assert_eq!(got_parents, want_parents);
         }
 
-        // 4. FinishingQueue deduplication, O(1) contains, exact key+digest parity
-        //    (including ties with equal `consumed_tokens` and distinct digests),
-        //    and post-`restore` contents parity against an independent Vec reference.
+        // 4. FinishingQueue deduplication, O(1) contains, descending `consumed_tokens`
+        //    order, exact element-for-element parity against `Vec::sort_unstable_by_key`
+        //    on equal insertion order (including equal-`consumed_tokens` / distinct-digest
+        //    ties whose relative tie order is intentionally unspecified), multiset parity,
+        //    and post-`restore` parity.
         let mut fq = FinishingQueue::default();
         let mut ref_fq: Vec<PrefixKey> = Vec::new();
         let mut tied_keys: Vec<PrefixKey> = keys.iter().take(24).copied().collect();
-        // Inject explicit equal-`consumed_tokens` / distinct-digest keys to test tie preservation.
+        // Inject explicit equal-`consumed_tokens` / distinct-digest keys so ties are exercised.
         for tie_idx in 0..4u8 {
             let mut digest = [0xA0u8; 16];
             digest[0] = tie_idx;
@@ -9910,7 +9972,10 @@ mod tests {
         }
         let taken = fq.take_sorted_desc();
         ref_fq.sort_unstable_by_key(|k| std::cmp::Reverse(k.consumed_tokens));
-        assert_eq!(taken.len(), ref_fq.len());
+        assert_eq!(
+            taken, ref_fq,
+            "FinishingQueue must match reference Vec::sort_unstable_by_key on identical unique pushes"
+        );
         // Verify monotonically non-increasing `consumed_tokens` AND exact key+digest multiset parity.
         for w in taken.windows(2) {
             assert!(w[0].consumed_tokens >= w[1].consumed_tokens);
@@ -9919,7 +9984,10 @@ mod tests {
         let mut ref_canon = ref_fq.clone();
         taken_canon.sort_unstable_by_key(|k| (std::cmp::Reverse(k.consumed_tokens), k.digest));
         ref_canon.sort_unstable_by_key(|k| (std::cmp::Reverse(k.consumed_tokens), k.digest));
-        assert_eq!(taken_canon, ref_canon, "FinishingQueue key+digest parity");
+        assert_eq!(
+            taken_canon, ref_canon,
+            "FinishingQueue key+digest multiset parity"
+        );
         assert!(!fq.contains(&tied_keys[0]));
 
         // Restore a prefix and verify both `contains` and subsequent `take_sorted_desc` match reference.
@@ -9931,14 +9999,21 @@ mod tests {
         for k in &taken[8..] {
             assert!(!fq.contains(k));
         }
-        let mut taken_after_restore = fq.take_sorted_desc();
+        let taken_after_restore = fq.take_sorted_desc();
+        let mut restored_ref = restored.clone();
+        restored_ref.sort_unstable_by_key(|k| std::cmp::Reverse(k.consumed_tokens));
+        assert_eq!(
+            taken_after_restore, restored_ref,
+            "FinishingQueue post-restore unstable sort parity"
+        );
+        let mut taken_after_canon = taken_after_restore;
         let mut restored_canon = restored;
-        taken_after_restore
+        taken_after_canon
             .sort_unstable_by_key(|k| (std::cmp::Reverse(k.consumed_tokens), k.digest));
         restored_canon.sort_unstable_by_key(|k| (std::cmp::Reverse(k.consumed_tokens), k.digest));
         assert_eq!(
-            taken_after_restore, restored_canon,
-            "FinishingQueue post-restore key+digest parity"
+            taken_after_canon, restored_canon,
+            "FinishingQueue post-restore key+digest multiset parity"
         );
         assert!(fq.keys.is_empty() && fq.set.is_empty());
     }
@@ -10019,19 +10094,28 @@ mod tests {
         assert_eq!(core.persisted_in_pool.len(), SESSIONS * 2 + EXTRA_PERSISTED);
 
         let t_refresh = Instant::now();
-        let mut refreshed_keys = 0u64;
+        let mut checked_candidates = 0u64;
+        let mut removed_handovers = 0u64;
         for _ in 0..16 {
             for &pk in &parent_keys {
-                refreshed_keys =
-                    refreshed_keys.saturating_add(core.refresh_same_page_descendants(&pk) as u64);
+                let (checked, removed) = core.refresh_same_page_descendants(&pk);
+                checked_candidates = checked_candidates.saturating_add(checked as u64);
+                removed_handovers = removed_handovers.saturating_add(removed as u64);
             }
         }
         let refresh_ms = t_refresh.elapsed().as_secs_f64() * 1e3;
-        assert!(
-            refreshed_keys >= (SESSIONS as u64) * 16,
-            "scenario 1 must refresh real same-page descendants (got {refreshed_keys})"
+        const EXPECTED_SAME_PAGE_CANDIDATES: u64 = (SESSIONS as u64) * 16 * 8;
+        assert_eq!(
+            checked_candidates, EXPECTED_SAME_PAGE_CANDIDATES,
+            "scenario 1 must inspect exact 8 same-page descendant candidates per parent per pass"
         );
-        let refresh_dropped = refreshed_keys ^ (core.persisted_in_pool.len() as u64);
+        assert_eq!(
+            removed_handovers, 0,
+            "scenario 1 handovers remain valid and must not be removed"
+        );
+        let refresh_chk =
+            checked_candidates ^ (removed_handovers << 32) ^ (core.persisted_in_pool.len() as u64);
+        assert_eq!(refresh_chk, 67_584);
 
         // Scenario 2: DeferredQueue scale — 256 in-flight parents, 1,024 deferred children,
         // 4,096 deferred_key/known probes, then full parent completion wakeup cascade.
@@ -10093,7 +10177,7 @@ mod tests {
         let drain_ms = t_drain.elapsed().as_secs_f64() * 1e3;
 
         println!(
-            "SELENE_MEMORY_BENCH refresh_ms={refresh_ms:.3} deferred_ms={deferred_ms:.3} drain_ms={drain_ms:.3} chk=({refresh_dropped},{deferred_chk},{drain_chk})"
+            "SELENE_MEMORY_BENCH refresh_ms={refresh_ms:.3} deferred_ms={deferred_ms:.3} drain_ms={drain_ms:.3} chk=({refresh_chk},{deferred_chk},{drain_chk})"
         );
     }
 }
