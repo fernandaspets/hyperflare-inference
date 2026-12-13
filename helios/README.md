@@ -146,6 +146,14 @@ one native model thread owns `RequestScheduler`, `GraphExecutor`, and a private
 before ordered completion processing, terminal publication, and submission;
 completion-triggered retirement runs before polling another completion, and
 message/prompt publication stays atomic inside `RequestScheduler::complete`.
+When eligible queued requests exceed free request slots or free KV headroom
+falls below 25%, pending admission scans up to 128 eligible queued requests
+(`PENDING_ADMISSION_SCAN_WINDOW`) to favor warm prefix continuations (bounded
+to 3 consecutive FIFO bypasses via `PENDING_ADMISSION_FIFO_BYPASS_LIMIT`) and
+caps skipped invalid or unsupported entries behind the FIFO head at 512 per
+pass (`PENDING_ADMISSION_INVALID_PROBE_LIMIT`), stopping the scan and falling
+back to the best candidate found so far (or the FIFO head) when a larger
+invalid burst precedes a warm continuation so per-pass traversal stays O(1).
 The model thread retains `GraphExecutor` outside the `catch_unwind` closure
 running `Worker`: on worker failure or panic, active, pending, and queued
 consumers are notified before draining the executor, and scheduler resources
@@ -227,7 +235,12 @@ binding a 32-byte model/recipe identity into the root and every block and
 incorporating ordered 32-byte conditioning events at their absolute token
 positions (appending later tokens or images preserves earlier keys; exact
 partial endpoints hash the aligned parent plus remaining tokens and
-conditioning).
+conditioning). Each `RequestScheduler` keeps a bounded two-tier SLRU
+prefix-history seed cache (64–2,048 entries at 4 per request slot, capped at a
+fixed 64 MiB host-memory design constant outside GPU/KV budgets) that retains
+event-free aligned token prefixes and boundary digests indexed by fast block
+fingerprints, verifying exact token-slice equality before seeding
+`PrefixHistory::from_seeded_prefix`.
 
 `cache::PrefixCheckpointCache` tracks metadata for immutable exact checkpoints
 owning private tail pages and one state snapshot while sharing ancestor pages

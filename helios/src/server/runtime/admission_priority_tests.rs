@@ -2993,7 +2993,9 @@ fn contested_scan_caps_invalid_probes_to_prevent_unbounded_queue_traversal() {
         PENDING_ADMISSION_INVALID_PROBE_LIMIT,
         "invalid probe cap must halt traversal at PENDING_ADMISSION_INVALID_PROBE_LIMIT"
     );
-    let admitted = worker.active[0].as_ref().expect("slot 0 admitted cold_head");
+    let admitted = worker.active[0]
+        .as_ref()
+        .expect("slot 0 admitted cold_head");
     assert_eq!(
         worker
             .scheduler
@@ -3016,7 +3018,8 @@ fn scheduler_retirement_harvests_prefix_history_seed_for_returning_turn() {
     let sys_len = page_tokens * 4;
     let turn0_tokens = make_tokens(7, page_tokens * 8 + 13);
     let turn0_bounds = vec![sys_len, turn0_tokens.len()];
-    let (inc0, _g0) = harness.incoming_with_boundaries(turn0_tokens.clone(), turn0_bounds.clone(), 8);
+    let (inc0, _g0) =
+        harness.incoming_with_boundaries(turn0_tokens.clone(), turn0_bounds.clone(), 8);
     tx.send(vec![inc0]).unwrap();
     let _ = worker.admit().unwrap();
     let h0 = worker.active[0].as_ref().unwrap().request;
@@ -3062,6 +3065,9 @@ fn scheduler_retirement_harvests_prefix_history_seed_for_returning_turn() {
             &Default::default(),
         )
         .unwrap();
-    assert_eq!(plan.history().aligned_boundaries(), expected.aligned_boundaries());
+    assert_eq!(
+        plan.history().aligned_boundaries(),
+        expected.aligned_boundaries()
+    );
     assert!(plan.history().heap_bytes() >= turn1_tokens.len() * std::mem::size_of::<u32>());
 }
