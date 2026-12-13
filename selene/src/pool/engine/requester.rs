@@ -13,7 +13,7 @@
 //! one result after every destination write has drained, whatever happened.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -260,11 +260,11 @@ impl WallUnion {
 }
 
 /// Compact set of peer ranks waiting to drain a window: inline `u64` bitmask for ranks `0..64`
-/// (zero heap allocations per window), with a boxed `BTreeSet` overflow for rank `>= 64`.
+/// (zero heap allocations per window), with an optional `BTreeSet` overflow for rank `>= 64`.
 #[derive(Default)]
 struct PeerRankSet {
     inline: u64,
-    overflow: Option<Box<BTreeSet<usize>>>,
+    overflow: Option<BTreeSet<usize>>,
 }
 
 impl PeerRankSet {
@@ -273,9 +273,7 @@ impl PeerRankSet {
         if rank < 64 {
             self.inline |= 1u64 << rank;
         } else {
-            self.overflow
-                .get_or_insert_with(|| Box::new(BTreeSet::new()))
-                .insert(rank);
+            self.overflow.get_or_insert_default().insert(rank);
         }
     }
 
@@ -297,31 +295,121 @@ impl PeerRankSet {
     }
 }
 
-struct Window {
-    jobs_left: u32,
-    /// Shared-memory peer ranks that have not yet drained their copy of this window.
-    peers_left: PeerRankSet,
-    released: bool,
-    /// When this window was dispatched to rank 0 and shared peers; `None` if never dispatched,
-    /// not tracked for shared-peer aggregation, or already released.
-    dispatched_at: Option<Instant>,
-    /// Rank 0's copier wait tracker scoped to this window's jobs.
-    local_copier_wait: crate::copier::CopierWaitTracker,
-    /// Bottleneck active duration across all ranks that completed this window:
-    /// `max_r((rank_done_at - dispatched_at) - rank_window_excluded_wait)`.
-    max_rank_active: Duration,
-    /// The staging slot holding the window, when it came over the data channel.
-    slot: Option<u32>,
-}
+mod window_table {
+    use super::PeerRankSet;
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, Instant},
+    };
 
-impl Window {
-    fn note_rank_done(&mut self, now: Instant, wait: Duration) {
-        if let Some(start) = self.dispatched_at {
-            let elapsed = now.saturating_duration_since(start);
-            self.max_rank_active = self.max_rank_active.max(elapsed.saturating_sub(wait));
+    pub(super) struct Window {
+        pub(super) jobs_left: u32,
+        /// Shared-memory peer ranks that have not yet drained their copy of this window.
+        pub(super) peers_left: PeerRankSet,
+        released: bool,
+        /// When this window was dispatched to rank 0 and shared peers; `None` if never dispatched,
+        /// not tracked for shared-peer aggregation, or already released.
+        pub(super) dispatched_at: Option<Instant>,
+        /// Rank 0's copier wait tracker scoped to this window's jobs.
+        pub(super) local_copier_wait: crate::copier::CopierWaitTracker,
+        /// Bottleneck active duration across all ranks that completed this window:
+        /// `max_r((rank_done_at - dispatched_at) - rank_window_excluded_wait)`.
+        pub(super) max_rank_active: Duration,
+        /// The staging slot holding the window, when it came over the data channel.
+        pub(super) slot: Option<u32>,
+    }
+
+    impl Window {
+        pub(super) fn new(slot: Option<u32>) -> Self {
+            Self {
+                jobs_left: 0,
+                peers_left: PeerRankSet::default(),
+                released: false,
+                dispatched_at: None,
+                local_copier_wait: crate::copier::CopierWaitTracker::default(),
+                max_rank_active: Duration::ZERO,
+                slot,
+            }
+        }
+
+        #[inline]
+        pub(super) fn is_released(&self) -> bool {
+            self.released
+        }
+
+        pub(super) fn note_rank_done(&mut self, now: Instant, wait: Duration) {
+            if let Some(start) = self.dispatched_at {
+                let elapsed = now.saturating_duration_since(start);
+                self.max_rank_active = self.max_rank_active.max(elapsed.saturating_sub(wait));
+            }
+        }
+    }
+
+    /// Claim window map maintaining the count of unreleased windows by construction:
+    /// `Window::released` is private to this module, so every insert and release transition
+    /// funnels through [`Self::insert`] and [`Self::mark_released`].
+    #[derive(Default)]
+    pub(super) struct ClaimWindows {
+        map: BTreeMap<u32, Window>,
+        unreleased: u32,
+    }
+
+    impl ClaimWindows {
+        pub(super) fn new() -> Self {
+            Self::default()
+        }
+
+        pub(super) fn insert(&mut self, index: u32, window: Window) {
+            let new_unreleased = !window.released;
+            let prev_unreleased = self
+                .map
+                .insert(index, window)
+                .is_some_and(|prev| !prev.released);
+            match (prev_unreleased, new_unreleased) {
+                (false, true) => self.unreleased += 1,
+                (true, false) => self.unreleased = self.unreleased.saturating_sub(1),
+                _ => {}
+            }
+        }
+
+        /// Transitions `index` from unreleased to released once; returns `None` if absent
+        /// or already released.
+        pub(super) fn mark_released(&mut self, index: u32) -> Option<&mut Window> {
+            let w = self.map.get_mut(&index)?;
+            if w.released {
+                return None;
+            }
+            w.released = true;
+            self.unreleased = self.unreleased.saturating_sub(1);
+            Some(w)
+        }
+
+        #[inline]
+        pub(super) fn all_released(&self) -> bool {
+            self.unreleased == 0
+        }
+
+        #[inline]
+        pub(super) fn get(&self, index: &u32) -> Option<&Window> {
+            self.map.get(index)
+        }
+
+        #[inline]
+        pub(super) fn get_mut(&mut self, index: &u32) -> Option<&mut Window> {
+            self.map.get_mut(index)
+        }
+
+        pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&u32, &mut Window)> {
+            self.map.iter_mut()
+        }
+
+        pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Window> {
+            self.map.values_mut()
         }
     }
 }
+
+use window_table::{ClaimWindows, Window};
 
 struct Claim {
     restore: u64,
@@ -334,9 +422,7 @@ struct Claim {
     released: bool,
     terminal: Option<wire::ClaimTerminal>,
     coverage: Coverage,
-    windows: BTreeMap<u32, Window>,
-    /// Number of entries in `windows` whose `released == false`, keeping `drive_claim` O(1).
-    unreleased_windows: u32,
+    windows: ClaimWindows,
     jobs_outstanding: u32,
     bad: Option<wire::CopyOutcome>,
     verdict_sent: bool,
@@ -587,8 +673,7 @@ impl Engine {
                 granted: false,
                 released: false,
                 terminal: None,
-                windows: BTreeMap::new(),
-                unreleased_windows: 0,
+                windows: ClaimWindows::new(),
                 jobs_outstanding: 0,
                 bad: None,
                 verdict_sent: false,
@@ -795,24 +880,7 @@ impl Engine {
                 return false;
             }
         };
-        if claim
-            .windows
-            .insert(
-                spec.index,
-                Window {
-                    jobs_left: 0,
-                    peers_left: PeerRankSet::default(),
-                    released: false,
-                    dispatched_at: None,
-                    local_copier_wait: crate::copier::CopierWaitTracker::default(),
-                    max_rank_active: Duration::ZERO,
-                    slot,
-                },
-            )
-            .is_none_or(|prev| prev.released)
-        {
-            claim.unreleased_windows += 1;
-        }
+        claim.windows.insert(spec.index, Window::new(slot));
         let Some(region) = memory.as_ref().and_then(|m| m.region(spec.region())) else {
             self.fail_restore(
                 restore,
@@ -1065,7 +1133,7 @@ impl Engine {
             .claims
             .get(&claim_id)
             .and_then(|c| c.windows.get(&index))
-            .is_some_and(|w| w.jobs_left == 0 && w.peers_left.is_empty() && !w.released);
+            .is_some_and(|w| w.jobs_left == 0 && w.peers_left.is_empty() && !w.is_released());
         if done {
             self.release_window(claim_id, index, now);
         }
@@ -1108,11 +1176,11 @@ impl Engine {
         // A shared peer that is done owes no window any more; collect windows that just
         // became ready to release in the same pass.
         let mut ready = Vec::new();
-        for (&index, window) in &mut claim.windows {
+        for (&index, window) in claim.windows.iter_mut() {
             if window.peers_left.remove(rank) {
                 window.note_rank_done(now, Duration::ZERO);
             }
-            if window.jobs_left == 0 && window.peers_left.is_empty() && !window.released {
+            if window.jobs_left == 0 && window.peers_left.is_empty() && !window.is_released() {
                 ready.push(index);
             }
         }
@@ -1240,7 +1308,7 @@ impl Engine {
             .claims
             .get(&id)
             .and_then(|c| c.windows.get(&window))
-            .is_some_and(|w| w.jobs_left == 0 && w.peers_left.is_empty() && !w.released);
+            .is_some_and(|w| w.jobs_left == 0 && w.peers_left.is_empty() && !w.is_released());
         if done {
             self.release_window(id, window, now);
         }
@@ -1251,14 +1319,9 @@ impl Engine {
         let Some(c) = self.requester.claims.get_mut(&claim) else {
             return;
         };
-        let Some(w) = c.windows.get_mut(&window) else {
+        let Some(w) = c.windows.mark_released(window) else {
             return;
         };
-        if w.released {
-            return;
-        }
-        w.released = true;
-        c.unreleased_windows = c.unreleased_windows.saturating_sub(1);
         if w.dispatched_at.take().is_some() {
             c.collective_window_wall.on_end(w.max_rank_active, now);
         }
@@ -1348,14 +1411,10 @@ impl Engine {
                 }));
             }
         } else if !claim.verdict_sent && claim.granted && !claim.released {
-            debug_assert_eq!(
-                claim.unreleased_windows == 0,
-                claim.windows.values().all(|w| w.released)
-            );
             let outcome = if let Some(bad) = claim.bad {
                 Some(bad)
             } else if claim.coverage.complete()
-                && claim.unreleased_windows == 0
+                && claim.windows.all_released()
                 && (claim.ended || !claim.via_channel)
                 && claim.peers.iter().all(|p| matches!(p.done, Some(Ok(()))))
             {
@@ -1577,7 +1636,7 @@ impl Engine {
                             if had_jobs && w.jobs_left == 0 {
                                 w.note_rank_done(now, Duration::ZERO);
                             }
-                            if w.jobs_left == 0 && w.peers_left.is_empty() && !w.released {
+                            if w.jobs_left == 0 && w.peers_left.is_empty() && !w.is_released() {
                                 released.push(window);
                             }
                         }
@@ -1847,8 +1906,7 @@ mod tests {
             released: false,
             terminal: None,
             coverage: Coverage::new(Vec::new()),
-            windows: BTreeMap::new(),
-            unreleased_windows: 0,
+            windows: ClaimWindows::new(),
             jobs_outstanding: 0,
             bad: None,
             verdict_sent: true,
@@ -2483,5 +2541,47 @@ mod tests {
             base_ms[1] / opt_ms[1],
             opt_chk,
         );
+    }
+
+    #[test]
+    fn claim_windows_maintains_unreleased_count_by_construction_and_peer_rank_set_overflow() {
+        let mut windows = ClaimWindows::new();
+        assert!(windows.all_released());
+        windows.insert(0, Window::new(Some(10)));
+        windows.insert(1, Window::new(None));
+        assert!(!windows.all_released());
+
+        // Overwriting an unreleased window keeps the exact unreleased count.
+        windows.insert(0, Window::new(Some(11)));
+        assert!(!windows.all_released());
+
+        // Releasing once transitions to released; a second release is a no-op.
+        assert!(windows.mark_released(0).is_some());
+        assert!(windows.get(&0).unwrap().is_released());
+        assert!(windows.mark_released(0).is_none());
+        assert!(!windows.all_released());
+
+        // Re-inserting over a released window increments the unreleased count again.
+        windows.insert(0, Window::new(Some(12)));
+        assert!(!windows.get(&0).unwrap().is_released());
+        assert!(windows.mark_released(1).is_some());
+        assert!(!windows.all_released());
+        assert!(windows.mark_released(0).is_some());
+        assert!(windows.all_released());
+        assert!(windows.mark_released(99).is_none());
+
+        // Unboxed `BTreeSet` overflow for rank >= 64 alongside inline bitmask ranks < 64.
+        let mut peers = PeerRankSet::default();
+        assert!(peers.is_empty());
+        for rank in [0usize, 1, 63, 64, 128, 255] {
+            peers.insert(rank);
+        }
+        assert!(!peers.is_empty());
+        assert!(!peers.remove(65));
+        for rank in [64usize, 0, 255, 63, 128, 1] {
+            assert!(peers.remove(rank));
+            assert!(!peers.remove(rank));
+        }
+        assert!(peers.is_empty());
     }
 }

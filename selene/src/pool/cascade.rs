@@ -455,7 +455,7 @@ impl Cascade {
         }
         // Reuse the hoisted `now` when backoff has already expired; if `begin` triggers
         // `back_off()` inside the loop and pushes `retry_after` ahead of `now`, fall back
-        // to `self.now()` so monotone wall-clock semantics match re-reading `self.now()`.
+        // to `self.now()` so monotonic clock semantics match re-reading `self.now()`.
         while ready
             && self.moving.len() < MOVES_MAX
             && (self.retry_after <= now || self.now() >= self.retry_after)
@@ -4338,7 +4338,8 @@ mod tests {
         let mut persisted_nodes = 0usize;
         let mut eligible_nodes = 0usize;
         let mut both_persisted_and_eligible = 0usize;
-        let mut mixed_repr_rounds = 0usize;
+        let mut leaf_edge_mixed_rounds = 0usize;
+        let mut any_mixed_repr_rounds = 0usize;
         for round in 0..2_000usize {
             let depth = if round == 0 {
                 0
@@ -4353,6 +4354,8 @@ mod tests {
             let mut packed = HashSet::new();
             let external_root = (next_u64() & 3) == 0;
             let mut prev = external_root.then(|| key(16, 0xFF));
+            let mut saw_raw = false;
+            let mut saw_packed = false;
             for i in 0..depth {
                 let k = key(((i + 2) as u64) * 16, (i & 0xff) as u8);
                 let has_row = (next_u64() % 5) == 0;
@@ -4386,6 +4389,9 @@ mod tests {
                 }
                 if (next_u64() % 5) == 0 {
                     packed.insert(k);
+                    saw_packed = true;
+                } else {
+                    saw_raw = true;
                 }
                 prev = Some(k);
             }
@@ -4393,9 +4399,15 @@ mod tests {
             let leaf_packed = (next_u64() & 1) != 0;
             if leaf_packed {
                 packed.insert(leaf);
+                saw_packed = true;
+            } else {
+                saw_raw = true;
+            }
+            if depth > 0 && saw_raw && saw_packed {
+                any_mixed_repr_rounds += 1;
             }
             if depth > 0 && prev.is_some_and(|p| packed.contains(&p) != leaf_packed) {
-                mixed_repr_rounds += 1;
+                leaf_edge_mixed_rounds += 1;
             }
             let leaf_row = (next_u64() & 1) != 0;
             let store = OracleStore {
@@ -4427,10 +4439,12 @@ mod tests {
             persisted_nodes > 5_000
                 && eligible_nodes > 5_000
                 && both_persisted_and_eligible > 1_000
-                && mixed_repr_rounds > 200,
-            "differential generator must densely cover persisted/eligible/mixed cases: \
+                && any_mixed_repr_rounds > 1_000
+                && leaf_edge_mixed_rounds > 200,
+            "differential generator must densely cover persisted/eligible/mixed-chain/leaf-edge cases: \
              persisted={persisted_nodes}, eligible={eligible_nodes}, \
-             both={both_persisted_and_eligible}, mixed={mixed_repr_rounds}"
+             both={both_persisted_and_eligible}, any_mixed={any_mixed_repr_rounds}, \
+             leaf_edge_mixed={leaf_edge_mixed_rounds}"
         );
 
         // 3. `ActiveMoves` semantics: insert, duplicate-key overwrite, out-of-order remove, missing remove.
@@ -4473,7 +4487,7 @@ mod tests {
     }
 
     #[test]
-    fn begin_large_mixed_chain_exercises_hash_map_and_hash_set_dedupe_branches() {
+    fn begin_large_mixed_chain_pins_over_small_chain_dedupe_behavior() {
         use crate::pool::exporter::{HostChain, HostRecord};
         use crate::pool::{PoolFetch, PoolPort, PutRequest};
         use crate::store::{Retiring, TierStore};
@@ -4482,9 +4496,8 @@ mod tests {
         // 20-record mixed chain (> SMALL_CHAIN = 16): records 0..10 raw, 10..20 packed.
         // Pre-populate `entry.offered` (> 16 entries, overlapping some predecessors) and
         // `entry.path` (> 16 entries, overlapping other predecessors) so `Cascade::begin`
-        // executes all three `> SMALL_CHAIN` branches (`packed_by_key`, `offered_set`,
-        // `queued_set`) and prepends only the remaining unoffered, unqueued predecessors
-        // in exact order.
+        // enters the `> SMALL_CHAIN` size regime and pins exact dedupe behavior
+        // (prepending only unoffered, unqueued predecessors in order).
         const CHAIN_LEN: usize = 20;
         let keys: Vec<PrefixKey> = (0..CHAIN_LEN)
             .map(|i| key(((i + 1) as u64) * 16, (i as u8) + 1))
