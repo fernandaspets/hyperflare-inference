@@ -219,22 +219,66 @@ pub fn unsupported(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Feature, message.into())
 }
 
-fn content(parts: &[Part]) -> Result<Value> {
-    let mut values = Vec::new();
-    for part in parts {
+#[inline]
+fn role_str(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::Developer => "developer",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+#[inline]
+fn text_part_value(text: String) -> Value {
+    let mut map = Map::with_capacity(2);
+    map.insert("type".into(), Value::String("text".into()));
+    map.insert("text".into(), Value::String(text));
+    Value::Object(map)
+}
+
+#[inline]
+fn image_part_value(url: &str) -> Value {
+    let mut inner = Map::with_capacity(1);
+    inner.insert("url".into(), Value::String(url.to_owned()));
+    let mut map = Map::with_capacity(2);
+    map.insert("type".into(), Value::String("image_url".into()));
+    map.insert("image_url".into(), Value::Object(inner));
+    Value::Object(map)
+}
+
+fn content_from_iter<'a, I>(parts: I, len: usize, prepend_failure: bool) -> Result<Value>
+where
+    I: IntoIterator<Item = &'a Part>,
+{
+    let total = len + usize::from(prepend_failure);
+    if total == 0 {
+        return Ok(Value::String(String::new()));
+    }
+    let mut iter = parts.into_iter();
+    if total == 1 {
+        if prepend_failure {
+            return Ok(Value::String("Tool execution failed:".into()));
+        }
+        return match iter.next().unwrap() {
+            Part::Text(text) => Ok(Value::String(text.clone())),
+            Part::Image(url) => Ok(Value::Array(vec![image_part_value(url)])),
+            _ => Err("tool result content must contain text or images".into()),
+        };
+    }
+    let mut values = Vec::with_capacity(total);
+    if prepend_failure {
+        values.push(text_part_value("Tool execution failed:".into()));
+    }
+    for part in iter {
         match part {
-            Part::Text(text) => values.push(json!({"type":"text","text":text})),
-            Part::Image(url) => values.push(json!({"type":"image_url","image_url":{"url":url}})),
+            Part::Text(text) => values.push(text_part_value(text.clone())),
+            Part::Image(url) => values.push(image_part_value(url)),
             _ => return Err("tool result content must contain text or images".into()),
         }
     }
-    if values.is_empty() {
-        Ok(Value::String(String::new()))
-    } else if values.len() == 1 && values[0]["type"] == "text" {
-        Ok(values[0]["text"].clone())
-    } else {
-        Ok(Value::Array(values))
-    }
+    Ok(Value::Array(values))
 }
 
 /// Converts semantic parts to the message context consumed by prepared templates.
@@ -247,39 +291,46 @@ pub fn template_messages(
     hints: &[(usize, usize)],
     failure_text: bool,
 ) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(messages.len());
     let lower_instructions = messages
         .iter()
         .any(|message| message.role == Role::Developer);
-    let instructions: Vec<_> = messages
-        .iter()
-        .filter(|m| lower_instructions && matches!(m.role, Role::System | Role::Developer))
-        .collect();
-    if !instructions.is_empty() {
-        let labeled = instructions.len() > 1 || instructions[0].role == Role::Developer;
-        let mut sections = Vec::new();
-        for instruction in instructions {
-            let mut text = String::new();
-            for part in &instruction.parts {
-                let Part::Text(value) = part else {
-                    return Err("system and developer instructions require text".into());
-                };
-                text.push_str(value);
-            }
-            if labeled {
-                let role = if instruction.role == Role::System {
-                    "System"
+    if lower_instructions {
+        let instructions: Vec<_> = messages
+            .iter()
+            .filter(|m| matches!(m.role, Role::System | Role::Developer))
+            .collect();
+        if !instructions.is_empty() {
+            let labeled = instructions.len() > 1 || instructions[0].role == Role::Developer;
+            let mut sections = Vec::with_capacity(instructions.len());
+            for instruction in instructions {
+                let mut text = String::new();
+                for part in &instruction.parts {
+                    let Part::Text(value) = part else {
+                        return Err("system and developer instructions require text".into());
+                    };
+                    text.push_str(value);
+                }
+                if labeled {
+                    let role = if instruction.role == Role::System {
+                        "System"
+                    } else {
+                        "Developer"
+                    };
+                    sections.push(format!("{role} instructions:\n{text}"));
                 } else {
-                    "Developer"
-                };
-                sections.push(format!("{role} instructions:\n{text}"));
-            } else {
-                sections.push(text);
+                    sections.push(text);
+                }
             }
+            let mut sys = Map::with_capacity(2);
+            sys.insert("role".into(), Value::String("system".into()));
+            sys.insert("content".into(), Value::String(sections.join("\n\n")));
+            out.push(Value::Object(sys));
         }
-        out.push(json!({"role":"system","content":sections.join("\n\n")}));
     }
     let mut assistant_start = None;
+    let mut ordinary: Vec<&Part> = Vec::new();
+    let mut ordinary_hints: Vec<usize> = Vec::new();
     for (message_index, message) in messages.iter().enumerate() {
         if lower_instructions && matches!(message.role, Role::System | Role::Developer) {
             continue;
@@ -291,49 +342,88 @@ pub fn template_messages(
             assistant_start = Some(out.len());
         }
         let before = out.len();
-        let mut current = json!({"role": message.role, "content": ""});
-        let mut ordinary = Vec::new();
-        let mut ordinary_hints = Vec::new();
-        let flush = |current: &mut Value,
-                     ordinary: &mut Vec<Part>,
-                     hints: &mut Vec<usize>,
+        let role = role_str(message.role);
+        ordinary.clear();
+        ordinary_hints.clear();
+        let mut reasoning: Option<String> = None;
+        let mut tool_calls: Vec<Value> = Vec::new();
+        let flush = |ordinary: &mut Vec<&Part>,
+                     reasoning: &mut Option<String>,
+                     tool_calls: &mut Vec<Value>,
+                     msg_hints: &mut Vec<usize>,
                      out: &mut Vec<Value>|
          -> Result<()> {
-            current["content"] = content(ordinary)?;
+            if ordinary.is_empty() && reasoning.is_none() && tool_calls.is_empty() {
+                msg_hints.clear();
+                return Ok(());
+            }
+            let content_val = content_from_iter(ordinary.iter().copied(), ordinary.len(), false)?;
             ordinary.clear();
-            if !hints.is_empty() {
-                current["_checkpoint_hints"] = json!(hints);
-                hints.clear();
+            let has_content = !matches!(&content_val, Value::String(s) if s.is_empty());
+            let has_reasoning = reasoning.is_some();
+            let has_tool_calls = !tool_calls.is_empty();
+            if has_content || has_reasoning || has_tool_calls {
+                let cap = 2
+                    + usize::from(has_reasoning)
+                    + usize::from(has_tool_calls)
+                    + usize::from(!msg_hints.is_empty());
+                let mut map = Map::with_capacity(cap);
+                map.insert("role".into(), Value::String(role.into()));
+                map.insert("content".into(), content_val);
+                if let Some(r) = reasoning.take() {
+                    map.insert("reasoning_content".into(), Value::String(r));
+                }
+                if has_tool_calls {
+                    map.insert("tool_calls".into(), Value::Array(std::mem::take(tool_calls)));
+                }
+                if !msg_hints.is_empty() {
+                    map.insert(
+                        "_checkpoint_hints".into(),
+                        Value::Array(
+                            msg_hints
+                                .drain(..)
+                                .map(|h| Value::Number((h as u64).into()))
+                                .collect(),
+                        ),
+                    );
+                }
+                out.push(Value::Object(map));
+            } else {
+                msg_hints.clear();
             }
-            if current["content"] != ""
-                || current.get("reasoning_content").is_some()
-                || current.get("tool_calls").is_some()
-            {
-                out.push(current.clone());
-            }
-            *current = json!({"role": message.role, "content":""});
             Ok(())
         };
         for (part_index, part) in message.parts.iter().enumerate() {
             match part {
                 Part::Text(_) | Part::Image(_) => {
-                    if current.get("tool_calls").is_some() {
-                        flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                    if !tool_calls.is_empty() {
+                        flush(
+                            &mut ordinary,
+                            &mut reasoning,
+                            &mut tool_calls,
+                            &mut ordinary_hints,
+                            &mut out,
+                        )?;
                     }
-                    ordinary.push(part.clone());
-                    if hints.contains(&(message_index, part_index + 1)) {
+                    ordinary.push(part);
+                    if !hints.is_empty() && hints.contains(&(message_index, part_index + 1)) {
                         ordinary_hints.push(ordinary.len());
                     }
                 }
                 Part::Reasoning(text) => {
-                    if !ordinary.is_empty() || current.get("tool_calls").is_some() {
-                        flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                    if !ordinary.is_empty() || !tool_calls.is_empty() {
+                        flush(
+                            &mut ordinary,
+                            &mut reasoning,
+                            &mut tool_calls,
+                            &mut ordinary_hints,
+                            &mut out,
+                        )?;
                     }
-                    let previous = current
-                        .get("reasoning_content")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    current["reasoning_content"] = json!(format!("{previous}{text}"));
+                    match &mut reasoning {
+                        Some(buf) => buf.push_str(text),
+                        None => reasoning = Some(text.clone()),
+                    }
                 }
                 Part::ToolCall {
                     id,
@@ -341,18 +431,19 @@ pub fn template_messages(
                     arguments,
                     arguments_source,
                 } => {
-                    if current.get("tool_calls").is_none() {
-                        current["tool_calls"] = json!([]);
-                    }
-                    let mut call =
-                        json!({"type":"function","function":{"name":name,"arguments":arguments}});
+                    let mut func = Map::with_capacity(2 + usize::from(arguments_source.is_some()));
+                    func.insert("name".into(), Value::String(name.clone()));
+                    func.insert("arguments".into(), arguments.clone());
                     if let Some(source) = arguments_source {
-                        call["function"]["arguments_source"] = json!(source);
+                        func.insert("arguments_source".into(), Value::String(source.clone()));
                     }
+                    let mut call = Map::with_capacity(2 + usize::from(id.is_some()));
+                    call.insert("type".into(), Value::String("function".into()));
+                    call.insert("function".into(), Value::Object(func));
                     if let Some(id) = id {
-                        call["id"] = json!(id);
+                        call.insert("id".into(), Value::String(id.clone()));
                     }
-                    current["tool_calls"].as_array_mut().unwrap().push(call);
+                    tool_calls.push(Value::Object(call));
                 }
                 Part::ToolResult {
                     id,
@@ -360,30 +451,51 @@ pub fn template_messages(
                     content: parts,
                     is_error,
                 } => {
-                    flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
-                    let mut parts = parts.clone();
-                    if *is_error && failure_text {
-                        parts.insert(0, Part::Text("Tool execution failed:".into()));
-                    }
-                    let mut result =
-                        json!({"role":"tool","content":content(&parts)?,"is_error":is_error});
+                    flush(
+                        &mut ordinary,
+                        &mut reasoning,
+                        &mut tool_calls,
+                        &mut ordinary_hints,
+                        &mut out,
+                    )?;
+                    let content_val =
+                        content_from_iter(parts.iter(), parts.len(), *is_error && failure_text)?;
+                    let has_hint =
+                        !hints.is_empty() && hints.contains(&(message_index, part_index + 1));
+                    let mut result = Map::with_capacity(
+                        3 + usize::from(id.is_some())
+                            + usize::from(name.is_some())
+                            + usize::from(has_hint),
+                    );
+                    result.insert("role".into(), Value::String("tool".into()));
+                    result.insert("content".into(), content_val);
+                    result.insert("is_error".into(), Value::Bool(*is_error));
                     if let Some(id) = id {
-                        result["tool_call_id"] = json!(id);
+                        result.insert("tool_call_id".into(), Value::String(id.clone()));
                     }
                     if let Some(name) = name {
-                        result["name"] = json!(name);
+                        result.insert("name".into(), Value::String(name.clone()));
                     }
-                    if hints.contains(&(message_index, part_index + 1)) {
+                    if has_hint {
                         // Zero denotes a complete tool result, including its wrapper.
-                        result["_checkpoint_hints"] = json!([0]);
+                        result.insert("_checkpoint_hints".into(), Value::Array(vec![Value::from(0)]));
                     }
-                    out.push(result);
+                    out.push(Value::Object(result));
                 }
             }
         }
-        flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+        flush(
+            &mut ordinary,
+            &mut reasoning,
+            &mut tool_calls,
+            &mut ordinary_hints,
+            &mut out,
+        )?;
         if before == out.len() {
-            out.push(json!({"role":message.role,"content":""}));
+            let mut empty = Map::with_capacity(2);
+            empty.insert("role".into(), Value::String(role.into()));
+            empty.insert("content".into(), Value::String(String::new()));
+            out.push(Value::Object(empty));
         }
     }
     if let Some(start) = assistant_start {
@@ -398,6 +510,21 @@ pub fn template_messages(
 
 /// Keeps result payloads in call order before templates can reorder their markers.
 fn order_tool_result_batch(messages: &mut [Value]) {
+    if messages.len() < 3 {
+        return;
+    }
+    let mut tool_count = 0usize;
+    for message in &messages[1..] {
+        if message["role"] == "tool" {
+            tool_count += 1;
+            if tool_count >= 2 {
+                break;
+            }
+        }
+    }
+    if tool_count < 2 {
+        return;
+    }
     let mut ranks = std::collections::HashMap::new();
     // One semantic assistant turn can lower to several template messages when
     // text follows a call. All of its calls belong to the same result batch.
@@ -434,6 +561,9 @@ fn order_tool_result_batch(messages: &mut [Value]) {
             return;
         }
         slots.push((index, rank));
+    }
+    if slots.len() < 2 || slots.windows(2).all(|w| w[0].1 < w[1].1) {
+        return;
     }
     // ID-less or ambiguous histories retain their template-defined behavior.
     // Only complete messages move; intervening text and each payload stay intact.
@@ -699,5 +829,456 @@ mod tool_result_order_tests {
         );
         assert_eq!(expected.0.matches("\"type\":\"image\"").count(), 4);
         assert!(expected.0.find("alpha").unwrap() < expected.0.find("beta").unwrap());
+    }
+
+    // Verbatim pre-change reference implementation for byte-exact parity and A/B timing.
+    fn reference_content(parts: &[Part]) -> Result<Value> {
+        let mut values = Vec::new();
+        for part in parts {
+            match part {
+                Part::Text(text) => values.push(json!({"type":"text","text":text})),
+                Part::Image(url) => {
+                    values.push(json!({"type":"image_url","image_url":{"url":url}}))
+                }
+                _ => return Err("tool result content must contain text or images".into()),
+            }
+        }
+        if values.is_empty() {
+            Ok(Value::String(String::new()))
+        } else if values.len() == 1 && values[0]["type"] == "text" {
+            Ok(values[0]["text"].clone())
+        } else {
+            Ok(Value::Array(values))
+        }
+    }
+
+    fn reference_order_tool_result_batch(messages: &mut [Value]) {
+        let mut ranks = std::collections::HashMap::new();
+        for call in messages
+            .iter()
+            .filter(|message| message["role"] == "assistant")
+            .filter_map(|message| message.get("tool_calls").and_then(Value::as_array))
+            .flatten()
+        {
+            let Some(id) = call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                return;
+            };
+            if ranks.insert(id, ranks.len()).is_some() {
+                return;
+            }
+        }
+        let mut slots = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (index, message) in messages.iter().enumerate().skip(1) {
+            if message["role"] != "tool" {
+                continue;
+            }
+            let Some(id) = message.get("tool_call_id").and_then(Value::as_str) else {
+                return;
+            };
+            let Some(&rank) = ranks.get(id) else {
+                return;
+            };
+            if !seen.insert(id) {
+                return;
+            }
+            slots.push((index, rank));
+        }
+        let mut results: Vec<_> = slots
+            .iter()
+            .map(|&(index, rank)| (rank, std::mem::take(&mut messages[index])))
+            .collect();
+        results.sort_by_key(|&(rank, _)| rank);
+        for ((index, _), (_, result)) in slots.into_iter().zip(results) {
+            messages[index] = result;
+        }
+    }
+
+    fn reference_template_messages(
+        messages: &[Message],
+        tool_choice: ToolChoice,
+        hints: &[(usize, usize)],
+        failure_text: bool,
+    ) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        let lower_instructions = messages
+            .iter()
+            .any(|message| message.role == Role::Developer);
+        let instructions: Vec<_> = messages
+            .iter()
+            .filter(|m| lower_instructions && matches!(m.role, Role::System | Role::Developer))
+            .collect();
+        if !instructions.is_empty() {
+            let labeled = instructions.len() > 1 || instructions[0].role == Role::Developer;
+            let mut sections = Vec::new();
+            for instruction in instructions {
+                let mut text = String::new();
+                for part in &instruction.parts {
+                    let Part::Text(value) = part else {
+                        return Err("system and developer instructions require text".into());
+                    };
+                    text.push_str(value);
+                }
+                if labeled {
+                    let role = if instruction.role == Role::System {
+                        "System"
+                    } else {
+                        "Developer"
+                    };
+                    sections.push(format!("{role} instructions:\n{text}"));
+                } else {
+                    sections.push(text);
+                }
+            }
+            out.push(json!({"role":"system","content":sections.join("\n\n")}));
+        }
+        let mut assistant_start = None;
+        for (message_index, message) in messages.iter().enumerate() {
+            if lower_instructions && matches!(message.role, Role::System | Role::Developer) {
+                continue;
+            }
+            if message.role == Role::Assistant {
+                if let Some(start) = assistant_start {
+                    reference_order_tool_result_batch(&mut out[start..]);
+                }
+                assistant_start = Some(out.len());
+            }
+            let before = out.len();
+            let mut current = json!({"role": message.role, "content": ""});
+            let mut ordinary = Vec::new();
+            let mut ordinary_hints = Vec::new();
+            let flush = |current: &mut Value,
+                         ordinary: &mut Vec<Part>,
+                         hints: &mut Vec<usize>,
+                         out: &mut Vec<Value>|
+             -> Result<()> {
+                current["content"] = reference_content(ordinary)?;
+                ordinary.clear();
+                if !hints.is_empty() {
+                    current["_checkpoint_hints"] = json!(hints);
+                    hints.clear();
+                }
+                if current["content"] != ""
+                    || current.get("reasoning_content").is_some()
+                    || current.get("tool_calls").is_some()
+                {
+                    out.push(current.clone());
+                }
+                *current = json!({"role": message.role, "content":""});
+                Ok(())
+            };
+            for (part_index, part) in message.parts.iter().enumerate() {
+                match part {
+                    Part::Text(_) | Part::Image(_) => {
+                        if current.get("tool_calls").is_some() {
+                            flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                        }
+                        ordinary.push(part.clone());
+                        if hints.contains(&(message_index, part_index + 1)) {
+                            ordinary_hints.push(ordinary.len());
+                        }
+                    }
+                    Part::Reasoning(text) => {
+                        if !ordinary.is_empty() || current.get("tool_calls").is_some() {
+                            flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                        }
+                        let previous = current
+                            .get("reasoning_content")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        current["reasoning_content"] = json!(format!("{previous}{text}"));
+                    }
+                    Part::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                        arguments_source,
+                    } => {
+                        if current.get("tool_calls").is_none() {
+                            current["tool_calls"] = json!([]);
+                        }
+                        let mut call = json!({"type":"function","function":{"name":name,"arguments":arguments}});
+                        if let Some(source) = arguments_source {
+                            call["function"]["arguments_source"] = json!(source);
+                        }
+                        if let Some(id) = id {
+                            call["id"] = json!(id);
+                        }
+                        current["tool_calls"].as_array_mut().unwrap().push(call);
+                    }
+                    Part::ToolResult {
+                        id,
+                        name,
+                        content: parts,
+                        is_error,
+                    } => {
+                        flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                        let mut parts = parts.clone();
+                        if *is_error && failure_text {
+                            parts.insert(0, Part::Text("Tool execution failed:".into()));
+                        }
+                        let mut result = json!({"role":"tool","content":reference_content(&parts)?,"is_error":is_error});
+                        if let Some(id) = id {
+                            result["tool_call_id"] = json!(id);
+                        }
+                        if let Some(name) = name {
+                            result["name"] = json!(name);
+                        }
+                        if hints.contains(&(message_index, part_index + 1)) {
+                            result["_checkpoint_hints"] = json!([0]);
+                        }
+                        out.push(result);
+                    }
+                }
+            }
+            flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+            if before == out.len() {
+                out.push(json!({"role":message.role,"content":""}));
+            }
+        }
+        if let Some(start) = assistant_start {
+            reference_order_tool_result_batch(&mut out[start..]);
+        }
+        if tool_choice == ToolChoice::Required {
+            let instruction = "You must call at least one of the provided tools in your next response. Choose the appropriate tool and arguments.";
+            append_system_instruction(&mut out, instruction)?;
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn template_messages_fast_path_matches_reference_byte_for_byte() {
+        let messages = vec![
+            Message {
+                role: Role::System,
+                parts: vec![Part::Text("sys prompt".into())],
+                phase: None,
+            },
+            Message {
+                role: Role::Developer,
+                parts: vec![Part::Text("dev rules".into())],
+                phase: None,
+            },
+            Message {
+                role: Role::User,
+                parts: vec![
+                    Part::Text("first".into()),
+                    Part::Image("data:image/png;base64,AAA".into()),
+                ],
+                phase: None,
+            },
+            Message {
+                role: Role::User,
+                parts: vec![Part::Text(String::new())],
+                phase: None,
+            },
+            Message {
+                role: Role::Assistant,
+                parts: vec![
+                    Part::Reasoning("step 1; ".into()),
+                    Part::Reasoning("step 2".into()),
+                    Part::Text("calling tools".into()),
+                    Part::ToolCall {
+                        id: Some("c1".into()),
+                        name: "read".into(),
+                        arguments: json!({"path": "/a"}),
+                        arguments_source: Some("{\"path\":\"/a\"}".into()),
+                    },
+                    Part::ToolCall {
+                        id: Some("c2".into()),
+                        name: "grep".into(),
+                        arguments: json!({"pattern": "fn"}),
+                        arguments_source: None,
+                    },
+                    Part::Text("after call".into()),
+                ],
+                phase: None,
+            },
+            Message {
+                role: Role::Tool,
+                parts: vec![Part::ToolResult {
+                    id: Some("c2".into()),
+                    name: Some("grep".into()),
+                    content: vec![],
+                    is_error: true,
+                }],
+                phase: None,
+            },
+            Message {
+                role: Role::Tool,
+                parts: vec![Part::ToolResult {
+                    id: Some("c1".into()),
+                    name: None,
+                    content: vec![Part::Text("file body".into())],
+                    is_error: true,
+                }],
+                phase: None,
+            },
+            Message {
+                role: Role::Assistant,
+                parts: vec![],
+                phase: None,
+            },
+        ];
+        let hints = vec![(2, 1), (3, 1), (5, 1), (6, 1)];
+        for failure_text in [false, true] {
+            for tool_choice in [ToolChoice::Auto, ToolChoice::Required] {
+                let expected = reference_template_messages(
+                    &messages,
+                    tool_choice.clone(),
+                    &hints,
+                    failure_text,
+                )
+                .unwrap();
+                let actual =
+                    template_messages(&messages, tool_choice.clone(), &hints, failure_text)
+                        .unwrap();
+                assert_eq!(actual, expected);
+                // Preserve exact serde_json key insertion order as well.
+                assert_eq!(
+                    serde_json::to_string(&actual).unwrap(),
+                    serde_json::to_string(&expected).unwrap(),
+                    "key-order JSON mismatch failure_text={failure_text} tool_choice={tool_choice:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark; run explicitly with -- --ignored --nocapture"]
+    fn bench_template_messages_zero_clone() {
+        let chunk = "fn process_batch(rows: &[u64]) -> u64 { rows.iter().copied().sum() }\n"
+            .repeat(32);
+
+        // 1. 64-turn agentic conversation with reasoning + tool calls + tool results.
+        let mut agentic = vec![Message {
+            role: Role::System,
+            parts: vec![Part::Text(format!("System instructions:\n{chunk}"))],
+            phase: None,
+        }];
+        for turn in 0..32 {
+            let call_id = format!("call_{turn}");
+            agentic.push(Message {
+                role: Role::User,
+                parts: vec![Part::Text(format!("Turn {turn} prompt:\n{chunk}"))],
+                phase: None,
+            });
+            agentic.push(Message {
+                role: Role::Assistant,
+                parts: vec![
+                    Part::Reasoning(format!("Reasoning {turn}: {}", "analyze ".repeat(48))),
+                    Part::Text(format!("Invoking tool_{} on turn {turn}.", turn % 8)),
+                    Part::ToolCall {
+                        id: Some(call_id.clone()),
+                        name: format!("tool_{}", turn % 8),
+                        arguments: json!({"path": format!("/src/m{turn}.rs"), "limit": 50}),
+                        arguments_source: Some(format!(
+                            "{{\"path\":\"/src/m{turn}.rs\",\"limit\":50}}"
+                        )),
+                    },
+                ],
+                phase: None,
+            });
+            agentic.push(Message {
+                role: Role::Tool,
+                parts: vec![Part::ToolResult {
+                    id: Some(call_id),
+                    name: None,
+                    content: vec![Part::Text(format!("Tool output {turn}:\n{chunk}"))],
+                    is_error: false,
+                }],
+                phase: None,
+            });
+        }
+
+        // 2. 64-turn plain user/assistant conversation.
+        let mut plain = vec![Message {
+            role: Role::System,
+            parts: vec![Part::Text(format!("System prompt:\n{chunk}"))],
+            phase: None,
+        }];
+        for turn in 0..32 {
+            plain.push(Message {
+                role: Role::User,
+                parts: vec![Part::Text(format!("User turn {turn}:\n{chunk}"))],
+                phase: None,
+            });
+            plain.push(Message {
+                role: Role::Assistant,
+                parts: vec![Part::Text(format!("Assistant turn {turn}:\n{chunk}"))],
+                phase: None,
+            });
+        }
+
+        // 3. 32 turns with 3 parallel in-order tool calls + results per turn.
+        let mut parallel = Vec::new();
+        for turn in 0..32 {
+            let mut assistant_parts = Vec::new();
+            for k in 0..3 {
+                assistant_parts.push(Part::ToolCall {
+                    id: Some(format!("t{turn}_{k}")),
+                    name: format!("tool_{k}"),
+                    arguments: json!({"idx": k}),
+                    arguments_source: None,
+                });
+            }
+            parallel.push(Message {
+                role: Role::Assistant,
+                parts: assistant_parts,
+                phase: None,
+            });
+            for k in 0..3 {
+                parallel.push(Message {
+                    role: Role::Tool,
+                    parts: vec![Part::ToolResult {
+                        id: Some(format!("t{turn}_{k}")),
+                        name: None,
+                        content: vec![Part::Text(format!("Result {turn}/{k}:\n{}", "ok ".repeat(80)))],
+                        is_error: false,
+                    }],
+                    phase: None,
+                });
+            }
+        }
+
+        for (label, msgs, iters) in [
+            ("agentic_64turn", &agentic, 400usize),
+            ("plain_64turn", &plain, 400usize),
+            ("parallel_3x32turn", &parallel, 400usize),
+        ] {
+            let expected =
+                reference_template_messages(msgs, ToolChoice::Auto, &[], true).unwrap();
+            let actual = template_messages(msgs, ToolChoice::Auto, &[], true).unwrap();
+            assert_eq!(
+                serde_json::to_string(&actual).unwrap(),
+                serde_json::to_string(&expected).unwrap(),
+                "{label} parity mismatch"
+            );
+
+            let t0 = std::time::Instant::now();
+            let mut sink = 0usize;
+            for _ in 0..iters {
+                let v = reference_template_messages(msgs, ToolChoice::Auto, &[], true).unwrap();
+                sink ^= v.len();
+            }
+            let base_us = t0.elapsed().as_nanos() as f64 / (iters as f64 * 1000.0);
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let v = template_messages(msgs, ToolChoice::Auto, &[], true).unwrap();
+                sink ^= v.len();
+            }
+            let new_us = t1.elapsed().as_nanos() as f64 / (iters as f64 * 1000.0);
+            std::hint::black_box(sink);
+            println!(
+                "BENCH {label} (msgs={}): base={base_us:.1} us/call new={new_us:.1} us/call speedup={:.2}x",
+                msgs.len(),
+                base_us / new_us
+            );
+        }
     }
 }
