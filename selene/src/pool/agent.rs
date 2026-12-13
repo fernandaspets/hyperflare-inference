@@ -1798,55 +1798,88 @@ pub(crate) fn restore_packets(
 ) -> Vec<Job> {
     // Coverage::accept checked the manifest against the pinned selection and window length.
     let expected = &manifest.units;
-    // The window remains leased until all these copier jobs have fenced.
-    let mut offset = 0;
-    let mut packets: Vec<_> = expected
-        .iter()
-        .map(|unit| {
-            let length = unit.stored_length as usize;
-            let address = bytes[offset..].as_ptr() as usize;
-            offset += length;
-            crate::codec_copy::PinnedPacket {
-                unit: unit.clone(),
-                spans: vec![(address, length)],
-            }
-        })
-        .collect();
-    if let Some(rank) = local_rank {
-        packets.retain(|p| p.unit.stored_rank == rank || p.unit.replicas.contains(&rank));
-        for p in &mut packets {
-            p.unit.stored_rank = 0;
-            p.unit.replicas.clear();
-        }
-    }
-    let mut first = expected
+    let page_count = spec.page_count as usize;
+    let first_page = expected
         .iter()
         .find(|u| u.kind == 0)
         .map_or(0, |u| u.logical_index);
     let mut jobs = jobs_of(
         Direction::In,
         spec.index,
-        spec.page_count as usize,
+        page_count,
         spec.row,
         |i| pages[i],
         slot,
         |_| 0,
         0,
     );
-    for j in &mut jobs {
-        let end = first + j.pages.len() as u64;
-        let selected = packets
-            .iter()
-            .filter(|p| {
-                if p.unit.kind == 1 {
-                    j.row.is_some()
-                } else {
-                    (first..end).contains(&p.unit.logical_index)
-                }
-            })
-            .cloned()
-            .collect();
-        j.codec = Some(crate::codec_copy::Window::restore_pinned(first, selected));
+    let num_jobs = jobs.len();
+    let per_job_cap = if local_rank.is_some() {
+        page_count.min(WINDOW_PAGES) + usize::from(spec.row)
+    } else {
+        expected.len().div_ceil(num_jobs)
+    };
+    let mut buckets: Vec<Vec<crate::codec_copy::PinnedPacket>> = (0..num_jobs)
+        .map(|_| Vec::with_capacity(per_job_cap))
+        .collect();
+    let last_job_has_row = jobs.last().is_some_and(|j| j.row.is_some());
+    let page_count_u64 = page_count as u64;
+    let window_pages_u64 = WINDOW_PAGES as u64;
+
+    // Single pass over `manifest.units`: advance byte offset for every unit, skip non-local
+    // ranks and out-of-range units before cloning, and route each matching unit directly into
+    // its owning job bucket (O(P + J) with a single packet construction per kept unit).
+    let mut offset = 0usize;
+    for unit in expected {
+        let length = unit.stored_length as usize;
+        let address = bytes[offset..].as_ptr() as usize;
+        offset += length;
+        if let Some(rank) = local_rank
+            && unit.stored_rank != rank
+            && !unit.replicas.contains(&rank)
+        {
+            continue;
+        }
+        let target_job = if unit.kind == 1 {
+            last_job_has_row.then_some(num_jobs - 1)
+        } else if let Some(rel) = unit.logical_index.checked_sub(first_page)
+            && rel < page_count_u64
+        {
+            Some((rel / window_pages_u64) as usize)
+        } else {
+            None
+        };
+        let Some(job_idx) = target_job else {
+            continue;
+        };
+        let owned_unit = if local_rank.is_some() {
+            // Avoid cloning `unit.replicas` only to clear it immediately.
+            wire::PackedUnit {
+                kind: unit.kind,
+                logical_index: unit.logical_index,
+                stored_rank: 0,
+                representation: unit.representation,
+                profile: unit.profile.clone(),
+                original_length: unit.original_length,
+                stored_length: unit.stored_length,
+                replicas: Vec::new(),
+                stored_crc: unit.stored_crc,
+                original_crc: unit.original_crc,
+                raw_xxh3: unit.raw_xxh3,
+            }
+        } else {
+            unit.clone()
+        };
+        buckets[job_idx].push(crate::codec_copy::PinnedPacket {
+            unit: owned_unit,
+            spans: vec![(address, length)],
+        });
+    }
+
+    let mut first = first_page;
+    for (job, selected) in jobs.iter_mut().zip(buckets) {
+        let end = first + job.pages.len() as u64;
+        job.codec = Some(crate::codec_copy::Window::restore_pinned(first, selected));
         first = end;
     }
     jobs
@@ -1864,7 +1897,7 @@ pub(crate) fn jobs_of(
     slot_address: impl Fn(usize) -> usize,
     row_address: usize,
 ) -> Vec<Job> {
-    let mut jobs = Vec::new();
+    let mut jobs = Vec::with_capacity(count.div_ceil(WINDOW_PAGES).max(1));
     let mut first = 0;
     while first < count || (count == 0 && jobs.is_empty()) {
         let end = (first + WINDOW_PAGES).min(count);
@@ -2403,5 +2436,252 @@ mod tests {
             done_wait.is_some_and(|w| w >= Duration::from_millis(30)),
             "claim Done must include backpressure wait, got {done_wait:?}"
         );
+    }
+
+    fn reference_restore_packets(
+        spec: &wire::WindowSpec,
+        manifest: &wire::PackedWindow,
+        bytes: &[u8],
+        pages: &[PageId],
+        slot: Option<StateSlotId>,
+        local_rank: Option<u32>,
+    ) -> Vec<Job> {
+        let expected = &manifest.units;
+        let mut offset = 0;
+        let mut packets: Vec<_> = expected
+            .iter()
+            .map(|unit| {
+                let length = unit.stored_length as usize;
+                let address = bytes[offset..].as_ptr() as usize;
+                offset += length;
+                crate::codec_copy::PinnedPacket {
+                    unit: unit.clone(),
+                    spans: vec![(address, length)],
+                }
+            })
+            .collect();
+        if let Some(rank) = local_rank {
+            packets.retain(|p| p.unit.stored_rank == rank || p.unit.replicas.contains(&rank));
+            for p in &mut packets {
+                p.unit.stored_rank = 0;
+                p.unit.replicas.clear();
+            }
+        }
+        let mut first = expected
+            .iter()
+            .find(|u| u.kind == 0)
+            .map_or(0, |u| u.logical_index);
+        let mut jobs = jobs_of(
+            Direction::In,
+            spec.index,
+            spec.page_count as usize,
+            spec.row,
+            |i| pages[i],
+            slot,
+            |_| 0,
+            0,
+        );
+        for j in &mut jobs {
+            let end = first + j.pages.len() as u64;
+            let selected = packets
+                .iter()
+                .filter(|p| {
+                    if p.unit.kind == 1 {
+                        j.row.is_some()
+                    } else {
+                        (first..end).contains(&p.unit.logical_index)
+                    }
+                })
+                .cloned()
+                .collect();
+            j.codec = Some(crate::codec_copy::Window::restore_pinned(first, selected));
+            first = end;
+        }
+        jobs
+    }
+
+    fn build_packed_restore_fixture(
+        first_page: u64,
+        page_count: u32,
+        include_row: bool,
+        num_ranks: u32,
+        replicate_pairs: bool,
+        add_out_of_range: bool,
+    ) -> (wire::WindowSpec, wire::PackedWindow, Vec<u8>, Vec<PageId>) {
+        let mut units = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut push_group = |kind: i32, logical_index: u64| {
+            let mut r = 0u32;
+            while r < num_ranks {
+                let replicas = if replicate_pairs && r + 1 < num_ranks {
+                    vec![r + 1]
+                } else {
+                    Vec::new()
+                };
+                let step = 1 + replicas.len() as u32;
+                let stored_length = 64 + u64::from(r) * 16;
+                total_bytes += stored_length as usize;
+                units.push(wire::PackedUnit {
+                    kind,
+                    logical_index,
+                    stored_rank: r,
+                    representation: wire::packed_unit::Representation::Packet as i32,
+                    profile: vec![(0x20u8).wrapping_add(r as u8); 32],
+                    original_length: 256,
+                    stored_length,
+                    replicas,
+                    stored_crc: 100 + r,
+                    original_crc: 200 + r,
+                    raw_xxh3: 0,
+                });
+                r += step;
+            }
+        };
+        for p in first_page..(first_page + u64::from(page_count)) {
+            push_group(0, p);
+        }
+        if add_out_of_range {
+            // Trailing out-of-range page unit to verify reference parity on skipped units.
+            push_group(0, first_page + u64::from(page_count) + 5);
+        }
+        if include_row {
+            push_group(1, 0);
+        }
+        let manifest = wire::PackedWindow { units };
+        let spec = wire::WindowSpec {
+            index: 7,
+            record: 0,
+            first_page: first_page as u32,
+            page_count,
+            row: include_row,
+            length: total_bytes as u64,
+            ..Default::default()
+        };
+        let bytes = vec![0x5Au8; total_bytes.max(1)];
+        let pages: Vec<PageId> = (0..page_count).map(PageId).collect();
+        (spec, manifest, bytes, pages)
+    }
+
+    #[test]
+    fn restore_packets_single_pass_matches_reference_across_ranks_and_shapes() {
+        let shapes = [
+            (0u64, 0u32, true, false, false),
+            (0, 1, false, false, false),
+            (5, 7, true, false, false),
+            (8, 8, true, true, false),
+            (11, 9, true, false, true),
+            (0, 16, false, true, false),
+            (32, 64, true, false, true),
+            (100, 131, true, true, true),
+        ];
+        for (first_page, page_count, include_row, replicate_pairs, add_out_of_range) in shapes {
+            let (spec, manifest, bytes, pages) = build_packed_restore_fixture(
+                first_page,
+                page_count,
+                include_row,
+                4,
+                replicate_pairs,
+                add_out_of_range,
+            );
+            let slot = include_row.then_some(StateSlotId(3));
+            for local_rank in [None, Some(0), Some(1), Some(2), Some(3), Some(7)] {
+                let expected = reference_restore_packets(
+                    &spec, &manifest, &bytes, &pages, slot, local_rank,
+                );
+                let actual =
+                    restore_packets(&spec, &manifest, &bytes, &pages, slot, local_rank);
+                assert_eq!(actual.len(), expected.len());
+                for (a, e) in actual.iter().zip(expected.iter()) {
+                    assert_eq!(a.window, e.window);
+                    assert_eq!(a.direction, e.direction);
+                    assert_eq!(a.pages, e.pages);
+                    assert_eq!(a.row, e.row);
+                    let aw = a.codec.as_ref().unwrap();
+                    let ew = e.codec.as_ref().unwrap();
+                    assert_eq!(aw.first, ew.first);
+                    assert_eq!(aw.packets.len(), ew.packets.len());
+                    for (ap, ep) in aw.packets.iter().zip(ew.packets.iter()) {
+                        assert_eq!(ap.unit, ep.unit);
+                        assert_eq!(ap.spans, ep.spans);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_restore_packets_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let (spec, manifest, bytes, pages) =
+            build_packed_restore_fixture(0, 128, true, 4, false, false);
+        let slot = Some(StateSlotId(0));
+        let iters = 5_000usize;
+
+        for (label, local_rank) in [("rank1_filtered", Some(1u32)), ("all_ranks", None)] {
+            let mut base_ms = [0.0f64; 3];
+            let mut opt_ms = [0.0f64; 3];
+            let mut base_chk = 0usize;
+            let mut opt_chk = 0usize;
+
+            for run in 0..3 {
+                let t0 = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    let jobs = reference_restore_packets(
+                        black_box(&spec),
+                        black_box(&manifest),
+                        black_box(&bytes),
+                        black_box(&pages),
+                        black_box(slot),
+                        black_box(local_rank),
+                    );
+                    for j in &jobs {
+                        let w = j.codec.as_ref().unwrap();
+                        acc = acc.wrapping_add(w.packets.len() * 17 + w.first as usize);
+                    }
+                }
+                base_ms[run] = t0.elapsed().as_secs_f64() * 1e3;
+                base_chk = acc;
+
+                let t1 = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    let jobs = restore_packets(
+                        black_box(&spec),
+                        black_box(&manifest),
+                        black_box(&bytes),
+                        black_box(&pages),
+                        black_box(slot),
+                        black_box(local_rank),
+                    );
+                    for j in &jobs {
+                        let w = j.codec.as_ref().unwrap();
+                        acc = acc.wrapping_add(w.packets.len() * 17 + w.first as usize);
+                    }
+                }
+                opt_ms[run] = t1.elapsed().as_secs_f64() * 1e3;
+                opt_chk = acc;
+            }
+            assert_eq!(base_chk, opt_chk);
+            base_ms.sort_by(|a, b| a.total_cmp(b));
+            opt_ms.sort_by(|a, b| a.total_cmp(b));
+            println!(
+                "restore_packets[{}] (128p x 4r = {} units, {} iters): base median={:.2}ms (min={:.2} max={:.2}) opt median={:.2}ms (min={:.2} max={:.2}) speedup={:.2}x chk={}",
+                label,
+                manifest.units.len(),
+                iters,
+                base_ms[1],
+                base_ms[0],
+                base_ms[2],
+                opt_ms[1],
+                opt_ms[0],
+                opt_ms[2],
+                base_ms[1] / opt_ms[1],
+                opt_chk,
+            );
+        }
     }
 }
