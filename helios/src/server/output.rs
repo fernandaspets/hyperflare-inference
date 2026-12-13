@@ -44,7 +44,9 @@ fn synthesize_tool_call_id(scope_id: &str, index: usize) -> String {
         buf[5 + i * 2] = HEX_LOWER[(byte >> 4) as usize];
         buf[5 + i * 2 + 1] = HEX_LOWER[(byte & 0x0f) as usize];
     }
-    let id = String::from_utf8(buf.to_vec()).expect("ASCII hexadecimal tool call ID");
+    let id = std::str::from_utf8(&buf)
+        .expect("ASCII hexadecimal tool call ID")
+        .to_owned();
     debug_assert_eq!(id.len(), SYNTHESIZED_TOOL_CALL_ID_LEN);
     debug_assert!(id.len() <= MAX_SYNTHESIZED_TOOL_CALL_ID_LEN);
     id

@@ -685,8 +685,16 @@ impl Encoder {
     }
     fn raw_completions_usage_chunk(&self) -> Frame {
         const CHOICE_OPEN: &str = r#"{"index":"#;
-        debug_assert!(self.chunk_prefix.ends_with(CHOICE_OPEN));
-        let prefix = &self.chunk_prefix[..self.chunk_prefix.len() - CHOICE_OPEN.len()];
+        let Some(prefix) = self.chunk_prefix.strip_suffix(CHOICE_OPEN) else {
+            return Frame::json(json!({
+                "id": self.id,
+                "object": "text_completion",
+                "created": self.created,
+                "model": self.model,
+                "choices": [],
+                "usage": self.usage_value(),
+            }));
+        };
         let mut out = String::with_capacity(prefix.len() + 256);
         out.push_str(prefix);
         out.push_str(r#"],"usage":"#);
@@ -853,10 +861,13 @@ impl Encoder {
     }
     fn push_responses_item_id_quoted(&self, out: &mut String, index: usize) {
         const PREFIX: &str = r#"{"item_id":"#;
-        debug_assert!(self.responses_item_prefix.starts_with(PREFIX));
-        out.push_str(&self.responses_item_prefix[PREFIX.len()..]);
-        push_u64(out, index as u64);
-        out.push('"');
+        if let Some(id_prefix) = self.responses_item_prefix.strip_prefix(PREFIX) {
+            out.push_str(id_prefix);
+            push_u64(out, index as u64);
+            out.push('"');
+        } else {
+            push_json_string(out, &format!("item_{}_{index}", self.id));
+        }
     }
     fn push_responses_item_json(&self, out: &mut String, index: usize, complete: bool) -> bool {
         let status = if self.incomplete_item == Some(index) {
@@ -3198,76 +3209,196 @@ mod fast_encode_tests {
             assert_eq!(legacy.response(), fast.response());
         }
 
-        // 3. Chat: ToolBegin uses raw frame, while `start()` and `finish()` stay DOM-backed for
-        //    `server::http` `prompt_token_ids` and `observation.finish(...)` post-processing.
-        let mut chat = new_encoder(
-            Protocol::Chat,
-            "chatcmpl-dom-contract",
-            "deepseek-v4.1",
-            1,
-            vec![PromptUsage {
-                tokens: 64,
-                image_tokens: 0,
-            }],
-            vec![test_tool("lookup", false)],
-            true,
-            false,
-        );
-        chat.set_stream_mode(true);
-        let start_frames = chat.start();
-        assert!(start_frames[0].raw_json.is_none());
-        let _ = start_frames[0].data();
-        let begin_frames = chat
-            .apply(
-                0,
-                vec![Event::ToolBegin {
-                    index: 0,
-                    name: "lookup".into(),
-                    id: Some("call_0".into()),
+        // 3. Chat: ToolBegin uses raw frame with byte-exact DOM parity across all four
+        //    `(include_usage, continuous_usage)` combinations, escaped `id`/`model`, and
+        //    multimodal tokens; `start()` and `finish()` stay DOM-backed for `server::http`
+        //    `prompt_token_ids` and `observation.finish(...)` post-processing.
+        for &(include_usage, continuous_usage) in &[
+            (false, false),
+            (false, true),
+            (true, false),
+            (true, true),
+        ] {
+            let mut chat_legacy = new_encoder(
+                Protocol::Chat,
+                "chatcmpl-\"esc\"\\1",
+                "deepseek-\"v4.1\"\nmodel",
+                1,
+                vec![PromptUsage {
+                    tokens: 64,
+                    image_tokens: 16,
                 }],
-            )
-            .unwrap();
-        assert_eq!(begin_frames.len(), 1);
-        assert!(begin_frames[0].raw_json.is_some());
-        chat.apply(
-            0,
-            vec![
+                vec![test_tool("lookup", false)],
+                include_usage,
+                continuous_usage,
+            );
+            let mut chat_fast = new_encoder(
+                Protocol::Chat,
+                "chatcmpl-\"esc\"\\1",
+                "deepseek-\"v4.1\"\nmodel",
+                1,
+                vec![PromptUsage {
+                    tokens: 64,
+                    image_tokens: 16,
+                }],
+                vec![test_tool("lookup", false)],
+                include_usage,
+                continuous_usage,
+            );
+            chat_fast.set_stream_mode(true);
+            let start_legacy = chat_legacy.start();
+            let start_fast = chat_fast.start();
+            assert!(start_fast[0].raw_json.is_none());
+            let _ = start_fast[0].data();
+            assert_frames_byte_exact(
+                &format!("chat-start inc={include_usage} cont={continuous_usage}"),
+                start_legacy,
+                start_fast,
+            );
+            let begin_ev = vec![Event::ToolBegin {
+                index: 0,
+                name: "lookup".into(),
+                id: Some("call_\"0\"\\x".into()),
+            }];
+            let begin_legacy = chat_legacy.apply(0, begin_ev.clone()).unwrap();
+            let begin_fast = chat_fast.apply(0, begin_ev).unwrap();
+            assert_eq!(begin_fast.len(), 1);
+            assert!(begin_fast[0].raw_json.is_some());
+            assert_eq!(begin_fast[0].has_stream_text(), begin_legacy[0].has_stream_text());
+            assert_frames_byte_exact(
+                &format!("chat-tool-begin inc={include_usage} cont={continuous_usage}"),
+                begin_legacy,
+                begin_fast,
+            );
+            let rest_ev = vec![
                 Event::ToolArguments {
                     index: 0,
                     text: "{}".into(),
                 },
                 Event::ToolEnd { index: 0 },
-            ],
-        )
-        .unwrap();
-        let finish_frames = chat.finish(0, Termination::Eos, 2, 16, None).unwrap();
-        for frame in &finish_frames {
-            if !frame.done {
-                assert!(frame.raw_json.is_none());
-                let _ = frame.data();
+            ];
+            let rest_legacy = chat_legacy.apply(0, rest_ev.clone()).unwrap();
+            let rest_fast = chat_fast.apply(0, rest_ev).unwrap();
+            assert_frames_byte_exact(
+                &format!("chat-tool-rest inc={include_usage} cont={continuous_usage}"),
+                rest_legacy,
+                rest_fast,
+            );
+            let finish_legacy = chat_legacy.finish(0, Termination::Eos, 2, 16, None).unwrap();
+            let finish_fast = chat_fast.finish(0, Termination::Eos, 2, 16, None).unwrap();
+            for frame in &finish_fast {
+                if !frame.done {
+                    assert!(frame.raw_json.is_none());
+                    let _ = frame.data();
+                }
             }
+            assert_frames_byte_exact(
+                &format!("chat-finish inc={include_usage} cont={continuous_usage}"),
+                finish_legacy,
+                finish_fast,
+            );
         }
 
-        // 4. Completions: finish and usage frames serialize directly without DOM trees.
-        let mut comp = new_encoder(
+        // 4. Completions: finish and usage frames serialize directly without DOM trees and match
+        //    the DOM path byte-for-byte across all four `(include_usage, continuous_usage)`
+        //    combinations, escaped `id`/`model`, `multimodal_tokens`, and `"usage":null`.
+        for &(include_usage, continuous_usage) in &[
+            (false, false),
+            (false, true),
+            (true, false),
+            (true, true),
+        ] {
+            let mut comp_legacy = new_encoder(
+                Protocol::Completions,
+                "cmpl-\"esc\"\\fin",
+                "deepseek-\"v4.1\"\nmodel",
+                1,
+                vec![PromptUsage {
+                    tokens: 64,
+                    image_tokens: 16,
+                }],
+                vec![],
+                include_usage,
+                continuous_usage,
+            );
+            let mut comp_fast = new_encoder(
+                Protocol::Completions,
+                "cmpl-\"esc\"\\fin",
+                "deepseek-\"v4.1\"\nmodel",
+                1,
+                vec![PromptUsage {
+                    tokens: 64,
+                    image_tokens: 16,
+                }],
+                vec![],
+                include_usage,
+                continuous_usage,
+            );
+            comp_fast.set_stream_mode(true);
+            let fin_legacy = comp_legacy
+                .finish(0, Termination::OutputLimit, 5, 8, None)
+                .unwrap();
+            let fin_fast = comp_fast
+                .finish(0, Termination::OutputLimit, 5, 8, None)
+                .unwrap();
+            let expected_len = if include_usage { 3 } else { 2 };
+            assert_eq!(fin_fast.len(), expected_len);
+            assert!(fin_fast[0].raw_json.is_some());
+            if include_usage {
+                assert!(fin_fast[1].raw_json.is_some());
+            }
+            assert!(fin_fast[expected_len - 1].done);
+            assert_frames_byte_exact(
+                &format!("completions-finish inc={include_usage} cont={continuous_usage}"),
+                fin_legacy,
+                fin_fast,
+            );
+        }
+
+        // 4b. Fail-safe fallbacks if precomputed prefix templates ever mismatch: never slice
+        //     unsafely or emit truncated JSON in release builds.
+        let mut comp_fallback = new_encoder(
             Protocol::Completions,
-            "cmpl-raw-fin",
+            "cmpl-fallback",
             "deepseek-v4.1",
             1,
             vec![PromptUsage {
-                tokens: 64,
-                image_tokens: 16,
+                tokens: 32,
+                image_tokens: 4,
             }],
             vec![],
             true,
             false,
         );
-        comp.set_stream_mode(true);
-        let comp_fin = comp.finish(0, Termination::OutputLimit, 5, 8, None).unwrap();
-        assert_eq!(comp_fin.len(), 3);
-        assert!(comp_fin[0].raw_json.is_some());
-        assert!(comp_fin[1].raw_json.is_some());
-        assert!(comp_fin[2].done);
+        comp_fallback.set_stream_mode(true);
+        let expected_usage = comp_fallback.raw_completions_usage_chunk();
+        comp_fallback.chunk_prefix = "mismatched-prefix".to_string();
+        let fallback_usage = comp_fallback.raw_completions_usage_chunk();
+        assert!(fallback_usage.raw_json.is_none());
+        assert_eq!(
+            serde_json::to_string(fallback_usage.data()).unwrap(),
+            expected_usage.raw_json.unwrap(),
+        );
+
+        let mut resp_fallback = new_encoder(
+            Protocol::Responses,
+            "resp-\"fb\"",
+            "deepseek-v4.1",
+            1,
+            vec![PromptUsage {
+                tokens: 16,
+                image_tokens: 0,
+            }],
+            vec![],
+            false,
+            false,
+        );
+        let mut expected_id = String::new();
+        resp_fallback.push_responses_item_id_quoted(&mut expected_id, 7);
+        resp_fallback.responses_item_prefix = "mismatched-prefix".to_string();
+        let mut fallback_id = String::new();
+        resp_fallback.push_responses_item_id_quoted(&mut fallback_id, 7);
+        assert_eq!(fallback_id, expected_id);
 
         // 5. `thinking_signature` matches standard lowercase hex SHA-256 formatting.
         for sample in ["", "plan step 1", "unicode 世界 🚀\n\"quoted\""] {
