@@ -418,41 +418,55 @@ impl RankState {
                 "--host-snapshot-dedicated requires --host-snapshot-rows <N> with N > 0".into(),
             );
         }
-        // Mirror `HostSnapshotPlan::plan`:
-        // - Validate Wide Snapshot/Restore graph batch bounds against `MAX_TRANSFER_ROWS` first
-        //   via `compute_transfer_row_bounds` so manifests whose minimum Snapshot/Restore batch
-        //   exceeds the transfer-row cap fail closed instead of silently dropping those graphs.
-        // - Dedicated unaliased mode: boot already backed up to `desired_transfer` unaliased GPU
-        //   transfer rows with `snapshot_pages = [0..0; <= 32]`, so zero KV pages are excluded
-        //   (still enforcing `kv_pages >= max_active_per_rank`).
-        // - VMM-aliased carved mode: shrink carved transfer rows from `desired_transfer` down to
-        //   `min_required_batch` until excluded aliased KV pages fit within `kv_pages / 8` and
+        // Mirror `HostSnapshotPlan::plan` (`host_snapshot_overflow.rs:649-715`):
+        // - Collect Snapshot/Restore batch bounds across ALL `manifest.graphs` entries (not only
+        //   Wide graphs) via `compute_transfer_row_bounds`.
+        // - Dedicated unaliased mode (`host_snapshot_dedicated_rows == true`, mirroring
+        //   `plan_required`): fail closed if batch bounds exceed `MAX_TRANSFER_ROWS` or if
+        //   `kv_pages < max_active_per_rank`.
+        // - VMM-aliased carved mode (`host_snapshot_dedicated_rows == false`): if the manifest's
+        //   minimum Snapshot/Restore batch exceeds `MAX_TRANSFER_ROWS` (`bounds == None`), fall
+        //   back to GPU VMM-aliased snapshots without error (mirroring `HostSnapshotPlan::plan`
+        //   returning `None`); otherwise shrink carved transfer rows from `desired_transfer` down
+        //   to `min_required_batch` until excluded aliased KV pages fit within `kv_pages / 8` and
         //   leave at least `max_active_per_rank` usable pages, failing closed otherwise.
+        let gpu_vmm_fallback = || {
+            if profile.snapshot_alias_pages > 0 {
+                (
+                    kv_pages,
+                    snapshots.min(kv_pages / profile.snapshot_alias_pages),
+                    true,
+                    None,
+                )
+            } else {
+                (kv_pages, snapshots, false, None)
+            }
+        };
         let (usable_kv_pages, effective_snapshots, use_aliases, max_snap_restore_batch) =
             if let Some(host_rows) = host_overflow_rows {
                 let max_cap = crate::execution::host_snapshot_overflow::MAX_TRANSFER_ROWS;
                 let mut snapshot_batches = Vec::new();
                 let mut restore_batches = Vec::new();
-                for g in manifest.graphs.iter().filter(|g| !g.is_narrow()) {
+                for g in &manifest.graphs {
                     match g.kind {
                         GraphKind::Snapshot => snapshot_batches.push(g.batch_capacity),
                         GraphKind::Restore => restore_batches.push(g.batch_capacity),
                         _ => {}
                     }
                 }
-                let Some((min_required_batch, desired_transfer)) =
+                let bounds =
                     crate::execution::host_snapshot_overflow::compute_transfer_row_bounds(
                         &snapshot_batches,
                         &restore_batches,
                         max_cap,
-                    )
-                else {
-                    return Err(format!(
-                        "--host-snapshot-rows {host_rows} cannot schedule Wide Snapshot/Restore graphs within MAX_TRANSFER_ROWS={max_cap} (snapshot_batches={snapshot_batches:?}, restore_batches={restore_batches:?})"
-                    )
-                    .into());
-                };
+                    );
                 if host_snapshot_dedicated_rows {
+                    let Some((_min_required_batch, desired_transfer)) = bounds else {
+                        return Err(format!(
+                            "--host-snapshot-rows {host_rows} cannot schedule Snapshot/Restore graphs within MAX_TRANSFER_ROWS={max_cap} (snapshot_batches={snapshot_batches:?}, restore_batches={restore_batches:?})"
+                        )
+                        .into());
+                    };
                     if (kv_pages as usize) < max_active_per_rank {
                         return Err(format!(
                             "--host-snapshot-dedicated requires kv_pages ({kv_pages}) >= max_active_per_rank ({max_active_per_rank})"
@@ -460,7 +474,7 @@ impl RankState {
                         .into());
                     }
                     (kv_pages, host_rows, false, Some(desired_transfer))
-                } else {
+                } else if let Some((min_required_batch, desired_transfer)) = bounds {
                     let max_excluded = kv_pages / 8;
                     let carved = (min_required_batch..=desired_transfer).rev().find(|&count| {
                         let excluded = (count as u32).saturating_mul(profile.snapshot_alias_pages);
@@ -482,16 +496,11 @@ impl RankState {
                         false,
                         Some(transfer_rows),
                     )
+                } else {
+                    gpu_vmm_fallback()
                 }
-            } else if profile.snapshot_alias_pages > 0 {
-                (
-                    kv_pages,
-                    snapshots.min(kv_pages / profile.snapshot_alias_pages),
-                    true,
-                    None,
-                )
             } else {
-                (kv_pages, snapshots, false, None)
+                gpu_vmm_fallback()
             };
         let wide_graphs: Vec<_> = manifest
             .graphs
@@ -2928,25 +2937,96 @@ mod wide_selector_parity_tests {
     }
 
     #[test]
-    fn rank_state_host_snapshot_rejects_manifest_whose_min_batch_exceeds_transfer_cap() {
+    fn rank_state_host_snapshot_dedicated_fails_closed_while_carved_falls_back_to_vmm() {
         let profile = HardwareProfile::dsv41_export1f_240w();
         let (mut manifest, _) = profile
             .build_manifest_and_catalog_with_options(true, false, false)
             .expect("manifest");
-        // Strip all <= 32 Wide Snapshot/Restore graphs and leave only batch_capacity = 64
-        // (> MAX_TRANSFER_ROWS = 32), mirroring the refusal condition in `HostSnapshotPlan::plan`.
-        for g in &mut manifest.graphs {
-            if !g.is_narrow() && matches!(g.kind, GraphKind::Snapshot | GraphKind::Restore) {
-                g.batch_capacity = 64;
-            }
-        }
+        // Replace all Snapshot/Restore graphs with a single batch-64 Snapshot and single
+        // batch-64 Restore (> MAX_TRANSFER_ROWS = 32), keeping unique shapes so GPU VMM
+        // fallback prepares cleanly when `HostSnapshotPlan::plan` returns `None`.
+        let mut snap64 = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Snapshot)
+            .cloned()
+            .expect("snapshot template");
+        snap64.name = "snapshot64".into();
+        snap64.batch_capacity = 64;
+        let mut restore64 = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Restore)
+            .cloned()
+            .expect("restore template");
+        restore64.name = "restore64".into();
+        restore64.batch_capacity = 64;
+        manifest
+            .graphs
+            .retain(|g| !matches!(g.kind, GraphKind::Snapshot | GraphKind::Restore));
+        manifest.graphs.push(snap64);
+        manifest.graphs.push(restore64);
+
+        // Dedicated mode mirrors `plan_required` and fails closed.
         assert!(
             RankState::new(0, &profile, &manifest, 32, 8_192, 64, Some(512), true, None).is_err(),
             "dedicated host snapshot mode must reject manifests whose min Snapshot/Restore batch > MAX_TRANSFER_ROWS"
         );
-        assert!(
-            RankState::new(0, &profile, &manifest, 32, 8_192, 64, Some(512), false, None).is_err(),
-            "carved VMM-aliased host snapshot mode must reject manifests whose min Snapshot/Restore batch > MAX_TRANSFER_ROWS"
+        // Carved (VMM-aliased) mode mirrors `HostSnapshotPlan::plan` returning `None` and
+        // falls back cleanly to GPU VMM-aliased snapshots without aborting the sim.
+        let carved_fallback =
+            RankState::new(0, &profile, &manifest, 32, 8_192, 64, Some(512), false, None)
+                .expect("carved mode must fall back to GPU VMM snapshots when bounds exceed cap");
+        assert_eq!(carved_fallback.usable_kv_pages, 8_192);
+        assert_eq!(
+            carved_fallback.scheduler.free_snapshot_count(),
+            64u32.min(8_192 / profile.snapshot_alias_pages) as usize
         );
+    }
+
+    #[test]
+    fn rank_state_host_snapshot_collects_all_manifest_snapshot_restore_batches() {
+        let profile = HardwareProfile::dsv41_export1f_240w();
+        let (mut manifest, _) = profile
+            .build_manifest_and_catalog_with_options(true, false, false)
+            .expect("manifest");
+        // Keep only batch-64 Wide Snapshot/Restore graphs (> MAX_TRANSFER_ROWS) plus
+        // narrow-named batch-1 Snapshot and Restore graphs: matching `HostSnapshotPlan::plan`,
+        // batch collection inspects all `manifest.graphs` entries so `min_required_batch = 1,
+        // desired_transfer = 1` succeeds in dedicated mode.
+        let mut snap64 = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Snapshot)
+            .cloned()
+            .expect("snapshot template");
+        snap64.name = "snapshot64".into();
+        snap64.batch_capacity = 64;
+        let mut restore64 = manifest
+            .graphs
+            .iter()
+            .find(|g| g.kind == GraphKind::Restore)
+            .cloned()
+            .expect("restore template");
+        restore64.name = "restore64".into();
+        restore64.batch_capacity = 64;
+        let mut narrow_snap = snap64.clone();
+        narrow_snap.name = "narrow-snapshot1".into();
+        narrow_snap.batch_capacity = 1;
+        let mut narrow_restore = restore64.clone();
+        narrow_restore.name = "narrow-restore1".into();
+        narrow_restore.batch_capacity = 1;
+        manifest
+            .graphs
+            .retain(|g| !matches!(g.kind, GraphKind::Snapshot | GraphKind::Restore));
+        manifest.graphs.push(snap64);
+        manifest.graphs.push(restore64);
+        manifest.graphs.push(narrow_snap);
+        manifest.graphs.push(narrow_restore);
+
+        let rank = RankState::new(0, &profile, &manifest, 32, 8_192, 64, Some(512), true, None)
+            .expect("narrow-named batch-1 Snapshot/Restore graphs must be included in bounds");
+        assert_eq!(rank.usable_kv_pages, 8_192);
+        assert_eq!(rank.scheduler.free_snapshot_count(), 512);
     }
 }

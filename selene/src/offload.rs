@@ -1298,23 +1298,48 @@ pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result
     Ok(host_pool_budget_from(available, total, future, apply_reserve))
 }
 
+/// Parses `MemTotal` and `MemAvailable` from `/proc/meminfo`-formatted text and applies `clamp`
+/// (in production, `flare_eos::clamp_cgroup_memory`), returning `(available_bytes, total_bytes)`.
+pub fn host_memory_bytes_from_meminfo(
+    info: &str,
+    clamp: impl FnOnce(u64, u64) -> (u64, u64),
+) -> Result<(u64, u64)> {
+    let total = info
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == "MemTotal:").then_some(())?;
+            let kib = fields.next()?.parse::<u64>().ok()?;
+            (fields.next()? == "kB").then_some(kib)?.checked_mul(1024)
+        })
+        .ok_or_else(|| {
+            crate::Error::new("Linux MemTotal is required to budget local intake memory")
+        })?;
+    let available = available_memory(info, usize::MAX)? as u64;
+    Ok(clamp(available, total))
+}
+
+/// Computes `(budget_bytes, total_host_ram_bytes)` from `/proc/meminfo`-formatted text and a
+/// cgroup clamp function, sharing the exact production pipeline of
+/// [`host_pool_budget_and_total_with_reserve`].
+pub fn host_pool_budget_and_total_from_meminfo(
+    info: &str,
+    future: u64,
+    apply_reserve: bool,
+    clamp: impl FnOnce(u64, u64) -> (u64, u64),
+) -> Result<(u64, u64)> {
+    let (available, total) = host_memory_bytes_from_meminfo(info, clamp)?;
+    Ok((
+        host_pool_budget_from(available, total, future, apply_reserve),
+        total,
+    ))
+}
+
 fn host_memory_bytes() -> Result<(u64, u64)> {
     #[cfg(unix)]
     {
         let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
-        let total = info
-            .lines()
-            .find_map(|line| {
-                let mut fields = line.split_whitespace();
-                (fields.next()? == "MemTotal:").then_some(())?;
-                let kib = fields.next()?.parse::<u64>().ok()?;
-                (fields.next()? == "kB").then_some(kib)?.checked_mul(1024)
-            })
-            .ok_or_else(|| {
-                crate::Error::new("Linux MemTotal is required to budget local intake memory")
-            })?;
-        let available = available_memory(&info, usize::MAX)? as u64;
-        Ok(flare_eos::clamp_cgroup_memory(available, total))
+        host_memory_bytes_from_meminfo(&info, flare_eos::clamp_cgroup_memory)
     }
     #[cfg(windows)]
     unsafe {
@@ -1667,5 +1692,36 @@ mod shared_dp_ep_parity_tests {
         for h in &mut warm {
             h.close().unwrap();
         }
+    }
+
+    #[test]
+    fn host_memory_bytes_from_meminfo_parses_clamps_and_budgets() {
+        let gib = 1024u64 * 1024 * 1024;
+        let meminfo = format!(
+            "MemTotal:       {} kB\nMemFree:        1048576 kB\nMemAvailable:   {} kB\n",
+            64 * 1024 * 1024,
+            40 * 1024 * 1024,
+        );
+        assert_eq!(
+            super::host_memory_bytes_from_meminfo(&meminfo, |a, t| (a, t)).unwrap(),
+            (40 * gib, 64 * gib)
+        );
+        assert_eq!(
+            super::host_pool_budget_and_total_from_meminfo(&meminfo, 0, false, |a, t| {
+                (a.min(12 * gib), t.min(16 * gib))
+            })
+            .unwrap(),
+            (12 * gib, 16 * gib)
+        );
+        let (with_reserve, total) =
+            super::host_pool_budget_and_total_from_meminfo(&meminfo, 4 * gib, true, |a, t| (a, t))
+                .unwrap();
+        assert_eq!(total, 64 * gib);
+        assert_eq!(
+            with_reserve,
+            super::host_pool_budget_from(40 * gib, 64 * gib, 4 * gib, true)
+        );
+        assert!(super::host_memory_bytes_from_meminfo("MemAvailable: 1024 kB\n", |a, t| (a, t)).is_err());
+        assert!(super::host_memory_bytes_from_meminfo("MemTotal: 1024 kB\n", |a, t| (a, t)).is_err());
     }
 }

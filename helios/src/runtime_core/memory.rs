@@ -1484,6 +1484,123 @@ fn valid_core_snapshot_graph_binding(
     Some(graph.batch_capacity)
 }
 
+/// Validated boot-time dedicated host-snapshot transfer-row plan carried forward from
+/// [`plan_dedicated_host_snapshot_transfer_rows`] into the post-reserve host-RAM re-check so
+/// both stages use the exact `state_pool`-validated `row_bytes` across all ranks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DedicatedHostSnapshotPlan {
+    transfer_rows: u64,
+    row_bytes: usize,
+}
+
+/// Boot-time pairing of the full unretained `PreparedContract` with the `cores[0]`-retained
+/// contract and retained execution width.
+///
+/// Carrying both together lets `size_caches` size cache budgets from `retained` while passing
+/// `prepared` into [`plan_boot_dedicated_host_snapshot`] so excluded wider graphs never slip past
+/// boot planning and fail later in `HostSnapshotPlan::plan_required`.
+struct BootContractSet<'a> {
+    prepared: &'a crate::model::PreparedContract,
+    retained: crate::model::PreparedContract,
+    width: u64,
+}
+
+impl<'a> BootContractSet<'a> {
+    fn for_cores(cores: &[Core], prepared: &'a crate::model::PreparedContract) -> Result<Self> {
+        let mut retained = prepared.clone();
+        // The core also declares graphs excluded by runtime reductions. Their storage
+        // requirements must not enlarge the selected cache budget.
+        retained.graphs.retain(|g| {
+            cores[0]
+                .execution
+                .as_ref()
+                .unwrap()
+                .graphs
+                .iter()
+                .any(|graph| graph.name == g.graph)
+        });
+        let width = cores[0]
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .map(|graph| {
+                retained
+                    .graph(&graph.name)
+                    .map(|g| g.state_rows_per_request as u64)
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .max()
+            .unwrap_or(1);
+        Ok(Self {
+            prepared,
+            retained,
+            width,
+        })
+    }
+}
+
+/// Runs the `size_caches` dedicated host-snapshot planning stage against `boot_contracts.prepared`
+/// (never `boot_contracts.retained`) and checks per-rank VRAM headroom for `execution_rows +
+/// transfer_rows` plus `check_pages`.
+#[allow(clippy::too_many_arguments)]
+fn plan_boot_dedicated_host_snapshot(
+    cores: &[Core],
+    boot_contracts: &BootContractSet<'_>,
+    parallelism: crate::model::ParallelismContract,
+    is_clustered: bool,
+    any_integrated: bool,
+    active: u64,
+    execution_rows: u64,
+    minimum_pages: u64,
+    target_pages: u64,
+    automatic: bool,
+    available: &[u64],
+    min_pool_reserve: &[u64],
+    available_host_bytes: Option<u64>,
+    memlock_ok: impl FnOnce(usize, usize) -> bool,
+) -> Option<DedicatedHostSnapshotPlan> {
+    plan_dedicated_host_snapshot_transfer_rows(
+        cores,
+        boot_contracts.prepared,
+        parallelism,
+        is_clustered,
+        any_integrated,
+        active,
+        boot_contracts.width,
+        minimum_pages,
+        available_host_bytes,
+        memlock_ok,
+    )
+    .filter(|plan| {
+        let check_pages = if automatic {
+            target_pages.max(minimum_pages)
+        } else {
+            minimum_pages
+        };
+        let Some(phys_rows) = execution_rows.checked_add(plan.transfer_rows) else {
+            return false;
+        };
+        cores
+            .iter()
+            .zip(available)
+            .enumerate()
+            .all(|(idx, (core, &budget))| {
+                let pool_min = min_pool_reserve.get(idx).copied().unwrap_or(0);
+                let avail = budget.saturating_sub(pool_min);
+                row_backing_bytes(core, phys_rows)
+                    .and_then(|row_bytes| {
+                        Ok(row_bytes.checked_add(bytes(core, 1, check_pages)?))
+                    })
+                    .ok()
+                    .flatten()
+                    .is_some_and(|need| need <= avail)
+            })
+    })
+}
+
 /// Determines whether a single-host discrete-GPU DP-EP load should allocate dedicated
 /// unaliased GPU transfer scratch rows (`execution + transfer_rows`, `snapshot_pages = [0..0; transfer_rows]`)
 /// instead of mapping thousands of VMM-aliased snapshot slots across KV planes.
@@ -1494,15 +1611,6 @@ fn valid_core_snapshot_graph_binding(
 /// `minimum_pages >= active`, cgroup-clamped host RAM affordability, and `RLIMIT_MEMLOCK`
 /// headroom) so boot-time sizing never trades away VMM-aliased GPU snapshots unless host-DRAM
 /// snapshot overflow will activate.
-/// Validated boot-time dedicated host-snapshot transfer-row plan carried forward from
-/// [`plan_dedicated_host_snapshot_transfer_rows`] into the post-reserve host-RAM re-check so
-/// both stages use the exact `state_pool`-validated `row_bytes` across all ranks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DedicatedHostSnapshotPlan {
-    transfer_rows: u64,
-    row_bytes: usize,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn plan_dedicated_host_snapshot_transfer_rows(
     cores: &[Core],
@@ -1923,33 +2031,9 @@ impl NativeModel {
             .as_u64()
             .filter(|&tokens| tokens != 0)
             .ok_or_else(|| invalid("model requires physical page geometry"))?;
-        let mut contract = prepared.clone();
-        // The core also declares graphs excluded by runtime reductions. Their storage
-        // requirements must not enlarge the selected cache budget.
-        contract.graphs.retain(|g| {
-            cores[0]
-                .execution
-                .as_ref()
-                .unwrap()
-                .graphs
-                .iter()
-                .any(|graph| graph.name == g.graph)
-        });
-        let width = cores[0]
-            .execution
-            .as_ref()
-            .unwrap()
-            .graphs
-            .iter()
-            .map(|graph| {
-                contract
-                    .graph(&graph.name)
-                    .map(|g| g.state_rows_per_request as u64)
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .max()
-            .unwrap_or(1);
+        let boot_contracts = BootContractSet::for_cores(cores, prepared)?;
+        let contract = &boot_contracts.retained;
+        let width = boot_contracts.width;
         let mut observations = self
             .ranks
             .iter()
@@ -2015,7 +2099,7 @@ impl NativeModel {
                 )?),
             }
         };
-        let input_window = crate::offload::input_staging_bytes(&contract, |name| {
+        let input_window = crate::offload::input_staging_bytes(contract, |name| {
             cores[0]
                 .execution
                 .as_ref()?
@@ -2029,13 +2113,13 @@ impl NativeModel {
             .and_then(NonZeroU64::new)
             .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
         let context = context_limit.get();
-        let ceiling = match page_ceiling(options.kv_cache_limit, context, active as u64, &contract)
+        let ceiling = match page_ceiling(options.kv_cache_limit, context, active as u64, contract)
         {
             Ok(ceiling) => ceiling,
             Err(_)
                 if can_decline_locally
                     && matches!(options.kv_cache_limit, KvCacheLimit::Tokens(_))
-                    && page_ceiling(options.kv_cache_limit, context, 1, &contract).is_ok() =>
+                    && page_ceiling(options.kv_cache_limit, context, 1, contract).is_ok() =>
             {
                 return Ok(CacheSizing::CandidateFits(false));
             }
@@ -2342,43 +2426,22 @@ impl NativeModel {
         };
         let snapshot_host_avail_initial = available_host_ram_bytes()
             .map(|avail| avail.saturating_sub(host_future.saturating_add(pending_engram_weight_bytes)));
-        let dedicated_plan = plan_dedicated_host_snapshot_transfer_rows(
+        let dedicated_plan = plan_boot_dedicated_host_snapshot(
             cores,
-            prepared,
+            &boot_contracts,
             parallelism,
             self.cluster().is_some(),
             integrated > 0,
             active as u64,
-            width,
+            execution_rows,
             minimum_pages,
+            target_pages,
+            automatic,
+            &available,
+            &min_pool_reserve,
             snapshot_host_avail_initial,
             crate::execution::host_snapshot_overflow::memlock_allows_host_snapshots,
-        )
-        .filter(|plan| {
-            let check_pages = if automatic {
-                target_pages.max(minimum_pages)
-            } else {
-                minimum_pages
-            };
-            let Some(phys_rows) = execution_rows.checked_add(plan.transfer_rows) else {
-                return false;
-            };
-            cores
-                .iter()
-                .zip(&available)
-                .enumerate()
-                .all(|(idx, (core, &budget))| {
-                    let pool_min = min_pool_reserve.get(idx).copied().unwrap_or(0);
-                    let avail = budget.saturating_sub(pool_min);
-                    row_backing_bytes(core, phys_rows)
-                        .and_then(|row_bytes| {
-                            Ok(row_bytes.checked_add(bytes(core, 1, check_pages)?))
-                        })
-                        .ok()
-                        .flatten()
-                        .is_some_and(|need| need <= avail)
-                })
-        });
+        );
         let dedicated_transfer_rows = dedicated_plan.map(|plan| plan.transfer_rows);
         let physical_fixed_rows = execution_rows + dedicated_transfer_rows.unwrap_or(0);
         let min_kv_reserve = if has_async_transfers || !device_pool_names.is_empty() {
@@ -5632,6 +5695,91 @@ SwapTotal:              0 kB
                 |_, _| true,
             ),
             None
+        );
+
+        // 6. Boot/`size_caches`-level contract pruning seam: `BootContractSet::for_cores` prunes
+        //    `"excluded_wide_verify"` out of `retained` (`width == 1`), while
+        //    `plan_boot_dedicated_host_snapshot` must pass `boot_contracts.prepared` (not
+        //    `retained`) to the planner so the excluded wider graph still declines dedicated rows.
+        //    Passing `&boot_contracts.retained` instead would return `Some(32)` and fail here.
+        let ample_vram = vec![32u64 << 30; 4];
+        let exec_rows = execution_row_count(256, 1).unwrap();
+        let retained_ok = BootContractSet::for_cores(&cores32, &contract).unwrap();
+        assert_eq!(retained_ok.width, 1);
+        assert_eq!(
+            plan_boot_dedicated_host_snapshot(
+                &cores32,
+                &retained_ok,
+                dp_ep,
+                false,
+                false,
+                256,
+                exec_rows,
+                16_384,
+                16_384,
+                false,
+                &ample_vram,
+                &[],
+                ample_ram,
+                |_, _| true,
+            ),
+            Some(DedicatedHostSnapshotPlan {
+                transfer_rows: 32,
+                row_bytes: row_bytes as usize,
+            })
+        );
+        // Tight VRAM fails the boot-stage VRAM-fit filter cleanly.
+        let tight_vram = vec![64u64 << 20; 4];
+        assert_eq!(
+            plan_boot_dedicated_host_snapshot(
+                &cores32,
+                &retained_ok,
+                dp_ep,
+                false,
+                false,
+                256,
+                exec_rows,
+                16_384,
+                16_384,
+                false,
+                &tight_vram,
+                &[],
+                ample_ram,
+                |_, _| true,
+            ),
+            None
+        );
+        // With an excluded wider graph in `prepared`, `retained` drops it (`width == 1`),
+        // yet `plan_boot_dedicated_host_snapshot` must still decline via `prepared`.
+        let pruned_wider =
+            BootContractSet::for_cores(&cores32, &unretained_wider_contract).unwrap();
+        assert_eq!(pruned_wider.width, 1);
+        assert!(
+            !pruned_wider
+                .retained
+                .graphs
+                .iter()
+                .any(|g| g.graph == "excluded_wide_verify")
+        );
+        assert_eq!(
+            plan_boot_dedicated_host_snapshot(
+                &cores32,
+                &pruned_wider,
+                dp_ep,
+                false,
+                false,
+                256,
+                exec_rows,
+                16_384,
+                16_384,
+                false,
+                &ample_vram,
+                &[],
+                ample_ram,
+                |_, _| true,
+            ),
+            None,
+            "size_caches boot planner must pass unretained prepared contract, not pruned retained contract"
         );
     }
 
