@@ -141,8 +141,8 @@ pub struct Index<L> {
     /// Subset of `order` containing nodes with `ready && pins == 0 && children.is_empty()`.
     ///
     /// Disjoint from `ready_unpinned_single_child`; together the two sets hold at most one
-    /// `(u64, PrefixKey)` entry (32-byte payload; empirically ~60–90 bytes/entry Linux
-    /// `VmRSS` in release builds depending on B-tree fill factor, i.e., ~6–9 MiB per 100k
+    /// `(u64, PrefixKey)` entry (32-byte payload; measured ~60–90 bytes/entry in isolated
+    /// release Linux `VmRSS` runs depending on B-tree fill factor, i.e., ~6–9 MiB per 100k
     /// eligible nodes) per ready, unpinned node with at most one child.
     ready_unpinned_leaves: BTreeSet<(u64, PrefixKey)>,
     /// Subset of `order` containing nodes with `ready && pins == 0 && children.len() == 1`
@@ -2208,28 +2208,12 @@ mod tests {
     }
 
     #[test]
-    fn eviction_index_memory_footprint_matches_budget_at_100k_entries() {
+    fn eviction_index_entry_size_and_capacity_at_100k_entries() {
         const COUNT: usize = 100_000;
         let payload_bytes = COUNT * std::mem::size_of::<(u64, PrefixKey)>();
         assert_eq!(std::mem::size_of::<(u64, PrefixKey)>(), 32);
         assert_eq!(payload_bytes, 3_200_000);
 
-        #[cfg(target_os = "linux")]
-        let rss_bytes = || -> Option<usize> {
-            let status = std::fs::read_to_string("/proc/self/status").ok()?;
-            for line in status.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
-                    return Some(kb.saturating_mul(1024));
-                }
-            }
-            None
-        };
-
-        // Measure the exact `BTreeSet<(u64, PrefixKey)>` backing structure used by
-        // `ready_unpinned_leaves` and `ready_unpinned_single_child` at 100k eligible entries.
-        #[cfg(target_os = "linux")]
-        let before = rss_bytes();
         let mut set: BTreeSet<(u64, PrefixKey)> = BTreeSet::new();
         for i in 0..COUNT as u64 {
             let mut digest = [0u8; 16];
@@ -2244,21 +2228,64 @@ mod tests {
             ));
         }
         assert_eq!(set.len(), COUNT);
-        #[cfg(target_os = "linux")]
-        if let (Some(b), Some(a)) = (before, rss_bytes()) {
-            let delta = a.saturating_sub(b);
-            eprintln!(
-                "RSS selene eviction BTreeSet (100k entries): payload={payload_bytes} B rss_delta={delta} B ({:.2} B/entry)",
-                delta as f64 / COUNT as f64
-            );
-            // Process-wide VmRSS ceiling stays well under 32 MiB even under parallel test
-            // execution (isolated release measurement is ~6-9 MiB for 100k eligible nodes,
-            // < 0.01% of a 128 GiB host store).
-            assert!(
-                delta <= 32 << 20,
-                "100k BTreeSet<(u64, PrefixKey)> RSS delta {delta} B exceeded 32 MiB (payload={payload_bytes} B)"
-            );
+        std::hint::black_box(&set);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "measures process-wide Linux VmRSS; run isolated with --release -- --ignored --test-threads=1 --nocapture"]
+    fn eviction_index_isolated_linux_rss_at_100k_entries() {
+        const COUNT: usize = 100_000;
+        let payload_bytes = COUNT * std::mem::size_of::<(u64, PrefixKey)>();
+        assert_eq!(std::mem::size_of::<(u64, PrefixKey)>(), 32);
+
+        let read_rss_bytes = || -> usize {
+            let status = std::fs::read_to_string("/proc/self/status")
+                .expect("failed to read /proc/self/status for VmRSS measurement");
+            let line = status
+                .lines()
+                .find(|line| line.starts_with("VmRSS:"))
+                .expect("VmRSS line missing from /proc/self/status");
+            let kb: usize = line
+                .strip_prefix("VmRSS:")
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .expect("VmRSS value missing from /proc/self/status")
+                .parse()
+                .expect("failed to parse VmRSS kB value");
+            kb.checked_mul(1024).expect("VmRSS byte count overflow")
+        };
+
+        let before = read_rss_bytes();
+        let mut set: BTreeSet<(u64, PrefixKey)> = BTreeSet::new();
+        for i in 0..COUNT as u64 {
+            let mut digest = [0u8; 16];
+            digest[..8].copy_from_slice(&i.to_le_bytes());
+            digest[8..].copy_from_slice(&i.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes());
+            set.insert((
+                i,
+                PrefixKey {
+                    consumed_tokens: 64 * (i + 1),
+                    digest,
+                },
+            ));
         }
+        assert_eq!(set.len(), COUNT);
+        let after = read_rss_bytes();
+        assert!(
+            after > before,
+            "isolated VmRSS did not increase after inserting 100k BTreeSet entries (before={before} B, after={after} B)"
+        );
+        let delta = after - before;
+        eprintln!(
+            "RSS selene eviction BTreeSet (100k entries, isolated): payload={payload_bytes} B rss_delta={delta} B ({:.2} B/entry)",
+            delta as f64 / COUNT as f64
+        );
+        assert!(
+            delta >= payload_bytes && delta <= 16 << 20,
+            "isolated 100k BTreeSet<(u64, PrefixKey)> RSS delta {delta} B outside [{payload_bytes} B, 16 MiB]"
+        );
         std::hint::black_box(&set);
     }
 }
