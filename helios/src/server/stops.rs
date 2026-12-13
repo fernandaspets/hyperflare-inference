@@ -4,16 +4,204 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::collections::VecDeque;
+
 use crate::{AdmissionError, Error, Result};
 
+/// Compact Aho-Corasick automaton over `u32` token sequences (`<= 16` sequences,
+/// `<= 64` tokens each -> `<= 1,025` states).
+struct TokenAcNode {
+    edge_start: u16,
+    edge_len: u8,
+    fail: u16,
+    /// Longest stop-sequence length ending at this state (`0` if none).
+    match_len: u16,
+    /// Longest proper non-empty prefix length of any multi-token stop sequence
+    /// reachable along the failure chain from this state (`0` if none).
+    retain_len: u16,
+}
+
+struct TokenAc {
+    nodes: Vec<TokenAcNode>,
+    edges: Vec<(u32, u16)>,
+}
+
+impl TokenAc {
+    fn build(sequences: &[Vec<u32>]) -> Self {
+        const EDGE_NONE: u16 = u16::MAX;
+        let max_nodes = sequences.iter().map(Vec::len).sum::<usize>() + 1;
+        // Flat singly-linked adjacency lists: zero per-node heap allocations.
+        let mut head_edge = Vec::with_capacity(max_nodes);
+        head_edge.push(EDGE_NONE);
+        let mut edge_count = Vec::with_capacity(max_nodes);
+        edge_count.push(0u8);
+        let mut pool_tok: Vec<u32> = Vec::with_capacity(max_nodes);
+        let mut pool_dst: Vec<u16> = Vec::with_capacity(max_nodes);
+        let mut pool_next: Vec<u16> = Vec::with_capacity(max_nodes);
+
+        let mut match_len = Vec::with_capacity(max_nodes);
+        match_len.push(0u16);
+        let mut is_proper_prefix = Vec::with_capacity(max_nodes);
+        is_proper_prefix.push(false);
+        let mut depth = Vec::with_capacity(max_nodes);
+        depth.push(0u16);
+
+        let find_raw = |state: usize,
+                        tok: u32,
+                        head_edge: &[u16],
+                        pool_tok: &[u32],
+                        pool_dst: &[u16],
+                        pool_next: &[u16]|
+         -> Option<u16> {
+            let mut e = head_edge[state];
+            while e != EDGE_NONE {
+                let ei = e as usize;
+                if pool_tok[ei] == tok {
+                    return Some(pool_dst[ei]);
+                }
+                e = pool_next[ei];
+            }
+            None
+        };
+
+        for seq in sequences {
+            let mut state = 0usize;
+            for (i, &tok) in seq.iter().enumerate() {
+                let next = if let Some(dst) =
+                    find_raw(state, tok, &head_edge, &pool_tok, &pool_dst, &pool_next)
+                {
+                    dst as usize
+                } else {
+                    let dst = head_edge.len();
+                    head_edge.push(EDGE_NONE);
+                    edge_count.push(0);
+                    match_len.push(0);
+                    is_proper_prefix.push(false);
+                    depth.push((i + 1) as u16);
+                    let edge_idx = pool_tok.len() as u16;
+                    pool_tok.push(tok);
+                    pool_dst.push(dst as u16);
+                    pool_next.push(head_edge[state]);
+                    head_edge[state] = edge_idx;
+                    edge_count[state] += 1;
+                    dst
+                };
+                state = next;
+                if i + 1 < seq.len() {
+                    is_proper_prefix[state] = true;
+                }
+            }
+            let len = seq.len() as u16;
+            if len > match_len[state] {
+                match_len[state] = len;
+            }
+        }
+
+        let n = head_edge.len();
+        let mut fail = vec![0u16; n];
+        let mut retain_len = vec![0u16; n];
+        let mut queue = VecDeque::with_capacity(n);
+
+        let mut e = head_edge[0];
+        while e != EDGE_NONE {
+            let ei = e as usize;
+            let c = pool_dst[ei] as usize;
+            fail[c] = 0;
+            retain_len[c] = if is_proper_prefix[c] { depth[c] } else { 0 };
+            queue.push_back(c);
+            e = pool_next[ei];
+        }
+
+        while let Some(u) = queue.pop_front() {
+            let mut e = head_edge[u];
+            while e != EDGE_NONE {
+                let ei = e as usize;
+                let tok = pool_tok[ei];
+                let v = pool_dst[ei] as usize;
+                let mut f = fail[u] as usize;
+                let next_f = loop {
+                    if let Some(dst) =
+                        find_raw(f, tok, &head_edge, &pool_tok, &pool_dst, &pool_next)
+                    {
+                        break dst as usize;
+                    }
+                    if f == 0 {
+                        break 0;
+                    }
+                    f = fail[f] as usize;
+                };
+                fail[v] = next_f as u16;
+                if match_len[next_f] > match_len[v] {
+                    match_len[v] = match_len[next_f];
+                }
+                retain_len[v] = if is_proper_prefix[v] {
+                    depth[v]
+                } else {
+                    retain_len[next_f]
+                };
+                queue.push_back(v);
+                e = pool_next[ei];
+            }
+        }
+
+        let mut edges = Vec::with_capacity(pool_tok.len());
+        let mut nodes = Vec::with_capacity(n);
+        for u in 0..n {
+            let start = edges.len() as u16;
+            let mut e = head_edge[u];
+            while e != EDGE_NONE {
+                let ei = e as usize;
+                edges.push((pool_tok[ei], pool_dst[ei]));
+                e = pool_next[ei];
+            }
+            nodes.push(TokenAcNode {
+                edge_start: start,
+                edge_len: edge_count[u],
+                fail: fail[u],
+                match_len: match_len[u],
+                retain_len: retain_len[u],
+            });
+        }
+        Self { nodes, edges }
+    }
+
+    #[inline]
+    fn find_edge(&self, state: usize, token: u32) -> Option<u16> {
+        let node = &self.nodes[state];
+        let start = node.edge_start as usize;
+        let end = start + node.edge_len as usize;
+        for &(edge_tok, dst) in &self.edges[start..end] {
+            if edge_tok == token {
+                return Some(dst);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn step(&self, mut state: u16, token: u32) -> u16 {
+        loop {
+            if let Some(next) = self.find_edge(state as usize, token) {
+                return next;
+            }
+            if state == 0 {
+                return 0;
+            }
+            state = self.nodes[state as usize].fail;
+        }
+    }
+}
+
 pub(super) struct TokenStops {
-    sequences: Vec<Vec<u32>>,
     /// Single-token stop IDs (`seq.len() == 1`) checked via a bounded linear scan
     /// (<= 16 sequences) without touching `held`.
     single_tokens: Vec<u32>,
     /// First token ID of every multi-token stop sequence (`seq.len() >= 2`) so unbuffered
-    /// non-prefix tokens bypass `held` push/drain and suffix scans.
+    /// non-prefix tokens bypass `held` push/drain and automaton transitions.
     multi_starts: Vec<u32>,
+    /// Compact Aho-Corasick automaton built only when multi-token stop sequences exist.
+    ac: Option<TokenAc>,
+    state: u16,
     held: Vec<u32>,
 }
 impl TokenStops {
@@ -45,16 +233,22 @@ impl TokenStops {
                 multi_starts.push(sequence[0]);
             }
         }
+        let ac = if multi_starts.is_empty() {
+            None
+        } else {
+            Some(TokenAc::build(&sequences))
+        };
         let held_cap = if multi_starts.is_empty() { 0 } else { 64 };
         Ok(Self {
-            sequences,
             single_tokens,
             multi_starts,
+            ac,
+            state: 0,
             held: Vec::with_capacity(held_cap),
         })
     }
     pub fn push(&mut self, token: u32) -> (Vec<u32>, bool) {
-        if self.sequences.is_empty() {
+        if self.single_tokens.is_empty() && self.multi_starts.is_empty() {
             return (vec![token], false);
         }
         if self.held.is_empty() {
@@ -65,36 +259,30 @@ impl TokenStops {
                 return (vec![token], false);
             }
         }
+        let ac = self
+            .ac
+            .as_ref()
+            .expect("multi_starts non-empty implies TokenAc built");
         self.held.push(token);
-        if let Some(length) = self
-            .sequences
-            .iter()
-            .filter(|sequence| self.held.ends_with(sequence))
-            .map(Vec::len)
-            .max()
-        {
+        let next = ac.step(self.state, token);
+        let node = &ac.nodes[next as usize];
+        if node.match_len != 0 {
+            let length = node.match_len as usize;
             let visible = self.held.drain(..self.held.len() - length).collect();
             self.held.clear();
+            self.state = 0;
             return (visible, true);
         }
-        let retain = self
-            .sequences
-            .iter()
-            .filter(|sequence| sequence.len() > 1)
-            .flat_map(|sequence| {
-                (1..sequence.len().min(self.held.len() + 1))
-                    .rev()
-                    .filter(|length| self.held.ends_with(&sequence[..*length]))
-                    .take(1)
-            })
-            .max()
-            .unwrap_or(0);
+        let retain = node.retain_len as usize;
+        self.state = next;
         if retain == 0 {
+            self.state = 0;
             return (self.held.drain(..).collect(), false);
         }
         (self.held.drain(..self.held.len() - retain).collect(), false)
     }
     pub fn finish(&mut self) -> Vec<u32> {
+        self.state = 0;
         std::mem::take(&mut self.held)
     }
 }
@@ -119,48 +307,444 @@ pub(super) fn validate_strings(strings: &[String], token_stops: bool) -> Result<
 }
 
 #[inline]
-fn set_byte_bit(mask: &mut [u64; 4], byte: u8) {
-    mask[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+const fn swar_has_zero_byte(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
 }
 
 #[inline]
-fn has_byte_bit(mask: &[u64; 4], byte: u8) -> bool {
-    (mask[(byte >> 6) as usize] & (1u64 << (byte & 63))) != 0
+const fn swar_splat(b: u8) -> u64 {
+    (b as u64).wrapping_mul(0x0101_0101_0101_0101)
+}
+
+/// Returns the byte offset of the first byte in `haystack` matching any byte in
+/// `needles[..count]` (`1 <= count <= 4`), using safe 8-byte SWAR on `chunks_exact(8)`
+/// with a branch-light scalar path for short chunks and tails.
+#[inline]
+fn find_first_start_byte(haystack: &[u8], needles: [u8; 4], count: u8) -> Option<usize> {
+    let n0 = needles[0];
+    match count {
+        0 => None,
+        1 => {
+            if haystack.len() >= 8 {
+                let s0 = swar_splat(n0);
+                let mut offset = 0usize;
+                for chunk in haystack.chunks_exact(8) {
+                    let word = u64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]);
+                    let m = swar_has_zero_byte(word ^ s0);
+                    if m != 0 {
+                        return Some(offset + (m.trailing_zeros() >> 3) as usize);
+                    }
+                    offset += 8;
+                }
+                for (i, &b) in haystack[offset..].iter().enumerate() {
+                    if b == n0 {
+                        return Some(offset + i);
+                    }
+                }
+                None
+            } else {
+                for (i, &b) in haystack.iter().enumerate() {
+                    if b == n0 {
+                        return Some(i);
+                    }
+                }
+                None
+            }
+        }
+        2 => {
+            let n1 = needles[1];
+            if haystack.len() >= 8 {
+                let s0 = swar_splat(n0);
+                let s1 = swar_splat(n1);
+                let mut offset = 0usize;
+                for chunk in haystack.chunks_exact(8) {
+                    let word = u64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]);
+                    let m = swar_has_zero_byte(word ^ s0) | swar_has_zero_byte(word ^ s1);
+                    if m != 0 {
+                        return Some(offset + (m.trailing_zeros() >> 3) as usize);
+                    }
+                    offset += 8;
+                }
+                for (i, &b) in haystack[offset..].iter().enumerate() {
+                    if b == n0 || b == n1 {
+                        return Some(offset + i);
+                    }
+                }
+                None
+            } else {
+                for (i, &b) in haystack.iter().enumerate() {
+                    if b == n0 || b == n1 {
+                        return Some(i);
+                    }
+                }
+                None
+            }
+        }
+        3 => {
+            let n1 = needles[1];
+            let n2 = needles[2];
+            if haystack.len() >= 8 {
+                let s0 = swar_splat(n0);
+                let s1 = swar_splat(n1);
+                let s2 = swar_splat(n2);
+                let mut offset = 0usize;
+                for chunk in haystack.chunks_exact(8) {
+                    let word = u64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]);
+                    let m = swar_has_zero_byte(word ^ s0)
+                        | swar_has_zero_byte(word ^ s1)
+                        | swar_has_zero_byte(word ^ s2);
+                    if m != 0 {
+                        return Some(offset + (m.trailing_zeros() >> 3) as usize);
+                    }
+                    offset += 8;
+                }
+                for (i, &b) in haystack[offset..].iter().enumerate() {
+                    if b == n0 || b == n1 || b == n2 {
+                        return Some(offset + i);
+                    }
+                }
+                None
+            } else {
+                for (i, &b) in haystack.iter().enumerate() {
+                    if b == n0 || b == n1 || b == n2 {
+                        return Some(i);
+                    }
+                }
+                None
+            }
+        }
+        _ => {
+            let n1 = needles[1];
+            let n2 = needles[2];
+            let n3 = needles[3];
+            if haystack.len() >= 8 {
+                let s0 = swar_splat(n0);
+                let s1 = swar_splat(n1);
+                let s2 = swar_splat(n2);
+                let s3 = swar_splat(n3);
+                let mut offset = 0usize;
+                for chunk in haystack.chunks_exact(8) {
+                    let word = u64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]);
+                    let m = swar_has_zero_byte(word ^ s0)
+                        | swar_has_zero_byte(word ^ s1)
+                        | swar_has_zero_byte(word ^ s2)
+                        | swar_has_zero_byte(word ^ s3);
+                    if m != 0 {
+                        return Some(offset + (m.trailing_zeros() >> 3) as usize);
+                    }
+                    offset += 8;
+                }
+                for (i, &b) in haystack[offset..].iter().enumerate() {
+                    if b == n0 || b == n1 || b == n2 || b == n3 {
+                        return Some(offset + i);
+                    }
+                }
+                None
+            } else {
+                for (i, &b) in haystack.iter().enumerate() {
+                    if b == n0 || b == n1 || b == n2 || b == n3 {
+                        return Some(i);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Compact byte-level Aho-Corasick state for `<= 4` stop strings (`<= 4,096` total bytes ->
+/// `<= 4,097` states, all fitting in `u16`).
+///
+/// Every state has degree `<= 4` (at most 4 stop strings), and almost all non-root states
+/// have degree `<= 1`, stored inline in `(first_byte, first_next)` with zero indirection.
+#[derive(Clone, Copy)]
+struct StringAcNode {
+    /// Target state for `first_byte`, or `0` when this node has no outgoing trie edges.
+    first_next: u16,
+    /// Aho-Corasick failure link (strictly shallower state; `0` for root and depth-1 states).
+    fail: u16,
+    /// Longest stop-string byte length matching at this state (`0` when no match ends here).
+    match_len: u16,
+    /// Longest proper non-empty UTF-8 char-boundary prefix length of any stop string
+    /// reachable along the failure chain from this state (`0` if none).
+    retain_len: u16,
+    /// Start index into `extra_edges` when `extra_len > 0`.
+    extra_start: u16,
+    /// Primary outgoing trie edge byte (valid iff `first_next != 0`).
+    first_byte: u8,
+    /// Additional outgoing trie edges beyond `first_byte` (`0..=3`).
+    extra_len: u8,
+    /// Lowest stop-string index (`0..4`) achieving `match_len` at this state.
+    match_idx: u8,
+}
+
+struct StringAc {
+    nodes: Vec<StringAcNode>,
+    extra_edges: Vec<(u8, u16)>,
+    /// Distinct first bytes of all stop strings (`0..=4`) for O(1) root lookup and SWAR skipping.
+    start_bytes: [u8; 4],
+    /// Root target states aligned with `start_bytes[..start_count]`.
+    start_next: [u16; 4],
+    start_count: u8,
+}
+
+impl StringAc {
+    fn build(strings: &[String]) -> Self {
+        const EDGE_NONE: u16 = u16::MAX;
+        let max_nodes = strings.iter().map(String::len).sum::<usize>() + 1;
+        // Flat singly-linked adjacency lists: zero per-node heap allocations even for 4 KiB stops.
+        let mut head_edge = Vec::with_capacity(max_nodes);
+        head_edge.push(EDGE_NONE);
+        let mut pool_byte: Vec<u8> = Vec::with_capacity(max_nodes);
+        let mut pool_dst: Vec<u16> = Vec::with_capacity(max_nodes);
+        let mut pool_next: Vec<u16> = Vec::with_capacity(max_nodes);
+
+        let mut match_len = Vec::with_capacity(max_nodes);
+        match_len.push(0u16);
+        let mut match_idx = Vec::with_capacity(max_nodes);
+        match_idx.push(0u8);
+        let mut is_proper_char_prefix = Vec::with_capacity(max_nodes);
+        is_proper_char_prefix.push(false);
+        let mut depth = Vec::with_capacity(max_nodes);
+        depth.push(0u16);
+
+        let find_raw = |state: usize,
+                        b: u8,
+                        head_edge: &[u16],
+                        pool_byte: &[u8],
+                        pool_dst: &[u16],
+                        pool_next: &[u16]|
+         -> Option<u16> {
+            let mut e = head_edge[state];
+            while e != EDGE_NONE {
+                let ei = e as usize;
+                if pool_byte[ei] == b {
+                    return Some(pool_dst[ei]);
+                }
+                e = pool_next[ei];
+            }
+            None
+        };
+
+        for (pat_idx, stop) in strings.iter().enumerate() {
+            let bytes = stop.as_bytes();
+            let mut state = 0usize;
+            for (i, &b) in bytes.iter().enumerate() {
+                let next = if let Some(dst) =
+                    find_raw(state, b, &head_edge, &pool_byte, &pool_dst, &pool_next)
+                {
+                    dst as usize
+                } else {
+                    let dst = head_edge.len();
+                    head_edge.push(EDGE_NONE);
+                    match_len.push(0);
+                    match_idx.push(0);
+                    is_proper_char_prefix.push(false);
+                    depth.push((i + 1) as u16);
+                    let edge_idx = pool_byte.len() as u16;
+                    pool_byte.push(b);
+                    pool_dst.push(dst as u16);
+                    pool_next.push(head_edge[state]);
+                    head_edge[state] = edge_idx;
+                    dst
+                };
+                state = next;
+                let prefix_len = i + 1;
+                if prefix_len < bytes.len() && stop.is_char_boundary(prefix_len) {
+                    is_proper_char_prefix[state] = true;
+                }
+            }
+            let len = bytes.len() as u16;
+            let idx = pat_idx as u8;
+            if len > match_len[state] || (len == match_len[state] && idx < match_idx[state]) {
+                match_len[state] = len;
+                match_idx[state] = idx;
+            }
+        }
+
+        let n = head_edge.len();
+        let mut fail = vec![0u16; n];
+        let mut retain_len = vec![0u16; n];
+        let mut queue = VecDeque::with_capacity(n);
+
+        let mut start_bytes = [0u8; 4];
+        let mut start_next = [0u16; 4];
+        let mut start_count = 0usize;
+        let mut e = head_edge[0];
+        while e != EDGE_NONE {
+            let ei = e as usize;
+            let b = pool_byte[ei];
+            let child = pool_dst[ei];
+            debug_assert!(start_count < 4);
+            start_bytes[start_count] = b;
+            start_next[start_count] = child;
+            start_count += 1;
+            let c = child as usize;
+            fail[c] = 0;
+            retain_len[c] = if is_proper_char_prefix[c] {
+                depth[c]
+            } else {
+                0
+            };
+            queue.push_back(c);
+            e = pool_next[ei];
+        }
+
+        while let Some(u) = queue.pop_front() {
+            let mut e = head_edge[u];
+            while e != EDGE_NONE {
+                let ei = e as usize;
+                let b = pool_byte[ei];
+                let v = pool_dst[ei] as usize;
+                let mut f = fail[u] as usize;
+                let next_f = loop {
+                    if let Some(dst) = find_raw(f, b, &head_edge, &pool_byte, &pool_dst, &pool_next)
+                    {
+                        break dst as usize;
+                    }
+                    if f == 0 {
+                        break 0;
+                    }
+                    f = fail[f] as usize;
+                };
+                fail[v] = next_f as u16;
+                if match_len[next_f] > match_len[v]
+                    || (match_len[next_f] != 0
+                        && match_len[next_f] == match_len[v]
+                        && match_idx[next_f] < match_idx[v])
+                {
+                    match_len[v] = match_len[next_f];
+                    match_idx[v] = match_idx[next_f];
+                }
+                retain_len[v] = if is_proper_char_prefix[v] {
+                    depth[v]
+                } else {
+                    retain_len[next_f]
+                };
+                queue.push_back(v);
+                e = pool_next[ei];
+            }
+        }
+
+        let mut extra_edges = Vec::new();
+        let mut nodes = Vec::with_capacity(n);
+        for u in 0..n {
+            let first_e = head_edge[u];
+            let (first_byte, first_next, extra_start, extra_len) = if first_e == EDGE_NONE {
+                (0u8, 0u16, 0u16, 0u8)
+            } else {
+                let fi = first_e as usize;
+                let fb = pool_byte[fi];
+                let fnx = pool_dst[fi];
+                let mut next_e = pool_next[fi];
+                if next_e == EDGE_NONE {
+                    (fb, fnx, 0u16, 0u8)
+                } else {
+                    let estart = extra_edges.len() as u16;
+                    let mut elen = 0u8;
+                    while next_e != EDGE_NONE {
+                        let ni = next_e as usize;
+                        extra_edges.push((pool_byte[ni], pool_dst[ni]));
+                        elen += 1;
+                        next_e = pool_next[ni];
+                    }
+                    (fb, fnx, estart, elen)
+                }
+            };
+            nodes.push(StringAcNode {
+                first_next,
+                fail: fail[u],
+                match_len: match_len[u],
+                retain_len: retain_len[u],
+                extra_start,
+                first_byte,
+                extra_len,
+                match_idx: match_idx[u],
+            });
+        }
+
+        Self {
+            nodes,
+            extra_edges,
+            start_bytes,
+            start_next,
+            start_count: start_count as u8,
+        }
+    }
+
+    #[inline]
+    fn root_step(&self, byte: u8) -> u16 {
+        let count = self.start_count as usize;
+        for i in 0..count {
+            if self.start_bytes[i] == byte {
+                return self.start_next[i];
+            }
+        }
+        0
+    }
+
+    #[inline]
+    fn step_non_root(&self, mut state: u16, byte: u8) -> u16 {
+        loop {
+            let node = &self.nodes[state as usize];
+            if node.first_next != 0 {
+                if node.first_byte == byte {
+                    return node.first_next;
+                }
+                let elen = node.extra_len as usize;
+                if elen != 0 {
+                    let estart = node.extra_start as usize;
+                    for &(eb, dst) in &self.extra_edges[estart..estart + elen] {
+                        if eb == byte {
+                            return dst;
+                        }
+                    }
+                }
+            }
+            state = node.fail;
+            if state == 0 {
+                return self.root_step(byte);
+            }
+        }
+    }
 }
 
 struct StringStops {
     strings: Vec<String>,
-    /// 256-bit bitmap of the first UTF-8 byte of each stop string.
-    first_bytes: [u64; 4],
-    /// 256-bit bitmap of every byte that terminates a proper non-empty char-boundary prefix
-    /// of any stop string.
-    prefix_last_bytes: [u64; 4],
-    /// Whether any stop string has a proper non-empty char-boundary prefix.
-    has_prefixes: bool,
+    ac: Option<StringAc>,
+    state: u16,
+    /// Exact number of trailing bytes currently withheld across `push_len` / `push` calls.
+    held_len: usize,
+    /// Text buffer populated only when `out.is_some()` (unit tests calling `push`/`finish`).
+    /// Production `TextStops` calls `push_len` (`out = None`) and performs zero `held` copies.
     held: String,
     matched: Option<String>,
 }
 impl StringStops {
     fn new(strings: Vec<String>) -> Result<Self> {
         validate_strings(&strings, false)?;
-        let mut first_bytes = [0u64; 4];
-        let mut prefix_last_bytes = [0u64; 4];
-        let mut has_prefixes = false;
-        for stop in &strings {
-            if let Some(&first) = stop.as_bytes().first() {
-                set_byte_bit(&mut first_bytes, first);
-            }
-            let bytes = stop.as_bytes();
-            for (len, _) in stop.char_indices().skip(1) {
-                set_byte_bit(&mut prefix_last_bytes, bytes[len - 1]);
-                has_prefixes = true;
-            }
-        }
+        let ac = if strings.is_empty() {
+            None
+        } else {
+            Some(StringAc::build(&strings))
+        };
         Ok(Self {
             strings,
-            first_bytes,
-            prefix_last_bytes,
-            has_prefixes,
+            ac,
+            state: 0,
+            held_len: 0,
             held: String::new(),
             matched: None,
         })
@@ -170,89 +754,74 @@ impl StringStops {
         if self.matched.is_some() {
             return (0, true);
         }
-        if self.strings.is_empty() {
+        let Some(ac) = self.ac.as_ref() else {
             if let Some(buf) = out {
                 buf.push_str(text);
             }
             return (text.len(), false);
-        }
-        // Fast path: when no prefix is buffered and `text` contains no stop start byte, neither
-        // a full stop nor a proper stop prefix can begin anywhere in `text`.
-        if self.held.is_empty()
-            && !text
-                .as_bytes()
-                .iter()
-                .any(|&b| has_byte_bit(&self.first_bytes, b))
-        {
-            if let Some(buf) = out {
-                buf.push_str(text);
-            }
-            return (text.len(), false);
-        }
-        self.held.push_str(text);
-        if let Some((_, at, matched)) = self
-            .strings
-            .iter()
-            .enumerate()
-            .filter_map(|(i, stop)| self.held.find(stop).map(|at| (at + stop.len(), at, i)))
-            .min()
-        {
-            if let Some(buf) = out {
-                buf.push_str(&self.held[..at]);
-            }
-            self.held.clear();
-            self.matched = Some(self.strings[matched].clone());
-            return (at, true);
-        }
-        let retain = if !self.has_prefixes
-            || !self
-                .held
-                .as_bytes()
-                .last()
-                .is_some_and(|&b| has_byte_bit(&self.prefix_last_bytes, b))
-        {
-            0
-        } else {
-            let held_len = self.held.len();
-            let last_byte = self.held.as_bytes()[held_len - 1];
-            let mut best = 0usize;
-            for stop in &self.strings {
-                let limit = held_len.min(stop.len().saturating_sub(1));
-                if limit <= best {
-                    continue;
-                }
-                let mut boundary = limit;
-                while boundary > best && !stop.is_char_boundary(boundary) {
-                    boundary -= 1;
-                }
-                if boundary <= best {
-                    continue;
-                }
-                let stop_bytes = stop.as_bytes();
-                if stop_bytes[boundary - 1] == last_byte && self.held.ends_with(&stop[..boundary]) {
-                    best = boundary;
-                    continue;
-                }
-                for (length, _) in stop[..boundary].char_indices().rev() {
-                    if length <= best {
-                        break;
-                    }
-                    if stop_bytes[length - 1] == last_byte && self.held.ends_with(&stop[..length]) {
-                        best = length;
-                        break;
-                    }
-                }
-            }
-            best
         };
-        let visible_len = self.held.len() - retain;
-        if let Some(buf) = out {
-            buf.push_str(&self.held[..visible_len]);
+        if text.is_empty() {
+            return (0, false);
         }
-        if retain == 0 {
-            self.held.clear();
-        } else {
-            self.held.drain(..visible_len);
+
+        let bytes = text.as_bytes();
+        let old_held_len = self.held_len;
+        let mut state = self.state;
+        let mut pos = 0usize;
+
+        while pos < bytes.len() {
+            if state == 0 {
+                let Some(rel) =
+                    find_first_start_byte(&bytes[pos..], ac.start_bytes, ac.start_count)
+                else {
+                    break;
+                };
+                pos += rel;
+                state = ac.root_step(bytes[pos]);
+            } else {
+                state = ac.step_non_root(state, bytes[pos]);
+            }
+            let node = &ac.nodes[state as usize];
+            if node.match_len != 0 {
+                let end = old_held_len + pos + 1;
+                let at = end - node.match_len as usize;
+                if let Some(buf) = out {
+                    if at <= old_held_len {
+                        buf.push_str(&self.held[..at]);
+                    } else {
+                        buf.push_str(&self.held);
+                        buf.push_str(&text[..at - old_held_len]);
+                    }
+                    self.held.clear();
+                }
+                self.state = 0;
+                self.held_len = 0;
+                self.matched = Some(self.strings[node.match_idx as usize].clone());
+                return (at, true);
+            }
+            pos += 1;
+        }
+
+        let retain = ac.nodes[state as usize].retain_len as usize;
+        let total_len = old_held_len + bytes.len();
+        let visible_len = total_len - retain;
+        self.state = if retain == 0 { 0 } else { state };
+        self.held_len = retain;
+
+        if let Some(buf) = out {
+            if visible_len <= old_held_len {
+                buf.push_str(&self.held[..visible_len]);
+                self.held.drain(..visible_len);
+                self.held.push_str(text);
+            } else {
+                let from_text = visible_len - old_held_len;
+                buf.push_str(&self.held);
+                buf.push_str(&text[..from_text]);
+                self.held.clear();
+                if retain != 0 {
+                    self.held.push_str(&text[from_text..]);
+                }
+            }
         }
         (visible_len, false)
     }
@@ -264,7 +833,9 @@ impl StringStops {
 
     #[inline]
     fn finish_len(&mut self) -> usize {
-        let len = self.held.len();
+        let len = self.held_len;
+        self.held_len = 0;
+        self.state = 0;
         self.held.clear();
         len
     }
@@ -278,6 +849,8 @@ impl StringStops {
 
     #[cfg(test)]
     fn finish(&mut self) -> String {
+        self.held_len = 0;
+        self.state = 0;
         std::mem::take(&mut self.held)
     }
 }
@@ -392,7 +965,7 @@ impl<'a> TextStops<'a> {
         if !matched
             && self.spans.is_empty()
             && self.visible_bytes == 0
-            && self.stops.held.is_empty()
+            && self.stops.held_len == 0
             && visible_len == text.len()
         {
             if text.is_empty() {
@@ -935,6 +1508,8 @@ pub(super) mod string_tests {
                     "accept_text output mismatch case={case_idx} step={step_idx}"
                 );
                 assert_eq!(fast.visible_bytes, slow.visible_bytes);
+                assert_eq!(fast.stops.held_len, slow.stops.held_len);
+                assert_eq!(fast.stops.state, slow.stops.state);
                 assert_eq!(fast.stops.held, slow.stops.held);
                 assert_eq!(fast.stops.matched, slow.stops.matched);
                 assert_eq!(fast.spans.len(), slow.spans.len());
@@ -1024,6 +1599,639 @@ pub(super) mod string_tests {
 
         eprintln!(
             "BENCH stops: token_empty={ts_empty_ns:.1} ns/tok | token_single4={ts_single_ns:.1} ns/tok | token_multi4={ts_multi_ns:.1} ns/tok | text_agent4={text_stops_ns:.1} ns/tok (pieces={total_pieces}) | text_long4x1k={long_stops_ns:.1} ns/tok"
+        );
+    }
+
+    #[test]
+    fn swar_find_first_start_byte_matches_scalar_across_lengths_and_needle_counts() {
+        let mut seed = 0x5A17_BEEF_1234_9876u64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        for count in 0..=4u8 {
+            for len in 0..=64usize {
+                for trial in 0..8 {
+                    let mut needles = [0u8; 4];
+                    for slot in 0..count as usize {
+                        needles[slot] = (next_u64() & 0xFF) as u8;
+                    }
+                    let mut buf = vec![0u8; len];
+                    for b in &mut buf {
+                        let mut v = (next_u64() & 0xFF) as u8;
+                        if trial < 4 {
+                            // Bias toward no-hit or single-hit at specific positions.
+                            while needles[..count as usize].contains(&v) {
+                                v = v.wrapping_add(1);
+                            }
+                        }
+                        *b = v;
+                    }
+                    if count > 0 && len > 0 && trial < 4 {
+                        let pos = match trial {
+                            0 => 0,
+                            1 => len - 1,
+                            2 => len / 2,
+                            _ => (next_u64() as usize) % len,
+                        };
+                        let which = (next_u64() as usize) % (count as usize);
+                        buf[pos] = needles[which];
+                    }
+                    let expected = buf
+                        .iter()
+                        .position(|b| needles[..count as usize].contains(b));
+                    let got = find_first_start_byte(&buf, needles, count);
+                    assert_eq!(
+                        got, expected,
+                        "SWAR mismatch count={count} len={len} trial={trial}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn string_stops_and_token_stops_randomized_differential_parity_matches_legacy_oracle() {
+        struct LegacyStringStops {
+            strings: Vec<String>,
+            held: String,
+            matched: Option<String>,
+        }
+        impl LegacyStringStops {
+            fn new(strings: Vec<String>) -> Self {
+                Self {
+                    strings,
+                    held: String::new(),
+                    matched: None,
+                }
+            }
+            fn push(&mut self, text: &str) -> (String, bool) {
+                if self.matched.is_some() {
+                    return (String::new(), true);
+                }
+                if self.strings.is_empty() {
+                    return (text.to_owned(), false);
+                }
+                self.held.push_str(text);
+                if let Some((_, at, idx)) = self
+                    .strings
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| self.held.find(s).map(|at| (at + s.len(), at, i)))
+                    .min()
+                {
+                    let vis = self.held[..at].to_owned();
+                    self.held.clear();
+                    self.matched = Some(self.strings[idx].clone());
+                    return (vis, true);
+                }
+                let retain = self
+                    .strings
+                    .iter()
+                    .flat_map(|s| {
+                        s.char_indices()
+                            .skip(1)
+                            .map(|(l, _)| l)
+                            .filter(|l| self.held.ends_with(&s[..*l]))
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let visible_len = self.held.len() - retain;
+                let vis = self.held.drain(..visible_len).collect();
+                (vis, false)
+            }
+            fn finish(&mut self) -> String {
+                std::mem::take(&mut self.held)
+            }
+        }
+
+        let mut seed = 0xCAFE_BABE_DEAD_1234u64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        // 1. StringStops randomized parity across tight overlapping ASCII, UTF-8 (including
+        // shared leading bytes é/è/ê and 3/4-byte chars), duplicates, and empty chunks.
+        let alphabets: &[&[char]] = &[
+            &['a', 'b', 'c'],
+            &['a', 'b', '\n', '`', '<'],
+            &['a', 'é', 'è', 'ê', '世', '界', '🦀', '\n'],
+        ];
+        for trial in 0..600usize {
+            let alpha = alphabets[trial % alphabets.len()];
+            let n_stops = (next_u64() as usize) % 5; // 0..=4
+            let mut stops: Vec<String> = Vec::with_capacity(n_stops);
+            for s_idx in 0..n_stops {
+                if s_idx > 0 && (next_u64() & 7) == 0 {
+                    // Duplicate or prefix/extension of an existing stop.
+                    let base = stops[0].clone();
+                    if (next_u64() & 1) == 0 {
+                        stops.push(base);
+                    } else {
+                        let extra = alpha[(next_u64() as usize) % alpha.len()];
+                        stops.push(format!("{base}{extra}"));
+                    }
+                    continue;
+                }
+                let stop_chars = 1 + ((next_u64() as usize) % 7);
+                let mut s = String::new();
+                for _ in 0..stop_chars {
+                    s.push(alpha[(next_u64() as usize) % alpha.len()]);
+                }
+                stops.push(s);
+            }
+
+            let mut legacy = LegacyStringStops::new(stops.clone());
+            let mut fast_push = StringStops::new(stops.clone()).unwrap();
+            let mut fast_len = StringStops::new(stops.clone()).unwrap();
+
+            let chunks = 1 + ((next_u64() as usize) % 24);
+            let mut stream = String::new();
+            let mut len_visible_total = 0usize;
+            for _ in 0..chunks {
+                let c_len = (next_u64() as usize) % 12; // includes empty "" chunks
+                let mut chunk = String::new();
+                for _ in 0..c_len {
+                    chunk.push(alpha[(next_u64() as usize) % alpha.len()]);
+                }
+                let (ref_vis, ref_hit) = legacy.push(&chunk);
+                let (got_vis, got_hit) = fast_push.push(&chunk);
+                let (got_len, got_len_hit) = fast_len.push_len(&chunk);
+                if !ref_hit || !stream.is_empty() || !chunk.is_empty() {
+                    stream.push_str(&chunk);
+                }
+                assert_eq!(
+                    got_vis, ref_vis,
+                    "push visible mismatch trial={trial} stops={stops:?}"
+                );
+                assert_eq!(
+                    got_hit, ref_hit,
+                    "push hit mismatch trial={trial} stops={stops:?}"
+                );
+                assert_eq!(
+                    fast_push.matched, legacy.matched,
+                    "push matched mismatch trial={trial} stops={stops:?}"
+                );
+                assert_eq!(
+                    (got_len, got_len_hit),
+                    (ref_vis.len(), ref_hit),
+                    "push_len mismatch trial={trial} stops={stops:?}"
+                );
+                assert_eq!(
+                    fast_len.matched, legacy.matched,
+                    "push_len matched mismatch trial={trial} stops={stops:?}"
+                );
+                assert_eq!(
+                    fast_len.held_len,
+                    legacy.held.len(),
+                    "held_len mismatch trial={trial}"
+                );
+                assert!(
+                    fast_len.held.is_empty(),
+                    "push_len must never allocate/populate StringStops.held"
+                );
+                len_visible_total += got_len;
+            }
+            let ref_fin = legacy.finish();
+            let got_fin = fast_push.finish();
+            let got_fin_len = fast_len.finish_len();
+            assert_eq!(
+                got_fin, ref_fin,
+                "finish mismatch trial={trial} stops={stops:?}"
+            );
+            assert_eq!(
+                got_fin_len,
+                ref_fin.len(),
+                "finish_len mismatch trial={trial}"
+            );
+            let _ = len_visible_total;
+        }
+
+        // Max-size 4096-byte stop boundary check.
+        let max_stops = vec![
+            format!("{}A", "x".repeat(1023)),
+            format!("{}B", "x".repeat(1023)),
+            format!("{}C", "y".repeat(1023)),
+            format!("{}D", "z".repeat(1023)),
+        ];
+        let mut s_max = StringStops::new(max_stops.clone()).unwrap();
+        let mut leg_max = LegacyStringStops::new(max_stops);
+        let chunk_x = "x".repeat(512);
+        for piece in [&chunk_x[..], &chunk_x[..], "Btail", "after"] {
+            assert_eq!(s_max.push(piece), leg_max.push(piece));
+            assert_eq!(s_max.matched, leg_max.matched);
+        }
+
+        // 2. TokenStops randomized differential parity across 400 cases.
+        for trial in 0..400usize {
+            let n_seqs = (next_u64() as usize) % 10;
+            let mut seqs = Vec::with_capacity(n_seqs);
+            for _ in 0..n_seqs {
+                let slen = 1 + ((next_u64() as usize) % 6);
+                let mut seq = Vec::with_capacity(slen);
+                for _ in 0..slen {
+                    seq.push((next_u64() % 5) as u32);
+                }
+                seqs.push(seq);
+            }
+            let mut fast = TokenStops::new(seqs.clone(), 100).unwrap();
+            let mut ref_held = Vec::new();
+            let steps = 20 + ((next_u64() as usize) % 40);
+            for step in 0..steps {
+                let tok = (next_u64() % 6) as u32;
+                let (got_vis, got_hit) = fast.push(tok);
+
+                let (ref_vis, ref_hit) = if seqs.is_empty() {
+                    (vec![tok], false)
+                } else {
+                    ref_held.push(tok);
+                    if let Some(len) = seqs
+                        .iter()
+                        .filter(|s| ref_held.ends_with(s))
+                        .map(Vec::len)
+                        .max()
+                    {
+                        let vis: Vec<u32> = ref_held.drain(..ref_held.len() - len).collect();
+                        ref_held.clear();
+                        (vis, true)
+                    } else {
+                        let retain = seqs
+                            .iter()
+                            .filter(|s| s.len() > 1)
+                            .flat_map(|s| {
+                                (1..s.len().min(ref_held.len() + 1))
+                                    .rev()
+                                    .filter(|l| ref_held.ends_with(&s[..*l]))
+                                    .take(1)
+                            })
+                            .max()
+                            .unwrap_or(0);
+                        let vis: Vec<u32> = if retain == 0 {
+                            ref_held.drain(..).collect()
+                        } else {
+                            ref_held.drain(..ref_held.len() - retain).collect()
+                        };
+                        (vis, false)
+                    }
+                };
+                assert_eq!(
+                    (got_vis, got_hit),
+                    (ref_vis, ref_hit),
+                    "TokenStops mismatch trial={trial} step={step} seqs={seqs:?}"
+                );
+            }
+            assert_eq!(
+                fast.finish(),
+                ref_held,
+                "TokenStops finish mismatch trial={trial}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release A/B benchmark (--release -- --ignored --nocapture --test-threads=1)"]
+    fn bench_string_stops_and_token_stops_direct_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Verbatim pre-PR StringStops (bitmap + held.push_str + find + char_indices().rev())
+        // and pre-PR TokenStops (linear ends_with suffix scan) for isolated matcher A/B.
+        #[inline]
+        fn set_bit(mask: &mut [u64; 4], b: u8) {
+            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+        #[inline]
+        fn has_bit(mask: &[u64; 4], b: u8) -> bool {
+            (mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+        }
+        struct LegacyStringStops {
+            strings: Vec<String>,
+            first_bytes: [u64; 4],
+            prefix_last_bytes: [u64; 4],
+            has_prefixes: bool,
+            held: String,
+            matched: Option<String>,
+        }
+        impl LegacyStringStops {
+            fn new(strings: Vec<String>) -> Self {
+                let mut first_bytes = [0u64; 4];
+                let mut prefix_last_bytes = [0u64; 4];
+                let mut has_prefixes = false;
+                for stop in &strings {
+                    if let Some(&first) = stop.as_bytes().first() {
+                        set_bit(&mut first_bytes, first);
+                    }
+                    let bytes = stop.as_bytes();
+                    for (len, _) in stop.char_indices().skip(1) {
+                        set_bit(&mut prefix_last_bytes, bytes[len - 1]);
+                        has_prefixes = true;
+                    }
+                }
+                Self {
+                    strings,
+                    first_bytes,
+                    prefix_last_bytes,
+                    has_prefixes,
+                    held: String::new(),
+                    matched: None,
+                }
+            }
+            fn push_len(&mut self, text: &str) -> (usize, bool) {
+                if self.matched.is_some() {
+                    return (0, true);
+                }
+                if self.strings.is_empty() {
+                    return (text.len(), false);
+                }
+                if self.held.is_empty()
+                    && !text
+                        .as_bytes()
+                        .iter()
+                        .any(|&b| has_bit(&self.first_bytes, b))
+                {
+                    return (text.len(), false);
+                }
+                self.held.push_str(text);
+                if let Some((_, at, matched)) = self
+                    .strings
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, stop)| self.held.find(stop).map(|at| (at + stop.len(), at, i)))
+                    .min()
+                {
+                    self.held.clear();
+                    self.matched = Some(self.strings[matched].clone());
+                    return (at, true);
+                }
+                let retain = if !self.has_prefixes
+                    || !self
+                        .held
+                        .as_bytes()
+                        .last()
+                        .is_some_and(|&b| has_bit(&self.prefix_last_bytes, b))
+                {
+                    0
+                } else {
+                    let held_len = self.held.len();
+                    let last_byte = self.held.as_bytes()[held_len - 1];
+                    let mut best = 0usize;
+                    for stop in &self.strings {
+                        let limit = held_len.min(stop.len().saturating_sub(1));
+                        if limit <= best {
+                            continue;
+                        }
+                        let mut boundary = limit;
+                        while boundary > best && !stop.is_char_boundary(boundary) {
+                            boundary -= 1;
+                        }
+                        if boundary <= best {
+                            continue;
+                        }
+                        let stop_bytes = stop.as_bytes();
+                        if stop_bytes[boundary - 1] == last_byte
+                            && self.held.ends_with(&stop[..boundary])
+                        {
+                            best = boundary;
+                            continue;
+                        }
+                        for (length, _) in stop[..boundary].char_indices().rev() {
+                            if length <= best {
+                                break;
+                            }
+                            if stop_bytes[length - 1] == last_byte
+                                && self.held.ends_with(&stop[..length])
+                            {
+                                best = length;
+                                break;
+                            }
+                        }
+                    }
+                    best
+                };
+                let visible_len = self.held.len() - retain;
+                if retain == 0 {
+                    self.held.clear();
+                } else {
+                    self.held.drain(..visible_len);
+                }
+                (visible_len, false)
+            }
+        }
+
+        struct LegacyTokenStops {
+            sequences: Vec<Vec<u32>>,
+            single_tokens: Vec<u32>,
+            multi_starts: Vec<u32>,
+            held: Vec<u32>,
+        }
+        impl LegacyTokenStops {
+            fn new(sequences: Vec<Vec<u32>>) -> Self {
+                let mut single_tokens = Vec::new();
+                let mut multi_starts = Vec::new();
+                for s in &sequences {
+                    if s.len() == 1 {
+                        if !single_tokens.contains(&s[0]) {
+                            single_tokens.push(s[0]);
+                        }
+                    } else if !multi_starts.contains(&s[0]) {
+                        multi_starts.push(s[0]);
+                    }
+                }
+                Self {
+                    sequences,
+                    single_tokens,
+                    multi_starts,
+                    held: Vec::with_capacity(64),
+                }
+            }
+            fn push(&mut self, token: u32) -> (Vec<u32>, bool) {
+                if self.held.is_empty() {
+                    if self.single_tokens.contains(&token) {
+                        return (Vec::new(), true);
+                    }
+                    if !self.multi_starts.contains(&token) {
+                        return (vec![token], false);
+                    }
+                }
+                self.held.push(token);
+                if let Some(length) = self
+                    .sequences
+                    .iter()
+                    .filter(|sequence| self.held.ends_with(sequence))
+                    .map(Vec::len)
+                    .max()
+                {
+                    let visible = self.held.drain(..self.held.len() - length).collect();
+                    self.held.clear();
+                    return (visible, true);
+                }
+                let retain = self
+                    .sequences
+                    .iter()
+                    .filter(|sequence| sequence.len() > 1)
+                    .flat_map(|sequence| {
+                        (1..sequence.len().min(self.held.len() + 1))
+                            .rev()
+                            .filter(|length| self.held.ends_with(&sequence[..*length]))
+                            .take(1)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if retain == 0 {
+                    return (self.held.drain(..).collect(), false);
+                }
+                (self.held.drain(..self.held.len() - retain).collect(), false)
+            }
+        }
+
+        let agent_stops = vec![
+            "\nObservation:".to_owned(),
+            "\nUser:".to_owned(),
+            "```".to_owned(),
+            "<|endoftext|>".to_owned(),
+        ];
+        let pieces = [
+            "fn ",
+            "solve",
+            "(input: ",
+            "&str",
+            ") -> ",
+            "String",
+            " {\n",
+            "    let ",
+            "out = ",
+            "input",
+            ".trim()",
+            ".to_owned();\n",
+            "    out\n",
+            "}\n",
+            "The ",
+            "patch ",
+            "passes ",
+            "every ",
+            "check. ",
+            "``",
+            "x ",
+            "<div",
+            "> ",
+            "\nNote: ",
+            "done ",
+        ];
+        let n = 200_000usize;
+        let mut leg = LegacyStringStops::new(agent_stops.clone());
+        let mut opt = StringStops::new(agent_stops).unwrap();
+        let mut leg_sum = 0usize;
+        let t0 = Instant::now();
+        for i in 0..n {
+            let (vis, m) = leg.push_len(pieces[i % pieces.len()]);
+            assert!(!m);
+            leg_sum += vis;
+        }
+        let leg_agent_ns = t0.elapsed().as_nanos() as f64 / n as f64;
+        let mut opt_sum = 0usize;
+        let t1 = Instant::now();
+        for i in 0..n {
+            let (vis, m) = opt.push_len(pieces[i % pieces.len()]);
+            assert!(!m);
+            opt_sum += vis;
+        }
+        let opt_agent_ns = t1.elapsed().as_nanos() as f64 / n as f64;
+        assert_eq!(leg_sum, opt_sum);
+
+        // 64-byte clean prose chunks (pure SWAR vs byte-by-byte bitset).
+        let clean64 = "The scheduler prioritizes completing terminal prefill chunks cleanly. ";
+        let clean_stops = vec![
+            "\nObservation:".to_owned(),
+            "\nUser:".to_owned(),
+            "```".to_owned(),
+            "<|endoftext|>".to_owned(),
+        ];
+        let mut leg_c = LegacyStringStops::new(clean_stops.clone());
+        let mut opt_c = StringStops::new(clean_stops).unwrap();
+        let mut leg_csum = 0usize;
+        let t2 = Instant::now();
+        for _ in 0..n {
+            leg_csum += leg_c.push_len(clean64).0;
+        }
+        let leg_clean_ns = t2.elapsed().as_nanos() as f64 / n as f64;
+        let mut opt_csum = 0usize;
+        let t3 = Instant::now();
+        for _ in 0..n {
+            opt_csum += opt_c.push_len(clean64).0;
+        }
+        let opt_clean_ns = t3.elapsed().as_nanos() as f64 / n as f64;
+        assert_eq!(leg_csum, opt_csum);
+
+        // 4 x 1,000-byte stops with frequent start-byte triggers.
+        let long_stops = vec![
+            format!("\n{}", "a".repeat(999)),
+            format!("`{}", "b".repeat(999)),
+            format!("<{}", "c".repeat(999)),
+            format!("|{}", "d".repeat(999)),
+        ];
+        let mut leg_l = LegacyStringStops::new(long_stops.clone());
+        let mut opt_l = StringStops::new(long_stops).unwrap();
+        let n_long = 50_000usize;
+        let mut leg_lsum = 0usize;
+        let t4 = Instant::now();
+        for i in 0..n_long {
+            leg_lsum += leg_l.push_len(pieces[i % pieces.len()]).0;
+        }
+        let leg_long_ns = t4.elapsed().as_nanos() as f64 / n_long as f64;
+        let mut opt_lsum = 0usize;
+        let t5 = Instant::now();
+        for i in 0..n_long {
+            opt_lsum += opt_l.push_len(pieces[i % pieces.len()]).0;
+        }
+        let opt_long_ns = t5.elapsed().as_nanos() as f64 / n_long as f64;
+        assert_eq!(leg_lsum, opt_lsum);
+
+        // TokenStops: 16 overlapping 16-token sequences with frequent partial prefix matches.
+        let seqs: Vec<Vec<u32>> = (0..16u32)
+            .map(|s| {
+                let mut v = vec![
+                    10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+                ];
+                v.push(200 + s);
+                v
+            })
+            .collect();
+        let tok_stream = [10u32, 20, 30, 40, 50, 60, 70, 80, 999];
+        let mut leg_t = LegacyTokenStops::new(seqs.clone());
+        let mut opt_t = TokenStops::new(seqs, 129_280).unwrap();
+        let n_tok = 90_000usize;
+        let mut leg_tsum = 0usize;
+        let t6 = Instant::now();
+        for i in 0..n_tok {
+            let (vis, m) = leg_t.push(tok_stream[i % tok_stream.len()]);
+            assert!(!m);
+            leg_tsum += vis.len();
+        }
+        let leg_tok_ns = t6.elapsed().as_nanos() as f64 / n_tok as f64;
+        let mut opt_tsum = 0usize;
+        let t7 = Instant::now();
+        for i in 0..n_tok {
+            let (vis, m) = opt_t.push(tok_stream[i % tok_stream.len()]);
+            assert!(!m);
+            opt_tsum += vis.len();
+        }
+        let opt_tok_ns = t7.elapsed().as_nanos() as f64 / n_tok as f64;
+        assert_eq!(leg_tsum, opt_tsum);
+
+        black_box((
+            leg_sum, opt_sum, leg_csum, opt_csum, leg_lsum, opt_lsum, leg_tsum, opt_tsum,
+        ));
+        eprintln!(
+            "BENCH stops_direct: agent4_push_len={leg_agent_ns:.1}->{opt_agent_ns:.1} ns ({:.2}x) | clean64_swar={leg_clean_ns:.1}->{opt_clean_ns:.1} ns ({:.2}x) | long4x1k_push_len={leg_long_ns:.1}->{opt_long_ns:.1} ns ({:.2}x) | token_multi16_prefix={leg_tok_ns:.1}->{opt_tok_ns:.1} ns ({:.2}x)",
+            leg_agent_ns / opt_agent_ns,
+            leg_clean_ns / opt_clean_ns,
+            leg_long_ns / opt_long_ns,
+            leg_tok_ns / opt_tok_ns,
         );
     }
 }
