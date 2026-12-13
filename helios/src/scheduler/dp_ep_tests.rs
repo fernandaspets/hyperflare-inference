@@ -2754,3 +2754,211 @@ fn packed_prefill_completion_priority_uses_remaining_packed_budget() {
         no_longer_completes.slot
     );
 }
+
+#[test]
+fn packed_prefill_in_progress_lanes_enforce_remaining_budget_completion_and_clamped_work_order() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let make_graph = |kind: GraphKind, batch: usize, width: usize, packed: usize| GraphDescriptor {
+        name: format!("{kind:?}-{batch}x{width}-p{packed}"),
+        kind,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: batch,
+        token_capacity: width,
+        prefill_capacity: 0,
+        packed_token_capacity: packed,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: (width.max(1) as u64) * 1_000,
+        input_bindings: Vec::new(),
+        tuned_bindings: Vec::new(),
+    };
+
+    let build_sched = || {
+        let mut sched = scheduler(4, 512, 64);
+        sched.limits.prefill_chunk_size = 4096;
+        sched.limits.max_sequence_tokens = 16_384;
+        sched.policy.checkpoint_extra_work_fraction = 1.0;
+        sched.prefill_graphs(&[256, 512, 4096]).unwrap();
+        sched
+            .packed_prefill_graphs(&[
+                (GraphKind::Prefill, 4, 256, 1024),
+                (GraphKind::Prefill, 3, 512, 1024),
+            ])
+            .unwrap();
+        let mut graphs = tests::duration_graphs(4);
+        for g in [
+            make_graph(GraphKind::Prefill, 1, 256, 0),
+            make_graph(GraphKind::Prefill, 1, 512, 0),
+            make_graph(GraphKind::Prefill, 1, 4096, 0),
+            make_graph(GraphKind::Prefill, 4, 256, 1024),
+            make_graph(GraphKind::Prefill, 3, 512, 1024),
+        ] {
+            graphs.retain(|x| {
+                !(x.kind == g.kind
+                    && x.batch_capacity == g.batch_capacity
+                    && x.token_capacity == g.token_capacity
+                    && x.packed_token_capacity == g.packed_token_capacity
+                    && x.prefill_capacity == g.prefill_capacity
+                    && x.draft_tokens == g.draft_tokens)
+            });
+            graphs.push(g);
+        }
+        sched.measured_graph_durations(&graphs).unwrap();
+        sched
+    };
+
+    let admit_prompt =
+        |sched: &mut RequestScheduler, len: usize, base: u32, cut_at: Option<usize>| {
+            let mut s = spec(len, 4);
+            s.prompt = (0..len as u32).map(|t| base + t).collect();
+            if let Some(pos) = cut_at {
+                s.message_boundaries = vec![pos];
+            }
+            sched.admit(s).unwrap()
+        };
+
+    // Helper: initialize all 4 admitted lanes and advance each by one 256-token prefill chunk
+    // so every lane is already started (`in_progress == true`, `consumed_tokens == 256 > 0`),
+    // then drain any rank-local checkpoint snapshots.
+    let advance_all_to_in_progress = |sched: &mut RequestScheduler, handles: [RequestHandle; 4]| {
+        let mut fence = 1u64;
+        let init = sched.plan_rank_local().unwrap();
+        sched.commit(&init, Fence(fence)).unwrap();
+        let recs = state_records(sched, &init, fence);
+        sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+        fence += 1;
+
+        let chunk = sched
+            .plan_packed_prefill_for_proposal(GraphKind::Prefill, 4, 256, 1024)
+            .expect("expected 4-lane 256-token chunk plan")
+            .into_scheduled_plan(sched);
+        assert_eq!(chunk.lanes.len(), 4);
+        sched.commit(&chunk, Fence(fence)).unwrap();
+        let mut chunk_recs = vec![CompletionRecord::default(); 4];
+        for lane in &chunk.lanes {
+            assert_eq!(lane.tokens, 256);
+            let slot = lane.request.slot as usize;
+            chunk_recs[slot] = records(lane.request, fence, 256, 0, -1, 1)[slot].clone();
+        }
+        sched
+            .complete(Fence(fence), &chunk_recs, Default::default())
+            .unwrap();
+        fence += 1;
+
+        while let Some(local) = sched.plan_rank_local() {
+            sched.commit(&local, Fence(fence)).unwrap();
+            let recs = state_records(sched, &local, fence);
+            sched.complete(Fence(fence), &recs, Default::default()).unwrap();
+            fence += 1;
+        }
+        for h in handles {
+            let live = sched.request(h).unwrap();
+            assert_eq!(live.consumed_tokens, 256);
+            assert_eq!(live.prefix_tokens, 0);
+        }
+    };
+
+    // Scenario A (pins step 1a `comp && work <= remaining` on already-started lanes):
+    // All 4 lanes have already consumed 256 tokens (`in_progress == true`).
+    // After admitting `first_complete` (300 rem) and `second_complete` (400 rem), only
+    // `remaining = 324 < lane_limit (512)` remains in `packed_token_capacity = 1024`:
+    // - `no_longer_completes` (500 rem, no cut) had `comp=true` at `lane_limit=512` but
+    //   `work=500 > remaining=324`, so step 1a must NOT admit it.
+    // - `shorter_cut` (400 rem, cut at 512 -> 256 work) has `work.min(324) = 256 < 324`,
+    //   so step 1b must select `shorter_cut` ahead of `no_longer_completes`.
+    {
+        let mut sched = build_sched();
+        let first_complete = admit_prompt(&mut sched, 256 + 300, 100_000, None);
+        let second_complete = admit_prompt(&mut sched, 256 + 400, 200_000, None);
+        let no_longer_completes = admit_prompt(&mut sched, 256 + 500, 300_000, None);
+        let shorter_cut = admit_prompt(&mut sched, 256 + 400, 400_000, Some(256 + 256));
+        advance_all_to_in_progress(
+            &mut sched,
+            [
+                first_complete,
+                second_complete,
+                no_longer_completes,
+                shorter_cut,
+            ],
+        );
+        assert_eq!(
+            sched.checkpoint_cut(sched.request(shorter_cut).unwrap()),
+            Some(512),
+            "test setup must anchor a checkpoint cut at token 512 (256 remaining work)"
+        );
+
+        let plan = sched
+            .plan_packed_prefill_for_proposal(GraphKind::Prefill, 3, 512, 1024)
+            .expect("expected 3-lane packed prefill plan for in-progress lanes");
+        let slots: Vec<(u32, usize)> = plan
+            .lanes()
+            .iter()
+            .map(|l| (l.request.slot, l.tokens))
+            .collect();
+        assert_eq!(
+            slots,
+            vec![
+                (first_complete.slot, 300),
+                (second_complete.slot, 400),
+                (shorter_cut.slot, 256),
+            ],
+            "step 1a/1b must demote in-progress no_longer_completes (slot={}, work=500>324) behind shorter_cut (256<=324)",
+            no_longer_completes.slot
+        );
+    }
+
+    // Scenario B (pins step 1b `work.min(remaining)` clamping vs raw `work` on already-started lanes):
+    // After `first_complete` (300 rem) and `second_complete` (400 rem), `remaining = 324`.
+    // Both remaining in-progress lanes are non-completing (`comp == false`) and exceed `remaining = 324`:
+    // - `earlier_long_cut` (1100 rem, cut at 256+384 -> `work=384`, earlier admission order)
+    // - `later_short_rem` (700 rem, cut at 256+448 -> `work=448`, later admission order)
+    // Raw `work` (`384 < 448`) would pick `earlier_long_cut`, but clamped `work.min(324) == 324`
+    // ties both lanes and breaks by shorter `remaining_prompt` (`700 < 1100`), picking `later_short_rem`.
+    {
+        let mut sched = build_sched();
+        let first_complete = admit_prompt(&mut sched, 256 + 300, 500_000, None);
+        let second_complete = admit_prompt(&mut sched, 256 + 400, 600_000, None);
+        let earlier_long_cut = admit_prompt(&mut sched, 256 + 1100, 700_000, Some(256 + 384));
+        let later_short_rem = admit_prompt(&mut sched, 256 + 700, 800_000, Some(256 + 448));
+        advance_all_to_in_progress(
+            &mut sched,
+            [
+                first_complete,
+                second_complete,
+                earlier_long_cut,
+                later_short_rem,
+            ],
+        );
+        assert_eq!(
+            sched.checkpoint_cut(sched.request(earlier_long_cut).unwrap()),
+            Some(256 + 384),
+            "test setup must anchor a checkpoint cut at token 640 (384 remaining work)"
+        );
+        assert_eq!(
+            sched.checkpoint_cut(sched.request(later_short_rem).unwrap()),
+            Some(256 + 448),
+            "test setup must anchor a checkpoint cut at token 704 (448 remaining work)"
+        );
+
+        let plan = sched
+            .plan_packed_prefill_for_proposal(GraphKind::Prefill, 3, 512, 1024)
+            .expect("expected 3-lane packed prefill plan for clamped in-progress tie-break");
+        let slots: Vec<(u32, usize)> = plan
+            .lanes()
+            .iter()
+            .map(|l| (l.request.slot, l.tokens))
+            .collect();
+        assert_eq!(
+            slots,
+            vec![
+                (first_complete.slot, 300),
+                (second_complete.slot, 400),
+                (later_short_rem.slot, 324),
+            ],
+            "step 1b must rank clamped non-completing in-progress lanes by (work.min(324), rem_p), selecting later_short_rem (700<1100) over earlier_long_cut (slot={}, work=384)",
+            earlier_long_cut.slot
+        );
+    }
+}
