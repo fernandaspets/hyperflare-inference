@@ -13,7 +13,7 @@
 //! scheduler slots or KV pages and without head-of-line blocking unrelated prompts.
 
 use super::{Active, Prompt};
-use crate::scheduler::{RequestHandle, RequestPhase, RequestScheduler};
+use crate::scheduler::{LiveRequest, RequestHandle, RequestPhase, RequestScheduler};
 
 /// Minimum uncached prefix tokens saved to justify waiting for an active prefilling leader.
 /// Scales with page size (at least 4 KV pages, floored at 256 tokens) so tiny prompts never stall.
@@ -37,19 +37,8 @@ fn scheduler_can_publish_checkpoint(scheduler: &RequestScheduler) -> bool {
             .is_some()
 }
 
-/// Returns `true` while `leader` is still actively prefilling toward `target_tokens` or running
-/// its `Snapshot` capture at `target_tokens`. Returns `false` the instant the checkpoint is
-/// published (leaving `Snapshot` at `consumed_tokens >= target_tokens`), a prefill chunk is
-/// scheduled past `target_tokens` without cutting there, or the leader exits prefill / cancels /
-/// completes.
-pub(super) fn leader_pending(
-    scheduler: &RequestScheduler,
-    leader: RequestHandle,
-    target_tokens: usize,
-) -> bool {
-    let Ok(live) = scheduler.request(leader) else {
-        return false;
-    };
+#[inline]
+fn live_pending_at(live: &LiveRequest, target_tokens: usize) -> bool {
     let target = target_tokens as u64;
     match live.phase {
         RequestPhase::Initialize | RequestPhase::Restore => live.consumed_tokens < target,
@@ -61,16 +50,49 @@ pub(super) fn leader_pending(
     }
 }
 
+/// Returns `true` while `leader` is still actively prefilling toward `target_tokens` or running
+/// its `Snapshot` capture at `target_tokens`. Returns `false` the instant the checkpoint is
+/// published (leaving `Snapshot` at `consumed_tokens >= target_tokens`), a prefill chunk is
+/// scheduled past `target_tokens` without cutting there, or the leader exits prefill / cancels /
+/// completes.
+pub(super) fn leader_pending(
+    scheduler: &RequestScheduler,
+    leader: RequestHandle,
+    target_tokens: usize,
+) -> bool {
+    scheduler
+        .request(leader)
+        .is_ok_and(|live| live_pending_at(live, target_tokens))
+}
+
+/// Compares two equal-length token slices, returning `None` when identical or
+/// `Some(offset)` for the earliest index where `a[offset] != b[offset]`.
+///
+/// Scanning in 256-token (1 KiB) blocks preserves vectorized slice equality on
+/// matching ranges while stopping at the first differing block on divergence.
 #[inline]
-fn prefix_matches(a: &[u32], b: &[u32], len: usize) -> bool {
-    if len == 0 || a.len() < len || b.len() < len {
-        return false;
+fn compare_prefix_chunked(a: &[u32], b: &[u32]) -> Option<usize> {
+    debug_assert_eq!(a.len(), b.len());
+    const CHUNK: usize = 256;
+    let mut offset = 0usize;
+    let mut a_chunks = a.chunks_exact(CHUNK);
+    let mut b_chunks = b.chunks_exact(CHUNK);
+    for (ac, bc) in a_chunks.by_ref().zip(b_chunks.by_ref()) {
+        if ac != bc {
+            let local = ac.iter().zip(bc).position(|(x, y)| x != y).unwrap_or(0);
+            return Some(offset + local);
+        }
+        offset += CHUNK;
     }
-    // O(1) 3-point quick-reject avoids scanning unrelated prompts.
-    if a[len - 1] != b[len - 1] || a[0] != b[0] || a[len / 2] != b[len / 2] {
-        return false;
+    if let Some(local) = a_chunks
+        .remainder()
+        .iter()
+        .zip(b_chunks.remainder())
+        .position(|(x, y)| x != y)
+    {
+        return Some(offset + local);
     }
-    a[..len] == b[..len]
+    None
 }
 
 /// Finds an active prefilling leader whose upcoming checkpoint boundary matches a substantial
@@ -149,9 +171,17 @@ fn find_leader_inner<'a>(
     if c_tokens.len().saturating_sub(resident_tokens) < min_gain {
         return None;
     }
+    // Every valid target satisfies `target >= min_target >= 256` and `min_target <= c_tokens.len()`.
+    let min_target = resident_tokens + min_gain;
 
-    // Score tuple: (is_guaranteed_anchor, target_tokens, Reverse(remaining_to_target), Reverse(slot)).
-    let mut best: Option<((bool, usize, std::cmp::Reverse<u64>, std::cmp::Reverse<usize>), RequestHandle, usize)> = None;
+    // Score tuple: (is_anchor, target_tokens, Reverse(remaining_to_target), Reverse(slot)).
+    type LeaderScore = (
+        bool,
+        usize,
+        std::cmp::Reverse<u64>,
+        std::cmp::Reverse<usize>,
+    );
+    let mut best: Option<(LeaderScore, RequestHandle, usize)> = None;
 
     for (slot, entry) in active.iter().enumerate() {
         if exclude_slot == Some(slot) {
@@ -166,39 +196,94 @@ fn find_leader_inner<'a>(
         {
             continue;
         }
-        let Ok(live) = scheduler.request(leader.request) else {
-            continue;
-        };
-        if !matches!(
-            live.phase,
-            RequestPhase::Initialize
-                | RequestPhase::Restore
-                | RequestPhase::Prefill
-                | RequestPhase::Snapshot
-        ) {
-            continue;
-        }
-        // Never wait behind a leader that has less progress toward the shared prefix than the
-        // candidate already hits in the GPU cache.
-        if live.consumed_tokens < resident_tokens as u64 {
+        let a_tokens = &leader.incoming.prompt.tokens;
+        let max_target = a_tokens.len().min(c_tokens.len());
+        if max_target < min_target {
             continue;
         }
 
-        let a_tokens = &leader.incoming.prompt.tokens;
         let a_bounds = &leader.incoming.prompt.message_boundaries;
         let anchor = a_bounds.last().copied().unwrap_or(a_tokens.len());
 
-        let mut consider = |target: usize, is_anchor: bool| {
-            if target <= resident_tokens
-                || target.saturating_sub(resident_tokens) < min_gain
-                || target > a_tokens.len()
-                || target > c_tokens.len()
-                || !leader_pending(scheduler, leader.request, target)
-                || (check_local_plan
-                    && !scheduler.may_publish_checkpoint_at(leader.request, target))
-                || !prefix_matches(a_tokens, c_tokens, target)
+        // Upper-bound score pruning before touching token memory or scheduler state.
+        if let Some((best_score, _, _)) = best {
+            if best_score.0 {
+                // Once any anchor match exists, only an anchor match can beat it.
+                if anchor < min_target || anchor > max_target {
+                    continue;
+                }
+                let anchor_upper = (
+                    true,
+                    anchor,
+                    std::cmp::Reverse(0u64),
+                    std::cmp::Reverse(slot),
+                );
+                if anchor_upper <= best_score {
+                    continue;
+                }
+            } else if !(min_target <= anchor && anchor <= max_target) {
+                let non_anchor_upper = (
+                    false,
+                    max_target,
+                    std::cmp::Reverse(0u64),
+                    std::cmp::Reverse(slot),
+                );
+                if non_anchor_upper <= best_score {
+                    continue;
+                }
+            }
+        }
+
+        // Every valid target includes `[0..min_target)`; reject unrelated leaders in O(1)
+        // before querying scheduler state or iterating message boundaries.
+        if a_tokens[0] != c_tokens[0]
+            || a_tokens[min_target - 1] != c_tokens[min_target - 1]
+            || a_tokens[min_target / 2] != c_tokens[min_target / 2]
+        {
+            continue;
+        }
+
+        let Ok(live) = scheduler.request(leader.request) else {
+            continue;
+        };
+        // Never wait behind a leader that has less progress toward the shared prefix than the
+        // candidate already hits in the GPU cache, or whose phase has already passed `max_target`.
+        if live.consumed_tokens < resident_tokens as u64 {
+            continue;
+        }
+        match live.phase {
+            RequestPhase::Initialize | RequestPhase::Restore => {
+                if live.consumed_tokens >= max_target as u64 {
+                    continue;
+                }
+            }
+            RequestPhase::Prefill => {
+                if live.consumed_tokens >= max_target as u64
+                    || live.scheduled_consumed() > max_target as u64
+                {
+                    continue;
+                }
+            }
+            RequestPhase::Snapshot => {
+                if live.consumed_tokens > max_target as u64 {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+
+        // Per-leader prefix bounds guarantee each token index in `[0..max_target)` is compared
+        // at most once across all candidate boundaries of this leader.
+        let mut verified_match = 0usize;
+        let mut first_mismatch = usize::MAX;
+
+        let mut consider = |target: usize, is_anchor: bool| -> bool {
+            if target < min_target
+                || target > max_target
+                || target > first_mismatch
+                || !live_pending_at(live, target)
             {
-                return;
+                return best.is_some_and(|(best_score, _, _)| best_score.0);
             }
             let remaining = (target as u64).saturating_sub(live.consumed_tokens);
             let score = (
@@ -207,12 +292,56 @@ fn find_leader_inner<'a>(
                 std::cmp::Reverse(remaining),
                 std::cmp::Reverse(slot),
             );
-            if best.is_none_or(|(best_score, _, _)| score > best_score) {
-                best = Some((score, leader.request, target));
+            if best.is_some_and(|(best_score, _, _)| score <= best_score) {
+                return best.is_some_and(|(best_score, _, _)| best_score.0);
             }
+            if target > verified_match {
+                if a_tokens[target - 1] != c_tokens[target - 1] {
+                    first_mismatch = first_mismatch.min(target - 1);
+                    return best.is_some_and(|(best_score, _, _)| best_score.0);
+                }
+                // Message boundaries frequently end in identical turn delimiters
+                // (e.g., `<|im_end|>`), so also probe just before the delimiter and
+                // at 1/2 and 3/4 of the unverified span before scanning or checking
+                // scheduler checkpoint cost.
+                if target >= 2 && a_tokens[target - 2] != c_tokens[target - 2] {
+                    first_mismatch = first_mismatch.min(target - 2);
+                    return best.is_some_and(|(best_score, _, _)| best_score.0);
+                }
+                let span = target - verified_match;
+                let mid = verified_match + span / 2;
+                if a_tokens[mid] != c_tokens[mid] {
+                    first_mismatch = first_mismatch.min(mid);
+                    return best.is_some_and(|(best_score, _, _)| best_score.0);
+                }
+                let q3 = verified_match + (span * 3) / 4;
+                if a_tokens[q3] != c_tokens[q3] {
+                    first_mismatch = first_mismatch.min(q3);
+                    return best.is_some_and(|(best_score, _, _)| best_score.0);
+                }
+            }
+            if check_local_plan && !scheduler.may_publish_checkpoint_at(leader.request, target) {
+                return best.is_some_and(|(best_score, _, _)| best_score.0);
+            }
+            if target > verified_match {
+                if let Some(offset) = compare_prefix_chunked(
+                    &a_tokens[verified_match..target],
+                    &c_tokens[verified_match..target],
+                ) {
+                    let mismatch = verified_match + offset;
+                    verified_match = mismatch;
+                    first_mismatch = first_mismatch.min(mismatch);
+                    return best.is_some_and(|(best_score, _, _)| best_score.0);
+                }
+                verified_match = target;
+            }
+            best = Some((score, leader.request, target));
+            is_anchor
         };
 
-        consider(anchor, true);
+        if consider(anchor, true) {
+            continue;
+        }
         for &boundary in a_bounds.iter().rev() {
             if boundary != anchor {
                 consider(boundary, false);
@@ -257,11 +386,16 @@ mod tests {
     }
 
     impl TestHarness {
-        fn new(
+        fn new(max_active: usize, pages: u32, snapshots: u32, prefill_chunk_size: usize) -> Self {
+            Self::with_max_sequence(max_active, pages, snapshots, prefill_chunk_size, 4096)
+        }
+
+        fn with_max_sequence(
             max_active: usize,
             pages: u32,
             snapshots: u32,
             prefill_chunk_size: usize,
+            max_sequence_tokens: usize,
         ) -> Self {
             static SERIAL: AtomicUsize = AtomicUsize::new(0);
             let directory = std::env::temp_dir().join(format!(
@@ -302,7 +436,10 @@ mod tests {
                         tokenizer.to_string(false).unwrap().as_bytes(),
                     ),
                     tokens: Default::default(),
-                    chat_template: Some(asset("chat.jinja", b"{% mark %}{{ messages[0].content }}")),
+                    chat_template: Some(asset(
+                        "chat.jinja",
+                        b"{% mark %}{{ messages[0].content }}",
+                    )),
                 },
                 Default::default(),
             )
@@ -323,14 +460,14 @@ mod tests {
                     completion_token_capacity: 16,
                     max_top_logprobs: 0,
                     logprob_token_id_capacity: 0,
-                    prepared_sequence_tokens: 4096,
+                    prepared_sequence_tokens: max_sequence_tokens,
                     contract,
                     identity: [37; 32],
                     model_id: "prefix-coalesce-test".into(),
                     limits: SchedulerLimits {
                         request_slots: max_active,
                         max_active,
-                        max_sequence_tokens: 4096,
+                        max_sequence_tokens,
                         prefill_chunk_size,
                         pages,
                         snapshots,
@@ -599,7 +736,10 @@ mod tests {
 
         // Init -> Prefill (consumed = 0 < 512).
         run_one(&mut worker, GraphKind::Init, &mut sequence);
-        assert_eq!(worker.scheduler.request(h).unwrap().phase, RequestPhase::Prefill);
+        assert_eq!(
+            worker.scheduler.request(h).unwrap().phase,
+            RequestPhase::Prefill
+        );
         assert!(
             leader_pending(&worker.scheduler, h, 512),
             "Prefill before boundary must keep follower pending"
@@ -607,7 +747,10 @@ mod tests {
 
         // Chunk 0..512 completes and arms anchor Snapshot at 512.
         run_one(&mut worker, GraphKind::Prefill, &mut sequence);
-        assert_eq!(worker.scheduler.request(h).unwrap().phase, RequestPhase::Snapshot);
+        assert_eq!(
+            worker.scheduler.request(h).unwrap().phase,
+            RequestPhase::Snapshot
+        );
         assert!(
             leader_pending(&worker.scheduler, h, 512),
             "Snapshot at boundary 512 must keep follower pending until publication"
@@ -615,7 +758,10 @@ mod tests {
 
         // Snapshot completes and publishes boundary 512 -> phase returns to Prefill at consumed=512.
         run_one(&mut worker, GraphKind::Snapshot, &mut sequence);
-        assert_eq!(worker.scheduler.request(h).unwrap().phase, RequestPhase::Prefill);
+        assert_eq!(
+            worker.scheduler.request(h).unwrap().phase,
+            RequestPhase::Prefill
+        );
         assert_eq!(worker.scheduler.request(h).unwrap().consumed_tokens, 512);
         assert!(
             !leader_pending(&worker.scheduler, h, 512),
@@ -665,7 +811,15 @@ mod tests {
         let _ = worker.admit().unwrap();
         let (cand, _cg) = harness.incoming(shared.clone(), 2);
         assert!(
-            find_leader(&worker.active, &worker.scheduler, 64, &cand.prompt, 512, None).is_none(),
+            find_leader(
+                &worker.active,
+                &worker.scheduler,
+                64,
+                &cand.prompt,
+                512,
+                None
+            )
+            .is_none(),
             "must not coalesce behind a leader at consumed=0 when candidate already has resident=512"
         );
         assert_eq!(
@@ -684,7 +838,15 @@ mod tests {
         let _ = worker.admit().unwrap();
         let (cand2, _cg2) = harness.incoming(shared, 2);
         assert!(
-            find_leader(&worker.active, &worker.scheduler, 64, &cand2.prompt, 0, None).is_none(),
+            find_leader(
+                &worker.active,
+                &worker.scheduler,
+                64,
+                &cand2.prompt,
+                0,
+                None
+            )
+            .is_none(),
             "must not coalesce behind an interior boundary already excluded by known checkpoint budget"
         );
     }
@@ -809,55 +971,59 @@ mod tests {
         let h = worker.active[0].as_ref().unwrap().request;
 
         let mut sequence = 0u64;
-        let step_and_complete = |worker: &mut Worker<'_>, expected: GraphKind, sequence: &mut u64| {
-            let (step, _) = worker.plan().unwrap();
-            let step = step.expect("step");
-            assert_eq!(step.kind, expected);
-            *sequence += 1;
-            let fence = Fence(*sequence);
-            worker.reserve_and_pack(&step, fence).unwrap();
-            let mut records = vec![CompletionRecord::default(); 16];
-            for lane in &step.lanes {
-                let live = worker.scheduler.request(lane.request).unwrap();
-                let new_consumed = match step.kind {
-                    GraphKind::Prefill | GraphKind::TerminalPrefill => {
-                        lane.start_position + lane.tokens as u64
-                    }
-                    _ => live.consumed_tokens,
+        let step_and_complete =
+            |worker: &mut Worker<'_>, expected: GraphKind, sequence: &mut u64| {
+                let (step, _) = worker.plan().unwrap();
+                let step = step.expect("step");
+                assert_eq!(step.kind, expected);
+                *sequence += 1;
+                let fence = Fence(*sequence);
+                worker.reserve_and_pack(&step, fence).unwrap();
+                let mut records = vec![CompletionRecord::default(); 16];
+                for lane in &step.lanes {
+                    let live = worker.scheduler.request(lane.request).unwrap();
+                    let new_consumed = match step.kind {
+                        GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                            lane.start_position + lane.tokens as u64
+                        }
+                        _ => live.consumed_tokens,
+                    };
+                    records[lane.request.slot as usize] = CompletionRecord {
+                        generation: lane.request.generation as i64,
+                        submission_sequence: *sequence as i64,
+                        consumed_tokens: new_consumed as i64,
+                        generated_tokens: live.generated_tokens as i64,
+                        token_id: -1,
+                        status: 1,
+                        ..Default::default()
+                    };
+                }
+                let frame = FrameCompletion {
+                    logprobs: None,
+                    prompt_logprobs: None,
+                    proposal_confidence: None,
+                    speculative_survival: None,
+                    packed_grammar_drafts: None,
+                    fence,
+                    graph_index: worker
+                        .inputs
+                        .as_ref()
+                        .and_then(|inputs| inputs.unique_graph_index(&step))
+                        .unwrap_or(0),
+                    timing: Default::default(),
+                    records: records.into(),
                 };
-                records[lane.request.slot as usize] = CompletionRecord {
-                    generation: lane.request.generation as i64,
-                    submission_sequence: *sequence as i64,
-                    consumed_tokens: new_consumed as i64,
-                    generated_tokens: live.generated_tokens as i64,
-                    token_id: -1,
-                    status: 1,
-                    ..Default::default()
-                };
-            }
-            let frame = FrameCompletion {
-                logprobs: None,
-                prompt_logprobs: None,
-                proposal_confidence: None,
-                speculative_survival: None,
-                packed_grammar_drafts: None,
-                fence,
-                graph_index: worker
-                    .inputs
-                    .as_ref()
-                    .and_then(|inputs| inputs.unique_graph_index(&step))
-                    .unwrap_or(0),
-                timing: Default::default(),
-                records: records.into(),
+                worker.complete(step.kind, frame).unwrap();
             };
-            worker.complete(step.kind, frame).unwrap();
-        };
 
         // Complete Init + first 0..512 prefill chunk.
         step_and_complete(&mut worker, GraphKind::Init, &mut sequence);
         step_and_complete(&mut worker, GraphKind::Prefill, &mut sequence);
         assert_eq!(worker.scheduler.request(h).unwrap().consumed_tokens, 512);
-        assert_eq!(worker.scheduler.request(h).unwrap().scheduled_consumed(), 512);
+        assert_eq!(
+            worker.scheduler.request(h).unwrap().scheduled_consumed(),
+            512
+        );
         assert!(leader_pending(&worker.scheduler, h, 896));
 
         // Plan & reserve chunk 2 (512..1024) WITHOUT completing it yet: scheduled_consumed
@@ -1095,6 +1261,648 @@ mod tests {
                 }
             }
             assert!(finished, "owned stream {idx} must finish cleanly");
+        }
+    }
+
+    /// Reference unpruned leader selector preserving exact prior semantics for
+    /// differential testing and apples-to-apples CPU A/B benchmarks.
+    fn find_leader_naive_reference<'a>(
+        active: &[Option<Active<'a>>],
+        scheduler: &RequestScheduler,
+        page_tokens: usize,
+        candidate: &Prompt,
+        resident_tokens: usize,
+        exclude_slot: Option<usize>,
+        skip_shadow_replicas: bool,
+        check_local_plan: bool,
+    ) -> Option<(RequestHandle, usize)> {
+        if !prompt_is_coalesceable(candidate) {
+            return None;
+        }
+        let min_gain = min_coalesce_gain(page_tokens);
+        let c_tokens = &candidate.tokens;
+        if c_tokens.len().saturating_sub(resident_tokens) < min_gain {
+            return None;
+        }
+        let mut best: Option<(
+            (
+                bool,
+                usize,
+                std::cmp::Reverse<u64>,
+                std::cmp::Reverse<usize>,
+            ),
+            RequestHandle,
+            usize,
+        )> = None;
+        for (slot, entry) in active.iter().enumerate() {
+            if exclude_slot == Some(slot) {
+                continue;
+            }
+            let Some(leader) = entry.as_ref() else {
+                continue;
+            };
+            if (skip_shadow_replicas && leader.incoming.shadow_replica)
+                || !prompt_is_coalesceable(&leader.incoming.prompt)
+                || leader.incoming.prompt.core_parameters != candidate.core_parameters
+            {
+                continue;
+            }
+            let Ok(live) = scheduler.request(leader.request) else {
+                continue;
+            };
+            if !matches!(
+                live.phase,
+                RequestPhase::Initialize
+                    | RequestPhase::Restore
+                    | RequestPhase::Prefill
+                    | RequestPhase::Snapshot
+            ) {
+                continue;
+            }
+            if live.consumed_tokens < resident_tokens as u64 {
+                continue;
+            }
+            let a_tokens = &leader.incoming.prompt.tokens;
+            let a_bounds = &leader.incoming.prompt.message_boundaries;
+            let anchor = a_bounds.last().copied().unwrap_or(a_tokens.len());
+            let mut consider = |target: usize, is_anchor: bool| {
+                if target <= resident_tokens
+                    || target.saturating_sub(resident_tokens) < min_gain
+                    || target > a_tokens.len()
+                    || target > c_tokens.len()
+                    || !leader_pending(scheduler, leader.request, target)
+                    || (check_local_plan
+                        && !scheduler.may_publish_checkpoint_at(leader.request, target))
+                    || target == 0
+                    || a_tokens[target - 1] != c_tokens[target - 1]
+                    || a_tokens[0] != c_tokens[0]
+                    || a_tokens[target / 2] != c_tokens[target / 2]
+                    || a_tokens[..target] != c_tokens[..target]
+                {
+                    return;
+                }
+                let remaining = (target as u64).saturating_sub(live.consumed_tokens);
+                let score = (
+                    is_anchor,
+                    target,
+                    std::cmp::Reverse(remaining),
+                    std::cmp::Reverse(slot),
+                );
+                if best.is_none_or(|(best_score, _, _)| score > best_score) {
+                    best = Some((score, leader.request, target));
+                }
+            };
+            consider(anchor, true);
+            for &boundary in a_bounds.iter().rev() {
+                if boundary != anchor {
+                    consider(boundary, false);
+                }
+            }
+            if a_tokens.len() != anchor {
+                consider(a_tokens.len(), false);
+            }
+        }
+        best.map(|(_, handle, target)| (handle, target))
+    }
+
+    fn admit_active_slot<'a>(
+        harness: &'a TestHarness,
+        worker: &mut Worker<'a>,
+        mut inc: Incoming,
+    ) -> RequestHandle {
+        let spec = inc.spec(false);
+        let handle = worker.scheduler.admit(spec).unwrap();
+        let slot = handle.slot as usize;
+        let request_admission = crate::model::Admission::from_continuation_with_mask(
+            &harness.config,
+            handle,
+            &inc.prompt,
+            inc.prompt.tokens.len(),
+            inc.prompt.ignore_eos,
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        worker.admissions[slot] = Some(request_admission);
+        inc.blocked = None;
+        let checkpoint_accounting = worker
+            .scheduler
+            .request(handle)
+            .unwrap()
+            .checkpoint_accounting();
+        worker.active[slot] = Some(crate::server::runtime::Active {
+            request: handle,
+            stops: crate::server::stops::TokenStops::new(vec![], 248320).unwrap(),
+            text_stops: None,
+            incoming: inc,
+            last_token: None,
+            next_image: 0,
+            selected_images: vec![],
+            prepared_image: None,
+            carried: Default::default(),
+            checkpoint_accounting,
+            held_logprobs: Default::default(),
+            reasoning: None,
+            pending_grammar_park: None,
+        });
+        handle
+    }
+
+    #[test]
+    fn compare_prefix_chunked_finds_exact_first_mismatch_across_chunk_boundaries() {
+        for len in [0usize, 1, 7, 255, 256, 257, 511, 512, 513, 1024] {
+            let a: Vec<u32> = (0..len).map(|i| (i as u32).wrapping_mul(31) + 7).collect();
+            let b = a.clone();
+            assert_eq!(compare_prefix_chunked(&a, &b), None);
+            if len == 0 {
+                continue;
+            }
+            let mut probe_indices = vec![0, len - 1, len / 2];
+            for boundary in [254, 255, 256, 257, 511, 512, 513] {
+                if boundary < len {
+                    probe_indices.push(boundary);
+                }
+            }
+            for idx in probe_indices {
+                let mut mutated = a.clone();
+                mutated[idx] ^= 1;
+                // Also mutate a later index to confirm the earliest mismatch is returned.
+                if idx + 1 < len {
+                    mutated[len - 1] ^= 2;
+                }
+                assert_eq!(
+                    compare_prefix_chunked(&a, &mutated),
+                    Some(idx),
+                    "len={len} idx={idx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_leader_optimized_matches_naive_reference_across_randomized_workloads() {
+        // Deterministic xorshift64* PRNG for reproducible differential verification.
+        let mut seed: u64 = 0x5EED_C0A1_E5CE_2026;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        let harness = TestHarness::with_max_sequence(32, 4096, 64, 512, 4096);
+        let (mut worker, _tx) = harness.worker();
+        let mut _streams = Vec::new();
+
+        // Shared base prompt with identical closing delimiter (9999) at every 256-token boundary,
+        // exercising the real-chat pattern where `a[boundary - 1] == c[boundary - 1]` passes
+        // naive 3-point quick-reject across every message boundary.
+        let base_prompt: Vec<u32> = (0..3584)
+            .map(|i| {
+                if (i + 1) % 256 == 0 {
+                    9999
+                } else {
+                    100 + ((i as u32 * 17) % 8000)
+                }
+            })
+            .collect();
+
+        // Populate 24 active slots covering matching prefixes, diverging prefixes (including at
+        // exact boundary edges), unrelated salts, shadow replicas, unsorted/duplicate boundaries,
+        // and different scheduler phases (Initialize, Prefill at multiple progress steps).
+        for slot_i in 0..24usize {
+            let mut tokens = base_prompt.clone();
+            let len = 512 + ((next_u64() as usize) % 12) * 256;
+            tokens.truncate(len);
+            let mode = slot_i % 6;
+            match mode {
+                0 => {
+                    // Exact shared prefix up to a random divergence point inside the prompt.
+                    let div = 256 + ((next_u64() as usize) % (len - 256));
+                    for (k, tok) in tokens[div..].iter_mut().enumerate() {
+                        if (div + k + 1) % 256 != 0 {
+                            *tok = 50_000 + (slot_i as u32) * 1000 + (k as u32 % 900);
+                        }
+                    }
+                }
+                1 => {
+                    // Completely unrelated first token (cold churn salt).
+                    tokens[0] = 90_000 + slot_i as u32;
+                }
+                2 => {
+                    // Diverges right at `min_target - 1` or `min_target / 2`.
+                    let pos = if slot_i % 2 == 0 { 255 } else { 128 };
+                    tokens[pos] ^= 0x55;
+                }
+                3 => {
+                    // Pure shared prefix (matches up to `len`).
+                }
+                4 => {
+                    // Shared prefix except a single differing token just before a mid boundary.
+                    let pos = (len / 2).max(260) - 3;
+                    tokens[pos] ^= 0xAA;
+                }
+                _ => {
+                    // Diverges only after 75% of the prompt, keeping boundary delimiters equal.
+                    let div = (len * 3) / 4;
+                    for (k, tok) in tokens[div..].iter_mut().enumerate() {
+                        if (div + k + 1) % 256 != 0 {
+                            *tok = 70_000 + (slot_i as u32) * 500 + (k as u32 % 400);
+                        }
+                    }
+                }
+            }
+
+            let mut boundaries = Vec::new();
+            let mut b = 256usize;
+            while b < len {
+                if next_u64() % 3 != 0 {
+                    boundaries.push(b);
+                }
+                b += 256;
+            }
+            let mut extra_mutated_boundaries = boundaries.clone();
+            // Inject unsorted, duplicate, and out-of-range boundaries after admission
+            // to verify find_leader handles non-canonical boundary lists identically.
+            if slot_i % 5 == 0 && extra_mutated_boundaries.len() >= 2 {
+                extra_mutated_boundaries.swap(0, 1);
+                let dup = extra_mutated_boundaries[0];
+                extra_mutated_boundaries.push(dup);
+            }
+            if slot_i % 7 == 0 {
+                extra_mutated_boundaries.push(len + 512);
+            }
+
+            let (mut inc, stream) = harness.incoming(tokens, 4);
+            inc.prompt.message_boundaries = boundaries;
+            inc.prompt.preserve_message_anchor = slot_i % 3 != 0;
+            inc.shadow_replica = slot_i % 4 == 3;
+            if slot_i % 11 == 0 {
+                inc.prompt.prompt_logprobs = true;
+            }
+            _streams.push(stream);
+            let handle = admit_active_slot(&harness, &mut worker, inc);
+            worker.active[handle.slot as usize]
+                .as_mut()
+                .unwrap()
+                .incoming
+                .prompt
+                .message_boundaries = extra_mutated_boundaries;
+        }
+
+        // Advance a subset of slots into Prefill / partial progress using real worker steps.
+        let mut sequence = 0u64;
+        for _ in 0..8 {
+            let (step, _) = worker.plan().unwrap();
+            let Some(step) = step else {
+                break;
+            };
+            sequence += 1;
+            let fence = Fence(sequence);
+            worker.reserve_and_pack(&step, fence).unwrap();
+            let mut records = vec![CompletionRecord::default(); 32];
+            for lane in &step.lanes {
+                let live = worker.scheduler.request(lane.request).unwrap();
+                let new_consumed = lane.start_position + lane.tokens as u64;
+                let sampled = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                    || (matches!(step.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                        && new_consumed == live.prompt_tokens as u64);
+                let new_generated = live.generated_tokens as i64 + i64::from(sampled);
+                records[lane.request.slot as usize] = CompletionRecord {
+                    generation: lane.request.generation as i64,
+                    submission_sequence: sequence as i64,
+                    consumed_tokens: new_consumed as i64,
+                    generated_tokens: new_generated,
+                    token_id: if sampled { 1 } else { -1 },
+                    status: 1,
+                    ..Default::default()
+                };
+            }
+            let frame = FrameCompletion {
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                packed_grammar_drafts: None,
+                fence,
+                graph_index: worker
+                    .inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.unique_graph_index(&step))
+                    .unwrap_or(0),
+                timing: Default::default(),
+                records: records.into(),
+            };
+            worker.complete(step.kind, frame).unwrap();
+        }
+        // Reserve one in-flight prefill step without completing it so `scheduled_consumed() > consumed_tokens`.
+        if let (Some(step), _) = worker.plan().unwrap() {
+            sequence += 1;
+            worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        }
+
+        // Compare optimized vs naive reference across 200 randomized candidate prompts and
+        // every combination of `(resident_tokens, exclude_slot, check_local_plan, skip_shadow)`.
+        for q in 0..200usize {
+            let mut cand_tokens = base_prompt.clone();
+            let cand_len = 256 + ((next_u64() as usize) % 13) * 256;
+            cand_tokens.truncate(cand_len);
+            match q % 5 {
+                0 => {}
+                1 => {
+                    let div = 256 + ((next_u64() as usize) % (cand_len.saturating_sub(256).max(1)));
+                    for (k, tok) in cand_tokens[div..].iter_mut().enumerate() {
+                        if (div + k + 1) % 256 != 0 {
+                            *tok = 80_000 + (q as u32) * 37 + (k as u32 % 500);
+                        }
+                    }
+                }
+                2 => {
+                    cand_tokens[0] = 90_000 + ((next_u64() as u32) % 30);
+                }
+                3 => {
+                    let idx = (next_u64() as usize) % cand_len;
+                    cand_tokens[idx] ^= 0xFF;
+                }
+                _ => {
+                    // Copy an existing active slot's prefix with a divergent tail.
+                    if let Some(Some(src)) = worker.active.get(q % 24) {
+                        cand_tokens = src.incoming.prompt.tokens.clone();
+                        let cut = (cand_tokens.len() / 2).max(1);
+                        for (k, tok) in cand_tokens[cut..].iter_mut().enumerate() {
+                            if (cut + k + 1) % 256 != 0 {
+                                *tok ^= 0x0F0F;
+                            }
+                        }
+                    }
+                }
+            }
+            let (cand, _cg) = harness.incoming(cand_tokens, 2);
+            let resident = match q % 4 {
+                0 => 0,
+                1 => 128,
+                2 => 512,
+                _ => 1024,
+            };
+            let exclude = if q % 3 == 0 { Some(q % 24) } else { None };
+
+            for (skip_shadow, check_local) in [(true, true), (false, false)] {
+                let got = find_leader_inner(
+                    &worker.active,
+                    &worker.scheduler,
+                    64,
+                    &cand.prompt,
+                    resident,
+                    exclude,
+                    skip_shadow,
+                    check_local,
+                );
+                let expected = find_leader_naive_reference(
+                    &worker.active,
+                    &worker.scheduler,
+                    64,
+                    &cand.prompt,
+                    resident,
+                    exclude,
+                    skip_shadow,
+                    check_local,
+                );
+                assert_eq!(
+                    got, expected,
+                    "mismatch at query={q} resident={resident} exclude={exclude:?} skip_shadow={skip_shadow} check_local={check_local}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU release microbenchmark for prefix_coalesce::find_leader A/B"]
+    fn bench_find_leader_cold_storm_and_churn_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const PROMPT_LEN: usize = 32_768;
+        const BOUNDARY_STRIDE: usize = 1024;
+        const PAGE_TOKENS: usize = 64;
+        const DELIM: u32 = 9999;
+
+        let make_base = |seed_off: u32| -> Vec<u32> {
+            (0..PROMPT_LEN)
+                .map(|i| {
+                    if (i + 1) % BOUNDARY_STRIDE == 0 {
+                        DELIM
+                    } else {
+                        100 + seed_off + ((i as u32).wrapping_mul(13) % 4096)
+                    }
+                })
+                .collect()
+        };
+        let boundaries: Vec<usize> = (BOUNDARY_STRIDE..PROMPT_LEN)
+            .step_by(BOUNDARY_STRIDE)
+            .collect();
+
+        // Build 3 realistic high-concurrency battle-test regimes at C256..C2048 (64..512 slots/rank).
+        for slots in [64usize, 128, 256, 512] {
+            let harness = TestHarness::with_max_sequence(
+                slots,
+                (slots as u32) * 512 + 4096,
+                (slots as u32) * 2 + 64,
+                2048,
+                PROMPT_LEN + 1024,
+            );
+            let (mut worker, _tx) = harness.worker();
+            let mut _streams = Vec::with_capacity(slots);
+            let shared_base = make_base(0);
+
+            // Populate active slots:
+            //   - slots 0..slots/4 share the full 31k anchor prefix (cold-storm shared system + repo)
+            //   - slots slots/4..slots/2 share 16k prefix then diverge (keeping identical DELIM at boundaries)
+            //   - slots slots/2..slots are salted unrelated cold sessions (continuous churn)
+            for s in 0..slots {
+                let mut tokens = shared_base.clone();
+                if s < slots / 4 {
+                    // Shared through anchor = 31_744, distinct final user turn.
+                    for (k, tok) in tokens[31_744..].iter_mut().enumerate() {
+                        if (31_744 + k + 1) % BOUNDARY_STRIDE != 0 {
+                            *tok = 50_000 + ((s as u32 * 997 + k as u32) % 40_000);
+                        }
+                    }
+                } else if s < slots / 2 {
+                    // Shares 16k tokens, diverges at 16_384 with identical boundary delimiters.
+                    for (k, tok) in tokens[16_384..].iter_mut().enumerate() {
+                        if (16_384 + k + 1) % BOUNDARY_STRIDE != 0 {
+                            *tok = 100_000 + ((s as u32 * 997 + k as u32) % 40_000);
+                        }
+                    }
+                } else {
+                    // Salted cold-churn arrival: unrelated first message.
+                    tokens[0] = 200_000 + (s as u32);
+                }
+                let (mut inc, stream) = harness.incoming(tokens, 4);
+                inc.prompt.message_boundaries = boundaries.clone();
+                inc.prompt.preserve_message_anchor = true;
+                _streams.push(stream);
+                admit_active_slot(&harness, &mut worker, inc);
+            }
+
+            // Scenario 1: Shared-anchor cold-storm follower (matches slot 0 anchor = 31_744).
+            let mut anchor_cand_toks = shared_base.clone();
+            for (k, tok) in anchor_cand_toks[31_744..].iter_mut().enumerate() {
+                *tok = 150_000 + (k as u32 % 10_000);
+            }
+            let (anchor_cand, _g1) = harness.incoming(anchor_cand_toks, 4);
+
+            // Scenario 2: Diverging multi-turn agentic prompt (matches 16_384 interior boundary,
+            // identical boundary delimiter tokens up to 31_744).
+            let mut diverge_cand_toks = shared_base.clone();
+            for (k, tok) in diverge_cand_toks[16_384..].iter_mut().enumerate() {
+                if (16_384 + k + 1) % BOUNDARY_STRIDE != 0 {
+                    *tok = 170_000 + (k as u32 % 10_000);
+                }
+            }
+            let (diverge_cand, _g2) = harness.incoming(diverge_cand_toks, 4);
+
+            // Scenario 3: Unrelated salted cold-churn arrival (no matching leader).
+            let mut churn_cand_toks = shared_base.clone();
+            churn_cand_toks[0] = 240_000;
+            let (churn_cand, _g3) = harness.incoming(churn_cand_toks, 4);
+
+            let base_iters = (128 * 64 / slots).max(16);
+            let opt_iters = 500usize;
+            for (label, cand, narrow) in [
+                ("cold_storm_anchor", &anchor_cand.prompt, false),
+                ("multiturn_diverge_16k", &diverge_cand.prompt, false),
+                ("narrow_diverge_16k", &diverge_cand.prompt, true),
+                ("churn_unrelated_salt", &churn_cand.prompt, false),
+            ] {
+                let ref_res = find_leader_naive_reference(
+                    &worker.active,
+                    &worker.scheduler,
+                    PAGE_TOKENS,
+                    cand,
+                    0,
+                    None,
+                    !narrow,
+                    !narrow,
+                );
+                let opt_res = if narrow {
+                    find_narrow_leader(
+                        &worker.active,
+                        &worker.scheduler,
+                        PAGE_TOKENS,
+                        harness.config.limits.snapshots,
+                        cand,
+                        0,
+                    )
+                } else {
+                    find_leader(
+                        &worker.active,
+                        &worker.scheduler,
+                        PAGE_TOKENS,
+                        cand,
+                        0,
+                        None,
+                    )
+                };
+                assert_eq!(opt_res, ref_res, "parity mismatch on slots={slots} {label}");
+
+                // Warmup
+                for _ in 0..3 {
+                    black_box(find_leader_naive_reference(
+                        &worker.active,
+                        &worker.scheduler,
+                        PAGE_TOKENS,
+                        cand,
+                        0,
+                        None,
+                        !narrow,
+                        !narrow,
+                    ));
+                    if narrow {
+                        black_box(find_narrow_leader(
+                            &worker.active,
+                            &worker.scheduler,
+                            PAGE_TOKENS,
+                            harness.config.limits.snapshots,
+                            cand,
+                            0,
+                        ));
+                    } else {
+                        black_box(find_leader(
+                            &worker.active,
+                            &worker.scheduler,
+                            PAGE_TOKENS,
+                            cand,
+                            0,
+                            None,
+                        ));
+                    }
+                }
+
+                let mut base_runs = [0.0f64; 3];
+                let mut opt_runs = [0.0f64; 3];
+                let o_iters = if label == "multiturn_diverge_16k" {
+                    base_iters
+                } else {
+                    opt_iters
+                };
+                for r in 0..3 {
+                    let t0 = Instant::now();
+                    for _ in 0..base_iters {
+                        black_box(find_leader_naive_reference(
+                            &worker.active,
+                            &worker.scheduler,
+                            PAGE_TOKENS,
+                            cand,
+                            0,
+                            None,
+                            !narrow,
+                            !narrow,
+                        ));
+                    }
+                    base_runs[r] = t0.elapsed().as_nanos() as f64 / base_iters as f64;
+
+                    let t1 = Instant::now();
+                    for _ in 0..o_iters {
+                        if narrow {
+                            black_box(find_narrow_leader(
+                                &worker.active,
+                                &worker.scheduler,
+                                PAGE_TOKENS,
+                                harness.config.limits.snapshots,
+                                cand,
+                                0,
+                            ));
+                        } else {
+                            black_box(find_leader(
+                                &worker.active,
+                                &worker.scheduler,
+                                PAGE_TOKENS,
+                                cand,
+                                0,
+                                None,
+                            ));
+                        }
+                    }
+                    opt_runs[r] = t1.elapsed().as_nanos() as f64 / o_iters as f64;
+                }
+                base_runs.sort_by(f64::total_cmp);
+                opt_runs.sort_by(f64::total_cmp);
+                let base_us = base_runs[1] / 1000.0;
+                let opt_us = opt_runs[1] / 1000.0;
+                let speedup = base_us / opt_us.max(1e-9);
+                eprintln!(
+                    "C{:4} (slots={:3}) {:22} | baseline={:9.2} us/call | opt={:7.2} us/call | speedup={:7.1}x | res={:?}",
+                    slots * 4,
+                    slots,
+                    label,
+                    base_us,
+                    opt_us,
+                    speedup,
+                    opt_res.map(|(_, t)| t),
+                );
+            }
         }
     }
 }
