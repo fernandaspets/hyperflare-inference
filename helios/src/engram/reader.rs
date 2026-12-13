@@ -5492,11 +5492,23 @@ CapEff:\t0000000000004000
             let start = base_align + offset;
             let end = start + wide_needed + 77;
             if offset == 0 {
-                assert_eq!(
-                    raw[start..end].as_ptr() as usize % 32,
-                    0,
-                    "offset=0 wide test slice must be 32-byte aligned to exercise AVX2 _mm256_stream_si256"
-                );
+                #[cfg(target_arch = "x86_64")]
+                let has_avx2 = std::is_x86_feature_detected!("avx2");
+                #[cfg(not(target_arch = "x86_64"))]
+                let has_avx2 = false;
+                if has_avx2 {
+                    assert_eq!(
+                        raw[start..end].as_ptr() as usize % 32,
+                        0,
+                        "offset=0 wide test slice must be 32-byte aligned to exercise AVX2 _mm256_stream_si256"
+                    );
+                } else {
+                    assert_eq!(
+                        raw[start..end].as_ptr() as usize % 32,
+                        0,
+                        "offset=0 wide test slice must be 32-byte aligned (scalar gather path on non-AVX2 host)"
+                    );
+                }
             } else {
                 assert_ne!(
                     raw[start..end].as_ptr() as usize % 32,
