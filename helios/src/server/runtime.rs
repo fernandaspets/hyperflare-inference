@@ -2704,6 +2704,88 @@ struct PendingSplitRound {
     proposal_timing: crate::execution::ExecutionTiming,
 }
 
+fn ptr_hash_seed() -> u64 {
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| {
+        use std::hash::BuildHasher;
+        std::collections::hash_map::RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64)
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct FastPtrBuildHasher;
+
+struct FastPtrHasher {
+    state: u64,
+}
+
+impl std::hash::BuildHasher for FastPtrBuildHasher {
+    type Hasher = FastPtrHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastPtrHasher {
+            state: ptr_hash_seed(),
+        }
+    }
+}
+
+impl std::hash::Hasher for FastPtrHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state = self
+                .state
+                .wrapping_mul(0x517c_c1b7_2722_0a95)
+                .wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        let mut x = (i as u64).wrapping_add(self.state);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.state = x ^ (x >> 31);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+type FastPtrMap<V> = HashMap<usize, V, FastPtrBuildHasher>;
+type FastPtrSet = HashSet<usize, FastPtrBuildHasher>;
+
+#[derive(Default)]
+struct PendingEligibleCache {
+    valid: bool,
+    resources: (crate::cache::Fence, usize, usize, usize),
+    ready_gen: u64,
+    any_capacity_blocked: bool,
+    eligible_count: usize,
+    cursor: usize,
+}
+
+impl PendingEligibleCache {
+    #[inline]
+    fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    #[inline]
+    fn tombstone(&mut self, indices: &mut [usize], pos: usize) {
+        if self.valid && pos < indices.len() && indices[pos] != usize::MAX {
+            indices[pos] = usize::MAX;
+            self.eligible_count = self.eligible_count.saturating_sub(1);
+            if pos == self.cursor {
+                self.cursor += 1;
+            }
+        }
+    }
+}
+
 struct PendingAdmissionPlan {
     /// Holds a weak reference to `incoming.failure` so the allocator cannot
     /// reuse the key address while a cached plan remains in the map.
@@ -2740,15 +2822,23 @@ struct Worker<'a> {
     /// by the unique allocation address of `incoming.failure` and guarded by a
     /// `Weak` handle against pointer reuse) so contested admission scans reuse
     /// or refresh GPU prefix residency in place without rebuilding `PrefixHistory`.
-    pending_admission_plans: HashMap<usize, PendingAdmissionPlan>,
+    pending_admission_plans: FastPtrMap<PendingAdmissionPlan>,
     /// Queued [`Incoming`] entries already observed to fail planning permanently
     /// (non-`Capacity` errors) behind `first_eligible`, so subsequent contested
     /// scans skip them in O(1) without re-validating or hashing.
-    pending_invalid_plans: HashMap<usize, std::sync::Weak<Mutex<Option<Error>>>>,
+    pending_invalid_plans: FastPtrMap<std::sync::Weak<Mutex<Option<Error>>>>,
     /// Cached [`crate::scheduler::AdmissionPlan`] per preempted/parked [`Incoming`]
     /// so `Capacity` and host-store readmission retries reuse `PrefixHistory`
     /// instead of re-hashing the prompt+emitted sequence on every retry.
-    parked_admission_plans: HashMap<usize, PendingAdmissionPlan>,
+    parked_admission_plans: FastPtrMap<PendingAdmissionPlan>,
+    /// Reusable live-key scratch set for `reap_pending_admission_plans_to_queue`.
+    reap_live_keys: FastPtrSet,
+    /// Reusable eligible pending-queue indices populated once per admission
+    /// resource epoch so deferral bursts avoid O(P^2) eligibility re-scans.
+    admit_eligible_indices: Vec<usize>,
+    /// Reusable ascending list of active non-shadow slots currently in a
+    /// potential prefix-coalescing leader phase (`Initialize | Restore | Prefill | Snapshot`).
+    admit_leader_slots: Vec<usize>,
     /// Test-only switch for full `Lookup` parity assertions on every skipped
     /// refresh (enabled in both debug and `--release` unit tests; disabled only
     /// inside timed `#[ignore]` microbenchmarks).
@@ -2835,7 +2925,9 @@ enum NarrowRetryOutcome {
         hit_capacity: bool,
         has_blocked_prefix: bool,
     },
-    EscalateToWide { deepest_ranks: Vec<usize> },
+    EscalateToWide {
+        deepest_ranks: Vec<usize>,
+    },
 }
 
 impl<'a> Worker<'a> {
@@ -2874,9 +2966,12 @@ impl<'a> Worker<'a> {
             exports: HashMap::new(),
             pending: VecDeque::with_capacity(queue_capacity),
             pending_admission_bypass_streak: 0,
-            pending_admission_plans: HashMap::new(),
-            pending_invalid_plans: HashMap::new(),
-            parked_admission_plans: HashMap::new(),
+            pending_admission_plans: FastPtrMap::default(),
+            pending_invalid_plans: FastPtrMap::default(),
+            parked_admission_plans: FastPtrMap::default(),
+            reap_live_keys: FastPtrSet::default(),
+            admit_eligible_indices: Vec::new(),
+            admit_leader_slots: Vec::new(),
             #[cfg(test)]
             verify_cached_plan_parity: true,
             parked: VecDeque::new(),
@@ -3653,58 +3748,66 @@ impl<'a> Worker<'a> {
             self.pending_admission_bypass_streak = 0;
         } else if !self.pending_admission_plans.is_empty() || !self.pending_invalid_plans.is_empty()
         {
-            let live_keys: HashSet<usize> = self
-                .pending
-                .iter()
-                .map(Self::pending_plan_key)
-                .collect();
+            self.reap_live_keys.clear();
+            self.reap_live_keys
+                .extend(self.pending.iter().map(Self::pending_plan_key));
+            let live_keys = &self.reap_live_keys;
             self.pending_admission_plans
                 .retain(|key, entry| entry.owner.strong_count() > 0 && live_keys.contains(key));
             self.pending_invalid_plans
                 .retain(|key, owner| owner.strong_count() > 0 && live_keys.contains(key));
+            self.reap_live_keys.clear();
         }
         if self.parked.is_empty() {
             self.parked_admission_plans.clear();
         } else if !self.parked_admission_plans.is_empty() {
-            let live_parked_keys: HashSet<usize> = self
-                .parked
-                .iter()
-                .map(|(incoming, _)| Self::pending_plan_key(incoming))
-                .collect();
+            self.reap_live_keys.clear();
+            self.reap_live_keys.extend(
+                self.parked
+                    .iter()
+                    .map(|(incoming, _)| Self::pending_plan_key(incoming)),
+            );
+            let live_parked_keys = &self.reap_live_keys;
             self.parked_admission_plans.retain(|key, entry| {
                 entry.owner.strong_count() > 0 && live_parked_keys.contains(key)
             });
+            self.reap_live_keys.clear();
         }
     }
 
-    fn insert_pending_admission_plan(
+    fn insert_pending_admission_plan_at(
         &mut self,
-        incoming: &Incoming,
+        index: usize,
         plan: crate::scheduler::AdmissionPlan,
         refreshed_generation: u64,
     ) {
+        let incoming = &self.pending[index];
         let key = Self::pending_plan_key(incoming);
+        let owner = Arc::downgrade(&incoming.failure);
         let _ = self.pending_invalid_plans.remove(&key);
         self.pending_admission_plans.insert(
             key,
             PendingAdmissionPlan {
-                owner: Arc::downgrade(&incoming.failure),
+                owner,
                 plan,
                 refreshed_generation,
             },
         );
     }
 
-    fn insert_parked_admission_plan(
+    fn insert_parked_admission_plan_at(
         &mut self,
-        incoming: &Incoming,
+        index: usize,
         plan: crate::scheduler::AdmissionPlan,
         refreshed_generation: u64,
     ) {
+        let incoming = &self.parked[index].0;
+        let key = Self::pending_plan_key(incoming);
+        let owner = Arc::downgrade(&incoming.failure);
         self.parked_admission_plans.insert(
-            Self::pending_plan_key(incoming),
+            key,
             PendingAdmissionPlan {
-                owner: Arc::downgrade(&incoming.failure),
+                owner,
                 plan,
                 refreshed_generation,
             },
@@ -3713,7 +3816,7 @@ impl<'a> Worker<'a> {
 
     fn take_fresh_admission_plan_from(
         scheduler: &mut RequestScheduler,
-        plans: &mut HashMap<usize, PendingAdmissionPlan>,
+        plans: &mut FastPtrMap<PendingAdmissionPlan>,
         incoming: &Incoming,
         #[cfg(test)] verify_cached_plan_parity: bool,
     ) -> Option<(crate::scheduler::AdmissionPlan, u64)> {
@@ -3788,57 +3891,118 @@ impl<'a> Worker<'a> {
     /// admissions and moderate invalid bursts cannot starve valid warm
     /// continuations behind them; invalid entries surface in arrival order once
     /// they become `first_eligible` or on a forced FIFO turn.
+    #[allow(clippy::too_many_arguments)]
     fn select_pending_admission(
         &mut self,
         resources: (crate::cache::Fence, usize, usize, usize),
+        ready_gen: u64,
         now: std::time::Instant,
-    ) -> Option<(usize, bool, Option<(crate::scheduler::AdmissionPlan, u64)>)> {
-        let mut first_eligible: Option<usize> = None;
-        let mut first_cancelled: Option<usize> = None;
-        let mut eligible_count = 0usize;
-        let mut any_capacity_blocked = false;
-
-        for (idx, incoming) in self.pending.iter().enumerate() {
-            if matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_))) {
-                any_capacity_blocked = true;
-            }
-            let cancelled = incoming.cancelled.load(Ordering::Acquire);
-            let cancelled_coalesced =
-                matches!(incoming.blocked, Some(AdmissionBlock::InFlightPrefix { .. }))
-                    && cancelled;
-            let is_eligible = (cancelled_coalesced
-                || !incoming
-                    .blocked
-                    .is_some_and(|block| block.is_blocked(resources, &self.scheduler)))
-                && !incoming.awaits_pool(now);
-            if is_eligible {
-                if first_eligible.is_none() {
-                    first_eligible = Some(idx);
-                }
-                if cancelled && first_cancelled.is_none() {
-                    first_cancelled = Some(idx);
-                }
-                eligible_count += 1;
-            }
-        }
-
-        let first_eligible = first_eligible?;
-        if let Some(cancelled_idx) = first_cancelled {
-            let key = Self::pending_plan_key(&self.pending[cancelled_idx]);
-            let _ = self.pending_admission_plans.remove(&key);
-            let _ = self.pending_invalid_plans.remove(&key);
-            return Some((cancelled_idx, false, None));
-        }
-
+        known_capacity_block: bool,
+        has_newly_received_cancelled: bool,
+        fifo_scan_start: &mut usize,
+        eligible_cache: &mut PendingEligibleCache,
+    ) -> Option<(usize, usize, bool)> {
         let free_pages = resources.1;
         let free_slots = resources.3;
         let total_pages = self.config.limits.pages as usize;
-        let kv_tight = any_capacity_blocked
-            || (total_pages > 0
-                && free_pages.saturating_mul(PENDING_ADMISSION_LOW_FREE_PAGES_DIVISOR)
-                    < total_pages);
-        let slot_contested = eligible_count > free_slots;
+        let kv_pages_tight = total_pages > 0
+            && free_pages.saturating_mul(PENDING_ADMISSION_LOW_FREE_PAGES_DIVISOR) < total_pages;
         let has_cached_prefixes = !self.scheduler.cache().is_empty();
+
+        // O(1)-amortized FIFO fast path: when no Capacity block is present, KV page
+        // headroom is comfortable, and either slots are uncontested (`pending.len() <=
+        // free_slots`), the GPU prefix cache is empty, or the FIFO bypass streak hit its
+        // cap, the oldest eligible pending entry is guaranteed to win without scanning the
+        // rest of the queue.
+        let guaranteed_fifo = !eligible_cache.valid
+            && !known_capacity_block
+            && !kv_pages_tight
+            && !has_newly_received_cancelled
+            && (self.pending.len() <= free_slots
+                || !has_cached_prefixes
+                || self.pending_admission_bypass_streak >= PENDING_ADMISSION_FIFO_BYPASS_LIMIT);
+        if guaranteed_fifo {
+            let start = (*fifo_scan_start).min(self.pending.len());
+            for idx in start..self.pending.len() {
+                let incoming = &self.pending[idx];
+                let cancelled = incoming.cancelled.load(Ordering::Acquire);
+                let cancelled_coalesced = matches!(
+                    incoming.blocked,
+                    Some(AdmissionBlock::InFlightPrefix { .. })
+                ) && cancelled;
+                let is_eligible = (cancelled_coalesced
+                    || !incoming
+                        .blocked
+                        .is_some_and(|block| block.is_blocked(resources, &self.scheduler)))
+                    && !incoming.awaits_pool(now);
+                if is_eligible {
+                    *fifo_scan_start = idx;
+                    let key = Self::pending_plan_key(incoming);
+                    let _ = self.pending_invalid_plans.remove(&key);
+                    if cancelled {
+                        let _ = self.pending_admission_plans.remove(&key);
+                    }
+                    return Some((idx, usize::MAX, false));
+                }
+            }
+            *fifo_scan_start = self.pending.len();
+            return None;
+        }
+
+        if !eligible_cache.valid
+            || eligible_cache.resources != resources
+            || eligible_cache.ready_gen != ready_gen
+        {
+            self.admit_eligible_indices.clear();
+            let mut first_cancelled: Option<usize> = None;
+            let mut any_capacity_blocked = false;
+            for (idx, incoming) in self.pending.iter().enumerate() {
+                if matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_))) {
+                    any_capacity_blocked = true;
+                }
+                let cancelled = incoming.cancelled.load(Ordering::Acquire);
+                let cancelled_coalesced = matches!(
+                    incoming.blocked,
+                    Some(AdmissionBlock::InFlightPrefix { .. })
+                ) && cancelled;
+                let is_eligible = (cancelled_coalesced
+                    || !incoming
+                        .blocked
+                        .is_some_and(|block| block.is_blocked(resources, &self.scheduler)))
+                    && !incoming.awaits_pool(now);
+                if is_eligible {
+                    if cancelled && first_cancelled.is_none() {
+                        first_cancelled = Some(idx);
+                    }
+                    self.admit_eligible_indices.push(idx);
+                }
+            }
+            eligible_cache.valid = true;
+            eligible_cache.resources = resources;
+            eligible_cache.ready_gen = ready_gen;
+            eligible_cache.any_capacity_blocked = any_capacity_blocked;
+            eligible_cache.eligible_count = self.admit_eligible_indices.len();
+            eligible_cache.cursor = 0;
+
+            if let Some(cancelled_idx) = first_cancelled {
+                let key = Self::pending_plan_key(&self.pending[cancelled_idx]);
+                let _ = self.pending_admission_plans.remove(&key);
+                let _ = self.pending_invalid_plans.remove(&key);
+                return Some((cancelled_idx, usize::MAX, false));
+            }
+        } else {
+            while eligible_cache.cursor < self.admit_eligible_indices.len()
+                && self.admit_eligible_indices[eligible_cache.cursor] == usize::MAX
+            {
+                eligible_cache.cursor += 1;
+            }
+        }
+
+        let first_elig_pos = eligible_cache.cursor;
+        let first_eligible = *self.admit_eligible_indices.get(first_elig_pos)?;
+        let eligible_count = eligible_cache.eligible_count;
+        let kv_tight = eligible_cache.any_capacity_blocked || kv_pages_tight;
+        let slot_contested = eligible_count > free_slots;
 
         if eligible_count <= 1
             || (!slot_contested && !kv_tight)
@@ -3847,16 +4011,7 @@ impl<'a> Worker<'a> {
         {
             let key = Self::pending_plan_key(&self.pending[first_eligible]);
             let _ = self.pending_invalid_plans.remove(&key);
-            let skip_cache = self.pending[first_eligible].prompt_scored
-                < self.pending[first_eligible].prompt_score_end
-                || self.pending[first_eligible].pool_plan.is_some();
-            let plan = if skip_cache {
-                let _ = self.pending_admission_plans.remove(&key);
-                None
-            } else {
-                self.take_fresh_pending_admission_plan(first_eligible)
-            };
-            return Some((first_eligible, false, plan));
+            return Some((first_eligible, first_elig_pos, false));
         }
 
         if self.pending_admission_plans.len() > self.pending.len()
@@ -3867,21 +4022,20 @@ impl<'a> Worker<'a> {
         }
 
         let page_tokens = self.config.contract.cache.page_tokens.max(1) as u64;
-        let ready_gen = self.scheduler.cache().ready_generation();
         let has_scored_prefill_catalog = self.scheduler.has_scored_prefill_catalog();
-        let mut best: Option<(usize, (u8, u64, usize))> = None;
+        let mut best: Option<(usize, usize, (u8, u64, usize))> = None;
         let mut scanned = 0usize;
         let mut invalid_probes = 0usize;
 
-        for idx in first_eligible..self.pending.len() {
-            let incoming = &self.pending[idx];
-            let is_eligible = !incoming
-                .blocked
-                .is_some_and(|block| block.is_blocked(resources, &self.scheduler))
-                && !incoming.awaits_pool(now);
-            if !is_eligible {
+        let mut pos = first_elig_pos;
+        while pos < self.admit_eligible_indices.len() {
+            let elig_pos = pos;
+            let idx = self.admit_eligible_indices[pos];
+            pos += 1;
+            if idx == usize::MAX {
                 continue;
             }
+            let incoming = &self.pending[idx];
             let key = Self::pending_plan_key(incoming);
             let expected_ptr = Arc::as_ptr(&incoming.failure);
             let prompt_logprobs = incoming.prompt_scored < incoming.prompt_score_end;
@@ -3891,7 +4045,7 @@ impl<'a> Worker<'a> {
                 let _ = self.pending_admission_plans.remove(&key);
                 let _ = self.pending_invalid_plans.remove(&key);
                 if idx == first_eligible {
-                    return Some((idx, false, None));
+                    return Some((idx, elig_pos, false));
                 }
                 invalid_probes += 1;
                 if invalid_probes >= PENDING_ADMISSION_INVALID_PROBE_LIMIT {
@@ -3953,7 +4107,7 @@ impl<'a> Worker<'a> {
                             let _ = self.pending_admission_plans.remove(&key);
                             if idx == first_eligible {
                                 let _ = self.pending_invalid_plans.remove(&key);
-                                return Some((idx, false, None));
+                                return Some((idx, elig_pos, false));
                             }
                             if is_permanent_plan_rejection(&err) {
                                 self.pending_invalid_plans
@@ -3993,7 +4147,7 @@ impl<'a> Worker<'a> {
                         if idx == first_eligible {
                             let _ = self.pending_invalid_plans.remove(&key);
                             // Oldest eligible entry fails in FIFO order.
-                            return Some((idx, false, None));
+                            return Some((idx, elig_pos, false));
                         }
                         if is_permanent_plan_rejection(&err) {
                             self.pending_invalid_plans
@@ -4026,8 +4180,8 @@ impl<'a> Worker<'a> {
                 0
             };
             let rank = (tier, footprint_key, idx);
-            if best.is_none_or(|(_, best_rank)| rank < best_rank) {
-                best = Some((idx, rank));
+            if best.is_none_or(|(_, _, best_rank)| rank < best_rank) {
+                best = Some((idx, elig_pos, rank));
                 if tier == 0 && footprint_key == 0 {
                     // An exact cached prefix hit at the earliest eligible index
                     // achieves the global minimum rank `(0, 0, idx)`.
@@ -4040,20 +4194,12 @@ impl<'a> Worker<'a> {
             }
         }
 
-        let chosen = best.map_or(first_eligible, |(idx, _)| idx);
+        let (chosen, chosen_elig_pos) =
+            best.map_or((first_eligible, first_elig_pos), |(idx, ep, _)| (idx, ep));
         let bypassed = chosen > first_eligible;
         let key = Self::pending_plan_key(&self.pending[chosen]);
         let _ = self.pending_invalid_plans.remove(&key);
-        let skip_cache = self.pending[chosen].prompt_scored
-            < self.pending[chosen].prompt_score_end
-            || self.pending[chosen].pool_plan.is_some();
-        let plan = if skip_cache {
-            let _ = self.pending_admission_plans.remove(&key);
-            None
-        } else {
-            self.take_fresh_pending_admission_plan(chosen)
-        };
-        Some((chosen, bypassed, plan))
+        Some((chosen, chosen_elig_pos, bypassed))
     }
 
     fn admit(&mut self) -> Result<std::ops::ControlFlow<(), bool>> {
@@ -4073,9 +4219,15 @@ impl<'a> Worker<'a> {
             }
             !cancelled
         });
+        let mut has_newly_received_cancelled = false;
         while self.pending.len() < self.queue_capacity {
             match self.receiver.try_recv() {
                 Ok(request) => {
+                    if !has_newly_received_cancelled
+                        && request.iter().any(|r| r.cancelled.load(Ordering::Acquire))
+                    {
+                        has_newly_received_cancelled = true;
+                    }
                     self.enqueue(request);
                     progress = true;
                 }
@@ -4109,478 +4261,1092 @@ impl<'a> Worker<'a> {
                 active.incoming.finish_cancelled(Carried {
                     prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
                     generated_tokens: active.carried.generated_tokens + generated,
-                    reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(live.reused_prompt_tokens())),
+                    reused_prompt_tokens: Some(
+                        active
+                            .carried
+                            .reused_prompt_tokens
+                            .unwrap_or(live.reused_prompt_tokens()),
+                    ),
                     ..active.carried
                 });
                 self.scheduler.cancel(active.request)?;
                 progress = true;
             }
         }
-        while self.scheduler.has_available_slot() {
-            let now = std::time::Instant::now();
-            for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
-                if incoming.pool_plan.is_none()
-                    && let Some(store) = self.store.as_mut().filter(|store| store.pooled())
+
+        if self.scheduler.has_available_slot()
+            && (!self.pending.is_empty() || !self.parked.is_empty())
+        {
+            // Populate ascending active prefill-leader slots lazily on the first multi-probe
+            // coalesce check so single-slot (`free_slots == 1`) warm admissions never scan
+            // `self.active` up front, while burst coalescing and steady-state decode arrivals
+            // still build the index at most once and skip all `Decode` slots in O(1).
+            let mut admit_leader_slots_built = false;
+            let mut leader_probe_count: usize = 0;
+
+            // Single entry pass: start/poll pool lookups and restore-wait deadlines once,
+            // tracking whether any pending/parked entry still needs per-iteration polling
+            // or already holds an `AdmissionBlock::Capacity`.
+            let has_pooled_store = self.store.as_ref().is_some_and(|store| store.pooled());
+            let mut any_pool_or_restore_wait = false;
+            let mut pending_has_capacity_block = false;
+            let entry_now = std::time::Instant::now();
+            for incoming in self.pending.iter_mut() {
+                if has_pooled_store
+                    && incoming.pool_plan.is_none()
+                    && let Some(store) = self.store.as_mut()
                 {
                     begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
                 }
-                incoming.poll_pool_lookup();
-                incoming.poll_restore_wait(now);
-            }
-            // Full scheduler stats would scan every cached checkpoint on each pass.
-            let resources = (
-                self.scheduler.completed(),
-                self.scheduler.free_page_count(),
-                self.scheduler.free_snapshot_count(),
-                self.scheduler.free_slot_count(),
-            );
-            let now = std::time::Instant::now();
-            let parked = self.parked.iter().position(|(incoming, _)| {
-                let cancelled_coalesced = matches!(
-                    incoming.blocked,
-                    Some(AdmissionBlock::InFlightPrefix { .. })
-                ) && incoming.cancelled.load(Ordering::Acquire);
-                (cancelled_coalesced
-                    || !incoming
-                        .blocked
-                        .is_some_and(|block| block.is_blocked(resources, &self.scheduler)))
-                    && !incoming.awaits_pool(now)
-            });
-            let (mut incoming, parked, position, bypassed_fifo, mut cached_plan) = match parked {
-                Some(index) => {
-                    let (incoming, parked) = self.parked.remove(index).unwrap();
-                    let skip_cache = incoming.prompt_scored < incoming.prompt_score_end
-                        || incoming.pool_plan.is_some();
-                    let plan = if skip_cache {
-                        let _ = self
-                            .parked_admission_plans
-                            .remove(&Self::pending_plan_key(&incoming));
-                        None
-                    } else {
-                        Self::take_fresh_admission_plan_from(
-                            &mut self.scheduler,
-                            &mut self.parked_admission_plans,
-                            &incoming,
-                            #[cfg(test)]
-                            self.verify_cached_plan_parity,
-                        )
-                    };
-                    (incoming, Some(parked), index, false, plan)
+                if incoming.pool_lookup_started.is_some() {
+                    incoming.poll_pool_lookup();
                 }
-                None => {
-                    let Some((index, bypassed, plan)) =
-                        self.select_pending_admission(resources, now)
-                    else {
-                        break;
-                    };
-                    (self.pending.remove(index).unwrap(), None, index, bypassed, plan)
+                if incoming.restore_wait.retry_at.is_some() {
+                    incoming.poll_restore_wait(entry_now);
                 }
-            };
-            if incoming.cancelled.load(Ordering::Acquire) {
-                if let Some(parked) = &parked {
-                    incoming.finish_cancelled(parked.carried);
-                } else {
-                    incoming.record_cancelled();
-                }
-                progress = true;
-                continue;
-            }
-            if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
-                incoming.reject_admission("logprobs are not available in this model core".into());
-                progress = true;
-                continue;
-            }
-            let plan_refreshed = if let Some(store) =
-                self.store.as_mut().filter(|store| store.pooled())
-            {
-                begin_pool_lookup(&mut self.scheduler, store.as_mut(), &mut incoming)
-            } else {
-                false
-            };
-            if incoming.awaits_pool(std::time::Instant::now()) {
-                if incoming.pool_plan.is_none()
-                    && incoming.prompt_scored >= incoming.prompt_score_end
-                    && let Some((plan, plan_gen)) = cached_plan
+                if incoming.pool_lookup_started.is_some()
+                    || incoming.restore_wait.retry_at.is_some()
+                    || (has_pooled_store && incoming.pool_plan.is_none())
                 {
-                    if parked.is_some() {
-                        self.insert_parked_admission_plan(&incoming, plan, plan_gen);
-                    } else {
-                        self.insert_pending_admission_plan(&incoming, plan, plan_gen);
-                    }
+                    any_pool_or_restore_wait = true;
                 }
-                match parked {
-                    Some(parked) => self.parked.insert(position, (incoming, parked)),
-                    None => self.pending.insert(position, incoming),
+                if matches!(incoming.blocked, Some(AdmissionBlock::Capacity(_))) {
+                    pending_has_capacity_block = true;
                 }
-                continue;
             }
-            let pending_pool_answer = incoming.pool_lookup.as_ref().is_some_and(|ticket| {
-                matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
-            });
-            let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
-            let speculative = !self.config.speculative_widths.is_empty();
-            let spec = incoming.spec(speculative);
-            let unmasked_reasoning = incoming.speculative_grammar_reasoning();
-            let grammar_mask_active = incoming.prompt.grammar.is_some() && !unmasked_reasoning;
-            // Non-speculative cores do not gate verification width on `grammar_enabled`, so
-            // initializing `grammar_enabled = 1` with a cached all-ones mask allows in-place
-            // mask toggling at `</think>` and reasoning re-entry without re-running `Restore`.
-            let device_grammar_enabled =
-                incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
-            let fresh_prompt = parked.as_ref().is_none_or(|p| {
-                p.carried.generated_tokens == 0 && p.carried.prompt_tokens.is_none()
-            });
-            self.scheduler
-                .advance_to(super::observation::monotonic_ns())?;
-            let admission = if let Some(store) =
-                self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
-            {
-                let (queued_plan, effective_plan_refreshed) = if incoming.pool_plan.is_some() {
-                    (incoming.pool_plan.as_ref(), plan_refreshed)
-                } else {
-                    (None, cached_plan.is_some())
-                };
-                admit_with_host_store(
-                    &mut self.scheduler,
-                    store.as_mut(),
-                    HostAdmissionProbe {
-                        spec,
-                        prefill_spans: &incoming.prompt.data.spans,
-                        conditioned_images: &incoming.prompt.conditioned_inputs,
-                        core_parameters: &incoming.prompt.core_parameters,
-                        pool_lookup: incoming.pool_lookup.as_ref(),
-                        queued_plan,
-                        owned_plan: &mut cached_plan,
-                        plan_refreshed: effective_plan_refreshed,
-                        accounting: checkpoint_accounting,
-                        coalesce: fresh_prompt.then_some((
-                            &self.active[..],
-                            self.config.contract.cache.page_tokens,
-                            &incoming.prompt,
-                        )),
-                        #[cfg(test)]
-                        verify_cached_plan_parity: self.verify_cached_plan_parity,
-                    },
-                    self.prefill_rate,
-                    &mut self.row_restore_latency,
-                    self.metrics,
-                    &mut incoming.restore_wait,
-                )
-            } else {
-                let current_ready_gen = self.scheduler.cache().ready_generation();
-                let prompt_logprobs = spec.prompt_logprobs;
-                let planned = match cached_plan.take() {
-                    Some((mut plan, plan_gen)) if !prompt_logprobs => {
-                        if plan_gen != current_ready_gen {
-                            match self.scheduler.refresh_admission_plan_in_place(&mut plan) {
-                                Ok(()) => Ok((plan, current_ready_gen)),
-                                Err(_) => self
-                                    .scheduler
-                                    .plan_admission_with_core_parameters(
-                                        &spec,
-                                        &incoming.prompt.core_parameters,
-                                    )
-                                    .map(|plan| (plan, current_ready_gen)),
-                            }
-                        } else {
-                            #[cfg(test)]
-                            if self.verify_cached_plan_parity {
-                                assert_cached_plan_lookup_parity(&self.scheduler, &plan);
-                            }
-                            Ok((plan, plan_gen))
+            for (incoming, _) in self.parked.iter_mut() {
+                if has_pooled_store
+                    && incoming.pool_plan.is_none()
+                    && let Some(store) = self.store.as_mut()
+                {
+                    begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+                }
+                if incoming.pool_lookup_started.is_some() {
+                    incoming.poll_pool_lookup();
+                }
+                if incoming.restore_wait.retry_at.is_some() {
+                    incoming.poll_restore_wait(entry_now);
+                }
+                if incoming.pool_lookup_started.is_some()
+                    || incoming.restore_wait.retry_at.is_some()
+                    || (has_pooled_store && incoming.pool_plan.is_none())
+                {
+                    any_pool_or_restore_wait = true;
+                }
+            }
+
+            let mut can_publish_cache: Option<(usize, u64, bool)> = None;
+            let mut eligible_cache = PendingEligibleCache::default();
+            let mut fifo_scan_start: usize = 0;
+            let mut fifo_state: Option<((crate::cache::Fence, usize, usize, usize), u64)> = None;
+            let mut first_iter = true;
+
+            while self.scheduler.has_available_slot() {
+                let now = if first_iter {
+                    first_iter = false;
+                    entry_now
+                } else if any_pool_or_restore_wait {
+                    let poll_now = std::time::Instant::now();
+                    let mut still_waiting = false;
+                    for incoming in self
+                        .pending
+                        .iter_mut()
+                        .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
+                    {
+                        if has_pooled_store
+                            && incoming.pool_plan.is_none()
+                            && let Some(store) = self.store.as_mut()
+                        {
+                            begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
+                        }
+                        if incoming.pool_lookup_started.is_some() {
+                            incoming.poll_pool_lookup();
+                        }
+                        if incoming.restore_wait.retry_at.is_some() {
+                            incoming.poll_restore_wait(poll_now);
+                        }
+                        if incoming.pool_lookup_started.is_some()
+                            || incoming.restore_wait.retry_at.is_some()
+                            || (has_pooled_store && incoming.pool_plan.is_none())
+                        {
+                            still_waiting = true;
                         }
                     }
-                    _ => self
-                        .scheduler
-                        .plan_admission_with_core_parameters(
-                            &spec,
-                            &incoming.prompt.core_parameters,
-                        )
-                        .map(|plan| (plan, current_ready_gen)),
+                    any_pool_or_restore_wait = still_waiting;
+                    eligible_cache.invalidate();
+                    fifo_scan_start = 0;
+                    poll_now
+                } else {
+                    entry_now
                 };
-                match planned {
-                    Ok((plan, plan_gen)) => {
-                        if fresh_prompt
-                            && let Some((leader, target_tokens)) = prefix_coalesce::find_leader(
-                                &self.active,
-                                &self.scheduler,
+                // Full scheduler stats would scan every cached checkpoint on each pass.
+                let resources = (
+                    self.scheduler.completed(),
+                    self.scheduler.free_page_count(),
+                    self.scheduler.free_snapshot_count(),
+                    self.scheduler.free_slot_count(),
+                );
+                let ready_gen = self.scheduler.cache().ready_generation();
+                if fifo_state != Some((resources, ready_gen)) {
+                    fifo_scan_start = 0;
+                    fifo_state = Some((resources, ready_gen));
+                }
+
+                enum CandidateSource {
+                    Parked(usize),
+                    Pending {
+                        index: usize,
+                        elig_pos: usize,
+                        bypassed: bool,
+                    },
+                }
+
+                let parked_idx = self.parked.iter().position(|(incoming, _)| {
+                    let cancelled_coalesced = matches!(
+                        incoming.blocked,
+                        Some(AdmissionBlock::InFlightPrefix { .. })
+                    ) && incoming.cancelled.load(Ordering::Acquire);
+                    (cancelled_coalesced
+                        || !incoming
+                            .blocked
+                            .is_some_and(|block| block.is_blocked(resources, &self.scheduler)))
+                        && !incoming.awaits_pool(now)
+                });
+                let source = match parked_idx {
+                    Some(index) => CandidateSource::Parked(index),
+                    None => {
+                        let Some((index, elig_pos, bypassed)) = self.select_pending_admission(
+                            resources,
+                            ready_gen,
+                            now,
+                            pending_has_capacity_block,
+                            has_newly_received_cancelled,
+                            &mut fifo_scan_start,
+                            &mut eligible_cache,
+                        ) else {
+                            break;
+                        };
+                        CandidateSource::Pending {
+                            index,
+                            elig_pos,
+                            bypassed,
+                        }
+                    }
+                };
+
+                // Handle cancellation and unsupported logprobs before touching plans or
+                // admission state, removing only terminated requests from the deque.
+                let (is_cancelled, unsupported_logprobs) = match source {
+                    CandidateSource::Parked(index) => {
+                        let inc = &self.parked[index].0;
+                        (
+                            inc.cancelled.load(Ordering::Acquire),
+                            inc.prompt.logprobs && self.config.max_top_logprobs == 0,
+                        )
+                    }
+                    CandidateSource::Pending { index, .. } => {
+                        let inc = &self.pending[index];
+                        (
+                            inc.cancelled.load(Ordering::Acquire),
+                            inc.prompt.logprobs && self.config.max_top_logprobs == 0,
+                        )
+                    }
+                };
+                if is_cancelled {
+                    match source {
+                        CandidateSource::Parked(index) => {
+                            let (incoming, parked) = self.parked.remove(index).unwrap();
+                            let _ = self
+                                .parked_admission_plans
+                                .remove(&Self::pending_plan_key(&incoming));
+                            incoming.finish_cancelled(parked.carried);
+                        }
+                        CandidateSource::Pending { index, .. } => {
+                            let incoming = self.pending.remove(index).unwrap();
+                            self.remove_pending_admission_plan(&incoming);
+                            incoming.record_cancelled();
+                            eligible_cache.invalidate();
+                            fifo_scan_start = 0;
+                        }
+                    }
+                    progress = true;
+                    continue;
+                }
+                if unsupported_logprobs {
+                    match source {
+                        CandidateSource::Parked(index) => {
+                            let (incoming, _parked) = self.parked.remove(index).unwrap();
+                            let _ = self
+                                .parked_admission_plans
+                                .remove(&Self::pending_plan_key(&incoming));
+                            incoming.reject_admission(
+                                "logprobs are not available in this model core".into(),
+                            );
+                        }
+                        CandidateSource::Pending { index, .. } => {
+                            let incoming = self.pending.remove(index).unwrap();
+                            self.remove_pending_admission_plan(&incoming);
+                            incoming.reject_admission(
+                                "logprobs are not available in this model core".into(),
+                            );
+                            eligible_cache.invalidate();
+                            fifo_scan_start = 0;
+                        }
+                    }
+                    progress = true;
+                    continue;
+                }
+
+                // Pool lookup refresh & `awaits_pool` deferral strictly IN PLACE (zero
+                // VecDeque::remove/insert and zero cached-plan map churn).
+                let plan_refreshed = if has_pooled_store && let Some(store) = self.store.as_mut() {
+                    let inc = match source {
+                        CandidateSource::Parked(index) => &mut self.parked[index].0,
+                        CandidateSource::Pending { index, .. } => &mut self.pending[index],
+                    };
+                    let refreshed = begin_pool_lookup(&mut self.scheduler, store.as_mut(), inc);
+                    if inc.pool_lookup_started.is_some() {
+                        any_pool_or_restore_wait = true;
+                    }
+                    refreshed
+                } else {
+                    false
+                };
+                let awaiting_pool = if any_pool_or_restore_wait || has_pooled_store {
+                    let check_now = std::time::Instant::now();
+                    match source {
+                        CandidateSource::Parked(index) => {
+                            self.parked[index].0.awaits_pool(check_now)
+                        }
+                        CandidateSource::Pending { index, .. } => {
+                            self.pending[index].awaits_pool(check_now)
+                        }
+                    }
+                } else {
+                    false
+                };
+                if awaiting_pool {
+                    any_pool_or_restore_wait = true;
+                    if let CandidateSource::Pending {
+                        index, elig_pos, ..
+                    } = source
+                    {
+                        eligible_cache.tombstone(&mut self.admit_eligible_indices, elig_pos);
+                        if fifo_scan_start == index {
+                            fifo_scan_start = index + 1;
+                        }
+                    }
+                    continue;
+                }
+
+                let speculative = !self.config.speculative_widths.is_empty();
+                let (
+                    pending_pool_answer,
+                    checkpoint_accounting,
+                    spec,
+                    grammar_mask_active,
+                    device_grammar_enabled,
+                    fresh_prompt,
+                    use_host_store,
+                    prompt_logprobs,
+                    has_pool_plan,
+                    plan_key,
+                    expected_ptr,
+                ) = match source {
+                    CandidateSource::Parked(index) => {
+                        let (incoming, parked) = &self.parked[index];
+                        let unmasked = incoming.speculative_grammar_reasoning();
+                        let spec = incoming.spec(speculative);
+                        let use_host =
+                            self.store.is_some() && incoming.host_lookup && !spec.prompt_logprobs;
+                        (
+                            incoming.pool_lookup.as_ref().is_some_and(|ticket| {
+                                matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
+                            }),
+                            Some(parked.checkpoint_accounting.clone()),
+                            spec,
+                            incoming.prompt.grammar.is_some() && !unmasked,
+                            incoming.prompt.grammar.is_some() && (!unmasked || !speculative),
+                            parked.carried.generated_tokens == 0
+                                && parked.carried.prompt_tokens.is_none(),
+                            use_host,
+                            incoming.prompt_scored < incoming.prompt_score_end,
+                            incoming.pool_plan.is_some(),
+                            Self::pending_plan_key(incoming),
+                            Arc::as_ptr(&incoming.failure),
+                        )
+                    }
+                    CandidateSource::Pending { index, .. } => {
+                        let incoming = &self.pending[index];
+                        let unmasked = incoming.speculative_grammar_reasoning();
+                        let spec = incoming.spec(speculative);
+                        let use_host =
+                            self.store.is_some() && incoming.host_lookup && !spec.prompt_logprobs;
+                        (
+                            incoming.pool_lookup.as_ref().is_some_and(|ticket| {
+                                matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
+                            }),
+                            None,
+                            spec,
+                            incoming.prompt.grammar.is_some() && !unmasked,
+                            incoming.prompt.grammar.is_some() && (!unmasked || !speculative),
+                            true,
+                            use_host,
+                            incoming.prompt_scored < incoming.prompt_score_end,
+                            incoming.pool_plan.is_some(),
+                            Self::pending_plan_key(incoming),
+                            Arc::as_ptr(&incoming.failure),
+                        )
+                    }
+                };
+
+                let free_snapshots = resources.2;
+                let can_publish_checkpoint = if free_snapshots > 0 {
+                    true
+                } else if let Some((fs, rg, cached)) = can_publish_cache
+                    && fs == free_snapshots
+                    && rg == ready_gen
+                {
+                    cached
+                } else {
+                    let v = prefix_coalesce::scheduler_can_publish_checkpoint(&self.scheduler);
+                    can_publish_cache = Some((free_snapshots, ready_gen, v));
+                    v
+                };
+
+                self.scheduler
+                    .advance_to(super::observation::monotonic_ns())?;
+
+                let mut cached_plan: Option<(crate::scheduler::AdmissionPlan, u64)> = None;
+                let admission = if use_host_store {
+                    let skip_cache = prompt_logprobs || has_pool_plan;
+                    if !skip_cache {
+                        cached_plan = match source {
+                            CandidateSource::Parked(index) => Self::take_fresh_admission_plan_from(
+                                &mut self.scheduler,
+                                &mut self.parked_admission_plans,
+                                &self.parked[index].0,
+                                #[cfg(test)]
+                                self.verify_cached_plan_parity,
+                            ),
+                            CandidateSource::Pending { index, .. } => {
+                                self.take_fresh_pending_admission_plan(index)
+                            }
+                        };
+                    } else {
+                        match source {
+                            CandidateSource::Parked(_) => {
+                                let _ = self.parked_admission_plans.remove(&plan_key);
+                            }
+                            CandidateSource::Pending { .. } => {
+                                let _ = self.pending_admission_plans.remove(&plan_key);
+                            }
+                        }
+                    }
+                    if fresh_prompt && can_publish_checkpoint && !admit_leader_slots_built {
+                        self.admit_leader_slots.clear();
+                        for (slot, entry) in self.active.iter().enumerate() {
+                            if let Some(active) = entry.as_ref()
+                                && !active.incoming.shadow_replica
+                                && prefix_coalesce::slot_is_potential_leader(
+                                    &self.scheduler,
+                                    active.request,
+                                )
+                            {
+                                self.admit_leader_slots.push(slot);
+                            }
+                        }
+                        admit_leader_slots_built = true;
+                    }
+                    let store = self.store.as_mut().unwrap();
+                    let incoming = match source {
+                        CandidateSource::Parked(index) => &mut self.parked[index].0,
+                        CandidateSource::Pending { index, .. } => &mut self.pending[index],
+                    };
+                    let (queued_plan, effective_plan_refreshed) = if incoming.pool_plan.is_some() {
+                        (incoming.pool_plan.as_ref(), plan_refreshed)
+                    } else {
+                        (None, cached_plan.is_some())
+                    };
+                    let res = admit_with_host_store(
+                        &mut self.scheduler,
+                        store.as_mut(),
+                        HostAdmissionProbe {
+                            spec,
+                            prefill_spans: &incoming.prompt.data.spans,
+                            conditioned_images: &incoming.prompt.conditioned_inputs,
+                            core_parameters: &incoming.prompt.core_parameters,
+                            pool_lookup: incoming.pool_lookup.as_ref(),
+                            queued_plan,
+                            owned_plan: &mut cached_plan,
+                            plan_refreshed: effective_plan_refreshed,
+                            accounting: checkpoint_accounting,
+                            coalesce: fresh_prompt.then_some((
+                                &self.active[..],
+                                &self.admit_leader_slots[..],
+                                can_publish_checkpoint,
                                 self.config.contract.cache.page_tokens,
                                 &incoming.prompt,
-                                plan.resident_tokens() as usize,
-                                None,
-                            )
+                            )),
+                            #[cfg(test)]
+                            verify_cached_plan_parity: self.verify_cached_plan_parity,
+                        },
+                        self.prefill_rate,
+                        &mut self.row_restore_latency,
+                        self.metrics,
+                        &mut incoming.restore_wait,
+                    );
+                    if incoming.restore_wait.retry_at.is_some() {
+                        any_pool_or_restore_wait = true;
+                    }
+                    res
+                } else {
+                    let current_ready_gen = self.scheduler.cache().ready_generation();
+                    let can_coalesce_now = fresh_prompt
+                        && !prompt_logprobs
+                        && can_publish_checkpoint
+                        && (!admit_leader_slots_built || !self.admit_leader_slots.is_empty());
+                    let mut coalesced_in_place = false;
+                    if can_coalesce_now && !has_pool_plan {
+                        // Borrow any already-cached plan in place so repeated coalescing checks
+                        // perform zero HashMap remove/reinsert churn.
+                        let plans_map = match source {
+                            CandidateSource::Parked(_) => &mut self.parked_admission_plans,
+                            CandidateSource::Pending { .. } => &mut self.pending_admission_plans,
+                        };
+                        let incoming_prompt_len = match source {
+                            CandidateSource::Parked(index) => {
+                                self.parked[index].0.prompt.tokens.len()
+                            }
+                            CandidateSource::Pending { index, .. } => {
+                                self.pending[index].prompt.tokens.len()
+                            }
+                        };
+                        let mut resident_opt: Option<usize> = None;
+                        if let Some(entry) = plans_map.get_mut(&plan_key)
+                            && entry.owner.strong_count() > 0
+                            && std::sync::Weak::as_ptr(&entry.owner) == expected_ptr
+                            && entry.plan.history().token_count() as usize == incoming_prompt_len
                         {
-                            if !prompt_logprobs {
-                                if parked.is_some() {
-                                    self.insert_parked_admission_plan(&incoming, plan, plan_gen);
-                                } else {
-                                    self.insert_pending_admission_plan(&incoming, plan, plan_gen);
+                            if entry.refreshed_generation == current_ready_gen {
+                                #[cfg(test)]
+                                if self.verify_cached_plan_parity {
+                                    assert_cached_plan_lookup_parity(&self.scheduler, &entry.plan);
+                                }
+                                resident_opt = Some(entry.plan.resident_tokens() as usize);
+                            } else if self
+                                .scheduler
+                                .refresh_admission_plan_in_place(&mut entry.plan)
+                                .is_ok()
+                            {
+                                entry.refreshed_generation = current_ready_gen;
+                                resident_opt = Some(entry.plan.resident_tokens() as usize);
+                            }
+                        }
+                        if let Some(resident_tokens) = resident_opt {
+                            let page_tokens = self.config.contract.cache.page_tokens;
+                            let prompt = match source {
+                                CandidateSource::Parked(index) => &self.parked[index].0.prompt,
+                                CandidateSource::Pending { index, .. } => {
+                                    &self.pending[index].prompt
+                                }
+                            };
+                            let found_leader = if !prefix_coalesce::prompt_can_coalesce(
+                                page_tokens,
+                                prompt,
+                                resident_tokens,
+                            ) {
+                                None
+                            } else if !admit_leader_slots_built
+                                && leader_probe_count == 0
+                                && self.scheduler.free_slot_count() <= 1
+                            {
+                                leader_probe_count += 1;
+                                prefix_coalesce::find_leader(
+                                    &self.active,
+                                    &self.scheduler,
+                                    page_tokens,
+                                    prompt,
+                                    resident_tokens,
+                                    None,
+                                )
+                            } else {
+                                if !admit_leader_slots_built {
+                                    self.admit_leader_slots.clear();
+                                    for (slot, entry) in self.active.iter().enumerate() {
+                                        if let Some(active) = entry.as_ref()
+                                            && !active.incoming.shadow_replica
+                                            && prefix_coalesce::slot_is_potential_leader(
+                                                &self.scheduler,
+                                                active.request,
+                                            )
+                                        {
+                                            self.admit_leader_slots.push(slot);
+                                        }
+                                    }
+                                    admit_leader_slots_built = true;
+                                }
+                                leader_probe_count += 1;
+                                prefix_coalesce::find_leader_in_slots(
+                                    &self.active,
+                                    &self.admit_leader_slots,
+                                    &self.scheduler,
+                                    can_publish_checkpoint,
+                                    page_tokens,
+                                    prompt,
+                                    resident_tokens,
+                                    None,
+                                )
+                            };
+                            if let Some((leader, target_tokens)) = found_leader {
+                                match source {
+                                    CandidateSource::Parked(index) => {
+                                        self.parked[index].0.blocked =
+                                            Some(AdmissionBlock::InFlightPrefix {
+                                                leader,
+                                                target_tokens,
+                                            });
+                                    }
+                                    CandidateSource::Pending {
+                                        index, elig_pos, ..
+                                    } => {
+                                        self.pending[index].blocked =
+                                            Some(AdmissionBlock::InFlightPrefix {
+                                                leader,
+                                                target_tokens,
+                                            });
+                                        eligible_cache
+                                            .tombstone(&mut self.admit_eligible_indices, elig_pos);
+                                        if fifo_scan_start == index {
+                                            fifo_scan_start = index + 1;
+                                        }
+                                    }
+                                }
+                                coalesced_in_place = true;
+                            }
+                        }
+                    }
+                    if coalesced_in_place {
+                        continue;
+                    }
+
+                    let skip_cache = prompt_logprobs || has_pool_plan;
+                    if !skip_cache {
+                        cached_plan = match source {
+                            CandidateSource::Parked(index) => Self::take_fresh_admission_plan_from(
+                                &mut self.scheduler,
+                                &mut self.parked_admission_plans,
+                                &self.parked[index].0,
+                                #[cfg(test)]
+                                self.verify_cached_plan_parity,
+                            ),
+                            CandidateSource::Pending { index, .. } => {
+                                self.take_fresh_pending_admission_plan(index)
+                            }
+                        };
+                    } else {
+                        match source {
+                            CandidateSource::Parked(_) => {
+                                let _ = self.parked_admission_plans.remove(&plan_key);
+                            }
+                            CandidateSource::Pending { .. } => {
+                                let _ = self.pending_admission_plans.remove(&plan_key);
+                            }
+                        }
+                    }
+
+                    let core_parameters = match source {
+                        CandidateSource::Parked(index) => {
+                            &self.parked[index].0.prompt.core_parameters
+                        }
+                        CandidateSource::Pending { index, .. } => {
+                            &self.pending[index].prompt.core_parameters
+                        }
+                    };
+                    let planned = match cached_plan.take() {
+                        Some((mut plan, plan_gen)) if !prompt_logprobs => {
+                            if plan_gen != current_ready_gen {
+                                match self.scheduler.refresh_admission_plan_in_place(&mut plan) {
+                                    Ok(()) => Ok((plan, current_ready_gen)),
+                                    Err(_) => self
+                                        .scheduler
+                                        .plan_admission_with_core_parameters(&spec, core_parameters)
+                                        .map(|plan| (plan, current_ready_gen)),
+                                }
+                            } else {
+                                #[cfg(test)]
+                                if self.verify_cached_plan_parity {
+                                    assert_cached_plan_lookup_parity(&self.scheduler, &plan);
+                                }
+                                Ok((plan, plan_gen))
+                            }
+                        }
+                        _ => self
+                            .scheduler
+                            .plan_admission_with_core_parameters(&spec, core_parameters)
+                            .map(|plan| (plan, current_ready_gen)),
+                    };
+                    match planned {
+                        Ok((plan, plan_gen)) => {
+                            let prompt = match source {
+                                CandidateSource::Parked(index) => &self.parked[index].0.prompt,
+                                CandidateSource::Pending { index, .. } => {
+                                    &self.pending[index].prompt
+                                }
+                            };
+                            let page_tokens = self.config.contract.cache.page_tokens;
+                            let resident_tokens = plan.resident_tokens() as usize;
+                            let found_leader = if !fresh_prompt
+                                || !can_publish_checkpoint
+                                || !prefix_coalesce::prompt_can_coalesce(
+                                    page_tokens,
+                                    prompt,
+                                    resident_tokens,
+                                ) {
+                                None
+                            } else if !admit_leader_slots_built
+                                && leader_probe_count == 0
+                                && self.scheduler.free_slot_count() <= 1
+                            {
+                                leader_probe_count += 1;
+                                prefix_coalesce::find_leader(
+                                    &self.active,
+                                    &self.scheduler,
+                                    page_tokens,
+                                    prompt,
+                                    resident_tokens,
+                                    None,
+                                )
+                            } else {
+                                if !admit_leader_slots_built {
+                                    self.admit_leader_slots.clear();
+                                    for (slot, entry) in self.active.iter().enumerate() {
+                                        if let Some(active) = entry.as_ref()
+                                            && !active.incoming.shadow_replica
+                                            && prefix_coalesce::slot_is_potential_leader(
+                                                &self.scheduler,
+                                                active.request,
+                                            )
+                                        {
+                                            self.admit_leader_slots.push(slot);
+                                        }
+                                    }
+                                    admit_leader_slots_built = true;
+                                }
+                                leader_probe_count += 1;
+                                prefix_coalesce::find_leader_in_slots(
+                                    &self.active,
+                                    &self.admit_leader_slots,
+                                    &self.scheduler,
+                                    can_publish_checkpoint,
+                                    page_tokens,
+                                    prompt,
+                                    resident_tokens,
+                                    None,
+                                )
+                            };
+                            if let Some((leader, target_tokens)) = found_leader {
+                                if !prompt_logprobs {
+                                    match source {
+                                        CandidateSource::Parked(index) => {
+                                            self.insert_parked_admission_plan_at(
+                                                index, plan, plan_gen,
+                                            );
+                                        }
+                                        CandidateSource::Pending { index, .. } => {
+                                            self.insert_pending_admission_plan_at(
+                                                index, plan, plan_gen,
+                                            );
+                                        }
+                                    }
+                                }
+                                match source {
+                                    CandidateSource::Parked(index) => {
+                                        self.parked[index].0.blocked =
+                                            Some(AdmissionBlock::InFlightPrefix {
+                                                leader,
+                                                target_tokens,
+                                            });
+                                    }
+                                    CandidateSource::Pending {
+                                        index, elig_pos, ..
+                                    } => {
+                                        self.pending[index].blocked =
+                                            Some(AdmissionBlock::InFlightPrefix {
+                                                leader,
+                                                target_tokens,
+                                            });
+                                        eligible_cache
+                                            .tombstone(&mut self.admit_eligible_indices, elig_pos);
+                                        if fifo_scan_start == index {
+                                            fifo_scan_start = index + 1;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            match self.scheduler.admit_planned_or_return(
+                                spec,
+                                plan,
+                                None,
+                                checkpoint_accounting,
+                            ) {
+                                Ok(admitted) => Ok(HostAdmission::Admitted(admitted.handle, None)),
+                                Err((error, maybe_plan)) => {
+                                    if !prompt_logprobs
+                                        && matches!(
+                                            error,
+                                            Error::Admission(AdmissionError::Capacity(_))
+                                        )
+                                        && let Some(plan) = maybe_plan
+                                    {
+                                        cached_plan = Some((plan, plan_gen));
+                                    }
+                                    Err(error)
                                 }
                             }
-                            incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
-                                leader,
-                                target_tokens,
-                            });
-                            match parked {
-                                Some(parked) => self.parked.insert(position, (incoming, parked)),
-                                None => self.pending.insert(position, incoming),
-                            }
-                            continue;
                         }
-                        match self.scheduler.admit_planned_or_return(
-                            spec,
-                            plan,
-                            None,
-                            checkpoint_accounting,
-                        ) {
-                            Ok(admitted) => Ok(HostAdmission::Admitted(admitted.handle, None)),
-                            Err((error, maybe_plan)) => {
-                                if !prompt_logprobs
-                                    && matches!(
-                                        error,
-                                        Error::Admission(AdmissionError::Capacity(_))
-                                    )
-                                    && let Some(plan) = maybe_plan
-                                {
-                                    cached_plan = Some((plan, plan_gen));
+                        Err(error) => Err(error),
+                    }
+                };
+
+                let (handle, outcome) = match admission {
+                    Ok(HostAdmission::Admitted(handle, outcome)) => (handle, outcome),
+                    Ok(HostAdmission::DeferredStoreInbound) => {
+                        if !has_pool_plan && let Some((plan, plan_gen)) = cached_plan {
+                            match source {
+                                CandidateSource::Parked(index) => {
+                                    self.insert_parked_admission_plan_at(index, plan, plan_gen);
                                 }
-                                Err(error)
+                                CandidateSource::Pending { index, .. } => {
+                                    self.insert_pending_admission_plan_at(index, plan, plan_gen);
+                                }
                             }
                         }
-                    }
-                    Err(error) => Err(error),
-                }
-            };
-            let handle = match admission {
-                Ok(HostAdmission::Admitted(handle, outcome)) => {
-                    if outcome.is_some() {
-                        incoming.host_lookup_outcome = outcome;
-                    }
-                    handle
-                }
-                Ok(HostAdmission::DeferredStoreInbound) => {
-                    if incoming.pool_plan.is_none()
-                        && let Some((plan, plan_gen)) = cached_plan
-                    {
-                        if parked.is_some() {
-                            self.insert_parked_admission_plan(&incoming, plan, plan_gen);
-                        } else {
-                            self.insert_pending_admission_plan(&incoming, plan, plan_gen);
+                        match source {
+                            CandidateSource::Parked(index) => {
+                                self.parked[index].0.blocked = Some(AdmissionBlock::StoreInbound);
+                            }
+                            CandidateSource::Pending {
+                                index, elig_pos, ..
+                            } => {
+                                self.pending[index].blocked = Some(AdmissionBlock::StoreInbound);
+                                eligible_cache
+                                    .tombstone(&mut self.admit_eligible_indices, elig_pos);
+                                if fifo_scan_start == index {
+                                    fifo_scan_start = index + 1;
+                                }
+                            }
                         }
+                        continue;
                     }
-                    incoming.blocked = Some(AdmissionBlock::StoreInbound);
-                    match parked {
-                        Some(parked) => self.parked.insert(position, (incoming, parked)),
-                        None => self.pending.insert(position, incoming),
-                    }
-                    continue;
-                }
-                Ok(HostAdmission::DeferredInFlightPrefix {
-                    leader,
-                    target_tokens,
-                }) => {
-                    if incoming.pool_plan.is_none()
-                        && let Some((plan, plan_gen)) = cached_plan
-                    {
-                        if parked.is_some() {
-                            self.insert_parked_admission_plan(&incoming, plan, plan_gen);
-                        } else {
-                            self.insert_pending_admission_plan(&incoming, plan, plan_gen);
-                        }
-                    }
-                    incoming.blocked = Some(AdmissionBlock::InFlightPrefix {
+                    Ok(HostAdmission::DeferredInFlightPrefix {
                         leader,
                         target_tokens,
-                    });
-                    match parked {
-                        Some(parked) => self.parked.insert(position, (incoming, parked)),
-                        None => self.pending.insert(position, incoming),
-                    }
-                    continue;
-                }
-                // Pages are short: wait for running requests to finish or yield theirs.
-                Err(Error::Admission(AdmissionError::Capacity(_))) => {
-                    if incoming.pool_plan.is_none()
-                        && let Some((plan, plan_gen)) = cached_plan
-                    {
-                        // Preserve the exact `ready_generation` at which `plan.lookup`
-                        // was computed: if `ensure_resources` evicted checkpoints
-                        // before returning `Capacity`, `cache.ready_generation()` has
-                        // already advanced past `plan_gen`, forcing a refresh next scan.
-                        if parked.is_some() {
-                            self.insert_parked_admission_plan(&incoming, plan, plan_gen);
-                        } else {
-                            self.insert_pending_admission_plan(&incoming, plan, plan_gen);
+                    }) => {
+                        if !has_pool_plan && let Some((plan, plan_gen)) = cached_plan {
+                            match source {
+                                CandidateSource::Parked(index) => {
+                                    self.insert_parked_admission_plan_at(index, plan, plan_gen);
+                                }
+                                CandidateSource::Pending { index, .. } => {
+                                    self.insert_pending_admission_plan_at(index, plan, plan_gen);
+                                }
+                            }
                         }
+                        match source {
+                            CandidateSource::Parked(index) => {
+                                self.parked[index].0.blocked =
+                                    Some(AdmissionBlock::InFlightPrefix {
+                                        leader,
+                                        target_tokens,
+                                    });
+                            }
+                            CandidateSource::Pending {
+                                index, elig_pos, ..
+                            } => {
+                                self.pending[index].blocked =
+                                    Some(AdmissionBlock::InFlightPrefix {
+                                        leader,
+                                        target_tokens,
+                                    });
+                                eligible_cache
+                                    .tombstone(&mut self.admit_eligible_indices, elig_pos);
+                                if fifo_scan_start == index {
+                                    fifo_scan_start = index + 1;
+                                }
+                            }
+                        }
+                        continue;
                     }
-                    incoming.blocked = Some(AdmissionBlock::Capacity(resources));
-                    match parked {
-                        Some(parked) => self.parked.insert(position, (incoming, parked)),
-                        None => self.pending.insert(position, incoming),
+                    // Pages are short: wait for running requests to finish or yield theirs.
+                    Err(Error::Admission(AdmissionError::Capacity(_))) => {
+                        if !has_pool_plan && let Some((plan, plan_gen)) = cached_plan {
+                            // Preserve the exact `ready_generation` at which `plan.lookup`
+                            // was computed: if `ensure_resources` evicted checkpoints
+                            // before returning `Capacity`, `cache.ready_generation()` has
+                            // already advanced past `plan_gen`, forcing a refresh next scan.
+                            match source {
+                                CandidateSource::Parked(index) => {
+                                    self.insert_parked_admission_plan_at(index, plan, plan_gen);
+                                }
+                                CandidateSource::Pending { index, .. } => {
+                                    self.insert_pending_admission_plan_at(index, plan, plan_gen);
+                                }
+                            }
+                        }
+                        let post_ready_gen = self.scheduler.cache().ready_generation();
+                        let post_resources = (
+                            self.scheduler.completed(),
+                            self.scheduler.free_page_count(),
+                            self.scheduler.free_snapshot_count(),
+                            self.scheduler.free_slot_count(),
+                        );
+                        let state_unchanged =
+                            post_ready_gen == ready_gen && post_resources == resources;
+                        if !state_unchanged {
+                            can_publish_cache = None;
+                        }
+                        match source {
+                            CandidateSource::Parked(index) => {
+                                self.parked[index].0.blocked =
+                                    Some(AdmissionBlock::Capacity(resources));
+                                if !state_unchanged {
+                                    eligible_cache.invalidate();
+                                    fifo_scan_start = 0;
+                                }
+                            }
+                            CandidateSource::Pending {
+                                index, elig_pos, ..
+                            } => {
+                                self.pending[index].blocked =
+                                    Some(AdmissionBlock::Capacity(resources));
+                                pending_has_capacity_block = true;
+                                if state_unchanged {
+                                    eligible_cache
+                                        .tombstone(&mut self.admit_eligible_indices, elig_pos);
+                                    eligible_cache.any_capacity_blocked = true;
+                                    if fifo_scan_start == index {
+                                        fifo_scan_start = index + 1;
+                                    }
+                                } else {
+                                    eligible_cache.invalidate();
+                                    fifo_scan_start = 0;
+                                }
+                            }
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Err(error) => {
-                    incoming.reject_admission(error);
-                    progress = true;
-                    continue;
-                }
-            };
-            let from_pending = parked.is_none();
-            incoming.blocked = None;
-            self.scheduler.set_arrival(
-                handle,
-                incoming.arrival_ns,
-                parked.as_ref().and_then(|parked| parked.carried.last_output_ns),
-            )?;
-            let slot = handle.slot as usize;
-            if let Err(error) = self
-                .scheduler
-                .set_prefill_spans(handle, &incoming.prompt.data.spans)
-            {
-                self.scheduler.cancel(handle)?;
-                incoming.fail(error);
-                progress = true;
-                continue;
-            }
-            let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
-            for image in incoming
-                .prompt
-                .conditioned_inputs
-                .iter()
-                .filter(|image| image.token_span.end <= consumed)
-            {
-                image.release_decoded();
-            }
-            let selected_images: Vec<_> = incoming
-                .prompt
-                .conditioned_inputs
-                .iter()
-                .filter(|input| input.token_span.end > consumed)
-                .cloned()
-                .collect();
-            let inputs = conditioned_inputs_from_images(&selected_images);
-            if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
-                self.scheduler.cancel(handle)?;
-                if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
-                    incoming.blocked = Some(AdmissionBlock::Capacity(resources));
-                    match parked {
-                        Some(parked) => self.parked.insert(position, (incoming, parked)),
-                        None => self.pending.insert(position, incoming),
+                    Err(error) => {
+                        match source {
+                            CandidateSource::Parked(index) => {
+                                let (incoming, _parked) = self.parked.remove(index).unwrap();
+                                let _ = self.parked_admission_plans.remove(&plan_key);
+                                incoming.reject_admission(error);
+                            }
+                            CandidateSource::Pending { index, .. } => {
+                                let incoming = self.pending.remove(index).unwrap();
+                                self.remove_pending_admission_plan(&incoming);
+                                incoming.reject_admission(error);
+                                eligible_cache.invalidate();
+                                fifo_scan_start = 0;
+                            }
+                        }
+                        progress = true;
+                        continue;
                     }
-                } else {
-                    incoming.fail(error);
-                    progress = true;
+                };
+
+                // Admission succeeded: now remove `incoming` from its queue and activate it.
+                let (mut incoming, parked, position, bypassed_fifo) = match source {
+                    CandidateSource::Parked(index) => {
+                        let (incoming, parked) = self.parked.remove(index).unwrap();
+                        (incoming, Some(parked), index, false)
+                    }
+                    CandidateSource::Pending {
+                        index, bypassed, ..
+                    } => {
+                        let incoming = self.pending.remove(index).unwrap();
+                        (incoming, None, index, bypassed)
+                    }
+                };
+                eligible_cache.invalidate();
+                can_publish_cache = None;
+                fifo_scan_start = 0;
+                if outcome.is_some() {
+                    incoming.host_lookup_outcome = outcome;
                 }
-                continue;
-            }
-            let initial_prompt_tokens = parked
-                .as_ref()
-                .and_then(|parked| parked.carried.prompt_tokens)
-                .unwrap_or(incoming.prompt.tokens.len());
-            let request_admission = match crate::model::Admission::from_continuation_with_mask(
-                self.config,
-                handle,
-                &incoming.prompt,
-                initial_prompt_tokens,
-                incoming.prompt.ignore_eos,
-                grammar_mask_active,
-                device_grammar_enabled,
-                incoming.one_shot_mask.clone(),
-            ) {
-                Ok(admission) => admission,
-                Err(error) => {
+                let from_pending = parked.is_none();
+                incoming.blocked = None;
+                self.scheduler.set_arrival(
+                    handle,
+                    incoming.arrival_ns,
+                    parked
+                        .as_ref()
+                        .and_then(|parked| parked.carried.last_output_ns),
+                )?;
+                let slot = handle.slot as usize;
+                if let Err(error) = self
+                    .scheduler
+                    .set_prefill_spans(handle, &incoming.prompt.data.spans)
+                {
                     self.scheduler.cancel(handle)?;
                     incoming.fail(error);
                     progress = true;
                     continue;
                 }
-            };
-            let parked = match parked {
-                Some(parked) => parked,
-                None => {
-                    let stops = match super::stops::TokenStops::new(
-                        incoming.prompt.stop_sequences.clone(),
-                        self.config.contract.vocabulary,
-                    ) {
-                        Ok(stops) => stops,
-                        Err(error) => {
-                            self.scheduler.cancel(handle)?;
-                            incoming.fail(error);
-                            progress = true;
-                            continue;
-                        }
-                    };
-                    let text_stops = if incoming.prompt.stop_strings.is_empty() {
-                        None
-                    } else {
-                        match super::stops::TextStops::new(
-                            self.frontend,
-                            incoming.prompt.stop_strings.clone(),
-                        ) {
-                            Ok(mut stops) => {
-                                if incoming.prompt.logprobs {
-                                    stops.track(self.frontend);
-                                }
-                                Some(stops)
+                let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
+                for image in incoming
+                    .prompt
+                    .conditioned_inputs
+                    .iter()
+                    .filter(|image| image.token_span.end <= consumed)
+                {
+                    image.release_decoded();
+                }
+                let selected_images: Vec<_> = incoming
+                    .prompt
+                    .conditioned_inputs
+                    .iter()
+                    .filter(|input| input.token_span.end > consumed)
+                    .cloned()
+                    .collect();
+                let inputs = conditioned_inputs_from_images(&selected_images);
+                if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
+                    self.scheduler.cancel(handle)?;
+                    if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                        incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => {
+                                self.pending.insert(position, incoming);
+                                pending_has_capacity_block = true;
                             }
+                        }
+                    } else {
+                        incoming.fail(error);
+                        progress = true;
+                    }
+                    continue;
+                }
+                let initial_prompt_tokens = parked
+                    .as_ref()
+                    .and_then(|parked| parked.carried.prompt_tokens)
+                    .unwrap_or(incoming.prompt.tokens.len());
+                let request_admission = match crate::model::Admission::from_continuation_with_mask(
+                    self.config,
+                    handle,
+                    &incoming.prompt,
+                    initial_prompt_tokens,
+                    incoming.prompt.ignore_eos,
+                    grammar_mask_active,
+                    device_grammar_enabled,
+                    incoming.one_shot_mask.clone(),
+                ) {
+                    Ok(admission) => admission,
+                    Err(error) => {
+                        self.scheduler.cancel(handle)?;
+                        incoming.fail(error);
+                        progress = true;
+                        continue;
+                    }
+                };
+                let parked = match parked {
+                    Some(parked) => parked,
+                    None => {
+                        let stops = match super::stops::TokenStops::new(
+                            incoming.prompt.stop_sequences.clone(),
+                            self.config.contract.vocabulary,
+                        ) {
+                            Ok(stops) => stops,
                             Err(error) => {
                                 self.scheduler.cancel(handle)?;
                                 incoming.fail(error);
                                 progress = true;
                                 continue;
                             }
+                        };
+                        let text_stops = if incoming.prompt.stop_strings.is_empty() {
+                            None
+                        } else {
+                            match super::stops::TextStops::new(
+                                self.frontend,
+                                incoming.prompt.stop_strings.clone(),
+                            ) {
+                                Ok(mut stops) => {
+                                    if incoming.prompt.logprobs {
+                                        stops.track(self.frontend);
+                                    }
+                                    Some(stops)
+                                }
+                                Err(error) => {
+                                    self.scheduler.cancel(handle)?;
+                                    incoming.fail(error);
+                                    progress = true;
+                                    continue;
+                                }
+                            }
+                        };
+                        let (reasoning, reasoning_config) = self.build_initial_reasoning(&incoming);
+                        Parked {
+                            stops,
+                            text_stops,
+                            last_token: None,
+                            carried: Carried::default(),
+                            checkpoint_accounting: Default::default(),
+                            reasoning,
+                            reasoning_config,
+                            held_logprobs: VecDeque::new(),
+                            downshift_readmitted: false,
                         }
-                    };
-                    let (reasoning, reasoning_config) = self.build_initial_reasoning(&incoming);
-                    Parked {
-                        stops,
-                        text_stops,
-                        last_token: None,
-                        carried: Carried::default(),
-                        checkpoint_accounting: Default::default(),
-                        reasoning,
-                        reasoning_config,
-                        held_logprobs: VecDeque::new(),
-                        downshift_readmitted: false,
+                    }
+                };
+                let shadow_replica = incoming.shadow_replica;
+                self.admissions[slot] = Some(request_admission);
+                if !incoming.readmitted && !shadow_replica {
+                    self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+                }
+                if !pending_pool_answer {
+                    incoming.clear_pool_lookup();
+                }
+                incoming.restore_wait = RestoreWait::default();
+                incoming.notify_admission(Ok(()));
+                self.active_downshift_readmitted[slot] = parked.downshift_readmitted;
+                self.active_reasoning_config[slot] = parked.reasoning_config;
+                self.active[slot] = Some(Active {
+                    request: handle,
+                    stops: parked.stops,
+                    text_stops: parked.text_stops,
+                    incoming,
+                    last_token: parked.last_token,
+                    next_image: 0,
+                    selected_images,
+                    prepared_image: None,
+                    carried: parked.carried,
+                    checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
+                    held_logprobs: parked.held_logprobs,
+                    reasoning: parked.reasoning,
+                    pending_grammar_park: None,
+                });
+                if admit_leader_slots_built
+                    && !shadow_replica
+                    && prefix_coalesce::slot_is_potential_leader(&self.scheduler, handle)
+                {
+                    let insert_pos = self.admit_leader_slots.partition_point(|&s| s < slot);
+                    if self.admit_leader_slots.get(insert_pos) != Some(&slot) {
+                        self.admit_leader_slots.insert(insert_pos, slot);
                     }
                 }
-            };
-            self.admissions[slot] = Some(request_admission);
-            if !incoming.readmitted && !incoming.shadow_replica {
-                self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
-            }
-            if !pending_pool_answer {
-                incoming.clear_pool_lookup();
-            }
-            incoming.restore_wait = RestoreWait::default();
-            incoming.notify_admission(Ok(()));
-            self.active_downshift_readmitted[slot] = parked.downshift_readmitted;
-            self.active_reasoning_config[slot] = parked.reasoning_config;
-            self.active[slot] = Some(Active {
-                request: handle,
-                stops: parked.stops,
-                text_stops: parked.text_stops,
-                incoming,
-                last_token: parked.last_token,
-                next_image: 0,
-                selected_images,
-                prepared_image: None,
-                carried: parked.carried,
-                checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
-                held_logprobs: parked.held_logprobs,
-                reasoning: parked.reasoning,
-                pending_grammar_park: None,
-            });
-            if from_pending {
-                if bypassed_fifo {
-                    self.pending_admission_bypass_streak =
-                        self.pending_admission_bypass_streak.saturating_add(1);
-                } else {
-                    self.pending_admission_bypass_streak = 0;
+                if from_pending {
+                    if bypassed_fifo {
+                        self.pending_admission_bypass_streak =
+                            self.pending_admission_bypass_streak.saturating_add(1);
+                    } else {
+                        self.pending_admission_bypass_streak = 0;
+                    }
                 }
+                progress = true;
             }
-            progress = true;
         }
         if self.pending.is_empty() {
             self.pending_admission_plans.clear();
@@ -8492,7 +9258,13 @@ struct HostAdmissionProbe<'w, 'a> {
     owned_plan: &'a mut Option<(crate::scheduler::AdmissionPlan, u64)>,
     plan_refreshed: bool,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
-    coalesce: Option<(&'a [Option<Active<'w>>], usize, &'a Prompt)>,
+    coalesce: Option<(
+        &'a [Option<Active<'w>>],
+        &'a [usize],
+        bool,
+        usize,
+        &'a Prompt,
+    )>,
     #[cfg(test)]
     verify_cached_plan_parity: bool,
 }
@@ -8569,23 +9341,19 @@ fn admit_with_host_store(
     let result = (|| {
         use crate::offload::LookupOutcome;
         if plan.resident_tokens() == plan.history().token_count() {
-            let admitted = match scheduler.admit_planned_or_return(
-                spec,
-                plan,
-                None,
-                accounting.clone(),
-            ) {
-                Ok(admitted) => admitted,
-                Err((error, maybe_plan)) => {
-                    if return_owned_plan
-                        && matches!(error, Error::Admission(AdmissionError::Capacity(_)))
-                        && let Some(plan) = maybe_plan
-                    {
-                        *owned_plan = Some((plan, plan_gen));
+            let admitted =
+                match scheduler.admit_planned_or_return(spec, plan, None, accounting.clone()) {
+                    Ok(admitted) => admitted,
+                    Err((error, maybe_plan)) => {
+                        if return_owned_plan
+                            && matches!(error, Error::Admission(AdmissionError::Capacity(_)))
+                            && let Some(plan) = maybe_plan
+                        {
+                            *owned_plan = Some((plan, plan_gen));
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                };
             return Ok(HostAdmission::Admitted(admitted.handle, None));
         }
         let conditioned_inputs = conditioned_inputs_from_images(conditioned_images);
@@ -8659,10 +9427,12 @@ fn admit_with_host_store(
             }
         };
         let Some((hit, source, transfer_seconds, prefill_saved_seconds)) = selected else {
-            if let Some((active, page_tokens, prompt)) = coalesce
-                && let Some((leader, target_tokens)) = prefix_coalesce::find_leader(
+            if let Some((active, leader_slots, can_publish, page_tokens, prompt)) = coalesce
+                && let Some((leader, target_tokens)) = prefix_coalesce::find_leader_in_slots(
                     active,
+                    leader_slots,
                     scheduler,
+                    can_publish,
                     page_tokens,
                     prompt,
                     plan.resident_tokens() as usize,
@@ -8677,23 +9447,19 @@ fn admit_with_host_store(
                     target_tokens,
                 });
             }
-            let handle = match scheduler.admit_planned_or_return(
-                spec,
-                plan,
-                None,
-                accounting.clone(),
-            ) {
-                Ok(admitted) => admitted.handle,
-                Err((error, maybe_plan)) => {
-                    if return_owned_plan
-                        && matches!(error, Error::Admission(AdmissionError::Capacity(_)))
-                        && let Some(plan) = maybe_plan
-                    {
-                        *owned_plan = Some((plan, plan_gen));
+            let handle =
+                match scheduler.admit_planned_or_return(spec, plan, None, accounting.clone()) {
+                    Ok(admitted) => admitted.handle,
+                    Err((error, maybe_plan)) => {
+                        if return_owned_plan
+                            && matches!(error, Error::Admission(AdmissionError::Capacity(_)))
+                            && let Some(plan) = maybe_plan
+                        {
+                            *owned_plan = Some((plan, plan_gen));
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                };
             // Lookups and cost histograms count once per admitted request, not per waiting probe.
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
@@ -8708,10 +9474,12 @@ fn admit_with_host_store(
                 }
                 return Ok(HostAdmission::DeferredStoreInbound);
             }
-            if let Some((active, page_tokens, prompt)) = coalesce
-                && let Some((leader, target_tokens)) = prefix_coalesce::find_leader(
+            if let Some((active, leader_slots, can_publish, page_tokens, prompt)) = coalesce
+                && let Some((leader, target_tokens)) = prefix_coalesce::find_leader_in_slots(
                     active,
+                    leader_slots,
                     scheduler,
+                    can_publish,
                     page_tokens,
                     prompt,
                     plan.resident_tokens() as usize,
@@ -8727,23 +9495,19 @@ fn admit_with_host_store(
                 });
             }
             restore_wait.retry_at = None;
-            let handle = match scheduler.admit_planned_or_return(
-                spec,
-                plan,
-                None,
-                accounting.clone(),
-            ) {
-                Ok(admitted) => admitted.handle,
-                Err((error, maybe_plan)) => {
-                    if return_owned_plan
-                        && matches!(error, Error::Admission(AdmissionError::Capacity(_)))
-                        && let Some(plan) = maybe_plan
-                    {
-                        *owned_plan = Some((plan, plan_gen));
+            let handle =
+                match scheduler.admit_planned_or_return(spec, plan, None, accounting.clone()) {
+                    Ok(admitted) => admitted.handle,
+                    Err((error, maybe_plan)) => {
+                        if return_owned_plan
+                            && matches!(error, Error::Admission(AdmissionError::Capacity(_)))
+                            && let Some(plan) = maybe_plan
+                        {
+                            *owned_plan = Some((plan, plan_gen));
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
+                };
             record_cost_samples(&cost_samples);
             scheduler.record_host_lookup();
             return Ok(HostAdmission::Admitted(
